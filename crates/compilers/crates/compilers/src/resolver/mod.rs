@@ -27,10 +27,10 @@
 //! By default, we prefer the highest installed solc version. An explicit input preference
 //! narrows that input's compatible versions before grouping and may require a download.
 //!
-//! This leads to finding the optimal version, if there is one. If there is no single Solc version
-//! that is compatible with all sources and their imports, then suddenly this becomes a very
-//! difficult problem, because what would be the "best" solution. In this case, just choose the
-//! latest (installed) Solc version and try to minimize the number of Solc versions used.
+//! If no single version works for every input, consider inputs in ascending order of their
+//! best version. Start a job only when no existing job can compile the input. Then assign each
+//! input to the highest compatible installed job, falling back to the highest compatible remote
+//! job. This can select an older compiler for an input with a broad version range.
 //!
 //! ## Performance
 //!
@@ -1010,19 +1010,23 @@ impl<'a> InputCandidates<'a> {
             return HashMap::from([(version.as_ref().clone(), nodes)]);
         }
 
-        // Let inputs with fewer choices establish the jobs that flexible inputs can reuse.
-        // Break ties by the sorted candidates so file names cannot affect the choice.
-        inputs.sort_unstable_by(|a, b| {
-            a.versions.len().cmp(&b.versions.len()).then_with(|| a.versions.cmp(&b.versions))
-        });
+        // Start with the lowest best version so overlapping ranges can share a job.
+        inputs.sort_unstable_by_key(|input| input.best().as_ref());
+        let mut jobs = Vec::new();
+        for input in &inputs {
+            if !jobs.iter().any(|v| input.versions.binary_search(v).is_ok()) {
+                jobs.push(input.best());
+            }
+        }
 
+        // Assign inputs only after all jobs are known, preferring installed compilers.
         let mut groups = HashMap::<_, Vec<_>>::new();
         for input in inputs {
-            let version = input
-                .versions
+            let version = jobs
                 .iter()
                 .copied()
-                .rfind(|v| groups.contains_key(*v))
+                .filter(|v| input.versions.binary_search(v).is_ok())
+                .max_by_key(|v| (v.is_installed(), *v))
                 .unwrap_or_else(|| input.best());
             groups.entry(version).or_default().push(input.idx);
         }
@@ -1271,14 +1275,16 @@ mod tests {
     }
 
     #[test]
-    fn input_versions_preserve_greedy_reuse_without_a_common_version() {
+    fn input_versions_prefer_the_highest_compatible_job() {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
-        let [a, b, c] = ["A.sol", "B.sol", "C.sol"].map(|file| paths.sources.join(file));
+        let [a, b, c, d] =
+            ["A.sol", "B.sol", "C.sol", "D.sol"].map(|file| paths.sources.join(file));
         let sources = Sources::from([
             (a.clone(), Source::new("pragma solidity <=0.8.25;")),
-            (b.clone(), Source::new("pragma solidity <=0.8.25;")),
+            (b.clone(), Source::new("pragma solidity ^0.8.0;")),
             (c.clone(), Source::new("pragma solidity =0.8.30;")),
+            (d.clone(), Source::new("pragma solidity <=0.8.25;")),
         ]);
         let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
         let compiler = VersionsOnly(vec![
@@ -1292,10 +1298,11 @@ mod tests {
         let versions = HashMap::from([(a.clone(), old.clone())]);
         let edges = graph.into_sources_with_versions(&project, &versions).unwrap().edges;
 
-        // B can reuse A's preferred compiler even though C needs a separate job.
+        // Only D needs to reuse A's preferred version. B can also use C's newer job.
         assert_eq!(edges.input_job(edges.node_id(&a)), Some((&old, "default")));
-        assert_eq!(edges.input_job(edges.node_id(&b)), Some((&old, "default")));
+        assert_eq!(edges.input_job(edges.node_id(&b)), Some((&latest, "default")));
         assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
+        assert_eq!(edges.input_job(edges.node_id(&d)), Some((&old, "default")));
     }
 
     #[test]
@@ -1305,23 +1312,29 @@ mod tests {
         let [b, c, d] = ["B.sol", "C.sol", "D.sol"].map(|file| paths.sources.join(file));
         let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
         let compiler = VersionsOnly(vec![
+            CompilerVersion::Installed(Version::new(0, 8, 18)),
+            CompilerVersion::Installed(Version::new(0, 8, 19)),
             CompilerVersion::Installed(old.clone()),
             CompilerVersion::Installed(middle.clone()),
             CompilerVersion::Installed(Version::new(0, 8, 26)),
             CompilerVersion::Installed(latest.clone()),
         ]);
-        let project =
-            ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
+        let project = ProjectBuilder::<VersionsOnly>::default()
+            .paths(paths)
+            .offline()
+            .build(compiler)
+            .unwrap();
 
-        // D can reuse a required version or share 0.8.25 with an equally narrow range.
-        for (pragma, expected) in [("=0.8.20", &old), (">=0.8.25 <0.8.30", &middle)] {
+        for (pragma, expected) in
+            [("=0.8.20", &old), (">=0.8.18 <=0.8.20", &old), (">=0.8.25 <0.8.30", &middle)]
+        {
             for name in ["A.sol", "Z.sol"] {
                 let renamed = project.paths.sources.join(name);
                 let sources = Sources::from([
                     (renamed.clone(), Source::new(format!("pragma solidity {pragma};"))),
                     (b.clone(), Source::new("pragma solidity ^0.8.0;")),
                     (c.clone(), Source::new("pragma solidity =0.8.30;")),
-                    (d.clone(), Source::new("pragma solidity <=0.8.25;")),
+                    (d.clone(), Source::new("pragma solidity >=0.8.20 <=0.8.25;")),
                 ]);
                 let graph =
                     Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).unwrap();
@@ -1330,6 +1343,40 @@ mod tests {
                 assert_eq!(edges.input_job(edges.node_id(&d)), Some((expected, "default")));
                 assert_eq!(edges.input_job(edges.node_id(&renamed)), Some((expected, "default")));
             }
+        }
+    }
+
+    #[test]
+    fn input_versions_prefer_installed_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let [a, b, c] = ["A.sol", "B.sol", "C.sol"].map(|file| paths.sources.join(file));
+        let sources = Sources::from([
+            (a.clone(), Source::new("pragma solidity ^0.8.0;")),
+            (b.clone(), Source::new("pragma solidity =0.8.20;")),
+            (c.clone(), Source::new("pragma solidity =0.8.30;")),
+        ]);
+        let [old, latest] = [20, 30].map(|patch| Version::new(0, 8, patch));
+        let installed = CompilerVersion::Installed;
+        let remote = CompilerVersion::Remote;
+        for (lower, higher, expected) in [
+            (remote(old.clone()), installed(latest.clone()), &latest),
+            (installed(old.clone()), installed(latest.clone()), &latest),
+            (installed(old.clone()), remote(latest.clone()), &old),
+            (remote(old.clone()), remote(latest.clone()), &latest),
+        ] {
+            let compiler = VersionsOnly(vec![lower, higher]);
+            let project = ProjectBuilder::<VersionsOnly>::default()
+                .paths(paths.clone())
+                .build(compiler)
+                .unwrap();
+            let graph =
+                Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources.clone())
+                    .unwrap();
+            let edges = graph.into_sources_by_version(&project).unwrap().edges;
+            assert_eq!(edges.input_job(edges.node_id(&a)), Some((expected, "default")));
+            assert_eq!(edges.input_job(edges.node_id(&b)), Some((&old, "default")));
+            assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
         }
     }
 
