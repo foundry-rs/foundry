@@ -390,7 +390,8 @@ impl ProjectCompiler {
             let mut output = output?;
             // A retry can only help if DTL changed the compiler input.
             if preprocessor.rewrote_sources()
-                && let Some(reason) = dynamic_test_linking_failure(&output.output().errors)
+                && let Some(reason) =
+                    dynamic_test_linking_failure(&output.output().errors, &preprocessor)
             {
                 sh_warn!(
                     "dynamic test linking failed ({reason}); retrying with native test linking. \
@@ -1226,7 +1227,10 @@ fn push_linked_libraries_error<C: Compiler<CompilerContract = Contract>>(
 
 /// Recognizes only solc code-generation failures that DTL's source rewrites can introduce.
 /// Unrelated errors (including other languages) must not trigger a retry.
-fn dynamic_test_linking_failure<E: CompilationError>(errors: &[E]) -> Option<&'static str> {
+fn dynamic_test_linking_failure<E: CompilationError>(
+    errors: &[E],
+    preprocessor: &DynamicTestLinkingPreprocessor,
+) -> Option<&'static str> {
     let mut reason = None;
     for error in errors.iter().filter(|error| error.is_error()) {
         // CompilationError has no structured message/type accessors. Inspect the concrete solc
@@ -1243,7 +1247,17 @@ fn dynamic_test_linking_failure<E: CompilationError>(errors: &[E]) -> Option<&'s
         };
         reason = Some(match error.r#type.as_str() {
             "YulException" if error.message.contains("too deep in the stack") => "stack too deep",
-            "CompilerError" if error.message.contains("Stack too deep") => "stack too deep",
+            "CompilerError" if error.message.contains("Stack too deep") => {
+                // Legacy codegen compiles each function separately, so native linking fails the
+                // same way in a source that DTL did not change. The IR pipeline inlines across
+                // sources, so its `YulException` always retries.
+                if let Some(location) = &error.source_location
+                    && !preprocessor.rewrote_source(Path::new(&location.file))
+                {
+                    continue;
+                }
+                "stack too deep"
+            }
             "InternalCompilerError"
                 if error.message.contains("Tag too large for reserved space") =>
             {
