@@ -4,8 +4,8 @@ Solidity linter for identifying potential errors, vulnerabilities, gas optimizat
 It helps enforce best practices and improve code quality within Foundry projects.
 
 Files under the configured test and script directories are excluded from all lints except
-`unsafe-cheatcode` and `environment-read-across-mutation`, including when a
-lint is explicitly selected. These exceptions still respect severity filters, exclusions, and
+`unsafe-cheatcode`, `environment-read-across-mutation` and `nested-call-after-expect-revert`,
+including when a lint is explicitly selected. These exceptions still respect severity filters, exclusions, and
 inline suppressions. Production source files remain linted.
 
 ## Supported Lints
@@ -41,6 +41,7 @@ inline suppressions. Production source files remain linted.
   - `incorrect-storage-namespace-slot`: Flags constant storage pointer slots that disagree with the struct's ERC-7201 namespace.
   - `incorrect-strict-equality`: Dangerous strict equality check on an externally-influenced value (ETH balance, ERC-20 balance).
   - `mapping-deletion`: `delete` on a value containing a mapping does not clear the mapping.
+  - `nested-call-after-expect-revert`: Flags external calls nested in the call that follows `vm.expectRevert`; they run first, so the expectation applies to them instead.
   - `reentrancy-no-eth`: Flags non-ETH external calls followed by writes to state that was read before the call.
   - `tautological-compare`: Comparing an expression with itself is always true or false.
   - `tx-origin`: Flags use of `tx.origin` in authorization-like predicates.
