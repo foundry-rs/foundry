@@ -7,7 +7,7 @@ use foundry_evm::{
         backend::GLOBAL_FAIL_SLOT,
         eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
     },
-    inspectors::cheatcodes::{Error, ExpectedCallType, expect_revert_mismatch},
+    inspectors::cheatcodes::{Error, ExpectedCallType, StorageHook, expect_revert_mismatch},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -346,9 +346,9 @@ pub(crate) struct PathState {
     pub(crate) labels: HashMap<Address, String>,
     /// Addresses labeled while symbolic, or with a symbolic label, whose labels are not modeled.
     pub(crate) symbolic_labels: Vec<SymExpr>,
-    pub(crate) storage_load_hooks: HashMap<Address, SymbolicStorageHook>,
-    pub(crate) storage_store_hooks: HashMap<Address, SymbolicStorageHook>,
-    pub(crate) mapping_storage_store_hooks: HashMap<(Address, U256), SymbolicStorageHook>,
+    pub(crate) storage_load_hooks: HashMap<Address, StorageHook>,
+    pub(crate) storage_store_hooks: HashMap<Address, StorageHook>,
+    pub(crate) mapping_storage_store_hooks: HashMap<(Address, U256), StorageHook>,
     pub(crate) mapping_hook_keccak_preimages: HashMap<(Address, SymExpr), Arc<[SymExpr]>>,
     pub(crate) storage_hook_active: bool,
     pub(crate) pending_storage_hook_revert: bool,
@@ -1936,12 +1936,6 @@ impl PathState {
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SymbolicStorageHook {
-    pub(crate) callback_target: Address,
-    pub(crate) callback_selector: [u8; 4],
 }
 
 /// One call into code the equivalence check does not know, with its inputs and its fresh results.

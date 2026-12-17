@@ -10,7 +10,7 @@ use foundry_evm::{
         },
     },
     executors::ITest,
-    inspectors::cheatcodes::current_execution_context,
+    inspectors::cheatcodes::{StorageHook, current_execution_context},
 };
 
 use super::{
@@ -1471,10 +1471,8 @@ impl SymbolicExecutor {
                     .read_concrete(&mut self.cx, args_offset + 32, 4)?
                     .try_into()
                     .map_err(|_| SymbolicError::Unsupported("symbolic storage hook callback"))?;
-                let hook = SymbolicStorageHook {
-                    callback_target: state.address,
-                    callback_selector: callback,
-                };
+                let hook =
+                    StorageHook { callback_target: state.address, callback_selector: callback };
                 if selector == registerSloadHookCall::SELECTOR {
                     state.storage_load_hooks.insert(target, hook);
                 } else {
@@ -1514,10 +1512,8 @@ impl SymbolicExecutor {
                     .map_err(|_| {
                         SymbolicError::Unsupported("symbolic mapping storage hook callback")
                     })?;
-                let hook = SymbolicStorageHook {
-                    callback_target: state.address,
-                    callback_selector: callback,
-                };
+                let hook =
+                    StorageHook { callback_target: state.address, callback_selector: callback };
                 if state.storage_store_hooks.contains_key(&target) {
                     return Ok(CheatcodeOutcome::Revert(error_string_return_data(
                         &mut self.cx,

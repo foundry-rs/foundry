@@ -1,5 +1,6 @@
 use super::*;
 use evm2::{constants::STACK_LIMIT, interpreter::opcode::OpCode};
+use foundry_evm::inspectors::cheatcodes::StorageHook;
 
 enum MappingStorageProvenance {
     None,
@@ -186,7 +187,7 @@ impl SymbolicExecutor {
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         used_paths: usize,
-        hook: SymbolicStorageHook,
+        hook: StorageHook,
         calldata: SymCalldata,
     ) -> Result<StepOutcome, SymbolicError> {
         let code = state.world.extcode(&mut self.cx, executor, hook.callback_target)?;
