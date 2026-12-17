@@ -137,7 +137,8 @@ impl SymbolicExecutor {
         };
         let (SymbolicRunResult::Safe { stats, .. }
         | SymbolicRunResult::Counterexample { stats, .. }
-        | SymbolicRunResult::Incomplete { stats, .. }) = &mut result;
+        | SymbolicRunResult::Incomplete { stats, .. }
+        | SymbolicRunResult::Skipped { stats, .. }) = &mut result;
         // A decided second pass reports its own paths, which include the path a counterexample
         // stopped on.
         let merged_paths = if decided { stats.paths } else { merged_paths };

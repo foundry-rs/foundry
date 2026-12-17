@@ -1,12 +1,9 @@
 use super::symbolic_helpers::{assert_symbolic_witness, json_test_result};
-use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 use serde_json::Value;
 
 #[forgetest_init]
 fn symbolic_false_pass_prevention(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_false_pass_prevention");
-
     prj.add_test(
         "SymbolicFalsePassPrevention.t.sol",
         r#"
@@ -179,8 +176,6 @@ Suite result: FAILED. 1 passed; 17 failed; 0 skipped; [ELAPSED]
 // A merged ternary must keep both arms: each failing check below is only violated on one arm.
 #[forgetest_init]
 fn merged_ternary_keeps_both_arms(prj: _, cmd: _) {
-    skip_unless_z3!("merged_ternary_keeps_both_arms");
-
     prj.add_test(
         "MergedTernary.t.sol",
         r#"
@@ -221,8 +216,6 @@ Ran 3 tests for test/MergedTernary.t.sol:MergedTernary
 // Merged `&&` and `||` must keep the outcomes decided by either operand.
 #[forgetest_init]
 fn merged_short_circuit_keeps_both_arms(prj: _, cmd: _) {
-    skip_unless_z3!("merged_short_circuit_keeps_both_arms");
-
     prj.add_test(
         "MergedShortCircuit.t.sol",
         r#"
@@ -300,8 +293,6 @@ Ran 6 tests for test/MergedShortCircuit.t.sol:MergedShortCircuit
 // constant flag leaves the constants `0` and `1`, which fork.
 #[forgetest_init]
 fn merged_toggle_loop_stays_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("merged_toggle_loop_stays_bounded");
-
     prj.add_test(
         "MergedToggleLoop.t.sol",
         r#"
@@ -350,8 +341,6 @@ Ran 2 tests for test/MergedToggleLoop.t.sol:MergedToggleLoop
 // through a nonzero unwritten slot would not replay.
 #[forgetest_init]
 fn merged_ternary_storage_keys_replay(prj: _, cmd: _) {
-    skip_unless_z3!("merged_ternary_storage_keys_replay");
-
     prj.add_test(
         "MergedTernaryKeys.t.sol",
         r#"
@@ -435,8 +424,6 @@ contract MergedTernaryKeys is Test {
 // merged condition is known, must still read zero from an unwritten slot of the test contract.
 #[forgetest_init]
 fn merged_ternary_storage_key_reads_agree(prj: _, cmd: _) {
-    skip_unless_z3!("merged_ternary_storage_key_reads_agree");
-
     prj.add_test(
         "MergedKeyReads.t.sol",
         r#"
@@ -512,7 +499,6 @@ Ran 6 tests for test/MergedKeyReads.t.sol:MergedKeyReads
 // optimizer.
 #[forgetest_init]
 fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_arithmetic_counterexample_canaries");
     prj.add_test(
         "SymbolicArithmeticCanaries.t.sol",
         include_str!("../../fixtures/SymbolicArithmeticCanaries.t.sol"),
@@ -557,4 +543,59 @@ fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
             );
         }
     }
+}
+
+// String arguments cover every well-formed UTF-8 string, as Forge generates them, and no other.
+// `createString` returns arbitrary bytes.
+#[forgetest_init]
+fn symbolic_string_args_cover_utf8(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUtf8Strings.t.sol",
+        r#"
+interface Svm {
+    function createString(uint256 len, string calldata name) external returns (string memory);
+}
+
+contract SymbolicUtf8Strings {
+    function checkCreateStringNonAscii() public {
+        string memory s = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9).createString(1, "s");
+        assert(uint8(bytes(s)[0]) < 0x80);
+    }
+
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
+    function checkNonAscii(string memory s) public pure {
+        assert(uint8(bytes(s)[0]) < 0x80);
+    }
+
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [4] }
+    function checkWellFormed(string memory s) public pure {
+        bytes memory b = bytes(s);
+        // Invalid lead bytes, a lead without room for its continuation, a surrogate, and an
+        // overlong encoding.
+        assert(uint8(b[0]) != 0xc0 && uint8(b[0]) != 0xff);
+        assert(uint8(b[3]) < 0xc2 || uint8(b[3]) > 0xf4);
+        assert(uint8(b[0]) != 0xed || uint8(b[1]) < 0xa0);
+        assert(uint8(b[0]) != 0xe0 || uint8(b[1]) >= 0xa0);
+    }
+
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
+    function checkAssertionMessage(string memory s) public pure {
+        require(uint8(bytes(s)[0]) >= 0x80);
+        if (uint8(bytes(s)[0]) >= 0xd0) revert(string.concat("assertion failed: ", s));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicUtf8Strings"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicUtf8Strings.t.sol:SymbolicUtf8Strings
+[FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssertionMessage(string) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreateStringNonAscii() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNonAscii(string) ([METRICS])
+[PASS] checkWellFormed(string) ([METRICS])
+...
+"#]]);
 }

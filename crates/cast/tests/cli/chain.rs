@@ -134,6 +134,14 @@ fn block_raw_tempo(cmd: _) {
     );
 }
 
+#[casttest]
+async fn finds_genesis_on_empty_chain(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    cmd.args(["find-block", "1", "--rpc-url", &handle.http_endpoint()])
+        .assert_success()
+        .stdout_eq("0\n");
+}
+
 // tests that the `cast find-block` command works correctly
 #[casttest]
 fn finds_block(cmd: _) {
@@ -278,6 +286,58 @@ fn curl_gas_price(cmd: _) {
     assert!(output.contains("curl -X POST"));
     assert!(output.contains("eth_gasPrice"));
     assert!(output.contains(rpc));
+}
+
+#[casttest]
+async fn explicit_dotenv_selects_rpc(prj: _, cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    fs::write(prj.root().join(".env"), "ETH_RPC_URL=invalid").unwrap();
+    fs::write(prj.root().join(".env.local"), format!("ETH_RPC_URL={}", handle.http_endpoint()))
+        .unwrap();
+    cmd.unset_env("ETH_RPC_URL");
+    cmd.env("FOUNDRY_ENV_FILE", ".env.local");
+    cmd.arg("block-number").assert_success().stdout_eq("0\n");
+}
+
+#[casttest]
+fn missing_explicit_dotenv_is_fatal_even_when_quiet(cmd: _) {
+    cmd.env("FOUNDRY_ENV_FILE", ".env.missing");
+    cmd.args(["--quiet", "to-hex", "1"]).assert_failure().stdout_eq("").stderr_eq(str![[r#"
+Error: Failed to load FOUNDRY_ENV_FILE .env.missing: [..]
+
+"#]]);
+}
+
+#[casttest]
+fn missing_explicit_dotenv_json(cmd: _) {
+    cmd.env("FOUNDRY_ENV_FILE", ".env.missing");
+    cmd.args(["--json", "to-hex", "1"])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": false,
+  "data": null,
+  "errors": [{"level": "error", "code": "cast.error", "message": "Failed to load FOUNDRY_ENV_FILE .env.missing: [..]"}],
+  "warnings": []
+}
+"#]],
+        )
+        .stderr_eq(str![""]);
+}
+
+#[casttest]
+fn malformed_explicit_dotenv_is_fatal_without_exposing_values(prj: _, cmd: _) {
+    fs::write(prj.root().join(".env.local"), "FIRST=one\nSECRET=\"sensitive-value\n").unwrap();
+    cmd.env("FOUNDRY_ENV_FILE", ".env.local");
+    cmd.args(["to-hex", "1"])
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq(str![[r#"
+Error: Failed to load FOUNDRY_ENV_FILE .env.local: invalid syntax; remaining variables were not loaded
+
+"#]]);
 }
 
 #[casttest]

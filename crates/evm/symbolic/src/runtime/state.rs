@@ -321,10 +321,16 @@ pub(crate) struct PathState {
     pub(crate) first_reverted_callee: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
+    /// Like Forge's `has_state_snapshot_failure`, `vm.revertToState` sets this when the global
+    /// fail slot was set before the restore. Reverts and later writes to the slot keep it.
+    pub(crate) state_snapshot_failure: bool,
+    /// Like Forge's `skip_payloads`, the revert data of each `vm.skip(true)` the root frame made.
+    pub(crate) skip_payloads: Vec<Vec<u8>>,
     /// Pc of the memory access beyond `memory_limit` or the host word that halted this path.
     pub(crate) memory_halt_pc: Option<usize>,
     pub(crate) assume_no_revert_next_call: Option<AssumeNoRevert>,
-    pub(crate) expected_emit: Option<ExpectedEmit>,
+    /// Pending `vm.expectEmit` expectations, ordered as Forge's tracker orders them.
+    pub(crate) expected_emits: Vec<ExpectedEmit>,
     pub(crate) expected_calls: Vec<ExpectedCall>,
     pub(crate) expected_creates: Vec<ExpectedCreate>,
     pub(crate) call_mocks: Vec<CallMock>,
@@ -332,6 +338,8 @@ pub(crate) struct PathState {
     pub(crate) persistent_accounts: HashSet<Address>,
     pub(crate) wallets: IndexSet<Address>,
     pub(crate) labels: HashMap<Address, String>,
+    /// Addresses labeled while symbolic, or with a symbolic label, whose labels are not modeled.
+    pub(crate) symbolic_labels: Vec<SymExpr>,
     pub(crate) storage_load_hooks: HashMap<Address, SymbolicStorageHook>,
     pub(crate) storage_store_hooks: HashMap<Address, SymbolicStorageHook>,
     pub(crate) mapping_storage_store_hooks: HashMap<(Address, U256), SymbolicStorageHook>,
@@ -409,9 +417,11 @@ impl PathState {
             first_failed_callee: None,
             first_reverted_callee: None,
             assertion_failed: false,
+            state_snapshot_failure: false,
+            skip_payloads: Vec::new(),
             memory_halt_pc: None,
             assume_no_revert_next_call: None,
-            expected_emit: None,
+            expected_emits: Vec::new(),
             expected_calls: Vec::new(),
             expected_creates: Vec::new(),
             call_mocks: Vec::new(),
@@ -419,6 +429,7 @@ impl PathState {
             persistent_accounts: HashSet::default(),
             wallets: IndexSet::default(),
             labels: HashMap::default(),
+            symbolic_labels: Vec::new(),
             storage_load_hooks: HashMap::default(),
             storage_store_hooks: HashMap::default(),
             mapping_storage_store_hooks: HashMap::default(),
@@ -573,10 +584,18 @@ impl PathState {
             });
         }
         if let Some(wallets) = &cheats.wallets {
-            let wallets = wallets
-                .signers()
-                .map_err(|_| SymbolicError::Unsupported("symbolic wallets inherited from setUp"))?;
-            self.wallets.extend(wallets);
+            const REASON: &str = "symbolic wallets inherited from setUp";
+            let addresses = wallets.signers().map_err(|_| SymbolicError::Unsupported(REASON))?;
+            self.wallets.extend(addresses);
+            // `vm.rememberKeys` signers hash their public keys to their addresses.
+            for signer in wallets.local_signers().map_err(|_| SymbolicError::Unsupported(REASON))? {
+                signer_address(cx, &signer);
+            }
+        }
+        // `vm.addr` and `vm.rememberKey` in setUp cache their signers, whose public keys hash to
+        // the addresses, so these addresses compare with other hashed addresses.
+        for signer in cheats.private_key_signers.values() {
+            signer_address(cx, signer);
         }
         self.labels.extend(cheats.labels.iter().map(|(address, label)| (*address, label.clone())));
         Ok(())
@@ -615,7 +634,7 @@ impl PathState {
         child.outer_expected_revert = false;
         child.recorded_logs = None;
         child.access_record = None;
-        child.expected_emit = None;
+        child.expected_emits.clear();
         child.expected_calls.clear();
         child.expected_creates.clear();
         child.call_mocks.clear();
@@ -869,7 +888,8 @@ impl PathState {
         self.recorded_logs = child.recorded_logs.take();
         self.recorded_logs_generation = child.recorded_logs_generation;
         self.assertion_failed |= child.assertion_failed;
-        self.expected_emit = child.expected_emit.clone();
+        self.state_snapshot_failure |= child.state_snapshot_failure;
+        self.expected_emits = child.expected_emits.clone();
         self.take_inspector_state(child);
         self.persistent_writes = std::mem::take(&mut child.persistent_writes);
         // Results of unknown calls stay observed even when the frame that made them reverts.
@@ -884,6 +904,7 @@ impl PathState {
         self.gas_price = other.gas_price.clone();
         self.wallets = std::mem::take(&mut other.wallets);
         self.labels = std::mem::take(&mut other.labels);
+        self.symbolic_labels = std::mem::take(&mut other.symbolic_labels);
         self.persistent_accounts = std::mem::take(&mut other.persistent_accounts);
         self.expected_calls = std::mem::take(&mut other.expected_calls);
         self.expected_creates = std::mem::take(&mut other.expected_creates);
@@ -914,8 +935,9 @@ impl PathState {
         self.first_failed_callee = reverted.first_failed_callee;
         self.first_reverted_callee = reverted.first_reverted_callee;
         self.assertion_failed = reverted.assertion_failed;
+        self.state_snapshot_failure = reverted.state_snapshot_failure;
         self.assume_no_revert_next_call = reverted.assume_no_revert_next_call;
-        self.expected_emit = reverted.expected_emit;
+        self.expected_emits = reverted.expected_emits;
         // Like Forge's pranks, the root frames' pranks survive the revert. `self.prank` is
         // already parked in `reverted.root_pranks` under this frame's address.
         self.root_pranks = reverted.root_pranks;
@@ -1335,10 +1357,29 @@ impl PathState {
             } else {
                 SYMBOLIC_EXP_CONCRETE_EXPONENT_LIMIT
             };
-            let max_exponent = self
+            let Some(max_exponent) = self
                 .upper_bound_usize(cx, &exponent)
                 .filter(|exponent| *exponent <= exponent_limit as usize)
-                .ok_or(SymbolicError::Unsupported("symbolic EXP exponent"))?;
+            else {
+                // `(2**k)**e` is `1 << k*e` while `k*e < 256`, and wraps to zero after, which
+                // covers the `exp(256, offset)` solc emits for packed storage bytes.
+                let shift = base
+                    .as_const()
+                    .and_then(power_of_two_shift)
+                    .ok_or(SymbolicError::Unsupported("symbolic EXP exponent"))?;
+                let shift_word = SymExpr::constant(cx, U256::from(shift));
+                let bits = SymExpr::binop(cx, SymBinOp::Mul, exponent.clone(), shift_word);
+                let one = SymExpr::one(cx);
+                let power = SymExpr::binop(cx, SymBinOp::Shl, one, bits);
+                let fits = SymBoolExpr::cmp_word_const(
+                    cx,
+                    SymCmpOp::Ult,
+                    &exponent,
+                    U256::from(256usize.div_ceil(shift)),
+                );
+                let zero = SymExpr::zero(cx);
+                return self.stack.push(SymExpr::ite(cx, fits, power, zero));
+            };
             // The exponent is at most `max_exponent`, so its power ends the chain without a
             // condition. An unreachable zero there would let `x / 10 ** decimals` divide by zero.
             let mut expr = exp_expr_for_concrete_exponent(cx, base.clone(), max_exponent);
@@ -1503,6 +1544,25 @@ impl PathState {
         Ok(())
     }
 
+    /// Makes the address word `word` of a CREATE2 that collided with the account at `account`
+    /// name that account, as this path's constraints equate their addresses.
+    pub(crate) fn alias_collided_address(
+        &mut self,
+        word: &SymExpr,
+        account: Address,
+    ) -> Result<(), SymbolicError> {
+        if word.as_const().is_none() {
+            self.world.alias_symbolic_address(word.clone(), account);
+        } else if self.world.placeholder_word(account).is_some() {
+            // A concrete address names its own account, so the contract would have to move off
+            // its placeholder, and reads of the concrete address may already have seen it empty.
+            return Err(SymbolicError::Unsupported(
+                "CREATE2 at a concrete address colliding with a contract at a symbolic address",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn address_or_symbolic_slot(&mut self, cx: &mut SymCx, expr: SymExpr) -> Address {
         if let Some(value) = self.constrained_word(cx, &expr) {
             return word_to_address(value);
@@ -1537,31 +1597,6 @@ impl PathState {
 
     pub(crate) fn fresh_bytes(&mut self, cx: &mut SymCx, len: usize) -> Vec<SymExpr> {
         (0..len).map(|_| self.fresh_bounded_uint(cx, U256::from(8))).collect()
-    }
-
-    pub(crate) fn fresh_printable_ascii_bytes(
-        &mut self,
-        cx: &mut SymCx,
-        len: usize,
-    ) -> Vec<SymExpr> {
-        (0..len)
-            .map(|_| {
-                let byte = self.fresh_bounded_uint(cx, U256::from(8));
-                self.constraints.push(SymBoolExpr::cmp_word_const(
-                    cx,
-                    SymCmpOp::Uge,
-                    &byte,
-                    U256::from(0x20),
-                ));
-                self.constraints.push(SymBoolExpr::cmp_word_const(
-                    cx,
-                    SymCmpOp::Ule,
-                    &byte,
-                    U256::from(0x7e),
-                ));
-                byte
-            })
-            .collect()
     }
 
     pub(crate) fn fresh_bounded_int(&mut self, cx: &mut SymCx, bits: U256) -> SymExpr {
@@ -1710,31 +1745,51 @@ impl PathState {
         }
     }
 
-    /// Checks a `vm.expectEmit` declared in this frame after a call from it returns without
-    /// reverting, and returns whether the call fails it.
+    /// Checks the `vm.expectEmit` expectations after a call returns without reverting from a
+    /// frame that declared one, and returns whether the call fails them.
     ///
-    /// Like Forge's `call_end`, the call fails a `count >= 1` expectation it did not meet, which
-    /// stays pending, and ends a `count = 0` one. Static calls keep it. Callers skip calls that
-    /// `vm.expectRevert` handles, which also keep it.
+    /// Like Forge's `check_call_emits`, the call fails when a `count >= 1` expectation is unmet,
+    /// and all stay pending; otherwise they all end. Static calls keep them. Callers skip calls
+    /// that `vm.expectRevert` handles, which also keep them.
     pub(crate) fn check_expected_emit_after_call(&mut self, kind: CallKind) -> bool {
-        if self.is_static || matches!(kind, CallKind::StaticCall) {
+        if self.is_static
+            || matches!(kind, CallKind::StaticCall)
+            || !self.expected_emits.iter().any(|expected| expected.depth == self.call_depth)
+        {
             return false;
         }
-        let Some(expected) = &mut self.expected_emit else { return false };
-        if expected.depth != self.call_depth {
-            return false;
+        if let Some(unmet) = self
+            .expected_emits
+            .iter_mut()
+            .find(|expected| !expected.found && !expected.is_forbidden())
+        {
+            unmet.failed = true;
+            return true;
         }
-        if expected.is_forbidden() {
-            self.expected_emit = None;
-            return false;
+        self.expected_emits.clear();
+        false
+    }
+
+    /// Returns whether a call ended with a `vm.expectEmit` expectation unmet.
+    pub(crate) fn expected_emit_failed(&self) -> bool {
+        self.expected_emits.iter().any(|expected| expected.failed)
+    }
+
+    /// Returns the index of the expectation that Forge's `observe_log` fills or checks with the
+    /// next log, or `None` when the log changes no expectation.
+    pub(crate) fn expected_emit_to_observe(&self) -> Option<usize> {
+        let emits = &self.expected_emits;
+        if emits.iter().any(|expected| expected.template.is_none()) {
+            // Fill the newest expectation that is not found yet.
+            let found = emits.iter().position(|expected| expected.found).unwrap_or(emits.len());
+            return Some(found.saturating_sub(1));
         }
-        expected.failed = true;
-        true
+        emits.iter().position(|expected| !expected.found && !expected.is_forbidden())
     }
 
     pub(crate) fn expectations_satisfied(&self) -> bool {
         self.expected_revert.is_none()
-            && self.expected_emit.as_ref().is_none_or(ExpectedEmit::is_forbidden)
+            && self.expected_emits.iter().all(|expected| expected.found || expected.is_forbidden())
             && self.expected_calls.iter().all(ExpectedCall::is_satisfied)
             && self.expected_creates.is_empty()
     }
@@ -2265,10 +2320,15 @@ pub(crate) fn register_expected_call(
     cx: &mut SymCx,
     expected: ExpectedCall,
 ) -> Result<(), &'static str> {
-    if let Some(existing) = expected_calls
-        .iter_mut()
-        .find(|call| call.callee == expected.callee && call.data.same_bytes(cx, &expected.data))
-    {
+    if let Some(existing) = expected_calls.iter_mut().find(|call| {
+        let same_filters = call.value == expected.value
+            && call.gas == expected.gas
+            && call.min_gas == expected.min_gas;
+        // An explicit count conflicts even when the filters differ.
+        call.callee == expected.callee
+            && (call.exact || expected.exact || same_filters)
+            && call.data.same_bytes(cx, &expected.data)
+    }) {
         if expected.exact {
             return Err("counted expected calls can only bet set once");
         }
@@ -2375,10 +2435,6 @@ impl FunctionMock {
         self.callee == *callee && self.data.same_bytes(cx, data)
     }
 
-    pub(crate) const fn set_target(&mut self, target: Address) {
-        self.target = target;
-    }
-
     pub(crate) fn calldata_len(&self) -> usize {
         self.data.len()
     }
@@ -2419,7 +2475,11 @@ impl FunctionMock {
 pub(crate) struct ExpectedEmit {
     checks: ExpectedEmitChecks,
     emitter: Option<SymExpr>,
-    remaining: u64,
+    count: u64,
+    /// Number of logs that matched the template so far.
+    matched: u64,
+    /// Whether `count` logs matched, after which the expectation moves to the back.
+    found: bool,
     template: Option<SymbolicLog>,
     /// Set by `vm.expectEmitAnonymous`, which lets a log without topics fill the template.
     anonymous: bool,
@@ -2433,24 +2493,31 @@ impl ExpectedEmit {
     pub(crate) const fn new(
         checks: ExpectedEmitChecks,
         emitter: Option<SymExpr>,
-        remaining: u64,
+        count: u64,
         anonymous: bool,
         depth: usize,
     ) -> Self {
-        Self { checks, emitter, remaining, template: None, anonymous, depth, failed: false }
+        Self {
+            checks,
+            emitter,
+            count,
+            matched: 0,
+            found: false,
+            template: None,
+            anonymous,
+            depth,
+            failed: false,
+        }
     }
 
-    /// Returns whether a call ended with this expectation unmet.
-    pub(crate) const fn failed(&self) -> bool {
-        self.failed
+    /// Returns whether `count` logs matched this expectation.
+    pub(crate) const fn found(&self) -> bool {
+        self.found
     }
 
     /// Returns whether this expectation forbids logs matching its template (`count = 0`).
-    ///
-    /// A `count >= 1` expectation is dropped once consumed, so a stored expectation with nothing
-    /// remaining is a `count = 0` expectation, which is met while no log matches it.
     pub(crate) const fn is_forbidden(&self) -> bool {
-        self.remaining == 0
+        self.count == 0
     }
 
     /// Returns whether this expectation was declared by `vm.expectEmitAnonymous`.
@@ -2466,10 +2533,13 @@ impl ExpectedEmit {
         self.template = Some(log);
     }
 
-    /// Consumes one matching log and returns whether the expectation is met.
+    /// Counts one matching log and returns whether the expectation is now found. A found
+    /// expectation is met, so a call that failed it earlier no longer marks it failed.
     pub(crate) const fn consume_one(&mut self) -> bool {
-        self.remaining = self.remaining.saturating_sub(1);
-        self.remaining == 0
+        self.matched += 1;
+        self.found = self.matched >= self.count;
+        self.failed &= !self.found;
+        self.found
     }
 
     pub(crate) fn match_condition(
@@ -3283,6 +3353,104 @@ impl SymbolicWorld {
             .collect()
     }
 
+    /// Returns each other account the run created or gave code, a nonce, or a balance, or a
+    /// CREATE2 in setup created, other than `address`, with the condition under which the address
+    /// word `expr`, the low 160 bits of a Keccak hash or a constant, names it: one at the low 160
+    /// bits of a hash, or one at a concrete address whose hash preimage the run recorded.
+    pub(crate) fn hashed_address_collisions(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        expr: &SymExpr,
+        address: Address,
+    ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
+        // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too.
+        let mut candidates = self
+            .created_accounts
+            .iter()
+            .chain(&self.written_code)
+            .chain(self.nonces.keys())
+            .chain(self.balances.keys())
+            .copied()
+            .collect::<Vec<_>>();
+        // Only a symbolic address may equal a concrete address setup created.
+        if expr.as_const().is_none() {
+            candidates
+                .extend(executor.setup_create2_deployments().iter().map(|(address, ..)| *address));
+        }
+        candidates.sort();
+        candidates.dedup();
+        // An address word that hashes no preimage, as for a CREATE2 with a symbolic init code
+        // size, may name any address, so a collision with it can be neither ruled out nor built.
+        let opaque = |word: &SymExpr| word.address_keccak().is_none() && word.as_const().is_none();
+        const UNHASHED_COLLISION: SymbolicError = SymbolicError::Unsupported(
+            "CREATE2 address that may equal an account's address without a hashed preimage",
+        );
+        let mut conditions = Vec::new();
+        for account in candidates {
+            let funded = self
+                .balances
+                .get(&account)
+                .is_some_and(|balance| balance.as_const() != Some(U256::ZERO));
+            if account == address || !(funded || self.has_code_or_nonce(cx, executor, account)?) {
+                continue;
+            }
+            let word = self.symbolic_word_for_address(account);
+            // An account that was empty before the run and that the run did not create got its
+            // state at an address the test chose, which may be the very address a hash names
+            // without the run recording its preimage.
+            // Asked only when needed, since it may load the account from the backend.
+            let unaliased = word.is_none();
+            let chosen = || -> Result<bool, SymbolicError> {
+                Ok(unaliased
+                    && !self.created_accounts.contains(&account)
+                    && executor
+                        .backend
+                        .basic(account)
+                        .map_err(|err| SymbolicError::Backend(err.to_string()))?
+                        .is_none_or(|info| info.is_empty()))
+            };
+            let other = if opaque(expr) {
+                Some(word.as_ref().map_or(Some(address_word(account)), SymExpr::as_const))
+            } else if word.as_ref().is_some_and(opaque) {
+                Some(expr.as_const())
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                // A constant without a recorded preimage, such as a CREATE address, stays apart
+                // from a hashed address, as below.
+                if other.is_some_and(|value| cx.concrete_keccak_with_address(value).is_none())
+                    && !chosen()?
+                {
+                    continue;
+                }
+                return Err(UNHASHED_COLLISION);
+            }
+            let word = match word {
+                Some(word) => word,
+                // Two constants are equal only as the same account, which is not a candidate.
+                None if expr.as_const().is_some() => continue,
+                None => SymExpr::constant(cx, address_word(account)),
+            };
+            let condition = SymBoolExpr::eq(cx, expr.clone(), word.clone());
+            // Only the original address equality means the preimage was unavailable. Comparing
+            // known preimages can itself yield a hash comparison inside a constructor argument.
+            let unresolved = matches!(
+                condition.kind(),
+                SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)
+                    if (left == expr && right == &word) || (left == &word && right == expr)
+            );
+            if unresolved && chosen()? {
+                return Err(UNHASHED_COLLISION);
+            }
+            if !unresolved && condition.as_const() != Some(false) {
+                conditions.push((condition, account));
+            }
+        }
+        Ok(conditions)
+    }
+
     /// Returns whether the guarded cheatcode writes through the aliased word `expr` wrote
     /// `address` from the first write on.
     pub(crate) fn is_guarded_against(&self, expr: &SymExpr, address: Address) -> bool {
@@ -3459,10 +3627,33 @@ impl SymbolicWorld {
         }
     }
 
-    pub(crate) fn symbolic_word_for_address(&self, address: Address) -> Option<SymExpr> {
+    /// Returns the address word that `address` is the placeholder account of, as for a contract
+    /// created at a symbolic address.
+    pub(crate) fn placeholder_word(&self, address: Address) -> Option<SymExpr> {
+        self.symbolic_address_aliases.iter().find_map(|(word, slot)| {
+            (*slot == address && word.representative_symbolic_address() == address)
+                .then(|| word.clone())
+        })
+    }
+
+    /// Returns every address word aliased to the account at `address`.
+    pub(crate) fn words_aliased_to(&self, address: Address) -> Vec<SymExpr> {
         self.symbolic_address_aliases
             .iter()
-            .find_map(|(word, slot)| (*slot == address).then(|| word.clone()))
+            .filter(|(_, slot)| **slot == address)
+            .map(|(word, _)| word.clone())
+            .collect()
+    }
+
+    /// Returns the address word the account at `address` stands for. The word of a CREATE2 that
+    /// collided with an account names it too, but the account stands for its own word.
+    pub(crate) fn symbolic_word_for_address(&self, address: Address) -> Option<SymExpr> {
+        self.symbolic_address_aliases.iter().find_map(|(word, slot)| {
+            (*slot == address
+                && (word.address_keccak().is_none()
+                    || word.representative_symbolic_address() == address))
+                .then(|| word.clone())
+        })
     }
 
     /// Returns the condition under which `expr` denotes the account at `address`. A

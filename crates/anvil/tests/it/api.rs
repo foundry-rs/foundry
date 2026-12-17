@@ -27,7 +27,7 @@ use alloy_rpc_types::{
         GethDebugBuiltInTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions,
     },
 };
-use alloy_rpc_types_eth::{Bundle, EthCallResponse};
+use alloy_rpc_types_eth::{Bundle, EthCallResponse, StateContext, TransactionIndex};
 use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse};
 use alloy_serde::WithOtherFields;
 use alloy_sol_types::SolCall;
@@ -801,6 +801,72 @@ async fn can_call_many() {
     let output = response[0][1].clone().ensure_ok().unwrap();
     let value = SimpleStorage::getValueCall::abi_decode_returns(&output).unwrap();
     assert_eq!(value, "updated");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn call_many_at_transaction_index() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let wallet = handle.dev_wallets().next().unwrap();
+    let provider = http_provider_with_signer(&handle.http_endpoint(), wallet.into());
+
+    let storage = SimpleStorage::deploy(&provider, "initial".to_string()).await.unwrap();
+
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let first = storage.setValue("first".to_string()).send().await.unwrap();
+    let second = storage.setValue("second".to_string()).send().await.unwrap();
+    api.mine_one().await.unwrap();
+    let block = first.get_receipt().await.unwrap().block_number.unwrap();
+    assert_eq!(second.get_receipt().await.unwrap().block_number, Some(block));
+
+    let get_value = WithOtherFields::new(
+        TransactionRequest::default()
+            .with_to(*storage.address())
+            .with_input(storage.getValue().calldata().clone()),
+    );
+    // An index past the last transaction is the state of the whole block.
+    for (index, expected) in ["initial", "first", "second", "second"].into_iter().enumerate() {
+        let response: Vec<Vec<EthCallResponse>> = provider
+            .client()
+            .request(
+                "eth_callMany",
+                (
+                    vec![Bundle { transactions: vec![get_value.clone()], block_override: None }],
+                    StateContext {
+                        block_number: Some(block.into()),
+                        transaction_index: Some(TransactionIndex::Index(index)),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let output = response[0][0].clone().ensure_ok().unwrap();
+        assert_eq!(SimpleStorage::getValueCall::abi_decode_returns(&output).unwrap(), expected);
+    }
+
+    // Calls at a transaction index keep the chain ID the block executed with, also at an index
+    // that covers the whole block.
+    api.anvil_set_chain_id(999).await.unwrap();
+    // CHAINID PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
+    let chain_id =
+        WithOtherFields::new(TransactionRequest::default().with_input(bytes!("0x465f5260205ff3")));
+    for index in [1, 2] {
+        let response: Vec<Vec<EthCallResponse>> = provider
+            .client()
+            .request(
+                "eth_callMany",
+                (
+                    vec![Bundle { transactions: vec![chain_id.clone()], block_override: None }],
+                    StateContext {
+                        block_number: Some(block.into()),
+                        transaction_index: Some(TransactionIndex::Index(index)),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let output = response[0][0].clone().ensure_ok().unwrap();
+        assert_eq!(U256::from_be_slice(&output), U256::from(CHAIN_ID));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

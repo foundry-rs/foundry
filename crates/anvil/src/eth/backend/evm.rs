@@ -107,6 +107,8 @@ pub struct ResultExt {
     /// Whether console logs were on when
     /// [`AnvilBlockExecutor`](super::executor::AnvilBlockExecutor) mined the transaction.
     pub console_log: bool,
+    /// The L1 data fee an OP-stack transaction paid. `None` on networks without one.
+    pub l1_fee: Option<U256>,
 }
 
 /// Network-neutral transaction result.
@@ -566,6 +568,9 @@ pub fn version<N: AnvilEvmNetwork>(
     if let Some(limit) = cfg.limit_contract_initcode_size {
         version.max_initcode_size = limit;
     }
+    if let Some(limit) = cfg.max_blobs_per_tx {
+        version.max_blobs_per_tx = limit;
+    }
     version
 }
 
@@ -729,6 +734,7 @@ pub fn exec_result<N: AnvilEvmNetwork>(result: TxResult<TypesFor<N>>) -> ExecRes
         charged_gas: N::charged_gas(&result),
         recover_overrides: BTreeMap::new(),
         console_log: false,
+        l1_fee: result.ext.l1_fee(),
     };
     result.with_ext(ext)
 }

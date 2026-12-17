@@ -86,8 +86,8 @@ use alloy_network::{
     UnknownTypedTransaction,
 };
 use alloy_primitives::{
-    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256, address, hex,
-    keccak256,
+    Address, B256, Bloom, Bytes, FixedBytes, KECCAK256_EMPTY, Signature, TxKind, U64, U256,
+    address, hex, keccak256,
     map::{AddressMap, B256Set, HashMap, HashSet},
 };
 use alloy_rlp::{Decodable, Encodable};
@@ -204,7 +204,8 @@ use tempo_primitives::{
     transaction::{
         ConfigurableAccountConfig, ConfigurableAccountQuorumError, ConfigurableAccountSignature,
         ConfigurableAccountWeightAccumulator, KeychainSignature, MAX_WEBAUTHN_SIGNATURE_LENGTH,
-        PrimitiveSignature, TEMPO_GAS_PRICE_SCALING_FACTOR, calc_gas_balance_spending,
+        MlDsa65Signature, PrimitiveSignature, SlhDsa128sSignature, TEMPO_GAS_PRICE_SCALING_FACTOR,
+        calc_gas_balance_spending,
         tt_signature::{P256SignatureWithPreHash, WebAuthnSignature},
     },
 };
@@ -220,7 +221,7 @@ use evm2_inspectors::tracing::{TransactionContext, js::JsInspector};
 #[cfg(any(feature = "base", feature = "optimism"))]
 use foundry_primitives::get_deposit_tx_parts;
 #[cfg(any(feature = "base", feature = "optimism"))]
-use op_alloy_consensus::DEPOSIT_TX_TYPE_ID;
+use op_alloy_consensus::{DEPOSIT_TX_TYPE_ID, L2_TO_L1_MESSAGE_PASSER_ADDRESS};
 
 #[cfg(feature = "base")]
 use crate::eth::backend::evm::BaseEvmNetwork;
@@ -886,6 +887,19 @@ const DEFAULT_BASE_L1_BASE_FEE: u64 = 1_000_000_000;
 #[cfg(feature = "base")]
 const DEFAULT_BASE_L1_FEE_SCALAR: u32 = 1_000_000;
 
+/// Returns whether OP Stack Isthmus is active at `hardfork`, which makes a header's
+/// `withdrawalsRoot` the storage root of the `L2ToL1MessagePasser` predeploy.
+#[cfg(any(feature = "optimism", feature = "base"))]
+fn is_isthmus(hardfork: FoundryHardfork) -> bool {
+    match hardfork {
+        #[cfg(feature = "optimism")]
+        FoundryHardfork::Optimism(hardfork) => hardfork >= OpHardfork::Isthmus,
+        #[cfg(feature = "base")]
+        FoundryHardfork::Base(upgrade) => upgrade >= BaseUpgrade::Isthmus,
+        _ => false,
+    }
+}
+
 fn tempo_nonce(
     state: &dyn DatabaseRef,
     caller: Address,
@@ -924,6 +938,8 @@ fn mock_tempo_signature(
         SignatureType::Secp256k1 => PrimitiveSignatureType::Secp256k1,
         SignatureType::P256 => PrimitiveSignatureType::P256,
         SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
+        SignatureType::SlhDsa128s => PrimitiveSignatureType::SlhDsa128,
+        SignatureType::MlDsa65 => PrimitiveSignatureType::MlDsa65,
     };
     let signature = mock_primitive_signature(key_type, key_data, MAX_MOCK_WEBAUTHN_DATA_LEN);
     Some(if key_id.is_some() {
@@ -967,6 +983,19 @@ fn mock_primitive_signature(
                 })
                 .unwrap_or(DEFAULT_SIZE);
             mock_webauthn_signature(size.min(max_webauthn_data_len))
+        }
+        // Every byte nonzero, so the estimate bounds the calldata gas of the fixed-size encoding.
+        PrimitiveSignatureType::SlhDsa128 => {
+            PrimitiveSignature::SlhDsa128s(Box::new(SlhDsa128sSignature {
+                public_key: B256::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
+        }
+        PrimitiveSignatureType::MlDsa65 => {
+            PrimitiveSignature::MlDsa65(Box::new(MlDsa65Signature {
+                public_key: FixedBytes::repeat_byte(0xff),
+                signature: FixedBytes::repeat_byte(0xff),
+            }))
         }
     }
 }
@@ -1399,11 +1428,9 @@ impl<N: Network> Backend<N> {
     ///
     /// Returns `true` if the account is already impersonated
     pub fn impersonate(&self, addr: Address) -> bool {
-        if self.cheats.impersonated_accounts().contains(&addr) {
-            return true;
-        }
-        // Ensure EIP-3607 is disabled
-        self.evm_env.write().cfg_env.disable_eip3607 = true;
+        // Publish the override and the account together with respect to environment updates.
+        let mut env = self.evm_env.write();
+        env.cfg_env.disable_eip3607 = true;
         self.cheats.impersonate(addr)
     }
 
@@ -1505,6 +1532,22 @@ impl<N: Network> Backend<N> {
         &self.evm_env
     }
 
+    /// Impersonation can change while a mined or replayed block is executing.
+    fn publish_block_env(&self, mut next: EvmEnv) {
+        next.block_env.difficulty = U256::ZERO;
+        let mut live = self.evm_env.write();
+        next.cfg_env.disable_eip3607 = live.cfg_env.disable_eip3607;
+        *live = next;
+    }
+
+    /// Resets restore the configured check unless an explicit impersonation is still active.
+    fn publish_reset_env(&self, mut next: EvmEnv, config: &NodeConfig) {
+        let mut live = self.evm_env.write();
+        next.cfg_env.disable_eip3607 =
+            !config.enable_eip3607 || self.cheats.has_explicit_impersonation();
+        *live = next;
+    }
+
     /// Returns the current best hash of the chain
     pub fn best_hash(&self) -> B256 {
         self.blockchain.storage.read().best_hash
@@ -1513,6 +1556,16 @@ impl<N: Network> Backend<N> {
     /// Returns the current best number of the chain
     pub fn best_number(&self) -> u64 {
         self.blockchain.storage.read().best_number
+    }
+
+    /// Reads the next RPC block number and its parent hash from the same head.
+    fn next_block_number_and_parent(&self) -> Result<(u64, B256), BlockchainError> {
+        let storage = self.blockchain.storage.read();
+        let number = storage
+            .best_number
+            .checked_add(1)
+            .ok_or_else(|| BlockchainError::Internal("block height overflow".into()))?;
+        Ok((number, storage.best_hash))
     }
 
     /// Returns the client coinbase address.
@@ -1736,12 +1789,22 @@ impl<N: Network> Backend<N> {
             hardfork,
             deposit_contract_address: self.ethereum_deposit_contract_address(),
             parent_beacon_block_root,
-            // Scroll's l2geth applies EIP-2935 but has no beacon chain: its headers carry no
-            // beacon root and it never calls the EIP-4788 contract.
-            eip4788: !matches!(
-                NamedChain::try_from(self.protocol_chain_id_at(evm_env)),
-                Ok(NamedChain::Scroll | NamedChain::ScrollSepolia)
-            ),
+            // Chains without a beacon chain never call the EIP-4788 contract, and their headers
+            // carry no beacon root: Scroll's l2geth (which still applies EIP-2935), Arbitrum and
+            // its Orbit chains, Polygon PoS, and Sonic.
+            eip4788: {
+                let chain_id = self.protocol_chain_id_at(evm_env);
+                !(is_arbitrum(chain_id)
+                    || matches!(
+                        NamedChain::try_from(chain_id),
+                        Ok(NamedChain::Scroll
+                            | NamedChain::ScrollSepolia
+                            | NamedChain::Polygon
+                            | NamedChain::PolygonAmoy
+                            | NamedChain::Sonic
+                            | NamedChain::SonicTestnet)
+                    ))
+            },
             execution_kind,
         })
     }
@@ -1918,6 +1981,11 @@ impl<N: Network> Backend<N> {
     }
 
     fn simulation_blob_params_at_timestamp(&self, timestamp: u64) -> BlobParams {
+        // A custom genesis blob schedule defines the local chain, even on a known chain ID. Outside
+        // forks, only that schedule sets the per-transaction blob limit.
+        if self.get_fork().is_none() && self.evm_env.read().cfg_env.max_blobs_per_tx.is_some() {
+            return self.blob_params();
+        }
         let configured_hardfork = self.hardfork();
         if let FoundryHardfork::Ethereum(
             configured
@@ -1940,7 +2008,7 @@ impl<N: Network> Backend<N> {
             };
             return get_blob_params_by_hardfork(hardfork.into());
         }
-        get_blob_params_by_hardfork(configured_hardfork)
+        self.blob_params()
     }
 
     #[cfg(feature = "optimism")]
@@ -1975,6 +2043,25 @@ impl<N: Network> Backend<N> {
         _decoded: Option<bool>,
     ) -> bool {
         false
+    }
+
+    /// Returns the `withdrawalsRoot` of a block executed on `db` once OP Stack Isthmus is active:
+    /// the storage root of the `L2ToL1MessagePasser` predeploy after the block.
+    ///
+    /// Returns `None` on a fork, where the local state only holds the slots used since the fork
+    /// and the header keeps the empty withdrawals root, like it keeps no state root.
+    #[cfg(any(feature = "optimism", feature = "base"))]
+    fn isthmus_withdrawals_root(&self, db: &dyn MaybeFullDatabase) -> Option<B256> {
+        if !is_isthmus(self.hardfork()) || self.is_fork() {
+            return None;
+        }
+        db.maybe_full_account(L2_TO_L1_MESSAGE_PASSER_ADDRESS)
+            .map(|account| storage_root(&account.storage))
+    }
+
+    #[cfg(not(any(feature = "optimism", feature = "base")))]
+    const fn isthmus_withdrawals_root(&self, _db: &dyn MaybeFullDatabase) -> Option<B256> {
+        None
     }
 
     /// Returns an error if EIP1559 is not active (pre Berlin)
@@ -3460,7 +3547,8 @@ impl<N: Network> Backend<N> {
             evm_env.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
         }
 
-        // Disable the nonce check.
+        // Calls can originate from contracts and need no matching nonce.
+        evm_env.cfg_env.disable_eip3607 = true;
         evm_env.cfg_env.disable_nonce_check = true;
 
         let gas_price = fee_details.call_gas_price(evm_env.block_env.basefee);
@@ -5005,13 +5093,22 @@ impl<N: Network> Backend<N> {
         node_config: Arc<AsyncRwLock<NodeConfig>>,
     ) -> Result<Self> {
         let last_fork_cache_source = fork.read().as_ref().and_then(ForkCacheSource::from_fork);
+        let (slots_in_an_epoch, precompile_factory, disable_pool_balance_checks, hardfork) = {
+            let cfg = node_config.read().await;
+            (
+                cfg.slots_in_an_epoch,
+                cfg.precompile_factory.clone(),
+                cfg.disable_pool_balance_checks,
+                cfg.get_hardfork(),
+            )
+        };
         // if this is a fork then adjust the blockchain storage
         let blockchain = if let Some(fork) = fork.read().as_ref() {
             trace!(target: "backend", "using forked blockchain at {}", fork.block_number());
             Blockchain::forked(fork.block_number(), fork.block_hash(), fork.total_difficulty())
         } else {
             let header = if let Some(genesis) = genesis.genesis_init.as_ref() {
-                genesis_json_header(genesis)
+                genesis_json_header(genesis, hardfork)
             } else {
                 genesis_header(
                     &env.read(),
@@ -5073,15 +5170,6 @@ impl<N: Network> Backend<N> {
         };
         let states = new_states();
 
-        let (slots_in_an_epoch, precompile_factory, disable_pool_balance_checks, hardfork) = {
-            let cfg = node_config.read().await;
-            (
-                cfg.slots_in_an_epoch,
-                cfg.precompile_factory.clone(),
-                cfg.disable_pool_balance_checks,
-                cfg.get_hardfork(),
-            )
-        };
         if networks.is_tempo() {
             let cfg = node_config.read().await;
             let source = fork.read().clone();
@@ -5115,7 +5203,7 @@ impl<N: Network> Backend<N> {
             StagedForkDbUser { db: Some(Arc::clone(&db)), cache_lease: startup_cache_lease };
         #[cfg(feature = "base")]
         let base_activation_admin = node_config.read().await.base_activation_admin;
-        let time = TimeManager::new(start_timestamp);
+        let time = TimeManager::with_clock(start_timestamp, node_config.read().await.clock.clone());
         time.set_allow_equal_timestamps(node_config.read().await.allow_equal_timestamps);
 
         let backend = Self {
@@ -5821,7 +5909,7 @@ impl<N: Network> Backend<N> {
         *node_config = staged_node_config;
         *db = staged_db;
         self.fees.replace_from(&fees);
-        *self.evm_env.write() = evm_env;
+        self.publish_reset_env(evm_env, &node_config);
         // Readers of a state read the fork while holding it, so no state outlives its fork.
         self.states.write().clear();
         *self.fork.write() = Some(fork);
@@ -5924,9 +6012,10 @@ impl<N: Network> Backend<N> {
 
         let mut staged_cfg = CfgEnv::default();
         staged_config.set_cfg_spec(&mut staged_cfg, local_hardfork);
+        staged_cfg.max_blobs_per_tx =
+            staged_config.genesis_blob_params().map(|params| params.max_blobs_per_tx as usize);
         staged_cfg.chain_id = local_chain_id;
         staged_cfg.limit_contract_code_size = staged_config.code_size_limit;
-        staged_cfg.disable_eip3607 = true;
         staged_cfg.disable_block_gas_limit = staged_config.disable_block_gas_limit;
         if let Some(memory_limit) = staged_config.memory_limit {
             staged_cfg.memory_limit = memory_limit;
@@ -6036,7 +6125,7 @@ impl<N: Network> Backend<N> {
         *live_config = node_config;
         *live_db = db;
         self.fees.replace_from(&fees);
-        *self.evm_env.write() = evm_env;
+        self.publish_reset_env(evm_env, &live_config);
         *self.hardfork.write() = hardfork;
         // Readers of a state read the fork while holding it, so no state outlives its fork.
         self.states.write().clear();
@@ -6584,14 +6673,12 @@ where
             evm_env.cfg_env.disable_base_fee = true;
         }
 
-        let best_number = self.blockchain.storage.read().best_number;
-        let block_number = best_number.saturating_add(1);
+        let (block_number, best_hash) = self.next_block_number_and_parent()?;
         evm_env.block_env.number = evm_env.block_env.number.saturating_add(U256::ONE);
         evm_env.block_env.basefee = current_base_fee;
         evm_env.block_env.blob_excess_gas_and_price = current_excess_blob_gas_and_price;
         evm_env.block_env.timestamp = U256::from(timestamp);
 
-        let best_hash = self.blockchain.storage.read().best_hash;
         let mut prevrandao_input = [0u8; 40];
         prevrandao_input[..32].copy_from_slice(best_hash.as_slice());
         prevrandao_input[32..].copy_from_slice(&block_number.to_le_bytes());
@@ -6616,7 +6703,6 @@ where
             source_chain_id,
             self.networks,
         );
-        replay_env.block_env.difficulty = source_block.header().difficulty();
         replay_env.block_env.blob_excess_gas_and_price = blob_excess_gas_and_price;
         let arbitrum_rpc_block_number = arbitrum_block_numbers.map(|(rpc, evm)| {
             replay_env.block_env.number = evm;
@@ -6776,8 +6862,7 @@ where
             self.finalize_monad_fork_replay(replay, &mut evm_env);
         }
 
-        evm_env.block_env.difficulty = U256::ZERO;
-        *self.evm_env.write() = evm_env;
+        self.publish_block_env(evm_env);
         self.fork_replayed_blocks
             .lock()
             .insert(block_hash, ForkReplayedBlock { local_gas_limit, hardfork: Some(hardfork) });
@@ -7026,10 +7111,7 @@ where
                 evm_env.cfg_env.disable_base_fee = true;
             }
 
-            let (block_number, best_hash) = {
-                let storage = self.blockchain.storage.read();
-                (storage.best_number.saturating_add(1), storage.best_hash)
-            };
+            let (block_number, best_hash) = self.next_block_number_and_parent()?;
             let tempo_parent_timestamp_millis =
                 self.is_tempo().then(|| self.tempo_timestamp_millis(best_hash));
 
@@ -7244,7 +7326,12 @@ where
                 );
                 match &mut block_info.block.header {
                     FoundryHeader::Tempo(header) => header.inner.state_root = state_root,
-                    FoundryHeader::Ethereum(header) => header.state_root = state_root,
+                    FoundryHeader::Ethereum(header) => {
+                        header.state_root = state_root;
+                        if let Some(root) = self.isthmus_withdrawals_root(&**db) {
+                            header.withdrawals_root = Some(root);
+                        }
+                    }
                 }
 
                 // Update the new blockhash in the db itself.
@@ -7406,8 +7493,7 @@ where
             // mined state. The database is always the outer lock, and no path holds a storage,
             // environment, or fee guard while waiting for it, so these acquisitions cannot form a
             // lock cycle.
-            evm_env.block_env.difficulty = U256::ZERO;
-            *self.evm_env.write() = evm_env;
+            self.publish_block_env(evm_env);
             self.fees.set_next_block_fees(next_block_base_fee, next_block_blob_fees);
             let finalization =
                 storage.tempo.as_ref().map_or(Ok(None), TempoChain::pending_finalization);
@@ -7504,8 +7590,11 @@ where
         self.with_pending_execution(
             pool_transactions,
             BlockExecutionKind::Complete,
-            |state, header, pool, receipts| {
+            |state, mut header, pool, receipts| {
                 let root = state.maybe_state_root().unwrap_or_default();
+                if let Some(root) = self.isthmus_withdrawals_root(&state) {
+                    header.withdrawals_root = Some(root);
+                }
                 let mut block =
                     self.finish_block_info(header, root, receipts, pool.txs, pool.tx_info);
                 // Report the millisecond timestamp the next mined block will use.
@@ -7537,12 +7626,9 @@ where
         ) -> T,
     {
         let db = self.db.read().await;
+        let (block_number, parent_hash) = self.next_block_number_and_parent()?;
         let evm_env = self.next_evm_env(&**db)?;
-
         let mut cache_db = CacheDB::new(&**db);
-
-        let parent_hash = self.blockchain.storage.read().best_hash;
-        let block_number = self.best_number().saturating_add(1);
 
         #[cfg(feature = "base")]
         let (pool_transactions, system_transaction_count) = {
@@ -8242,6 +8328,89 @@ where
         }
 
         Err(BlockchainError::BlockOutOfRange(self.best_number(), block_number))
+    }
+
+    /// Executes a closure with the state and network context of a block after its first
+    /// `transaction_index` transactions, or after the whole block for `None` and for an index
+    /// that covers all of its transactions.
+    ///
+    /// A transaction prefix is replayed on the parent state and runs in the block's environment,
+    /// before the block's post-execution transitions. It needs a mined block stored locally. With
+    /// any index, the closure also receives the environment and hardfork the block executed with.
+    async fn with_database_at_transaction_and_context<F, T>(
+        &self,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        transaction_index: Option<usize>,
+        f: F,
+    ) -> Result<T, BlockchainError>
+    where
+        F: FnOnce(
+            &dyn DatabaseRef,
+            BlockEnv,
+            Option<MonadReplayContext>,
+            Option<(EvmEnv, FoundryHardfork)>,
+        ) -> Result<T, BlockchainError>,
+    {
+        let Some(index) = transaction_index else {
+            return self
+                .with_database_at_and_context(block_request, |state, block_env, context| {
+                    f(&*state, block_env, context, None)
+                })
+                .await;
+        };
+        let number = match block_request {
+            Some(BlockRequest::Pending(_)) => {
+                return Err(BlockchainError::RpcError(RpcError::invalid_params(
+                    "transactionIndex is not supported for the pending block".to_string(),
+                )));
+            }
+            Some(BlockRequest::Number(number)) => number,
+            None => self.best_number(),
+        };
+        let block = self.get_block(number).ok_or(BlockchainError::BlockNotFound)?;
+        let mined = self.mined_block_transactions(&block)?;
+        if index >= block.body.transactions.len() {
+            let (evm_env, hardfork) = self.tx_replay_evm_env(&block, &mined);
+            return self
+                .with_database_at_and_context(
+                    Some(BlockRequest::Number(number)),
+                    |state, _, context| {
+                        f(&*state, evm_env.block_env.clone(), context, Some((evm_env, hardfork)))
+                    },
+                )
+                .await;
+        }
+
+        let context = self.active_monad_context_before_mined_transaction(
+            block.header.parent_hash,
+            &block.body.transactions,
+            mined.iter().map(|tx| &tx.info),
+            index,
+        )?;
+        let replay = |parent_state: &StateDb| -> Result<T, BlockchainError> {
+            let (mut cache_db, evm_env, hardfork) =
+                self.prepare_block_replay_with_db(&block, &mined, parent_state)?;
+            self.replay_mined_transaction_prefix(
+                &mut cache_db,
+                &evm_env,
+                hardfork,
+                &block,
+                &mined,
+                index,
+            )?;
+            f(&cache_db, evm_env.block_env.clone(), context, Some((evm_env, hardfork)))
+        };
+
+        let read_guard = self.states.upgradable_read();
+        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
+            replay(state)
+        } else {
+            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
+            let state = write_guard
+                .get_on_disk_state(&block.header.parent_hash)
+                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
+            replay(state)
+        }
     }
 
     pub async fn storage_at(
@@ -9428,6 +9597,9 @@ where
                 .other
                 .insert("feeCurrency".into(), serde_json::to_value(tx.tx().fee_currency).unwrap());
         }
+        if let Some(l1_fee) = info.l1_fee {
+            inner.0.other.insert("l1Fee".into(), serde_json::to_value(l1_fee).unwrap());
+        }
         if self.is_tempo() {
             let fee_payer = match transaction.as_ref() {
                 FoundryTxEnvelope::Tempo(tx) => match tx.tx().recover_fee_payer(info.from) {
@@ -10058,10 +10230,14 @@ impl Backend<FoundryNetwork> {
     }
 
     /// Executes bundles of call requests and returns each call output.
+    ///
+    /// With a `transaction_index` the calls run on the state before that transaction of the
+    /// block.
     pub async fn call_many(
         &self,
         bundles: Vec<Bundle<WithOtherFields<TransactionRequest>>>,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        transaction_index: Option<usize>,
         state_override: Option<alloy_rpc_types::state::StateOverride>,
     ) -> Result<Vec<Vec<EthCallResponse>>, BlockchainError> {
         if bundles.is_empty() {
@@ -10076,10 +10252,16 @@ impl Backend<FoundryNetwork> {
             .map(|request| request.from)
             .collect::<Vec<_>>();
         self.prefetch_impersonated_configurable_accounts(senders).await;
-        self.with_database_at_and_context(
+        self.with_database_at_transaction_and_context(
             block_request,
-            |state, mut block_env, mut monad_context| {
-                let mut cache_db = CacheDB::new(&*state);
+            transaction_index,
+            |state, mut block_env, mut monad_context, historical_execution| {
+                let base_evm_env = historical_execution.as_ref().map(|(evm_env, _)| evm_env);
+                let hardfork = historical_execution
+                    .as_ref()
+                    .map(|(_, hardfork)| *hardfork)
+                    .unwrap_or_else(|| self.hardfork());
+                let mut cache_db = CacheDB::new(state);
                 if let Some(state_override) = state_override {
                     apply_state_overrides(state_override, &mut cache_db)?;
                 }
@@ -10101,17 +10283,26 @@ impl Backend<FoundryNetwork> {
                         )?
                         .or_zero_fees();
                         let PreparedCall { evm_env, mut tx, simulated_tempo_tx, .. } = self
-                            .prepare_call_env(&cache_db, request, fee_details, block_env.clone())?;
+                            .prepare_call_env_from_base(
+                                &cache_db,
+                                request,
+                                fee_details,
+                                block_env.clone(),
+                                base_evm_env,
+                            )?;
                         apply_tempo_envelope_identity(&mut tx, simulated_tempo_tx.as_ref());
 
                         let mut inspector = self.build_inspector();
-                        let Executed { result, state } = self.transact_call_with_inspector_ref(
-                            &cache_db,
-                            &evm_env,
-                            &mut inspector,
-                            &tx,
-                            monad_context.as_mut().map(next_monad_context),
-                        )?;
+                        let Executed { result, state } = self
+                            .transact_call_with_inspector_ref_at_hardfork(
+                                &cache_db,
+                                &evm_env,
+                                &mut inspector,
+                                &tx,
+                                monad_context.as_mut().map(next_monad_context),
+                                hardfork,
+                                &PrecompileOverrides::default(),
+                            )?;
 
                         let output = result.output.clone();
                         let response = if result.status {
@@ -11430,9 +11621,19 @@ where
         tx: &PendingTransaction<FoundryTxEnvelope>,
     ) -> Result<(), BlockchainError> {
         let address = *tx.sender();
-        let account = self.get_account(address).await?;
         #[cfg_attr(not(feature = "base"), allow(unused_mut))]
-        let mut evm_env = self.next_evm_env(&**self.db.read().await)?;
+        let (account, mut evm_env) = {
+            let db = self.db.read().await;
+            let env = self.next_evm_env(&**db)?;
+            let mut account = db.basic_ref(address)?.unwrap_or_default();
+            if !env.cfg_env.disable_eip3607
+                && !account.is_empty_code_hash()
+                && account.code.is_none()
+            {
+                account.code = Some(db.code_by_hash_ref(account.code_hash)?);
+            }
+            (account, env)
+        };
         #[cfg(feature = "base")]
         if tx.transaction.as_ref().is_eip8130() {
             evm_env.block_env.timestamp = U256::from(self.eip8130_pool_timestamp());
@@ -11629,7 +11830,7 @@ where
                 .map_err(|error| InvalidTransactionError::Eip8130(error.to_string()))?;
         }
 
-        // Nonce validation — skip for deposits (L1→L2), EIP-8130, and Tempo.
+        // Deposits, EIP-8130 and Tempo AA have their own sender and nonce rules.
         #[cfg(any(feature = "base", feature = "optimism"))]
         let is_deposit_tx = pending.transaction.as_ref().is_deposit();
         #[cfg(not(any(feature = "base", feature = "optimism")))]
@@ -11639,8 +11840,18 @@ where
         #[cfg(not(feature = "base"))]
         let is_eip8130_tx = false;
         let is_tempo_tx = pending.transaction.as_ref().is_tempo();
+        let check_sender = !is_deposit_tx && !is_eip8130_tx && !is_tempo_tx;
+        if check_sender
+            && !evm_env.cfg_env.disable_eip3607
+            && let Some(code) = &account.code
+            && !code.is_empty()
+            && !code.is_eip7702()
+        {
+            return Err(InvalidTransactionError::SenderNoEOA);
+        }
+
         let nonce = tx.nonce();
-        if nonce < account.nonce && !is_deposit_tx && !is_eip8130_tx && !is_tempo_tx {
+        if check_sender && nonce < account.nonce {
             debug!(target: "backend", "[{:?}] nonce too low", tx.hash());
             return Err(InvalidTransactionError::NonceTooLow);
         }
@@ -11664,7 +11875,9 @@ where
             }
 
             // Ensure the tx does not exceed the max blobs per transaction.
-            let max_blobs_per_tx = self.blob_params().max_blobs_per_tx as usize;
+            // Execution can cap it lower than the blob schedule, for example from Osaka on.
+            let max_blobs_per_tx = (self.blob_params().max_blobs_per_tx as usize)
+                .min(evm_env.cfg_env.blobs_per_tx_limit());
             if blob_count > max_blobs_per_tx {
                 return Err(InvalidTransactionError::TooManyBlobs(blob_count, max_blobs_per_tx));
             }
@@ -12316,7 +12529,7 @@ fn genesis_header(
 }
 
 /// Creates an Ethereum header from a `genesis.json` configuration.
-fn genesis_json_header(genesis: &Genesis) -> Header {
+fn genesis_json_header(genesis: &Genesis, hardfork: FoundryHardfork) -> Header {
     let number = genesis.number.unwrap_or_default();
     let timestamp = genesis.timestamp;
     let is_london = genesis.config.is_london_active_at_block(number);
@@ -12342,7 +12555,9 @@ fn genesis_json_header(genesis: &Genesis) -> Header {
                 .map(|fee| fee as u64)
                 .unwrap_or(crate::eth::fees::INITIAL_BASE_FEE)
         }),
-        withdrawals_root: is_shanghai.then_some(EMPTY_WITHDRAWALS),
+        withdrawals_root: is_shanghai.then(|| {
+            isthmus_genesis_withdrawals_root(genesis, hardfork).unwrap_or(EMPTY_WITHDRAWALS)
+        }),
         parent_beacon_block_root: is_cancun.then_some(B256::ZERO),
         blob_gas_used: is_cancun.then_some(genesis.blob_gas_used.unwrap_or_default()),
         excess_blob_gas: is_cancun.then_some(genesis.excess_blob_gas.unwrap_or_default()),
@@ -12351,6 +12566,26 @@ fn genesis_json_header(genesis: &Genesis) -> Header {
         slot_number: is_amsterdam.then_some(genesis.slot_number.unwrap_or_default()),
         ..Default::default()
     }
+}
+
+/// Returns the genesis `withdrawalsRoot` once OP Stack Isthmus is active: the storage root of the
+/// `L2ToL1MessagePasser` predeploy in the `genesis.json` alloc.
+#[cfg(any(feature = "optimism", feature = "base"))]
+fn isthmus_genesis_withdrawals_root(genesis: &Genesis, hardfork: FoundryHardfork) -> Option<B256> {
+    is_isthmus(hardfork).then(|| {
+        genesis
+            .alloc
+            .get(&L2_TO_L1_MESSAGE_PASSER_ADDRESS)
+            .map_or(EMPTY_ROOT_HASH, |account| TrieAccount::from(account.clone()).storage_root)
+    })
+}
+
+#[cfg(not(any(feature = "optimism", feature = "base")))]
+const fn isthmus_genesis_withdrawals_root(
+    _genesis: &Genesis,
+    _hardfork: FoundryHardfork,
+) -> Option<B256> {
+    None
 }
 
 /// Wraps an Ethereum-shaped header in the consensus header of the network: a Tempo header when
@@ -12455,8 +12690,11 @@ mod tests {
     use alloy_network::{AnyHeader, AnyRpcBlock, AnyRpcHeader, TransactionBuilder};
     use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
     use alloy_provider::Provider;
-    use alloy_rpc_types::{Block, BlockTransactions, TransactionRequest, state::EvmOverrides};
+    use alloy_rpc_types::{
+        Block, BlockId, BlockTransactions, TransactionRequest, anvil::Forking, state::EvmOverrides,
+    };
     use alloy_serde::WithOtherFields;
+    use evm2::bytecode::Bytecode;
     use foundry_config::NamedChain;
     use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
     use foundry_evm_networks::arbitrum;
@@ -12521,6 +12759,38 @@ mod tests {
             !api.backend
                 .is_optimism_jovian_at_header(&Header { timestamp, ..Default::default() }, None)
         );
+    }
+
+    #[tokio::test]
+    async fn reject_block_height_overflow() {
+        let config = NodeConfig::test().with_genesis_block_number(Some(u64::MAX - 1));
+        let (api, _handle) = spawn(config).await;
+        let backend = &api.backend;
+        let pending = backend.pending_block(Vec::new()).await.unwrap();
+        assert_eq!(pending.block.header.number, u64::MAX);
+        let mined = backend.mine_block(Vec::new()).await.unwrap();
+        assert_eq!(mined.block_number, u64::MAX);
+        let hash = backend.best_hash();
+
+        assert!(matches!(
+            backend.pending_block(Vec::new()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert!(matches!(
+            backend.mine_block(Vec::new()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        let request = WithOtherFields::new(TransactionRequest::default().to(Address::ZERO));
+        assert!(matches!(
+            api.estimate_gas(request.clone(), None, EvmOverrides::default()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert!(matches!(
+            api.call(request, Some(BlockId::pending()), EvmOverrides::default()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert_eq!(backend.best_number(), u64::MAX);
+        assert_eq!(backend.best_hash(), hash);
     }
 
     #[tokio::test]
@@ -12602,6 +12872,114 @@ mod tests {
             source_fork_block_number: None,
             source_fork_block_hash: None,
         }
+    }
+
+    #[tokio::test]
+    async fn eip3607_is_opt_in_until_impersonation() {
+        for enabled in [false, true] {
+            let (api, _handle) = spawn(NodeConfig::test().with_eip3607(enabled)).await;
+            let env = api.backend.evm_env();
+            assert_eq!(env.read().cfg_env.disable_eip3607, !enabled);
+            let sender = Address::random();
+            assert!(!api.backend.impersonate(sender));
+            assert!(env.read().cfg_env.disable_eip3607);
+
+            api.anvil_reset(None).await.unwrap();
+            assert!(env.read().cfg_env.disable_eip3607);
+            assert!(api.backend.impersonate(sender));
+
+            api.backend.stop_impersonating(sender);
+            api.backend.auto_impersonate_account(true);
+            api.anvil_reset(None).await.unwrap();
+            assert_eq!(env.read().cfg_env.disable_eip3607, !enabled);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eip3607_impersonation_during_mining() {
+        let config = NodeConfig::test().with_eip3607(true).with_no_mining(true);
+        let (api, _handle) = spawn(config).await;
+        let sender = Address::random();
+        api.anvil_set_code(sender, vec![0x00].into()).await.unwrap();
+        api.anvil_set_balance(sender, U256::from(u64::MAX)).await.unwrap();
+
+        let hook =
+            MiningCommitHook { reached: Arc::new(Notify::new()), resume: Arc::new(Notify::new()) };
+        *api.backend.mining_commit_hook.lock() = Some(hook.clone());
+        let mining_api = api.clone();
+        let mining = tokio::spawn(async move { mining_api.mine_one().await });
+        hook.reached.notified().await;
+        api.backend.impersonate(sender);
+        hook.resume.notify_one();
+        mining.await.unwrap().unwrap();
+        *api.backend.mining_commit_hook.lock() = None;
+
+        let tx = TransactionRequest::default().from(sender).to(Address::random());
+        let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+        api.mine_one().await.unwrap();
+        assert!(api.transaction_receipt(hash).await.unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eip3607_fork_reset_uses_current_impersonation() {
+        let (_, origin) = spawn(NodeConfig::test()).await;
+        let (api, _handle) = spawn(NodeConfig::test().with_eip3607(true)).await;
+        let sender = Address::random();
+        let fork = Forking { json_rpc_url: Some(origin.http_endpoint()), block_number: None };
+        let staged = api.backend.prepare_fork_reset(fork.clone(), api.instance_id()).await.unwrap();
+        api.backend.impersonate(sender);
+        {
+            let _mining = api.backend.lock_mining().await;
+            api.backend.commit_fork_reset(staged).await.unwrap();
+        }
+        assert!(api.backend.evm_env().read().cfg_env.disable_eip3607);
+
+        api.backend.stop_impersonating(sender);
+        api.anvil_reset(Some(fork)).await.unwrap();
+        assert!(!api.backend.evm_env().read().cfg_env.disable_eip3607);
+    }
+
+    #[tokio::test]
+    async fn eip3607_checks_sends_but_allows_contract_calls() {
+        // Existing delegations work even before Prague enables new authorizations.
+        let config = NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Cancun.into()))
+            .with_eip3607(true)
+            .with_no_mining(true);
+        let (api, handle) = spawn(config).await;
+        let sender = handle.dev_wallets().next().unwrap().address();
+        let tx =
+            WithOtherFields::new(TransactionRequest::default().from(sender).to(Address::random()));
+        api.anvil_set_code(sender, vec![0x00].into()).await.unwrap();
+
+        api.call(tx.clone(), None, Default::default()).await.unwrap();
+        api.estimate_gas(tx.clone(), None, Default::default()).await.unwrap();
+        api.create_access_list(tx.clone(), None, None).await.unwrap();
+        api.debug_trace_call(tx.clone(), None, Default::default()).await.unwrap();
+        let err = api.send_transaction(tx.clone()).await.unwrap_err();
+        assert_eq!(err.to_string(), "sender not an eoa");
+
+        let delegation = Bytecode::new_eip7702(Address::random()).original_bytes();
+        api.anvil_set_code(sender, delegation).await.unwrap();
+        let hash = api.send_transaction(tx).await.unwrap();
+        api.mine_one().await.unwrap();
+        assert!(api.transaction_receipt(hash).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn eip3607_mines_impersonated_contract_after_reset() {
+        let config = NodeConfig::test().with_eip3607(true).with_no_mining(true);
+        let (api, _handle) = spawn(config).await;
+        let sender = Address::random();
+        api.anvil_impersonate_account(sender).await.unwrap();
+        api.anvil_reset(None).await.unwrap();
+
+        api.anvil_set_code(sender, vec![0x00].into()).await.unwrap();
+        api.anvil_set_balance(sender, U256::from(u64::MAX)).await.unwrap();
+        let tx = TransactionRequest::default().from(sender).to(Address::random());
+        let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+        api.mine_one().await.unwrap();
+        assert!(api.transaction_receipt(hash).await.unwrap().is_some());
     }
 
     #[tokio::test]

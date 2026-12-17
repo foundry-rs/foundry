@@ -1,5 +1,4 @@
 use super::assert_symbolic;
-use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -13,8 +12,6 @@ use foundry_test_utils::{forgetest_init, str};
 // the canonical Fundamental Equation of DAI variant lives below.
 #[forgetest_init]
 fn minivat_linear_smoke_parity(prj: _, cmd: _) {
-    skip_unless_z3!("minivat_linear_smoke_parity");
-
     prj.add_test(
         "MiniVatLinear.t.sol",
         r#"
@@ -83,8 +80,6 @@ Ran 1 test for test/MiniVatLinear.t.sol:MiniVatLinear
 #[forgetest_init]
 #[ignore = "engine gap: nonlinear bv-mul (Art * rate, symbolic*symbolic) returns solver unknown"]
 fn minivat_fundamental_equation_parity(prj: _, cmd: _) {
-    skip_unless_z3!("minivat_fundamental_equation_parity");
-
     prj.add_test(
         "MiniVatFundamental.t.sol",
         r#"

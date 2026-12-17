@@ -1,6 +1,6 @@
 use crate::{
     CallTrace, CallTraceArena, CallTraceNode, DecodedCallData, DecodedCallLog, DecodedCallTrace,
-    DecodedTraceStep,
+    DecodedTraceStep, TransientStorage,
     debug::DebugTraceIdentifier,
     erc8021,
     identifier::{IdentifiedAddress, LocalTraceIdentifier, SignaturesIdentifier, TraceIdentifier},
@@ -1041,34 +1041,40 @@ impl CallTraceDecoder {
     /// Populates the traces with decoded data by mutating the
     /// [CallTrace] in place. See [CallTraceDecoder::decode_function] and
     /// [CallTraceDecoder::decode_event] for more details.
-    pub async fn populate_traces(&self, traces: &mut Vec<CallTraceNode>) {
+    pub async fn populate_traces(&self, traces: &mut [CallTraceNode]) {
+        self.populate_traces_with_transient(traces, &TransientStorage::new()).await;
+    }
+
+    pub(super) async fn populate_traces_with_transient(
+        &self,
+        traces: &mut [CallTraceNode],
+        transient_storage: &TransientStorage,
+    ) {
         for node in traces {
             if !self.opcodes.is_empty() {
-                for step in &mut node.trace.steps {
+                let mut accesses =
+                    transient_storage.get(&node.idx).into_iter().flatten().peekable();
+                for (step_idx, step) in node.trace.steps.iter_mut().enumerate() {
+                    let transient = accesses.next_if(|change| change.step_idx == step_idx);
                     if step.decoded().is_some() || !self.opcodes.contains(&step.op) {
                         continue;
                     }
-                    let res = match &step.storage_change {
-                        Some(change) if step.op == OpCode::SSTORE => {
-                            if let Some(had_value) = change.had_value {
-                                format!(
-                                    "[{}] {} {:#x}: {:#x} → {:#x}",
-                                    step.gas_cost, step.op, change.key, had_value, change.value
-                                )
-                            } else {
-                                format!(
-                                    "[{}] {} {:#x} → ({:#x})",
-                                    step.gas_cost, step.op, change.key, change.value
-                                )
-                            }
+                    let data = step
+                        .storage_change
+                        .as_ref()
+                        .map(|c| (c.key, c.had_value, c.value))
+                        .or_else(|| transient.map(|c| (c.key, c.had_value, c.value)));
+                    let op = step.op;
+                    let gas = step.gas_cost;
+                    let res = match data {
+                        Some((key, Some(before), value))
+                            if matches!(op, OpCode::SSTORE | OpCode::TSTORE) =>
+                        {
+                            format!("[{gas}] {op} {key:#x}: {before:#x} → {value:#x}")
                         }
-                        Some(change) => format!(
-                            "[{}] {} {:#x} → ({:#x})",
-                            step.gas_cost, step.op, change.key, change.value
-                        ),
-                        None => format!("[{}] {}", step.gas_cost, step.op),
+                        Some((key, _, value)) => format!("[{gas}] {op} {key:#x} → ({value:#x})"),
+                        None => format!("[{gas}] {op}"),
                     };
-
                     *step.decoded_mut() = DecodedTraceStep::Line(res);
                 }
             }
@@ -4756,6 +4762,7 @@ mod tests {
         let account = address!("0x0000000000000000000000000000000000000abc");
         let owner = address!("0x0000000000000000000000000000000000000def");
         let owners = vec![IConfigurableAccount::ConfigurableAccountOwner { owner, weight: 2 }];
+        let owners_arg = format!("[ConfigurableAccountOwner({{ owner: {owner}, weight: 2 }})]");
         let hash = B256::repeat_byte(0x22);
 
         let update = IConfigurableAccount::updateConfigCall {
@@ -4788,9 +4795,12 @@ mod tests {
         assert_eq!(
             call_data.args,
             [
-                format!("(0x{}, 3, 1, [({owner}, 2)])", "0".repeat(64)),
+                format!(
+                    "ConfigurableAccountConfig({{ salt: 0x{}, version: 3, threshold: 1, owners: {owners_arg} }})",
+                    "0".repeat(64)
+                ),
                 "2".to_string(),
-                format!("[({owner}, 2)]"),
+                owners_arg.clone(),
             ]
         );
         assert_eq!(decoded.return_data.as_deref(), Some("UnauthorizedConfigurableAccountCaller()"));
@@ -4871,7 +4881,7 @@ mod tests {
             assert_eq!(decoded.name.as_deref(), Some(name));
             let params = decoded.params.expect("event params should decode");
             assert_eq!(params[0], ("account".to_string(), account.to_string()));
-            assert_eq!(params.last().unwrap(), &("owners".to_string(), format!("[({owner}, 2)]")));
+            assert_eq!(params.last().unwrap(), &("owners".to_string(), owners_arg.clone()));
         }
     }
 

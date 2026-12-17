@@ -174,7 +174,7 @@ impl InMemoryBlockStates {
         }
 
         // enforce on disk limit and purge the oldest state cached on disk
-        while !self.is_memory_only() && self.oldest_on_disk.len() >= self.max_on_disk_limit {
+        while !self.is_memory_only() && self.oldest_on_disk.len() > self.max_on_disk_limit {
             // evict the oldest block
             if let Some(hash) = self.oldest_on_disk.pop_front()
                 && self.on_disk_states.remove(&hash).is_some_and(|state| !state.is_persistent())
@@ -782,7 +782,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn can_read_write_cached_state() {
-        let mut storage = InMemoryBlockStates::new(1, MAX_ON_DISK_HISTORY_LIMIT);
+        let mut storage = InMemoryBlockStates::new(1, 1);
         let one = B256::with_last_byte(1);
         let two = B256::with_last_byte(2);
 
@@ -803,6 +803,10 @@ mod tests {
 
         let acc = loaded.basic_ref(addr).unwrap().unwrap();
         assert_eq!(acc.balance, U256::from(1337u64));
+
+        storage.insert(B256::with_last_byte(3), StateDb::new(MemDb::default()));
+        assert!(!storage.on_disk_states.contains_key(&one));
+        assert!(storage.on_disk_states.contains_key(&two));
     }
 
     #[test]
@@ -998,6 +1002,7 @@ mod tests {
                 chain_id: None,
                 recover_overrides: Default::default(),
                 console_log: None,
+                l1_fee: None,
             },
             receipt: FoundryReceiptEnvelope::Legacy(Default::default()),
             block_hash: B256::ZERO,

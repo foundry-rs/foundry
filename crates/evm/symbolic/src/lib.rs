@@ -249,6 +249,13 @@ pub enum SymbolicRunResult {
         /// Execution counters collected before execution stopped.
         stats: SymbolicStats,
     },
+    /// No path succeeded or reverted, and a feasible path called `vm.skip(true)` at the test level.
+    Skipped {
+        /// The reason the first skipping path gave, if any.
+        reason: Option<String>,
+        /// Execution counters collected during the run.
+        stats: SymbolicStats,
+    },
 }
 
 /// One concrete symbolic input materialized from a solver model.

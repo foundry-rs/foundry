@@ -1,4 +1,3 @@
-use foundry_common::sh_eprintln;
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
 use foundry_test_utils::{
@@ -7,19 +6,11 @@ use foundry_test_utils::{
 };
 
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref, z3_available,
+    assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref,
 };
-use crate::skip_unless_z3;
 
 #[forgetest_init]
 fn symbolic_mapping_storage_finds_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_mapping_storage_finds_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMappingStorage.t.sol",
         r#"
@@ -55,13 +46,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_nested_mapping_storage_round_trips(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_nested_mapping_storage_round_trips because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicNestedMappingStorage.t.sol",
         r#"
@@ -98,13 +82,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_store_load_accepts_symbolic_slot(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_store_load_accepts_symbolic_slot because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicVmStoreLoadSlot.t.sol",
         r#"
@@ -138,13 +115,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_mapping_dynamic_array_storage_round_trips(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_mapping_dynamic_array_storage_round_trips because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMappingDynamicArrayStorage.t.sol",
         r#"
@@ -190,13 +160,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_packed_storage_round_trips(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_packed_storage_round_trips because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPackedStorage.t.sol",
         r#"
@@ -234,13 +197,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_erc20_storage_paths_round_trip(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_erc20_storage_paths_round_trip because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicErc20Storage.t.sol",
         r#"
@@ -284,13 +240,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_erc20_transfer_from_storage_paths_do_not_alias(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_erc20_transfer_from_storage_paths_do_not_alias because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicErc20TransferFromStorage.t.sol",
         r#"
@@ -335,13 +284,6 @@ Ran 1 test for test/SymbolicErc20TransferFromStorage.t.sol:SymbolicErc20Transfer
 
 #[forgetest_init]
 fn symbolic_svm_storage_helpers_are_supported(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_svm_storage_helpers_are_supported because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSvmStorageHelpers.t.sol",
         r#"
@@ -406,8 +348,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // `vm.load` of a fixed key reads the value that a read of its constant slot drew.
 #[forgetest_init]
 fn symbolic_arbitrary_storage_fixed_keys_read_one_slot(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_arbitrary_storage_fixed_keys_read_one_slot");
-
     prj.add_test(
         "SymbolicFixedKeys.t.sol",
         r#"
@@ -706,8 +646,6 @@ Suite result: FAILED. 11 passed; 5 failed; 0 skipped; [ELAPSED]
 // so that claim is incomplete rather than proven.
 #[forgetest_init]
 fn symbolic_load_at_symbolic_address_saves_no_slot(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_load_at_symbolic_address_saves_no_slot");
-
     prj.add_test(
         "SymbolicLoadSaves.t.sol",
         r#"
@@ -864,8 +802,6 @@ Suite result: FAILED. 1 passed; 9 failed; 0 skipped; [ELAPSED]
 // Reads the world cannot tell apart (symbolic keys, warmth, values `setUp` drew) are incomplete.
 #[forgetest_init]
 fn symbolic_copy_read_saves_no_drawn_source_slot(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_copy_read_saves_no_drawn_source_slot");
-
     prj.add_test(
         "SymbolicCopyReads.t.sol",
         r#"
@@ -1424,13 +1360,6 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_generic_storage_exposes_arbitrary_uninitialized_reads(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_generic_storage_exposes_arbitrary_uninitialized_reads because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicGenericStorage.t.sol",
         r#"
@@ -1485,8 +1414,6 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 // keys still replay cleanly.
 #[forgetest_init]
 fn symbolic_arbitrary_storage_relates_equal_symbolic_keys(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_arbitrary_storage_relates_equal_symbolic_keys");
-
     prj.add_test(
         "SymbolicEqualKeys.t.sol",
         r#"
@@ -1670,8 +1597,6 @@ Suite result: FAILED. 6 passed; 4 failed; 0 skipped; [ELAPSED]
 // holds its own value, while reads of the same storage state still agree.
 #[forgetest_init]
 fn symbolic_arbitrary_storage_reads_restored_state(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_arbitrary_storage_reads_restored_state");
-
     prj.add_test(
         "SymbolicRestoredStorage.t.sol",
         r#"
@@ -1963,8 +1888,6 @@ Suite result: FAILED. 7 passed; 11 failed; 0 skipped; [ELAPSED]
 // which the model does not track, so such a read is incomplete unless the slot is explicit.
 #[forgetest_init]
 fn symbolic_arbitrary_storage_copy_and_load_rules(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_arbitrary_storage_copy_and_load_rules");
-
     prj.add_test(
         "SymbolicStorageDrawRules.t.sol",
         r#"
@@ -2182,8 +2105,6 @@ Suite result: FAILED. 6 passed; 12 failed; 0 skipped; [ELAPSED]
 // value: a bounded burn proves safe and a real burn replays.
 #[forgetest_init]
 fn symbolic_sload_unwritten_mapping_default_layout(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_sload_unwritten_mapping_default_layout");
-
     prj.add_test(
         "SymbolicSLoadUnwrittenMapping.t.sol",
         r#"
@@ -2266,8 +2187,6 @@ Tip: Run `forge test --rerun` to retry only the 3 failed tests
 // These must not be proven safe.
 #[forgetest_init]
 fn symbolic_storage_layout_offset_aliases_fixed_slot(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_storage_layout_offset_aliases_fixed_slot");
-
     prj.add_test(
         "SymbolicStorageLayoutAlias.t.sol",
         r#"
@@ -2390,7 +2309,7 @@ Ran 7 tests for test/SymbolicStorageLayoutAlias.t.sol:SymbolicStorageLayoutAlias
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKeyBoundedIndexCannotReachListElement(uint256,uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKeyBoundedIndexCannotReachNextSlot(uint256,uint256,uint256) ([METRICS])
 [PASS] checkSymbolicKeyBoundedIndexCannotReachOwner(uint256,uint256,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): solver error: solver model does not satisfy path constraints involving symbolic Keccak heuristic] checkSymbolicKeyIndexCannotReachOwner(uint256,uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkSymbolicKeyIndexCannotReachOwner(uint256,uint256,uint256) ([METRICS])
 Suite result: FAILED. 1 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
@@ -2403,8 +2322,6 @@ Suite result: FAILED. 1 passed; 6 failed; 0 skipped; [ELAPSED]
 // when a proxy delegates to the contract whose code holds the folded slot.
 #[forgetest_init]
 fn symbolic_keccak_known_preimage_bases_do_not_alias(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_keccak_known_preimage_bases_do_not_alias");
-
     prj.update_config(|config| config.optimizer = Some(true));
     prj.add_test(
         "SymbolicKeccakPreimage.t.sol",
@@ -2545,8 +2462,6 @@ Suite result: FAILED. 3 passed; 6 failed; 0 skipped; [ELAPSED]
 // A custom layout base can name a folded entry in an independent namespace of the same contract.
 #[forgetest_init]
 fn symbolic_custom_layout_can_share_a_folded_slot(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_custom_layout_can_share_a_folded_slot");
-
     prj.update_config(|config| config.optimizer = Some(true));
     prj.add_test(
         "CustomLayout.t.sol",
@@ -2595,8 +2510,6 @@ contract SymbolicCustomLayout {
 // source literals, the search would exhaust its budget and leave every run incomplete.
 #[forgetest_init]
 fn symbolic_erc7201_member_slot_skips_folded_mapping_search(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_erc7201_member_slot_skips_folded_mapping_search");
-
     let literals = (1..=600u64)
         .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
         .collect::<String>();
@@ -2729,8 +2642,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // source literals, the search would exhaust its budget and leave every run incomplete.
 #[forgetest_init]
 fn symbolic_eip1967_slot_skips_folded_mapping_search(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_eip1967_slot_skips_folded_mapping_search");
-
     let literals = (1..=600u64)
         .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
         .collect::<String>();
@@ -2835,8 +2746,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // same instruction, but not one whose replay runs out of gas elsewhere or within the limit.
 #[forgetest_init]
 fn symbolic_replay_out_of_gas_is_incomplete(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_replay_out_of_gas_is_incomplete");
-
     prj.add_test(
         "SymbolicReplayOutOfGas.t.sol",
         r#"
@@ -2997,8 +2906,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // profile is unoptimized, so solc pushes the owner slot whole instead of as `not(0x8b78c6d8)`.
 #[forgetest_init]
 fn symbolic_non_hash_constant_slot_skips_folded_mapping_search(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_non_hash_constant_slot_skips_folded_mapping_search");
-
     let branches: String =
         (0..256).map(|i| format!("        if (x == {}) return {i};\n", 1000 + i)).collect();
     prj.add_test(
@@ -3088,8 +2995,6 @@ Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 // symbolic run must recompile the artifacts it wrote without layouts.
 #[forgetest_init]
 fn symbolic_recompiles_cached_artifacts_without_storage_layouts(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_recompiles_cached_artifacts_without_storage_layouts");
-
     prj.update_config(|config| {
         config.optimizer = Some(true);
         config.ast = true;
@@ -3152,8 +3057,6 @@ Ran 1 test for test/SymbolicStaleLayout.t.sol:SymbolicStaleLayout
 // kept artifact of the other profile has no layout, so it must take the default profile's layout.
 #[forgetest_init]
 fn symbolic_keeps_cached_artifacts_of_other_profiles(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_keeps_cached_artifacts_of_other_profiles");
-
     prj.update_config(|config| {
         config.optimizer = Some(true);
         config.ast = true;
@@ -3256,8 +3159,6 @@ No files changed, compilation skipped
 // solc version, so the stale artifacts of that compilation must be recompiled.
 #[forgetest_init]
 fn symbolic_recompiles_cached_artifacts_after_source_order_fallback(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_recompiles_cached_artifacts_after_source_order_fallback");
-
     prj.update_config(|config| {
         config.solc = None;
         config.optimizer = Some(true);
@@ -3351,8 +3252,6 @@ contract Anchor {{}}
 // the claims about them pass.
 #[forgetest_init]
 fn symbolic_single_call_replays_arbitrary_storage(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_single_call_replays_arbitrary_storage");
-
     prj.add_test(
         "SymbolicStorageReplay.t.sol",
         r#"
@@ -3533,8 +3432,6 @@ contract SymbolicStorageReplay {
 // alias when `key'` is the same value as `key` in another expression, here a masked copy.
 #[forgetest_init]
 fn symbolic_struct_member_mapping_roots_do_not_alias(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_struct_member_mapping_roots_do_not_alias");
-
     prj.add_test(
         "SymbolicStructMemberRoots.t.sol",
         r#"
@@ -3599,8 +3496,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // `keccak(other, root)` when `id == other`, for a root at slot 0 and at a fixed namespaced slot.
 #[forgetest_init]
 fn symbolic_nested_mapping_entry_does_not_alias_fixed_root_entry(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_nested_mapping_entry_does_not_alias_fixed_root_entry");
-
     prj.add_test(
         "SymbolicNestedFixedRoot.t.sol",
         r#"
@@ -3692,8 +3587,6 @@ Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 // equality instead of a fixed slot and the write through `k1 = 7, k2 = 9` still aliases.
 #[forgetest_init]
 fn symbolic_folded_nested_mapping_root_is_not_a_fixed_slot(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_folded_nested_mapping_root_is_not_a_fixed_slot");
-
     prj.update_config(|config| config.optimizer = Some(true));
     prj.add_test(
         "SymbolicFoldedNestedRoot.t.sol",
@@ -3748,8 +3641,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // `vm.load` accesses.
 #[forgetest_init]
 fn symbolic_folded_nested_mapping_aliases_symbolic_write(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_folded_nested_mapping_aliases_symbolic_write");
-
     prj.update_config(|config| config.optimizer = Some(true));
     prj.add_test(
         "SymbolicFoldedNestedMapping.t.sol",
@@ -3900,8 +3791,6 @@ Suite result: FAILED. 4 passed; 5 failed; 0 skipped; [ELAPSED]
 // incomplete instead of a fixed slot that a write through `values[k1][k2]` never reaches.
 #[forgetest_init]
 fn symbolic_mapping_root_resolution_skips_non_matching_layouts(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_mapping_root_resolution_skips_non_matching_layouts");
-
     let literals = (1..=800u64)
         .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
         .collect::<String>();
@@ -4104,8 +3993,6 @@ Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 // proves disjoint and the folded `values[7][9]` still aliases a write through `values[k1][k2]`.
 #[forgetest_init]
 fn symbolic_folded_root_search_covers_hundreds_of_keys(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_folded_root_search_covers_hundreds_of_keys");
-
     let literals = (1..=300u64)
         .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
         .collect::<String>();
@@ -4203,8 +4090,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // still replays the value the concrete key needs, along with the other storage the model needs.
 #[forgetest_init]
 fn symbolic_replays_calldata_keys_of_kept_arbitrary_storage(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_replays_calldata_keys_of_kept_arbitrary_storage");
-
     prj.add_test(
         "SymbolicKeptStorageReplay.t.sol",
         r#"
@@ -4299,8 +4184,6 @@ Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 // value of such a slot still has no replayable counterexample.
 #[forgetest_init]
 fn symbolic_counterexample_prefers_zero_unloaded_storage(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_counterexample_prefers_zero_unloaded_storage");
-
     prj.add_test(
         "SymbolicUnloadedStorage.t.sol",
         r#"
@@ -4418,8 +4301,6 @@ Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
 // the query budget that corpus seeding needs.
 #[forgetest_init]
 fn symbolic_zero_storage_preference_keeps_seed_budget(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_zero_storage_preference_keeps_seed_budget");
-
     prj.add_test(
         "SymbolicSeedBudget.t.sol",
         r#"
@@ -4486,4 +4367,49 @@ contract SymbolicSeedBudget {
     let result = json_test_result(&output, "checkZeroValue(uint256)");
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
     assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 3);
+}
+
+// A short `bytes` keeps its length beside its data, so reading it back from storage must fold the
+// length out of a slot whose other bytes are symbolic.
+#[forgetest_init]
+fn symbolic_short_bytes_storage_round_trip(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicShortBytesStorage.t.sol",
+        r#"
+contract Token {
+    string public uri;
+
+    function setURI(string memory value) external {
+        uri = value;
+    }
+}
+
+contract SymbolicShortBytesStorage {
+    Token token = new Token();
+
+    function checkUriRoundTrip(string memory value) public {
+        token.setURI(value);
+        bytes memory stored = bytes(token.uri());
+        assert(stored.length == bytes(value).length);
+        assert(stored[1] == bytes(value)[1]);
+    }
+
+    function checkUriWitness(string memory value) public {
+        token.setURI(value);
+        assert(bytes(token.uri())[1] != 0x42);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkUri"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicShortBytesStorage.t.sol:SymbolicShortBytesStorage
+[PASS] checkUriRoundTrip(string) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUriWitness(string) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }
