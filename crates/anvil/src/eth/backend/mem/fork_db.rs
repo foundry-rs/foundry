@@ -4,9 +4,10 @@ use crate::eth::backend::{
     db::{
         AccountInfo, AccountState, BlockEnv, BlockchainDb, Bytecode, CacheDB, DatabaseError,
         DatabaseRef, DatabaseResult, Db, DbAccount, EmptyDb, MaybeForkedDatabase,
-        MaybeFullDatabase, RevertStateSnapshotAction, SerializableAccountRecord, SerializableBlock,
-        SerializableHistoricalStates, SerializableState, SerializableTransaction, SharedBackend,
-        StateDb, StateSnapshot, StateSnapshots, cache_block_hash,
+        MaybeFullDatabase, RemoteCallResult, RevertStateSnapshotAction, SerializableAccountRecord,
+        SerializableBlock, SerializableHistoricalStates, SerializableState,
+        SerializableTransaction, SharedBackend, StateDb, StateSnapshot, StateSnapshots,
+        cache_block_hash,
     },
     mem::in_memory_db::{HistoricalStateCache, PersistentStateDb},
 };
@@ -63,6 +64,10 @@ impl<N: Network> DatabaseRef for RemoteDb<N> {
 
     fn block_hash_ref(&self, number: u64) -> DatabaseResult<B256> {
         self.backend.block_hash(number)
+    }
+
+    fn remote_call(&self, to: Address, input: Bytes) -> DatabaseResult<RemoteCallResult> {
+        self.backend.remote_call_uncached(to, input)
     }
 }
 
@@ -193,6 +198,10 @@ impl<N: Network> DatabaseRef for ForkedDatabase<N> {
 
     fn block_hash_ref(&self, number: u64) -> DatabaseResult<B256> {
         self.cache_db.block_hash_ref(number)
+    }
+
+    fn remote_call(&self, to: Address, input: Bytes) -> DatabaseResult<RemoteCallResult> {
+        self.cache_db.remote_call(to, input)
     }
 }
 
@@ -406,6 +415,10 @@ impl<N: Network> DatabaseRef for ForkDbStateSnapshot<N> {
             Some(hash) => Ok(hash),
             None => self.remote.block_hash_ref(number),
         }
+    }
+
+    fn remote_call(&self, to: Address, input: Bytes) -> DatabaseResult<RemoteCallResult> {
+        self.remote.remote_call(to, input)
     }
 }
 

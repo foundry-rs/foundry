@@ -2,7 +2,7 @@
 
 use crate::eth::{
     backend::{
-        db::{BlockchainDb, Db},
+        db::{BlockchainDb, DatabaseError, DatabaseRef, DatabaseResult, Db},
         env::{BlobExcessGasAndPrice, SpecId},
         mem::state::storage_root,
     },
@@ -901,40 +901,35 @@ impl<N: Network> ClientFork<N> {
         Ok(config)
     }
 
-    /// Reads HyperEVM's read precompile `address` from the fork endpoint, or returns `None` if the
-    /// precompile rejects `input`.
+    /// Reads HyperEVM's read precompile `address` from the endpoint `db` is forked from, or returns
+    /// `None` if the precompile rejects `input`.
     ///
     /// The endpoint serves HyperCore state only for its head, so this reads the latest block
-    /// whatever block was forked. An output is kept for the local `block` it was read in: reads in
-    /// one block agree, and a new block reads again.
-    pub async fn hyperevm_read(
+    /// whatever block was forked. The first output is kept for the local `block` it was read in:
+    /// reads in one block agree, also parallel ones, and a new block reads again.
+    pub fn hyperevm_read(
         &self,
+        db: &dyn DatabaseRef,
         address: Address,
         input: Bytes,
         block: u64,
-    ) -> Result<Option<Bytes>, TransportError> {
+    ) -> DatabaseResult<Option<Bytes>> {
         let key = (address, input);
         if let Some(output) = self.storage_read().hyperevm_reads.get(block, &key) {
             return Ok(Some(output));
         }
 
-        let tx = TransactionRequest::default().to(address).input(key.1.clone().into());
-        let provider = self.provider();
-        let call = provider.raw_request::<_, Bytes>("eth_call".into(), (tx, BlockId::latest()));
-        let output = match call.await {
+        let output = match db.remote_call(address, key.1.clone())? {
             Ok(output) => output,
-            Err(err)
-                if err.as_error_resp().is_some_and(|payload| {
-                    hyperevm::is_rejected_read(payload.code, &payload.message)
-                }) =>
-            {
-                return Ok(None);
+            Err(err) if hyperevm::is_rejected_read(err.code, &err.message) => return Ok(None),
+            Err(err) => {
+                let err = TransportError::ErrorResp(err);
+                let context = format!("failed to read HyperEVM precompile {address}: {err}");
+                let err = eyre::Report::new(err).wrap_err(context);
+                return Err(DatabaseError::AnyRequest(Arc::new(err)));
             }
-            Err(err) => return Err(err),
         };
-
-        self.storage_write().hyperevm_reads.insert(block, key, output.clone());
-        Ok(Some(output))
+        Ok(Some(self.storage_write().hyperevm_reads.insert(block, key, output)))
     }
 }
 
@@ -1385,10 +1380,17 @@ impl HyperEvmReads {
         self.blocks.get(&block)?.get(key).cloned()
     }
 
-    fn insert(&mut self, block: u64, key: (Address, Bytes), output: Bytes) {
-        self.blocks.entry(block).or_default().insert(key, output);
+    /// Keeps `output` unless the read already has one in `block`, and returns the kept output.
+    fn insert(&mut self, block: u64, key: (Address, Bytes), output: Bytes) -> Bytes {
+        let output = self.blocks.entry(block).or_default().entry(key).or_insert(output).clone();
         if self.blocks.len() > Self::BLOCKS {
             self.blocks.pop_first();
         }
+        output
+    }
+
+    /// Drops the outputs read in blocks after `block`, which are no longer part of the chain.
+    pub(crate) fn unwind_to(&mut self, block: u64) {
+        self.blocks.split_off(&block.saturating_add(1));
     }
 }
