@@ -276,6 +276,7 @@ impl RunArgs {
             }
         }
         evm_opts.fork_url = Some(config.get_rpc_url_or_localhost_http()?.into_owned());
+        evm_opts.apply_config_rpc_endpoint(&config);
 
         // Auto-detect network from fork chain ID when not explicitly configured.
         evm_opts.infer_network_from_fork().await?;

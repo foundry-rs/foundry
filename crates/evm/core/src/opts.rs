@@ -406,6 +406,16 @@ impl EvmOpts {
         self.apply_rpc_endpoint_auth(endpoint);
     }
 
+    /// Applies the settings of the `rpc_endpoints` entry in `config` that the fork URL belongs to,
+    /// if any, so network discovery and forks connect as a provider built from `config` does.
+    pub fn apply_config_rpc_endpoint(&mut self, config: &Config) {
+        if let Some(fork_url) = &self.fork_url
+            && let Some(endpoint) = config.rpc_endpoints.resolve_by_url(fork_url)
+        {
+            self.apply_rpc_endpoint(&endpoint);
+        }
+    }
+
     /// Sets the fork headers to `rpc_headers` with the `rpc_endpoints` entry's `auth`.
     ///
     /// The headers are rebuilt from `rpc_headers`, so another entry's `auth` applied earlier does

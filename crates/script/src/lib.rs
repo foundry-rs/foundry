@@ -1664,6 +1664,7 @@ fn contains_json_null(value: &serde_json::Value, ty: &DynSolType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execute::RpcData;
     use alloy_chains::NamedChain;
     use alloy_network::Ethereum;
     use alloy_primitives::address;
@@ -2125,7 +2126,17 @@ mod tests {
 
         // On-chain simulation forks each RPC, and `--skip-simulation` still resolves its spec.
         config.clone().select_rpc(url.clone()).await.unwrap();
-        config.clone().resolve_rpc_execution_spec(url).await.unwrap();
+        config.clone().resolve_rpc_execution_spec(url.clone()).await.unwrap();
+
+        // The chain ID that transactions are bundled with comes from the same backend.
+        let mut rpc_data = RpcData {
+            total_rpcs: std::iter::once(url.clone()).collect(),
+            missing_rpc: false,
+            chain_ids: Default::default(),
+            hardforks: Default::default(),
+        };
+        rpc_data.check_shanghai_support(&main.config).await.unwrap();
+        assert_eq!(rpc_data.chain_ids.get(&url), Some(&31337));
 
         server.abort();
     }

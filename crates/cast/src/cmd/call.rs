@@ -267,6 +267,7 @@ impl CallArgs {
         let figment = self.rpc.clone().into_figment(self.with_local_artifacts).merge(&self);
         let (mut config, mut evm_opts) = super::load_cast_config_and_evm_opts(figment)?;
         evm_opts.fork_url = Some(config.get_rpc_url_or_localhost_http()?.into_owned());
+        evm_opts.apply_config_rpc_endpoint(&config);
         let has_tempo_session = self.tx.tempo.session_id()?.is_some();
         let requires_tempo = self.tx.tempo.is_tempo() || has_tempo_session;
         super::validate_tempo_network(&config, requires_tempo)?;
@@ -948,7 +949,7 @@ impl CallArgs {
             url.as_ref(),
             method,
             params,
-            config.eth_rpc_headers.as_deref(),
+            config.get_rpc_headers(&url).as_deref(),
             jwt.as_deref(),
         )?;
 

@@ -357,6 +357,10 @@ pub fn load_fork_config_and_evm_opts(config: &Config) -> Result<(Config, EvmOpts
     if let Some(chain) = chain {
         evm_opts.env.chain_id = Some(chain.id());
     }
+    if evm_opts.fork_url.is_none() {
+        evm_opts.fork_url = Some(fork_config.get_rpc_url_or_localhost_http()?.into_owned());
+    }
+    evm_opts.apply_config_rpc_endpoint(&fork_config);
 
     Ok((fork_config, evm_opts))
 }

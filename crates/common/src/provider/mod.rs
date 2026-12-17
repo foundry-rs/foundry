@@ -273,21 +273,15 @@ impl<N: Network> ProviderBuilder<N> {
             builder = builder.timeout(Duration::from_secs(rpc_timeout));
         }
 
-        let mut headers = config.eth_rpc_headers.clone();
         // Matches how a cheatcode fork of the same `rpc_endpoints` entry connects, so a script
         // broadcasts with the credentials it simulated with.
         if let Some(endpoint) = config.rpc_endpoints.resolve_by_url(url) {
             builder = builder
                 .maybe_max_retry(endpoint.config.retries)
                 .maybe_initial_backoff(endpoint.config.retry_backoff);
-            if let Ok(Some(with_auth)) =
-                endpoint.headers_with_auth(headers.as_deref().unwrap_or_default())
-            {
-                headers = Some(with_auth);
-            }
         }
 
-        Ok(builder.maybe_headers(headers))
+        Ok(builder.maybe_headers(config.get_rpc_headers(url)))
     }
 
     /// Enables a request timeout.
@@ -931,6 +925,17 @@ mod tests {
         let headers: (Option<String>, Option<String>) =
             builder.build().unwrap().raw_request("headers".into(), ()).await.unwrap();
         assert_eq!(headers, (Some("Bearer endpoint".to_string()), Some("kept".to_string())));
+
+        // Without the trailing slash the URL belongs to no entry.
+        let headers: (Option<String>, Option<String>) =
+            ProviderBuilder::<AnyNetwork>::from_config_with_url(&config, url.trim_end_matches('/'))
+                .unwrap()
+                .build()
+                .unwrap()
+                .raw_request("headers".into(), ())
+                .await
+                .unwrap();
+        assert_eq!(headers, (Some("Bearer global".to_string()), Some("kept".to_string())));
 
         server.abort();
     }
