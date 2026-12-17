@@ -3,11 +3,11 @@
 //! The design is similar to the single `SharedBackend`, `BackendHandler` but supports multiple
 //! concurrently active pairs at once.
 
-use super::{BlobExcessGasAndPrice, BlockEnv, CreateFork, Fork, bal};
+use super::{BlobExcessGasAndPrice, BlockEnv, CreateFork, Fork, bal, source_id};
 use crate::{evm::EthEvmNetwork, opts::ForkContext};
 use alloy_eips::{BlockNumHash, eip7928::BlockAccessList};
 use alloy_network::AnyNetwork;
-use alloy_primitives::map::HashMap;
+use alloy_primitives::{B256, ChainId, map::HashMap};
 use foundry_common::sh_warn;
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use foundry_fork_db::{
@@ -325,6 +325,13 @@ pub struct MultiForkHandler {
 
     /// Prefetch workers of the backends created by this handler.
     prefetches: Vec<super::prefetch::Prefetch>,
+
+    /// Chain IDs of fork sources that an earlier fork resolved without Anvil node info, keyed by
+    /// the source's URL, headers and JWT.
+    ///
+    /// Such an identity is the chain ID alone, so later forks of the same source reuse it instead
+    /// of probing `anvil_nodeInfo` and `eth_chainId` around each block request.
+    non_anvil_sources: HashMap<B256, ChainId>,
 }
 
 impl MultiForkHandler {
@@ -336,6 +343,7 @@ impl MultiForkHandler {
             forks: Default::default(),
             flush_cache_interval: None,
             prefetches: Default::default(),
+            non_anvil_sources: Default::default(),
         }
     }
 
@@ -407,7 +415,19 @@ impl MultiForkHandler {
         let task_id =
             resolved_id.unwrap_or_else(|| ForkId::new(&fork.url, fork.evm_opts.fork_block_number));
         let needs_bal = prewarm_bal && !already_prewarmed;
-        let future = Box::pin(create_fork(fork, expected_identity, needs_bal, exact_block));
+        let source = source_id(
+            &fork.url,
+            fork.evm_opts.fork_source_headers(),
+            fork.evm_opts.rpc_jwt.as_deref(),
+        );
+        let non_anvil_chain_id = self.non_anvil_sources.get(&source).copied();
+        let future = Box::pin(create_fork(
+            fork,
+            expected_identity,
+            needs_bal,
+            exact_block,
+            non_anvil_chain_id,
+        ));
         self.pending_tasks.push(ForkTask::Create {
             future,
             id: task_id,
@@ -542,6 +562,11 @@ impl Future for MultiForkHandler {
                 } => {
                     if let Poll::Ready(resp) = future.poll_unpin(cx) {
                         let resp = resp.and_then(|(fork_id, opts, resolved, block_env, mut bal)| {
+                            let context = resolved.context();
+                            if context.hardfork.is_none() && context.instance_id.is_none() {
+                                this.non_anvil_sources
+                                    .insert(resolved.source_id(), context.execution_chain_id);
+                            }
                             let (fork_id, fork) = if let Some(mut cached) =
                                 this.forks.get(&fork_id).cloned()
                             {
@@ -745,6 +770,7 @@ async fn create_fork(
     expected_identity: Option<ForkContext>,
     prewarm_bal: bool,
     exact_block: Option<(Fork, BlockNumHash)>,
+    non_anvil_chain_id: Option<ChainId>,
 ) -> eyre::Result<(ForkId, CreateFork, Fork, BlockEnv, Option<BlockAccessList>)> {
     // Ensure evm_opts reflects the fork URL (may differ from the resolved CreateFork url when
     // created via cheatcodes, where evm_opts is cloned from the base config).
@@ -775,6 +801,9 @@ async fn create_fork(
         }
     }
     fork.evm_opts.fork_url = Some(fork.url.clone());
+    if let Some(chain_id) = non_anvil_chain_id {
+        fork.evm_opts.reuse_non_anvil_endpoint(chain_id);
+    }
 
     // Initialise the fork environment.
     // Here we use [`AnyNetwork`] to maximize compatibility with custom chains, aligned with
@@ -914,7 +943,7 @@ mod tests {
         eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange},
     };
     use alloy_network::{AnyHeader, AnyRpcBlock, AnyRpcHeader, TransactionBuilder};
-    use alloy_primitives::{Address, B256, U256, bytes};
+    use alloy_primitives::{Address, U256, bytes};
     use alloy_provider::{Provider, ProviderBuilder, mock::Asserter};
     use alloy_rpc_types::{Block, TransactionRequest};
     use alloy_serde::WithOtherFields;
@@ -1201,7 +1230,7 @@ mod tests {
                 evm_opts: EvmOpts { fork_state_by_number: state_by_number, ..opts.clone() },
             };
             let (_, fork, fork_state, block_env, _) =
-                create_fork(fork, None, false, None).await.unwrap();
+                create_fork(fork, None, false, None, None).await.unwrap();
             let (backend, handler) = create_backend(&fork, &fork_state, &block_env).unwrap();
             assert_eq!(backend.data().storage.read().contains_key(&address), !state_by_number);
             if state_by_number {
@@ -1245,7 +1274,7 @@ mod tests {
         };
         let fork = evm_opts.get_fork(&config, chain_id, None).unwrap();
         let (_, fork, fork_state, block_env, _) =
-            create_fork(fork, None, false, None).await.unwrap();
+            create_fork(fork, None, false, None, None).await.unwrap();
         let (backend, handler) = create_backend(&fork, &fork_state, &block_env).unwrap();
         backend
             .data()
@@ -1383,9 +1412,11 @@ mod tests {
             probe_counts.push(probes.lock().unwrap().len() - before);
         }
 
-        // Only cold caches need the two source probes surrounding BAL preparation.
-        assert_eq!(probe_counts[0], probe_counts[1] + 2);
-        assert_eq!(probe_counts[1], probe_counts[2]);
+        // Later forks of a source without Anvil node info reuse its identity, so only a new
+        // source probes again.
+        assert_ne!(probe_counts[0], 0);
+        assert_eq!(probe_counts[1], 0);
+        assert_eq!(probe_counts[2], 0);
         assert_eq!(probe_counts[0], probe_counts[3]);
     }
 

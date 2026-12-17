@@ -770,6 +770,25 @@ impl EvmOpts {
         );
     }
 
+    /// Reuses `execution_chain_id`, discovered by an earlier fork of the configured endpoint that
+    /// found no Anvil node info, as this fork's cached identity.
+    ///
+    /// Identity checks of this fork then send no requests, as described by
+    /// [`Self::discovered_non_anvil_chain_id`]. An identity that is already cached or expected is
+    /// kept.
+    pub(crate) fn reuse_non_anvil_endpoint(&mut self, execution_chain_id: ChainId) {
+        if self.fork_endpoint.is_some() || self.expected_fork_endpoint.is_some() {
+            return;
+        }
+        let Some(endpoint) = self.fork_url.as_deref() else { return };
+        self.fork_endpoint = Self::non_anvil_fork_endpoint_identity(
+            endpoint,
+            execution_chain_id,
+            Some(self.endpoint_network_fallback()),
+        )
+        .ok();
+    }
+
     /// Returns the identity of the configured fork endpoint, inspecting it only when necessary.
     ///
     /// A cached discovery that found no Anvil identity is returned without new requests. Anvil
