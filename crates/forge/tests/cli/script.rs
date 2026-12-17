@@ -13614,3 +13614,14 @@ async fn script_retries_rejection_in_later_sequence_on_chain_fork(prj: _, cmd: _
     let sender = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
     assert_eq!(api.transaction_count(sender, None).await.unwrap(), U256::from(1));
 }
+
+#[forgetest]
+fn script_missing_file_names_path(cmd: _) {
+    cmd.args(["script", "src/Missing.sol:Foo"]).assert_failure().stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
+}

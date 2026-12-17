@@ -240,7 +240,20 @@ fn collision_missing_file_names_path(cmd: _) {
 Error: could not resolve `src/Missing.sol`
 
 Context:
-- [..]
+- [..] (os error 2)
+
+"#]]);
+}
+
+#[forgetest]
+fn collision_second_missing_file_names_path(cmd: _) {
+    cmd.args(["selectors", "collision", "First", "src/Missing.sol:Second"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
 
 "#]]);
 }

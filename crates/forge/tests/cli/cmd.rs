@@ -5833,7 +5833,7 @@ fn flatten_missing_file_names_path(cmd: _) {
 Error: could not resolve `src/Missing.sol`
 
 Context:
-- [..]
+- [..] (os error 2)
 
 "#]]);
 }

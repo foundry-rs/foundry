@@ -199,6 +199,17 @@ tab_width = 6
 }
 
 #[forgetest]
+fn fmt_nearest_missing_file_names_path(cmd: _) {
+    cmd.args(["fmt", "--nearest", "src/Missing.sol"]).assert_failure().stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
+}
+
+#[forgetest]
 fn fmt_without_nearest_uses_invocation_config(prj: _, cmd: _) {
     let file = prj.create_file(
         "nested/src/Test.sol",
