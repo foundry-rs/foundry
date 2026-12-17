@@ -775,6 +775,66 @@ fn filtered_tests_script_keeps_unrelated_compiler_version(prj: _, cmd: _) {
 }
 
 #[forgetest]
+fn filtered_tests_script_versions_across_profiles(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    let test = "function testKeep() public pure {}";
+    let flexible = format!("pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION};");
+    let pinned = format!("pragma solidity ={OTHER_SOLC_VERSION};");
+    // Resolve the pinned input first so discovery uses the newer compiler for A.
+    prj.add_test("Anchor.t.sol", FAILING_TEST);
+    prj.add_test("Default.t.sol", &format!("{flexible} {IMPORT_DEPLOY} contract A {{ {test} }}"));
+    prj.add_test("ProdB.t.sol", &format!("{pinned} {IMPORT_DEPLOY} contract B {{ {test} }}"));
+
+    // Filtering out the anchor lets both profiles use the older compiler.
+    cmd.args(["test", "--json", "--mt", "testKeep|testDeploy", "--nmc", r"\.prod$"])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "script/Deploy.s.sol:Deploy.default": {
+    "test_results": {"testDeploy()": {"status":"Failure", "reason":"broken", "...":"{...}"}},
+    "...":"{...}"
+  },
+  "test/Default.t.sol:A": "{...}",
+  "test/ProdB.t.sol:B": "{...}"
+}
+"#]],
+        );
+}
+
+#[forgetest]
+fn filtered_tests_script_versions_all_selected(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    // Discover two pinned versions before the importers, which share only 0.8.30 on their own.
+    prj.add_test("High.t.sol", "contract High {}");
+    prj.add_test("Low.t.sol", &format!("pragma solidity ={OTHER_SOLC_VERSION}; contract Low {{}}"));
+    let test = "function testKeep() public pure {}";
+    for (name, range) in [
+        ("Newer", format!(">=0.8.30 <={SOLC_VERSION}")),
+        ("Older", format!(">={OTHER_SOLC_VERSION} <=0.8.30")),
+    ] {
+        prj.add_test(
+            &format!("{name}.t.sol"),
+            &format!("pragma solidity {range}; {IMPORT_DEPLOY} contract {name} {{ {test} }}"),
+        );
+    }
+
+    cmd.args(["test", "--json", "--mt", "testKeep|testDeploy", "--nmc", "^Never$"])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "script/Deploy.s.sol:Deploy": "{...}",
+  "test/Newer.t.sol:Newer": "{...}",
+  "test/Older.t.sol:Older": "{...}"
+}
+"#]],
+        );
+    assert_script_job(&prj, "0.8.30", "default");
+}
+
+#[forgetest]
 fn filtered_tests_match_only_the_displayed_script_name(prj: _, cmd: _) {
     prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
     prj.add_test("Importer.t.sol", IMPORT_DEPLOY);

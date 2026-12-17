@@ -219,7 +219,7 @@ pub struct ProjectPathsAwareFilter {
     paths: ProjectPathsConfig,
     rerun_failures: Option<Vec<RerunFailure>>,
     /// Scripts selected by contract name during discovery, before suffixes can change.
-    selected_scripts: Option<Vec<ArtifactId>>,
+    selected_scripts: Option<Vec<SelectedScript>>,
     /// Captured at selection time because tests can change the process environment.
     pub(super) has_selection_override: bool,
     external_compiler_roots: Vec<PathBuf>,
@@ -270,6 +270,7 @@ impl ProjectPathsAwareFilter {
         graph: &GraphEdges<MultiCompilerParser>,
         files: &mut BTreeSet<PathBuf>,
         mut targets: Vec<ArtifactId>,
+        excluded: &[ArtifactId],
     ) -> InputVersions {
         // Select shared roots for multi-job scripts before single builds can reuse them.
         targets.sort_by(|a, b| {
@@ -289,7 +290,18 @@ impl ProjectPathsAwareFilter {
             }
         }
         if self.args().has_contract_filter() {
-            self.selected_scripts = Some(targets);
+            // A version suffix can come from a different profile. Only constrain versions
+            // when the contract filter excluded another build within this profile.
+            let excluded = excluded.iter().map(script_key).collect::<HashSet<_>>();
+            self.selected_scripts = Some(
+                targets
+                    .into_iter()
+                    .map(|id| SelectedScript {
+                        exact_version: excluded.contains(&script_key(&id)),
+                        id,
+                    })
+                    .collect(),
+            );
         }
         versions
     }
@@ -370,15 +382,10 @@ impl TestFilter for ProjectPathsAwareFilter {
         if let Some(targets) = &self.selected_scripts
             && self.script_only(&id.source)
         {
-            // Filtering can drop a suffix and change the compiler of an existing root.
-            // Only a version-qualified discovery name distinguishes versions within a profile.
-            let name = id.name.split('.').next().unwrap_or(&id.name);
+            let key = script_key(id);
             return targets.iter().any(|target| {
-                let (contract, suffix) = target.name.split_once('.').unwrap_or((&target.name, ""));
-                target.source == id.source
-                    && target.profile == id.profile
-                    && contract == name
-                    && (suffix.is_empty() || suffix == id.profile || target.version == id.version)
+                script_key(&target.id) == key
+                    && (!target.exact_version || target.id.version == id.version)
             });
         }
         self.matches_contract(&id.name)
@@ -419,6 +426,16 @@ impl fmt::Display for ProjectPathsAwareFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.args_filter.fmt(f)
     }
+}
+
+#[derive(Clone, Debug)]
+struct SelectedScript {
+    id: ArtifactId,
+    exact_version: bool,
+}
+
+fn script_key(id: &ArtifactId) -> (&Path, &str, &str) {
+    (&id.source, id.name.split('.').next().unwrap_or(&id.name), &id.profile)
 }
 
 #[cfg(test)]

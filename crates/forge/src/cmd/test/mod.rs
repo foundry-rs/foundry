@@ -1637,6 +1637,7 @@ impl TestArgs {
         // (notably for the `--rerun` failure list, which is persisted relative) but return the
         // original absolute source paths so downstream compilation can locate them.
         let mut targets = Vec::new();
+        let mut excluded = Vec::new();
         let mut files = output
             .artifact_ids()
             .filter_map(|(id, artifact)| {
@@ -1651,6 +1652,8 @@ impl TestArgs {
                         && is_runnable_test_contract(&output, config, &id, artifact, abi)
                     {
                         targets.push(id);
+                    } else if !test_filter.matches_contract(&id.name) {
+                        excluded.push(id);
                     }
                 }
                 None
@@ -1680,7 +1683,8 @@ impl TestArgs {
             .collect();
         // Filtering script jobs can change suite names, invalidating the inline config keys.
         let inline_config = targets.is_empty().then_some(inline_config);
-        let versions = test_filter.retain_script_roots(output.graph(), &mut files, targets);
+        let versions =
+            test_filter.retain_script_roots(output.graph(), &mut files, targets, &excluded);
         Ok((files, versions, inline_config))
     }
 
