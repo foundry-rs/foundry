@@ -8,7 +8,7 @@ use alloy_primitives::{Address, Bytes, hex};
 use foundry_compilers_core::utils;
 use regex::Regex;
 use serde::{Deserialize, Serialize, Serializer};
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{borrow::Cow, collections::BTreeMap, sync::LazyLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -272,6 +272,14 @@ impl BytecodeObject {
         }
     }
 
+    /// Returns the bytecode without a `0x` prefix, preserving library placeholders.
+    pub fn to_unprefixed_string(&self) -> Cow<'_, str> {
+        match self {
+            Self::Bytecode(code) => Cow::Owned(hex::encode(code)),
+            Self::Unlinked(code) => Cow::Borrowed(code.strip_prefix("0x").unwrap_or(code)),
+        }
+    }
+
     /// Returns the unlinked `String` if the object is unlinked.
     pub fn into_unlinked(self) -> Option<String> {
         match self {
@@ -454,10 +462,7 @@ pub fn serialize_bytecode_without_prefix<S>(
 where
     S: Serializer,
 {
-    match bytecode {
-        BytecodeObject::Bytecode(code) => s.serialize_str(&hex::encode(code)),
-        BytecodeObject::Unlinked(code) => s.serialize_str(code.strip_prefix("0x").unwrap_or(code)),
-    }
+    s.serialize_str(&bytecode.to_unprefixed_string())
 }
 
 // Replace all __$xxx$__ placeholders with 20 zero bytes

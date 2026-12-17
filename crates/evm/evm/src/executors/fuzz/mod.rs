@@ -591,7 +591,6 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         let mut result = FuzzTestResult {
             success,
             labels: call.labels.clone(),
-            traces: call.traces.clone(),
             debug_bytecodes: call.debug_bytecodes.clone(),
             breakpoints: Some(breakpoints),
             deprecated_cheatcodes,
@@ -603,10 +602,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             result.first_case = FuzzCase { gas: call.gas_used, stipend: call.stipend };
             result.gas_by_case.push((call.gas_used, call.stipend));
             result.line_coverage = call.line_coverage;
-            result.logs = call.logs;
-            result
-                .gas_report_traces
-                .extend(call.traces.into_iter().map(SparsedTraceArena::into_gas_report_arena));
+            result.traces = call.traces;
         } else {
             let reason = call
                 .skip_reason()
@@ -618,6 +614,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 .calldata
                 .get(4..)
                 .map_or_else(Vec::new, |data| func.abi_decode_input(data).unwrap_or_default());
+            result.traces.clone_from(&call.traces);
             result.counterexample = Some(CounterExample::Single(
                 BaseCounterExample::from_fuzz_tx(&tx, args, call.traces).with_fuzz_metadata(
                     FuzzRunMetadata::new(
@@ -627,8 +624,8 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                     ),
                 ),
             ));
-            result.logs = call.logs;
         }
+        result.logs = call.logs;
 
         Ok(result)
     }
@@ -711,7 +708,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 frontier_new_coverage,
             );
             let patches = if new_coverage && self.config.corpus.mutates_evm_comparisons() {
-                input_to_state_patches(state.0, &tx, func, &cmp_values)
+                input_to_state_patches(state.0, &tx, func, &cmp_values, false)
             } else {
                 Vec::new()
             };
@@ -865,14 +862,15 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 result.reason = reason.0;
             }
         } else {
-            let last_run_worker = &workers[last_run_worker_idx];
+            let last_run_worker = &mut workers[last_run_worker_idx];
             result.success = true;
             let planned_runs = if self.config.run.is_some() { 1 } else { self.config.runs };
             if shared_state.interrupted(planned_runs) {
                 result.skipped = true;
                 result.reason = Some("interrupted".to_string());
             }
-            result.traces = last_run_worker.traces.last().cloned();
+            // The gas report already includes the displayed trace.
+            result.traces = last_run_worker.traces.pop();
             result.debug_bytecodes.clone_from(&last_run_worker.debug_bytecodes);
             result.breakpoints = last_run_worker.breakpoints.clone();
             shown_case = last_run_worker.last_case.clone();

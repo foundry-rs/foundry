@@ -123,7 +123,8 @@ jobs:
         run: pip --version && pip install vyper==0.4.3
       - name: Install Z3
         # Pinned so the `forge test --symbolic` snapshot tests stay stable across solver versions.
-        if: runner.os == 'Linux'
+        # Targets without it exclude the tests that need z3; see `.github/scripts/matrices.py`.
+        if: matrix.z3
         run: pip install z3-solver==5.3.2.0 && z3 --version
 
       - name: Restore Foundry test cache
@@ -179,7 +180,7 @@ jobs:
         with:
           cache-bin: false
           workspaces: . -> ${{ steps.windows-target.outputs.cache-target || 'target' }}
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: nextest
       - name: Setup Git config

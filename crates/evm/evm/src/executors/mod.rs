@@ -1116,10 +1116,15 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
             .unwrap_or_default()
     }
 
-    /// Enables returning retained storage observations from committing setup calls.
-    /// Disable this before running tests so campaigns do not copy setup-only metadata.
-    pub const fn set_collect_setup_storage(&mut self, enabled: bool) {
+    /// Enables returning retained storage observations from committing setup calls, and, with
+    /// `record_create2_deployments`, recording the CREATE2 deployments that symbolic execution
+    /// compares its CREATE2 addresses with. Disable this before running tests so campaigns do not
+    /// copy setup-only metadata.
+    pub fn set_collect_setup_storage(&mut self, enabled: bool, record_create2_deployments: bool) {
         self.collect_setup_storage = enabled;
+        if let Some(cheats) = self.inspector_mut().cheatcodes.as_deref_mut() {
+            cheats.core.record_create2_deployments = enabled && record_create2_deployments;
+        }
     }
 }
 

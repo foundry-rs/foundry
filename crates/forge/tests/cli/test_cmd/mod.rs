@@ -39,6 +39,7 @@ mod internal_calls;
 mod invariant;
 mod logs;
 mod mutation;
+mod no_z3;
 mod repros;
 mod showmap;
 mod spec;

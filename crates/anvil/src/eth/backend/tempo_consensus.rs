@@ -535,8 +535,8 @@ impl Committee {
 
 const fn ensure_supported_hardfork(hardfork: TempoHardfork) -> Result<(), TempoConsensusError> {
     // Upstream appends new hardforks; extending support requires a wire-format review.
-    // T15 leaves the consensus wire format unchanged.
-    if hardfork as u64 <= TempoHardfork::T15 as u64 {
+    // T15 and T16 leave the consensus wire format unchanged.
+    if hardfork as u64 <= TempoHardfork::T16 as u64 {
         Ok(())
     } else {
         Err(TempoConsensusError::UnsupportedHardfork(hardfork))

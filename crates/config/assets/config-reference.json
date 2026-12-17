@@ -121,7 +121,7 @@
         "FOUNDRY_CACHE",
         "DAPP_CACHE"
       ],
-      "description": "Whether to cache compiler output so that unchanged sources are not recompiled.\n\nThe cache is stored in `cache_path`. When disabled, every build compiles all sources. The\n`--no-cache` flag disables the cache for one run, and `force` (or `--force`) clears it\nbefore building. The cache is also bypassed while `deny` is `warnings` or `notes`, so that\nwarnings are reported on every build."
+      "description": "Whether to cache compiler output so that unchanged sources are not recompiled.\n\nThe cache is stored in `cache_path`. When disabled, every build compiles and lints all\nsources. The `--no-cache` flag disables the cache for one run, and `force` (or `--force`)\nclears it before building. The compiler cache is also bypassed while `deny` is `warnings`\nor `notes`, so that warnings are reported on every build."
     },
     {
       "key": "cache_path",
@@ -134,7 +134,7 @@
         "DAPP_CACHE_PATH",
         "DAPP_TEST_CACHE_PATH"
       ],
-      "description": "Directory for the compiler cache and other project caches, relative to the project root.\n\nIt holds the compiler cache file (`solidity-files-cache.json`), the `forge coverage` and\nexternal compiler caches, and the sensitive parts of `forge script` broadcast logs, such as\nRPC URLs, which are kept out of `broadcast`. `test_failures_file` and `mutation_dir`\ndefault to paths under `cache` but are set separately, so changing `cache_path` does not\nmove them. The `--cache-path` flag overrides this setting."
+      "description": "Directory for the compiler cache and other project caches, relative to the project root.\n\nIt holds the compiler cache file (`solidity-files-cache.json`), the last lint-on-build\nresult (`lint-cache.json`), which `forge build` replays while the lint inputs are\nunchanged, the `forge coverage` and external compiler caches, and the sensitive parts of\n`forge script` broadcast logs, such as RPC URLs, which are kept out of `broadcast`.\n`test_failures_file` and `mutation_dir` default to paths under `cache` but are set\nseparately, so changing `cache_path` does not move them. The `--cache-path` flag overrides\nthis setting."
     },
     {
       "key": "dynamic_test_linking",
@@ -1154,7 +1154,7 @@
       "env": [
         "FOUNDRY_FUZZ_MUTATION_WEIGHT_CMP"
       ],
-      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
+      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution, or with argument values solved to flip them.\n\nValues are solved for calls that add coverage, by running the call again once for each\n`uint`, `int` or `address` word of its static arguments, up to 16 words, with that word\nchanged by one. A comparison operand that moves by exactly one with the word is then solved\nfor it. These extra calls run only with a corpus directory and EVM edge coverage, and in\ninvariant tests only on the first worker and not with `call_override`.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
     },
     {
       "key": "fuzz.failure_persist_dir",
@@ -1618,7 +1618,7 @@
       "env": [
         "FOUNDRY_INVARIANT_MUTATION_WEIGHT_CMP"
       ],
-      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
+      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution, or with argument values solved to flip them.\n\nValues are solved for calls that add coverage, by running the call again once for each\n`uint`, `int` or `address` word of its static arguments, up to 16 words, with that word\nchanged by one. A comparison operand that moves by exactly one with the word is then solved\nfor it. These extra calls run only with a corpus directory and EVM edge coverage, and in\ninvariant tests only on the first worker and not with `call_override`.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
     },
     {
       "key": "invariant.failure_persist_dir",

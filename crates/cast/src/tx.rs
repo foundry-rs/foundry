@@ -9,7 +9,7 @@ use alloy_provider::{PendingTransactionBuilder, Provider};
 use alloy_rpc_types::{AccessList, Authorization, TransactionInputKind};
 use alloy_signer::Signer;
 use alloy_transport::TransportError;
-use clap::Args;
+use clap::{Args, builder::RangedU64ValueParser};
 use eyre::{Result, WrapErr};
 use foundry_cli::{
     opts::{CliAuthorizationList, EthereumOpts, TempoOpts, TransactionOpts},
@@ -62,7 +62,7 @@ pub struct SendTxOpts {
     pub timeout: Option<u64>,
 
     /// Polling interval for transaction receipts (in seconds).
-    #[arg(long, alias = "poll-interval", env = "ETH_POLL_INTERVAL")]
+    #[arg(long, alias = "poll-interval", env = "ETH_POLL_INTERVAL", value_parser = poll_interval_parser())]
     pub poll_interval: Option<u64>,
 
     /// Ethereum options
@@ -72,6 +72,11 @@ pub struct SendTxOpts {
     /// Browser wallet options
     #[command(flatten)]
     pub browser: BrowserWalletOpts,
+}
+
+/// Alloy stores the interval in milliseconds and Tokio requires a nonzero period.
+pub(crate) fn poll_interval_parser() -> RangedU64ValueParser {
+    RangedU64ValueParser::new().range(1..=u64::MAX / 1_000)
 }
 
 /// Sets a provider's receipt polling to `--poll-interval` (in seconds) when one was given, and
@@ -816,7 +821,7 @@ where
                 && self.tx.gas_limit().is_none()
                 && (self.tx.nonce().is_some()
                     || self.tx.nonce_key().is_none_or(|key| key.is_zero())))
-            .then(|| self.gas_estimation_request());
+            .then(|| self.tx.clone());
             // The fee token only depends on fields that are final before filling, since this path
             // requires no EIP-7702 authorizations and no Tempo wallet key authorization, except
             // that a token inferred from the calls must cover the gas limit and fees; without
@@ -902,7 +907,7 @@ where
         if fill && self.tx.gas_limit().is_none() {
             let estimated = Self::estimate_gas(
                 &self.provider,
-                self.gas_estimation_request(),
+                self.tx.clone(),
                 self.gas_estimate_multiplier,
                 self.sponsored,
                 self.sponsor,
@@ -1061,11 +1066,6 @@ where
         let message = format!("Failed to estimate gas: {err}");
         Err(err).wrap_err(message)
     }
-
-    /// Returns the request to estimate gas with, which models a browser wallet's signature.
-    fn gas_estimation_request(&self) -> N::TransactionRequest {
-        if self.browser { self.tx.browser_wallet_gas_estimation_request() } else { self.tx.clone() }
-    }
 }
 
 /// Estimates the gas limit of `request` the way [`CastTxBuilder`] fills it, for a transaction a
@@ -1184,7 +1184,7 @@ mod tests {
     use super::*;
     use alloy_chains::NamedChain;
     use alloy_json_rpc::{RequestPacket, ResponsePacket};
-    use alloy_network::{AnyNetwork, Ethereum, NetworkTransactionBuilder};
+    use alloy_network::{AnyNetwork, Ethereum};
     use alloy_provider::{ProviderBuilder, mock::Asserter};
     use alloy_rpc_client::RpcClient;
     use alloy_sol_types::SolValue;
@@ -1472,34 +1472,6 @@ mod tests {
         assert!(estimate[0]["feeToken"].is_null());
     }
 
-    /// A browser wallet send estimates gas with the WebAuthn signature it will carry, also when its
-    /// fees are given and the estimate runs alongside the nonce lookup.
-    #[tokio::test]
-    async fn tempo_browser_concurrent_estimate_models_webauthn() {
-        let transport = BarrierTransport::new(
-            &[
-                ("eth_getTransactionCount", serde_json::json!("0x5")),
-                ("eth_estimateGas", serde_json::json!("0x5208")),
-            ],
-            &["eth_getTransactionCount", "eth_estimateGas"],
-        );
-        let requests = transport.requests.clone();
-        let provider = ProviderBuilder::new_with_network::<TempoNetwork>()
-            .connect_client(RpcClient::new(transport, true));
-
-        let args = ["--gas-price", "1", "--priority-gas-price", "1"];
-        let builder = tempo_builder(&provider, &args).await.with_browser_wallet();
-        timeout(Duration::from_secs(1), builder.build(Address::repeat_byte(0x22)))
-            .await
-            .expect("nonce and gas requests were not in flight together")
-            .unwrap();
-
-        let requests = requests.lock().unwrap();
-        let (_, estimate) =
-            requests.iter().find(|(method, _)| method == "eth_estimateGas").unwrap();
-        assert_eq!(estimate[0]["keyType"], "webAuthn");
-    }
-
     /// A Tempo nonce lane transaction estimates its gas with the lane's nonce, even when its fees
     /// are given and the estimate could otherwise run alongside the nonce lookup.
     #[tokio::test]
@@ -1565,49 +1537,6 @@ mod tests {
             requests.iter().find(|(method, _)| method == "eth_estimateGas").unwrap();
         assert_eq!(estimate[0]["nonce"], "0x3");
         assert!(estimate[0]["feeToken"].is_null());
-    }
-
-    #[tokio::test]
-    async fn browser_submission_resolves_type_after_tempo_fee_token() {
-        let asserter = Asserter::new();
-        let token = Address::repeat_byte(0x42);
-        asserter.push_success(&token.abi_encode());
-        let provider =
-            ProviderBuilder::new_with_network::<TempoNetwork>().connect_mocked_client(asserter);
-        let chain = Chain::from_id(4217);
-        let config = Config { chain: Some(chain), ..Default::default() };
-        let opts = TransactionOpts::parse_from([
-            "test",
-            "--gas-limit",
-            "21000",
-            "--nonce",
-            "0",
-            "--gas-price",
-            "1",
-            "--priority-gas-price",
-            "1",
-        ]);
-        let (mut tx, _) = CastTxBuilder::new(&provider, opts, &config)
-            .await
-            .unwrap()
-            .with_browser_wallet()
-            .with_to(Some(TO.into()))
-            .await
-            .unwrap()
-            .with_code_sig_and_args(None, None, Vec::new())
-            .await
-            .unwrap()
-            .build(Address::repeat_byte(0x22))
-            .await
-            .unwrap();
-        assert_eq!(tx.inner.transaction_type, None);
-        assert_eq!(tx.fee_token, None);
-
-        // Fee resolution happens after building and can change the submission type to Tempo AA.
-        resolve_and_set_fee_token(Some(&provider), &mut tx, None).await.unwrap();
-        tx.prep_for_submission();
-        assert_eq!(tx.inner.transaction_type, Some(0x76));
-        assert_eq!(tx.fee_token, Some(token));
     }
 
     // A sponsored estimate on a chain without a known schedule reads the hardfork once, for both

@@ -53,6 +53,16 @@ impl SymbolicExecutor {
         self.solver.set_deadline(self.deadline);
     }
 
+    /// Records the preimages of the CREATE2 deployments setup made, so a later CREATE2 address
+    /// compares with theirs.
+    fn record_setup_create2_preimages(&mut self, executor: &ExecutorView<'_>) {
+        for (_, deployer, salt, initcode) in executor.setup_create2_deployments() {
+            let salt = SymExpr::constant(&mut self.cx, (*salt).into());
+            let deployer = SymExpr::constant(&mut self.cx, address_word(*deployer));
+            concrete_initcode_create2_address_word(&mut self.cx, &deployer, salt, initcode);
+        }
+    }
+
     pub(super) fn check_timeout(&self) -> Result<(), SymbolicError> {
         if let Some(deadline) = self.deadline
             && Instant::now() >= deadline
@@ -134,7 +144,10 @@ impl SymbolicExecutor {
     ) -> Result<bool, SymbolicError> {
         Ok(matches!(
             outcome,
-            StepOutcome::Continue | StepOutcome::Forked | StepOutcome::AssumeRejected
+            StepOutcome::Continue
+                | StepOutcome::Forked
+                | StepOutcome::AssumeRejected
+                | StepOutcome::Skipped
         ) || self.deferred_path_is_feasible(state)?)
     }
 
@@ -233,7 +246,8 @@ impl SymbolicExecutor {
         };
         let (SymbolicRunResult::Safe { stats, .. }
         | SymbolicRunResult::Incomplete { stats, .. }
-        | SymbolicRunResult::Counterexample { stats, .. }) = &result;
+        | SymbolicRunResult::Counterexample { stats, .. }
+        | SymbolicRunResult::Skipped { stats, .. }) = &result;
         if let SymbolicRunResult::Counterexample { stats: stashed, .. } = &mut counterexample {
             *stashed = *stats;
         }
@@ -254,6 +268,7 @@ impl SymbolicExecutor {
         self.reset_run_state(branch_candidates.is_some());
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
+        self.record_setup_create2_preimages(&input.executor);
         if let Err(err) = self.solver.check_available() {
             return SymbolicRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -380,6 +395,7 @@ impl SymbolicExecutor {
         self.reset_run_state(true);
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
+        self.record_setup_create2_preimages(&input.executor);
         if let Err(err) = self.solver.check_available() {
             return SymbolicInvariantRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -410,6 +426,7 @@ impl SymbolicExecutor {
         self.reset_run_state(true);
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
+        self.record_setup_create2_preimages(&input.executor);
         if let Err(error) = self.solver.check_available() {
             return SymbolicInvariantCandidateSearchResult {
                 candidates: Vec::new(),
@@ -477,6 +494,10 @@ impl SymbolicExecutor {
         let mut deferred_worklist = VecDeque::new();
         let mut reverted_paths = 0usize;
         let mut normal_paths = 0usize;
+        // A skip known to be feasible, and the skips whose feasibility is checked only if no path
+        // succeeds or reverts.
+        let mut confirmed_skip = None;
+        let mut pending_skips = Vec::new();
         let mut success_input = None;
         let path_limit = self.config.path_width() as usize;
         let depth_limit = self.config.execution_depth() as usize;
@@ -502,6 +523,7 @@ impl SymbolicExecutor {
                 )?;
                 *completed_paths += 1;
                 reverted_paths += 1;
+                pending_skips.clear();
                 continue;
             }
             let _path_span = trace_span!(
@@ -547,9 +569,11 @@ impl SymbolicExecutor {
                     break;
                 }
                 let outcome = match outcome {
-                    // Like Forge, a test that ends with the global fail slot set has failed.
+                    // Like Forge, a test that ends with the global fail slot set has failed, and
+                    // so has one whose `failed()` reports a failure under `legacy_assertions`.
                     StepOutcome::Halt
-                        if self.global_fail_slot_set(&input.executor, &mut state)? =>
+                        if self.global_fail_slot_set(&input.executor, &mut state)?
+                            || self.legacy_failed(&input.executor, &mut state)? =>
                     {
                         StepOutcome::Failure
                     }
@@ -558,6 +582,25 @@ impl SymbolicExecutor {
                 match outcome {
                     StepOutcome::Continue => {}
                     StepOutcome::AssumeRejected | StepOutcome::Forked => break,
+                    StepOutcome::Skipped => {
+                        if normal_paths == 0 && reverted_paths == 0 && confirmed_skip.is_none() {
+                            let data = state
+                                .return_data
+                                .read_concrete(&mut self.cx, "symbolic revert data")?;
+                            let reason = SkipReason::decode(&data).and_then(|reason| reason.0);
+                            if state.take_deferred_feasibility_check() {
+                                pending_skips.push((
+                                    std::mem::take(&mut state.constraints),
+                                    state.world.replay_storage_symbols(),
+                                    reason,
+                                ));
+                            } else {
+                                confirmed_skip = Some(reason);
+                                pending_skips.clear();
+                            }
+                        }
+                        break;
+                    }
                     StepOutcome::Revert => {
                         self.collect_branch_candidate(
                             branch_candidates.as_deref_mut(),
@@ -566,6 +609,7 @@ impl SymbolicExecutor {
                         )?;
                         *completed_paths += 1;
                         reverted_paths += 1;
+                        pending_skips.clear();
                         break;
                     }
                     StepOutcome::Halt if state.expectations_satisfied() => {
@@ -580,15 +624,18 @@ impl SymbolicExecutor {
                             && success_input.as_ref().is_none_or(|(depth, _)| state.depth > *depth)
                         {
                             let input = match candidate {
-                                Some(input) => input,
+                                Some(input) => Some(input),
                                 None => {
-                                    self.materialize_root_input(input.function, &state, false)?.0
+                                    self.root_input_unless_invalid_keccak(input.function, &state)?
                                 }
                             };
-                            success_input = Some((state.depth, input));
+                            if let Some(input) = input {
+                                success_input = Some((state.depth, input));
+                            }
                         }
                         *completed_paths += 1;
                         normal_paths += 1;
+                        pending_skips.clear();
                         break;
                     }
                     StepOutcome::Halt | StepOutcome::ExceptionalHalt | StepOutcome::Failure => {
@@ -601,7 +648,18 @@ impl SymbolicExecutor {
                             "materializing counterexample from solver model"
                         );
                         let (SymbolicConcreteInput { args, calldata }, model) =
-                            self.materialize_root_input(input.function, &state, true)?;
+                            match self.materialize_root_input(input.function, &state, true) {
+                                Ok(materialized) => materialized,
+                                // Other paths may still fail with a model that validates.
+                                Err(SymbolicError::InvalidKeccakModel) => {
+                                    self.defer_incomplete(
+                                        "symbolic Keccak counterexample model did not validate",
+                                    );
+                                    *completed_paths += 1;
+                                    break;
+                                }
+                                Err(err) => return Err(err),
+                            };
                         let svm_returns = state
                             .svm_returns
                             .iter()
@@ -655,10 +713,7 @@ impl SymbolicExecutor {
                                         | opcode::CREATE
                                         | opcode::CREATE2
                                 )
-                            ) && !state
-                                .expected_emit
-                                .as_ref()
-                                .is_some_and(ExpectedEmit::failed),
+                            ) && !state.expected_emit_failed(),
                             stats: self.stats_with_paths(*completed_paths + 1),
                             fallback: None,
                         };
@@ -691,10 +746,38 @@ impl SymbolicExecutor {
             });
         }
 
+        // Like Forge, a test is skipped when no path succeeds or reverts and a feasible path skips.
         if normal_paths == 0 {
+            if confirmed_skip.is_none() {
+                for (constraints, replayable_storage, reason) in pending_skips {
+                    match self.solver.is_sat_with_replayable_storage(
+                        &mut self.cx,
+                        &constraints,
+                        &replayable_storage,
+                    ) {
+                        Ok(true) => {
+                            confirmed_skip = Some(reason);
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(SymbolicError::SolverUnknown) => self.defer_solver_unknown(),
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if let Some(reason) = confirmed_skip {
+                return Ok(SymbolicRunResult::Skipped {
+                    reason,
+                    stats: self.stats_with_paths(*completed_paths),
+                });
+            }
+            // A skip feasibility check the solver left undecided reports its own reason.
+            let (kind, reason) = self.deferred_incomplete().unwrap_or_else(|| {
+                (SymbolicStopReason::Stuck, "no successful symbolic paths".to_string())
+            });
             return Ok(SymbolicRunResult::Incomplete {
-                kind: SymbolicStopReason::Stuck,
-                reason: "no successful symbolic paths".to_string(),
+                kind,
+                reason,
                 stats: self.stats_with_paths(*completed_paths),
             });
         }
@@ -719,9 +802,23 @@ impl SymbolicExecutor {
             return Ok(None);
         }
 
-        let (input, _) = self.materialize_root_input(function, state, false)?;
-        candidates.push(input.clone());
-        Ok(Some(input))
+        let input = self.root_input_unless_invalid_keccak(function, state)?;
+        candidates.extend(input.clone());
+        Ok(input)
+    }
+
+    /// Returns a concrete input for `state`, or `None` when its only model contradicts the
+    /// symbolic Keccak heuristic.
+    fn root_input_unless_invalid_keccak(
+        &mut self,
+        function: &Function,
+        state: &PathState,
+    ) -> Result<Option<SymbolicConcreteInput>, SymbolicError> {
+        match self.materialize_root_input(function, state, false) {
+            Ok((input, _)) => Ok(Some(input)),
+            Err(SymbolicError::InvalidKeccakModel) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns a model for `state`, meeting its witness preferences when it can.

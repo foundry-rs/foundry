@@ -21,9 +21,7 @@ pub fn run() -> Result<()> {
 
 /// Setup the exception handler and other utilities.
 pub fn setup() -> Result<Vec<String>> {
-    let warnings = utils::common_setup();
-
-    Ok(warnings)
+    utils::common_setup()
 }
 
 /// Run the subcommand.

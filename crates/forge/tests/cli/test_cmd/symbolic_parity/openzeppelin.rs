@@ -1,5 +1,4 @@
 use super::{assert_symbolic, assert_symbolic_witness};
-use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -9,8 +8,6 @@ use foundry_test_utils::{forgetest_init, str};
 // assets after depositing 1 wei, so the next depositor's shares round to 0.
 #[forgetest_init]
 fn erc4626_inflation_attack(prj: _, cmd: _) {
-    skip_unless_z3!("erc4626_inflation_attack");
-
     prj.add_test(
         "Erc4626Inflation.t.sol",
         r#"
@@ -83,8 +80,6 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 // witnesses the property violation `balanceOf(spender) > max(N1, N2)`.
 #[forgetest_init]
 fn erc20_approve_race(prj: _, cmd: _) {
-    skip_unless_z3!("erc20_approve_race");
-
     prj.add_test(
         "Erc20ApproveRace.t.sol",
         r#"
@@ -164,8 +159,6 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 // zero address after mint. Symbolic invariant should PROVE within depth 2.
 #[forgetest_init]
 fn erc721_unique_ownership_passes(prj: _, cmd: _) {
-    skip_unless_z3!("erc721_unique_ownership_passes");
-
     prj.add_test(
         "Erc721Ownership.t.sol",
         r#"
@@ -223,8 +216,6 @@ Ran 1 test for test/Erc721Ownership.t.sol:Erc721Ownership
 // what they put in. Engine should PROVE this for an honest 1:1 vault.
 #[forgetest_init]
 fn erc4626_roundtrip_passes(prj: _, cmd: _) {
-    skip_unless_z3!("erc4626_roundtrip_passes");
-
     prj.add_test(
         "Erc4626Roundtrip.t.sol",
         r#"

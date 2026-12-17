@@ -512,6 +512,10 @@ impl CompilerSettings for SolcSettings {
         f(&mut self.settings.output_selection);
     }
 
+    fn can_use_cached_outputs(&self, other: &Self) -> bool {
+        self.settings.output_selection.is_subset_of(&other.settings.output_selection)
+    }
+
     fn can_use_cached(&self, other: &Self) -> bool {
         let Self {
             settings:
@@ -521,7 +525,7 @@ impl CompilerSettings for SolcSettings {
                     optimizer,
                     model_checker,
                     metadata,
-                    output_selection,
+                    output_selection: _,
                     evm_version,
                     via_ir,
                     via_ssa_cfg,
@@ -545,7 +549,7 @@ impl CompilerSettings for SolcSettings {
             && *debug == other.settings.debug
             && *solar == other.settings.solar
             && *libraries == other.settings.libraries
-            && output_selection.is_subset_of(&other.settings.output_selection)
+            && self.can_use_cached_outputs(other)
             && self.cli_settings.extra_args == other.cli_settings.extra_args
     }
 

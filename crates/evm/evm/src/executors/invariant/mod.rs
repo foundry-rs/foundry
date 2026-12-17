@@ -1304,6 +1304,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                     current_tx,
                                     &function,
                                     &call_cmp_values,
+                                    true,
                                 );
                             }
                             if call_new_coverage {
@@ -1464,6 +1465,8 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                 run_cancelled = outcome.cancelled;
                                 outcome.continues
                             } else {
+                                // Sample handler calls between invariant checks too.
+                                current_run.run_traces.extend(result.traces);
                                 true
                             };
 

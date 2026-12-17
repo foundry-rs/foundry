@@ -4043,7 +4043,7 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 +=====================================================================================================================+
 | Deployment Cost                                                | Deployment Size |       |        |       |         |
 |----------------------------------------------------------------+-----------------+-------+--------+-------+---------|
-|                                                         132471 |             396 |       |        |       |         |
+|                                                         132459 |             396 |       |        |       |         |
 |----------------------------------------------------------------+-----------------+-------+--------+-------+---------|
 |                                                                |                 |       |        |       |         |
 |----------------------------------------------------------------+-----------------+-------+--------+-------+---------|
@@ -4066,7 +4066,7 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
   {
     "contract": "test/FallbackWithCalldataTest.sol:CounterWithFallback",
     "deployment": {
-      "gas": 132471,
+      "gas": 132459,
       "size": 396
     },
     "functions": {
@@ -5695,8 +5695,11 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 #[forgetest]
 async fn gas_report_fuzz_invariant(prj: _, cmd: _) {
-    // speed up test by running with depth of 15
-    prj.update_config(|config| config.invariant.depth = 15);
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 3;
+        config.invariant.check_interval = 2;
+    });
 
     prj.insert_ds_test();
     prj.add_source(
@@ -5705,7 +5708,8 @@ async fn gas_report_fuzz_invariant(prj: _, cmd: _) {
 import "./test.sol";
 
 contract Foo {
-    function foo() public {}
+    uint256 public count;
+    function foo() public { count++; }
 }
 
 contract Bar {
@@ -5720,7 +5724,11 @@ contract FooBarTest is DSTest {
     }
 
     function invariant_dummy() public {
-        assertTrue(true);
+        assertTrue(targetContract.count() <= 3);
+    }
+
+    function invariant_max() public view returns (int256) {
+        return int256(targetContract.count());
     }
 
     function testFuzz_bar(uint256 _val) public {
@@ -5730,7 +5738,28 @@ contract FooBarTest is DSTest {
     "#,
     );
 
-    cmd.args(["test", "--gas-report"]).assert_success();
+    // Each mode reports all three handler calls and only the final invariant read.
+    let expected = str![[r#"
+[
+  {
+    "contract": "src/Contracts.sol:Foo",
+    "functions": {
+      "foo()": { "calls": 3, "...": "{...}" },
+      "count()": { "calls": 1, "...": "{...}" }
+    },
+    "...": "{...}"
+  },
+  { "contract": "src/Contracts.sol:Bar", "...": "{...}" }
+]
+"#]];
+    for (invariant, samples) in [("invariant_dummy", 1), ("invariant_max", 1), ("invariant_max", 0)]
+    {
+        prj.update_config(|config| config.invariant.gas_report_samples = samples);
+        cmd.forge_fuse()
+            .args(["test", "--gas-report", "--json", "--match-test"])
+            .arg(format!("testFuzz_bar|{invariant}"))
+            .assert_json_stdout(expected.clone());
+    }
 }
 
 // <https://github.com/foundry-rs/foundry/issues/5847>

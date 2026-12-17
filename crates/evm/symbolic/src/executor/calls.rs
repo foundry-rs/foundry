@@ -1,6 +1,6 @@
 use super::*;
 use alloy_sol_types::{SolType, sol_data};
-use foundry_cheatcodes_spec::Vm::VmCalls;
+use foundry_cheatcodes_spec::Vm::{VmCalls, labelCall};
 use foundry_common::ErrorExt;
 
 impl SymbolicExecutor {
@@ -418,8 +418,9 @@ impl SymbolicExecutor {
         Ok(Some(state.call_mocks[idx].next_outcome(&mut self.cx)))
     }
 
-    /// Selects the most specific `vm.mockCall` matching this call, with the constraints of the
-    /// match, before deciding whether it answers the call, as Forge does.
+    /// Selects the most specific `vm.mockCall` matching this call, the latest of equally specific
+    /// ones, with the constraints of the match, before deciding whether it answers the call, as
+    /// Forge does.
     fn select_call_mock(
         &mut self,
         state: &PathState,
@@ -442,7 +443,7 @@ impl SymbolicExecutor {
             let specificity = state.call_mocks[idx].specificity();
             if best.as_ref().is_none_or(
                 |(_, best_specificity, _): &(usize, (usize, bool), Vec<SymBoolExpr>)| {
-                    specificity > *best_specificity
+                    specificity >= *best_specificity
                 },
             ) {
                 best = Some((idx, specificity, constraints));
@@ -862,71 +863,130 @@ impl SymbolicExecutor {
         worklist: &mut VecDeque<PathState>,
         log: SymbolicLog,
     ) -> Result<StepOutcome, SymbolicError> {
-        let Some(mut expected) = state.expected_emit.take() else {
+        // Like Forge's `observe_log`, a log changes nothing once every expectation is found.
+        if state.expected_emits.iter().all(|expected| expected.found()) {
             state.record_log(log);
             return Ok(StepOutcome::Continue);
-        };
-
-        if let Some(template) = expected.template().cloned() {
-            // Like Forge, a log that does not match keeps the expectation pending for a later
-            // log, so a feasible mismatch continues on its own path.
-            let condition = match expected.match_condition(&mut self.cx, &template, &log) {
-                Some(condition) => condition,
-                None if expected.is_forbidden() => {
-                    return Err(SymbolicError::Unsupported(
+        }
+        // A log matching a `count = 0` expectation reverts the emitting frame first.
+        let mut forbidden = Vec::new();
+        for expected in &state.expected_emits {
+            if let Some(template) = expected.template()
+                && expected.is_forbidden()
+                && !expected.found()
+            {
+                forbidden.push(expected.match_condition(&mut self.cx, template, &log).ok_or(
+                    SymbolicError::Unsupported(
                         "symbolic vm.expectEmit count 0 with symbolic log size",
-                    ));
-                }
-                None => {
-                    // The log may still match, so its mismatch path alone cannot prove the test.
-                    self.defer_incomplete("symbolic vm.expectEmit with symbolic log size");
-                    SymBoolExpr::constant(&mut self.cx, false)
-                }
-            };
-            let (match_constraints, match_sat) =
-                self.constraints_with_condition(state, condition.clone())?;
-            if !match_sat {
-                state.expected_emit = Some(expected);
-                state.record_log(log);
-                return Ok(StepOutcome::Continue);
+                    ),
+                )?);
             }
-            let mismatch = condition.not(&mut self.cx);
-            if let Some(constraints) = self.constraints_for_condition(state, mismatch)? {
-                let mut mismatch_state = state.clone();
-                mismatch_state.constraints = constraints;
-                mismatch_state.expected_emit = Some(expected.clone());
-                mismatch_state.record_log(log.clone());
-                worklist.push_back(mismatch_state);
+        }
+        let forbidden = SymBoolExpr::or(&mut self.cx, forbidden);
+        let (forbidden_constraints, forbidden_sat) =
+            self.constraints_with_condition(state, forbidden.clone())?;
+        let allowed = forbidden.not(&mut self.cx);
+        let allowed_constraints =
+            if forbidden_sat { self.constraints_for_condition(state, allowed)? } else { None };
+
+        // Like Forge, a log without topics cannot fill the template of a non-anonymous
+        // expectation and reverts the emitting frame.
+        let index = state.expected_emit_to_observe();
+        if let Some(index) = index
+            && let expected = &state.expected_emits[index]
+            && expected.template().is_none()
+            && !expected.is_anonymous()
+            && !log.has_topics()
+        {
+            if forbidden_sat && allowed_constraints.is_some() {
+                return Err(SymbolicError::Unsupported(
+                    "symbolic vm.expectEmit count 0 with an anonymous log",
+                ));
             }
-            state.constraints = match_constraints;
-            if expected.is_forbidden() {
-                // Like Forge, a log matching a `count = 0` expectation reverts the emitting frame.
-                state.expected_emit = Some(expected);
+            if forbidden_sat {
                 return self.revert_expect_emit(
                     executor,
                     state,
                     "log emitted but expected 0 times",
                 );
             }
-            if !expected.consume_one() {
-                state.expected_emit = Some(expected);
-            }
-        } else {
-            // Like Forge, a log without topics cannot fill the template of a non-anonymous
-            // expectation and reverts the emitting frame.
-            if !expected.is_anonymous() && !log.has_topics() {
-                return self.revert_expect_emit(
-                    executor,
-                    state,
-                    "use vm.expectEmitAnonymous to match anonymous events",
-                );
-            }
-            expected.set_template(log.clone());
-            state.expected_emit = Some(expected);
+            // Like Forge, the expectation it could not fill is dropped.
+            state.expected_emits.remove(index);
+            return self.revert_expect_emit(
+                executor,
+                state,
+                "use vm.expectEmitAnonymous to match anonymous events",
+            );
         }
 
+        if !forbidden_sat {
+            self.observe_expected_log(state, worklist, index, log)?;
+            return Ok(StepOutcome::Continue);
+        }
+        if let Some(constraints) = allowed_constraints {
+            let mut allowed_state = state.clone();
+            allowed_state.constraints = constraints;
+            self.observe_expected_log(&mut allowed_state, worklist, index, log)?;
+            worklist.push_back(allowed_state);
+        }
+        state.constraints = forbidden_constraints;
+        self.revert_expect_emit(executor, state, "log emitted but expected 0 times")
+    }
+
+    /// Fills or checks the expectation at `index` with `log`, as Forge's `observe_log` does, and
+    /// records the log. A feasible mismatch of a checked log continues on its own path.
+    fn observe_expected_log(
+        &mut self,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        index: Option<usize>,
+        log: SymbolicLog,
+    ) -> Result<(), SymbolicError> {
+        let Some(index) = index else {
+            state.record_log(log);
+            return Ok(());
+        };
+        let mut expected = state.expected_emits.remove(index);
+        let Some(template) = expected.template().cloned() else {
+            expected.set_template(log.clone());
+            state.expected_emits.insert(index, expected);
+            state.record_log(log);
+            return Ok(());
+        };
+
+        // Like Forge, a log that does not match keeps the expectation pending for a later log, at
+        // the front of the queue.
+        let condition = match expected.match_condition(&mut self.cx, &template, &log) {
+            Some(condition) => condition,
+            None => {
+                // The log may still match, so its mismatch path alone cannot prove the test.
+                self.defer_incomplete("symbolic vm.expectEmit with symbolic log size");
+                SymBoolExpr::constant(&mut self.cx, false)
+            }
+        };
+        let (match_constraints, match_sat) =
+            self.constraints_with_condition(state, condition.clone())?;
+        if !match_sat {
+            state.expected_emits.insert(0, expected);
+            state.record_log(log);
+            return Ok(());
+        }
+        let mismatch = condition.not(&mut self.cx);
+        if let Some(constraints) = self.constraints_for_condition(state, mismatch)? {
+            let mut mismatch_state = state.clone();
+            mismatch_state.constraints = constraints;
+            mismatch_state.expected_emits.insert(0, expected.clone());
+            mismatch_state.record_log(log.clone());
+            worklist.push_back(mismatch_state);
+        }
+        state.constraints = match_constraints;
+        if expected.consume_one() {
+            state.expected_emits.push(expected);
+        } else {
+            state.expected_emits.insert(0, expected);
+        }
         state.record_log(log);
-        Ok(StepOutcome::Continue)
+        Ok(())
     }
 
     /// Return data of a call that failed the pending `vm.expectEmit`: an ABI-encoded string
@@ -1063,8 +1123,23 @@ impl SymbolicExecutor {
                         .try_into()
                         .map_err(|_| SymbolicError::Unsupported("symbolic cheatcode selector"))?
                 };
+                // Forge calls `failed()` with the cheatcode state from before the test, so only
+                // cheatcodes that read none of it answer there as they do on this path.
+                if state.world.in_legacy_failed_call()
+                    && (compatibility_cheatcode
+                        || !VmCalls::name_by_selector(selector).is_some_and(|name| {
+                            matches!(name, "load" | "assume" | "skip" | "bound")
+                                || name.starts_with("assert")
+                        }))
+                {
+                    return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+                }
                 let full_word_array_assertion =
                     to == CHEATCODE_ADDRESS && is_full_word_array_assertion(selector);
+                // These handlers prove that a symbolic input size holds their arguments, so a
+                // shorter input, which Forge rejects, is not assumed away.
+                let proves_input_size = full_word_array_assertion
+                    || (to == CHEATCODE_ADDRESS && selector == labelCall::SELECTOR);
                 let min_size = if to == CHEATCODE_ADDRESS {
                     foundry_cheatcode_min_input_size(selector)
                 } else {
@@ -1078,11 +1153,14 @@ impl SymbolicExecutor {
                             "symbolic cheatcode CALL input size",
                         ));
                     }
-                    if !full_word_array_assertion
-                        && state.lower_bound_usize(&in_size_word) < min_size
-                        && !self.assume_expr_at_least(state, &in_size_word, min_size)?
+                    // Forge reverts a call too short to decode, so a shorter size is not assumed
+                    // away.
+                    if !proves_input_size
+                        && !self.proves_expr_at_least(state, &in_size_word, min_size)?
                     {
-                        return Ok(StepOutcome::AssumeRejected);
+                        return Err(SymbolicError::Unsupported(
+                            "symbolic cheatcode CALL input size",
+                        ));
                     }
                 } else if concrete_input.is_none() && !full_word_array_assertion {
                     // The decoder needs concrete bytes at a concrete offset. Without it, never read
@@ -1306,6 +1384,12 @@ impl SymbolicExecutor {
                 return Ok(StepOutcome::Forked);
             }
             return result;
+        }
+
+        // A call from Forge's `failed()` would see the cheatcode state `setUp` and the test left,
+        // such as pranks, broadcasts, mocks, and expectations, which is not modeled here.
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
         }
 
         if to == HARDHAT_CONSOLE_ADDRESS {
@@ -2049,6 +2133,9 @@ impl SymbolicExecutor {
         out_offset: SymExpr,
         out_size: BoundedCopySize,
     ) -> Result<StepOutcome, SymbolicError> {
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
+        }
         let mut candidates = state.world.symbolic_call_targets(&mut self.cx, executor)?;
         candidates.push(SYMBOLIC_VM_COMPAT_ADDRESS);
         if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
@@ -2507,7 +2594,7 @@ impl SymbolicExecutor {
         let mut mocks = (0..state.call_mocks.len()).collect::<Vec<_>>();
         mocks.sort_by_key(|idx| {
             let (len, has_value) = state.call_mocks[*idx].specificity();
-            (std::cmp::Reverse(len), std::cmp::Reverse(has_value), *idx)
+            (std::cmp::Reverse(len), std::cmp::Reverse(has_value), std::cmp::Reverse(*idx))
         });
         for idx in mocks {
             if let Some(condition) =

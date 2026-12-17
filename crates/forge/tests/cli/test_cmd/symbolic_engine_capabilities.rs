@@ -1,5 +1,4 @@
 use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness};
-use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -10,8 +9,6 @@ use foundry_test_utils::{forgetest_init, str};
 // deposit. The symbolic engine must follow the cross-contract call stack.
 #[forgetest_init]
 fn reentrancy_dao_classic(prj: _, cmd: _) {
-    skip_unless_z3!("reentrancy_dao_classic");
-
     prj.add_test(
         "ReentrancyDao.t.sol",
         r#"
@@ -93,8 +90,6 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 // trigger the action — symbolic execution must find that path.
 #[forgetest_init]
 fn tx_origin_auth_bypass(prj: _, cmd: _) {
-    skip_unless_z3!("tx_origin_auth_bypass");
-
     prj.add_test(
         "TxOriginBypass.t.sol",
         r#"
@@ -171,8 +166,6 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 // designed so a correct symbolic ecrecover produces a [FAIL] counterexample.
 #[forgetest_init]
 fn ecrecover_basic_modeling(prj: _, cmd: _) {
-    skip_unless_z3!("ecrecover_basic_modeling");
-
     prj.add_test(
         "EcrecoverBasic.t.sol",
         r#"
@@ -216,8 +209,6 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 // failure.
 #[forgetest_init]
 fn ecrecover_replay_revert_is_not_counterexample(prj: _, cmd: _) {
-    skip_unless_z3!("ecrecover_replay_revert_is_not_counterexample");
-
     prj.add_test(
         "EcrecoverReplayRevert.t.sol",
         r#"
@@ -330,8 +321,6 @@ contract EcrecoverReplayRevert is Test {
 // that's a separate engine/solver capability to track.
 #[forgetest_init]
 fn solady_min_max_identities_pass(prj: _, cmd: _) {
-    skip_unless_z3!("solady_min_max_identities_pass");
-
     prj.add_test(
         "SoladyMinMax.t.sol",
         r#"
@@ -378,8 +367,6 @@ Ran 1 test for test/SoladyMinMax.t.sol:SoladyMinMax
 // unbounded-integer approximation.
 #[forgetest_init]
 fn word_ring_distributivity_passes(prj: _, cmd: _) {
-    skip_unless_z3!("word_ring_distributivity_passes");
-
     prj.add_test(
         "WordRingDistributivity.t.sol",
         r#"
@@ -413,8 +400,6 @@ Ran 1 test for test/WordRingDistributivity.t.sol:WordRingDistributivity
 // within one external call).
 #[forgetest_init]
 fn cancun_transient_storage(prj: _, cmd: _) {
-    skip_unless_z3!("cancun_transient_storage");
-
     prj.add_test(
         "CancunTransient.t.sol",
         r#"
@@ -449,8 +434,6 @@ Ran 1 test for test/CancunTransient.t.sol:CancunTransient
 // STATICCALL is not isolated. Without isolation, every check passes.
 #[forgetest_init]
 fn symbolic_isolated_calls_are_transactions(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_isolated_calls_are_transactions");
-
     prj.add_test(
         "SymbolicIsolation.t.sol",
         r#"
@@ -621,8 +604,6 @@ Suite result: ok. 8 passed; 0 failed; 0 skipped; [ELAPSED]
 // symbolic engine.
 #[forgetest_init]
 fn push0_shanghai(prj: _, cmd: _) {
-    skip_unless_z3!("push0_shanghai");
-
     prj.add_test(
         "Push0Shanghai.t.sol",
         r#"
@@ -658,8 +639,6 @@ Ran 1 test for test/Push0Shanghai.t.sol:Push0Shanghai
 // out the solver in the same way mulDiv equivalence does.
 #[forgetest_init]
 fn byteswap_uint16_involution_passes(prj: _, cmd: _) {
-    skip_unless_z3!("byteswap_uint16_involution_passes");
-
     prj.add_test(
         "ByteswapInvolution.t.sol",
         r#"
@@ -692,8 +671,6 @@ Ran 1 test for test/ByteswapInvolution.t.sol:ByteswapInvolution
 // a symbolic word through scratch memory correctly.
 #[forgetest_init]
 fn mcopy_cancun_roundtrip(prj: _, cmd: _) {
-    skip_unless_z3!("mcopy_cancun_roundtrip");
-
     prj.add_test(
         "McopyCancun.t.sol",
         r#"
@@ -731,8 +708,6 @@ Ran 1 test for test/McopyCancun.t.sol:McopyCancun
 // only that they're not rejected as unsupported.
 #[forgetest_init]
 fn cancun_blob_opcodes_accessible(prj: _, cmd: _) {
-    skip_unless_z3!("cancun_blob_opcodes_accessible");
-
     prj.add_test(
         "CancunBlobOps.t.sol",
         r#"
@@ -780,8 +755,6 @@ Ran 2 tests for test/CancunBlobOps.t.sol:CancunBlobOps
 // ---------------------------------------------------------------------------
 #[forgetest_init]
 fn istanbul_chainid_selfbalance(prj: _, cmd: _) {
-    skip_unless_z3!("istanbul_chainid_selfbalance");
-
     prj.add_test(
         "IstanbulOps.t.sol",
         r#"
@@ -819,8 +792,6 @@ Ran 1 test for test/IstanbulOps.t.sol:IstanbulOps
 // this exactly.
 #[forgetest_init]
 fn sdiv_min_int_overflow_semantics(prj: _, cmd: _) {
-    skip_unless_z3!("sdiv_min_int_overflow_semantics");
-
     prj.add_test(
         "SdivMinInt.t.sol",
         r#"
@@ -858,8 +829,6 @@ Ran 1 test for test/SdivMinInt.t.sol:SdivMinInt
 // same way mulDiv equivalence is).
 #[forgetest_init]
 fn exp_small_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("exp_small_bounded");
-
     prj.add_test(
         "ExpSmallBounded.t.sol",
         r#"
@@ -894,8 +863,6 @@ Ran 1 test for test/ExpSmallBounded.t.sol:ExpSmallBounded
 // ---------------------------------------------------------------------------
 #[forgetest_init]
 fn pranked_value_transfer_roundtrip(prj: _, cmd: _) {
-    skip_unless_z3!("pranked_value_transfer_roundtrip");
-
     prj.add_test(
         "PrankedValueTransfer.t.sol",
         r#"
@@ -956,8 +923,6 @@ Ran 1 test for test/PrankedValueTransfer.t.sol:PrankedValueTransfer
 
 #[forgetest_init]
 fn pranked_self_value_transfer(prj: _, cmd: _) {
-    skip_unless_z3!("pranked_self_value_transfer");
-
     prj.add_test(
         "PrankedSelfValueTransfer.t.sol",
         r#"
@@ -999,8 +964,6 @@ Ran 1 test for test/PrankedSelfValueTransfer.t.sol:PrankedSelfValueTransfer
 // that checks several roles, so the executor merges such branches instead of forking on them.
 #[forgetest_init]
 fn merges_pure_branch_diamonds_in_role_checks(prj: _, cmd: _) {
-    skip_unless_z3!("merges_pure_branch_diamonds_in_role_checks");
-
     prj.add_test(
         "RoleManager.t.sol",
         r#"
@@ -1148,8 +1111,6 @@ Ran 3 tests for test/RoleManager.t.sol:RoleManagerTest
 // fork, also when it runs in a loop.
 #[forgetest_init]
 fn constant_ternary_stays_concrete(prj: _, cmd: _) {
-    skip_unless_z3!("constant_ternary_stays_concrete");
-
     prj.add_test(
         "ConstantTernary.t.sol",
         r#"
@@ -1205,8 +1166,6 @@ Ran 4 tests for test/ConstantTernary.t.sol:ConstantTernary
 // leaves room for the arm that runs but not for the longer one.
 #[forgetest_init]
 fn constrained_ternary_forks(prj: _, cmd: _) {
-    skip_unless_z3!("constrained_ternary_forks");
-
     prj.add_test(
         "ConstrainedTernary.t.sol",
         r#"
@@ -1247,8 +1206,6 @@ Ran 2 tests for test/ConstrainedTernary.t.sol:ConstrainedTernary
 // `svm.createBytes`/`svm.createString`, or `vm.mockCall`/`vm.mockCallRevert`.
 #[forgetest_init]
 fn post_merge_constrained_ternary_splits(prj: _, cmd: _) {
-    skip_unless_z3!("post_merge_constrained_ternary_splits");
-
     prj.add_test(
         "PostMergeTernary.t.sol",
         r#"
@@ -1368,8 +1325,6 @@ Ran 9 tests for test/PostMergeTernary.t.sol:PostMergeTernary
 // forking, and a loop that would iterate too often for one region forks within one more timeout.
 #[forgetest_init]
 fn loop_exit_merge(prj: _, cmd: _) {
-    skip_unless_z3!("loop_exit_merge");
-
     prj.add_test(
         "SymbolicLoopExits.t.sol",
         r#"
@@ -1546,8 +1501,6 @@ Suite result: FAILED. 3 passed; 7 failed; 0 skipped; [ELAPSED]
 // JUMPI falls off the end of the code is a pure loop like one that a STOP follows.
 #[forgetest_init]
 fn loop_exit_merge_contexts(prj: _, cmd: _) {
-    skip_unless_z3!("loop_exit_merge_contexts");
-
     prj.add_test(
         "SymbolicLoopContexts.t.sol",
         r#"
@@ -1610,8 +1563,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 // second pass fails on its first path, which the reported path count includes.
 #[forgetest_init]
 fn loop_exit_merge_counterexample_paths(prj: _, cmd: _) {
-    skip_unless_z3!("loop_exit_merge_counterexample_paths");
-
     prj.add_test(
         "SymbolicLoopPaths.t.sol",
         r#"

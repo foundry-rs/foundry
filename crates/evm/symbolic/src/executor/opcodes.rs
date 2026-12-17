@@ -762,6 +762,10 @@ impl SymbolicExecutor {
                 };
                 state.stack.push(value)?;
             }
+            // Forge's `failed()` call reads block hashes from an empty backend.
+            opcode::BLOCKHASH if state.world.in_legacy_failed_call() => {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+            }
             opcode::BLOCKHASH => {
                 let number = state.stack.pop()?;
                 let hash = state.block.block_hash_word(&mut self.cx, executor, number)?;
@@ -1421,6 +1425,12 @@ impl SymbolicExecutor {
                 state.return_data = SymReturnData::empty(&mut self.cx);
                 return Ok(StepOutcome::Halt);
             }
+            // Forge's `failed()` call looks environment overrides up without the fork.
+            opcode::CHAINID | opcode::BASEFEE | opcode::GASPRICE | opcode::BLOBHASH
+                if executor.env_overrides_on_fork && state.world.in_legacy_failed_call() =>
+            {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+            }
             opcode::CHAINID => {
                 let value = state.block.chain_id.clone();
                 state.stack.push(value)?;
@@ -1700,24 +1710,32 @@ impl SymbolicExecutor {
             }
             // Like Forge's `call_end_hook`, which returns once the revert settles, the test call
             // ends here without checking a count left unmet or other pending expectations.
-            state.expected_emit = None;
+            state.expected_emits.clear();
             state.expected_calls.clear();
             state.expected_creates.clear();
+            state.test_revert_expected = true;
             return Ok(StepOutcome::Halt);
         }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
-        // or a `vm.skip` that reaches the top frame discards the run. Invariant predicates still
-        // treat it as a revert.
+        // or a `vm.skip` that reaches the top frame discards the run, and a test whose runs all
+        // skip is skipped. Invariant predicates still treat it as a revert. In the test frame, only
+        // the exact revert data of a `vm.skip` skips, and other revert data that starts like it is
+        // an ordinary revert.
         if !state.invariant_predicate
-            && data
-                .as_deref()
-                .is_ok_and(|data| data == MAGIC_ASSUME || data.starts_with(MAGIC_SKIP))
+            && let Ok(data) = data.as_deref()
+            && (data == MAGIC_ASSUME || data.starts_with(MAGIC_SKIP))
         {
-            return Ok(StepOutcome::AssumeRejected);
+            if data == MAGIC_ASSUME || state.root_calldata.is_none() {
+                return Ok(StepOutcome::AssumeRejected);
+            }
+            if state.skip_payloads.iter().any(|payload| payload == data) {
+                return Ok(StepOutcome::Skipped);
+            }
         }
         // Like Forge, a test that reverts after a failed assertion fails, even when the assertion
-        // was caught or only set the fail slot.
-        if state.root_calldata.is_some() && state.assertion_failed {
+        // was caught or only set the fail slot, or after `vm.revertToState` restored a failure.
+        if state.root_calldata.is_some() && (state.assertion_failed || state.state_snapshot_failure)
+        {
             return Ok(StepOutcome::Failure);
         }
         // In `check*`/`prove*` tests, a `CheatcodeError` that reaches the top frame, such as an
@@ -1750,9 +1768,7 @@ impl SymbolicExecutor {
         }
         // A call that failed a pending `vm.expectEmit` reverted with a bare string, so an
         // uncaught failure is classified from the expectation, not from the revert data.
-        if state.root_calldata.is_some()
-            && state.expected_emit.as_ref().is_some_and(ExpectedEmit::failed)
-        {
+        if state.root_calldata.is_some() && state.expected_emit_failed() {
             return Ok(StepOutcome::Failure);
         }
         Ok(StepOutcome::Revert)

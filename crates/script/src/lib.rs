@@ -551,6 +551,7 @@ impl ScriptArgs {
                  --tempo.sponsor-signer or --tempo.sponsor-sig"
             );
         }
+        self.tempo.ensure_browser_unsponsored(self.wallets.browser.browser)?;
         eyre::ensure!(
             self.tempo.configurable_access_key.is_none(),
             "--tempo.configurable-access-key is not supported by forge script; use cast send"
@@ -1536,7 +1537,7 @@ async fn prepare_script_source(
     Ok(())
 }
 
-const fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequirements {
+fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequirements {
     TraceRequirements::none()
         .with_calls(true)
         .with_debug_recording(debug)
@@ -1546,6 +1547,7 @@ const fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequire
         } else {
             InternalTraceMode::None
         })
+        .with_state_diff_all_steps(shell::is_json())
 }
 
 /// Returns the error of a script call that failed, coded as an RPC failure when a cheatcode's
@@ -2147,6 +2149,7 @@ mod tests {
                     arena,
                     ignored: Default::default(),
                     diagnostics: Default::default(),
+                    transient_storage: Default::default(),
                     debug_steps: None,
                 },
             )],
@@ -2190,6 +2193,7 @@ mod tests {
                     arena,
                     ignored: Default::default(),
                     diagnostics: Default::default(),
+                    transient_storage: Default::default(),
                     debug_steps: None,
                 },
             )],
