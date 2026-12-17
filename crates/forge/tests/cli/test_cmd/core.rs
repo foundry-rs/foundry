@@ -909,6 +909,27 @@ fn filtered_tests_use_selected_script_profile_with_warm_cache(prj: _, cmd: _) {
 }
 
 #[forgetest]
+fn filtered_tests_separately_cached_script_profiles(prj: _, cmd: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    prj.update_config(|c| c.dynamic_test_linking = false);
+    prj.add_test("Default.t.sol", &format!("{IMPORT_DEPLOY} {FAILING_TEST}"));
+    check_deploy(&prj, &["--mc", r"^Deploy\.default$"]);
+    check_deploy(&prj, &["--mc", r"^Deploy\.prod$"]);
+
+    // Separately cached profiles share a display name, but both failures must survive.
+    let both = r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
+    cmd.args(["test", "--json", "--mt", "testDeploy"]).assert_json_stdout_with_status(false, both);
+
+    // Both inputs are built, but only the prod script was selected.
+    cmd.forge_fuse()
+        .args(["test", "--json", "--mc", r"^(Deploy\.prod|Selected)$"])
+        .assert_json_stdout_with_status(
+            false,
+            r#"{"script/Deploy.s.sol:Deploy":"{...}","test/Default.t.sol:Selected":"{...}"}"#,
+        );
+}
+
+#[forgetest]
 fn filtered_tests_keep_inline_config_across_script_names(prj: _, cmd: _) {
     add_prod_deploy(
         &prj,
@@ -930,6 +951,13 @@ contract Deploy {
             .args(["test", "--json", "--mc", pattern])
             .assert_json_stdout(json!({"script/Deploy.s.sol:Deploy": suite}).to_string());
     }
+    cmd.forge_fuse().args(["test", "--json"]).assert_json_stdout(
+        json!({
+            "script/Deploy.s.sol:Deploy.default": suite,
+            "script/Deploy.s.sol:Deploy.prod": suite
+        })
+        .to_string(),
+    );
 }
 
 #[forgetest_init]
