@@ -6,6 +6,7 @@ use foundry_compilers::artifacts::{
     ConfigurableContractArtifact, EvmVersion, remappings::Remapping,
 };
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
+use foundry_test_utils::util::OutputExt;
 use itertools::Itertools;
 use std::fs;
 
@@ -1295,6 +1296,12 @@ Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
     cmd.forge_fuse().args(["selectors", "list"]).assert_success();
     assert!(!invoked.exists(), "selector compilation did not reuse the preprocessed cache");
 
+    cmd.forge_fuse().args(["inspect", "Counter", "bytecode"]).assert_success();
+    assert!(!invoked.exists(), "inspect did not reuse the preprocessed cache");
+
+    cmd.forge_fuse().args(["eip712", "src/Counter.sol"]).assert_success();
+    assert!(!invoked.exists(), "eip712 did not reuse the preprocessed cache");
+
     // A new, unselected test is available only through discovery's secondary cache.
     prj.update_config(|config| {
         config.solc = Some(foundry_config::SolcReq::Version(
@@ -1360,6 +1367,80 @@ Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
     }
     cmd.forge_fuse().arg("clean").assert_success();
     assert!(!abi_cache.exists());
+}
+
+// Dynamic linking rewrites test contracts, so inspecting one, or a contract that imports one,
+// still reports its native bytecode.
+#[forgetest_init]
+fn inspect_test_contract_reports_native_bytecode(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| config.dynamic_test_linking = true);
+    prj.add_test(
+        "Factory.t.sol",
+        r#"
+import {Counter} from "../src/Counter.sol";
+
+contract Factory {
+    function make() external returns (Counter) {
+        return new Counter();
+    }
+}
+"#,
+    );
+    // Sources and scripts embed the rewritten code of the tests they import.
+    prj.add_source(
+        "UsesFactory.sol",
+        r#"
+import {Factory} from "../test/Factory.t.sol";
+
+contract UsesFactory {
+    function make() external returns (Factory) {
+        return new Factory();
+    }
+}
+"#,
+    );
+    prj.add_script(
+        "ScriptFactory.s.sol",
+        r#"
+import {Factory} from "../test/Factory.t.sol";
+
+contract ScriptFactory {
+    function make() external returns (Factory) {
+        return new Factory();
+    }
+}
+"#,
+    );
+    cmd.arg("build").assert_success();
+
+    for (target, path) in [
+        ("Factory", "test/Factory.t.sol"),
+        ("UsesFactory", "src/UsesFactory.sol"),
+        ("ScriptFactory", "script/ScriptFactory.s.sol"),
+    ] {
+        let dynamic = cmd
+            .forge_fuse()
+            .args(["inspect", target, "bytecode"])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        let native = cmd
+            .forge_fuse()
+            .args(["inspect", target, "bytecode", "--no-dynamic-test-linking"])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        assert_eq!(dynamic, native, "{target}");
+        // Without a contract name, the file must not also yield the generated linking helper.
+        let by_path = cmd
+            .forge_fuse()
+            .args(["inspect", path, "bytecode"])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        assert_eq!(by_path, native, "{path}");
+    }
 }
 
 // <https://github.com/foundry-rs/foundry/issues/8842>
