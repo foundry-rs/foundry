@@ -869,10 +869,10 @@ impl<T: UIfmt> UIfmt for WithOtherFields<T> {
 #[serde(untagged)]
 #[expect(missing_docs)]
 pub enum EthValue {
-    // Must stay first: `U64` and `U256` also accept 64-digit hex strings.
+    // Must precede `U64` and `U256`, which also accept 64- and 40-digit hex strings.
     B256(B256),
-    U64(U64),
     Address(Address),
+    U64(U64),
     U256(U256),
     U64Array(Vec<U64>),
     U256Array(Vec<U256>),
@@ -1928,6 +1928,23 @@ sourceHash           0x81eb2a6760bd5a843c3a3e8c02bc5643c95b778d6923e05acb504ae8e
             fields.pretty(),
             "
 sendRoot             0x0000000000000000000000000000000000000000000000000000000000000000
+"
+        );
+    }
+
+    #[test]
+    fn test_pretty_other_fields_address() {
+        // Arbitrum One tx 0x321c456ad5dad2bc61f3eb9d1dd8ea940224da9cab429bcba5daa3446727626a.
+        let fields: OtherFields = serde_json::from_value(serde_json::json!({
+            "nonce": "0x0",
+            "to": "0x00000000000000000000000000000000000a4b05",
+        }))
+        .unwrap();
+        assert_eq!(
+            fields.pretty(),
+            "
+nonce                0
+to                   0x00000000000000000000000000000000000A4B05
 "
         );
     }
