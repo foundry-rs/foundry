@@ -762,6 +762,10 @@ impl SymbolicExecutor {
                 };
                 state.stack.push(value)?;
             }
+            // Forge's `failed()` call reads block hashes from an empty backend.
+            opcode::BLOCKHASH if state.world.in_legacy_failed_call() => {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+            }
             opcode::BLOCKHASH => {
                 let number = state.stack.pop()?;
                 let hash = state.block.block_hash_word(&mut self.cx, executor, number)?;
@@ -1421,6 +1425,12 @@ impl SymbolicExecutor {
                 state.return_data = SymReturnData::empty(&mut self.cx);
                 return Ok(StepOutcome::Halt);
             }
+            // Forge's `failed()` call looks environment overrides up without the fork.
+            opcode::CHAINID | opcode::BASEFEE | opcode::GASPRICE | opcode::BLOBHASH
+                if executor.env_overrides_on_fork && state.world.in_legacy_failed_call() =>
+            {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+            }
             opcode::CHAINID => {
                 let value = state.block.chain_id.clone();
                 state.stack.push(value)?;
@@ -1703,6 +1713,7 @@ impl SymbolicExecutor {
             state.expected_emits.clear();
             state.expected_calls.clear();
             state.expected_creates.clear();
+            state.test_revert_expected = true;
             return Ok(StepOutcome::Halt);
         }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection

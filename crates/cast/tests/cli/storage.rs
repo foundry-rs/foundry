@@ -439,7 +439,7 @@ contract Vault {
     for (address, name) in [(proxy, "Proxy"), (implementation, "Vault")] {
         let code = cmd
             .forge_fuse()
-            .args(["inspect", name, "deployedBytecode"])
+            .args(["inspect", name, "deployedBytecode", "--no-dynamic-test-linking"])
             .assert_success()
             .get_output()
             .stdout_lossy();
@@ -559,7 +559,7 @@ contract Pinned {
     let private_key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
     let bytecode = cmd
         .forge_fuse()
-        .args(["inspect", "Pinned", "bytecode"])
+        .args(["inspect", "Pinned", "bytecode", "--no-dynamic-test-linking"])
         .assert_success()
         .get_output()
         .stdout_lossy();
@@ -628,7 +628,7 @@ contract Vault {
     let implementation = sender.create(1).to_string();
     let vault = cmd
         .forge_fuse()
-        .args(["inspect", "Vault", "bytecode"])
+        .args(["inspect", "Vault", "bytecode", "--no-dynamic-test-linking"])
         .assert_success()
         .get_output()
         .stdout_lossy();

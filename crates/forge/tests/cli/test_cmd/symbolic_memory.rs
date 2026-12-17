@@ -1,4 +1,4 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness};
+use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, json_test_result};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
 // MLOAD, MSTORE and MSIZE with symbolic offsets are modeled instead of reported as Stuck.
@@ -1447,4 +1447,47 @@ Ran 3 tests for test/SymbolicByteLimits.t.sol:SymbolicByteLimits
 Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// Decoding a returned `bytes` of symbolic length loads its memory pointer byte by byte. Once the
+// solver normalizer applies `n <= 1`, those bytes collapse to `((p >> 8) << 8) | p`, which is `p`.
+// Folding it lets reads resolve against writes at `p`; without the fold this check issues 35 SMT
+// queries and spends minutes in the solver.
+#[forgetest_init]
+fn symbolic_memory_returned_bytes_decode_resolves_locally(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicReturnedBytes.t.sol",
+        r#"
+contract Returner {
+    function ret(uint256 n) external pure returns (bytes memory b) {
+        b = new bytes(n);
+    }
+}
+
+contract SymbolicReturnedBytes {
+    Returner r;
+
+    function setUp() public {
+        r = new Returner();
+    }
+
+    function checkReturnedBytes(uint8 n) public view {
+        require(n <= 1);
+        bytes memory b = r.ret(n);
+        assert(b.length == n);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicReturnedBytes"])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkReturnedBytes(uint8)");
+    assert_eq!(result["symbolic"]["status"], "pass");
+    let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
+    assert!(smt_queries <= 26, "expected at most 26 SMT queries, got {smt_queries}");
 }

@@ -562,6 +562,15 @@ In this style:
   feasible path skips, Forge reports the test as skipped, which is not a proof.
 - `assert`, forge-std assertions, and DSTest failure signals are treated as
   properties to disprove.
+- With `legacy_assertions = true`, a path also fails if the test contract's
+  `failed()` returns true. Like Forge, the call sees the initial block environment
+  and only the test contract and cheatcode account. Unchanged slots read as zero.
+  Reverts and short returns do not signal failure.
+  Symbolic execution reports `Incomplete` for invariants, active storage hooks,
+  and expected reverts of the test itself. It also reports `Incomplete` if
+  `failed()` writes storage, reads other accounts or block hashes, reads a
+  potentially overridden fork environment value, or makes calls other than
+  `vm.load`, `vm.assume`, `vm.skip`, `vm.bound`, and assertion cheatcodes.
 - User reverts terminate the current path. If every path reverts, Forge reports
   a revert-all result instead of a proof.
 - Exceptional halts, such as `INVALID`, memory accesses beyond `memory_limit`,
@@ -642,7 +651,7 @@ its target.
 Supported ABI shapes include:
 
 - integers, booleans, addresses, fixed bytes, and dynamic bytes
-- strings, constrained to printable ASCII for model extraction
+- strings, constrained to well-formed UTF-8, as Forge generates them
 - fixed and dynamic arrays
 - tuples and structs, represented through ABI tuples
 

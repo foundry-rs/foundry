@@ -2,6 +2,7 @@ use foundry_cheatcodes_spec::Vm::*;
 use foundry_common::{contracts::ContractsByArtifact, shell, version::SEMVER_VERSION};
 use foundry_evm::{
     core::{backend::GLOBAL_FAIL_SLOT, decode::ASSERTION_FAILED_PREFIX},
+    executors::ITest,
     inspectors::cheatcodes::current_execution_context,
 };
 
@@ -110,6 +111,69 @@ impl SymbolicExecutor {
             state.constraints = constraints;
         }
         Ok(sat)
+    }
+
+    /// Constrains the path to a true `failed()` return if one is feasible.
+    pub(super) fn legacy_failed(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+    ) -> Result<bool, SymbolicError> {
+        let Some(target) = executor.legacy_failed_target else { return Ok(false) };
+        if state.test_revert_expected {
+            return Err(SymbolicError::Unsupported(
+                "legacy_assertions failed() after an expected test revert",
+            ));
+        }
+        // The path cannot distinguish setup hooks from hooks installed by the test.
+        if !state.storage_load_hooks.is_empty()
+            || !state.storage_store_hooks.is_empty()
+            || !state.mapping_storage_store_hooks.is_empty()
+        {
+            return Err(SymbolicError::Unsupported(
+                "legacy_assertions failed() with active storage hooks",
+            ));
+        }
+        // Forge calls `failed()` with the block environment the test started with, on a state that
+        // holds only the test contract, the cheatcode account, and the slots the test call changed.
+        let mut call_state = state.clone();
+        let root_calldata = call_state.root_calldata.take();
+        call_state.block = SymbolicBlock::from_executor(&mut self.cx, executor);
+        call_state.gas_price = SymExpr::constant(&mut self.cx, U256::from(executor.gas_price));
+        call_state.world.legacy_failed_target = Some(target);
+        let calldata = SymBytes::concrete(&mut self.cx, ITest::failedCall::SELECTOR.to_vec());
+        let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);
+        let mut call =
+            self.prepare_sequence_call(executor, call_state, target, CALLER, calldata, vec![])?;
+        // The call is part of the test's own check, not a path of its own.
+        let mut call_paths = 0;
+        while let Some(outcome) =
+            self.execute_sequence_call_next(executor, &mut call, &mut call_paths)?
+        {
+            if outcome.state.world.legacy_failed_unmodeled {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+            }
+            // Forge ignores reverts and returns too short to decode.
+            if outcome.status != CallStatus::Success {
+                continue;
+            }
+            let Some(len) = outcome.state.return_data.len_word.as_const() else {
+                return Err(SymbolicError::Unsupported("symbolic failed() return data length"));
+            };
+            if len < U256::from(32) {
+                continue;
+            }
+            let word = outcome.state.return_data.bytes.word_at(&mut self.cx, 0);
+            let failed = word.nonzero_bool(&mut self.cx);
+            if let Some(constraints) = self.constraints_for_condition(&outcome.state, failed)? {
+                *state = outcome.state;
+                state.world.legacy_failed_target = None;
+                state.root_calldata = root_calldata;
+                state.constraints = constraints;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn handle_full_word_array_assertion(
@@ -3534,10 +3598,8 @@ impl SymbolicExecutor {
                 Ok(abi_bytes_return(&mut self.cx, bytes))
             }
             SymbolicVmCheatcode::CreateString => {
-                let bytes = state.fresh_printable_ascii_bytes(
-                    &mut self.cx,
-                    self.config.default_dynamic_length as usize,
-                );
+                let bytes =
+                    state.fresh_bytes(&mut self.cx, self.config.default_dynamic_length as usize);
                 Ok(abi_bytes_return(&mut self.cx, bytes))
             }
             SymbolicVmCheatcode::CreateStringSized => {
@@ -3552,7 +3614,7 @@ impl SymbolicExecutor {
                     .ok()
                     .filter(|len| *len <= self.config.max_calldata_bytes as usize)
                     .ok_or(SymbolicError::Unsupported("symbolic svm.createString length"))?;
-                let bytes = state.fresh_printable_ascii_bytes(&mut self.cx, len);
+                let bytes = state.fresh_bytes(&mut self.cx, len);
                 Ok(abi_bytes_return(&mut self.cx, bytes))
             }
             SymbolicVmCheatcode::CreateCalldata { target, view_flag } => {
