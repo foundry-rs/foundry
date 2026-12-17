@@ -401,3 +401,44 @@ async fn eip7702_authorizations_promote_queued_transactions() {
     assert!(provider.get_transaction_by_hash(hashes[0]).await.unwrap().is_none());
     assert!(provider.get_transaction_receipt(hashes[1]).await.unwrap().unwrap().status());
 }
+
+// A transaction whose gas limit does not cover its authorizations is rejected when sent, like one
+// below its calldata gas, instead of being dropped when the block runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_gas_limit_below_authorization_gas() {
+    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
+    let (_api, handle) = spawn(node_config).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let authority = PrivateKeySigner::random();
+    let authorization = Authorization {
+        chain_id: U256::from(31337u64),
+        address: address!("0x000000000000000000000000000000000000e3e3"),
+        nonce: 0,
+    };
+    let signature = authority.sign_hash_sync(&authorization.signature_hash()).unwrap();
+    let tx = TransactionRequest {
+        authorization_list: Some(vec![authorization.into_signed(signature)]),
+        ..Default::default()
+    }
+    .with_from(handle.dev_accounts().next().unwrap())
+    .with_to(address!("0x00000000000000000000000000000000000e1e1e"));
+
+    // 21000 for the transaction and 25000 for its authorization.
+    let err = provider
+        .send_transaction(WithOtherFields::new(tx.clone().with_gas_limit(45_999)))
+        .await
+        .unwrap_err();
+    let err = err.as_error_resp().unwrap();
+    assert_eq!(err.code, -32000);
+    assert_eq!(err.message, "intrinsic gas too low");
+    assert_eq!(provider.get_block_number().await.unwrap(), 0);
+
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(tx.with_gas_limit(46_000)))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(receipt.status());
+}
