@@ -135,7 +135,10 @@ async fn local_event_abis<N: Network, P: Provider<N>>(
 
     let bytecodes = fetch_code_via_rpc(&provider, addresses, BlockId::number(block_number)).await;
 
-    let output = ProjectCompiler::new().quiet(true).compile(&config.project()?)?;
+    let output = ProjectCompiler::new()
+        .quiet(true)
+        .dynamic_test_linking(config.dynamic_test_linking)
+        .compile(&config.project()?)?;
     let contracts = ContractsByArtifact::from(output);
     Ok(bytecodes
         .iter()

@@ -445,6 +445,8 @@ contract Vault {
             .stdout_lossy();
         api.anvil_set_code(address, Bytes::from_str(code.trim()).unwrap()).await.unwrap();
     }
+    // `cast storage` reuses the build cache.
+    cmd.forge_fuse().arg("build").assert_success();
     let clone_code = format!(
         "0x363d3d373d3d3d363d73{}5af43d82803e903d91602b57fd5bf3",
         hex::encode(implementation)
@@ -561,6 +563,8 @@ contract Pinned {
         .assert_success()
         .get_output()
         .stdout_lossy();
+    // `cast storage` reuses the build cache.
+    cmd.forge_fuse().arg("build").assert_success();
     let deployment = cmd
         .cast_fuse()
         .args([
@@ -628,6 +632,8 @@ contract Vault {
         .assert_success()
         .get_output()
         .stdout_lossy();
+    // `cast storage` reuses the build cache.
+    cmd.forge_fuse().arg("build").assert_success();
     let clone_code = format!(
         "0x3d602d80600a3d3981f3363d3d373d3d3d363d73{}5af43d82803e903d91602b57fd5bf3",
         hex::encode(sender.create(1))
