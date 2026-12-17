@@ -4,7 +4,7 @@ use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
     core::backend::Backend,
     fuzz::strategies::LiteralsDictionary,
-    inspectors::cheatcodes::{CheatcodesCore, Prank, RecordAccess},
+    inspectors::cheatcodes::{CheatcodesCore, Prank, RecordAccess, StorageHook},
 };
 
 /// Reads of a backend's accepted state, independent of its network.
@@ -91,9 +91,9 @@ pub struct ExecutorView<'a> {
     pub(crate) arbitrary_storage_explicit_slots: Vec<(Address, U256)>,
     /// Slots of arbitrary storage that hold a value `setUp` drew.
     pub(crate) arbitrary_storage_cached_slots: Vec<(Address, U256)>,
-    pub(crate) storage_load_hooks: Vec<(Address, SymbolicStorageHook)>,
-    pub(crate) storage_store_hooks: Vec<(Address, SymbolicStorageHook)>,
-    pub(crate) mapping_storage_store_hooks: Vec<((Address, U256), SymbolicStorageHook)>,
+    pub(crate) storage_load_hooks: Vec<(Address, StorageHook)>,
+    pub(crate) storage_store_hooks: Vec<(Address, StorageHook)>,
+    pub(crate) mapping_storage_store_hooks: Vec<((Address, U256), StorageHook)>,
     /// Cheatcode state that `setUp` left behind, which Forge keeps for the test.
     pub(crate) cheatcodes: Option<&'a CheatcodesCore>,
     pub(crate) pranks: Vec<Prank>,
@@ -214,41 +214,15 @@ impl<'a> ExecutorView<'a> {
             storage_load_hooks: cheats
                 .into_iter()
                 .flat_map(|cheats| cheats.storage_load_hooks())
-                .map(|(target, hook)| {
-                    (
-                        target,
-                        SymbolicStorageHook {
-                            callback_target: hook.callback_target,
-                            callback_selector: hook.callback_selector,
-                        },
-                    )
-                })
                 .collect(),
             storage_store_hooks: cheats
                 .into_iter()
                 .flat_map(|cheats| cheats.storage_store_hooks())
-                .map(|(target, hook)| {
-                    (
-                        target,
-                        SymbolicStorageHook {
-                            callback_target: hook.callback_target,
-                            callback_selector: hook.callback_selector,
-                        },
-                    )
-                })
                 .collect(),
             mapping_storage_store_hooks: cheats
                 .into_iter()
                 .flat_map(|cheats| cheats.mapping_storage_store_hooks())
-                .map(|(target, root, hook)| {
-                    (
-                        (target, root.into()),
-                        SymbolicStorageHook {
-                            callback_target: hook.callback_target,
-                            callback_selector: hook.callback_selector,
-                        },
-                    )
-                })
+                .map(|(target, root, hook)| ((target, root.into()), hook))
                 .collect(),
             cheatcodes: cheats.map(|cheats| &cheats.core),
             pranks: cheats.into_iter().flat_map(|cheats| cheats.pranks.values().copied()).collect(),
