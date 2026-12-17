@@ -5596,6 +5596,15 @@ impl EthApi<FoundryNetwork> {
         if request.kind().is_none() && !is_tempo_batch {
             request.set_kind(TxKind::default());
         }
+        let gas_price = || fee_defaults.map_or_else(|| self.gas_price(), |fees| fees.gas_price);
+        // Pre-London chains have no EIP-1559 fees, so a request without fees is a legacy one.
+        if !self.backend.is_eip1559()
+            && request.preferred_type().is_eip1559()
+            && request.max_fee_per_gas().is_none()
+            && request.max_priority_fee_per_gas().is_none()
+        {
+            request.set_gas_price(gas_price());
+        }
         if request.gas_limit().is_none() {
             let fallback_gas_limit = {
                 let evm_env = self.backend.evm_env().read();
@@ -5617,7 +5626,6 @@ impl EthApi<FoundryNetwork> {
 
         // Fill missing tx type specific fields
         if let Err((tx_type, _)) = request.missing_keys() {
-            let gas_price = || fee_defaults.map_or_else(|| self.gas_price(), |fees| fees.gas_price);
             if tx_type.is_legacy() || tx_type.is_eip2930() {
                 request.gas_price().is_none().then(|| request.set_gas_price(gas_price()));
             }

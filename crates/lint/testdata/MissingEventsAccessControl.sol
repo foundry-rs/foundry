@@ -750,3 +750,23 @@ contract MissingEventsAccessControlForgeStdLikeTest is MissingEventsAccessContro
         assertEq(uint256(mintAmount), uint256(sendAmount));
     }
 }
+
+contract TransientAccessControl {
+    address public owner = msg.sender;
+    address private transient activeCaller;
+
+    function enter(address caller) external {
+        require(msg.sender == owner);
+        activeCaller = caller;
+    }
+
+    function exit() external {
+        require(msg.sender == activeCaller);
+        activeCaller = address(0);
+    }
+
+    function claimOwnership(address newOwner) external {
+        require(msg.sender == activeCaller);
+        owner = newOwner; //~WARN: `owner` is changed without an event but is used for access control
+    }
+}

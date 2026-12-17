@@ -49,6 +49,12 @@ slow-timeout = { period = "5m", terminate-after = 4 }
 filter = "package(=forge) & binary(=cli) & test(=test_cmd::symbolic::symbolic_bounded_fixed_point_round_trip)"
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# Decoding a returned `bytes` of symbolic length takes about 65s in debug builds, close to the
+# default limit on slower runners.
+[[profile.default.overrides]]
+filter = "package(=forge) & binary(=cli) & test(=test_cmd::symbolic_memory::symbolic_memory_returned_bytes_decode_resolves_locally)"
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 [[profile.default.overrides]]
 filter = "test(/tempo_canary::/)"
 test-group = "tempo-canary"

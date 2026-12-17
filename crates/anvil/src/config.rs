@@ -236,6 +236,8 @@ pub struct NodeConfig {
     pub chain_id: Option<u64>,
     /// Default gas limit for all txs
     pub gas_limit: Option<u64>,
+    /// Reject transactions from senders with deployed code under EIP-3607.
+    pub enable_eip3607: bool,
     /// If set to `true`, disables the block gas limit
     pub disable_block_gas_limit: bool,
     /// If set to `true`, enables the tx gas limit as imposed by Osaka (EIP-7825). From Amsterdam,
@@ -672,6 +674,7 @@ impl Default for NodeConfig {
         Self {
             chain_id: None,
             gas_limit: None,
+            enable_eip3607: false,
             disable_block_gas_limit: false,
             enable_tx_gas_limit: false,
             gas_price: None,
@@ -995,6 +998,13 @@ impl NodeConfig {
     #[must_use]
     pub const fn with_gas_limit(mut self, gas_limit: Option<u64>) -> Self {
         self.gas_limit = gas_limit;
+        self
+    }
+
+    /// Enables EIP-3607 sender validation. Explicit impersonation disables it node-wide.
+    #[must_use]
+    pub const fn with_eip3607(mut self, enabled: bool) -> Self {
+        self.enable_eip3607 = enabled;
         self
     }
 
@@ -1643,7 +1653,7 @@ impl NodeConfig {
         // EIP-3607 rejects transactions from senders with deployed code.
         // If EIP-3607 is enabled it can cause issues during fuzz/invariant tests if the
         // caller is a contract. So we disable the check by default.
-        cfg.disable_eip3607 = true;
+        cfg.disable_eip3607 = !self.enable_eip3607;
         cfg.disable_block_gas_limit = self.disable_block_gas_limit;
 
         if let Some(value) = self.memory_limit {

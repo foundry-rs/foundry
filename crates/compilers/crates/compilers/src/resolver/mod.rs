@@ -27,10 +27,10 @@
 //! By default, we prefer the highest installed solc version. An explicit input preference
 //! narrows that input's compatible versions before grouping and may require a download.
 //!
-//! This leads to finding the optimal version, if there is one. If there is no single Solc version
-//! that is compatible with all sources and their imports, then suddenly this becomes a very
-//! difficult problem, because what would be the "best" solution. In this case, just choose the
-//! latest (installed) Solc version and try to minimize the number of Solc versions used.
+//! If no single version works for every input, consider inputs that require a download before
+//! those with an installed compiler. Within each group, process inputs in ascending order of
+//! their best version. Start a job only when none of the selected versions fit. Then assign
+//! each input to the highest compatible job, which can mean an older compiler for broad ranges.
 //!
 //! ## Performance
 //!
@@ -554,6 +554,8 @@ impl<P: SourceParser> Graph<P> {
     /// can share that compiler. It can select a downloadable version over an installed one.
     /// Offline mode only considers installed versions. Relative paths, dependency-only paths
     /// and incompatible preferences are ignored.
+    ///
+    /// If an input and its importer resolve to different jobs, both jobs include the input.
     pub fn into_sources_with_versions<'a, C, T>(
         self,
         project: &'a Project<C, T>,
@@ -781,6 +783,7 @@ impl<P: SourceParser> Graph<P> {
         Ok(candidates[0].0)
     }
 
+    /// Distinguish a missing profile from conflicting restrictions on the input and its imports.
     #[cold]
     fn profile_conflict<C: Compiler, T: ArtifactOutput<CompilerContract = C::CompilerContract>>(
         &self,
@@ -848,7 +851,7 @@ impl<P: SourceParser> Graph<P> {
             // error message instead
             let mut errors = Vec::new();
 
-            // the sorted list of all versions
+            // The fast path uses the compiler's version order.
             let mut all_versions = project.compiler.available_versions(&language);
             let downloadable = all_versions.iter().any(|v| !v.is_installed());
             if project.offline {
@@ -969,7 +972,7 @@ impl<P: SourceParser> Graph<P> {
     }
 }
 
-/// Compatible versions for one root, in the order supplied by its compiler.
+/// Compatible versions for one root, initially in the order supplied by its compiler.
 struct InputCandidates<'a> {
     idx: usize,
     versions: Box<[&'a CompilerVersion]>,
@@ -984,13 +987,17 @@ impl<'a> InputCandidates<'a> {
             .unwrap_or_else(|| self.versions.last().expect("compatible input"))
     }
 
-    fn common(inputs: &mut [Self]) -> Option<&'a CompilerVersion> {
+    /// Returns a compiler version shared by all inputs, if any.
+    ///
+    /// If inputs disagree on the best version, this sorts each list in [`CompilerVersion`]
+    /// order (installed before remote) for binary search. If no version is shared,
+    /// [`Self::group`] uses the sorted lists to check which jobs each input can reuse.
+    fn common_or_sort_for_reuse(inputs: &mut [Self]) -> Option<&'a CompilerVersion> {
         let first = inputs.first()?.best();
         if inputs.iter().skip(1).all(|input| input.best() == first) {
             return Some(first);
         }
 
-        // The greedy fallback also uses this order. Keep the roots themselves in input order.
         for input in &mut *inputs {
             input.versions.sort_unstable();
         }
@@ -1006,18 +1013,31 @@ impl<'a> InputCandidates<'a> {
     }
 
     fn group(mut inputs: Vec<Self>) -> HashMap<Version, Vec<usize>> {
-        if let Some(version) = Self::common(&mut inputs) {
+        if let Some(version) = Self::common_or_sort_for_reuse(&mut inputs) {
             let nodes = inputs.into_iter().map(|input| input.idx).collect();
             return HashMap::from([(version.as_ref().clone(), nodes)]);
         }
 
+        // Plan required downloads first so installing them doesn't change which local jobs we need.
+        inputs.sort_unstable_by_key(|input| {
+            let best = input.best();
+            (best.is_installed(), best.as_ref())
+        });
+        let mut jobs = Vec::new();
+        for input in &inputs {
+            if !jobs.iter().any(|v| input.versions.binary_search(v).is_ok()) {
+                jobs.push(input.best());
+            }
+        }
+
+        // Compare version numbers directly because CompilerVersion sorts remote versions last.
         let mut groups = HashMap::<_, Vec<_>>::new();
         for input in inputs {
-            let version = input
-                .versions
+            let version = jobs
                 .iter()
                 .copied()
-                .rfind(|v| groups.contains_key(*v))
+                .filter(|v| input.versions.binary_search(v).is_ok())
+                .max_by_key(|&v| v.as_ref())
                 .unwrap_or_else(|| input.best());
             groups.entry(version).or_default().push(input.idx);
         }
@@ -1249,7 +1269,7 @@ mod tests {
             HashMap::from([(flexible.clone(), new.clone()), (pinned.clone(), new.clone())]);
         let ResolvedSources { sources, edges, .. } =
             graph().into_sources_with_versions(&project, &versions).unwrap();
-        // Flexible is also a dependency of Pinned and must be present in both jobs.
+        // Flexible prefers 0.8.25 as a root, but its importer Pinned requires 0.8.20.
         let jobs = sources
             .into_values()
             .flatten()
@@ -1266,20 +1286,22 @@ mod tests {
     }
 
     #[test]
-    fn input_versions_preserve_greedy_reuse_without_a_common_version() {
+    fn input_versions_prefer_the_highest_compatible_job() {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
-        let [a, b, c] = ["A.sol", "B.sol", "C.sol"].map(|file| paths.sources.join(file));
+        let [a, b, c, d] =
+            ["A.sol", "B.sol", "C.sol", "D.sol"].map(|file| paths.sources.join(file));
         let sources = Sources::from([
             (a.clone(), Source::new("pragma solidity <=0.8.25;")),
             (b.clone(), Source::new("pragma solidity ^0.8.0;")),
             (c.clone(), Source::new("pragma solidity =0.8.30;")),
+            (d.clone(), Source::new("pragma solidity <=0.8.25;")),
         ]);
         let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
         let compiler = VersionsOnly(vec![
+            CompilerVersion::Installed(latest.clone()),
             CompilerVersion::Installed(old.clone()),
             CompilerVersion::Installed(middle),
-            CompilerVersion::Installed(latest.clone()),
         ]);
         let project =
             ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
@@ -1287,10 +1309,94 @@ mod tests {
         let versions = HashMap::from([(a.clone(), old.clone())]);
         let edges = graph.into_sources_with_versions(&project, &versions).unwrap().edges;
 
-        // B can reuse A's preferred compiler even though C needs a separate job.
+        // Only D needs to reuse A's preferred version. B can also use C's newer job.
         assert_eq!(edges.input_job(edges.node_id(&a)), Some((&old, "default")));
-        assert_eq!(edges.input_job(edges.node_id(&b)), Some((&old, "default")));
+        assert_eq!(edges.input_job(edges.node_id(&b)), Some((&latest, "default")));
         assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
+        assert_eq!(edges.input_job(edges.node_id(&d)), Some((&old, "default")));
+    }
+
+    #[test]
+    fn input_versions_are_independent_of_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let [b, c, d] = ["B.sol", "C.sol", "D.sol"].map(|file| paths.sources.join(file));
+        let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
+        let compiler = VersionsOnly(vec![
+            CompilerVersion::Installed(Version::new(0, 8, 18)),
+            CompilerVersion::Installed(Version::new(0, 8, 19)),
+            CompilerVersion::Installed(old.clone()),
+            CompilerVersion::Installed(middle.clone()),
+            CompilerVersion::Installed(Version::new(0, 8, 26)),
+            CompilerVersion::Installed(latest.clone()),
+        ]);
+        let project = ProjectBuilder::<VersionsOnly>::default()
+            .paths(paths)
+            .offline()
+            .build(compiler)
+            .unwrap();
+
+        for (pragma, expected) in
+            [("=0.8.20", &old), (">=0.8.18 <=0.8.20", &old), (">=0.8.25 <0.8.30", &middle)]
+        {
+            for name in ["A.sol", "Z.sol"] {
+                let renamed = project.paths.sources.join(name);
+                let sources = Sources::from([
+                    (renamed.clone(), Source::new(format!("pragma solidity {pragma};"))),
+                    (b.clone(), Source::new("pragma solidity ^0.8.0;")),
+                    (c.clone(), Source::new("pragma solidity =0.8.30;")),
+                    (d.clone(), Source::new("pragma solidity >=0.8.20 <=0.8.25;")),
+                ]);
+                let graph =
+                    Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).unwrap();
+                let edges = graph.into_sources_by_version(&project).unwrap().edges;
+                assert_eq!(edges.input_job(edges.node_id(&b)), Some((&latest, "default")));
+                assert_eq!(edges.input_job(edges.node_id(&d)), Some((expected, "default")));
+                assert_eq!(edges.input_job(edges.node_id(&renamed)), Some((expected, "default")));
+            }
+        }
+    }
+
+    #[test]
+    fn input_versions_are_stable_after_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
+        let [a, b, c, d, e] =
+            ["A.sol", "B.sol", "C.sol", "D.sol", "E.sol"].map(|file| paths.sources.join(file));
+        let sources = Sources::from([
+            (a.clone(), Source::new("pragma solidity ^0.8.0;")),
+            (b.clone(), Source::new("pragma solidity =0.8.20;")),
+            (c.clone(), Source::new("pragma solidity =0.8.30;")),
+            (d.clone(), Source::new("pragma solidity >=0.8.20 <=0.8.25;")),
+            (e.clone(), Source::new("pragma solidity >=0.8.25 <=0.8.30;")),
+        ]);
+        let [old, middle, latest] = [20, 25, 30].map(|patch| Version::new(0, 8, patch));
+        let installed = CompilerVersion::Installed;
+        let remote = CompilerVersion::Remote;
+
+        // B and C pin 0.8.20 and 0.8.30. If E starts a 0.8.25 job before C's download,
+        // D switches from 0.8.25 to 0.8.20 on the next build.
+        for (lower, higher) in [
+            (remote(old.clone()), installed(latest.clone())),
+            (installed(old.clone()), remote(latest.clone())),
+            (remote(old.clone()), remote(latest.clone())),
+            (installed(old.clone()), installed(latest.clone())),
+        ] {
+            let compiler = VersionsOnly(vec![lower, installed(middle.clone()), higher]);
+            let project = ProjectBuilder::<VersionsOnly>::default()
+                .paths(paths.clone())
+                .build(compiler)
+                .unwrap();
+            let graph =
+                Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources.clone())
+                    .unwrap();
+            let edges = graph.into_sources_by_version(&project).unwrap().edges;
+            assert_eq!(edges.input_job(edges.node_id(&a)), Some((&latest, "default")));
+            assert_eq!(edges.input_job(edges.node_id(&b)), Some((&old, "default")));
+            assert_eq!(edges.input_job(edges.node_id(&c)), Some((&latest, "default")));
+            assert_eq!(edges.input_job(edges.node_id(&d)), Some((&old, "default")));
+            assert_eq!(edges.input_job(edges.node_id(&e)), Some((&latest, "default")));
+        }
     }
 
     #[test]
@@ -1300,21 +1406,23 @@ mod tests {
         let a = paths.sources.join("A.sol");
         let b = paths.sources.join("B.sol");
         let sources = Sources::from([
-            (a.clone(), Source::new("pragma solidity <=0.8.25;")),
+            (a.clone(), Source::new("pragma solidity ^0.8.0;")),
             (b.clone(), Source::new("pragma solidity ^0.8.0;")),
         ]);
         let old = Version::new(0, 8, 20);
         let remote = Version::new(0, 8, 25);
         let compiler = VersionsOnly(vec![
-            CompilerVersion::Installed(old.clone()),
-            CompilerVersion::Installed(Version::new(0, 8, 30)),
             CompilerVersion::Remote(remote.clone()),
+            CompilerVersion::Installed(Version::new(0, 8, 30)),
+            CompilerVersion::Installed(old.clone()),
         ]);
         let mut project =
             ProjectBuilder::<VersionsOnly>::default().paths(paths).build(compiler).unwrap();
-        let versions = HashMap::from([(a.clone(), remote.clone())]);
+        let versions = HashMap::from([(b.clone(), remote.clone())]);
 
-        // Both inputs share the preferred version unless offline mode rules it out.
+        // Online, finding B's preference in A's list requires sorting before binary search.
+        // Offline, both inputs agree on the last installed entry. This captures the current
+        // fast path's sensitivity to compiler order, even when a newer version is installed.
         for (offline, expected) in [(false, &remote), (true, &old)] {
             project.offline = offline;
             let graph =
@@ -1331,12 +1439,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = ProjectPathsConfig::dapptools(dir.path()).unwrap();
         let root = paths.sources.join("Root.sol");
+        let bridge = paths.sources.join("Bridge.sol");
         let lib = paths.sources.join("Lib.sol");
         std::fs::create_dir_all(&paths.sources).unwrap();
         std::fs::write(&lib, "pragma solidity ^0.8.0;").unwrap();
+        std::fs::write(&bridge, r#"import "./Lib.sol";"#).unwrap();
         let sources = Sources::from([(
             root.clone(),
-            Source::new(r#"pragma solidity ^0.8.0; import "./Lib.sol";"#),
+            Source::new(r#"pragma solidity ^0.8.0; import "./Bridge.sol";"#),
         )]);
         let version = Version::new(0, 8, 25);
         let compiler = VersionsOnly(vec![CompilerVersion::Installed(version.clone())]);
@@ -1355,6 +1465,18 @@ mod tests {
         project.restrictions.entry(lib).or_default().restrictions.solc.via_ir = Some(true);
         let edges = graph().into_sources_by_version(&project).unwrap().edges;
         assert_eq!(edges.input_job(edges.node_id(&root)), Some((&version, "via_ir")));
+
+        project.restrictions.entry(bridge).or_default().restrictions.solc.via_ir = Some(false);
+        let err = graph().into_sources_by_version(&project).err().unwrap();
+        snapbox::assert_data_eq!(
+            err.to_string(),
+            snapbox::str![[r#"
+[37mFound incompatible settings restrictions:
+[0m[37msrc/Root.sol ^0.8.0[0m imports:
+    [31msrc/Bridge.sol[0m
+    [31msrc/Lib.sol ^0.8.0[0m
+"#]]
+        );
 
         project.additional_settings.remove("via_ir").unwrap();
         let err = graph().into_sources_by_version(&project).err().unwrap();

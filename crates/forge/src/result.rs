@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap as Map},
     fmt::{self, Write},
+    ops::Range,
     path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -1408,6 +1409,10 @@ pub struct TestResult {
     /// These are cleared after the gas report is analyzed.
     #[serde(skip)]
     pub gas_report_traces: Vec<Vec<CallTraceArena>>,
+
+    /// Replayed handler traces in `traces` to skip when the campaign supplies gas samples.
+    #[serde(skip)]
+    pub gas_report_skip: Range<usize>,
 
     /// Raw line coverage info
     #[serde(skip)]
