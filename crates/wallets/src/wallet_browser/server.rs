@@ -23,12 +23,6 @@ use crate::wallet_browser::{
     },
 };
 
-#[cfg(feature = "tempo")]
-use {
-    crate::wallet_browser::types::BrowserKeyAuthorizationRequest,
-    alloy_primitives::{B256, hex},
-};
-
 pub(crate) const USER_REJECTION_SIGNAL: &str = "__foundry_user_rejected__";
 
 /// Browser wallet server.
@@ -255,63 +249,6 @@ impl<N: Network> BrowserWalletServer<N> {
             if start.elapsed() > self.timeout {
                 self.state.remove_chain_switch_request(&id).await;
                 return Err(BrowserWalletError::Timeout { operation: "ChainSwitch" });
-            }
-
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    /// Request a Tempo `KeyAuthorization` to be signed via the browser
-    /// wallet. The wallet must drive the WebAuthn / P256 / Secp256k1
-    /// ceremony for `digest` and POST back an RLP-encoded
-    /// `SignedKeyAuthorization` hex string.
-    ///
-    /// `key_authorization` is the JSON payload the wallet UI displays, and `digest` is its
-    /// signature hash. Returns the signed authorization's RLP bytes unverified: the caller must
-    /// decode them and check that the payload matches the request and that the signature recovers
-    /// to `root_account`.
-    #[cfg(feature = "tempo")]
-    pub async fn request_key_authorization(
-        &self,
-        key_authorization: serde_json::Value,
-        digest: B256,
-        root_account: Address,
-    ) -> Result<Bytes, BrowserWalletError> {
-        if !self.is_connected().await {
-            return Err(BrowserWalletError::NotConnected);
-        }
-
-        let id = Uuid::new_v4();
-        let request =
-            BrowserKeyAuthorizationRequest { id, root_account, key_authorization, digest };
-
-        self.state.add_key_authorization_request(request).await;
-
-        let start = Instant::now();
-
-        loop {
-            if let Some(response) = self.state.get_key_authorization_response(&id).await {
-                if let Some(hex_str) = response.signed_hex {
-                    let bytes = hex::decode(hex_str.trim_start_matches("0x")).map_err(|e| {
-                        BrowserWalletError::ServerError(format!(
-                            "invalid hex in key authorization response: {e}"
-                        ))
-                    })?;
-                    return Ok(bytes.into());
-                } else if let Some(error) = response.error {
-                    return Err(BrowserWalletError::Rejected {
-                        operation: "KeyAuthorization",
-                        reason: error,
-                    });
-                }
-                return Err(BrowserWalletError::ServerError(
-                    "Key authorization response missing both signed_hex and error".to_string(),
-                ));
-            }
-
-            if start.elapsed() > self.timeout {
-                self.state.remove_key_authorization_request(&id).await;
-                return Err(BrowserWalletError::Timeout { operation: "KeyAuthorization" });
             }
 
             tokio::time::sleep(Duration::from_millis(100)).await;

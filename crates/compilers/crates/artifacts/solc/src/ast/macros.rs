@@ -44,7 +44,8 @@ macro_rules! expr_node {
                 is_constant: bool,
                 #[serde(default)]
                 is_l_value: bool,
-                #[serde(default)]
+                /// Solc 0.9 renamed `isPure` to `isRuntimeConstant`.
+                #[serde(default, alias = "isRuntimeConstant")]
                 is_pure: bool,
                 #[serde(default)]
                 l_value_requested: bool,

@@ -169,9 +169,10 @@ pub struct ScriptArgs {
     ///
     /// The preset sets the priority-fee percentile and the `maxFeePerGas` buffer
     /// (`low`: `base_fee * 1.5`, others: `* 2`); `low`'s tighter buffer is more
-    /// likely to stall if the base fee rises. `--with-gas-price` and
-    /// `--priority-gas-price` override only `maxFeePerGas` and
-    /// `maxPriorityFeePerGas` respectively. Ignored for `--legacy`.
+    /// likely to stall if the base fee rises. On Tempo only `aggressive` sends a
+    /// tip. `--with-gas-price` sets `maxFeePerGas`; `--priority-gas-price` sets
+    /// `maxPriorityFeePerGas` and replaces the estimated tip in `maxFeePerGas`.
+    /// Ignored for `--legacy`.
     #[arg(long = "estimate", value_name = "PRESET")]
     pub eip1559_fee_estimate: Option<Eip1559FeeEstimatePreset>,
 
@@ -550,6 +551,7 @@ impl ScriptArgs {
                  --tempo.sponsor-signer or --tempo.sponsor-sig"
             );
         }
+        self.tempo.ensure_browser_unsponsored(self.wallets.browser.browser)?;
         eyre::ensure!(
             self.tempo.configurable_access_key.is_none(),
             "--tempo.configurable-access-key is not supported by forge script; use cast send"
@@ -920,6 +922,10 @@ impl ScriptArgs {
                     )
                 })?;
             eyre::ensure!(self.args_json.is_none(), "--args-json cannot be used with raw calldata");
+            eyre::ensure!(
+                self.args.is_empty(),
+                "Arguments cannot be used with raw calldata. Use a function signature to encode arguments, or provide the complete calldata without arguments."
+            );
             return Ok((func.clone(), decoded.into()));
         }
 
@@ -1531,7 +1537,7 @@ async fn prepare_script_source(
     Ok(())
 }
 
-const fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequirements {
+fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequirements {
     TraceRequirements::none()
         .with_calls(true)
         .with_debug_recording(debug)
@@ -1541,6 +1547,7 @@ const fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequire
         } else {
             InternalTraceMode::None
         })
+        .with_state_diff_all_steps(shell::is_json())
 }
 
 /// Returns the error of a script call that failed, coded as an RPC failure when a cheatcode's
@@ -2142,6 +2149,7 @@ mod tests {
                     arena,
                     ignored: Default::default(),
                     diagnostics: Default::default(),
+                    transient_storage: Default::default(),
                     debug_steps: None,
                 },
             )],
@@ -2185,6 +2193,7 @@ mod tests {
                     arena,
                     ignored: Default::default(),
                     diagnostics: Default::default(),
+                    transient_storage: Default::default(),
                     debug_steps: None,
                 },
             )],

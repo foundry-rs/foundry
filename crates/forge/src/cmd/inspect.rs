@@ -12,7 +12,7 @@ use foundry_cli::{
     utils::LoadConfig,
 };
 use foundry_common::{
-    compile::{PathOrContractInfo, ProjectCompiler},
+    compile::{PathOrContractInfo, ProjectCompiler, dynamic_test_linking_keeps_native},
     find_matching_contract_artifact, find_target_path, namespaced_storage, shell,
 };
 use foundry_compilers::{
@@ -26,6 +26,7 @@ use foundry_compilers::{
         },
     },
     solc::{SolcCompiler, SolcLanguage},
+    svm_untagged,
 };
 use itertools::Itertools;
 use path_slash::PathExt;
@@ -107,6 +108,10 @@ impl InspectArgs {
             .external_compilers(&config)
             .external_artifacts(false)
             .target_files([target_path.clone()])
+            .dynamic_test_linking(
+                config.dynamic_test_linking
+                    && dynamic_test_linking_keeps_native(&project, &target_path),
+            )
             .quiet(true);
         if project.no_artifacts
             && project.cached
@@ -126,6 +131,15 @@ impl InspectArgs {
             compiler = compiler.cache_abi();
         }
         let mut output = compiler.compile(&project)?;
+
+        // The build normalizes settings with the version its job resolved to, which an artifact
+        // built by Solar doesn't record.
+        let job_version = output
+            .artifact_ids()
+            .find(|(id, _)| {
+                id.source == target_path && contract.name().is_none_or(|n| id.name == n)
+            })
+            .map(|(id, _)| svm_untagged(&id.version).unwrap_or(id.version));
 
         // Find the artifact
         let artifact = find_matching_contract_artifact(&mut output, &target_path, contract.name())?;
@@ -212,9 +226,10 @@ impl InspectArgs {
                 print_errors_events(&out, false, wrap)?;
             }
             ContractArtifactField::StandardJson => {
-                let version = match &project.compiler.solc {
-                    Some(SolcCompiler::Specific(solc)) => Some(solc.version.clone()),
-                    _ => artifact
+                let version = match (job_version, &project.compiler.solc) {
+                    (Some(version), _) => Some(version),
+                    (None, Some(SolcCompiler::Specific(solc))) => Some(solc.version.clone()),
+                    (None, _) => artifact
                         .metadata
                         .as_ref()
                         .map(|metadata| metadata.compiler.version.parse())

@@ -1,6 +1,7 @@
-use crate::{Config, DEPRECATIONS, Warning};
+use crate::{Config, DEPRECATIONS, Warning, soldeer::SoldeerConfig};
 use figment::{
     Error, Figment, Metadata, Profile, Provider,
+    providers::Serialized,
     value::{Dict, Map, Value},
 };
 use heck::ToSnakeCase;
@@ -10,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const COMPILATION_RESTRICTIONS_KEYS: &[&str] = &[
     "paths",
     "version",
+    "compiler",
     "via_ir",
     "bytecode_hash",
     "min_optimizer_runs",
@@ -48,6 +50,11 @@ const VYPER_KEYS: &[&str] = &[
 /// serialization.
 const DOC_KEYS: &[&str] =
     &["out", "title", "book", "homepage", "repository", "commit", "path", "ignore"];
+
+/// Allowed keys for StorageCachingConfig.
+/// Required because `path` uses `skip_serializing_if = "Option::is_none"` and is excluded from the
+/// default serialization.
+const RPC_STORAGE_CACHING_KEYS: &[&str] = &["chains", "endpoints", "path"];
 
 /// Allowed keys for SymbolicConfig.
 /// Required because some compatibility aliases and empty length collections are skipped by default
@@ -297,6 +304,13 @@ impl<P: Provider> WarningsProvider<P> {
                 TRACING_KEYS.iter().map(|s| s.to_string()).collect()
             } else if *section_name == "symbolic" {
                 SYMBOLIC_KEYS.iter().map(|s| s.to_string()).collect()
+            } else if *section_name == "soldeer" {
+                // `Config::soldeer` is `None` by default, so the default config has no `soldeer`
+                // dict to read the keys from.
+                let Ok(defaults) = Serialized::defaults(SoldeerConfig::default()).data() else {
+                    continue;
+                };
+                defaults.into_values().flat_map(Dict::into_keys).collect()
             } else {
                 let Some(default_section_value) = default_dict.get(*section_name) else {
                     continue;
@@ -377,6 +391,8 @@ impl<P: Provider> WarningsProvider<P> {
                 SYMBOLIC_KEYS.iter().map(|s| s.to_string()).collect()
             } else if key == "tracing" {
                 TRACING_KEYS.iter().map(|s| s.to_string()).collect()
+            } else if key == "rpc_storage_caching" {
+                RPC_STORAGE_CACHING_KEYS.iter().map(|s| s.to_string()).collect()
             } else {
                 let Some(default_value) = default_dict.get(key) else {
                     continue;

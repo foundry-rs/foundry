@@ -2,7 +2,7 @@ use crate::{
     abi::{Greeter, Multicall, SimpleStorage},
     utils::{connect_pubsub, http_provider_with_signer},
 };
-use alloy_consensus::{Header, SignableTransaction, Transaction, TxEip1559, TxLegacy};
+use alloy_consensus::{Header, SignableTransaction, Transaction, TxEip1559, TxEnvelope, TxLegacy};
 use alloy_eips::{eip2718::Encodable2718, eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP};
 use alloy_network::{
     AnyRpcTransaction, EthereumWallet, Network, ReceiptResponse, TransactionBuilder,
@@ -1658,6 +1658,42 @@ async fn test_tx_access_list() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn access_list_converges_when_gas_changes_the_storage_slot() {
+    let (api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()))).await;
+    let provider = handle.http_provider();
+    let target = Address::random();
+    // Read slot 0 above 77,000 remaining gas, slot 1 above 73,800, and slot 2 otherwise.
+    // Each replay reads only one slot, so the earlier slots must survive subsequent passes.
+    api.anvil_set_code(
+        target,
+        bytes!("5a8062012cc89011601d57620120489011601857600254005b600154005b60005400"),
+    )
+    .await
+    .unwrap();
+    let mut tx = WithOtherFields::new(
+        TransactionRequest::default()
+            .from(handle.dev_accounts().next().unwrap())
+            .to(target)
+            .gas_limit(100_000),
+    );
+
+    let result = provider.create_access_list(&tx).await.unwrap();
+    assert_eq!(result.error, None);
+    assert_eq!(
+        result.access_list,
+        AccessList(vec![AccessListItem {
+            address: target,
+            storage_keys: vec![B256::ZERO, B256::with_last_byte(1), B256::with_last_byte(2)],
+        }])
+    );
+    tx.access_list = Some(result.access_list);
+    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+    assert_eq!(result.gas_used, U256::from(receipt.gas_used()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn can_create_access_list_with_state_override() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
@@ -1862,6 +1898,39 @@ async fn test_reject_eip1559_pre_london() {
 
     let greeting = greeter_contract.greet().call().await.unwrap();
     assert_eq!("Hello World!", greeting);
+}
+
+// Pre-London chains fill a legacy gas price into requests without fees.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fill_legacy_fees_pre_london() {
+    let (api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Berlin.into()))).await;
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let tx = TransactionRequest::default()
+        .from(accounts.next().unwrap())
+        .to(accounts.next().unwrap())
+        .value(U256::from(1));
+    let tx = WithOtherFields::new(tx);
+
+    let signed = hex::decode(api.sign_transaction(tx.clone()).await.unwrap()).unwrap();
+    let signed = TxEnvelope::decode_2718(&mut signed.as_slice()).unwrap();
+    assert!(signed.is_legacy());
+    assert_eq!(signed.gas_price(), Some(api.gas_price()));
+
+    // A request with an access list becomes an EIP-2930 transaction.
+    let mut access_list_tx = tx.clone();
+    access_list_tx.access_list = Some(Default::default());
+    let signed = hex::decode(api.sign_transaction(access_list_tx).await.unwrap()).unwrap();
+    let signed = TxEnvelope::decode_2718(&mut signed.as_slice()).unwrap();
+    assert!(signed.is_eip2930());
+    assert_eq!(signed.gas_price(), Some(api.gas_price()));
+
+    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+    let mined = provider.get_transaction_by_hash(receipt.transaction_hash).await.unwrap().unwrap();
+    assert!(mined.inner.inner.is_legacy());
+    assert_eq!(Transaction::gas_price(&mined), Some(api.gas_price()));
 }
 
 // https://github.com/foundry-rs/foundry/issues/6931

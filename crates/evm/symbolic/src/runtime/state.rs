@@ -10,6 +10,265 @@ use std::collections::BTreeMap;
 
 const MAX_BOUND_ANALYSIS_VISITS: usize = 256;
 
+/// Maximum number of nested `Ite` conditions split when checking if a word resolves to constants.
+const MAX_CONCRETE_ITE_SPLIT_DEPTH: usize = 4;
+
+/// Path facts extracted syntactically from `PathState::constraints` for expression simplification.
+struct ConstraintFacts {
+    known_true: HashSet<SymBoolExpr>,
+    known_false: HashSet<SymBoolExpr>,
+    forced_exprs: HashMap<SymExpr, U256>,
+}
+
+#[derive(Default)]
+struct SimplifyCache {
+    words: HashMap<SymExpr, SymExpr>,
+    bools: HashMap<SymBoolExpr, SymBoolExpr>,
+}
+
+impl ConstraintFacts {
+    fn collect(constraints: &[SymBoolExpr]) -> Self {
+        let mut known_true = HashSet::default();
+        let mut known_false = HashSet::default();
+        let mut forced_exprs = HashMap::default();
+        let mut pending = constraints.iter().collect::<Vec<_>>();
+        while let Some(constraint) = pending.pop() {
+            if !known_true.insert(constraint.clone()) {
+                continue;
+            }
+            match constraint.kind() {
+                SymBoolExprKind::And(values) => pending.extend(values.iter()),
+                SymBoolExprKind::Not(inner) => {
+                    known_false.insert(inner.clone());
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
+                    if let Some(value) = right.as_const() {
+                        forced_exprs.entry(left.clone()).or_insert(value);
+                    } else if let Some(value) = left.as_const() {
+                        forced_exprs.entry(right.clone()).or_insert(value);
+                    }
+                }
+                SymBoolExprKind::Const(_) | SymBoolExprKind::Cmp(..) => {}
+            }
+        }
+        Self { known_true, known_false, forced_exprs }
+    }
+
+    fn eval_known_bool(&self, cond: &SymBoolExpr) -> Option<bool> {
+        if let Some(value) = cond.as_const() {
+            return Some(value);
+        }
+        if self.known_true.contains(cond) {
+            return Some(true);
+        }
+        if self.known_false.contains(cond) {
+            return Some(false);
+        }
+        match cond.kind() {
+            SymBoolExprKind::Const(value) => Some(*value),
+            SymBoolExprKind::Not(inner) => self.eval_known_bool(inner).map(|value| !value),
+            SymBoolExprKind::And(values) => {
+                let mut all_true = true;
+                for value in values.iter() {
+                    match self.eval_known_bool(value) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => all_true = false,
+                    }
+                }
+                all_true.then_some(true)
+            }
+            SymBoolExprKind::Cmp(..) => None,
+        }
+    }
+}
+
+fn collect_forced_vars(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+    vars: &SymbolicVars,
+) -> SymbolicModel {
+    let mut model = SymbolicModel::default();
+    for &var in vars {
+        let var_expr = SymExpr::get_var(cx, var);
+        if let Some(value) = constraints.iter().find_map(|constraint| {
+            constraint.forces_expr_const_with_context(&var_expr, constraints)
+        }) {
+            model.insert(var, value);
+        }
+    }
+    model
+}
+
+fn simplify_expr_with_constraints(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+    expr: &SymExpr,
+) -> SymExpr {
+    if expr.as_const().is_some() || constraints.is_empty() {
+        return expr.clone();
+    }
+    let mut vars = SymbolicVars::default();
+    expr.collect_eval_vars(&mut vars);
+    let model = collect_forced_vars(cx, constraints, &vars);
+    let facts = ConstraintFacts::collect(constraints);
+    let mut cache = SimplifyCache::default();
+    simplify_expr_cached(cx, expr, &model, &facts, &mut cache)
+}
+
+fn simplify_expr_cached(
+    cx: &mut SymCx,
+    expr: &SymExpr,
+    model: &SymbolicModel,
+    facts: &ConstraintFacts,
+    cache: &mut SimplifyCache,
+) -> SymExpr {
+    if let Some(cached) = cache.words.get(expr) {
+        return cached.clone();
+    }
+    if let Some(value) = facts.forced_exprs.get(expr) {
+        let constant = SymExpr::constant(cx, *value);
+        cache.words.insert(expr.clone(), constant.clone());
+        return constant;
+    }
+    let simplified = match expr.kind() {
+        SymExprKind::Const(_) | SymExprKind::GasLeft(_) => expr.clone(),
+        SymExprKind::Var(symbol) => {
+            model.get(symbol).map_or_else(|| expr.clone(), |value| SymExpr::constant(cx, *value))
+        }
+        SymExprKind::Keccak { name, len, bytes } => {
+            let len = simplify_expr_cached(cx, len, model, facts, cache);
+            let bytes = bytes
+                .iter()
+                .map(|byte| simplify_expr_cached(cx, byte, model, facts, cache))
+                .collect();
+            SymExpr::keccak_symbol(cx, *name, len, bytes)
+        }
+        SymExprKind::Hash { name, algorithm, bytes } => {
+            let bytes = bytes
+                .iter()
+                .map(|byte| simplify_expr_cached(cx, byte, model, facts, cache))
+                .collect();
+            SymExpr::hash_symbol(cx, *name, algorithm, bytes)
+        }
+        SymExprKind::Not(value) => {
+            let value = simplify_expr_cached(cx, value, model, facts, cache);
+            SymExpr::not(cx, value)
+        }
+        SymExprKind::BinOp(op, left, right) => {
+            let left = simplify_expr_cached(cx, left, model, facts, cache);
+            let right = simplify_expr_cached(cx, right, model, facts, cache);
+            SymExpr::binop(cx, *op, left, right)
+        }
+        SymExprKind::TernOp(op, left, right, modulus) => {
+            let left = simplify_expr_cached(cx, left, model, facts, cache);
+            let right = simplify_expr_cached(cx, right, model, facts, cache);
+            let modulus = simplify_expr_cached(cx, modulus, model, facts, cache);
+            SymExpr::ternop(cx, *op, left, right, modulus)
+        }
+        SymExprKind::Ite(condition, then_expr, else_expr) => {
+            if let Some(branch) = facts.eval_known_bool(condition) {
+                let chosen = if branch { then_expr } else { else_expr };
+                simplify_expr_cached(cx, chosen, model, facts, cache)
+            } else {
+                let condition = simplify_bool_cached(cx, condition, model, facts, cache);
+                if let Some(branch) = facts.eval_known_bool(&condition) {
+                    let chosen = if branch { then_expr } else { else_expr };
+                    simplify_expr_cached(cx, chosen, model, facts, cache)
+                } else {
+                    let then_expr = simplify_expr_cached(cx, then_expr, model, facts, cache);
+                    let else_expr = simplify_expr_cached(cx, else_expr, model, facts, cache);
+                    SymExpr::ite(cx, condition, then_expr, else_expr)
+                }
+            }
+        }
+    };
+    cache.words.insert(expr.clone(), simplified.clone());
+    simplified
+}
+
+fn simplify_bool_cached(
+    cx: &mut SymCx,
+    expr: &SymBoolExpr,
+    model: &SymbolicModel,
+    facts: &ConstraintFacts,
+    cache: &mut SimplifyCache,
+) -> SymBoolExpr {
+    if let Some(cached) = cache.bools.get(expr) {
+        return cached.clone();
+    }
+    if let Some(value) = facts.eval_known_bool(expr) {
+        let constant = SymBoolExpr::constant(cx, value);
+        cache.bools.insert(expr.clone(), constant.clone());
+        return constant;
+    }
+    let simplified = match expr.kind() {
+        SymBoolExprKind::Const(_) => expr.clone(),
+        SymBoolExprKind::Not(inner) => {
+            let inner = simplify_bool_cached(cx, inner, model, facts, cache);
+            inner.not(cx)
+        }
+        SymBoolExprKind::And(values) => {
+            let mut simplified = Vec::with_capacity(values.len());
+            let mut short_circuit = false;
+            for value in values.iter() {
+                let value = simplify_bool_cached(cx, value, model, facts, cache);
+                match value.as_const() {
+                    Some(false) => {
+                        short_circuit = true;
+                        break;
+                    }
+                    Some(true) => {}
+                    None => simplified.push(value),
+                }
+            }
+            if short_circuit {
+                SymBoolExpr::constant(cx, false)
+            } else {
+                SymBoolExpr::and(cx, simplified)
+            }
+        }
+        SymBoolExprKind::Cmp(op, left, right) => {
+            let left = simplify_expr_cached(cx, left, model, facts, cache);
+            let right = simplify_expr_cached(cx, right, model, facts, cache);
+            SymBoolExpr::cmp(cx, *op, left, right)
+        }
+    };
+    let simplified = facts
+        .eval_known_bool(&simplified)
+        .map_or(simplified, |value| SymBoolExpr::constant(cx, value));
+    cache.bools.insert(expr.clone(), simplified.clone());
+    simplified
+}
+
+fn branch_resolves_to_concrete(
+    cx: &mut SymCx,
+    constraints: &mut Vec<SymBoolExpr>,
+    expr: &SymExpr,
+    remaining_depth: usize,
+) -> bool {
+    let simplified = simplify_expr_with_constraints(cx, constraints, expr);
+    if !simplified.has_eval_vars() {
+        return true;
+    }
+    if remaining_depth == 0 {
+        return false;
+    }
+    let Some(cond) = simplified.first_ite_condition() else {
+        return false;
+    };
+    if cond.contains_gasleft() {
+        return false;
+    }
+    let not_cond = cond.clone().not(cx);
+    [cond, not_cond].into_iter().all(|branch| {
+        constraints.push(branch);
+        let ok = branch_resolves_to_concrete(cx, constraints, &simplified, remaining_depth - 1);
+        constraints.pop();
+        ok
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PathState {
     pub(crate) depth: usize,
@@ -62,10 +321,19 @@ pub(crate) struct PathState {
     pub(crate) first_reverted_callee: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
+    /// Whether the test frame ended in a revert that a `vm.expectRevert` settled, whose writes
+    /// Forge rolls back before it calls `failed()` under `legacy_assertions`.
+    pub(crate) test_revert_expected: bool,
+    /// Like Forge's `has_state_snapshot_failure`, `vm.revertToState` sets this when the global
+    /// fail slot was set before the restore. Reverts and later writes to the slot keep it.
+    pub(crate) state_snapshot_failure: bool,
+    /// Like Forge's `skip_payloads`, the revert data of each `vm.skip(true)` the root frame made.
+    pub(crate) skip_payloads: Vec<Vec<u8>>,
     /// Pc of the memory access beyond `memory_limit` or the host word that halted this path.
     pub(crate) memory_halt_pc: Option<usize>,
     pub(crate) assume_no_revert_next_call: Option<AssumeNoRevert>,
-    pub(crate) expected_emit: Option<ExpectedEmit>,
+    /// Pending `vm.expectEmit` expectations, ordered as Forge's tracker orders them.
+    pub(crate) expected_emits: Vec<ExpectedEmit>,
     pub(crate) expected_calls: Vec<ExpectedCall>,
     pub(crate) expected_creates: Vec<ExpectedCreate>,
     pub(crate) call_mocks: Vec<CallMock>,
@@ -73,6 +341,8 @@ pub(crate) struct PathState {
     pub(crate) persistent_accounts: HashSet<Address>,
     pub(crate) wallets: IndexSet<Address>,
     pub(crate) labels: HashMap<Address, String>,
+    /// Addresses labeled while symbolic, or with a symbolic label, whose labels are not modeled.
+    pub(crate) symbolic_labels: Vec<SymExpr>,
     pub(crate) storage_load_hooks: HashMap<Address, SymbolicStorageHook>,
     pub(crate) storage_store_hooks: HashMap<Address, SymbolicStorageHook>,
     pub(crate) mapping_storage_store_hooks: HashMap<(Address, U256), SymbolicStorageHook>,
@@ -150,9 +420,12 @@ impl PathState {
             first_failed_callee: None,
             first_reverted_callee: None,
             assertion_failed: false,
+            test_revert_expected: false,
+            state_snapshot_failure: false,
+            skip_payloads: Vec::new(),
             memory_halt_pc: None,
             assume_no_revert_next_call: None,
-            expected_emit: None,
+            expected_emits: Vec::new(),
             expected_calls: Vec::new(),
             expected_creates: Vec::new(),
             call_mocks: Vec::new(),
@@ -160,6 +433,7 @@ impl PathState {
             persistent_accounts: HashSet::default(),
             wallets: IndexSet::default(),
             labels: HashMap::default(),
+            symbolic_labels: Vec::new(),
             storage_load_hooks: HashMap::default(),
             storage_store_hooks: HashMap::default(),
             mapping_storage_store_hooks: HashMap::default(),
@@ -314,10 +588,18 @@ impl PathState {
             });
         }
         if let Some(wallets) = &cheats.wallets {
-            let wallets = wallets
-                .signers()
-                .map_err(|_| SymbolicError::Unsupported("symbolic wallets inherited from setUp"))?;
-            self.wallets.extend(wallets);
+            const REASON: &str = "symbolic wallets inherited from setUp";
+            let addresses = wallets.signers().map_err(|_| SymbolicError::Unsupported(REASON))?;
+            self.wallets.extend(addresses);
+            // `vm.rememberKeys` signers hash their public keys to their addresses.
+            for signer in wallets.local_signers().map_err(|_| SymbolicError::Unsupported(REASON))? {
+                signer_address(cx, &signer);
+            }
+        }
+        // `vm.addr` and `vm.rememberKey` in setUp cache their signers, whose public keys hash to
+        // the addresses, so these addresses compare with other hashed addresses.
+        for signer in cheats.private_key_signers.values() {
+            signer_address(cx, signer);
         }
         self.labels.extend(cheats.labels.iter().map(|(address, label)| (*address, label.clone())));
         Ok(())
@@ -356,7 +638,7 @@ impl PathState {
         child.outer_expected_revert = false;
         child.recorded_logs = None;
         child.access_record = None;
-        child.expected_emit = None;
+        child.expected_emits.clear();
         child.expected_calls.clear();
         child.expected_creates.clear();
         child.call_mocks.clear();
@@ -410,14 +692,21 @@ impl PathState {
     }
 
     pub(crate) fn constrained_word(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<U256> {
-        expr.as_const().or_else(|| {
+        let result = expr.as_const().or_else(|| {
             self.constraints
                 .iter()
                 .find_map(|constraint| {
                     constraint.forces_expr_const_with_context(expr, &self.constraints)
                 })
                 .or_else(|| self.constrained_expr_value(cx, expr))
-        })
+        });
+        if result.is_none()
+            && cx.is_recording_concrete_ite_split()
+            && let Some(cond) = self.concrete_ite_split(cx, expr)
+        {
+            cx.record_concrete_ite_split(cond);
+        }
+        result
     }
 
     /// Adds the equalities that the world's latest storage reads at fixed symbolic keys made.
@@ -436,19 +725,100 @@ impl PathState {
         if let Some(value) = expr.known_word() {
             return Some(value);
         }
+        if self.constraints.is_empty() {
+            return None;
+        }
 
         let mut vars = SymbolicVars::default();
         expr.collect_eval_vars(&mut vars);
-        let mut model = SymbolicModel::default();
-        for var in vars {
-            let var_expr = SymExpr::get_var(cx, var);
-            let value = self.constraints.iter().find_map(|constraint| {
-                constraint.forces_expr_const_with_context(&var_expr, &self.constraints)
-            })?;
-            model.insert(var, value);
+        let var_count = vars.len();
+        let model = collect_forced_vars(cx, &self.constraints, &vars);
+        if model.len() == var_count {
+            return expr.eval_model_recording_keccak_preimages(cx, &model).ok();
+        }
+        if model.is_empty() && !expr.contains_ite() && expr.kind().get_var().is_some() {
+            return None;
         }
 
-        expr.eval_model_recording_keccak_preimages(cx, &model).ok()
+        // A free input can still drop out once forced inputs and known branch conditions are
+        // substituted, such as `t` in a merged `s != 0 && s <= t` on a path where `s == 0`,
+        // or the dead arm of `ite(cond, a, b)` once `cond` or `!cond` is in the constraints.
+        let facts = ConstraintFacts::collect(&self.constraints);
+        let mut cache = SimplifyCache::default();
+        let expr = simplify_expr_cached(cx, expr, &model, &facts, &mut cache);
+        if expr.has_eval_vars() {
+            return None;
+        }
+        expr.eval_model_recording_keccak_preimages(cx, &SymbolicModel::default()).ok()
+    }
+
+    /// Returns the truth value of `cond` when the path constraints already fix it syntactically
+    /// or through forced inputs.
+    pub(crate) fn constrained_bool(&self, cx: &mut SymCx, cond: &SymBoolExpr) -> Option<bool> {
+        if let Some(value) = cond.as_const() {
+            return Some(value);
+        }
+        if self.constraints.is_empty() {
+            return None;
+        }
+        let facts = ConstraintFacts::collect(&self.constraints);
+        if let Some(value) = facts.eval_known_bool(cond) {
+            return Some(value);
+        }
+        let mut vars = SymbolicVars::default();
+        cond.collect_eval_vars(&mut vars);
+        let model = collect_forced_vars(cx, &self.constraints, &vars);
+        let mut cache = SimplifyCache::default();
+        let simplified = simplify_bool_cached(cx, cond, &model, &facts, &mut cache);
+        facts.eval_known_bool(&simplified)
+    }
+
+    /// Returns the condition of an `Ite` inside `expr` when splitting on it resolves `expr` to
+    /// concrete words under the path constraints.
+    ///
+    /// Splitting triggers when every arm of the nested `Ite` tree resolves to a concrete word,
+    /// or when one arm resolves to a concrete word and the condition does not mention `Keccak`
+    /// (avoiding splits on `storage_base` slot-match chains).
+    pub(crate) fn concrete_ite_split(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<SymBoolExpr> {
+        if !expr.contains_ite() {
+            return None;
+        }
+        let simplified = simplify_expr_with_constraints(cx, &self.constraints, expr);
+        if !simplified.has_eval_vars() {
+            return None;
+        }
+        let cond = simplified.first_ite_condition()?;
+        if cond.contains_gasleft() {
+            return None;
+        }
+        let mut probe = self.constraints.clone();
+        let not_cond = cond.clone().not(cx);
+        let both_concrete = [cond.clone(), not_cond.clone()].into_iter().all(|branch| {
+            probe.push(branch);
+            let ok = branch_resolves_to_concrete(
+                cx,
+                &mut probe,
+                &simplified,
+                MAX_CONCRETE_ITE_SPLIT_DEPTH - 1,
+            );
+            probe.pop();
+            ok
+        });
+        if both_concrete {
+            return Some(cond);
+        }
+        if !cond.contains_keccak() {
+            let one_concrete = [cond.clone(), not_cond].into_iter().any(|branch| {
+                probe.push(branch);
+                let ok = !simplify_expr_with_constraints(cx, &probe, &simplified).has_eval_vars();
+                probe.pop();
+                ok
+            });
+            if one_concrete {
+                return Some(cond);
+            }
+        }
+        None
     }
 
     pub(crate) fn split_corpus_seed_models(
@@ -522,7 +892,8 @@ impl PathState {
         self.recorded_logs = child.recorded_logs.take();
         self.recorded_logs_generation = child.recorded_logs_generation;
         self.assertion_failed |= child.assertion_failed;
-        self.expected_emit = child.expected_emit.clone();
+        self.state_snapshot_failure |= child.state_snapshot_failure;
+        self.expected_emits = child.expected_emits.clone();
         self.take_inspector_state(child);
         self.persistent_writes = std::mem::take(&mut child.persistent_writes);
         // Results of unknown calls stay observed even when the frame that made them reverts.
@@ -537,6 +908,7 @@ impl PathState {
         self.gas_price = other.gas_price.clone();
         self.wallets = std::mem::take(&mut other.wallets);
         self.labels = std::mem::take(&mut other.labels);
+        self.symbolic_labels = std::mem::take(&mut other.symbolic_labels);
         self.persistent_accounts = std::mem::take(&mut other.persistent_accounts);
         self.expected_calls = std::mem::take(&mut other.expected_calls);
         self.expected_creates = std::mem::take(&mut other.expected_creates);
@@ -567,8 +939,9 @@ impl PathState {
         self.first_failed_callee = reverted.first_failed_callee;
         self.first_reverted_callee = reverted.first_reverted_callee;
         self.assertion_failed = reverted.assertion_failed;
+        self.state_snapshot_failure = reverted.state_snapshot_failure;
         self.assume_no_revert_next_call = reverted.assume_no_revert_next_call;
-        self.expected_emit = reverted.expected_emit;
+        self.expected_emits = reverted.expected_emits;
         // Like Forge's pranks, the root frames' pranks survive the revert. `self.prank` is
         // already parked in `reverted.root_pranks` under this frame's address.
         self.root_pranks = reverted.root_pranks;
@@ -988,10 +1361,29 @@ impl PathState {
             } else {
                 SYMBOLIC_EXP_CONCRETE_EXPONENT_LIMIT
             };
-            let max_exponent = self
+            let Some(max_exponent) = self
                 .upper_bound_usize(cx, &exponent)
                 .filter(|exponent| *exponent <= exponent_limit as usize)
-                .ok_or(SymbolicError::Unsupported("symbolic EXP exponent"))?;
+            else {
+                // `(2**k)**e` is `1 << k*e` while `k*e < 256`, and wraps to zero after, which
+                // covers the `exp(256, offset)` solc emits for packed storage bytes.
+                let shift = base
+                    .as_const()
+                    .and_then(power_of_two_shift)
+                    .ok_or(SymbolicError::Unsupported("symbolic EXP exponent"))?;
+                let shift_word = SymExpr::constant(cx, U256::from(shift));
+                let bits = SymExpr::binop(cx, SymBinOp::Mul, exponent.clone(), shift_word);
+                let one = SymExpr::one(cx);
+                let power = SymExpr::binop(cx, SymBinOp::Shl, one, bits);
+                let fits = SymBoolExpr::cmp_word_const(
+                    cx,
+                    SymCmpOp::Ult,
+                    &exponent,
+                    U256::from(256usize.div_ceil(shift)),
+                );
+                let zero = SymExpr::zero(cx);
+                return self.stack.push(SymExpr::ite(cx, fits, power, zero));
+            };
             // The exponent is at most `max_exponent`, so its power ends the chain without a
             // condition. An unreachable zero there would let `x / 10 ** decimals` divide by zero.
             let mut expr = exp_expr_for_concrete_exponent(cx, base.clone(), max_exponent);
@@ -1156,6 +1548,25 @@ impl PathState {
         Ok(())
     }
 
+    /// Makes the address word `word` of a CREATE2 that collided with the account at `account`
+    /// name that account, as this path's constraints equate their addresses.
+    pub(crate) fn alias_collided_address(
+        &mut self,
+        word: &SymExpr,
+        account: Address,
+    ) -> Result<(), SymbolicError> {
+        if word.as_const().is_none() {
+            self.world.alias_symbolic_address(word.clone(), account);
+        } else if self.world.placeholder_word(account).is_some() {
+            // A concrete address names its own account, so the contract would have to move off
+            // its placeholder, and reads of the concrete address may already have seen it empty.
+            return Err(SymbolicError::Unsupported(
+                "CREATE2 at a concrete address colliding with a contract at a symbolic address",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn address_or_symbolic_slot(&mut self, cx: &mut SymCx, expr: SymExpr) -> Address {
         if let Some(value) = self.constrained_word(cx, &expr) {
             return word_to_address(value);
@@ -1190,31 +1601,6 @@ impl PathState {
 
     pub(crate) fn fresh_bytes(&mut self, cx: &mut SymCx, len: usize) -> Vec<SymExpr> {
         (0..len).map(|_| self.fresh_bounded_uint(cx, U256::from(8))).collect()
-    }
-
-    pub(crate) fn fresh_printable_ascii_bytes(
-        &mut self,
-        cx: &mut SymCx,
-        len: usize,
-    ) -> Vec<SymExpr> {
-        (0..len)
-            .map(|_| {
-                let byte = self.fresh_bounded_uint(cx, U256::from(8));
-                self.constraints.push(SymBoolExpr::cmp_word_const(
-                    cx,
-                    SymCmpOp::Uge,
-                    &byte,
-                    U256::from(0x20),
-                ));
-                self.constraints.push(SymBoolExpr::cmp_word_const(
-                    cx,
-                    SymCmpOp::Ule,
-                    &byte,
-                    U256::from(0x7e),
-                ));
-                byte
-            })
-            .collect()
     }
 
     pub(crate) fn fresh_bounded_int(&mut self, cx: &mut SymCx, bits: U256) -> SymExpr {
@@ -1363,31 +1749,51 @@ impl PathState {
         }
     }
 
-    /// Checks a `vm.expectEmit` declared in this frame after a call from it returns without
-    /// reverting, and returns whether the call fails it.
+    /// Checks the `vm.expectEmit` expectations after a call returns without reverting from a
+    /// frame that declared one, and returns whether the call fails them.
     ///
-    /// Like Forge's `call_end`, the call fails a `count >= 1` expectation it did not meet, which
-    /// stays pending, and ends a `count = 0` one. Static calls keep it. Callers skip calls that
-    /// `vm.expectRevert` handles, which also keep it.
+    /// Like Forge's `check_call_emits`, the call fails when a `count >= 1` expectation is unmet,
+    /// and all stay pending; otherwise they all end. Static calls keep them. Callers skip calls
+    /// that `vm.expectRevert` handles, which also keep them.
     pub(crate) fn check_expected_emit_after_call(&mut self, kind: CallKind) -> bool {
-        if self.is_static || matches!(kind, CallKind::StaticCall) {
+        if self.is_static
+            || matches!(kind, CallKind::StaticCall)
+            || !self.expected_emits.iter().any(|expected| expected.depth == self.call_depth)
+        {
             return false;
         }
-        let Some(expected) = &mut self.expected_emit else { return false };
-        if expected.depth != self.call_depth {
-            return false;
+        if let Some(unmet) = self
+            .expected_emits
+            .iter_mut()
+            .find(|expected| !expected.found && !expected.is_forbidden())
+        {
+            unmet.failed = true;
+            return true;
         }
-        if expected.is_forbidden() {
-            self.expected_emit = None;
-            return false;
+        self.expected_emits.clear();
+        false
+    }
+
+    /// Returns whether a call ended with a `vm.expectEmit` expectation unmet.
+    pub(crate) fn expected_emit_failed(&self) -> bool {
+        self.expected_emits.iter().any(|expected| expected.failed)
+    }
+
+    /// Returns the index of the expectation that Forge's `observe_log` fills or checks with the
+    /// next log, or `None` when the log changes no expectation.
+    pub(crate) fn expected_emit_to_observe(&self) -> Option<usize> {
+        let emits = &self.expected_emits;
+        if emits.iter().any(|expected| expected.template.is_none()) {
+            // Fill the newest expectation that is not found yet.
+            let found = emits.iter().position(|expected| expected.found).unwrap_or(emits.len());
+            return Some(found.saturating_sub(1));
         }
-        expected.failed = true;
-        true
+        emits.iter().position(|expected| !expected.found && !expected.is_forbidden())
     }
 
     pub(crate) fn expectations_satisfied(&self) -> bool {
         self.expected_revert.is_none()
-            && self.expected_emit.as_ref().is_none_or(ExpectedEmit::is_forbidden)
+            && self.expected_emits.iter().all(|expected| expected.found || expected.is_forbidden())
             && self.expected_calls.iter().all(ExpectedCall::is_satisfied)
             && self.expected_creates.is_empty()
     }
@@ -1918,10 +2324,15 @@ pub(crate) fn register_expected_call(
     cx: &mut SymCx,
     expected: ExpectedCall,
 ) -> Result<(), &'static str> {
-    if let Some(existing) = expected_calls
-        .iter_mut()
-        .find(|call| call.callee == expected.callee && call.data.same_bytes(cx, &expected.data))
-    {
+    if let Some(existing) = expected_calls.iter_mut().find(|call| {
+        let same_filters = call.value == expected.value
+            && call.gas == expected.gas
+            && call.min_gas == expected.min_gas;
+        // An explicit count conflicts even when the filters differ.
+        call.callee == expected.callee
+            && (call.exact || expected.exact || same_filters)
+            && call.data.same_bytes(cx, &expected.data)
+    }) {
         if expected.exact {
             return Err("counted expected calls can only bet set once");
         }
@@ -2028,10 +2439,6 @@ impl FunctionMock {
         self.callee == *callee && self.data.same_bytes(cx, data)
     }
 
-    pub(crate) const fn set_target(&mut self, target: Address) {
-        self.target = target;
-    }
-
     pub(crate) fn calldata_len(&self) -> usize {
         self.data.len()
     }
@@ -2072,7 +2479,11 @@ impl FunctionMock {
 pub(crate) struct ExpectedEmit {
     checks: ExpectedEmitChecks,
     emitter: Option<SymExpr>,
-    remaining: u64,
+    count: u64,
+    /// Number of logs that matched the template so far.
+    matched: u64,
+    /// Whether `count` logs matched, after which the expectation moves to the back.
+    found: bool,
     template: Option<SymbolicLog>,
     /// Set by `vm.expectEmitAnonymous`, which lets a log without topics fill the template.
     anonymous: bool,
@@ -2086,24 +2497,31 @@ impl ExpectedEmit {
     pub(crate) const fn new(
         checks: ExpectedEmitChecks,
         emitter: Option<SymExpr>,
-        remaining: u64,
+        count: u64,
         anonymous: bool,
         depth: usize,
     ) -> Self {
-        Self { checks, emitter, remaining, template: None, anonymous, depth, failed: false }
+        Self {
+            checks,
+            emitter,
+            count,
+            matched: 0,
+            found: false,
+            template: None,
+            anonymous,
+            depth,
+            failed: false,
+        }
     }
 
-    /// Returns whether a call ended with this expectation unmet.
-    pub(crate) const fn failed(&self) -> bool {
-        self.failed
+    /// Returns whether `count` logs matched this expectation.
+    pub(crate) const fn found(&self) -> bool {
+        self.found
     }
 
     /// Returns whether this expectation forbids logs matching its template (`count = 0`).
-    ///
-    /// A `count >= 1` expectation is dropped once consumed, so a stored expectation with nothing
-    /// remaining is a `count = 0` expectation, which is met while no log matches it.
     pub(crate) const fn is_forbidden(&self) -> bool {
-        self.remaining == 0
+        self.count == 0
     }
 
     /// Returns whether this expectation was declared by `vm.expectEmitAnonymous`.
@@ -2119,10 +2537,13 @@ impl ExpectedEmit {
         self.template = Some(log);
     }
 
-    /// Consumes one matching log and returns whether the expectation is met.
+    /// Counts one matching log and returns whether the expectation is now found. A found
+    /// expectation is met, so a call that failed it earlier no longer marks it failed.
     pub(crate) const fn consume_one(&mut self) -> bool {
-        self.remaining = self.remaining.saturating_sub(1);
-        self.remaining == 0
+        self.matched += 1;
+        self.found = self.matched >= self.count;
+        self.failed &= !self.found;
+        self.found
     }
 
     pub(crate) fn match_condition(
@@ -2509,6 +2930,10 @@ pub(crate) struct SymbolicWorld {
     symbolic_account_guard: Option<SymBoolExpr>,
     /// While an untracked read runs, the fresh value it reads where arbitrary storage would draw.
     untracked_value: Option<SymExpr>,
+    /// During `failed()`, Forge exposes only this contract and the cheatcode account.
+    pub(crate) legacy_failed_target: Option<Address>,
+    /// Even a discarded `failed()` path must report unsupported state access.
+    pub(crate) legacy_failed_unmodeled: bool,
 }
 
 impl SymbolicWorldState {
@@ -2559,6 +2984,16 @@ impl SymbolicWorld {
         self.read_storage(cx, executor, address, key, concrete_key, false)
     }
 
+    pub(crate) const fn in_legacy_failed_call(&self) -> bool {
+        self.legacy_failed_target.is_some()
+    }
+
+    fn check_legacy_failed_account(&mut self, address: Address) {
+        self.legacy_failed_unmodeled |= self
+            .legacy_failed_target
+            .is_some_and(|test| address != test && address != CHEATCODE_ADDRESS);
+    }
+
     /// Reads storage like `SLOAD`, or like `vm.load` with `cheatcode`, which draws arbitrary
     /// values only for cold zero slots, also with `overwrite`.
     fn read_storage(
@@ -2570,6 +3005,23 @@ impl SymbolicWorld {
         concrete_key: Option<U256>,
         cheatcode: bool,
     ) -> Result<SymExpr, SymbolicError> {
+        if self.in_legacy_failed_call() {
+            self.check_legacy_failed_account(address);
+            let Some(slot) = concrete_key.or_else(|| key.as_const()) else {
+                self.legacy_failed_unmodeled = true;
+                return Ok(SymExpr::zero(cx));
+            };
+            self.legacy_failed_unmodeled |= self.arbitrary_storage_all
+                || self.arbitrary_storage_accounts.contains_key(&address)
+                || self.arbitrary_storage_copies.contains_key(&address);
+            // Forge copies only changed slots. Even a slot written then restored reads as zero.
+            let key = SymExpr::constant(cx, slot);
+            let base = self.storage_base(cx, executor, address, &key, Some(slot))?;
+            let after = StorageWrite::select_from(cx, &self.storage, address, key, base.clone());
+            let unchanged = SymBoolExpr::eq(cx, after.clone(), base);
+            let zero = SymExpr::zero(cx);
+            return Ok(SymExpr::ite(cx, unchanged, zero, after));
+        }
         self.record_state_read(address);
         if let Some(value) =
             self.arbitrary_storage_read(cx, executor, address, &key, concrete_key, cheatcode)?
@@ -2582,6 +3034,7 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn sstore(&mut self, address: Address, key: SymExpr, value: SymExpr) {
+        self.legacy_failed_unmodeled |= self.in_legacy_failed_call();
         Arc::make_mut(&mut self.state).storage.push(StorageWrite::new(address, key, value));
     }
 
@@ -2593,6 +3046,7 @@ impl SymbolicWorld {
         value: SymExpr,
         guard: SymBoolExpr,
     ) {
+        self.legacy_failed_unmodeled |= self.in_legacy_failed_call();
         let write = StorageWrite { address, key, value, guard: Some(guard) };
         Arc::make_mut(&mut self.state).storage.push(write);
     }
@@ -2911,6 +3365,7 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn record_state_read(&mut self, address: Address) {
+        self.check_legacy_failed_account(address);
         if !self.state_reads.contains(&address) {
             Arc::make_mut(&mut self.state).state_reads.insert(address);
         }
@@ -2934,6 +3389,104 @@ impl SymbolicWorld {
             .iter()
             .map(|(word, address)| (word.clone(), *address))
             .collect()
+    }
+
+    /// Returns each other account the run created or gave code, a nonce, or a balance, or a
+    /// CREATE2 in setup created, other than `address`, with the condition under which the address
+    /// word `expr`, the low 160 bits of a Keccak hash or a constant, names it: one at the low 160
+    /// bits of a hash, or one at a concrete address whose hash preimage the run recorded.
+    pub(crate) fn hashed_address_collisions(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        expr: &SymExpr,
+        address: Address,
+    ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
+        // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too.
+        let mut candidates = self
+            .created_accounts
+            .iter()
+            .chain(&self.written_code)
+            .chain(self.nonces.keys())
+            .chain(self.balances.keys())
+            .copied()
+            .collect::<Vec<_>>();
+        // Only a symbolic address may equal a concrete address setup created.
+        if expr.as_const().is_none() {
+            candidates
+                .extend(executor.setup_create2_deployments().iter().map(|(address, ..)| *address));
+        }
+        candidates.sort();
+        candidates.dedup();
+        // An address word that hashes no preimage, as for a CREATE2 with a symbolic init code
+        // size, may name any address, so a collision with it can be neither ruled out nor built.
+        let opaque = |word: &SymExpr| word.address_keccak().is_none() && word.as_const().is_none();
+        const UNHASHED_COLLISION: SymbolicError = SymbolicError::Unsupported(
+            "CREATE2 address that may equal an account's address without a hashed preimage",
+        );
+        let mut conditions = Vec::new();
+        for account in candidates {
+            let funded = self
+                .balances
+                .get(&account)
+                .is_some_and(|balance| balance.as_const() != Some(U256::ZERO));
+            if account == address || !(funded || self.has_code_or_nonce(cx, executor, account)?) {
+                continue;
+            }
+            let word = self.symbolic_word_for_address(account);
+            // An account that was empty before the run and that the run did not create got its
+            // state at an address the test chose, which may be the very address a hash names
+            // without the run recording its preimage.
+            // Asked only when needed, since it may load the account from the backend.
+            let unaliased = word.is_none();
+            let chosen = || -> Result<bool, SymbolicError> {
+                Ok(unaliased
+                    && !self.created_accounts.contains(&account)
+                    && executor
+                        .backend
+                        .basic(account)
+                        .map_err(|err| SymbolicError::Backend(err.to_string()))?
+                        .is_none_or(|info| info.is_empty()))
+            };
+            let other = if opaque(expr) {
+                Some(word.as_ref().map_or(Some(address_word(account)), SymExpr::as_const))
+            } else if word.as_ref().is_some_and(opaque) {
+                Some(expr.as_const())
+            } else {
+                None
+            };
+            if let Some(other) = other {
+                // A constant without a recorded preimage, such as a CREATE address, stays apart
+                // from a hashed address, as below.
+                if other.is_some_and(|value| cx.concrete_keccak_with_address(value).is_none())
+                    && !chosen()?
+                {
+                    continue;
+                }
+                return Err(UNHASHED_COLLISION);
+            }
+            let word = match word {
+                Some(word) => word,
+                // Two constants are equal only as the same account, which is not a candidate.
+                None if expr.as_const().is_some() => continue,
+                None => SymExpr::constant(cx, address_word(account)),
+            };
+            let condition = SymBoolExpr::eq(cx, expr.clone(), word.clone());
+            // Only the original address equality means the preimage was unavailable. Comparing
+            // known preimages can itself yield a hash comparison inside a constructor argument.
+            let unresolved = matches!(
+                condition.kind(),
+                SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right)
+                    if (left == expr && right == &word) || (left == &word && right == expr)
+            );
+            if unresolved && chosen()? {
+                return Err(UNHASHED_COLLISION);
+            }
+            if !unresolved && condition.as_const() != Some(false) {
+                conditions.push((condition, account));
+            }
+        }
+        Ok(conditions)
     }
 
     /// Returns whether the guarded cheatcode writes through the aliased word `expr` wrote
@@ -3112,10 +3665,33 @@ impl SymbolicWorld {
         }
     }
 
-    pub(crate) fn symbolic_word_for_address(&self, address: Address) -> Option<SymExpr> {
+    /// Returns the address word that `address` is the placeholder account of, as for a contract
+    /// created at a symbolic address.
+    pub(crate) fn placeholder_word(&self, address: Address) -> Option<SymExpr> {
+        self.symbolic_address_aliases.iter().find_map(|(word, slot)| {
+            (*slot == address && word.representative_symbolic_address() == address)
+                .then(|| word.clone())
+        })
+    }
+
+    /// Returns every address word aliased to the account at `address`.
+    pub(crate) fn words_aliased_to(&self, address: Address) -> Vec<SymExpr> {
         self.symbolic_address_aliases
             .iter()
-            .find_map(|(word, slot)| (*slot == address).then(|| word.clone()))
+            .filter(|(_, slot)| **slot == address)
+            .map(|(word, _)| word.clone())
+            .collect()
+    }
+
+    /// Returns the address word the account at `address` stands for. The word of a CREATE2 that
+    /// collided with an account names it too, but the account stands for its own word.
+    pub(crate) fn symbolic_word_for_address(&self, address: Address) -> Option<SymExpr> {
+        self.symbolic_address_aliases.iter().find_map(|(word, slot)| {
+            (*slot == address
+                && (word.address_keccak().is_none()
+                    || word.representative_symbolic_address() == address))
+                .then(|| word.clone())
+        })
     }
 
     /// Returns the condition under which `expr` denotes the account at `address`. A
@@ -3217,6 +3793,13 @@ impl SymbolicWorld {
                 SymExpr::zero(cx)
             } else {
                 let name = symbolic_storage_symbol(cx, address, key);
+                // Without a fork the backend holds all storage, so the slot holds zero, unless the
+                // account is a symbolic address's representative, which stands for another account.
+                if executor.active_fork_id.is_none()
+                    && self.symbolic_word_for_address(address).is_none()
+                {
+                    cx.record_unloaded_storage(name);
+                }
                 SymExpr::get_var(cx, name)
             };
             for (slot, slot_value) in executor.backend.storage_slots(address) {
@@ -3794,6 +4377,8 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn merge_replay_metadata_from(&mut self, other: &Self) {
+        // A reverted call inside `failed()` still read what it read.
+        self.legacy_failed_unmodeled |= other.legacy_failed_unmodeled;
         for (symbol, slots) in &other.replay_storage_slots {
             for slot in slots {
                 self.record_replay_storage_slot(*symbol, slot.address, slot.slot);
@@ -4031,6 +4616,7 @@ impl SymbolicWorld {
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<SymCode, SymbolicError> {
+        self.check_legacy_failed_account(address);
         if self.destroyed_accounts.contains(&address) {
             return Ok(SymCode::empty(cx));
         }

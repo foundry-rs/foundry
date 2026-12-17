@@ -905,3 +905,115 @@ contract BoxTest {
 "#]]);
     }
 }
+
+#[forgetest_init]
+fn transient_storage_traces_and_opcodes(prj: _, cmd: _) {
+    prj.add_test(
+        "Transient.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Helper {
+    constructor() { assembly { tstore(5, 99) } }
+    function bump() external { assembly { tstore(2, 40) } }
+}
+
+contract TransientTest is Test {
+    function testTransient() public {
+        vm.pauseTracing();
+        assembly { tstore(8, 123) }
+        vm.resumeTracing();
+        Helper helper = new Helper();
+        uint256 loaded;
+        assembly {
+            sstore(0, 1)
+            tstore(0, 1)
+            tstore(2, 10)
+            tstore(2, 30)
+            loaded := tload(2)
+            tstore(0, 0)
+        }
+        require(loaded == 30);
+        bytes memory data = abi.encodeCall(Helper.bump, ());
+        (bool ok,) = address(helper).staticcall(data);
+        require(!ok);
+        (ok,) = address(helper).delegatecall(data);
+        require(ok);
+    }
+}
+"#,
+    );
+    let args = ["test", "--mt", "testTransient", "-vvvvv", "--no-dynamic-test-linking"];
+    cmd.args(args).assert_success().stdout_eq(str![[r#"
+...
+  [..] TransientTest::testTransient()
+    ├─ [0] VM::pauseTracing() [staticcall]
+    │   └─ ← [Return]
+    ├─ [0] VM::resumeTracing() [staticcall]
+    │   └─ ← [Return]
+    ├─ [..] → new Helper@[..]
+    │   ├─ transient @ 5: 0 → 99
+    │   └─ ← [Return] [..] bytes of code
+    ├─ transient @ 2: 0 → 30
+    ├─ [..] Helper::bump() [staticcall]
+    │   └─ ← [StateChangeDuringStaticCall] EvmError: StateChangeDuringStaticCall
+    ├─ [..] Helper::bump() [delegatecall]
+    │   ├─ transient @ 2: 30 → 40
+    │   └─ ← [Stop]
+    ├─  storage changes:
+    │   @ 0: 0 → 1
+    └─ ← [Stop]
+...
+"#]]);
+    cmd.forge_fuse().args(args).args(["--opcodes", "TSTORE,TLOAD"]).assert_success().stdout_eq(
+        str![[r#"
+...
+    ├─ [100] TSTORE 0x0: 0x0 → 0x1
+    ├─ [100] TSTORE 0x2: 0x0 → 0xa
+    ├─ [100] TSTORE 0x2: 0xa → 0x1e
+    ├─ [100] TLOAD 0x2 → (0x1e)
+    ├─ [100] TSTORE 0x0: 0x1 → 0x0
+    ├─ [..] Helper::bump() [staticcall]
+...
+    ├─ [..] Helper::bump() [delegatecall]
+    │   ├─ [100] TSTORE 0x2: 0x1e → 0x28
+    │   └─ ← [Stop]
+    ├─  storage changes:
+...
+"#]],
+    );
+}
+
+#[forgetest]
+fn transient_storage_at_trace_depth(prj: _, cmd: _) {
+    prj.add_test(
+        "Depth.t.sol",
+        r#"
+contract DepthTest {
+    function testDepth() public { this.child(); }
+
+    function child() external {
+        assembly {
+            sstore(0, 1)
+            tstore(5, 42)
+            tstore(5, 99)
+        }
+        this.grandchild();
+    }
+
+    function grandchild() external { assembly { tstore(6, 100) } }
+}
+"#,
+    );
+    cmd.args(["test", "-vvvvv", "--trace-depth", "1"]).assert_success().stdout_eq(str![[r#"
+...
+  [..] DepthTest::testDepth()
+    ├─ [..] DepthTest::child()
+    │   ├─ transient @ 5: 0 → 99
+    │   ├─  storage changes:
+    │   │   @ 0: 0 → 1
+    │   └─ ← [Stop]
+    └─ ← [Stop]
+...
+"#]]);
+}

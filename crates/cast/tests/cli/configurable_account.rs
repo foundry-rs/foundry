@@ -125,11 +125,14 @@ async fn tempo_t14_wallet_new_defaults_to_configurable_account(prj: _, cmd: _) {
     };
 
     // A T14 Tempo RPC, given or from `ETH_RPC_URL`, creates a configurable account, by default or
-    // with `--configurable-account`.
+    // with `--configurable-account`, and so does Tempo mainnet, where T14 is active, from `--chain`
+    // or `CHAIN`.
     let accounts = [
         (vec!["--rpc-url", t14_rpc.as_str()], vec![]),
         (vec!["--configurable-account", "--rpc-url", t14_rpc.as_str()], vec![]),
         (vec!["--configurable-account"], vec![("ETH_RPC_URL", t14_rpc.as_str())]),
+        (vec!["--configurable-account"], vec![("CHAIN", "4217")]),
+        (vec!["--configurable-account", "--chain", "4217"], vec![]),
     ];
     for (args, env) in accounts {
         let (stdout, stderr) = wallet_new(&mut cmd, &args, &env);
@@ -149,16 +152,13 @@ Private key: [..]
     // Otherwise a plain key is created, and only `--configurable-account` says why. Without a
     // Tempo signal no RPC is consulted. A `CHAIN` that is not a chain, such as one an app's `.env`
     // sets, does not break key generation, and a non-Tempo `CHAIN` creates a plain key before a
-    // T14 Tempo RPC is asked, as `--chain` does. The compiled schedule does not activate T14 on
-    // Tempo mainnet yet.
+    // T14 Tempo RPC is asked, as `--chain` does.
     let no_signal =
         "No Tempo chain was given (--chain, CHAIN, an RPC or foundry.toml); creating an EOA.\n";
-    let mainnet = "Tempo T14 is not active on chain tempo; creating an EOA.\n";
     let eoas = [
         (vec![], vec![], ""),
         (vec!["--configurable-account"], vec![], no_signal),
         (vec![], vec![("CHAIN", "local")], "...\n"),
-        (vec!["--configurable-account"], vec![("CHAIN", "4217")], mainnet),
         (vec!["--configurable-account", "--rpc-url", t14_rpc.as_str()], vec![("CHAIN", "1")], ""),
         (vec!["--rpc-url", t14_rpc.as_str(), "--eoa"], vec![], ""),
         (vec!["--rpc-url", t13_rpc.as_str()], vec![], ""),
@@ -170,7 +170,6 @@ Private key: [..]
             "Tempo T14 is not active on the RPC chain; creating an EOA.\n",
         ),
         (vec!["--configurable-account", "--rpc-url", eth_rpc.as_str()], vec![], no_signal),
-        (vec!["--configurable-account", "--chain", "4217"], vec![], mainnet),
     ];
     for (args, env, reason) in eoas {
         let (stdout, stderr) = wallet_new(&mut cmd, &args, &env);
@@ -642,7 +641,7 @@ Upgrading 0x90F79bf6EB2c4f870365E785982E1f101E93b906 to a configurable account:
   Threshold: 2
   Owner:     0x4444444444444444444444444444444444444444 (weight 1)
   Owner:     0x5555555555555555555555555555555555555555 (weight 2)
-Warning: The upgrade is irreversible: the key of 0x90F79bf6EB2c4f870365E785982E1f101E93b906 can no longer sign for it, only its owners can. The account can also no longer act as an MPP voucher signer: opening or topping up payment channels reverts with RootKeyRetired. Keep an EOA for MPP.
+Warning: The upgrade is irreversible: the key of 0x90F79bf6EB2c4f870365E785982E1f101E93b906 can no longer sign for it, only its owners can. Close the payment channels it signs vouchers for first: until they close, the old key can still sign vouchers for their deposits, and topping them up reverts with RootKeyRetired. Before T15 the account cannot open channels as their voucher signer: use a separate key as the channel's authorized signer.
 
 Continue anyway? [y/N] Aborted.
 
@@ -676,6 +675,27 @@ Continue anyway? [y/N] Aborted.
     // An account upgrades only once.
     cmd.cast_fuse().args(&upgrade_args).arg("--force").assert_failure().stderr_eq(str![[r#"
 Error: [..] is already a configurable account
+
+"#]]);
+}
+
+/// From T15 (TIP-1166) the account can open channels as their voucher signer, so `cast wallet
+/// upgrade` tells the user to reopen closed channels with its commitment as the salt.
+#[casttest]
+async fn tempo_t15_wallet_upgrade_warns_about_open_channels(cmd: _) {
+    let (_api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let key = hex::encode_prefixed(handle.dev_wallets().nth(3).unwrap().credential().to_bytes());
+    cmd.args(["wallet", "upgrade", "--private-key", &key, "--rpc-url", &handle.http_endpoint()])
+        .stdin("n\n")
+        .assert_success()
+        .stderr_eq(str![[r#"
+Upgrading 0x90F79bf6EB2c4f870365E785982E1f101E93b906 to a configurable account:
+  Threshold: 1
+  Owner:     0x90F79bf6EB2c4f870365E785982E1f101E93b906 (weight 1)
+Warning: The upgrade is irreversible: the key of 0x90F79bf6EB2c4f870365E785982E1f101E93b906 can no longer sign for it, only its owners can. Close the payment channels it signs vouchers for first: until they close, the old key can still sign vouchers for their deposits, and topping them up reverts with RootKeyRetired. Reopen them afterwards with the account's configuration commitment as the salt.
+
+Continue anyway? [y/N] Aborted.
 
 "#]]);
 }

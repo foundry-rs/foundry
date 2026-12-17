@@ -2,14 +2,18 @@
 //!
 //! Each 256-bit word becomes an `Int` in `[0, 2^256)`. Wrapping operators reduce `mod 2^256`,
 //! division and remainder by zero keep the SMT-LIB bit-vector results the bit-vector writer
-//! emits, and signed operators reinterpret words through `ite`. The integer query is therefore
-//! satisfiable exactly when the bit-vector query is, and a model of one is a model of the other.
+//! emits, and signed operators reinterpret words through `ite`. Arithmetic over sign-extended
+//! values, as Solidity emits for `intN`, is written over their signed values instead, where bounds
+//! show that it cannot wrap, so the solver never reads a sign back from a word. The integer query
+//! is therefore satisfiable exactly when the bit-vector query is, and a model of one is a model of
+//! the other.
 //! Bitwise operators are encoded only when one operand is a constant mask or a `0`/`1` word;
 //! any other bitwise operator, and shifts by a symbolic amount, make the query unsupported, and
 //! it stays bit-vector only.
 
 use super::*;
-use std::cell::Cell;
+use crate::runtime::solver::normalize::SignedInterval;
+use std::cell::{Cell, RefCell};
 
 /// Returns whether a query has nonlinear arithmetic between symbolic words, the shape that
 /// bit-blasting handles poorly and the integer encoding targets.
@@ -43,11 +47,27 @@ pub(in crate::runtime::solver) fn write_int_query(
     constraints: &[SymBoolExpr],
 ) -> Result<(), &'static str> {
     let plan = SmtCsePlan::new(constraints, HashMap::default());
-    let writer = IntWriter { cx, plan: &plan, next_let: Cell::new(0) };
+    let writer = IntWriter {
+        cx,
+        plan: &plan,
+        next_let: Cell::new(0),
+        signed_views: RefCell::new(HashMap::default()),
+    };
     let mut body = String::new();
     for (idx, binding) in plan.bindings.iter().enumerate() {
         match binding {
             SmtBinding::Expr(expr) => {
+                // A compound view gets its own definition, so later terms refer to it by name
+                // instead of repeating it, which would grow exponentially along shared `ite`
+                // chains.
+                let view = writer.signed_view_kind(expr)?.map(|view| {
+                    if !view.term.starts_with('(') {
+                        return view;
+                    }
+                    let _ = writeln!(body, "(define-fun __sym_signed_{idx} () Int {})", view.term);
+                    SignedView { term: format!("__sym_signed_{idx}"), ..view }
+                });
+                writer.signed_views.borrow_mut().insert(expr.clone(), view);
                 let term = writer.expr_kind(expr)?;
                 let _ = writeln!(body, "(define-fun __sym_expr_{idx} () Int {term})");
             }
@@ -78,6 +98,18 @@ struct IntWriter<'a> {
     cx: &'a SymCx,
     plan: &'a SmtCsePlan,
     next_let: Cell<usize>,
+    signed_views: RefCell<HashMap<SymExpr, Option<SignedView>>>,
+}
+
+/// The two's-complement value of a word as an `Int` term.
+#[derive(Clone)]
+struct SignedView {
+    term: String,
+    /// Bounds of the value, which exclude `-2^255`, so signed division cannot overflow.
+    range: SignedInterval,
+    /// Whether the value depends on a sign extension, the only case where the word is written
+    /// through the view.
+    sign_extended: bool,
 }
 
 impl IntWriter<'_> {
@@ -89,6 +121,18 @@ impl IntWriter<'_> {
     }
 
     fn expr_kind(&self, expr: &SymExpr) -> Result<String, &'static str> {
+        if matches!(
+            expr.kind(),
+            SymExprKind::Ite(..)
+                | SymExprKind::BinOp(
+                    SymBinOp::Add | SymBinOp::Sub | SymBinOp::Mul | SymBinOp::SDiv | SymBinOp::SRem,
+                    ..
+                )
+        ) && let Some(view) = self.signed_view(expr)?
+            && view.sign_extended
+        {
+            return self.word_of_signed(&view);
+        }
         Ok(match expr.kind() {
             SymExprKind::Const(value) => value.to_string(),
             SymExprKind::Var(symbol)
@@ -246,6 +290,21 @@ impl IntWriter<'_> {
                 out.push(')');
                 out
             }
+            SymBoolExprKind::Cmp(
+                op @ (SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt),
+                left,
+                right,
+            ) if let Some(a) = self.signed_view(left)?
+                && let Some(b) = self.signed_view(right)?
+                && (a.sign_extended || b.sign_extended) =>
+            {
+                let func = match op {
+                    SymCmpOp::Eq => "=",
+                    SymCmpOp::Slt => "<",
+                    _ => ">",
+                };
+                format!("({func} {} {})", a.term, b.term)
+            }
             SymBoolExprKind::Cmp(op, left, right) => {
                 let (a, b) = (self.expr(left)?, self.expr(right)?);
                 match op {
@@ -269,10 +328,23 @@ impl IntWriter<'_> {
         operands: &[&SymExpr; N],
         body: impl FnOnce([String; N]) -> Result<String, &'static str>,
     ) -> Result<String, &'static str> {
+        let mut terms = Vec::with_capacity(N);
+        for operand in operands {
+            terms.push(self.expr(operand)?);
+        }
+        self.with_terms(terms.try_into().expect("one term per operand"), body)
+    }
+
+    /// Binds each compound term to a fresh `let` name, so a term used several times in `body` is
+    /// written once.
+    fn with_terms<const N: usize>(
+        &self,
+        terms: [String; N],
+        body: impl FnOnce([String; N]) -> Result<String, &'static str>,
+    ) -> Result<String, &'static str> {
         let mut pairs = Vec::new();
         let mut names = Vec::with_capacity(N);
-        for operand in operands {
-            let term = self.expr(operand)?;
+        for term in terms {
             if term.starts_with('(') {
                 let idx = self.next_let.get();
                 self.next_let.set(idx + 1);
@@ -303,6 +375,116 @@ impl IntWriter<'_> {
             }
             _ => false,
         }
+    }
+
+    fn signed_view(&self, expr: &SymExpr) -> Result<Option<SignedView>, &'static str> {
+        if let Some(view) = self.signed_views.borrow().get(expr) {
+            return Ok(view.clone());
+        }
+        let view = self.signed_view_kind(expr)?;
+        self.signed_views.borrow_mut().insert(expr.clone(), view.clone());
+        Ok(view)
+    }
+
+    /// Returns the signed value of `expr` when it is a constant, a sign extension, or an `ite`,
+    /// sum, difference, product, signed quotient or signed remainder of such values whose bounds
+    /// show that it does not wrap.
+    fn signed_view_kind(&self, expr: &SymExpr) -> Result<Option<SignedView>, &'static str> {
+        let view = |term: String, min: I256, max: I256, sign_extended: bool| {
+            SignedInterval::new(min, max)
+                .filter(|range| range.min > I256::MIN)
+                .map(|range| SignedView { term, range, sign_extended })
+        };
+        Ok(match expr.kind() {
+            SymExprKind::Const(value) => {
+                let value = I256::from_raw(*value);
+                let term = if value.is_negative() {
+                    format!("(- {})", value.unsigned_abs())
+                } else {
+                    value.to_string()
+                };
+                view(term, value, value, false)
+            }
+            SymExprKind::Ite(..) if let Some((value, sign_bit)) = sign_extension_operands(expr) => {
+                // `2^256` is a multiple of `2 * sign_bit`, so the view stands in for the word.
+                let x = match self.signed_view(value)? {
+                    Some(value) => value.term,
+                    None => self.expr(value)?,
+                };
+                let half = I256::from_raw(sign_bit);
+                let term = format!("(- (mod (+ {x} {sign_bit}) {}) {sign_bit})", sign_bit << 1);
+                view(term, -half, half - I256::ONE, true)
+            }
+            SymExprKind::Ite(cond, left, right) => {
+                let (Some(a), Some(b)) = (self.signed_view(left)?, self.signed_view(right)?) else {
+                    return Ok(None);
+                };
+                let term = format!("(ite {} {} {})", self.bool(cond)?, a.term, b.term);
+                let sign_extended = a.sign_extended || b.sign_extended;
+                view(
+                    term,
+                    a.range.min.min(b.range.min),
+                    a.range.max.max(b.range.max),
+                    sign_extended,
+                )
+            }
+            SymExprKind::BinOp(
+                op @ (SymBinOp::Add
+                | SymBinOp::Sub
+                | SymBinOp::Mul
+                | SymBinOp::SDiv
+                | SymBinOp::SRem),
+                left,
+                right,
+            ) => {
+                let (Some(a), Some(b)) = (self.signed_view(left)?, self.signed_view(right)?) else {
+                    return Ok(None);
+                };
+                let (ra, rb) = (a.range, b.range);
+                let range = match op {
+                    SymBinOp::Add => ra.min.checked_add(rb.min).zip(ra.max.checked_add(rb.max)),
+                    SymBinOp::Sub => ra.min.checked_sub(rb.max).zip(ra.max.checked_sub(rb.min)),
+                    SymBinOp::Mul => ra.checked_mul(rb).map(|range| (range.min, range.max)),
+                    // A zero divisor gives `1` or `-1`.
+                    SymBinOp::SDiv => {
+                        let bound = ra.min.abs().max(ra.max.abs()).max(I256::ONE);
+                        Some((-bound, bound))
+                    }
+                    _ => Some((ra.min.min(I256::ZERO), ra.max.max(I256::ZERO))),
+                };
+                let Some((min, max)) = range else { return Ok(None) };
+                let term = self.with_terms([a.term, b.term], |[a, b]| {
+                    Ok(match op {
+                        SymBinOp::Add => format!("(+ {a} {b})"),
+                        SymBinOp::Sub => format!("(- {a} {b})"),
+                        SymBinOp::Mul => format!("(* {a} {b})"),
+                        // Truncating division, with the SMT-LIB results for a zero divisor.
+                        SymBinOp::SDiv => {
+                            let q = format!("(div (abs {a}) (abs {b}))");
+                            format!(
+                                "(ite (= {b} 0) (ite (< {a} 0) 1 (- 1)) (ite (= (< {a} 0) (< {b} 0)) {q} (- {q})))"
+                            )
+                        }
+                        _ => {
+                            let r = format!("(mod (abs {a}) (abs {b}))");
+                            format!("(ite (= {b} 0) {a} (ite (< {a} 0) (- {r}) {r}))")
+                        }
+                    })
+                })?;
+                view(term, min, max, a.sign_extended || b.sign_extended)
+            }
+            _ => None,
+        })
+    }
+
+    /// Returns the word of a signed value.
+    fn word_of_signed(&self, view: &SignedView) -> Result<String, &'static str> {
+        if !view.range.min.is_negative() {
+            return Ok(view.term.clone());
+        }
+        self.with_terms([view.term.clone()], |[s]| {
+            Ok(format!("(ite (< {s} 0) (+ {s} {WORD}) {s})"))
+        })
     }
 }
 

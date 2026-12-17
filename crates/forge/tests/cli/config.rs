@@ -489,6 +489,7 @@ fn can_extract_config_values(prj: _, cmd: _) {
         rpc_storage_caching: StorageCachingConfig {
             chains: CachedChains::None,
             endpoints: CachedEndpoints::Remote,
+            path: None,
         },
         no_storage_caching: true,
         no_fork_bal: true,
@@ -3557,6 +3558,7 @@ contract Counter {
     let v1_restrictions = CompilationRestrictions {
         paths: GlobMatcher::from_str("src/v1/[!i]*.sol").unwrap(),
         version: Some(VersionReq::from_str("0.8.16").unwrap()),
+        compiler: None,
         via_ir: None,
         bytecode_hash: None,
         min_optimizer_runs: None,
@@ -3577,6 +3579,7 @@ contract Counter {
     let v2_restrictions = CompilationRestrictions {
         paths: GlobMatcher::from_str("src/v2/{Counter}.sol").unwrap(),
         version: None,
+        compiler: None,
         via_ir: None,
         bytecode_hash: None,
         min_optimizer_runs: None,
@@ -3597,6 +3600,7 @@ contract Counter {
     let v3_restrictions = CompilationRestrictions {
         paths: GlobMatcher::from_str("src/v3/*").unwrap(),
         version: None,
+        compiler: None,
         via_ir: None,
         bytecode_hash: None,
         min_optimizer_runs: None,

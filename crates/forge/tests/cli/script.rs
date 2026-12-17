@@ -4,7 +4,7 @@ use crate::{
     constants::TEMPLATE_CONTRACT,
     utils::{KillOnDrop, assert_debug_dump_identifies_contract, generate_large_runtime_contract},
 };
-use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
+use alloy_consensus::{SignableTransaction, Transaction as _, TxEip1559, TxEip7702, TxEnvelope};
 use alloy_dyn_abi::DynSolValue;
 use alloy_hardforks::EthereumHardfork;
 use alloy_network::{
@@ -45,8 +45,6 @@ use std::{
 };
 use tempo_alloy::{TempoNetwork, primitives::TempoTxEnvelope};
 
-#[cfg(feature = "monad")]
-use alloy_consensus::Transaction as _;
 #[cfg(feature = "monad")]
 use alloy_network::TransactionResponse as _;
 
@@ -738,6 +736,20 @@ Script ran successfully.
   script ran
   1
   2
+
+"#]]);
+}
+
+#[forgetest]
+fn rejects_script_args_with_raw_calldata(prj: _, cmd: _) {
+    prj.add_source(
+        "Demo",
+        "contract Demo { function run(uint256 amount) external pure { require(amount == 100); } }",
+    );
+    let calldata = "0xa444f5e90000000000000000000000000000000000000000000000000000000000000064";
+    cmd.args(["script", "Demo", "--sig", calldata]).assert_success();
+    cmd.arg("200").assert_failure().stderr_eq(str![[r#"
+Error: Arguments cannot be used with raw calldata. Use a function signature to encode arguments, or provide the complete calldata without arguments.
 
 "#]]);
 }
@@ -8449,6 +8461,93 @@ contract TempoPresignedSetUserToken is Script {{
     assert_eq!(receipts[1]["feeToken"], "0x20c0000000000000000000000000000000000000");
 }
 
+// Tempo broadcasts pay no tip unless asked to, and `maxFeePerGas`, which Tempo reserves from the
+// fee token up front, stops at the base-fee cap plus the tip that is sent, both per transaction
+// and with `--batch`.
+#[forgetest_init]
+async fn tempo_script_pays_no_tip_by_default(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "TempoTip.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract TempoTipTarget {
+    uint256 public value;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract TempoTip is Script {
+    function run() external {
+        vm.startBroadcast();
+        TempoTipTarget target = new TempoTipTarget();
+        target.set(7);
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let rpc = handle.http_endpoint();
+    let private_key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    let broadcast = prj.root().join("broadcast");
+    // The artifact records the planned transactions; fees are set when they are sent.
+    let fees = async || {
+        let run_latest = foundry_common::fs::json_files(&broadcast)
+            .find(|path| {
+                path.ends_with("run-latest.json") && !path.to_string_lossy().contains("dry-run")
+            })
+            .expect("no broadcast artifact found");
+        let json: Value = foundry_common::fs::read_json_file(&run_latest).unwrap();
+        let mut fees = Vec::new();
+        for receipt in json["receipts"].as_array().unwrap() {
+            let hash = receipt["transactionHash"].as_str().unwrap().parse().unwrap();
+            let raw = provider.get_raw_transaction_by_hash(hash).await.unwrap().unwrap();
+            let tx = TempoTxEnvelope::decode_2718_exact(&raw).unwrap();
+            fees.push((tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()));
+        }
+        fees
+    };
+    let cap = u128::from(tempo_alloy::chainspec::constants::gas::TEMPO_T7_BASE_FEE_CAP);
+
+    // The genesis header carries the fixed T1 base fee; later blocks follow TIP-1067 and their
+    // base fees stay above half the cap for a few blocks, so the base-fee buffer is the cap.
+    api.evm_mine(None).await.unwrap();
+    cmd.arg("script").arg(&script).args([
+        "--tc",
+        "TempoTip",
+        "--rpc-url",
+        &rpc,
+        "--private-key",
+        private_key,
+        "--broadcast",
+    ]);
+    // Snapshots redact the estimate, so its tip line is compared directly.
+    let stdout = cmd.assert_success().get_output().stdout_lossy();
+    let estimated_tip =
+        stdout.lines().find(|line| line.starts_with("Estimated max priority fee per gas"));
+    assert_eq!(estimated_tip, Some("Estimated max priority fee per gas: 0 gwei"));
+    assert_eq!(fees().await, [(cap, Some(0)), (cap, Some(0))]);
+
+    cmd.forge_fuse().arg("script").arg(&script).args([
+        "--tc",
+        "TempoTip",
+        "--rpc-url",
+        &rpc,
+        "--private-key",
+        private_key,
+        "--broadcast",
+        "--batch",
+        "--priority-gas-price",
+        "5",
+    ]);
+    cmd.assert_success();
+    assert_eq!(fees().await, [(cap + 5, Some(5)), (cap + 5, Some(5))]);
+}
+
 // Tempo scripts keep script-specified gas and give ordinary transactions their simulated gas,
 // unless their intrinsic gas is not simulated, as for an expiring nonce.
 #[forgetest_init]
@@ -12931,6 +13030,28 @@ contract BroadcastsThroughTwoUrls is Base {
 }
 "#;
 
+#[forgetest]
+fn missing_explicit_dotenv_json(cmd: _) {
+    cmd.env("FOUNDRY_ENV_FILE", ".env.missing");
+    cmd.args(["script", "Deploy", "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": false,
+  "data": null,
+  "errors": [{"level": "error", "code": "config.error", "message": "Failed to load FOUNDRY_ENV_FILE .env.missing: [..]"}],
+  "warnings": []
+}
+"#]],
+        )
+        .stderr_eq(str![[r#"
+Error: Failed to load FOUNDRY_ENV_FILE .env.missing: [..]
+
+"#]]);
+}
+
 // With `--json`, a failure ends stdout with an envelope whose code tells reverts and config
 // failures apart, while stderr is unchanged.
 #[forgetest]
@@ -13514,4 +13635,43 @@ async fn script_retries_rejection_in_later_sequence_on_chain_fork(prj: _, cmd: _
     cmd.args(["script", "BroadcastsThroughTwoUrls", "--broadcast"]).assert_success();
     let sender = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
     assert_eq!(api.transaction_count(sender, None).await.unwrap(), U256::from(1));
+}
+
+// Decoding internal calls collects the contract sources that a plain script run skips.
+#[forgetest]
+fn script_decode_internal(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "Internal.s.sol",
+        r#"
+contract InternalScript {
+    uint256 public value;
+
+    function run() external {
+        set(1);
+    }
+
+    function set(uint256 newValue) internal {
+        value = newValue;
+    }
+}
+"#,
+    );
+
+    cmd.arg("script").arg(&script).args(["--decode-internal", "-vvvv"]).assert_success().stdout_eq(
+        str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Traces:
+  [22285] InternalScript::run()
+    ├─ [22132] InternalScript::set(uint256)(1)
+    │   └─ ← 
+    └─ ← [Stop]
+
+
+Script ran successfully.
+[GAS]
+
+"#]],
+    );
 }

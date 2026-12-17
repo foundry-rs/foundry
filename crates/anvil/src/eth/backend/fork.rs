@@ -1141,7 +1141,7 @@ impl ClientFork {
 pub struct ClientForkConfig<N: Network = AnyNetwork> {
     /// All fork URLs. The first entry is the primary endpoint.
     /// When multiple URLs are present, requests are distributed using
-    /// round-robin load balancing with retry-based failover.
+    /// round-robin load balancing with failover to the next endpoint.
     pub fork_urls: Vec<String>,
     /// The block number of the forked block
     pub block_number: u64,

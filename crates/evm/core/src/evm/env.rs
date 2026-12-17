@@ -2,7 +2,7 @@
 
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip4844::{BLOB_TX_MIN_BLOB_GASPRICE, fake_exponential};
-use alloy_primitives::{U256, map::AddressMap};
+use alloy_primitives::{Address, U256, map::AddressMap};
 use evm2::{Evm, EvmFeatures, EvmTypes, EvmTypesHost, Version, env::BlockEnv, evm::AccountInfo};
 use std::fmt::Debug;
 
@@ -158,6 +158,21 @@ pub trait FoundryExecutionHooks: EvmTypes {
     fn tx_call_depth_offset(_tx: &Self::Tx) -> u16 {
         0
     }
+
+    /// Passes the storage accesses native precompiles made since the previous call to `on_access`,
+    /// in order. Such precompiles, like Tempo's TIP-20 tokens, skip `SLOAD` and `SSTORE`.
+    fn track_precompile_storage_accesses(
+        _evm: &Evm<'_, Self>,
+        _on_access: impl FnMut(PrecompileStorageAccess),
+    ) {
+    }
+}
+
+/// A read or write of storage `slot` of account `address` by a native precompile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrecompileStorageAccess {
+    Read { address: Address, slot: U256 },
+    Write { address: Address, slot: U256 },
 }
 
 /// Per-EVM network state, such as OP L1 block info or Monad's reserve-balance context.
@@ -302,6 +317,13 @@ pub trait FoundryTxResultExt: Clone + Debug + Default + 'static {
     ///
     /// Other transactions, including EIP-8130 simulations, return `None`.
     fn eip8130_committed_phases(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns the L1 data fee the transaction paid, which is zero for deposits.
+    ///
+    /// Networks without an L1 data fee return `None`.
+    fn l1_fee(&self) -> Option<U256> {
         None
     }
 }

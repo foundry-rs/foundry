@@ -468,6 +468,32 @@ impl Settings {
             self.via_ssa_cfg = None;
         }
 
+        if *version >= Version::new(0, 8, 27)
+            && let Some(model_checker) = &mut self.model_checker
+            && let Some(solvers) = &mut model_checker.solvers
+            && solvers.contains(&ModelCheckerSolver::Cvc4)
+        {
+            // renamed to `cvc5` in 0.8.27 <https://github.com/ethereum/solidity/releases/tag/v0.8.27>
+            solvers.retain(|solver| *solver != ModelCheckerSolver::Cvc4);
+            // An empty list disables the analysis, so let solc pick its default solvers instead.
+            if solvers.is_empty() {
+                model_checker.solvers = None;
+            }
+        }
+
+        // Compare the minor version so that 0.9 pre-releases are included.
+        if (version.major, version.minor) >= (0, 9)
+            && let Some(model_checker) = &mut self.model_checker
+            && let Some(targets) = &mut model_checker.targets
+        {
+            // removed in 0.9.0 <https://github.com/argotorg/solidity/releases/tag/v0.9.0>
+            targets.retain(|target| *target != ModelCheckerTarget::ConstantCondition);
+            // solc rejects an empty list, so fall back to Forge's default target.
+            if targets.is_empty() {
+                targets.push(ModelCheckerTarget::Assert);
+            }
+        }
+
         if let Some(evm_version) = self.evm_version {
             self.evm_version = evm_version.normalize_version_solc(version);
         }
@@ -2330,6 +2356,72 @@ mod tests {
 
         let i = input.sanitized(&Version::new(0, 8, 34));
         assert!(i.settings.via_ssa_cfg.is_none());
+    }
+
+    #[test]
+    fn can_sanitize_model_checker() {
+        let sanitize = |targets: Vec<ModelCheckerTarget>, version: &str| {
+            let settings = Settings {
+                model_checker: Some(ModelCheckerSettings {
+                    targets: Some(targets),
+                    solvers: Some(vec![ModelCheckerSolver::Cvc4, ModelCheckerSolver::Z3]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let model_checker = settings
+                .sanitized(&version.parse().unwrap(), SolcLanguage::Solidity)
+                .model_checker
+                .unwrap();
+            (model_checker.targets.unwrap(), model_checker.solvers.unwrap())
+        };
+
+        for (version, targets, expected) in [
+            (
+                "0.8.26",
+                vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                (
+                    vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                    vec![ModelCheckerSolver::Cvc4, ModelCheckerSolver::Z3],
+                ),
+            ),
+            (
+                "0.8.27",
+                vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                (
+                    vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                    vec![ModelCheckerSolver::Z3],
+                ),
+            ),
+            (
+                "0.9.0-pre.1",
+                vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                (vec![ModelCheckerTarget::Assert], vec![ModelCheckerSolver::Z3]),
+            ),
+            (
+                "0.9.0",
+                vec![ModelCheckerTarget::Assert, ModelCheckerTarget::ConstantCondition],
+                (vec![ModelCheckerTarget::Assert], vec![ModelCheckerSolver::Z3]),
+            ),
+            (
+                "0.9.0",
+                vec![ModelCheckerTarget::ConstantCondition],
+                (vec![ModelCheckerTarget::Assert], vec![ModelCheckerSolver::Z3]),
+            ),
+        ] {
+            assert_eq!(sanitize(targets, version), expected, "{version}");
+        }
+
+        // Dropping the only solver must not leave an empty list, which disables the analysis.
+        let settings = Settings {
+            model_checker: Some(ModelCheckerSettings {
+                solvers: Some(vec![ModelCheckerSolver::Cvc4]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let i = settings.sanitized(&Version::new(0, 9, 0), SolcLanguage::Solidity);
+        assert_eq!(i.model_checker.unwrap().solvers, None);
     }
 
     #[test]

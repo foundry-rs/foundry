@@ -43,7 +43,7 @@ use alloy_rpc_types::txpool::TxpoolStatus;
 use anvil_core::eth::transaction::PendingTransaction;
 use futures::channel::mpsc::{Receiver, Sender, channel};
 use parking_lot::{Mutex, RwLock};
-use std::{cmp::Ordering, collections::VecDeque, fmt, sync::Arc};
+use std::{cmp::Ordering, collections::VecDeque, fmt, sync::Arc, time::Duration};
 
 #[cfg(feature = "base")]
 use alloy_consensus::Typed2718;
@@ -52,6 +52,9 @@ use alloy_consensus::Typed2718;
 use op_alloy_consensus::DEPOSIT_TX_TYPE_ID;
 
 pub mod transactions;
+
+/// How long mining waits before it selects skipped not-yet-valid transactions again.
+pub const NOT_YET_VALID_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Transaction pool that performs validation.
 pub struct Pool<T> {
@@ -284,9 +287,10 @@ impl<T: Transaction + Clone> Pool<T> {
     ///
     /// This will remove the transactions from the pool.
     ///
-    /// Returns `true` if ready transactions left behind by the block can be included by mining
-    /// again right away, e.g. because the block hit `max_transactions` or ran out of gas.
-    pub fn on_mined_block(self: &Arc<Self>, outcome: MinedBlockOutcome<T>) -> bool {
+    /// Returns after how long mining should select the ready transactions again, if at all: right
+    /// away when the block left some behind, e.g. because it hit `max_transactions` or ran out of
+    /// gas, and after [`NOT_YET_VALID_RETRY_DELAY`] when it skipped not-yet-valid transactions.
+    pub fn on_mined_block(&self, outcome: MinedBlockOutcome<T>) -> Option<Duration> {
         let MinedBlockOutcome {
             block_number,
             included,
@@ -296,10 +300,9 @@ impl<T: Transaction + Clone> Pool<T> {
             account_nonces,
         } = outcome;
         // Requiring txs to leave the pool keeps this retry from mining empty blocks for txs that
-        // can never be included. Not-yet-valid txs and their dependents are retried by the delayed
-        // re-notify.
+        // can never be included. Not-yet-valid txs and their dependents are retried after a delay
+        // instead.
         let made_progress = !included.is_empty() || !stale.is_empty() || !invalid.is_empty();
-        let retry_ready = made_progress && not_yet_valid.is_empty();
 
         // remove invalid transactions from the pool
         self.remove_invalid(invalid.into_iter().map(|tx| tx.hash()).collect());
@@ -314,21 +317,12 @@ impl<T: Transaction + Clone> Pool<T> {
         );
         trace!(target: "txpool", "pruned transaction markers {:?}", res);
 
-        // Re-notify the miner about not-yet-valid transactions so they'll be retried.
-        // Delay by 1 second to let time advance before the next mining attempt.
         if !not_yet_valid.is_empty() {
-            let tx_hashes: Vec<_> = not_yet_valid.iter().map(|tx| tx.hash()).collect();
-            let pool = Arc::clone(self);
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                for hash in tx_hashes {
-                    trace!(target: "txpool", "re-notifying for not-yet-valid tx: {:?}", hash);
-                    pool.notify_listener(hash);
-                }
-            });
+            // Let time advance, or the fork recover, before the next attempt.
+            return Some(NOT_YET_VALID_RETRY_DELAY);
         }
-
-        retry_ready && !self.inner.read().ready_transactions.is_empty()
+        (made_progress && !self.inner.read().ready_transactions.is_empty())
+            .then_some(Duration::ZERO)
     }
 
     /// Removes ready transactions for the given iterator of identifying markers.
@@ -887,6 +881,31 @@ mod tests {
         assert!(pool.contains(&ready_stale));
         assert_eq!(pool.txpool_status(), TxpoolStatus { pending: 2, queued: 1 });
         assert_eq!(ready.try_recv().unwrap(), next);
+        assert!(ready.try_recv().is_err());
+    }
+
+    #[test]
+    fn skipped_transaction_is_retried_without_announcing_it_again() {
+        let pool = Pool::default();
+        let transaction =
+            TxEnvelope::Legacy(TxLegacy::default().into_signed(Signature::test_signature()));
+        let tx = Arc::new(PoolTransaction::new(PendingTransaction::with_impersonated(
+            transaction,
+            Address::with_last_byte(1),
+        )));
+        let mut ready = pool.add_ready_listener();
+
+        let retry = pool.on_mined_block(MinedBlockOutcome {
+            block_number: 1,
+            included: Vec::new(),
+            stale: Vec::new(),
+            invalid: Vec::new(),
+            not_yet_valid: vec![tx],
+            account_nonces: Default::default(),
+        });
+
+        assert_eq!(retry, Some(NOT_YET_VALID_RETRY_DELAY));
+        // Pending transaction filters and subscriptions already saw it.
         assert!(ready.try_recv().is_err());
     }
 }

@@ -74,11 +74,17 @@ pub struct ExecutorView<'a> {
     pub(crate) block: ExecutorBlock,
     pub(crate) gas_price: u128,
     pub(crate) isolate: bool,
+    /// Forge's `always_use_create_2_factory` setting, which routes a CREATE2 from a root frame, or
+    /// from a frame with a prank at its own depth, through the CREATE2 factory.
+    pub(crate) always_use_create_2_factory: bool,
     /// Whether `vm.expectRevert` may be satisfied by an internal call below the next call.
     pub(crate) internal_expect_revert: bool,
     /// Whether a failed assertion cheatcode reverts its call instead of setting the fail slot.
     pub(crate) assertions_revert: bool,
     pub(crate) blob_hashes: Vec<B256>,
+    /// Whether a fork is active while a cheatcode overrides an environment opcode, which Forge's
+    /// `failed()` call under `legacy_assertions` looks up without the fork.
+    pub(crate) env_overrides_on_fork: bool,
     pub(crate) arbitrary_storage_targets: Vec<(Address, bool)>,
     pub(crate) arbitrary_storage_copies: Vec<(Address, Address)>,
     /// Slots of arbitrary storage and copies that `setUp` wrote with `vm.store`.
@@ -100,6 +106,8 @@ pub struct ExecutorView<'a> {
     pub(crate) expects_safe_memory: bool,
     /// Accounts the backend marks persistent across fork switches, which `vm.isPersistent` sees.
     pub(crate) persistent_accounts: Vec<Address>,
+    /// The test contract whose `failed()` Forge also calls under `legacy_assertions`.
+    pub(crate) legacy_failed_target: Option<Address>,
 }
 
 /// Block environment values exposed to symbolic execution.
@@ -175,12 +183,16 @@ impl<'a> ExecutorView<'a> {
                     tx.gas_price().or_else(|| tx.max_fee_per_gas()).unwrap_or_default()
                 }),
             isolate: cheats.is_some_and(|cheats| cheats.core.config.isolate),
+            always_use_create_2_factory: cheats
+                .is_some_and(|cheats| cheats.core.config.always_use_create_2_factory),
             internal_expect_revert: cheats
                 .is_some_and(|cheats| cheats.core.config.internal_expect_revert),
             assertions_revert: cheats.is_none_or(|cheats| cheats.core.config.assertions_revert),
             blob_hashes: overrides
                 .and_then(|overrides| overrides.blob_hashes.clone())
                 .unwrap_or_else(|| tx.blob_versioned_hashes().unwrap_or_default().to_vec()),
+            env_overrides_on_fork: backend.active_fork_id().is_some()
+                && cheats.is_some_and(|cheats| cheats.env_overrides.is_any_set()),
             arbitrary_storage_targets: cheats
                 .into_iter()
                 .flat_map(|cheats| cheats.arbitrary_storage_target_overwrite_modes())
@@ -244,6 +256,7 @@ impl<'a> ExecutorView<'a> {
             literals: None,
             expects_safe_memory: cheats.is_some_and(|cheats| !cheats.allowed_mem_writes.is_empty()),
             persistent_accounts: backend.lifecycle().forks().persistent_accounts().collect(),
+            legacy_failed_target: None,
         }
     }
 
@@ -257,5 +270,16 @@ impl<'a> ExecutorView<'a> {
         self.known_contracts = Some(known_contracts);
         self.literals = Some(literals);
         self
+    }
+
+    /// Attaches the test contract whose `failed()` Forge also calls under `legacy_assertions`.
+    pub const fn with_legacy_failed_target(mut self, target: Option<Address>) -> Self {
+        self.legacy_failed_target = target;
+        self
+    }
+
+    /// Returns the CREATE2 deployments setup made, as address, deployer, salt, and initcode.
+    pub(crate) fn setup_create2_deployments(&self) -> &[(Address, Address, B256, Bytes)] {
+        self.cheatcodes.map_or(&[], |cheats| &cheats.create2_deployments.deployments)
     }
 }

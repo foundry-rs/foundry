@@ -55,11 +55,11 @@ use foundry_common::{
         configurable_account::{
             ConfigurableAccountSigner, detect_configurable_account, select_owners,
         },
-        estimate_sponsored_gas, is_lane_nonce_key, lane_nonce, maybe_print_fee_token,
-        resolve_and_set_fee_token, sets_user_fee_token,
+        estimate_sponsored_gas, explain_fee_allowance_error, inferred_fee_token, is_lane_nonce_key,
+        lane_nonce, maybe_print_fee_token, resolve_and_set_fee_token, sets_user_fee_token,
     },
 };
-use foundry_config::Config;
+use foundry_config::{Config, Eip1559FeeEstimatePreset};
 use foundry_evm::{
     core::{
         constants::DEFAULT_CREATE2_DEPLOYER_CODEHASH,
@@ -174,7 +174,22 @@ where
             **wallet = tx.prepare_with_tempo_wallet(provider, wallet).await?;
         }
 
-        let fee_token = if let Some(sponsor) = tempo_sponsor {
+        // A fee token inferred from the calls is pinned only if it covers the fee, which needs the
+        // gas limit that `--skip-simulation` leaves unset.
+        if !browser
+            && tempo_sponsor.is_none()
+            && tx.gas_limit().is_none()
+            && tx.fee_token().is_none()
+            && inferred_fee_token::<N>(tx).is_some()
+        {
+            estimate_gas(tx, provider, estimate_multiplier, hardfork, false, None).await?;
+        }
+
+        // A browser wallet signs a standard EVM transaction, which pins no fee token.
+        let fee_token = if browser {
+            foundry_common::tempo::ensure_browser_request::<N>(tx)?;
+            None
+        } else if let Some(sponsor) = tempo_sponsor {
             sponsor.resolve_and_set_fee_token(Some(provider), tx).await?;
             None
         } else {
@@ -190,16 +205,8 @@ where
         // gas to be re-estimated right before broadcasting.
         if !is_fixed_gas_limit && estimate_via_rpc {
             let sponsor = tempo_sponsor.map(TempoSponsor::sponsor);
-            estimate_gas(
-                tx,
-                provider,
-                estimate_multiplier,
-                hardfork,
-                browser,
-                sponsor.is_some(),
-                sponsor,
-            )
-            .await?;
+            estimate_gas(tx, provider, estimate_multiplier, hardfork, sponsor.is_some(), sponsor)
+                .await?;
         }
 
         if let Some(sponsor) = tempo_sponsor {
@@ -1262,18 +1269,23 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             })
                         }
                         (false, false, _, _) => {
-                            let fees = estimate_eip1559_fees(
-                                &provider,
-                                self.script_config.config.eip1559_fee_estimate,
-                            )
+                            let fee_estimate = self.script_config.config.eip1559_fee_estimate;
+                            let mut fees = estimate_eip1559_fees(&provider, fee_estimate)
                             .await
                             .wrap_err("Failed to estimate EIP1559 fees. This chain might not support EIP1559, try adding --legacy to your command.")?;
+                            let tempo = self.script_config.evm_opts.networks.is_tempo();
+                            if tempo {
+                                fees = fees.for_tempo(fee_estimate);
+                            }
 
-                            // Browser wallets may suggest their own tip; query it best-effort.
+                            // Browser wallets may suggest their own tip; query it best-effort,
+                            // unless the preset sends no tip on Tempo.
                             let browser_suggested_tip = if matches!(
                                 &send_kind,
                                 SendTransactionsKind::Raw { browser: Some(_), .. }
-                            ) {
+                            ) && (!tempo
+                                || fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
+                            {
                                 provider.get_max_priority_fee_per_gas().await.ok()
                             } else {
                                 None
@@ -2145,8 +2157,8 @@ impl BundledState<TempoEvmNetwork> {
         let nonce = provider.get_transaction_count(sender).await?;
 
         // Batch transactions are Tempo-only and always use EIP-1559 style fees.
-        let fees = estimate_eip1559_fees(&provider, self.script_config.config.eip1559_fee_estimate)
-            .await?;
+        let fee_estimate = self.script_config.config.eip1559_fee_estimate;
+        let fees = estimate_eip1559_fees(&provider, fee_estimate).await?.for_tempo(fee_estimate);
         let fees = resolve_broadcast_eip1559_fees(
             fees,
             self.args.with_gas_price.map(|p| p.to()),
@@ -2185,6 +2197,22 @@ impl BundledState<TempoEvmNetwork> {
         {
             batch_tx.set_nonce(lane_nonce(provider.as_ref(), sender, key).await?);
         }
+        let multiplier = self.args.gas_estimate_multiplier;
+        // A sponsored estimate reads the hardfork for its marker and caps the margin with it.
+        let hardfork = if tempo_sponsor.is_some() {
+            None
+        } else {
+            gas_cap_hardfork(provider.as_ref(), Some(chain_id), Some(multiplier), None).await
+        };
+        // A fee token inferred from the calls is pinned only if it covers the fee, which needs the
+        // gas limit.
+        if tempo_sponsor.is_none()
+            && batch_tx.fee_token.is_none()
+            && inferred_fee_token::<TempoNetwork>(&batch_tx).is_some()
+        {
+            estimate_gas(&mut batch_tx, provider.as_ref(), multiplier, hardfork, false, None)
+                .await?;
+        }
         let fee_token = if let Some(sponsor) = &tempo_sponsor {
             sponsor.resolve_and_set_fee_token(Some(provider.as_ref()), &mut batch_tx).await?;
             None
@@ -2197,19 +2225,11 @@ impl BundledState<TempoEvmNetwork> {
         }
 
         // Estimate gas for the batch transaction
-        let multiplier = self.args.gas_estimate_multiplier;
-        // A sponsored estimate reads the hardfork for its marker and caps the margin with it.
-        let hardfork = if tempo_sponsor.is_some() {
-            None
-        } else {
-            gas_cap_hardfork(provider.as_ref(), Some(chain_id), Some(multiplier), None).await
-        };
         estimate_gas(
             &mut batch_tx,
             provider.as_ref(),
             multiplier,
             hardfork,
-            false,
             tempo_sponsor.is_some(),
             tempo_sponsor.as_ref().map(TempoSponsor::sponsor),
         )
@@ -2457,7 +2477,6 @@ pub async fn estimate_gas<N: Network, P: Provider<N>>(
     provider: &P,
     estimate_multiplier: u64,
     hardfork: Option<FoundryHardfork>,
-    browser: bool,
     sponsored: bool,
     sponsor: Option<Address>,
 ) -> Result<()>
@@ -2468,14 +2487,24 @@ where
     // set in the request and omit the estimate altogether, so we remove it here
     tx.reset_gas_limit();
 
-    let request = if browser { tx.browser_wallet_gas_estimation_request() } else { tx.clone() };
+    let request = tx.clone();
     // The marker's lookup also caps the margin when the caller has no hardfork.
     let (estimate, resolved) = if sponsored {
-        estimate_sponsored_gas(provider, request, sponsor, None).await
+        estimate_sponsored_gas(provider, request, sponsor, None)
+            .await
+            .wrap_err("Failed to estimate gas for tx")?
     } else {
-        provider.estimate_gas(request).await.map(|estimate| (estimate, None))
-    }
-    .wrap_err("Failed to estimate gas for tx")?;
+        match provider.estimate_gas(request.clone()).await {
+            Ok(estimate) => (estimate, None),
+            Err(err) => {
+                let explanation = explain_fee_allowance_error(provider, &request, &err).await;
+                return Err(eyre::Report::new(err).wrap_err(explanation.map_or_else(
+                    || "Failed to estimate gas for tx".to_string(),
+                    |explanation| format!("Failed to estimate gas for tx: {explanation}"),
+                )));
+            }
+        }
+    };
     tx.set_gas_limit(apply_gas_estimate_multiplier(
         estimate,
         Some(estimate_multiplier),
@@ -3377,8 +3406,7 @@ mod tests {
             asserter.push_success(&alloy_primitives::U64::from(estimate));
             let mut tx = alloy_rpc_types::TransactionRequest::default();
 
-            let result =
-                estimate_gas(&mut tx, &provider, multiplier, None, false, false, None).await;
+            let result = estimate_gas(&mut tx, &provider, multiplier, None, false, None).await;
 
             assert_eq!(result.is_ok(), expected.is_some());
             assert_eq!(tx.gas, expected);
@@ -3397,7 +3425,7 @@ mod tests {
         let mut tx = TempoTransactionRequest::default();
         tx.inner.chain_id = Some(31337);
 
-        estimate_gas(&mut tx, &provider, 130, None, false, true, None).await.unwrap();
+        estimate_gas(&mut tx, &provider, 130, None, true, None).await.unwrap();
 
         assert_eq!(tx.inner.gas, Some(30_000_000));
         assert!(asserter.read_q().is_empty());

@@ -442,6 +442,7 @@ fn create_fork_request<FEN: FoundryEvmNetwork>(
     let fork = CreateFork {
         enable_caching: !ccx.state.core.config.no_storage_caching
             && ccx.state.core.config.rpc_storage_caching.enable_for_endpoint(&url),
+        cache_dir: ccx.state.core.config.rpc_storage_caching.path.clone(),
         url,
         evm_opts,
     };

@@ -3390,10 +3390,18 @@ contract AContract {
 }
 
 // Solar compiles any enabled optimizer with `-Ogas` or `-Osize`, which folds away the always-true
-// `x == x` condition. `--ir-minimum` has no effect with Solar, so coverage stays unoptimized.
+// `x == x` condition. `--ir-minimum` has no effect with Solar, so coverage stays unoptimized, while
+// sources restricted to solc still get the minimum-optimization IR pipeline.
 #[forgetest]
 fn ir_minimum_ignored_with_solar(prj: _, cmd: _) {
     prj.insert_ds_test();
+    prj.add_test("Old.sol", "pragma solidity =0.7.6; contract Old {}");
+    prj.update_config(|config| {
+        config.compilation_restrictions = serde_json::from_value(serde_json::json!([
+            { "paths": "test/Old.sol", "compiler": "0.7.6" }
+        ]))
+        .unwrap();
+    });
     prj.add_source(
         "AContract.sol",
         r#"
@@ -3442,6 +3450,16 @@ contract AContractTest is DSTest {
 Warning: `--ir-minimum` has no effect with Solar, so coverage runs unoptimized.
 ...
 "#]]);
+
+    let metadata = |artifact: &str| {
+        let artifact = prj.root().join("cache/coverage/artifacts").join(artifact);
+        serde_json::from_str::<Value>(&fs::read_to_string(artifact).unwrap()).unwrap()["metadata"]
+            .take()
+    };
+    let old = metadata("Old.sol/Old.json");
+    assert_eq!(old["compiler"]["version"], "0.7.6+commit.7338295f");
+    assert_eq!(old["settings"]["viaIR"], true);
+    assert_eq!(metadata("AContract.sol/AContract.json")["settings"]["optimizer"]["enabled"], false);
 }
 
 // `--keep-optimizer` keeps the optimizer, which folds away the always-true `x == x` condition.
@@ -5070,6 +5088,7 @@ fn coverage_separates_compiler_builds(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "src/A.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,
@@ -5430,6 +5449,7 @@ fn coverage_cache_preserves_free_only_builds(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "src/Free.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,
@@ -5753,7 +5773,7 @@ Warning: excluding executed [..] code from coverage: it resembles `src/Target.so
 
 #[forgetest]
 fn coverage_bytecode_report(prj: _, cmd: _) {
-    prj.add_source(
+    let source = prj.add_source(
         "Counter.sol",
         "contract Counter { function get() public pure returns (uint256) { return 42; } }",
     );
@@ -5771,9 +5791,10 @@ contract CounterTest {
     );
     cmd.args(["coverage", "--report=bytecode"]).assert_success();
     // The deployed code's hits, over its own listing: the creation code is a separate report.
-    let asm = fs::read_to_string(prj.root().join("bytecode-coverage/Counter.asm")).unwrap();
+    let asm_path = prj.root().join("bytecode-coverage/Counter.asm");
+    let asm = fs::read_to_string(&asm_path).unwrap();
     assert_data_eq!(
-        asm,
+        asm.as_str(),
         str![[r#"
 [001] 00000000: PUSH1 0x80                     // src/Counter.sol: 3:1-3:81 (71-151)
 [001] 00000002: PUSH1 0x40                     // src/Counter.sol: 3:1-3:81 (71-151)
@@ -5793,10 +5814,10 @@ contract CounterTest {
 ...
 "#]]
     );
-    let creation =
-        fs::read_to_string(prj.root().join("bytecode-coverage/Counter.creation.asm")).unwrap();
+    let creation_path = prj.root().join("bytecode-coverage/Counter.creation.asm");
+    let creation = fs::read_to_string(&creation_path).unwrap();
     assert_data_eq!(
-        creation,
+        creation.as_str(),
         str![[r#"
 ...
 [001] 0000000e: JUMPDEST                       // src/Counter.sol: 3:1-3:81 (71-151)
@@ -5811,6 +5832,58 @@ contract CounterTest {
 ...
 "#]]
     );
+
+    let crlf = fs::read_to_string(&source).unwrap().replace('\n', "\r\n");
+    fs::write(&source, crlf).unwrap();
+    cmd.forge_fuse().args(["coverage", "--report=bytecode"]).assert_success();
+    assert_data_eq!(fs::read_to_string(&asm_path).unwrap(), asm);
+    assert_data_eq!(fs::read_to_string(&creation_path).unwrap(), creation);
+}
+
+// Debug report snippets come from compiler byte offsets, so CRLF sources must not shift them.
+#[forgetest]
+fn coverage_debug_report_crlf(prj: _, cmd: _) {
+    let source = prj.add_source(
+        "Counter.sol",
+        r#"
+contract Counter {
+    function get(uint256 x) public pure returns (uint256) {
+        if (x > 1) {
+            return 42;
+        } // 默认值
+        return 7;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Counter.t.sol",
+        r#"
+import "src/Counter.sol";
+
+contract CounterTest {
+    function testGet() public {
+        require(new Counter().get(2) == 42);
+    }
+}
+"#,
+    );
+    let crlf = fs::read_to_string(&source).unwrap().replace('\n', "\r\n");
+    fs::write(&source, crlf).unwrap();
+    cmd.args(["coverage", "--report=debug"]).assert_success().stdout_eq(str![[r#"
+...
+src/Counter.sol:
+- Line (location: (source ID: 0, lines: 5..11, bytes: 95..241), hits: 1) -> "function get(uint256 x) public p...认值[..]"
+- Function "get" (location: (source ID: 0, lines: 5..11, bytes: 95..241), hits: 1) -> "function get(uint256 x) public p...认值[..]"
+- Statement (location: (source ID: 0, lines: 6..7, bytes: 163..168), hits: 1) -> "x > 1"
+- Line (location: (source ID: 0, lines: 6..9, bytes: 159..204), hits: 1) -> "if (x > 1) {[..]}"
+- Branch (branch: 0, path: 0) (location: (source ID: 0, lines: 6..9, bytes: 159..204), hits: 1) -> "if (x > 1) {[..]}"
+- Line (location: (source ID: 0, lines: 7..8, bytes: 184..193), hits: 1) -> "return 42"
+- Statement (location: (source ID: 0, lines: 7..8, bytes: 184..193), hits: 1) -> "return 42"
+- Line (location: (source ID: 0, lines: 9..10, bytes: 226..234), hits: 0) -> "return 7"
+- Statement (location: (source ID: 0, lines: 9..10, bytes: 226..234), hits: 0) -> "return 7"
+...
+"#]]);
 }
 
 // Contracts that share a name get one bytecode listing each, under their source path.
@@ -5893,6 +5966,7 @@ fn coverage_bytecode_report_profiles(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "src/ViaIr.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: Some(true),
             bytecode_hash: None,
             min_optimizer_runs: None,

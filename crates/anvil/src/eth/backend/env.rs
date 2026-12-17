@@ -31,6 +31,8 @@ pub struct CfgEnv {
     pub limit_contract_code_size: Option<usize>,
     /// Initcode size limit, `None` for twice the code size limit.
     pub limit_contract_initcode_size: Option<usize>,
+    /// Per-transaction blob limit, `None` for the spec's default.
+    pub max_blobs_per_tx: Option<usize>,
     /// Skips the sender nonce check.
     pub disable_nonce_check: bool,
     /// Per-transaction gas limit cap, `None` for the spec's default.
@@ -61,6 +63,7 @@ impl Default for CfgEnv {
             tx_chain_id_check: true,
             limit_contract_code_size: None,
             limit_contract_initcode_size: None,
+            max_blobs_per_tx: None,
             disable_nonce_check: false,
             tx_gas_limit_cap: None,
             memory_limit: (1 << 32) - 1,
@@ -79,6 +82,11 @@ impl CfgEnv {
     /// Returns the effective per-transaction gas limit cap.
     pub fn tx_gas_limit_cap(&self) -> u64 {
         self.tx_gas_limit_cap.unwrap_or(evm2::Version::new(self.spec).tx_gas_limit_cap)
+    }
+
+    /// Returns the effective per-transaction blob limit.
+    pub fn blobs_per_tx_limit(&self) -> usize {
+        self.max_blobs_per_tx.unwrap_or(evm2::Version::new(self.spec).max_blobs_per_tx)
     }
 
     /// Returns the effective contract code size limit.
@@ -157,7 +165,8 @@ pub fn apply_chain_specific_tx_replay_env_changes_for_chain(
     cfg.disable_base_fee |= !env.version.feature(EvmFeatures::BASE_FEE_CHECK);
 }
 
-/// Applies [`utils::apply_chain_and_block_specific_env_changes_for_chain`] to `evm_env`.
+/// Applies [`utils::apply_chain_and_block_specific_env_changes_for_chain`] to `evm_env`, except
+/// for the difficulty.
 pub fn apply_chain_and_block_specific_env_changes_for_chain<N: Network>(
     evm_env: &mut EvmEnv,
     block: &N::BlockResponse,
@@ -180,7 +189,8 @@ pub fn apply_chain_and_block_specific_env_changes_for_chain<N: Network>(
     );
     let block_env = &mut evm_env.block_env;
     block_env.number = env.block.number;
-    block_env.difficulty = env.block.difficulty;
+    // For a zero-difficulty (post-Merge) block the helper sets the difficulty to prevrandao for
+    // pre-Merge `DIFFICULTY` semantics. Keep the source difficulty, which local headers carry.
     let prevrandao = B256::from(env.block.prevrandao);
     if prevrandao != block_env.prevrandao.unwrap_or_default() {
         block_env.prevrandao = Some(prevrandao);

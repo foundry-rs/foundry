@@ -37,6 +37,7 @@ pub enum ForgeSubcommand {
     ///
     /// Examples:
     /// - forge test
+    /// - forge test --watch --watch-deps (rerun tests affected by changed imports)
     /// - forge test --match-test test_Increment -vvvv (show traces for a matching test)
     /// - forge test --match-contract CounterTest --fuzz-runs 1000
     #[command(verbatim_doc_comment, visible_alias = "t")]

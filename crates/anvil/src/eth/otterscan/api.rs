@@ -447,13 +447,18 @@ impl EthApi<FoundryNetwork> {
         // Preserve the total transaction count before pagination.
         let transaction_count = block.transactions().len();
 
+        // Like Erigon, pages start from the end of the block and keep block order within a page,
+        // which Otterscan relies on to reverse pages and resolve transaction indexes.
+        let page_end = transaction_count.saturating_sub(page.saturating_mul(page_size));
+        let page_start = page_end.saturating_sub(page_size);
+
         block.transactions = match block.transactions() {
-            BlockTransactions::Full(txs) => BlockTransactions::Full(
-                txs.iter().skip(page * page_size).take(page_size).cloned().collect(),
-            ),
-            BlockTransactions::Hashes(txs) => BlockTransactions::Hashes(
-                txs.iter().skip(page * page_size).take(page_size).copied().collect(),
-            ),
+            BlockTransactions::Full(txs) => {
+                BlockTransactions::Full(txs[page_start..page_end].to_vec())
+            }
+            BlockTransactions::Hashes(txs) => {
+                BlockTransactions::Hashes(txs[page_start..page_end].to_vec())
+            }
             BlockTransactions::Uncle => unreachable!(),
         };
 

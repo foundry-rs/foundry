@@ -13,6 +13,9 @@ impl SymbolicExecutor {
             state.return_data = SymReturnData::empty(&mut self.cx);
             return Ok(StepOutcome::ExceptionalHalt);
         }
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+        }
 
         // A free pranked creator and origin first fork over the accounts the run knows now.
         let pranked_words = self.pranked_words(executor, state, Vec::new());
@@ -100,6 +103,18 @@ impl SymbolicExecutor {
 
         size.expand_memory(&mut self.cx, &mut state.memory, offset.clone());
 
+        // With `always_use_create_2_factory`, Forge sends a CREATE2 from a root frame, or from a
+        // frame with a prank at its own depth, to the CREATE2 factory as a call, which this does
+        // not model.
+        if matches!(kind, CreateKind::Create2)
+            && executor.always_use_create_2_factory
+            && (state.call_depth == 0 || state.prank.has_active())
+        {
+            return Err(SymbolicError::Unsupported(
+                "CREATE2 through the CREATE2 factory with `always_use_create_2_factory`",
+            ));
+        }
+
         // Like Forge, a prank sets the creator: the constructor's `msg.sender`, the account whose
         // nonce derives the address and increments, and the account that pays the value. The
         // CREATE consumes the pending prank, so a later prank can replace it.
@@ -147,6 +162,17 @@ impl SymbolicExecutor {
             ),
         };
         let nonce = state.world.nonce(executor, creator)?;
+        if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
+            return Ok(StepOutcome::Continue);
+        }
+
+        // EIP-2681: a creator nonce at `u64::MAX` fails the create after the balance check.
+        if nonce == u64::MAX {
+            self.fail_create_before_frame(executor, state)?;
+            return Ok(StepOutcome::Continue);
+        }
+
+        // A create that fails before this point leaves no address behind.
         let (created_word, created) = match kind {
             CreateKind::Create => {
                 let address = creator.create(nonce);
@@ -158,18 +184,12 @@ impl SymbolicExecutor {
                 creator,
                 salt.expect("CREATE2 salt exists"),
                 &initcode,
+                match &size {
+                    BoundedCopySize::Concrete(_) => None,
+                    BoundedCopySize::Symbolic { size, .. } => Some(size),
+                },
             )?,
         };
-
-        if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
-            return Ok(StepOutcome::Continue);
-        }
-
-        // EIP-2681: a creator nonce at `u64::MAX` fails the create after the balance check.
-        if nonce == u64::MAX {
-            self.fail_create_before_frame(executor, state)?;
-            return Ok(StepOutcome::Continue);
-        }
 
         let mut failure_world = state.world.clone();
         failure_world.increment_nonce(executor, creator)?;
@@ -179,6 +199,52 @@ impl SymbolicExecutor {
             self.fail_create_before_frame(executor, state)?;
             return Ok(StepOutcome::Continue);
         }
+
+        // An address collides with another account the run created only when the address words
+        // are equal, which compares their preimages. Each collision fails on its own path, where
+        // the address names the account already there.
+        let collisions = failure_world.hashed_address_collisions(
+            &mut self.cx,
+            executor,
+            &created_word,
+            created,
+        )?;
+        let mut failures = Vec::new();
+        let mut collides = false;
+        let mut success_constraints = state.constraints.clone();
+        for (collision, account) in collisions {
+            success_constraints.push(collision.clone().not(&mut self.cx));
+            let mut failure = state.clone();
+            failure.constraints.push(collision);
+            if self.is_sat_with_state(state, &failure.constraints)? {
+                // A CREATE2 succeeds at an account that holds only a balance and keeps it, which
+                // the created account does not model.
+                if !failure_world.has_code_or_nonce(&mut self.cx, executor, account)? {
+                    self.defer_incomplete("CREATE2 at an address that may already hold a balance");
+                    continue;
+                }
+                collides = true;
+                failure.world = failure_world.clone();
+                match failure.alias_collided_address(&created_word, account) {
+                    Ok(()) => {
+                        self.fail_create_before_frame(executor, &mut failure)?;
+                        failures.push(failure);
+                    }
+                    // Only this collision path is beyond the model.
+                    Err(SymbolicError::Unsupported(reason)) => self.defer_incomplete(reason),
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if collides && !self.is_sat_with_state(state, &success_constraints)? {
+            // Every path collides, and a deferred one leaves nothing to continue.
+            let Some(failure) = failures.pop() else { return Ok(StepOutcome::Forked) };
+            *state = failure;
+            worklist.extend(failures);
+            return Ok(StepOutcome::Continue);
+        }
+        worklist.extend(failures);
+        state.constraints = success_constraints;
 
         let calldata = SymBytes::empty(&mut self.cx);
         let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);
@@ -303,18 +369,23 @@ impl SymbolicExecutor {
         code: &SymCode,
         used_paths: usize,
     ) -> Result<Vec<CallOutcome>, SymbolicError> {
+        // Nested frames must not leak `constrained_word` split recordings into an outer cheatcode.
+        let saved_ite_split = self.cx.suspend_recording_concrete_ite_split();
         // Each nested frame recurses on the native stack, so grow it on demand.
-        stacker::maybe_grow(CALL_FRAME_STACK_RED_ZONE, CALL_FRAME_STACK_GROWTH, || {
-            let mut worklist = VecDeque::from([initial]);
-            let mut deferred_worklist = VecDeque::new();
-            self.execute_call_path_batch(
-                executor,
-                code,
-                &mut worklist,
-                &mut deferred_worklist,
-                CallPathBudget::External(used_paths),
-            )
-        })
+        let result =
+            stacker::maybe_grow(CALL_FRAME_STACK_RED_ZONE, CALL_FRAME_STACK_GROWTH, || {
+                let mut worklist = VecDeque::from([initial]);
+                let mut deferred_worklist = VecDeque::new();
+                self.execute_call_path_batch(
+                    executor,
+                    code,
+                    &mut worklist,
+                    &mut deferred_worklist,
+                    CallPathBudget::External(used_paths),
+                )
+            });
+        self.cx.restore_recording_concrete_ite_split(saved_ite_split);
+        result
     }
 
     /// Fails a CREATE before its frame runs, such as on an insufficient balance or an address

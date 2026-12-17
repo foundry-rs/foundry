@@ -13,6 +13,9 @@ use std::{fmt, str::FromStr};
 /// The estimate controls two parameters:
 /// - the `eth_feeHistory` reward percentile used to derive the priority fee, and
 /// - the multiplier applied to the base fee when building `maxFeePerGas`.
+///
+/// On Tempo, `low` and `market` send no tip, and the base-fee buffer in `maxFeePerGas` stops at
+/// the TIP-1067 base-fee cap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Eip1559FeeEstimatePreset {
@@ -25,7 +28,7 @@ pub enum Eip1559FeeEstimatePreset {
     #[default]
     Market,
     /// Higher priority-fee percentile (50th) to bid a larger tip for faster
-    /// inclusion.
+    /// inclusion. The only preset that sends a tip on Tempo.
     Aggressive,
 }
 

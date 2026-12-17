@@ -6,12 +6,14 @@ use alloy_primitives::{B256, BlockNumber, keccak256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_client::RpcClient;
 use foundry_common::provider::BlockNotFound;
+use foundry_config::{Chain, Config};
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::arbitrum;
 use foundry_fork_db::StateBlockId;
 use std::{
     fmt,
     hash::{Hash, Hasher},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -31,10 +33,22 @@ pub(crate) mod prefetch;
 pub struct CreateFork {
     /// Whether to enable rpc storage caching for this fork
     pub enable_caching: bool,
+    /// The directory the fork state is cached in. `None` is `~/.foundry/cache/rpc`.
+    pub cache_dir: Option<PathBuf>,
     /// The URL to a node for fetching remote state
     pub url: String,
     /// All env settings as configured by the user
     pub evm_opts: EvmOpts,
+}
+
+impl CreateFork {
+    /// Returns the directory holding the state caches of `chain`, one per block.
+    fn chain_cache_dir(&self, chain: impl Into<Chain>) -> Option<PathBuf> {
+        match &self.cache_dir {
+            Some(dir) => Some(dir.join(chain.into().to_string())),
+            None => Config::foundry_chain_cache_dir(chain),
+        }
+    }
 }
 
 /// A prepared remote fork. The RPC client and block are shared by preflight and execution.

@@ -6,10 +6,6 @@ permissions: {}
 
 on:
   workflow_call:
-    inputs:
-      profile:
-        required: true
-        type: string
     secrets:
       ETHERSCAN_API_KEY:
         required: false
@@ -52,7 +48,6 @@ jobs:
         id: gen
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PROFILE: ${{ inputs.profile }}
         shell: bash
         run: |
           output=$(python3 .github/scripts/matrices.py)
@@ -76,7 +71,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
           target: ${{ matrix.target }}
@@ -101,7 +96,7 @@ jobs:
       # External tests dependencies
       - name: Setup Node.js
         if: contains(matrix.name, 'external')
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Install Bun
@@ -122,27 +117,28 @@ jobs:
           # setuptools, which Aegis blocks while recently published.
           python-version: "3.13"
       - name: Upgrade pip
-        run: python -m pip install --upgrade pip==26.2.2
+        run: python -m pip install --upgrade pip
       - name: Install Vyper
         # Also update vyper version in .devcontainer/Dockerfile.dev
         run: pip --version && pip install vyper==0.4.3
       - name: Install Z3
         # Pinned so the `forge test --symbolic` snapshot tests stay stable across solver versions.
-        if: runner.os == 'Linux'
+        # Targets without it exclude the tests that need z3; see `.github/scripts/matrices.py`.
+        if: matrix.z3
         run: pip install z3-solver==5.3.2.0 && z3 --version
 
-      - name: Foundry test cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Foundry test cache
+        id: foundry-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
+          path: &foundry-cache-paths |
             ~/.foundry/cache
             ~/.config/.foundry/cache
             testdata/cache
             testdata/out
-          # Use a unique key for each run to always update the cache.
-          key: ${{ runner.os }}-foundry-${{ matrix.name }}-${{ github.run_id }}
+          key: ${{ runner.os }}-foundry-${{ matrix.cache_name }}-${{ github.run_id }}
           restore-keys: |
-            ${{ runner.os }}-foundry-${{ matrix.name }}-
+            ${{ runner.os }}-foundry-${{ matrix.cache_name }}-
       - name: External compiler cache
         if: contains(matrix.name, 'external')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -184,7 +180,7 @@ jobs:
         with:
           cache-bin: false
           workspaces: . -> ${{ steps.windows-target.outputs.cache-target || 'target' }}
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: nextest
       - name: Setup Git config
@@ -211,3 +207,9 @@ jobs:
           fi
           args+=(--no-fail-fast)
           cargo nextest run --locked --features base,monad --profile ci "${args[@]}"
+      - name: Save Foundry test cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.foundry-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *foundry-cache-paths
+          key: ${{ steps.foundry-cache.outputs.cache-primary-key }}

@@ -6,22 +6,39 @@ use foundry_test_utils::util::ExtTester;
 // <https://github.com/foundry-rs/forge-std>
 #[test]
 fn forge_std() {
+    forge_std_tester().run();
+}
+
+#[test]
+fn forge_std_solar() {
+    forge_std_tester().solar().run();
+}
+
+fn forge_std_tester() -> ExtTester {
     ExtTester::new("foundry-rs", "forge-std", "8987040ede9553cea20c95ad40d0455930f9c8e0")
         // Skip fork tests.
         .args(["--nmc", "Fork"])
         .verbosity(2)
-        .run();
 }
 
 // <https://github.com/PaulRBerg/prb-math>
 #[test]
 #[cfg_attr(windows, ignore = "Windows cannot find installed programs")]
 fn prb_math() {
+    prb_math_tester().run();
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "Windows cannot find installed programs")]
+fn prb_math_solar() {
+    prb_math_tester().solar().run();
+}
+
+fn prb_math_tester() -> ExtTester {
     ExtTester::new("PaulRBerg", "prb-math", "82e5ed5561d0a1c43a3a59edbf4291c8de26479e")
         .install_command(&["bun", "install", "--prefer-offline"])
         // Try npm if bun fails / is not installed.
         .install_command(&["npm", "install", "--prefer-offline"])
-        .run();
 }
 
 // <https://github.com/PaulRBerg/prb-proxy>
@@ -61,15 +78,21 @@ fn sablier_v2_core() {
 // <https://github.com/Vectorized/solady>
 #[test]
 fn solady() {
-    let mut tester =
-        ExtTester::new("Vectorized", "solady", "90db92ce173856605d24a554969f2c67cadbc7e9");
+    solady_tester().run();
+}
 
-    // This test expects the mover contract created via CREATE2 to be selfdestructed within the
-    // same transaction. In isolation mode, each top-level call runs as a separate transaction
-    // context, so the selfdestruct doesn't clear the code as expected by the test.
-    tester = tester.args(["--nmt", "testSafeMoveETHViaMover"]);
+#[test]
+fn solady_solar() {
+    solady_tester().solar().run();
+}
 
-    tester.run();
+fn solady_tester() -> ExtTester {
+    ExtTester::new("Vectorized", "solady", "90db92ce173856605d24a554969f2c67cadbc7e9")
+        // This test expects the mover contract created via CREATE2 to be selfdestructed within
+        // the same transaction. In isolation mode, each top-level call runs as a separate
+        // transaction context, so the selfdestruct doesn't clear the code as expected by the
+        // test.
+        .args(["--nmt", "testSafeMoveETHViaMover"])
 }
 
 // <https://github.com/pcaversaccio/snekmate>
@@ -107,7 +130,10 @@ fn lil_web3() {
 // <https://github.com/makerdao/multicall>
 #[test]
 fn makerdao_multicall() {
-    ExtTester::new("makerdao", "multicall", "103a8a28e4e372d582d6539b30031bda4cd48e21").run();
+    ExtTester::new("makerdao", "multicall", "103a8a28e4e372d582d6539b30031bda4cd48e21")
+        // Solc 0.9 removed the fixture's `pragma experimental ABIEncoderV2`.
+        .args(["--use", "0.8.38"])
+        .run();
 }
 
 // Legacy forking tests

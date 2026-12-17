@@ -72,11 +72,14 @@ impl Compiler for SolcCompiler {
         input: &Self::Input,
         jobs: usize,
     ) -> Result<CompilerOutput<Self::CompilationError, Self::CompilerContract>> {
-        let mut solc = match self {
-            Self::Specific(solc) => solc.clone(),
+        let mut solc = match (self, crate::svm_untagged(&input.version)) {
+            // Files restricted to solc releases build with one from svm.
+            #[cfg(feature = "svm-solc")]
+            (_, Some(release)) => Solc::find_or_install(&release)?,
+            (Self::Specific(solc), _) => solc.clone(),
 
             #[cfg(feature = "svm-solc")]
-            Self::AutoDetect => Solc::find_or_install(&input.version)?,
+            (Self::AutoDetect, None) => Solc::find_or_install(&input.version)?,
         };
         solc.base_path.clone_from(&input.cli_settings.base_path);
         solc.allow_paths.clone_from(&input.cli_settings.allow_paths);
@@ -509,6 +512,10 @@ impl CompilerSettings for SolcSettings {
         f(&mut self.settings.output_selection);
     }
 
+    fn can_use_cached_outputs(&self, other: &Self) -> bool {
+        self.settings.output_selection.is_subset_of(&other.settings.output_selection)
+    }
+
     fn can_use_cached(&self, other: &Self) -> bool {
         let Self {
             settings:
@@ -518,7 +525,7 @@ impl CompilerSettings for SolcSettings {
                     optimizer,
                     model_checker,
                     metadata,
-                    output_selection,
+                    output_selection: _,
                     evm_version,
                     via_ir,
                     via_ssa_cfg,
@@ -542,7 +549,7 @@ impl CompilerSettings for SolcSettings {
             && *debug == other.settings.debug
             && *solar == other.settings.solar
             && *libraries == other.settings.libraries
-            && output_selection.is_subset_of(&other.settings.output_selection)
+            && self.can_use_cached_outputs(other)
             && self.cli_settings.extra_args == other.cli_settings.extra_args
     }
 

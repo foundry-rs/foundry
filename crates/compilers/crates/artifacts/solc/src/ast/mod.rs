@@ -1152,4 +1152,18 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn can_parse_runtime_constant() {
+        let input = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../test-data/ast/runtime_constant_0_9.json"),
+        )
+        .unwrap();
+        let ast: serde_json::Value = serde_json::from_str(&input).unwrap();
+        let literal = ast.pointer("/nodes/1/nodes/1/body/statements/0/expression").unwrap();
+        let literal = Literal::deserialize(literal).unwrap();
+        assert_eq!(literal.value.as_deref(), Some("1"));
+        assert!(literal.is_pure);
+    }
 }

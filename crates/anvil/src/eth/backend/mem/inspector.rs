@@ -15,7 +15,9 @@ use foundry_common::{ErrorExt, fmt::ConsoleFmt};
 use foundry_evm_core::{
     abi::console, constants::HARDHAT_CONSOLE_ADDRESS, decode::decode_console_logs,
 };
-use foundry_evm_traces::{CallTraceDecoder, SparsedTraceArena, render_trace_arena_inner};
+use foundry_evm_traces::{
+    CallTraceDecoder, SparsedTraceArena, TransientStorageTracer, render_trace_arena_with_depth,
+};
 use std::sync::Arc;
 
 /// The [`evm2::Inspector`] used when transacting in the evm.
@@ -23,6 +25,8 @@ use std::sync::Arc;
 pub struct AnvilInspector {
     /// Collects all traces
     pub tracer: Option<TracingInspector>,
+    /// Collects transient storage accesses alongside `tracer` when printing traces.
+    transient_storage_tracer: Option<TransientStorageTracer>,
     /// Collects all `console.sol` logs
     pub log_collector: Option<LogCollector>,
     /// Collects canonical and synthetic transfer logs for an `eth_simulateV1` response.
@@ -32,6 +36,31 @@ pub struct AnvilInspector {
     /// The tracer must not see step hooks outside a frame. It does see log hooks there: Tempo
     /// emits logs before the root frame starts and after it ends, and each one takes a log index.
     tracer_depth: usize,
+    /// Output of finished transactions that waits for the caller to print it.
+    deferred_output: Vec<TxOutput>,
+}
+
+/// Traces or `console.sol` logs of a transaction, rendered for printing.
+#[derive(Clone, Debug)]
+pub enum TxOutput {
+    Traces(String),
+    ConsoleLogs(Vec<String>),
+}
+
+impl TxOutput {
+    /// Prints the output.
+    pub fn print(&self) {
+        match self {
+            Self::Traces(traces) => {
+                node_info!(Traces = %format!("\n{traces}"));
+            }
+            Self::ConsoleLogs(logs) => {
+                for log in logs {
+                    tracing::info!(target: crate::logging::EVM_CONSOLE_LOG_TARGET, "{}", log);
+                }
+            }
+        }
+    }
 }
 
 /// Collects `LOG` opcode logs and Hardhat-style `console.sol` calls.
@@ -138,6 +167,9 @@ pub struct InspectorTxConfig {
     pub print_logs: bool,
     /// Decoder for populating trace labels.
     pub call_trace_decoder: Arc<CallTraceDecoder>,
+    /// Whether to keep the output until the caller takes it, e.g. to print it once a mined block
+    /// is committed.
+    pub defer_output: bool,
 }
 
 impl AnvilInspector {
@@ -145,14 +177,33 @@ impl AnvilInspector {
     ///
     /// Mined transactions do not keep their traces: trace requests replay them.
     pub fn finish_transaction(&mut self, config: &InspectorTxConfig) {
-        if config.print_traces {
-            self.print_traces(config.call_trace_decoder.clone());
+        let mut output = Vec::new();
+        if config.print_traces
+            && let Some(tracer) = self.tracer.clone()
+        {
+            output.push(TxOutput::Traces(render_traces(
+                tracer,
+                self.transient_storage_tracer.as_mut().map(std::mem::take),
+                config.call_trace_decoder.clone(),
+            )));
         }
-        if config.print_logs {
-            self.print_logs();
+        if config.print_logs
+            && let Some(collector) = &self.log_collector
+        {
+            output.push(TxOutput::ConsoleLogs(decode_console_logs(&collector.logs)));
+        }
+        if config.defer_output {
+            self.deferred_output.extend(output);
+        } else {
+            output.iter().for_each(TxOutput::print);
         }
 
         self.reset_transaction();
+    }
+
+    /// Takes the output that [`Self::finish_transaction`] deferred.
+    pub fn take_deferred_output(&mut self) -> Vec<TxOutput> {
+        std::mem::take(&mut self.deferred_output)
     }
 
     /// Discards a transaction's traces/logs and resets the inspector without printing them.
@@ -168,6 +219,9 @@ impl AnvilInspector {
         }
         // A failed transaction can stop inside a frame.
         self.tracer_depth = 0;
+        if let Some(transient) = &mut self.transient_storage_tracer {
+            *transient = TransientStorageTracer::default();
+        }
 
         // Preserve the installed collector: handling console calls can affect execution even
         // when their output is suppressed. Only the captured logs belong to the finished tx.
@@ -188,7 +242,8 @@ impl AnvilInspector {
     /// Consumes the type and prints the traces.
     pub fn into_print_traces(mut self, decoder: Arc<CallTraceDecoder>) {
         if let Some(a) = self.tracer.take() {
-            print_traces(a, decoder);
+            TxOutput::Traces(render_traces(a, self.transient_storage_tracer.take(), decoder))
+                .print();
         }
     }
 
@@ -196,7 +251,8 @@ impl AnvilInspector {
     /// This will log all traces
     pub fn print_traces(&self, decoder: Arc<CallTraceDecoder>) {
         if let Some(a) = self.tracer.clone() {
-            print_traces(a, decoder);
+            TxOutput::Traces(render_traces(a, self.transient_storage_tracer.clone(), decoder))
+                .print();
         }
     }
 
@@ -239,18 +295,17 @@ impl AnvilInspector {
     /// Configures the `Tracer` [`evm2::Inspector`] with a trace printer.
     pub fn with_trace_printer(mut self) -> Self {
         self.tracer = Some(TracingInspector::new(TracingInspectorConfig::all().with_state_diffs()));
+        self.transient_storage_tracer = Some(TransientStorageTracer::default());
         self
     }
 }
 
-/// Prints the traces for the inspector
-///
-/// Caution: This blocks on call trace decoding
-///
-/// # Panics
-///
-/// If called outside tokio runtime
-fn print_traces(tracer: TracingInspector, decoder: Arc<CallTraceDecoder>) {
+/// Renders a transaction's traces on the current Tokio runtime.
+fn render_traces(
+    tracer: TracingInspector,
+    transient: Option<TransientStorageTracer>,
+    decoder: Arc<CallTraceDecoder>,
+) -> String {
     let arena = tokio::task::block_in_place(move || {
         tokio::runtime::Handle::current().block_on(async move {
             let mut arena = tracer.into_traces();
@@ -259,14 +314,14 @@ fn print_traces(tracer: TracingInspector, decoder: Arc<CallTraceDecoder>) {
         })
     });
 
-    let traces = SparsedTraceArena {
+    let mut traces = SparsedTraceArena {
         arena,
         ignored: Default::default(),
         diagnostics: Default::default(),
+        transient_storage: transient.map(|t| t.changes).unwrap_or_default(),
         debug_steps: None,
     };
-    let trace = render_trace_arena_inner(&traces, false, true);
-    node_info!(Traces = %format!("\n{}", trace));
+    render_trace_arena_with_depth(&mut traces, false, true, None)
 }
 
 impl<T: EvmTypes> Inspector<T> for AnvilInspector {
@@ -294,12 +349,18 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
         }
         if let Some(tracer) = self.tracer.as_mut().filter(|_| self.tracer_depth > 0) {
             Inspector::<T>::step(tracer, interp);
+            if let Some(transient) = &mut self.transient_storage_tracer {
+                transient.start_step(interp, tracer);
+            }
         }
     }
 
     fn step_end(&mut self, interp: &mut Interpreter<'_, '_, T>) {
         if let Some(tracer) = self.tracer.as_mut().filter(|_| self.tracer_depth > 0) {
             Inspector::<T>::step_end(tracer, interp);
+            if let Some(transient) = &mut self.transient_storage_tracer {
+                transient.end_step(interp);
+            }
         }
         if let Some(collector) = &mut self.simulation_logs {
             collector.sync_journal_logs(interp.host().logs());
@@ -334,8 +395,12 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
         }
         if let Some(tracer) = &mut self.tracer {
             self.tracer_depth += 1;
-            if let Some(result) = Inspector::<T>::call(tracer, interp, message) {
-                return Some(result);
+            let result = Inspector::<T>::call(tracer, interp, message);
+            if let Some(transient) = &mut self.transient_storage_tracer {
+                transient.enter_node(tracer.traces().nodes().len() - 1);
+            }
+            if result.is_some() {
+                return result;
             }
         }
         if let Some(collector) = &mut self.log_collector
@@ -364,6 +429,9 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
         if let Some(tracer) = &mut self.tracer {
             self.tracer_depth = self.tracer_depth.saturating_sub(1);
             Inspector::<T>::call_end(tracer, interp, message, result);
+            if let Some(transient) = &mut self.transient_storage_tracer {
+                transient.exit_node();
+            }
         }
         if let Some(collector) = &mut self.simulation_logs {
             let logs = interp.host().logs();
@@ -384,7 +452,11 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
         }
         if let Some(tracer) = &mut self.tracer {
             self.tracer_depth += 1;
-            return Inspector::<T>::create(tracer, interp, message);
+            let result = Inspector::<T>::create(tracer, interp, message);
+            if let Some(transient) = &mut self.transient_storage_tracer {
+                transient.enter_node(tracer.traces().nodes().len() - 1);
+            }
+            return result;
         }
         None
     }
@@ -398,6 +470,9 @@ impl<T: EvmTypes> Inspector<T> for AnvilInspector {
         if let Some(tracer) = &mut self.tracer {
             self.tracer_depth = self.tracer_depth.saturating_sub(1);
             Inspector::<T>::create_end(tracer, interp, message, result);
+            if let Some(transient) = &mut self.transient_storage_tracer {
+                transient.exit_node();
+            }
         }
         if let Some(collector) = &mut self.simulation_logs {
             let logs = interp.host().logs();
