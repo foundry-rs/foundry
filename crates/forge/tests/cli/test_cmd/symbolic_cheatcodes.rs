@@ -11170,6 +11170,38 @@ contract SymbolicLazyAddressAliasingCounterexamples is Test {
         vm.revokePersistent(b);
         assertTrue(vm.isPersistent(a));
     }
+
+    function checkSecondaryFixedByAddSettlesPrimaryAlias(address a, address b) public {
+        vm.deal(a, 10);
+        vm.deal(b, 5);
+        vm.assume(uint256(uint160(b)) + 1 == 0x1235);
+        vm.deal(b, 7);
+        assert(a.balance != 7);
+    }
+
+    function checkSecondaryFixedBySubSettlesPrimaryAlias(address a, address b) public {
+        vm.deal(a, 10);
+        vm.deal(b, 5);
+        vm.assume(uint256(uint160(b)) - 1 == 0x1233);
+        vm.deal(b, 7);
+        assert(a.balance != 7);
+    }
+
+    function checkPrimaryFixedByAddSettlesSecondaryAlias(address a, address b) public {
+        vm.deal(a, 10);
+        vm.deal(b, 5);
+        vm.assume(uint256(uint160(a)) + 1 == 0x1235);
+        vm.deal(b, 7);
+        assert(a.balance != 7);
+    }
+
+    function checkSecondaryFixedByBoundsSettlesPrimaryAlias(address a, address b) public {
+        vm.deal(a, 10);
+        vm.deal(b, 5);
+        vm.assume(uint160(b) <= 0x1234 && uint160(b) >= 0x1234);
+        vm.deal(b, 7);
+        assert(a.balance != 7);
+    }
 }
 
 contract SymbolicFourAddressDealBenchmark is Test {
@@ -11218,20 +11250,27 @@ Suite result: ok. 9 passed; 0 failed; 0 skipped; [ELAPSED]
         "{stdout}"
     );
 
-    for test_name in [
-        "checkPrankAliasFindsEqualSenderCounterexample",
-        "checkSymbolicCallTargetFindsAliasCounterexample",
-        "checkThreeAddressChainFindsAllEqualCounterexample",
-        "checkMakePersistentAliasFindsRevokeCounterexample",
-    ] {
-        assert_symbolic_witness(cmd.forge_fuse().args([
-            "test",
-            "--symbolic",
-            "--match-test",
-            test_name,
-        ]))
-        .failure();
-    }
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicLazyAddressAliasingCounterexamples",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 8 tests for test/SymbolicLazyAddressAliasing.t.sol:SymbolicLazyAddressAliasingCounterexamples
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMakePersistentAliasFindsRevokeCounterexample(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankAliasFindsEqualSenderCounterexample(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrimaryFixedByAddSettlesSecondaryAlias(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSecondaryFixedByAddSettlesPrimaryAlias(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSecondaryFixedByBoundsSettlesPrimaryAlias(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSecondaryFixedBySubSettlesPrimaryAlias(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicCallTargetFindsAliasCounterexample(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkThreeAddressChainFindsAllEqualCounterexample(address,address,address) ([METRICS])
+Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 
     let bench_output = cmd
         .forge_fuse()
