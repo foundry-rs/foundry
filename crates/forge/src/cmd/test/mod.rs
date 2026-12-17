@@ -39,7 +39,7 @@ use foundry_cli::{
     utils::{self, FoundryPathExt, LoadConfig, parse_uint},
 };
 use foundry_common::{
-    ContractsByArtifact, EmptyTestFilter, TestFilter, TestFunctionExt, TestFunctionKind,
+    ContractsByArtifact, EmptyTestFilter, TestFilter, TestFunctionExt,
     compile::{ProjectCompiler, compile_abi_project_cached},
     external_compiler::is_external_artifact,
     fs,
@@ -3320,19 +3320,16 @@ impl Provider for TestArgs {
             "via_ir" => self.mutation_via_ir,
         };
 
-        let mut dict = dict! {
+        let dict = dict! {
             "fuzz" => Some(fuzz),
             "invariant" => (!invariant.is_empty()).then_some(invariant),
             "symbolic" => Some(symbolic),
+            "mutation" => (!mutation.is_empty()).then_some(mutation),
             "etherscan_api_key" =>
                 self.etherscan_api_key.as_ref().filter(|s| !s.trim().is_empty()).cloned(),
             "show_progress" => self.show_progress.then_some(true),
             "decode_external_storage" => self.decode_external_storage.then_some(true),
         };
-        // Mutation-testing CLI overrides
-        if !mutation.is_empty() {
-            dict.insert("mutation".to_string(), mutation.into());
-        }
         Ok(Map::from([(Config::selected_profile(), dict)]))
     }
 }
@@ -3444,19 +3441,10 @@ fn list_from_output(
     let matcher = TestFunctionMatcher::new(config, inline_config, symbolic_artifact_replay);
     let mut results = BTreeMap::<String, BTreeMap<String, Vec<String>>>::new();
     for (id, _, abi) in matching_test_contracts(output, config, &matcher, filter) {
-        let identifier = id.identifier();
-        let generated_symbolic_regression = is_generated_symbolic_regression_contract(abi);
-        let tests = abi
-            .functions()
-            .filter(|func| {
-                let kind =
-                    matcher.test_function_kind(&identifier, func, generated_symbolic_regression);
-                (!fuzz_only
-                    || matches!(
-                        kind,
-                        TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest
-                    ))
-                    && filter.matches_test_function_kind_in_contract(&identifier, func, kind)
+        let tests = matcher
+            .test_functions(id.identifier(), abi, |contract, func, kind| {
+                (!fuzz_only || kind.is_fuzz_test() || kind.is_invariant_test())
+                    && filter.matches_test_function_kind_in_contract(contract, func, kind)
             })
             .map(|func| func.name.clone())
             .collect::<Vec<_>>();

@@ -464,7 +464,7 @@ where
 
 /// Returns the result of a comparison opcode, or `None` for operands logged from other opcodes,
 /// such as `SUB`, which symbolic branch targets cannot match.
-pub(in crate::executors) fn comparison_result(cmp: &CmpOperands) -> Option<bool> {
+pub fn comparison_result(cmp: &CmpOperands) -> Option<bool> {
     Some(match cmp.opcode {
         opcode::EQ => cmp.op1 == cmp.op2,
         opcode::LT => cmp.op1 < cmp.op2,
