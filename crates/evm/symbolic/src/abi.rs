@@ -420,7 +420,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                     let bytes = (0..len as usize)
                         .map(|idx| self.fresh_byte(&mut state, &format!("{name}_{idx}")))
                         .collect::<Vec<_>>();
-                    self.push_utf8_constraints(&mut state, &bytes);
+                    state.constraints.extend(utf8_conditions(self.cx, &bytes));
                     let value = SymbolicAbiValue::String { bytes: SymBytes::exprs(self.cx, bytes) };
                     push_variant(&mut variants, (state, value), limit)?;
                 }
@@ -551,74 +551,6 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
             U256::from(256),
         ));
         word
-    }
-
-    /// Constrains `bytes` to well-formed UTF-8, the strings Forge generates and replays.
-    pub(super) fn push_utf8_constraints(
-        &mut self,
-        state: &mut SymbolicAbiState,
-        bytes: &[SymExpr],
-    ) {
-        let cx = &mut *self.cx;
-        let ge = |cx: &mut SymCx, byte: &SymExpr, value: u8| {
-            SymBoolExpr::cmp_word_const(cx, SymCmpOp::Uge, byte, U256::from(value))
-        };
-        let le = |cx: &mut SymCx, byte: &SymExpr, value: u8| {
-            SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, byte, U256::from(value))
-        };
-        let range = |cx: &mut SymCx, byte: &SymExpr, low: u8, high: u8| {
-            let low = ge(cx, byte, low);
-            let high = le(cx, byte, high);
-            SymBoolExpr::and(cx, vec![low, high])
-        };
-        // Lead bytes of 2, 3, and 4 byte sequences.
-        let leads = [(2, 0xc2, 0xdf), (3, 0xe0, 0xef), (4, 0xf0, 0xf4)];
-        for (idx, byte) in bytes.iter().enumerate() {
-            let mut cases = vec![range(cx, byte, 0x00, 0x7f)];
-
-            // A continuation byte must belong to the sequence of a lead byte before it.
-            let mut owners = Vec::new();
-            for (len, low, high) in leads {
-                for back in (1..len).filter(|back| *back <= idx) {
-                    owners.push(range(cx, &bytes[idx - back], low, high));
-                }
-            }
-            let owner = SymBoolExpr::or(cx, owners);
-            let continuation = range(cx, byte, 0x80, 0xbf);
-            cases.push(SymBoolExpr::and(cx, vec![continuation, owner]));
-
-            // A lead byte must be followed by its continuation bytes, without overlong encodings,
-            // surrogates, or code points above U+10FFFF.
-            for (len, low, high) in leads.into_iter().filter(|(len, ..)| idx + len <= bytes.len()) {
-                let mut conditions = vec![range(cx, byte, low, high)];
-                conditions.extend((1..len).map(|next| range(cx, &bytes[idx + next], 0x80, 0xbf)));
-                let next = &bytes[idx + 1];
-                match len {
-                    3 => {
-                        // `E0` needs `A0..=BF` next, and `ED` needs `80..=9F` next.
-                        let not_e0 = ge(cx, byte, 0xe1);
-                        let next_high = ge(cx, next, 0xa0);
-                        conditions.push(SymBoolExpr::or(cx, vec![not_e0, next_high]));
-                        let below_ed = le(cx, byte, 0xec);
-                        let above_ed = ge(cx, byte, 0xee);
-                        let next_low = le(cx, next, 0x9f);
-                        conditions.push(SymBoolExpr::or(cx, vec![below_ed, above_ed, next_low]));
-                    }
-                    4 => {
-                        // `F0` needs `90..=BF` next, and `F4` needs `80..=8F` next.
-                        let not_f0 = ge(cx, byte, 0xf1);
-                        let next_high = ge(cx, next, 0x90);
-                        conditions.push(SymBoolExpr::or(cx, vec![not_f0, next_high]));
-                        let not_f4 = le(cx, byte, 0xf3);
-                        let next_low = le(cx, next, 0x8f);
-                        conditions.push(SymBoolExpr::or(cx, vec![not_f4, next_low]));
-                    }
-                    _ => {}
-                }
-                cases.push(SymBoolExpr::and(cx, conditions));
-            }
-            state.constraints.push(SymBoolExpr::or(cx, cases));
-        }
     }
 
     pub(super) fn next_dynamic_length_options(
@@ -1051,4 +983,70 @@ pub(super) fn encode_packed_bytes_with_len(
     let len = len.into_bytes(cx);
     let padding = SymBytes::concrete(cx, vec![0; padded_len - bytes.len()]);
     SymBytes::concat(cx, [len, bytes.clone(), padding])
+}
+
+/// Returns the conditions under which `bytes` are well-formed UTF-8, the strings Forge
+/// generates, replays, and decodes as revert messages.
+pub(crate) fn utf8_conditions(cx: &mut SymCx, bytes: &[SymExpr]) -> Vec<SymBoolExpr> {
+    let ge = |cx: &mut SymCx, byte: &SymExpr, value: u8| {
+        SymBoolExpr::cmp_word_const(cx, SymCmpOp::Uge, byte, U256::from(value))
+    };
+    let le = |cx: &mut SymCx, byte: &SymExpr, value: u8| {
+        SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, byte, U256::from(value))
+    };
+    let range = |cx: &mut SymCx, byte: &SymExpr, low: u8, high: u8| {
+        let low = ge(cx, byte, low);
+        let high = le(cx, byte, high);
+        SymBoolExpr::and(cx, vec![low, high])
+    };
+    // Lead bytes of 2, 3, and 4 byte sequences.
+    let leads = [(2, 0xc2, 0xdf), (3, 0xe0, 0xef), (4, 0xf0, 0xf4)];
+    let mut valid = Vec::with_capacity(bytes.len());
+    for (idx, byte) in bytes.iter().enumerate() {
+        let mut cases = vec![range(cx, byte, 0x00, 0x7f)];
+
+        // A continuation byte must belong to the sequence of a lead byte before it.
+        let mut owners = Vec::new();
+        for (len, low, high) in leads {
+            for back in (1..len).filter(|back| *back <= idx) {
+                owners.push(range(cx, &bytes[idx - back], low, high));
+            }
+        }
+        let owner = SymBoolExpr::or(cx, owners);
+        let continuation = range(cx, byte, 0x80, 0xbf);
+        cases.push(SymBoolExpr::and(cx, vec![continuation, owner]));
+
+        // A lead byte must be followed by its continuation bytes, without overlong encodings,
+        // surrogates, or code points above U+10FFFF.
+        for (len, low, high) in leads.into_iter().filter(|(len, ..)| idx + len <= bytes.len()) {
+            let mut conditions = vec![range(cx, byte, low, high)];
+            conditions.extend((1..len).map(|next| range(cx, &bytes[idx + next], 0x80, 0xbf)));
+            let next = &bytes[idx + 1];
+            match len {
+                3 => {
+                    // `E0` needs `A0..=BF` next, and `ED` needs `80..=9F` next.
+                    let not_e0 = ge(cx, byte, 0xe1);
+                    let next_high = ge(cx, next, 0xa0);
+                    conditions.push(SymBoolExpr::or(cx, vec![not_e0, next_high]));
+                    let below_ed = le(cx, byte, 0xec);
+                    let above_ed = ge(cx, byte, 0xee);
+                    let next_low = le(cx, next, 0x9f);
+                    conditions.push(SymBoolExpr::or(cx, vec![below_ed, above_ed, next_low]));
+                }
+                4 => {
+                    // `F0` needs `90..=BF` next, and `F4` needs `80..=8F` next.
+                    let not_f0 = ge(cx, byte, 0xf1);
+                    let next_high = ge(cx, next, 0x90);
+                    conditions.push(SymBoolExpr::or(cx, vec![not_f0, next_high]));
+                    let not_f4 = le(cx, byte, 0xf3);
+                    let next_low = le(cx, next, 0x8f);
+                    conditions.push(SymBoolExpr::or(cx, vec![not_f4, next_low]));
+                }
+                _ => {}
+            }
+            cases.push(SymBoolExpr::and(cx, conditions));
+        }
+        valid.push(SymBoolExpr::or(cx, cases));
+    }
+    valid
 }

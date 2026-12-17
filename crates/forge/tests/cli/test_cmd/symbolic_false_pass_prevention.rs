@@ -577,6 +577,12 @@ contract SymbolicUtf8Strings {
         assert(uint8(b[0]) != 0xed || uint8(b[1]) < 0xa0);
         assert(uint8(b[0]) != 0xe0 || uint8(b[1]) >= 0xa0);
     }
+
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
+    function checkAssertionMessage(string memory s) public pure {
+        require(uint8(bytes(s)[0]) >= 0x80);
+        if (uint8(bytes(s)[0]) >= 0xd0) revert(string.concat("assertion failed: ", s));
+    }
 }
 "#,
     );
@@ -585,7 +591,8 @@ contract SymbolicUtf8Strings {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/SymbolicUtf8Strings.t.sol:SymbolicUtf8Strings
+Ran 4 tests for test/SymbolicUtf8Strings.t.sol:SymbolicUtf8Strings
+[FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssertionMessage(string) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreateStringNonAscii() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNonAscii(string) ([METRICS])
 [PASS] checkWellFormed(string) ([METRICS])
