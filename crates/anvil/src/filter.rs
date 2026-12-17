@@ -32,17 +32,12 @@ type FilterMap<N> = Arc<Mutex<HashMap<String, (EthFilter<N>, Instant)>>>;
 pub const ACTIVE_FILTER_TIMEOUT_SECS: u64 = 60 * 5;
 
 /// Contains all registered filters
+#[derive(Clone)]
 pub struct Filters<N: Network> {
     /// all currently active filters
     active_filters: FilterMap<N>,
     /// How long we keep a live the filter after the last poll
     keepalive: Duration,
-}
-
-impl<N: Network> Clone for Filters<N> {
-    fn clone(&self) -> Self {
-        Self { active_filters: self.active_filters.clone(), keepalive: self.keepalive }
-    }
 }
 
 impl<N: Network> std::fmt::Debug for Filters<N> {

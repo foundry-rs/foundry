@@ -1284,6 +1284,7 @@ struct MiningCommitHook {
 type StorageAccessHook = Box<dyn Fn() + Send + Sync>;
 
 /// Owns the chain state and executes transactions on evm2.
+#[derive(Clone)]
 pub struct Backend<N: Network> {
     /// Access to Anvil's [`Db`] abstraction.
     ///
@@ -1372,48 +1373,6 @@ pub struct Backend<N: Network> {
     /// This must remain the final field so all other backend-held database references are released
     /// before a rejected startup invalidates its cache.
     startup_fork_cache_user: StagedForkDbUser<Box<dyn Db>>,
-}
-
-impl<N: Network> Clone for Backend<N> {
-    fn clone(&self) -> Self {
-        Self {
-            db: self.db.clone(),
-            blockchain: self.blockchain.clone(),
-            states: self.states.clone(),
-            evm_env: self.evm_env.clone(),
-            networks: self.networks,
-            #[cfg(feature = "base")]
-            base_activation_admin: self.base_activation_admin,
-            hardfork: self.hardfork.clone(),
-            fork: self.fork.clone(),
-            last_fork_cache_source: self.last_fork_cache_source.clone(),
-            instance_id: self.instance_id.clone(),
-            time: self.time.clone(),
-            cheats: self.cheats.clone(),
-            fees: self.fees.clone(),
-            genesis: self.genesis.clone(),
-            new_block_listeners: self.new_block_listeners.clone(),
-            active_state_snapshots: self.active_state_snapshots.clone(),
-            fork_replayed_blocks: self.fork_replayed_blocks.clone(),
-            print_logs: self.print_logs,
-            print_traces: self.print_traces,
-            call_trace_decoder: self.call_trace_decoder.clone(),
-            prune_state_history_config: self.prune_state_history_config,
-            transaction_block_keeper: self.transaction_block_keeper,
-            node_config: self.node_config.clone(),
-            slots_in_an_epoch: self.slots_in_an_epoch,
-            precompile_factory: self.precompile_factory.clone(),
-            mining: self.mining.clone(),
-            #[cfg(test)]
-            mining_commit_hook: self.mining_commit_hook.clone(),
-            #[cfg(test)]
-            mining_state_root_hook: self.mining_state_root_hook.clone(),
-            #[cfg(test)]
-            rollback_unwind_hook: self.rollback_unwind_hook.clone(),
-            disable_pool_balance_checks: self.disable_pool_balance_checks,
-            startup_fork_cache_user: self.startup_fork_cache_user.clone(),
-        }
-    }
 }
 
 impl<N: Network> fmt::Debug for Backend<N> {
@@ -2463,16 +2422,6 @@ impl<N: Network> Backend<N> {
         &self,
         block: &Block,
         mined: &[MinedTransaction<N>],
-        parent_state: &'a StateDb,
-    ) -> Result<(CacheDB<&'a dyn DatabaseRef>, EvmEnv, FoundryHardfork), BlockchainError> {
-        self.prepare_block_replay_with_db(block, mined, parent_state)
-    }
-
-    /// Creates an overlay and applies block-start transitions for a locally mined block replay.
-    fn prepare_block_replay_with_db<'a>(
-        &self,
-        block: &Block,
-        mined: &[MinedTransaction<N>],
         db: &'a dyn DatabaseRef,
     ) -> Result<(CacheDB<&'a dyn DatabaseRef>, EvmEnv, FoundryHardfork), BlockchainError> {
         let (evm_env, hardfork) = self.tx_replay_evm_env(block, mined);
@@ -2497,17 +2446,16 @@ impl<N: Network> Backend<N> {
         Ok((cache_db, evm_env, hardfork))
     }
 
-    /// Replays the stored transaction prefix `[0, end)`, whose stored records are `mined`, into
-    /// an existing block overlay.
-    fn replay_mined_transaction_prefix(
+    /// Builds the block overlay after replaying the stored transaction prefix `[0, end)`.
+    fn replay_mined_transaction_prefix<'a>(
         &self,
-        cache_db: &mut CacheDB<&dyn DatabaseRef>,
-        evm_env: &EvmEnv,
-        hardfork: FoundryHardfork,
         block: &Block,
         mined: &[MinedTransaction<N>],
+        parent_state: &'a StateDb,
         end: usize,
-    ) -> Result<(), BlockchainError> {
+    ) -> Result<(CacheDB<&'a dyn DatabaseRef>, EvmEnv, FoundryHardfork), BlockchainError> {
+        let (mut cache_db, evm_env, hardfork) =
+            self.prepare_block_replay(block, mined, parent_state)?;
         let monad_context = self.active_monad_context_for_mined_block(block, mined)?;
         for (index, (transaction, mined)) in
             block.body.transactions[..end].iter().zip(mined).enumerate()
@@ -2516,16 +2464,16 @@ impl<N: Network> Backend<N> {
             let mut inspector = self.build_replay_inspector(&mined.info);
             let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
             let executed = self.replay_envelope_with_inspector_ref_and_context(
-                &*cache_db,
-                evm_env,
+                &cache_db,
+                &evm_env,
                 &mut inspector,
                 &pending,
                 EnvelopeExecution::replay(transaction_context, hardfork, &mined.info),
             )?;
             ensure_replay_matches_mined(&mined.info, &executed)?;
-            commit_pending(cache_db, &executed.state);
+            commit_pending(&mut cache_db, &executed.state);
         }
-        Ok(())
+        Ok((cache_db, evm_env, hardfork))
     }
 
     /// Returns the records of the transactions of the stored `block`.
@@ -4737,6 +4685,25 @@ impl<N: Network> Backend<N> {
         .map(Some)
     }
 
+    /// Keep the parent state locked during replay, upgrading only for a disk lookup.
+    fn with_parent_state<T>(
+        &self,
+        block: &Block,
+        replay: impl FnOnce(&StateDb) -> Result<T, BlockchainError>,
+    ) -> Result<T, BlockchainError> {
+        let hash = &block.header.parent_hash;
+        let states = self.states.upgradable_read();
+        if let Some(state) = states.get_state(hash) {
+            return replay(state);
+        }
+
+        let mut states = RwLockUpgradableReadGuard::upgrade(states);
+        let state = states
+            .get_on_disk_state(hash)
+            .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
+        replay(state)
+    }
+
     /// Replays the transactions of a mined block on the parent state and traces each of them.
     ///
     /// `f` receives the stored record, tracer, and result of each transaction, and the state
@@ -4764,7 +4731,7 @@ impl<N: Network> Backend<N> {
         }
 
         let mined = self.mined_block_transactions(block)?;
-        let mut replay = |parent_state: &StateDb| -> Result<Vec<T>, BlockchainError> {
+        self.with_parent_state(block, |parent_state| {
             let (mut cache_db, evm_env, hardfork) =
                 self.prepare_block_replay(block, &mined, parent_state)?;
             let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
@@ -4790,18 +4757,7 @@ impl<N: Network> Backend<N> {
                 commit_pending(&mut cache_db, &executed.state);
             }
             Ok(results)
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            replay(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            replay(state)
-        }
+        })
     }
 
     /// Replays the mined transaction `hash` on the parent state.
@@ -4850,17 +4806,9 @@ impl<N: Network> Backend<N> {
             .expect("transaction not found in block");
         let target = &mined[index].info;
 
-        let trace = |parent_state: &StateDb| -> Result<T, BlockchainError> {
-            let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay_with_db(block, mined, parent_state)?;
-            self.replay_mined_transaction_prefix(
-                &mut cache_db,
-                &evm_env,
-                hardfork,
-                block,
-                mined,
-                index,
-            )?;
+        self.with_parent_state(block, |parent_state| {
+            let (cache_db, evm_env, hardfork) =
+                self.replay_mined_transaction_prefix(block, mined, parent_state, index)?;
 
             let target_tx = block.body.transactions[index].clone();
             let target_tx = self.pending_mined_transaction(target_tx, target)?;
@@ -4878,18 +4826,7 @@ impl<N: Network> Backend<N> {
             let prepared = PreparedTx::pending(&target_tx);
 
             Ok(f(executed, &cache_db, inspector, prepared, evm_env))
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            trace(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            trace(state)
-        }
+        })
     }
 
     // Returns the traces matching a given filter
@@ -7933,17 +7870,9 @@ where
         }
 
         let mined = self.mined_block_transactions(block)?;
-        let trace = |parent_state: &StateDb| -> Result<GethTrace, BlockchainError> {
-            let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay_with_db(block, &mined, parent_state)?;
-            self.replay_mined_transaction_prefix(
-                &mut cache_db,
-                &evm_env,
-                hardfork,
-                block,
-                &mined,
-                tx_index,
-            )?;
+        self.with_parent_state(block, |parent_state| {
+            let (cache_db, evm_env, hardfork) =
+                self.replay_mined_transaction_prefix(block, &mined, parent_state, tx_index)?;
             self.trace_call_with_state(
                 request,
                 fee_details,
@@ -7960,18 +7889,7 @@ where
                 )?,
                 Some((evm_env, hardfork)),
             )
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            trace(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            trace(state)
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8187,6 +8105,15 @@ where
             return Err(BlockchainError::BlockOutOfRange(current_number, block_number));
         }
 
+        self.with_mined_database_at(block_number, current_number, f).await
+    }
+
+    async fn with_mined_database_at<T>(
+        &self,
+        block_number: u64,
+        current_number: u64,
+        f: impl FnOnce(Box<dyn MaybeFullDatabase + '_>, BlockEnv) -> T,
+    ) -> Result<T, BlockchainError> {
         // The head can advance while waiting for the database lock. Serve the live state only if
         // the requested block is still the head or no state history is kept. Otherwise hold the
         // lock so the requested block's state cannot be pruned before it is read below.
@@ -8298,36 +8225,8 @@ where
         #[cfg(not(feature = "monad"))]
         let context = None;
 
-        // See `with_database_at`: re-check the head under the read guard.
-        let _head_guard = if block_number == current_number {
-            let db = self.db.read().await;
-            if self.best_number() == block_number
-                || !self.prune_state_history_config.is_state_history_supported()
-            {
-                let block = self.evm_env.read().block_env.clone();
-                return f(Box::new(&**db), block, context);
-            }
-            Some(db)
-        } else {
-            None
-        };
-
-        if let Some((block_hash, block_env)) = self.block_hash_and_env(block_number).await? {
-            let read_guard = self.states.upgradable_read();
-            if let Some(state_db) = read_guard.get_state(&block_hash) {
-                return f(Box::new(state_db), block_env, context);
-            }
-
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            if let Some(state) = write_guard.get_on_disk_state(&block_hash) {
-                return f(Box::new(state), block_env, context);
-            }
-
-            warn!(target: "backend", "Not historic state found for block={}", block_number);
-            return Err(BlockchainError::StateUnavailable(block_number));
-        }
-
-        Err(BlockchainError::BlockOutOfRange(self.best_number(), block_number))
+        self.with_mined_database_at(block_number, current_number, |db, block| f(db, block, context))
+            .await?
     }
 
     /// Executes a closure with the state and network context of a block after its first
@@ -8387,30 +8286,11 @@ where
             mined.iter().map(|tx| &tx.info),
             index,
         )?;
-        let replay = |parent_state: &StateDb| -> Result<T, BlockchainError> {
-            let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay_with_db(&block, &mined, parent_state)?;
-            self.replay_mined_transaction_prefix(
-                &mut cache_db,
-                &evm_env,
-                hardfork,
-                &block,
-                &mined,
-                index,
-            )?;
+        self.with_parent_state(&block, |parent_state| {
+            let (cache_db, evm_env, hardfork) =
+                self.replay_mined_transaction_prefix(&block, &mined, parent_state, index)?;
             f(&cache_db, evm_env.block_env.clone(), context, Some((evm_env, hardfork)))
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            replay(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            replay(state)
-        }
+        })
     }
 
     pub async fn storage_at(
@@ -8758,10 +8638,8 @@ where
             });
         }
 
-        let parent_hash = block.header.parent_hash;
-
         let mined = self.mined_block_transactions(block)?;
-        let trace = |parent_state: &StateDb| -> Result<Vec<TransactionOpcodeGas>, BlockchainError> {
+        let transactions = self.with_parent_state(block, |parent_state| {
             let (mut cache_db, evm_env, hardfork) =
                 self.prepare_block_replay(block, &mined, parent_state)?;
             let mut transactions = Vec::with_capacity(block.body.transactions.len());
@@ -8791,18 +8669,7 @@ where
             }
 
             Ok(transactions)
-        };
-
-        let read_guard = self.states.upgradable_read();
-        let transactions = if let Some(state) = read_guard.get_state(&parent_hash) {
-            trace(state)?
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            trace(state)?
-        };
+        })?;
 
         Ok(BlockOpcodeGas { block_hash, block_number: block.header.number(), transactions })
     }
@@ -8926,32 +8793,13 @@ where
         }
 
         let mined = self.mined_block_transactions(block)?;
-        let trace = |parent_state: &StateDb| -> Result<RpcAccountInfo, BlockchainError> {
-            let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay_with_db(block, &mined, parent_state)?;
-            self.replay_mined_transaction_prefix(
-                &mut cache_db,
-                &evm_env,
-                hardfork,
-                block,
-                &mined,
-                tx_index + 1,
-            )?;
+        self.with_parent_state(block, |parent_state| {
+            let (cache_db, _, _) =
+                self.replay_mined_transaction_prefix(block, &mined, parent_state, tx_index + 1)?;
             let account = cache_db.basic_ref(address)?.unwrap_or_default();
             let code = self.get_code_with_state(&cache_db, address)?;
             Ok(rpc_account_info(&account, code))
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            trace(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            trace(state)
-        }
+        })
     }
 
     /// Rollback the chain to a common height.
@@ -9297,7 +9145,7 @@ where
         build_trace: impl Fn(&TracingInspector, u64, bool, Bytes) -> GethTrace,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
         let mined = self.mined_block_transactions(block)?;
-        let trace = |parent_state: &StateDb| -> Result<Vec<TraceResult>, BlockchainError> {
+        self.with_parent_state(block, |parent_state| {
             let (mut cache_db, evm_env, hardfork) =
                 self.prepare_block_replay(block, &mined, parent_state)?;
             let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
@@ -9326,18 +9174,7 @@ where
                 commit_pending(&mut cache_db, &executed.state);
             }
             Ok(traces)
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            trace(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            trace(state)
-        }
+        })
     }
 
     fn geth_trace(
