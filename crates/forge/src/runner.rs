@@ -306,7 +306,7 @@ fn frontier_comparison_flipped(
         comparison.address == site.address
             && comparison.pc == site.pc
             && comparison.opcode == site.opcode
-            && comparison_result(comparison) == Some(!observed_result)
+            && comparison_result(comparison).is_some_and(|result| result != observed_result)
     })
 }
 
