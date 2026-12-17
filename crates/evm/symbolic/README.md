@@ -601,8 +601,8 @@ contract BytesSymbolicTest is Test {
 Dynamic leaves are traversed in deterministic ABI pre-order. Lengths resolve in
 this order:
 
-1. `symbolic.dynamic_lengths`, keyed by ABI argument name or generated symbolic
-   name such as `calldata_0`.
+1. `symbolic.dynamic_lengths`, keyed by ABI argument name, an array element of
+   it such as `values[1]`, or generated symbolic name such as `calldata_0`.
 2. `symbolic.default_array_lengths` for arrays, or
    `symbolic.default_bytes_lengths` for `bytes` and `string`.
 3. The legacy positional `symbolic.array_lengths`, applied to the next dynamic
