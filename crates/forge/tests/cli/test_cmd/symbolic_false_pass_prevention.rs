@@ -1,4 +1,5 @@
 use super::symbolic_helpers::{assert_symbolic_witness, json_test_result};
+use anvil::{NodeConfig, spawn};
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 use serde_json::Value;
 
@@ -1204,4 +1205,68 @@ contract SymbolicNoLegacyAssertions {
         .clone();
     let result = json_test_result(&output, "invariant_countBelowTwo()");
     assert_eq!(result["symbolic"]["status"], "incomplete");
+}
+
+// On a fork, Forge calls `failed()` on a state without the fork, which neither reads the fork's
+// block hashes nor sees the environment overrides set on it.
+#[forgetest_init]
+async fn symbolic_legacy_assertions_failed_on_fork(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    api.evm_mine(None).await.unwrap();
+    prj.add_test(
+        "SymbolicLegacyFork.t.sol",
+        r#"
+import {Vm} from "forge-std/Vm.sol";
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyForkBlobhash {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    bool ready;
+
+    function setUp() public {
+        bytes32[] memory hashes = new bytes32[](1);
+        hashes[0] = bytes32(uint256(1));
+        vm.blobhashes(hashes);
+    }
+
+    function failed() public view returns (bool) {
+        return ready && blobhash(0) == bytes32(0);
+    }
+
+    function checkBlobhash() public {
+        ready = true;
+    }
+}
+
+/// forge-config: default.legacy_assertions = true
+contract SymbolicLegacyForkBlockhash {
+    bytes32 forkHash;
+
+    function failed() public view returns (bool) {
+        return forkHash != 0 && blockhash(block.number - 1) != forkHash;
+    }
+
+    function checkBlockhash() public {
+        forkHash = blockhash(block.number - 1);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--fork-url",
+        &handle.http_endpoint(),
+        "--match-contract",
+        "SymbolicLegacyFork",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkBlobhash() (block: 1) ([METRICS])
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkBlockhash() (block: 1) ([METRICS])
+...
+"#]]);
 }

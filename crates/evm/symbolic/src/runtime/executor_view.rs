@@ -82,6 +82,9 @@ pub struct ExecutorView<'a> {
     /// Whether a failed assertion cheatcode reverts its call instead of setting the fail slot.
     pub(crate) assertions_revert: bool,
     pub(crate) blob_hashes: Vec<B256>,
+    /// Whether a fork is active while a cheatcode overrides an environment opcode, which Forge's
+    /// `failed()` call under `legacy_assertions` looks up without the fork.
+    pub(crate) env_overrides_on_fork: bool,
     pub(crate) arbitrary_storage_targets: Vec<(Address, bool)>,
     pub(crate) arbitrary_storage_copies: Vec<(Address, Address)>,
     /// Slots of arbitrary storage and copies that `setUp` wrote with `vm.store`.
@@ -188,6 +191,8 @@ impl<'a> ExecutorView<'a> {
             blob_hashes: overrides
                 .and_then(|overrides| overrides.blob_hashes.clone())
                 .unwrap_or_else(|| tx.blob_versioned_hashes().unwrap_or_default().to_vec()),
+            env_overrides_on_fork: backend.active_fork_id().is_some()
+                && cheats.is_some_and(|cheats| cheats.env_overrides.is_any_set()),
             arbitrary_storage_targets: cheats
                 .into_iter()
                 .flat_map(|cheats| cheats.arbitrary_storage_target_overwrite_modes())
