@@ -2024,6 +2024,7 @@ async fn test_reorg_estimates_json_tx_gas_after_earlier_reorg_txs() {
         tx_block_pairs: vec![
             (TransactionData::JSON(deploy.into()), 0),
             (TransactionData::JSON(call.clone().into()), 0),
+            (TransactionData::JSON(call.clone().into()), 0),
             (TransactionData::JSON(call.into()), 1),
         ],
     })
@@ -2037,7 +2038,7 @@ async fn test_reorg_estimates_json_tx_gas_after_earlier_reorg_txs() {
             assert!(receipt.status(), "reorged tx {hash} reverted: {receipt:?}");
         }
     }
-    assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), U256::from(2));
+    assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), U256::from(3));
 }
 
 // A missing gas limit is estimated at the number of the block that runs it.
@@ -2064,6 +2065,41 @@ async fn test_reorg_estimates_json_tx_gas_at_reorg_block_number() {
     .unwrap();
 
     let block = provider.get_block(3.into()).await.unwrap().unwrap();
+    let hash = block.transactions.hashes().next().unwrap();
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert!(receipt.status(), "reorged call reverted: {receipt:?}");
+    assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), U256::from(1));
+}
+
+// A missing gas limit is estimated with the `prevrandao` of the block that runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reorg_estimates_json_tx_gas_with_reorg_block_prevrandao() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    // Stores to slot zero unless `prevrandao` equals the calldata.
+    let contract = Address::repeat_byte(0x42);
+    api.anvil_set_code(contract, alloy_primitives::bytes!("4460003514600e576001600055005b00"))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        api.mine_one().await.unwrap();
+    }
+
+    // The common block's `prevrandao` is not the one of the block mined on top of it.
+    let common = provider.get_block(1.into()).await.unwrap().unwrap();
+    let call = TransactionRequest::default()
+        .from(sender)
+        .to(contract)
+        .input(common.header.mix_hash.unwrap().0.to_vec().into());
+    api.anvil_reorg(ReorgOptions {
+        depth: 2,
+        tx_block_pairs: vec![(TransactionData::JSON(call.into()), 0)],
+    })
+    .await
+    .unwrap();
+
+    let block = provider.get_block(2.into()).await.unwrap().unwrap();
     let hash = block.transactions.hashes().next().unwrap();
     let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
     assert!(receipt.status(), "reorged call reverted: {receipt:?}");

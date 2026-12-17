@@ -11,8 +11,8 @@ use crate::{
         backend::{
             cheats::{CheatsManager, NextBlockOverrides},
             db::{
-                AccountState, BLOCKHASH_HISTORY, BlockChanges, BlockchainDb, CacheDB, DatabaseRef,
-                Db, DbAccount, EvmDb, ForkReplayedBlock, MaybeFullDatabase,
+                AccountState, BLOCKHASH_HISTORY, BlockChanges, BlockchainDb, Cache, CacheDB,
+                DatabaseRef, Db, DbAccount, EvmDb, ForkReplayedBlock, MaybeFullDatabase,
                 RevertStateSnapshotAction, SerializableState, StateDb, apply_block_overrides,
                 apply_state_overrides,
             },
@@ -598,6 +598,19 @@ struct ExecutedBlock {
     output: Vec<TxOutput>,
 }
 
+/// State of a reorg block after the transactions [`Backend::with_reorg_block_state`] has run, so
+/// each of them executes once however many requests are estimated on top of them.
+#[derive(Default)]
+pub(crate) struct ReorgBlockState {
+    /// Environment, number, and parent hash of the block, derived on the first call.
+    env: Option<(EvmEnv, u64, B256)>,
+    cache: Cache,
+    /// Number of the block's transactions already executed into `cache`.
+    executed: usize,
+    txs: Vec<MaybeImpersonatedTransaction<FoundryTxEnvelope>>,
+    tx_info: Vec<TransactionInfo>,
+}
+
 /// Deposit fields of an OP-stack call request.
 #[cfg(any(feature = "base", feature = "optimism"))]
 type DepositParts = foundry_primitives::DepositTransactionParts;
@@ -778,6 +791,18 @@ pub(crate) fn halt_reason(stop: InstrStop) -> String {
         stop => return format!("{stop:?}"),
     }
     .to_string()
+}
+
+/// Derives the `prevrandao` of block `block_number` on top of `parent_hash`.
+///
+/// On a reorg the hash of the replaced block is folded in, so the replacement differs from it.
+fn derive_prevrandao(parent_hash: B256, block_number: u64, replaced_block: Option<B256>) -> B256 {
+    let mut input = [0u8; 40];
+    input[..32].copy_from_slice(parent_hash.as_slice());
+    input[32..].copy_from_slice(&block_number.to_le_bytes());
+    let derived = keccak256(input);
+    replaced_block
+        .map_or(derived, |replaced| keccak256([derived.as_slice(), replaced.as_slice()].concat()))
 }
 
 /// Applies a transaction's detached state changes to `db`.
@@ -7122,21 +7147,17 @@ where
             evm_env.block_env.basefee = current_base_fee;
             evm_env.block_env.blob_excess_gas_and_price = current_excess_blob_gas_and_price;
 
-            let mut input = [0u8; 40];
-            input[..32].copy_from_slice(best_hash.as_slice());
-            input[32..].copy_from_slice(&block_number.to_le_bytes());
             // Use the values set via `anvil_setNextBlockPrevRandao` and
             // `anvil_setNextBlockParentBeaconBlockRoot` for this block if provided, otherwise
-            // derive `prevrandao` from the parent hash and block number and use the zero root.
-            // On a reorg the replaced block's hash is folded in, so the replacement differs.
+            // derive `prevrandao` and use the zero root.
             // The overrides are consumed once the block is committed so they only apply to it.
             let next_block = self.cheats.next_block_overrides();
-            evm_env.block_env.prevrandao = Some(next_block.prevrandao.value.unwrap_or_else(|| {
-                let derived = keccak256(input);
-                replaced_block.map_or(derived, |replaced| {
-                    keccak256([derived.as_slice(), replaced.as_slice()].concat())
-                })
-            }));
+            evm_env.block_env.prevrandao = Some(
+                next_block
+                    .prevrandao
+                    .value
+                    .unwrap_or_else(|| derive_prevrandao(best_hash, block_number, replaced_block)),
+            );
             let parent_beacon_block_root =
                 Some(next_block.parent_beacon_block_root.value.unwrap_or_default());
 
@@ -7557,6 +7578,127 @@ where
             outcome.invalid.len()
         );
         Ok(())
+    }
+
+    /// Runs `f` on the state of the reorg block that replaces `replaced_block`, after
+    /// `transactions`, the block's transactions so far.
+    ///
+    /// Only the transactions `state` has not executed yet run, on the block's environment and
+    /// `prevrandao`. Each call starts a new block gas budget, so a prefix that fills the block
+    /// still runs in full.
+    pub(crate) async fn with_reorg_block_state<T>(
+        &self,
+        state: &mut ReorgBlockState,
+        transactions: &[Arc<PoolTransaction<FoundryTxEnvelope>>],
+        replaced_block: B256,
+        f: impl FnOnce(
+            &dyn DatabaseRef,
+            BlockEnv,
+            Option<MonadReplayContext>,
+        ) -> Result<T, BlockchainError>,
+    ) -> Result<T, BlockchainError> {
+        let db = self.db.read().await;
+        // A Monad executor tracks the senders of the whole block, so run the prefix in one go.
+        #[cfg(feature = "monad")]
+        if self.is_monad() {
+            *state = ReorgBlockState::default();
+        }
+        let mut cache_db = CacheDB { cache: std::mem::take(&mut state.cache), db: &**db };
+        let advanced = (|| {
+            #[cfg(feature = "base")]
+            let first = state.env.is_none();
+            let (evm_env, block_number, parent_hash) = match state.env.take() {
+                Some(env) => env,
+                None => {
+                    let (block_number, parent_hash) = self.next_block_number_and_parent()?;
+                    let mut evm_env = self.next_evm_env(&**db)?;
+                    evm_env.block_env.prevrandao =
+                        Some(self.cheats.next_block_overrides().prevrandao.value.unwrap_or_else(
+                            || derive_prevrandao(parent_hash, block_number, Some(replaced_block)),
+                        ));
+                    (evm_env, block_number, parent_hash)
+                }
+            };
+
+            let new_transactions = &transactions[state.executed..];
+            #[cfg(feature = "base")]
+            let (new_transactions, system_transaction_count) = {
+                let mut system_transactions = if first {
+                    self.base_system_transactions(
+                        &**db,
+                        block_number,
+                        evm_env.block_env.timestamp.saturating_to(),
+                        parent_hash,
+                    )?
+                } else {
+                    Vec::new()
+                };
+                let count = system_transactions.len();
+                system_transactions.extend_from_slice(new_transactions);
+                (system_transactions, count)
+            };
+            let inspector_tx_config = InspectorTxConfig {
+                print_traces: false,
+                print_logs: false,
+                ..self.inspector_tx_config()
+            };
+            #[cfg_attr(not(feature = "base"), allow(unused_mut))]
+            let ExecutedBlock { pool: mut executed, state: changes, .. } = self
+                .execute_with_block_executor(
+                    &cache_db,
+                    &evm_env,
+                    parent_hash,
+                    self.hardfork(),
+                    Some(
+                        self.cheats
+                            .next_block_overrides()
+                            .parent_beacon_block_root
+                            .value
+                            .unwrap_or_default(),
+                    ),
+                    BlockExecutionKind::TransactionPrefix,
+                    &new_transactions,
+                    &self.pool_tx_gas_config(&evm_env),
+                    &inspector_tx_config,
+                    &|pool_tx, account| {
+                        self.validate_pool_transaction_for(
+                            &pool_tx.pending_transaction,
+                            account,
+                            &evm_env,
+                        )
+                    },
+                )?;
+            #[cfg(feature = "base")]
+            base::validate_system_transactions(
+                &new_transactions[..system_transaction_count],
+                &mut executed,
+            )
+            .map_err(BlockchainError::redact_fork_request)?;
+            cache_db.commit(&changes);
+            state.executed = transactions.len();
+            state.txs.extend(executed.txs);
+            state.tx_info.extend(executed.tx_info);
+            let context = self.active_monad_context_before_mined_transaction(
+                parent_hash,
+                &state.txs,
+                &state.tx_info,
+                state.txs.len(),
+            )?;
+            let block_env = evm_env.block_env.clone();
+            state.env = Some((evm_env, block_number, parent_hash));
+            Ok((context, block_env))
+        })();
+        let (context, block_env) = match advanced {
+            Ok(advanced) => advanced,
+            Err(err) => {
+                // The next call runs the whole prefix again.
+                *state = ReorgBlockState::default();
+                return Err(err);
+            }
+        };
+        let result = f(&cache_db, block_env, context);
+        state.cache = cache_db.cache;
+        result
     }
 
     /// Creates the pending block

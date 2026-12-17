@@ -16,8 +16,11 @@ use crate::{
     ClientFork, LoggingManager, Miner, MiningMode, StorageInfo,
     eth::{
         backend::{
-            self, db::SerializableState, mem::MIN_TRANSACTION_GAS,
-            notifications::ChainNotifications, tempo_consensus::TempoConsensusIdentity,
+            self,
+            db::SerializableState,
+            mem::{MIN_TRANSACTION_GAS, ReorgBlockState},
+            notifications::ChainNotifications,
+            tempo_consensus::TempoConsensusIdentity,
             validate::TransactionValidator,
         },
         error::{
@@ -4836,10 +4839,10 @@ impl EthApi<FoundryNetwork> {
         from: Address,
         nonce: u64,
         fee_defaults: Option<TransactionFeeDefaults>,
-        gas_estimation_block: BlockRequest<FoundryTxEnvelope>,
+        estimate_gas: impl AsyncFnOnce(FoundryTransactionRequest) -> Result<u128>,
     ) -> Result<PendingTransaction<FoundryTxEnvelope>> {
         let typed_tx = self
-            .build_tx_request_with_fee_defaults(request, nonce, fee_defaults, gas_estimation_block)
+            .build_tx_request_with_fee_defaults(request, nonce, fee_defaults, estimate_gas)
             .await?;
         let protocol_pending = {
             #[cfg(feature = "monad")]
@@ -5016,7 +5019,13 @@ impl EthApi<FoundryNetwork> {
                                 from,
                                 nonce,
                                 fee_defaults,
-                                BlockRequest::Number(common_block.header.number()),
+                                async |request| {
+                                    self.do_estimate_gas_typed(
+                                        request,
+                                        BlockRequest::Number(common_block.header.number()),
+                                    )
+                                    .await
+                                },
                             )
                             .await?;
                         (pending, rebuild)
@@ -5033,6 +5042,7 @@ impl EthApi<FoundryNetwork> {
         self.rollback_backend(common_block, &mining_guard).await?;
         for (index, replaced_block) in (0..depth).zip(replaced_blocks) {
             let mut block_txs = Vec::new();
+            let mut state = ReorgBlockState::default();
             for (pooled, rebuild) in block_pool_txs.remove(&index).unwrap_or_default() {
                 let pooled = match rebuild {
                     Some((request, from, nonce)) => {
@@ -5042,7 +5052,29 @@ impl EthApi<FoundryNetwork> {
                                 from,
                                 nonce,
                                 fee_defaults,
-                                BlockRequest::Pending(block_txs.clone()),
+                                async |request| {
+                                    self.backend
+                                        .prefetch_impersonated_configurable_accounts([
+                                            request.from()
+                                        ])
+                                        .await;
+                                    self.backend
+                                        .with_reorg_block_state(
+                                            &mut state,
+                                            &block_txs,
+                                            replaced_block,
+                                            |state, block, monad_context| {
+                                                self.do_estimate_gas_with_state(
+                                                    request,
+                                                    state,
+                                                    block,
+                                                    monad_context,
+                                                    PrecompileOverrides::default(),
+                                                )
+                                            },
+                                        )
+                                        .await
+                                },
                             )
                             .await?;
                         Arc::new(PoolTransaction::new(pending).with_replay())
@@ -5606,8 +5638,10 @@ impl EthApi<FoundryNetwork> {
                     .collect();
             }
         }
-        self.build_tx_request_with_fee_defaults(request, nonce, None, BlockRequest::Pending(prefix))
-            .await
+        self.build_tx_request_with_fee_defaults(request, nonce, None, async |request| {
+            self.do_estimate_gas_typed(request, BlockRequest::Pending(prefix)).await
+        })
+        .await
     }
 
     async fn build_tx_request_with_fee_defaults(
@@ -5615,7 +5649,7 @@ impl EthApi<FoundryNetwork> {
         mut request: FoundryTransactionRequest,
         nonce: u64,
         fee_defaults: Option<TransactionFeeDefaults>,
-        gas_estimation_block: BlockRequest<FoundryTxEnvelope>,
+        estimate_gas: impl AsyncFnOnce(FoundryTransactionRequest) -> Result<u128>,
     ) -> Result<FoundryTypedTx> {
         let from = request.from().or(self.accounts()?.first().copied());
         if let Some(from) = from {
@@ -5635,11 +5669,8 @@ impl EthApi<FoundryNetwork> {
                 let evm_env = self.backend.evm_env().read();
                 self.backend.fallback_tx_gas_limit(&evm_env)
             };
-            let estimated_gas = self
-                .do_estimate_gas_typed(request.clone(), gas_estimation_block)
-                .await
-                .map(|v| v as u64)
-                .unwrap_or_else(|_| {
+            let estimated_gas =
+                estimate_gas(request.clone()).await.map(|v| v as u64).unwrap_or_else(|_| {
                     if is_simple_transfer_request(request.as_ref()) {
                         MIN_TRANSACTION_GAS as u64
                     } else {
