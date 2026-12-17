@@ -17050,3 +17050,31 @@ contract SymbolicBranchModel {
     assert_eq!(stats["smt_queries"], 1, "{result}");
     assert_eq!(stats["model_cache_hits"], 1, "{result}");
 }
+
+#[forgetest_init]
+fn symbolic_rerun_runs_failed_checks(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRerun.t.sol",
+        r#"
+contract SymbolicRerun {
+    function checkFails(uint256 x) public pure {
+        assert(x != 42);
+    }
+
+    function checkPasses(uint256 x) public pure {
+        assert(x + 0 == x);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--symbolic"]).assert_failure();
+    assert_symbolic_witness(cmd.forge_fuse().args(["test", "--symbolic", "--rerun"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicRerun.t.sol:SymbolicRerun
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFails(uint256) ([METRICS])
+...
+"#]]);
+}

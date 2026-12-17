@@ -3,10 +3,13 @@ use alloy_sol_types::{Revert, SolError};
 use evm2::interpreter::{InstrStop, gas::CALL_STIPEND};
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
-    core::backend::GLOBAL_FAIL_SLOT,
+    core::{
+        backend::GLOBAL_FAIL_SLOT,
+        eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
+    },
     inspectors::cheatcodes::{Error, ExpectedCallType, expect_revert_mismatch},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_BOUND_ANALYSIS_VISITS: usize = 256;
 
@@ -477,6 +480,9 @@ impl PathState {
             return Err(SymbolicError::Unsupported(
                 "symbolic vm.expectSafeMemory inherited from setUp",
             ));
+        }
+        if executor.broadcasting {
+            return Err(SymbolicError::Unsupported("symbolic broadcast inherited from setUp"));
         }
         self.persistent_accounts.extend(executor.persistent_accounts.iter().copied());
 
@@ -2864,6 +2870,11 @@ pub(crate) struct SymbolicWorldState {
     /// Counts the journal states that reverts, transactions, and resets of arbitrary storage
     /// start, so reads of untracked journal values in different states use different symbols.
     journal_generation: u64,
+    /// Set by a `vm.roll` whose block numbers the path does not fix, where Forge fills EIP-2935
+    /// history with writes the world does not hold, or a `vm.etch` that replaces the history
+    /// contract where the world cannot clear the ring as Forge does. Reverts and snapshot restores
+    /// clear it with the rest of the world.
+    eip2935_history_unknown: bool,
 }
 
 /// Storage slots that a condition on their reads covers.
@@ -3005,6 +3016,9 @@ impl SymbolicWorld {
         concrete_key: Option<U256>,
         cheatcode: bool,
     ) -> Result<SymExpr, SymbolicError> {
+        if address == HISTORY_STORAGE_ADDRESS && self.eip2935_history_unknown {
+            return Err(SymbolicError::Unsupported("unmodeled EIP-2935 history storage"));
+        }
         if self.in_legacy_failed_call() {
             self.check_legacy_failed_account(address);
             let Some(slot) = concrete_key.or_else(|| key.as_const()) else {
@@ -4649,6 +4663,78 @@ impl SymbolicWorld {
         Ok(code)
     }
 
+    /// Returns whether the EIP-2935 history contract holds its code, which is when Forge's
+    /// `vm.roll` and `vm.setBlockhash` write its storage.
+    pub(crate) fn has_eip2935_history(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) -> Result<bool, SymbolicError> {
+        let code = self.extcode(cx, executor, HISTORY_STORAGE_ADDRESS)?;
+        let bytes = code.bytes();
+        if let Some(code) = bytes.as_concrete_slice() {
+            return Ok(code == &HISTORY_STORAGE_CODE[..]);
+        }
+        // Symbolic code that is shorter or has a fixed byte that differs, such as a delegation to a
+        // symbolic address, is not the history contract.
+        let differs = bytes.len() < HISTORY_STORAGE_CODE.len()
+            || HISTORY_STORAGE_CODE.iter().enumerate().any(|(offset, expected)| {
+                bytes.byte(cx, offset).as_const().is_some_and(|byte| byte != U256::from(*expected))
+            });
+        if differs {
+            return Ok(false);
+        }
+        Err(SymbolicError::Unsupported("symbolic EIP-2935 history code"))
+    }
+
+    /// Zeroes the EIP-2935 history ring as Forge does when local code replaces the history
+    /// contract, returning `false` when a ring slot may hold a value the world cannot name, such as
+    /// one written at a symbolic key or drawn from arbitrary storage.
+    pub(crate) fn clear_eip2935_ring(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) -> Result<bool, SymbolicError> {
+        if self.arbitrary_storage_all
+            || self.arbitrary_storage_accounts.contains_key(&HISTORY_STORAGE_ADDRESS)
+            || self.arbitrary_storage_copies.contains_key(&HISTORY_STORAGE_ADDRESS)
+        {
+            return Ok(false);
+        }
+        let window = U256::from(HISTORY_SERVE_WINDOW);
+        let mut slots = BTreeSet::new();
+        for key in self.storage_write_keys(HISTORY_STORAGE_ADDRESS) {
+            match key.as_const() {
+                Some(slot) if slot < window => {
+                    slots.insert(slot);
+                }
+                Some(_) => {}
+                None => return Ok(false),
+            }
+        }
+        for slot in 0..HISTORY_SERVE_WINDOW {
+            let slot = U256::from(slot);
+            let value = executor
+                .backend
+                .storage(HISTORY_STORAGE_ADDRESS, slot)
+                .map_err(|err| SymbolicError::Backend(err.to_string()))?;
+            if !value.is_zero() {
+                slots.insert(slot);
+            }
+        }
+        for slot in slots {
+            let key = SymExpr::constant(cx, slot);
+            let zero = SymExpr::zero(cx);
+            self.sstore(HISTORY_STORAGE_ADDRESS, key, zero);
+        }
+        Ok(true)
+    }
+
+    /// Marks EIP-2935 history storage as holding values the world does not model.
+    pub(crate) fn mark_eip2935_history_unknown(&mut self) {
+        Arc::make_mut(&mut self.state).eip2935_history_unknown = true;
+    }
+
     pub(crate) fn extcode_hash_for_address(
         &mut self,
         cx: &mut SymCx,
@@ -5071,6 +5157,22 @@ impl SymbolicBlock {
             .block_hash(block_number)
             .map_err(|err| SymbolicError::Backend(err.to_string()))?;
         Ok(SymExpr::constant(cx, U256::from_be_slice(hash.as_slice())))
+    }
+
+    /// Returns the hash of a block as Forge's `vm.roll` reads it to fill EIP-2935 history: the
+    /// `vm.setBlockhash` value, else the backend's without the BLOCKHASH window, or zero where the
+    /// backend fails.
+    pub(crate) fn stored_block_hash(
+        &self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        block_number: U256,
+    ) -> SymExpr {
+        if let Some(hash) = self.block_hashes.get(&block_number) {
+            return hash.clone();
+        }
+        let hash = executor.backend.block_hash(block_number).unwrap_or_default();
+        SymExpr::constant(cx, U256::from_be_slice(hash.as_slice()))
     }
 
     pub(crate) fn block_hash_word(

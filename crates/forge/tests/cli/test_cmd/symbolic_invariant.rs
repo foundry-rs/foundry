@@ -3293,6 +3293,52 @@ contract SymbolicShrinkDeadline is Test {
     assert_ne!(failure["counterexample"]["Sequence"][1][0]["args"], "1001", "{result}");
 }
 
+// A `vm.skip(true)` in a handler reverts the call, as in concrete invariant campaigns, so it fails
+// an invariant under `fail_on_revert` instead of discarding the sequence.
+#[forgetest_init]
+fn symbolic_invariant_handler_skip_is_revert(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.invariant.fail_on_revert = true;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicHandlerSkip.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SkipHandler is Test {
+    function skipIt() external {
+        vm.skip(true);
+    }
+}
+
+contract SymbolicHandlerSkip is Test {
+    SkipHandler handler;
+
+    function setUp() public {
+        handler = new SkipHandler();
+        targetContract(address(handler));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_holds() public pure {}
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-test", "invariant_holds"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_holds()");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
 // A handler call that leaves `vm.expectCall` unmet is a revert, as in concrete invariant campaigns
 // without `fail_on_revert`, so the campaign goes on to find the real counterexample.
 #[forgetest_init]
