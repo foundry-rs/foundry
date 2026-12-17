@@ -321,6 +321,9 @@ pub(crate) struct PathState {
     pub(crate) first_reverted_callee: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
+    /// Whether the test frame ended in a revert that a `vm.expectRevert` settled, whose writes
+    /// Forge rolls back before it calls `failed()` under `legacy_assertions`.
+    pub(crate) test_revert_expected: bool,
     /// Like Forge's `has_state_snapshot_failure`, `vm.revertToState` sets this when the global
     /// fail slot was set before the restore. Reverts and later writes to the slot keep it.
     pub(crate) state_snapshot_failure: bool,
@@ -417,6 +420,7 @@ impl PathState {
             first_failed_callee: None,
             first_reverted_callee: None,
             assertion_failed: false,
+            test_revert_expected: false,
             state_snapshot_failure: false,
             skip_payloads: Vec::new(),
             memory_halt_pc: None,
@@ -1597,31 +1601,6 @@ impl PathState {
 
     pub(crate) fn fresh_bytes(&mut self, cx: &mut SymCx, len: usize) -> Vec<SymExpr> {
         (0..len).map(|_| self.fresh_bounded_uint(cx, U256::from(8))).collect()
-    }
-
-    pub(crate) fn fresh_printable_ascii_bytes(
-        &mut self,
-        cx: &mut SymCx,
-        len: usize,
-    ) -> Vec<SymExpr> {
-        (0..len)
-            .map(|_| {
-                let byte = self.fresh_bounded_uint(cx, U256::from(8));
-                self.constraints.push(SymBoolExpr::cmp_word_const(
-                    cx,
-                    SymCmpOp::Uge,
-                    &byte,
-                    U256::from(0x20),
-                ));
-                self.constraints.push(SymBoolExpr::cmp_word_const(
-                    cx,
-                    SymCmpOp::Ule,
-                    &byte,
-                    U256::from(0x7e),
-                ));
-                byte
-            })
-            .collect()
     }
 
     pub(crate) fn fresh_bounded_int(&mut self, cx: &mut SymCx, bits: U256) -> SymExpr {
@@ -2951,6 +2930,10 @@ pub(crate) struct SymbolicWorld {
     symbolic_account_guard: Option<SymBoolExpr>,
     /// While an untracked read runs, the fresh value it reads where arbitrary storage would draw.
     untracked_value: Option<SymExpr>,
+    /// During `failed()`, Forge exposes only this contract and the cheatcode account.
+    pub(crate) legacy_failed_target: Option<Address>,
+    /// Even a discarded `failed()` path must report unsupported state access.
+    pub(crate) legacy_failed_unmodeled: bool,
 }
 
 impl SymbolicWorldState {
@@ -3001,6 +2984,16 @@ impl SymbolicWorld {
         self.read_storage(cx, executor, address, key, concrete_key, false)
     }
 
+    pub(crate) const fn in_legacy_failed_call(&self) -> bool {
+        self.legacy_failed_target.is_some()
+    }
+
+    fn check_legacy_failed_account(&mut self, address: Address) {
+        self.legacy_failed_unmodeled |= self
+            .legacy_failed_target
+            .is_some_and(|test| address != test && address != CHEATCODE_ADDRESS);
+    }
+
     /// Reads storage like `SLOAD`, or like `vm.load` with `cheatcode`, which draws arbitrary
     /// values only for cold zero slots, also with `overwrite`.
     fn read_storage(
@@ -3012,6 +3005,23 @@ impl SymbolicWorld {
         concrete_key: Option<U256>,
         cheatcode: bool,
     ) -> Result<SymExpr, SymbolicError> {
+        if self.in_legacy_failed_call() {
+            self.check_legacy_failed_account(address);
+            let Some(slot) = concrete_key.or_else(|| key.as_const()) else {
+                self.legacy_failed_unmodeled = true;
+                return Ok(SymExpr::zero(cx));
+            };
+            self.legacy_failed_unmodeled |= self.arbitrary_storage_all
+                || self.arbitrary_storage_accounts.contains_key(&address)
+                || self.arbitrary_storage_copies.contains_key(&address);
+            // Forge copies only changed slots. Even a slot written then restored reads as zero.
+            let key = SymExpr::constant(cx, slot);
+            let base = self.storage_base(cx, executor, address, &key, Some(slot))?;
+            let after = StorageWrite::select_from(cx, &self.storage, address, key, base.clone());
+            let unchanged = SymBoolExpr::eq(cx, after.clone(), base);
+            let zero = SymExpr::zero(cx);
+            return Ok(SymExpr::ite(cx, unchanged, zero, after));
+        }
         self.record_state_read(address);
         if let Some(value) =
             self.arbitrary_storage_read(cx, executor, address, &key, concrete_key, cheatcode)?
@@ -3024,6 +3034,7 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn sstore(&mut self, address: Address, key: SymExpr, value: SymExpr) {
+        self.legacy_failed_unmodeled |= self.in_legacy_failed_call();
         Arc::make_mut(&mut self.state).storage.push(StorageWrite::new(address, key, value));
     }
 
@@ -3035,6 +3046,7 @@ impl SymbolicWorld {
         value: SymExpr,
         guard: SymBoolExpr,
     ) {
+        self.legacy_failed_unmodeled |= self.in_legacy_failed_call();
         let write = StorageWrite { address, key, value, guard: Some(guard) };
         Arc::make_mut(&mut self.state).storage.push(write);
     }
@@ -3353,6 +3365,7 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn record_state_read(&mut self, address: Address) {
+        self.check_legacy_failed_account(address);
         if !self.state_reads.contains(&address) {
             Arc::make_mut(&mut self.state).state_reads.insert(address);
         }
@@ -4364,6 +4377,8 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn merge_replay_metadata_from(&mut self, other: &Self) {
+        // A reverted call inside `failed()` still read what it read.
+        self.legacy_failed_unmodeled |= other.legacy_failed_unmodeled;
         for (symbol, slots) in &other.replay_storage_slots {
             for slot in slots {
                 self.record_replay_storage_slot(*symbol, slot.address, slot.slot);
@@ -4601,6 +4616,7 @@ impl SymbolicWorld {
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<SymCode, SymbolicError> {
+        self.check_legacy_failed_account(address);
         if self.destroyed_accounts.contains(&address) {
             return Ok(SymCode::empty(cx));
         }

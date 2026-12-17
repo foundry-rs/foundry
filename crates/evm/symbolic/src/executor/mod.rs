@@ -19,6 +19,9 @@ mod run;
 
 pub(crate) use loop_merge::LoopMerge;
 
+const LEGACY_FAILED_UNMODELED: &str =
+    "legacy_assertions failed() touches state Forge does not give it";
+
 #[derive(Debug)]
 struct CallOutcome {
     status: CallStatus,
@@ -622,6 +625,10 @@ impl SymbolicExecutor {
                         break;
                     }
                     StepOutcome::AssumeRejected | StepOutcome::Skipped | StepOutcome::Forked => {
+                        // A discarded path can still have read state unavailable to `failed()`.
+                        if state.world.legacy_failed_unmodeled {
+                            return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+                        }
                         break;
                     }
                 }
@@ -656,6 +663,8 @@ impl SymbolicExecutor {
         state: &mut PathState,
     ) -> Result<CallStatus, SymbolicError> {
         if matches!(kind, CallPathKind::External)
+            // Forge decodes any normal return from `failed()`, even after a caught assertion.
+            || state.world.in_legacy_failed_call()
             || (state.expectations_satisfied()
                 && !state.assertion_failed
                 && !self.global_fail_slot_set(executor, state)?)

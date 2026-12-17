@@ -14107,7 +14107,7 @@ dependencies = [
 [[package]]
 name = "tempo-alloy"
 version = "1.17.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
+source = "git+https://github.com/tempoxyz/tempo?rev=c600587cd3d138e7987e059a9f897630cd2cf6ca#c600587cd3d138e7987e059a9f897630cd2cf6ca"
 dependencies = [
  "alloy-consensus",
  "alloy-contract",
@@ -14164,7 +14164,7 @@ dependencies = [
 [[package]]
 name = "tempo-chainspec"
 version = "1.17.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
+source = "git+https://github.com/tempoxyz/tempo?rev=c600587cd3d138e7987e059a9f897630cd2cf6ca#c600587cd3d138e7987e059a9f897630cd2cf6ca"
 dependencies = [
  "alloy-eips",
  "alloy-genesis",
@@ -14201,7 +14201,7 @@ dependencies = [
 [[package]]
 name = "tempo-contracts"
 version = "1.17.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
+source = "git+https://github.com/tempoxyz/tempo?rev=c600587cd3d138e7987e059a9f897630cd2cf6ca#c600587cd3d138e7987e059a9f897630cd2cf6ca"
 dependencies = [
  "alloy-contract",
  "alloy-network",
@@ -14218,7 +14218,7 @@ dependencies = [
 [[package]]
 name = "tempo-dkg-onchain-artifacts"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
+source = "git+https://github.com/tempoxyz/tempo?rev=c600587cd3d138e7987e059a9f897630cd2cf6ca#c600587cd3d138e7987e059a9f897630cd2cf6ca"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -14229,7 +14229,7 @@ dependencies = [
 [[package]]
 name = "tempo-evm"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
+source = "git+https://github.com/tempoxyz/tempo?rev=c600587cd3d138e7987e059a9f897630cd2cf6ca#c600587cd3d138e7987e059a9f897630cd2cf6ca"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -14279,7 +14279,7 @@ dependencies = [
 [[package]]
 name = "tempo-hardfork"
 version = "1.17.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
+source = "git+https://github.com/tempoxyz/tempo?rev=c600587cd3d138e7987e059a9f897630cd2cf6ca#c600587cd3d138e7987e059a9f897630cd2cf6ca"
 dependencies = [
  "alloy-eips",
  "alloy-hardforks",
@@ -14292,7 +14292,7 @@ dependencies = [
 [[package]]
 name = "tempo-nitro-attestation"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
+source = "git+https://github.com/tempoxyz/tempo?rev=c600587cd3d138e7987e059a9f897630cd2cf6ca#c600587cd3d138e7987e059a9f897630cd2cf6ca"
 dependencies = [
  "arrayvec",
  "aws-lc-rs",
@@ -14307,7 +14307,7 @@ dependencies = [
 [[package]]
 name = "tempo-precompiles"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
+source = "git+https://github.com/tempoxyz/tempo?rev=c600587cd3d138e7987e059a9f897630cd2cf6ca#c600587cd3d138e7987e059a9f897630cd2cf6ca"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -14332,7 +14332,7 @@ dependencies = [
 [[package]]
 name = "tempo-precompiles-macros"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
+source = "git+https://github.com/tempoxyz/tempo?rev=c600587cd3d138e7987e059a9f897630cd2cf6ca#c600587cd3d138e7987e059a9f897630cd2cf6ca"
 dependencies = [
  "alloy",
  "proc-macro2",
@@ -14366,7 +14366,7 @@ dependencies = [
 [[package]]
 name = "tempo-primitives"
 version = "1.17.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=e9366bffc1886acfd5358e2c006c9df690c83e28#e9366bffc1886acfd5358e2c006c9df690c83e28"
+source = "git+https://github.com/tempoxyz/tempo?rev=c600587cd3d138e7987e059a9f897630cd2cf6ca#c600587cd3d138e7987e059a9f897630cd2cf6ca"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -14389,7 +14389,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "sha3 0.11.0",
  "slh-dsa",
  "tempo-contracts 1.17.0",
  "tempo-hardfork 1.17.0",

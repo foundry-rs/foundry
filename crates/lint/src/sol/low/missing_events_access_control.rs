@@ -45,9 +45,14 @@ impl<'gcx> LateLintPass<'gcx> for MissingEventsAccessControl {
             return;
         }
 
-        // Every state variable some access check in the contract depends on.
+        // Every state variable some access check in the contract depends on. Transient ones are
+        // cleared after the transaction, so there is no lasting change to report.
         let functions: Vec<_> = contract.all_functions().collect();
-        let targets: HashSet<_> = functions.iter().flat_map(|&id| guard_vars(gcx, id)).collect();
+        let targets: HashSet<_> = functions
+            .iter()
+            .flat_map(|&id| guard_vars(gcx, id))
+            .filter(|&id| gcx.hir.variable(id).data_location != Some(DataLocation::Transient))
+            .collect();
         if targets.is_empty() {
             return;
         }
