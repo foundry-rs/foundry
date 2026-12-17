@@ -573,6 +573,20 @@ impl<T> ReadyTransactions<T> {
         self.ready_tx.read().get(hash).cloned()
     }
 
+    /// Returns the ready transactions that `f` selects, without ranking them.
+    pub fn select(
+        &self,
+        mut f: impl FnMut(&PoolTransaction<T>) -> bool,
+    ) -> Vec<Arc<PoolTransaction<T>>> {
+        self.ready_tx
+            .read()
+            .values()
+            .map(|tx| &tx.transaction.transaction)
+            .filter(|tx| f(tx))
+            .cloned()
+            .collect()
+    }
+
     pub const fn provided_markers(&self) -> &HashMap<TxMarker, TxHash> {
         &self.provided_markers
     }

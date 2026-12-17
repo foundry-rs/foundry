@@ -399,6 +399,9 @@ impl<T: Transaction + Clone> Pool<T> {
     ///
     /// Nonces can move without a pool transaction, e.g. through EIP-7702 or `anvil_setNonce`.
     pub fn prune_account_nonces(&self, nonces: &AddressMap<u64>) {
+        if nonces.is_empty() {
+            return;
+        }
         let res = self.inner.write().prune_account_nonces(nonces);
         for tx in &res.promoted {
             self.notify_ready(tx);
@@ -799,23 +802,22 @@ impl<T: Transaction> PoolInner<T> {
     {
         let mut stale = Vec::new();
         let mut markers = Vec::new();
-        for tx in self.ready_transactions.get_transactions(0) {
+        let stale_ready = self.ready_transactions.select(|tx| {
             let transaction = &tx.pending_transaction;
             #[cfg(any(feature = "base", feature = "optimism"))]
             if transaction.transaction.ty() == DEPOSIT_TX_TYPE_ID {
-                continue;
+                return false;
             }
             let sender = *transaction.sender();
             let nonce = transaction.nonce();
-            if let Some(&state_nonce) = nonces.get(&sender)
-                && nonce < state_nonce
+            nonces.get(&sender).is_some_and(|&state_nonce| nonce < state_nonce)
                 && tx.provides == [to_marker(nonce, sender)]
-            {
-                // Unlink it first, so pruning doesn't also take its unmined predecessors, such as
-                // a deposit.
-                self.ready_transactions.relink(&tx.hash(), None);
-                markers.extend(tx.provides.iter().cloned());
-            }
+        });
+        for tx in stale_ready {
+            // Unlink it first, so pruning doesn't also take its unmined predecessors, such as a
+            // deposit.
+            self.ready_transactions.relink(&tx.hash(), None);
+            markers.extend(tx.provides.iter().cloned());
         }
         for tx in self.pending_transactions.transactions() {
             let sender = *tx.pending_transaction.sender();
