@@ -125,6 +125,11 @@ impl InMemoryBlockStates {
     ///
     /// When a state that was previously written to disk is requested, it is simply read from disk.
     pub fn insert(&mut self, hash: B256, state: StateDb) {
+        if self.contains(&hash) {
+            // Re-mining after a rewind inserts an already cached hash; replace it as the newest.
+            self.remove_block_states(&[hash]);
+        }
+
         if !self.is_memory_only() && self.present.len() >= self.in_memory_limit {
             // once we hit the max limit we gradually decrease it
             self.in_memory_limit =
