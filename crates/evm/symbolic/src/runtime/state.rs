@@ -4326,7 +4326,7 @@ impl SymbolicWorld {
             return SymBoolExpr::eq(cx, expr, candidate);
         };
         let word_address = word.clone().address_operand(cx);
-        let mut conditions = vec![SymBoolExpr::eq(cx, expr.clone(), word_address.clone())];
+        let mut conditions = vec![SymBoolExpr::eq(cx, expr, word_address.clone())];
         if let Some(guarded) = self.guarded_symbolic_addresses.get(&word) {
             for candidate in guarded.keys() {
                 let eq = SymBoolExpr::eq_word_const(cx, &word_address, address_word(*candidate));

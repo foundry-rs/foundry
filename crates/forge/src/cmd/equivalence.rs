@@ -176,42 +176,51 @@ impl EquivalenceArgs {
             ignore_out_of_gas: self.ignore_out_of_gas,
         });
 
-        let (calldata, args, storage, env, unknown_calls, reads_gas, unknown_codehash, stats) =
-            match result {
-                SymbolicEquivalenceResult::Equivalent { stats } => {
-                    if shell::is_json() {
-                        sh_println!("{}", json!({ "status": "equivalent", "stats": stats }))?;
-                    } else {
-                        sh_println!(
-                            "Equivalent: no explored input distinguishes the two contracts."
-                        )?;
-                        print_stats(&stats)?;
-                    }
-                    return Ok(());
+        let (
+            calldata,
+            args,
+            storage,
+            env,
+            unknown_calls,
+            reads_gas,
+            reads_origin,
+            unknown_codehash,
+            stats,
+        ) = match result {
+            SymbolicEquivalenceResult::Equivalent { stats } => {
+                if shell::is_json() {
+                    sh_println!("{}", json!({ "status": "equivalent", "stats": stats }))?;
+                } else {
+                    sh_println!("Equivalent: no explored input distinguishes the two contracts.")?;
+                    print_stats(&stats)?;
                 }
-                SymbolicEquivalenceResult::Incomplete { kind, reason, .. } => {
-                    bail!("equivalence check incomplete ({kind:?}): {reason}")
-                }
-                SymbolicEquivalenceResult::Counterexample {
-                    calldata,
-                    args,
-                    storage,
-                    env,
-                    unknown_calls,
-                    reads_gas,
-                    unknown_codehash,
-                    stats,
-                } => (
-                    calldata,
-                    args,
-                    storage,
-                    env,
-                    unknown_calls,
-                    reads_gas,
-                    unknown_codehash,
-                    stats,
-                ),
-            };
+                return Ok(());
+            }
+            SymbolicEquivalenceResult::Incomplete { kind, reason, .. } => {
+                bail!("equivalence check incomplete ({kind:?}): {reason}")
+            }
+            SymbolicEquivalenceResult::Counterexample {
+                calldata,
+                args,
+                storage,
+                env,
+                unknown_calls,
+                reads_gas,
+                reads_origin,
+                unknown_codehash,
+                stats,
+            } => (
+                calldata,
+                args,
+                storage,
+                env,
+                unknown_calls,
+                reads_gas,
+                reads_origin,
+                unknown_codehash,
+                stats,
+            ),
+        };
 
         let accounts = AccountMap { address: env.address, caller: env.caller };
         prepare_replay(&mut executor, &env, &storage, &accounts, &calldata)?;
@@ -280,11 +289,12 @@ impl EquivalenceArgs {
             .collect::<Vec<_>>();
         let both_succeeded = run_a.success && run_b.success;
         let logs_differ = both_succeeded && run_a.logs != run_b.logs;
-        let replayed = run_a.success != run_b.success
-            || run_a.output != run_b.output
-            || (both_succeeded
-                && (!slots.is_empty() || !balances.is_empty() || !accounts_differ.is_empty()))
-            || logs_differ;
+        let replayed = !(reads_origin && env.origin != env.caller)
+            && (run_a.success != run_b.success
+                || run_a.output != run_b.output
+                || (both_succeeded
+                    && (!slots.is_empty() || !balances.is_empty() || !accounts_differ.is_empty()))
+                || logs_differ);
         // Only a model that replays concretely is a counterexample. One that answers calls into
         // unknown code, reads `GAS` or picks a separate origin may not, so say why.
         if !replayed {

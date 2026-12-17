@@ -1308,6 +1308,24 @@ contract AlwaysFalse {
         return false;
     }
 }
+
+contract SenderCodeReadsOriginA {
+    function check() external view returns (uint256) {
+        if (msg.sender.code.length == 0) {
+            return 0;
+        }
+        return tx.origin.code.length > 0 ? 1 : 2;
+    }
+}
+
+contract SenderCodeReadsOriginB {
+    function check() external view returns (uint256) {
+        if (msg.sender.code.length == 0) {
+            return 0;
+        }
+        return tx.origin.code.length > 0 ? 4 : 3;
+    }
+}
 "#,
     );
     let origin_has_code = deployed_bytecode(&mut cmd, "OriginHasCode");
@@ -1315,6 +1333,8 @@ contract AlwaysFalse {
     let calls_target = deployed_bytecode(&mut cmd, "CallsTargetContract");
     let creates_only = deployed_bytecode(&mut cmd, "CreatesOnlyAndFalse");
     let always_false = deployed_bytecode(&mut cmd, "AlwaysFalse");
+    let sender_origin_a = deployed_bytecode(&mut cmd, "SenderCodeReadsOriginA");
+    let sender_origin_b = deployed_bytecode(&mut cmd, "SenderCodeReadsOriginB");
 
     // On Cancun, EIP-3607 forbids deployed code at `tx.origin`, so `tx.origin.code.length > 0` is
     // unreachable and equivalent to `false`.
@@ -1383,6 +1403,25 @@ Not equivalent: the contracts differ on calldata [..]
   code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
   code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
 Explored [..]
+
+"#]]);
+
+    // When a top-level counterexample requires a contract caller (`env.caller != env.origin`) and
+    // also reads `ORIGIN`, concrete replay sends the transaction from `env.caller` (setting
+    // `tx.origin = env.caller`) and cannot faithfully replay `tx.origin`, so it stays incomplete.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sender_origin_a,
+            "--code-b",
+            &sender_origin_b,
+            "--sig",
+            "check()",
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample [..] did not replay concretely; it needs tx.origin to differ from the sender
 
 "#]]);
 }
