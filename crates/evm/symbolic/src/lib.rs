@@ -532,6 +532,8 @@ pub enum SymbolicEquivalenceResult {
         unknown_calls: usize,
         /// Whether a path read `GAS`, which the model chooses freely.
         reads_gas: bool,
+        /// Whether a path read `ORIGIN`, which concrete replay equates to `env.caller`.
+        reads_origin: bool,
         /// Whether the counterexample constrains `EXTCODEHASH` of unknown non-empty code to a
         /// value other than the hash of replay's zero-filled placeholder bytecode.
         unknown_codehash: bool,
@@ -642,6 +644,8 @@ struct EquivalenceMode {
     max_returndata: usize,
     /// Whether a program read GAS, which counterexamples may then depend on.
     reads_gas: bool,
+    /// Whether a program read ORIGIN, which concrete replay equates to the sender.
+    reads_origin: bool,
     /// Leave out inputs on which a program runs out of memory gas.
     ignore_out_of_gas: bool,
 }

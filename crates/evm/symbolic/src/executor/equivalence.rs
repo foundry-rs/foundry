@@ -160,11 +160,15 @@ impl SymbolicExecutor {
             promise_no_reent: input.promise_no_reent,
             max_returndata: input.max_returndata,
             reads_gas: false,
+            reads_origin: false,
             ignore_out_of_gas: input.ignore_out_of_gas,
         });
         let mut completed_paths = 0;
         let result = self.run_equivalence_inner(&input, &mut completed_paths);
-        let reads_gas = self.equivalence.take().is_some_and(|mode| mode.reads_gas);
+        let (reads_gas, reads_origin) = self
+            .equivalence
+            .take()
+            .map_or((false, false), |mode| (mode.reads_gas, mode.reads_origin));
         match result {
             Ok(Some(counterexample)) => SymbolicEquivalenceResult::Counterexample {
                 calldata: counterexample.calldata,
@@ -173,6 +177,7 @@ impl SymbolicExecutor {
                 env: Box::new(counterexample.env),
                 unknown_calls: counterexample.unknown_calls,
                 reads_gas,
+                reads_origin,
                 unknown_codehash: counterexample.unknown_codehash,
                 stats: self.stats_with_paths(completed_paths),
             },
@@ -576,7 +581,6 @@ impl SymbolicExecutor {
         let opcode = if changes_state { opcode::CALL } else { opcode::STATICCALL };
         let max = mode.max_returndata;
         let cx = &mut self.cx;
-        let target = target.address_operand(cx);
         let world =
             state.unknown_world.clone().unwrap_or_else(|| SymExpr::var(cx, "unknown_world_0"));
         let caller_balance = state.world.balance_word_for_address(cx, executor, caller)?;
@@ -726,11 +730,9 @@ impl SymbolicExecutor {
             return Ok(SymBoolExpr::constant(&mut self.cx, false));
         }
         let cx = &mut self.cx;
-        let target_a = a.target.clone().address_operand(cx);
-        let target_b = b.target.clone().address_operand(cx);
         let mut same = vec![
             SymBoolExpr::eq(cx, a.world.clone(), b.world.clone()),
-            SymBoolExpr::eq(cx, target_a, target_b),
+            SymBoolExpr::eq(cx, a.target.clone(), b.target.clone()),
             SymBoolExpr::eq(cx, a.value.clone(), b.value.clone()),
             SymBoolExpr::eq(cx, a.caller_balance.clone(), b.caller_balance.clone()),
             bytes_mismatch(cx, (&a.input_len, &a.input), (&b.input_len, &b.input)).not(cx),
@@ -758,10 +760,25 @@ impl SymbolicExecutor {
         unknown_calls: usize,
         settled: bool,
     ) -> Result<SymbolicEquivalenceCounterexample, SymbolicError> {
+        let reads_origin = self.equivalence.is_some_and(|mode| mode.reads_origin);
+        let same_origin = SymBoolExpr::eq(&mut self.cx, env.caller.clone(), env.origin.clone());
+        let mut with_same_origin = Vec::new();
+        let model_constraints = if reads_origin && same_origin.as_const() != Some(false) {
+            with_same_origin.reserve(constraints.len() + 1);
+            with_same_origin.extend_from_slice(constraints);
+            with_same_origin.push(same_origin);
+            if matches!(self.is_sat_with_state(state_b, &with_same_origin), Ok(true)) {
+                with_same_origin.as_slice()
+            } else {
+                constraints
+            }
+        } else {
+            constraints
+        };
         let replayable_storage = state_b.world.replay_storage_symbols();
         let model = self.solver.model_with_replayable_storage(
             &mut self.cx,
-            constraints,
+            model_constraints,
             &replayable_storage,
         )?;
         let calldata_bytes = Bytes::from(calldata.model_to_bytes(&mut self.cx, &model)?);
