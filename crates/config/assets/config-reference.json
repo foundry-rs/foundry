@@ -3481,7 +3481,7 @@
       "type": "array of string (glob)",
       "table": false,
       "default": "[]",
-      "description": "Glob patterns of the source files whose structs get bindings.\n\nWhen set, only matching files are included. When empty, all project source files are\nincluded except those in library directories."
+      "description": "Glob patterns of the source files whose structs get bindings.\n\nPatterns match paths relative to the project root, such as `src/**/*.sol`; absolute\npatterns also work. When set, only matching files are included. When empty, all project\nsource files are included except those in library directories."
     },
     {
       "key": "bind_json.exclude",
@@ -3489,7 +3489,7 @@
       "type": "array of string (glob)",
       "table": false,
       "default": "[]",
-      "description": "Glob patterns of source files whose structs get no bindings.\n\nApplied after `include`."
+      "description": "Glob patterns of source files whose structs get no bindings.\n\nPatterns match paths relative to the project root, such as `src/legacy/**`; absolute\npatterns also work. Applied after `include`."
     },
     {
       "key": "fs_permissions",
