@@ -7,9 +7,9 @@ use foundry_common::{
     fs::{canonicalize_path, normalize_path},
 };
 use foundry_compilers::{
-    ArtifactFile, ArtifactId, ArtifactOutput, ConfigurableArtifacts, FileFilter,
-    ProjectCompileOutput, ProjectPathsConfig, artifacts::ConfigurableContractArtifact,
-    compilers::multi::MultiCompilerParser, resolver::GraphEdges, utils::source_name,
+    ArtifactId, ArtifactOutput, ConfigurableArtifacts, FileFilter, ProjectCompileOutput,
+    ProjectPathsConfig, compilers::multi::MultiCompilerParser, resolver::GraphEdges,
+    utils::source_name,
 };
 use foundry_config::{Config, InlineConfig, NatSpec, filter::GlobMatcher};
 use itertools::Itertools;
@@ -77,21 +77,6 @@ fn input_importers<'a>(
         }
         None
     })
-}
-
-/// Coverage strips the project root from artifact keys before running tests.
-fn script_files<'a>(
-    output: &'a ProjectCompileOutput,
-    path: &'a Path,
-    root: &Path,
-    name: &str,
-) -> impl Iterator<Item = &'a ArtifactFile<ConfigurableContractArtifact>> + Clone + use<'a> {
-    let source = source_name(path, root);
-    [output.compiled_artifacts(), output.cached_artifacts()]
-        .map(|artifacts| artifacts.get(path).or_else(|| artifacts.get(source))?.get(name))
-        .into_iter()
-        .flatten()
-        .flatten()
 }
 
 /// The filter to use during testing.
@@ -337,14 +322,21 @@ impl ProjectPathsAwareFilter {
         let root = &self.paths.root;
         self.script_names.clear();
         let mut aliases = HashMap::<_, Vec<_>>::new();
+        let compiled = output.compiled_artifacts();
         for (path, contracts) in output.cached_artifacts() {
+            if compiled.is_empty() && contracts.values().all(|cached| cached.len() < 2) {
+                continue;
+            }
             let source = source_name(path, root);
             let path = root.join(source);
-            for name in contracts.keys() {
-                let files = script_files(output, &path, root, name);
-                if files.clone().nth(1).is_none()
-                    || files.clone().map(|f| f.file.file_stem()).all_unique()
-                {
+            let fresh = compiled.get(&path).or_else(|| compiled.get(source));
+            for (name, cached) in contracts {
+                let extra = fresh.and_then(|m| m.get(name)).map_or(&[][..], Vec::as_slice);
+                if cached.len() + extra.len() < 2 {
+                    continue;
+                }
+                let files = extra.iter().chain(cached);
+                if files.clone().map(|f| f.file.file_stem()).all_unique() {
                     continue;
                 }
                 if !self.paths.is_script(&path) {
