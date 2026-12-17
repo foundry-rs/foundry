@@ -1,5 +1,5 @@
 use super::*;
-use evm2::evm::{AccountInfo, DbResult};
+use evm2::evm::AccountInfo;
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
     core::backend::Backend,
@@ -8,27 +8,29 @@ use foundry_evm::{
 };
 
 /// Reads of a backend's accepted state, independent of its network.
+///
+/// Backend failures surface as [`SymbolicError::Backend`].
 pub(crate) trait AcceptedState {
     /// Returns an account, with its code.
-    fn basic(&self, address: Address) -> DbResult<Option<AccountInfo>>;
+    fn basic(&self, address: Address) -> Result<Option<AccountInfo>, SymbolicError>;
 
     /// Returns a storage slot.
-    fn storage(&self, address: Address, slot: U256) -> DbResult<U256>;
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, SymbolicError>;
 
     /// Returns the cached storage slots of an account, with their values, in slot order.
     fn storage_slots(&self, address: Address) -> Vec<(U256, U256)>;
 
     /// Returns a block hash.
-    fn block_hash(&self, number: U256) -> DbResult<B256>;
+    fn block_hash(&self, number: U256) -> Result<B256, SymbolicError>;
 }
 
 impl<FEN: FoundryEvmNetwork> AcceptedState for Backend<FEN> {
-    fn basic(&self, address: Address) -> DbResult<Option<AccountInfo>> {
-        Self::basic(self, address)
+    fn basic(&self, address: Address) -> Result<Option<AccountInfo>, SymbolicError> {
+        Self::basic(self, address).map_err(backend_error)
     }
 
-    fn storage(&self, address: Address, slot: U256) -> DbResult<U256> {
-        Self::storage(self, address, slot)
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, SymbolicError> {
+        Self::storage(self, address, slot).map_err(backend_error)
     }
 
     fn storage_slots(&self, address: Address) -> Vec<(U256, U256)> {
@@ -46,9 +48,13 @@ impl<FEN: FoundryEvmNetwork> AcceptedState for Backend<FEN> {
         slots
     }
 
-    fn block_hash(&self, number: U256) -> DbResult<B256> {
-        Self::block_hash(self, number)
+    fn block_hash(&self, number: U256) -> Result<B256, SymbolicError> {
+        Self::block_hash(self, number).map_err(backend_error)
     }
+}
+
+fn backend_error(err: impl std::fmt::Display) -> SymbolicError {
+    SymbolicError::Backend(err.to_string())
 }
 
 /// Network-independent, read-only view of a concrete Foundry executor.
