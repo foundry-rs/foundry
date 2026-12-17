@@ -561,18 +561,16 @@ In this style:
 - `vm.skip(true)` prunes the path too. If no path succeeds or reverts and a
   feasible path skips, Forge reports the test as skipped, which is not a proof.
 - `assert`, forge-std assertions, and DSTest failure signals are treated as
-  properties to disprove. With `legacy_assertions = true`, Forge also calls the
-  test contract's `failed()`. Symbolic execution runs that call at the end of
-  each path that would pass, and a path where it returns true fails. Like Forge,
-  the call sees the block environment the test started with and a state that
-  holds only the test contract and the cheatcode account, where a slot the test
-  call did not change reads as zero. A `failed()` that reads other accounts,
-  writes storage, uses a cheatcode other than `vm.load`, `vm.assume`, `vm.skip`,
-  `vm.bound`, and the assertions, or makes any other call, a path with storage
-  hooks, or a test whose own revert an expected revert settled, is reported as
-  incomplete.
-  An invariant's symbolic result is recorded as incomplete whenever
-  `legacy_assertions` is on.
+  properties to disprove.
+- With `legacy_assertions = true`, a path also fails if the test contract's
+  `failed()` returns true. Like Forge, the call sees the initial block environment
+  and only the test contract and cheatcode account. Unchanged slots read as zero.
+  Reverts and short returns do not signal failure.
+  Symbolic execution reports `Incomplete` for invariants, active storage hooks,
+  and expected reverts of the test itself. It also reports `Incomplete` if
+  `failed()` writes storage, reads other accounts or block hashes, reads a
+  potentially overridden fork environment value, or makes calls other than
+  `vm.load`, `vm.assume`, `vm.skip`, `vm.bound`, and assertion cheatcodes.
 - User reverts terminate the current path. If every path reverts, Forge reports
   a revert-all result instead of a proof.
 - Exceptional halts, such as `INVALID`, memory accesses beyond `memory_limit`,

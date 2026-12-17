@@ -573,7 +573,7 @@ impl SymbolicExecutor {
                     // so has one whose `failed()` reports a failure under `legacy_assertions`.
                     StepOutcome::Halt
                         if self.global_fail_slot_set(&input.executor, &mut state)?
-                            || self.legacy_failed_call_set(&input.executor, &mut state)? =>
+                            || self.legacy_failed(&input.executor, &mut state)? =>
                     {
                         StepOutcome::Failure
                     }

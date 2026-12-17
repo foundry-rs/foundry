@@ -19,7 +19,6 @@ mod run;
 
 pub(crate) use loop_merge::LoopMerge;
 
-/// Why a `failed()` call under `legacy_assertions` is not modeled as Forge makes it.
 const LEGACY_FAILED_UNMODELED: &str =
     "legacy_assertions failed() touches state Forge does not give it";
 
@@ -27,8 +26,6 @@ const LEGACY_FAILED_UNMODELED: &str =
 struct CallOutcome {
     status: CallStatus,
     state: PathState,
-    /// Whether the call reverted or halted, which a sequence call can report as `Failure`.
-    reverted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -516,7 +513,7 @@ impl SymbolicExecutor {
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
                 budget.record_completion(outcomes.len(), path_limit)?;
-                outcomes.push(CallOutcome { status: CallStatus::Revert, state, reverted: true });
+                outcomes.push(CallOutcome { status: CallStatus::Revert, state });
                 continue;
             }
             let completed_paths = budget.used_paths(outcomes.len());
@@ -558,11 +555,7 @@ impl SymbolicExecutor {
                                 halted.return_data = SymReturnData::empty(&mut self.cx);
                                 let status =
                                     self.successful_call_status(executor, kind, &mut halted)?;
-                                outcomes.push(CallOutcome {
-                                    status,
-                                    state: halted,
-                                    reverted: false,
-                                });
+                                outcomes.push(CallOutcome { status, state: halted });
                             }
 
                             if in_bounds_sat {
@@ -584,7 +577,7 @@ impl SymbolicExecutor {
                         // Running past the end of code stops like STOP, with no output.
                         state.return_data = SymReturnData::empty(&mut self.cx);
                         let status = self.successful_call_status(executor, kind, &mut state)?;
-                        outcomes.push(CallOutcome { status, state, reverted: false });
+                        outcomes.push(CallOutcome { status, state });
                         break;
                     }
                     CallPathOpcode::Discard => break,
@@ -608,13 +601,13 @@ impl SymbolicExecutor {
                     StepOutcome::Halt => {
                         budget.record_completion(outcomes.len(), path_limit)?;
                         let status = self.successful_call_status(executor, kind, &mut state)?;
-                        outcomes.push(CallOutcome { status, state, reverted: false });
+                        outcomes.push(CallOutcome { status, state });
                         break;
                     }
                     StepOutcome::Revert => {
                         budget.record_completion(outcomes.len(), path_limit)?;
                         let status = Self::failed_call_status(kind, &state, CallStatus::Revert);
-                        outcomes.push(CallOutcome { status, state, reverted: true });
+                        outcomes.push(CallOutcome { status, state });
                         break;
                     }
                     StepOutcome::ExceptionalHalt => {
@@ -623,21 +616,17 @@ impl SymbolicExecutor {
                         state.return_data = SymReturnData::empty(&mut self.cx);
                         let status =
                             Self::failed_call_status(kind, &state, CallStatus::ExceptionalHalt);
-                        outcomes.push(CallOutcome { status, state, reverted: true });
+                        outcomes.push(CallOutcome { status, state });
                         break;
                     }
                     StepOutcome::Failure => {
                         budget.record_completion(outcomes.len(), path_limit)?;
-                        outcomes.push(CallOutcome {
-                            status: CallStatus::Failure,
-                            state,
-                            reverted: true,
-                        });
+                        outcomes.push(CallOutcome { status: CallStatus::Failure, state });
                         break;
                     }
                     StepOutcome::AssumeRejected | StepOutcome::Skipped | StepOutcome::Forked => {
-                        // A `failed()` path dropped here may have read what Forge does not give it.
-                        if state.world.legacy_failed_unmodeled() {
+                        // A discarded path can still have read state unavailable to `failed()`.
+                        if state.world.legacy_failed_unmodeled {
                             return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
                         }
                         break;
@@ -674,6 +663,8 @@ impl SymbolicExecutor {
         state: &mut PathState,
     ) -> Result<CallStatus, SymbolicError> {
         if matches!(kind, CallPathKind::External)
+            // Forge decodes any normal return from `failed()`, even after a caught assertion.
+            || state.world.in_legacy_failed_call()
             || (state.expectations_satisfied()
                 && !state.assertion_failed
                 && !self.global_fail_slot_set(executor, state)?)

@@ -106,9 +106,6 @@ use tracing::Span;
 const FUZZ_BRANCH_FRONTIER_SCHEMA: &str = "foundry:fuzz.branch-frontiers@v1";
 const STATEFUL_FUZZ_BRANCH_FRONTIER_SCHEMA: &str = "foundry:fuzz.branch-frontiers@v2";
 const FUZZ_BRANCH_FRONTIER_FILE: &str = "branch-frontiers.json";
-/// Why a symbolic invariant run under `legacy_assertions` is incomplete instead of a proof.
-const LEGACY_ASSERTIONS_UNSUPPORTED: &str =
-    "symbolic execution does not model the legacy_assertions failed() call";
 
 #[derive(Deserialize)]
 struct FuzzBranchFrontierArtifact {
@@ -4848,17 +4845,13 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     })
                 })
                 .collect::<Vec<_>>();
-            let unsupported_domain_reason =
-                evm.executor.legacy_assertions().then_some(LEGACY_ASSERTIONS_UNSUPPORTED).or_else(
-                    || {
-                        symbolic_invariant_unsupported_domain_reason(
-                            invariant_config,
-                            &sender_filters,
-                            &targeted,
-                            &symbolic_targets,
-                        )
-                    },
-                );
+            let unsupported_domain_reason = symbolic_invariant_unsupported_domain_reason(
+                invariant_config,
+                &sender_filters,
+                &targeted,
+                &symbolic_targets,
+                evm.executor.legacy_assertions(),
+            );
 
             let mut symbolic_invariant_config = invariant_config.clone();
             symbolic_invariant_config.fail_on_revert = anchor_fail_on_revert;
@@ -6751,7 +6744,11 @@ fn symbolic_invariant_unsupported_domain_reason(
     sender_filters: &SenderFilters,
     targets: &FuzzRunIdentifiedContracts,
     symbolic_targets: &[SymbolicInvariantTarget],
+    legacy_assertions: bool,
 ) -> Option<&'static str> {
+    if legacy_assertions {
+        return Some("symbolic execution does not model the legacy_assertions failed() call");
+    }
     if sender_filters.targeted.is_empty() {
         return Some("symbolic invariant execution requires explicit target senders");
     }

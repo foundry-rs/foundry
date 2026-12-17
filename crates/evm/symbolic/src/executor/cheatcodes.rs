@@ -2,6 +2,7 @@ use foundry_cheatcodes_spec::Vm::*;
 use foundry_common::{contracts::ContractsByArtifact, shell, version::SEMVER_VERSION};
 use foundry_evm::{
     core::{backend::GLOBAL_FAIL_SLOT, decode::ASSERTION_FAILED_PREFIX},
+    executors::ITest,
     inspectors::cheatcodes::current_execution_context,
 };
 
@@ -112,10 +113,8 @@ impl SymbolicExecutor {
         Ok(sat)
     }
 
-    /// Returns whether the test contract's `failed()`, which Forge also calls under
-    /// `legacy_assertions`, can report a failure at the end of the path, and if so moves the path
-    /// to where it does.
-    pub(super) fn legacy_failed_call_set(
+    /// Constrains the path to a true `failed()` return if one is feasible.
+    pub(super) fn legacy_failed(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &mut PathState,
@@ -126,9 +125,7 @@ impl SymbolicExecutor {
                 "legacy_assertions failed() after an expected test revert",
             ));
         }
-        // Forge calls `failed()` with the cheatcode state from before the test, which the path
-        // does not keep apart from what the test set. Calls check the rest as `failed()` makes
-        // them.
+        // The path cannot distinguish setup hooks from hooks installed by the test.
         if !state.storage_load_hooks.is_empty()
             || !state.storage_store_hooks.is_empty()
             || !state.mapping_storage_store_hooks.is_empty()
@@ -143,9 +140,8 @@ impl SymbolicExecutor {
         let root_calldata = call_state.root_calldata.take();
         call_state.block = SymbolicBlock::from_executor(&mut self.cx, executor);
         call_state.gas_price = SymExpr::constant(&mut self.cx, U256::from(executor.gas_price));
-        call_state.world.enter_legacy_failed_call(target);
-        // `failed()`.
-        let calldata = SymBytes::concrete(&mut self.cx, vec![0xba, 0x41, 0x4f, 0xa6]);
+        call_state.world.legacy_failed_target = Some(target);
+        let calldata = SymBytes::concrete(&mut self.cx, ITest::failedCall::SELECTOR.to_vec());
         let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);
         let mut call =
             self.prepare_sequence_call(executor, call_state, target, CALLER, calldata, vec![])?;
@@ -154,12 +150,11 @@ impl SymbolicExecutor {
         while let Some(outcome) =
             self.execute_sequence_call_next(executor, &mut call, &mut call_paths)?
         {
-            if outcome.state.world.legacy_failed_unmodeled() {
+            if outcome.state.world.legacy_failed_unmodeled {
                 return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
             }
-            // Like Forge, a call that reverts or returns too little to decode does not fail. Forge
-            // decodes a return that fails its own assertions too.
-            if outcome.reverted {
+            // Forge ignores reverts and returns too short to decode.
+            if outcome.status != CallStatus::Success {
                 continue;
             }
             let Some(len) = outcome.state.return_data.len_word.as_const() else {
@@ -170,10 +165,9 @@ impl SymbolicExecutor {
             }
             let word = outcome.state.return_data.bytes.word_at(&mut self.cx, 0);
             let failed = word.nonzero_bool(&mut self.cx);
-            let (constraints, sat) = self.constraints_with_condition(&outcome.state, failed)?;
-            if sat {
+            if let Some(constraints) = self.constraints_for_condition(&outcome.state, failed)? {
                 *state = outcome.state;
-                state.world.exit_legacy_failed_call();
+                state.world.legacy_failed_target = None;
                 state.root_calldata = root_calldata;
                 state.constraints = constraints;
                 return Ok(true);

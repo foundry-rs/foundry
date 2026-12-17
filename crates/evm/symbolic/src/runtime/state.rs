@@ -2930,12 +2930,10 @@ pub(crate) struct SymbolicWorld {
     symbolic_account_guard: Option<SymBoolExpr>,
     /// While an untracked read runs, the fresh value it reads where arbitrary storage would draw.
     untracked_value: Option<SymExpr>,
-    /// The test contract while this world stands for the state Forge calls `failed()` on under
-    /// `legacy_assertions`, which holds only that contract, the cheatcode account, and the slots
-    /// the test call changed.
-    legacy_failed_target: Option<Address>,
-    /// Whether the `failed()` call read state that the world does not model as Forge sees it.
-    legacy_failed_unmodeled: bool,
+    /// During `failed()`, Forge exposes only this contract and the cheatcode account.
+    pub(crate) legacy_failed_target: Option<Address>,
+    /// Even a discarded `failed()` path must report unsupported state access.
+    pub(crate) legacy_failed_unmodeled: bool,
 }
 
 impl SymbolicWorldState {
@@ -2986,73 +2984,14 @@ impl SymbolicWorld {
         self.read_storage(cx, executor, address, key, concrete_key, false)
     }
 
-    /// Makes this world stand for the state Forge calls `test`'s `failed()` on under
-    /// `legacy_assertions`.
-    pub(crate) const fn enter_legacy_failed_call(&mut self, test: Address) {
-        self.legacy_failed_target = Some(test);
-    }
-
-    /// Returns whether this world stands for the state Forge calls `failed()` on.
     pub(crate) const fn in_legacy_failed_call(&self) -> bool {
         self.legacy_failed_target.is_some()
     }
 
-    /// Makes this world stand for the full state again after the `failed()` call.
-    pub(crate) const fn exit_legacy_failed_call(&mut self) {
-        self.legacy_failed_target = None;
-    }
-
-    /// Returns whether the `failed()` call read state that the world does not model as Forge
-    /// sees it.
-    pub(crate) const fn legacy_failed_unmodeled(&self) -> bool {
-        self.legacy_failed_unmodeled
-    }
-
-    /// Marks the `failed()` call unmodeled when it reads an account other than the test contract
-    /// and the cheatcode account.
     fn check_legacy_failed_account(&mut self, address: Address) {
-        if self.legacy_failed_target.is_some_and(|test| address != test)
-            && address != CHEATCODE_ADDRESS
-        {
-            self.legacy_failed_unmodeled = true;
-        }
-    }
-
-    /// Marks the `failed()` call unmodeled when it writes storage, which the world would mistake
-    /// for a change the test call made.
-    const fn check_legacy_failed_write(&mut self) {
-        if self.legacy_failed_target.is_some() {
-            self.legacy_failed_unmodeled = true;
-        }
-    }
-
-    /// Reads storage in the `failed()` call. Forge's state holds only the slots the test call
-    /// changed, so a slot that ends the test call at its value from before reads as zero.
-    fn read_legacy_failed_storage(
-        &mut self,
-        cx: &mut SymCx,
-        executor: &ExecutorView<'_>,
-        address: Address,
-        key: SymExpr,
-        concrete_key: Option<U256>,
-    ) -> Result<SymExpr, SymbolicError> {
-        self.check_legacy_failed_account(address);
-        let Some(slot) = concrete_key.or_else(|| key.as_const()) else {
-            self.legacy_failed_unmodeled = true;
-            return Ok(SymExpr::zero(cx));
-        };
-        if self.arbitrary_storage_all
-            || self.arbitrary_storage_accounts.contains_key(&address)
-            || self.arbitrary_storage_copies.contains_key(&address)
-        {
-            self.legacy_failed_unmodeled = true;
-        }
-        let key = SymExpr::constant(cx, slot);
-        let before = self.storage_base(cx, executor, address, &key, Some(slot))?;
-        let after = StorageWrite::select_from(cx, &self.storage, address, key, before.clone());
-        let unchanged = SymBoolExpr::eq(cx, after.clone(), before);
-        let zero = SymExpr::zero(cx);
-        Ok(SymExpr::ite(cx, unchanged, zero, after))
+        self.legacy_failed_unmodeled |= self
+            .legacy_failed_target
+            .is_some_and(|test| address != test && address != CHEATCODE_ADDRESS);
     }
 
     /// Reads storage like `SLOAD`, or like `vm.load` with `cheatcode`, which draws arbitrary
@@ -3066,8 +3005,22 @@ impl SymbolicWorld {
         concrete_key: Option<U256>,
         cheatcode: bool,
     ) -> Result<SymExpr, SymbolicError> {
-        if self.legacy_failed_target.is_some() {
-            return self.read_legacy_failed_storage(cx, executor, address, key, concrete_key);
+        if self.in_legacy_failed_call() {
+            self.check_legacy_failed_account(address);
+            let Some(slot) = concrete_key.or_else(|| key.as_const()) else {
+                self.legacy_failed_unmodeled = true;
+                return Ok(SymExpr::zero(cx));
+            };
+            self.legacy_failed_unmodeled |= self.arbitrary_storage_all
+                || self.arbitrary_storage_accounts.contains_key(&address)
+                || self.arbitrary_storage_copies.contains_key(&address);
+            // Forge copies only changed slots. Even a slot written then restored reads as zero.
+            let key = SymExpr::constant(cx, slot);
+            let base = self.storage_base(cx, executor, address, &key, Some(slot))?;
+            let after = StorageWrite::select_from(cx, &self.storage, address, key, base.clone());
+            let unchanged = SymBoolExpr::eq(cx, after.clone(), base);
+            let zero = SymExpr::zero(cx);
+            return Ok(SymExpr::ite(cx, unchanged, zero, after));
         }
         self.record_state_read(address);
         if let Some(value) =
@@ -3081,7 +3034,7 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn sstore(&mut self, address: Address, key: SymExpr, value: SymExpr) {
-        self.check_legacy_failed_write();
+        self.legacy_failed_unmodeled |= self.in_legacy_failed_call();
         Arc::make_mut(&mut self.state).storage.push(StorageWrite::new(address, key, value));
     }
 
@@ -3093,7 +3046,7 @@ impl SymbolicWorld {
         value: SymExpr,
         guard: SymBoolExpr,
     ) {
-        self.check_legacy_failed_write();
+        self.legacy_failed_unmodeled |= self.in_legacy_failed_call();
         let write = StorageWrite { address, key, value, guard: Some(guard) };
         Arc::make_mut(&mut self.state).storage.push(write);
     }

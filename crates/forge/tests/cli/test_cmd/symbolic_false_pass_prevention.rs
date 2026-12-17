@@ -546,664 +546,315 @@ fn symbolic_arithmetic_counterexample_canaries(prj: _, cmd: _) {
     }
 }
 
-// Under `legacy_assertions`, Forge also calls the test contract's `failed()`, so a path where it
-// returns true fails, whatever code answers the call.
+// String arguments cover every well-formed UTF-8 string, as Forge generates them, and no other.
+// `createString` returns arbitrary bytes.
 #[forgetest_init]
-fn symbolic_legacy_assertions_check_failed(prj: _, cmd: _) {
+fn symbolic_string_args_cover_utf8(prj: _, cmd: _) {
     prj.add_test(
-        "SymbolicLegacyAssertions.t.sol",
+        "SymbolicUtf8Strings.t.sol",
         r#"
-import "forge-std/Test.sol";
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyFailedFlag {
-    address owner;
-    bool public failed;
-
-    function checkFailedFlag(uint256 x) public {
-        if (x == 7) failed = true;
-    }
+interface Svm {
+    function createString(uint256 len, string calldata name) external returns (string memory);
 }
 
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyNoFailed {
-    uint256 public count;
-
-    function checkNoFailed(uint256 x) public {
-        count = x;
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyForgeStd is Test {
-    function checkForgeStd(uint256 x) public pure {
-        assertTrue(x == x);
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyFailedFunction {
-    bool flag;
-
-    function failed() public view returns (bool) {
-        return flag;
+contract SymbolicUtf8Strings {
+    function checkCreateStringNonAscii() public {
+        string memory s = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9).createString(1, "s");
+        assert(uint8(bytes(s)[0]) < 0x80);
     }
 
-    function checkFailedFunction(uint256 x) public {
-        if (x == 7) flag = true;
-    }
-}
-
-contract SymbolicLegacyPrivateFailedBase {
-    bool private failed;
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyPrivateFailed is SymbolicLegacyPrivateFailedBase {
-    bool other;
-
-    function failed() public view returns (bool) {
-        return other;
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
+    function checkNonAscii(string memory s) public pure {
+        assert(uint8(bytes(s)[0]) < 0x80);
     }
 
-    function checkPrivateFailed(uint256 x) public {
-        if (x == 7) other = true;
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyUnderscoreFailed {
-    bool _failed;
-    bool other;
-
-    function failed() public view returns (bool) {
-        return other;
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [4] }
+    function checkWellFormed(string memory s) public pure {
+        bytes memory b = bytes(s);
+        // Invalid lead bytes, a lead without room for its continuation, a surrogate, and an
+        // overlong encoding.
+        assert(uint8(b[0]) != 0xc0 && uint8(b[0]) != 0xff);
+        assert(uint8(b[3]) < 0xc2 || uint8(b[3]) > 0xf4);
+        assert(uint8(b[0]) != 0xed || uint8(b[1]) < 0xa0);
+        assert(uint8(b[0]) != 0xe0 || uint8(b[1]) >= 0xa0);
     }
 
-    function checkUnderscoreFailed(uint256 x) public {
-        if (x == 7) other = true;
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyFallback {
-    uint256 flag;
-
-    function checkFallback(uint256 x) public {
-        if (x == 7) flag = 1;
-    }
-
-    fallback() external {
-        assembly {
-            mstore(0, sload(flag.slot))
-            return(0, 32)
-        }
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyAssertionsInvariant is Test {
-    uint256 public count;
-
-    function setUp() public {
-        targetContract(address(this));
-        targetSender(address(this));
-    }
-
-    function step() external {
-        count++;
-    }
-
-    /// forge-config: default.symbolic.invariant_depth = 1
-    /// forge-config: default.invariant.runs = 1
-    /// forge-config: default.invariant.depth = 1
-    function invariant_countBelowTwo() public view {
-        assertLt(count, 2);
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyRevertingFailed {
-    function failed() public pure returns (bool) {
-        revert();
-    }
-
-    function checkRevertingFailed(uint256 x) public pure {}
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyShortFailed {
-    function checkShortFailed(uint256 x) public pure {}
-
-    fallback() external {
-        assembly {
-            mstore(0, 1)
-            return(0, 31)
-        }
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacySetUpState {
-    bool ready;
-
-    function setUp() public {
-        ready = true;
-    }
-
-    function failed() public view returns (bool) {
-        return !ready;
-    }
-
-    function checkSetUpState(uint256 x) public pure {}
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyRolledBlock {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    function failed() public view returns (bool) {
-        return block.number < 10;
-    }
-
-    function checkRolledBlock(uint256 x) public {
-        vm.roll(10);
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-/// forge-config: default.allow_internal_expect_revert = true
-contract SymbolicLegacyExpectedRevert {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    bool ok;
-
-    function failed() public view returns (bool) {
-        return !ok;
-    }
-
-    function checkExpectedRevert(uint256 x) public {
-        vm.expectRevert();
-        ok = true;
-        revert();
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyAssertingFailed {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    function failed() public pure returns (bool) {
-        vm.assertTrue(false);
-        return true;
-    }
-
-    function checkAssertingFailed(uint256 x) public pure {}
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyReadState {
-    bool initialized;
-    uint256 sink;
-
-    function setUp() public {
-        initialized = true;
-    }
-
-    function failed() public view returns (bool) {
-        return !initialized;
-    }
-
-    function checkReadState(uint256 x) public {
-        sink = initialized ? 1 : 2;
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyRestoredState {
-    bool initialized;
-
-    function setUp() public {
-        initialized = true;
-    }
-
-    function failed() public view returns (bool) {
-        return !initialized;
-    }
-
-    function checkRestoredState(uint256 x) public {
-        initialized = false;
-        initialized = true;
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyPrank {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    function who() external view returns (address) {
-        return msg.sender;
-    }
-
-    function failed() public view returns (bool) {
-        return this.who() == address(this);
-    }
-
-    function checkPrank(uint256 x) public {
-        vm.startPrank(address(0xA11CE));
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyMockCall {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    function flag() external pure returns (bool) {
-        return true;
-    }
-
-    function failed() public view returns (bool) {
-        return this.flag();
-    }
-
-    function checkMockCall(uint256 x) public {
-        vm.mockCall(address(this), abi.encodeCall(this.flag, ()), abi.encode(false));
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyExpectCall {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    function ping() external pure {}
-
-    function failed() public view returns (bool) {
-        this.ping();
-        return true;
-    }
-
-    function checkExpectCall(uint256 x) public {
-        vm.expectCall(address(this), abi.encodeCall(this.ping, ()), 1);
-        this.ping();
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyRecordedLogs {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    function failed() public returns (bool) {
-        return vm.getRecordedLogs().length == 0;
-    }
-
-    function checkRecordedLogs(uint256 x) public {
-        vm.recordLogs();
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyAssumedLogs {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    event E();
-
-    function failed() public returns (bool) {
-        vm.assume(vm.getRecordedLogs().length == 0);
-        return true;
-    }
-
-    function checkAssumedLogs(uint256 x) public {
-        vm.recordLogs();
-        emit E();
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyAssumedCode {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    function setUp() public {
-        vm.etch(address(0xBEEF), hex"00");
-    }
-
-    function failed() public view returns (bool) {
-        vm.assume(address(0xBEEF).code.length == 0);
-        return true;
-    }
-
-    function checkAssumedCode(uint256 x) public pure {}
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyAccesses {
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-
-    address t;
-
-    function failed() public returns (bool) {
-        (bytes32[] memory reads,) = vm.accesses(t);
-        return reads.length == 0;
-    }
-
-    function checkAccesses(uint256 a) public {
-        vm.assume(a == uint160(address(this)));
-        vm.record();
-        t = address(uint160(a));
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacySetUpPrank is Test {
-    function setUp() public {
-        vm.startPrank(address(0xA11CE));
-    }
-
-    function checkSetUpPrank(uint256 x) public pure {
-        assertTrue(x == x);
-    }
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyCall {
-    function flag() external pure returns (bool) {
-        return false;
-    }
-
-    function failed() public view returns (bool) {
-        return this.flag();
-    }
-
-    function checkCall(uint256 x) public pure {}
-}
-
-/// forge-config: default.legacy_assertions = true
-contract SymbolicLegacyConsoleCall {
-    address constant CONSOLE = 0x000000000000000000636F6e736F6c652e6c6f67;
-
-    bool ready;
-
-    function failed() public returns (bool) {
-        if (!ready) return false;
-        (bool ok,) =
-            CONSOLE.call{value: address(this).balance + 1}(abi.encodeWithSignature("log()"));
-        return !ok;
-    }
-
-    function checkConsoleCall(uint256 x) public {
-        ready = true;
-    }
-}
-
-contract SymbolicNoLegacyAssertions {
-    bool public failed;
-
-    function checkFailedFlag(uint256 x) public {
-        if (x == 7) failed = true;
+    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
+    function checkAssertionMessage(string memory s) public pure {
+        require(uint8(bytes(s)[0]) >= 0x80);
+        if (uint8(bytes(s)[0]) >= 0xd0) revert(string.concat("assertion failed: ", s));
     }
 }
 "#,
     );
 
-    for (contract, passes, output) in [
-        (
-            "SymbolicLegacyFailedFlag",
-            false,
-            str![[r#"
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicUtf8Strings"]))
+        .failure()
+        .stdout_eq(str![[r#"
 ...
-[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailedFlag(uint256) ([METRICS])
+Ran 4 tests for test/SymbolicUtf8Strings.t.sol:SymbolicUtf8Strings
+[FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssertionMessage(string) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreateStringNonAscii() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNonAscii(string) ([METRICS])
+[PASS] checkWellFormed(string) ([METRICS])
 ...
-"#]],
-        ),
-        (
-            "SymbolicLegacyNoFailed",
-            true,
-            str![[r#"
-...
-[PASS] checkNoFailed(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyForgeStd",
-            true,
-            str![[r#"
-...
-[PASS] checkForgeStd(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyFailedFunction",
-            false,
-            str![[r#"
-...
-[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFailedFunction(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyPrivateFailed",
-            false,
-            str![[r#"
-...
-[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrivateFailed(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyUnderscoreFailed",
-            false,
-            str![[r#"
-...
-[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnderscoreFailed(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyFallback",
-            false,
-            str![[r#"
-...
-[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFallback(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyRevertingFailed",
-            true,
-            str![[r#"
-...
-[PASS] checkRevertingFailed(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyShortFailed",
-            true,
-            str![[r#"
-...
-[PASS] checkShortFailed(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacySetUpState",
-            false,
-            str![[r#"
-...
-[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetUpState(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyRolledBlock",
-            false,
-            str![[r#"
-...
-[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRolledBlock(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyExpectedRevert",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() after an expected test revert] checkExpectedRevert(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyAssertingFailed",
-            true,
-            str![[r#"
-...
-[PASS] checkAssertingFailed(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyReadState",
-            false,
-            str![[r#"
-...
-[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkReadState(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyRestoredState",
-            false,
-            str![[r#"
-...
-[FAIL; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRestoredState(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyPrank",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call] checkPrank(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyMockCall",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call] checkMockCall(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyExpectCall",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call] checkExpectCall(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyRecordedLogs",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkRecordedLogs(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyAssumedLogs",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkAssumedLogs(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyAssumedCode",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkAssumedCode(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyAccesses",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkAccesses(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacySetUpPrank",
-            true,
-            str![[r#"
-...
-[PASS] checkSetUpPrank(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyCall",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call] checkCall(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicLegacyConsoleCall",
-            false,
-            str![[r#"
-...
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() call] checkConsoleCall(uint256) ([METRICS])
-...
-"#]],
-        ),
-        (
-            "SymbolicNoLegacyAssertions",
-            true,
-            str![[r#"
-...
-[PASS] checkFailedFlag(uint256) ([METRICS])
-...
-"#]],
-        ),
-    ] {
-        let assert = assert_symbolic_witness(cmd.forge_fuse().args([
-            "test",
-            "--symbolic",
-            "--match-contract",
-            &format!("^{contract}$"),
-        ]));
-        let assert = if passes { assert.success() } else { assert.failure() };
-        assert.stdout_eq(output);
-    }
+"#]]);
+}
 
-    let output = cmd
-        .forge_fuse()
-        .args([
-            "test",
-            "--symbolic",
-            "--json",
-            "--match-contract",
-            "SymbolicLegacyAssertionsInvariant",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_countBelowTwo()");
+#[forgetest_init]
+fn symbolic_legacy_assertions_check_failed(prj: _, cmd: _) {
+    prj.update_config(|config| config.legacy_assertions = true);
+    prj.add_test(
+        "SymbolicLegacyAssertions.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+Vm constant cheats = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+contract FailedFlag {
+    address owner;
+    bool public failed;
+    function checkFailedFlag(uint256 x) public { if (x == 7) failed = true; }
+}
+
+/// forge-config: default.legacy_assertions = false
+contract NoLegacy {
+    bool public failed;
+    function checkNoLegacy(uint256 x) public { if (x == 7) failed = true; }
+}
+
+contract NoFailed {
+    uint256 public count;
+    function checkNoFailed(uint256 x) public { count = x; }
+}
+
+contract ForgeStd is Test {
+    function checkForgeStd(uint256 x) public pure { assertTrue(x == x); }
+}
+
+contract SetupPrank is Test {
+    function setUp() public { vm.startPrank(address(0xA11CE)); }
+    function checkSetupPrank(uint256 x) public pure { assertTrue(x == x); }
+}
+
+// The code answering failed() matters, not the names in the storage layout.
+contract FailedFunction {
+    bool flag;
+    function failed() public view returns (bool) { return flag; }
+    function checkFailedFunction(uint256 x) public { if (x == 7) flag = true; }
+}
+
+contract PrivateFailedBase { bool private failed; }
+
+contract PrivateFailed is PrivateFailedBase {
+    bool other;
+    function failed() public view returns (bool) { return other; }
+    function checkPrivateFailed(uint256 x) public { if (x == 7) other = true; }
+}
+
+contract UnderscoreFailed {
+    bool _failed;
+    bool other;
+    function failed() public view returns (bool) { return other; }
+    function checkUnderscoreFailed(uint256 x) public { if (x == 7) other = true; }
+}
+
+contract Fallback {
+    uint256 flag;
+    function checkFallback(uint256 x) public { if (x == 7) flag = 1; }
+    fallback() external { assembly { mstore(0, sload(flag.slot)) return(0, 32) } }
+}
+
+contract ShortFailed {
+    function checkShortFailed(uint256) public pure {}
+    fallback() external { assembly { mstore(0, 1) return(0, 31) } }
+}
+
+contract RevertingFailed {
+    function failed() public pure returns (bool) { revert(); }
+    function checkRevertingFailed(uint256) public pure {}
+}
+
+contract AssertingFailed {
+    function failed() public pure returns (bool) { cheats.assertTrue(false); return true; }
+    function checkAssertingFailed(uint256) public pure {}
+}
+
+contract CaughtAssertion {
+    function failed() public pure returns (bool) {
+        try cheats.assertTrue(false) { return false; } catch { return true; }
+    }
+    function checkCaughtAssertion(uint256) public pure {}
+}
+
+contract SetupState {
+    bool initialized;
+    uint256 sink;
+    function setUp() public { initialized = true; }
+    function failed() public view returns (bool) { return !initialized; }
+    function checkSetupState(uint256) public pure {}
+    function checkReadState(uint256) public { sink = initialized ? 1 : 2; }
+    function checkRestoredState(uint256) public { initialized = false; initialized = true; }
+}
+
+contract RolledBlock {
+    function failed() public view returns (bool) { return block.number < 10; }
+    function checkRolledBlock(uint256) public { cheats.roll(10); }
+}
+
+contract LocalBlockhash {
+    bool ready;
+    function setUp() public { cheats.roll(10); cheats.setBlockhash(5, bytes32(uint256(1))); }
+    function failed() public view returns (bool) { return ready && blockhash(5) != bytes32(uint256(1)); }
+    function checkLocalBlockhash(uint256) public { ready = true; }
+}
+
+/// forge-config: default.allow_internal_expect_revert = true
+contract ExpectedRevert {
+    bool ok;
+    function failed() public view returns (bool) { return !ok; }
+    function checkExpectedRevert(uint256) public { cheats.expectRevert(); ok = true; revert(); }
+}
+
+contract Prank {
+    function who() external view returns (address) { return msg.sender; }
+    function failed() public view returns (bool) { return this.who() == address(this); }
+    function checkPrank(uint256) public { cheats.startPrank(address(0xA11CE)); }
+}
+
+contract MockCall {
+    function flag() external pure returns (bool) { return true; }
+    function failed() public view returns (bool) { return this.flag(); }
+    function checkMockCall(uint256) public {
+        cheats.mockCall(address(this), abi.encodeCall(this.flag, ()), abi.encode(false));
+    }
+}
+
+contract ExpectCall {
+    function ping() external pure {}
+    function failed() public view returns (bool) { this.ping(); return true; }
+    function checkExpectCall(uint256) public {
+        cheats.expectCall(address(this), abi.encodeCall(this.ping, ()), 1);
+        this.ping();
+    }
+}
+
+contract RecordedLogs {
+    function failed() public returns (bool) { return cheats.getRecordedLogs().length == 0; }
+    function checkRecordedLogs(uint256) public { cheats.recordLogs(); }
+}
+
+contract AssumedLogs {
+    event E();
+    function failed() public returns (bool) {
+        cheats.assume(cheats.getRecordedLogs().length == 0);
+        return true;
+    }
+    function checkAssumedLogs(uint256) public { cheats.recordLogs(); emit E(); }
+}
+
+contract AssumedCode {
+    function setUp() public { cheats.etch(address(0xBEEF), hex"00"); }
+    function failed() public view returns (bool) {
+        cheats.assume(address(0xBEEF).code.length == 0);
+        return true;
+    }
+    function checkAssumedCode(uint256) public pure {}
+}
+
+contract Accesses {
+    address t;
+    function failed() public returns (bool) {
+        (bytes32[] memory reads,) = cheats.accesses(t);
+        return reads.length == 0;
+    }
+    function checkAccesses(uint256 a) public {
+        cheats.assume(a == uint160(address(this)));
+        cheats.record();
+        t = address(uint160(a));
+    }
+}
+
+contract Call {
+    function flag() external pure returns (bool) { return false; }
+    function failed() public view returns (bool) { return this.flag(); }
+    function checkCall(uint256) public pure {}
+}
+
+contract ConsoleCall {
+    bool ready;
+    function failed() public returns (bool) {
+        if (!ready) return false;
+        address consoleAddr = 0x000000000000000000636F6e736F6c652e6c6f67;
+        (bool ok,) = consoleAddr.call{value: address(this).balance + 1}(abi.encodeWithSignature("log()"));
+        return !ok;
+    }
+    function checkConsoleCall(uint256) public { ready = true; }
+}
+
+contract LegacyInvariant is Test {
+    uint256 public count;
+    function setUp() public { targetContract(address(this)); targetSender(address(this)); }
+    function step() external { count++; }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 1
+    function invariant_countBelowTwo() public view { assertLt(count, 2); }
+}
+"#,
+    );
+
+    let output = cmd.args(["test", "--symbolic", "--json"]).assert_failure();
+    let stdout = &output.get_output().stdout;
+    let check = |name: &str| json_test_result(stdout, &format!("check{name}(uint256)"));
+    for name in [
+        "NoLegacy",
+        "NoFailed",
+        "ForgeStd",
+        "SetupPrank",
+        "ShortFailed",
+        "RevertingFailed",
+        "AssertingFailed",
+    ] {
+        let result = check(name);
+        assert_eq!(result["symbolic"]["status"], "pass", "{name}: {result}");
+    }
+    for name in [
+        "FailedFlag",
+        "FailedFunction",
+        "PrivateFailed",
+        "UnderscoreFailed",
+        "Fallback",
+        "CaughtAssertion",
+        "SetupState",
+        "ReadState",
+        "RestoredState",
+        "RolledBlock",
+    ] {
+        let result = check(name);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{name}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{name}: {result}");
+    }
+    let incomplete = |name: &str, reason: &str| {
+        let result = check(name);
+        let symbolic = &result["symbolic"];
+        assert_eq!(symbolic["status"], "incomplete", "{name}: {result}");
+        assert_eq!(symbolic["incomplete"]["kind"], "stuck", "{name}");
+        assert_eq!(
+            symbolic["incomplete"]["reason"],
+            format!("unsupported symbolic execution feature: legacy_assertions failed() {reason}"),
+            "{name}"
+        );
+    };
+    incomplete("ExpectedRevert", "after an expected test revert");
+    for name in ["Prank", "MockCall", "ExpectCall", "Call", "ConsoleCall"] {
+        incomplete(name, "call");
+    }
+    for name in ["RecordedLogs", "AssumedLogs", "AssumedCode", "Accesses", "LocalBlockhash"] {
+        incomplete(name, "touches state Forge does not give it");
+    }
+    let result = json_test_result(stdout, "invariant_countBelowTwo()");
     assert_eq!(result["symbolic"]["status"], "incomplete");
 }
 
@@ -1267,61 +918,6 @@ contract SymbolicLegacyForkBlockhash {
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkBlobhash() (block: 1) ([METRICS])
 ...
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: legacy_assertions failed() touches state Forge does not give it] checkBlockhash() (block: 1) ([METRICS])
-...
-"#]]);
-}
-
-// String arguments cover every well-formed UTF-8 string, as Forge generates them, and no other.
-// `createString` returns arbitrary bytes.
-#[forgetest_init]
-fn symbolic_string_args_cover_utf8(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicUtf8Strings.t.sol",
-        r#"
-interface Svm {
-    function createString(uint256 len, string calldata name) external returns (string memory);
-}
-
-contract SymbolicUtf8Strings {
-    function checkCreateStringNonAscii() public {
-        string memory s = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9).createString(1, "s");
-        assert(uint8(bytes(s)[0]) < 0x80);
-    }
-
-    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
-    function checkNonAscii(string memory s) public pure {
-        assert(uint8(bytes(s)[0]) < 0x80);
-    }
-
-    /// forge-config: default.symbolic.dynamic_lengths = { s = [4] }
-    function checkWellFormed(string memory s) public pure {
-        bytes memory b = bytes(s);
-        // Invalid lead bytes, a lead without room for its continuation, a surrogate, and an
-        // overlong encoding.
-        assert(uint8(b[0]) != 0xc0 && uint8(b[0]) != 0xff);
-        assert(uint8(b[3]) < 0xc2 || uint8(b[3]) > 0xf4);
-        assert(uint8(b[0]) != 0xed || uint8(b[1]) < 0xa0);
-        assert(uint8(b[0]) != 0xe0 || uint8(b[1]) >= 0xa0);
-    }
-
-    /// forge-config: default.symbolic.dynamic_lengths = { s = [2] }
-    function checkAssertionMessage(string memory s) public pure {
-        require(uint8(bytes(s)[0]) >= 0x80);
-        if (uint8(bytes(s)[0]) >= 0xd0) revert(string.concat("assertion failed: ", s));
-    }
-}
-"#,
-    );
-
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicUtf8Strings"]))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Ran 4 tests for test/SymbolicUtf8Strings.t.sol:SymbolicUtf8Strings
-[FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssertionMessage(string) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreateStringNonAscii() ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNonAscii(string) ([METRICS])
-[PASS] checkWellFormed(string) ([METRICS])
 ...
 "#]]);
 }
