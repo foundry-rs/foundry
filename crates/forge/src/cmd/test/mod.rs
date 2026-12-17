@@ -39,7 +39,7 @@ use foundry_cli::{
     utils::{self, FoundryPathExt, LoadConfig, parse_uint},
 };
 use foundry_common::{
-    ContractsByArtifact, EmptyTestFilter, TestFilter, TestFunctionExt, TestFunctionKind,
+    ContractsByArtifact, EmptyTestFilter, TestFilter, TestFunctionKind,
     compile::{ProjectCompiler, compile_abi_project_cached},
     external_compiler::is_external_artifact,
     fs,
@@ -3658,7 +3658,11 @@ fn rerun_filter_matches<'a>(
     let predicate_failures =
         test_result.invariant_failures.iter().filter_map(|failure| failure.predicate_name());
     let has_predicate_failures = predicate_failures.clone().next().is_some();
-    let fallback = test_name.is_any_test().then(|| test_name.split('(').next()).flatten();
+    // Only selected tests have results, so `check*` and `prove*` names are symbolic tests.
+    let fallback = TestFunctionKind::classify(test_name, false, true)
+        .is_any_test()
+        .then(|| test_name.split('(').next())
+        .flatten();
     predicate_failures
         .chain(fallback.into_iter().filter(move |_| !has_predicate_failures))
         .map(str::to_owned)
