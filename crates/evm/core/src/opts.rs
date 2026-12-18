@@ -813,14 +813,20 @@ impl EvmOpts {
         let cached_anvil = self.fork_endpoint.as_ref().is_some_and(|identity| {
             identity.endpoint == fork_url && identity.reported_hardfork.is_some()
         });
-        let node_info = node_info_probe.request(provider).await?;
-        let execution_chain_id = if cached_anvil && let Some(node_info) = &node_info {
-            node_info.environment.chain_id
+        let chain_id = async {
+            provider.get_chain_id().await.wrap_err("failed to retrieve chain ID from fork endpoint")
+        };
+        let (node_info, execution_chain_id) = if cached_anvil {
+            let node_info = node_info_probe.request(provider).await?;
+            let chain_id = match &node_info {
+                Some(node_info) => node_info.environment.chain_id,
+                None => chain_id.await?,
+            };
+            (node_info, chain_id)
         } else {
-            provider
-                .get_chain_id()
-                .await
-                .wrap_err("failed to retrieve chain ID from fork endpoint")?
+            // Neither answer depends on the other, so both requests share one round trip.
+            let (node_info, chain_id) = tokio::join!(node_info_probe.request(provider), chain_id);
+            (node_info?, chain_id?)
         };
         Self::resolve_fork_endpoint_identity(
             provider,

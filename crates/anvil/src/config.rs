@@ -1905,9 +1905,9 @@ impl NodeConfig {
         provider: &RetryProvider,
         fallback_execution_chain_id: u64,
         source_chain_id_override: Option<u64>,
-        node_info_probe: &mut AnvilNodeInfoProbe,
+        node_info: Option<(NodeInfo, Option<BlobParams>)>,
     ) -> Result<ForkEndpointIdentity> {
-        let Some((node_info, blob_params)) = node_info_probe.request(provider).await? else {
+        let Some((node_info, blob_params)) = node_info else {
             let source_chain_id = source_chain_id_override.unwrap_or(fallback_execution_chain_id);
             let explicit_fallback = self.has_explicit_network_selection().then_some(self.networks);
             let network_profile = NetworkConfigs::from_rpc_identity_profile_with_fallback(
@@ -2006,11 +2006,15 @@ impl NodeConfig {
             // `fork_chain_id` avoids depending on `eth_chainId`, but an online Anvil endpoint can
             // still expose authoritative family, hardfork, and instance metadata. Probe it so
             // mirror validation and reset staging cannot mistake this node for its own upstream.
-            self.fork_endpoint_identity(provider, chain_id, Some(chain_id), node_info_probe).await
+            let node_info = node_info_probe.request(provider).await?;
+            self.fork_endpoint_identity(provider, chain_id, Some(chain_id), node_info).await
         } else {
+            // Neither answer depends on the other, so both requests share one round trip.
+            let (execution_chain_id, node_info) =
+                tokio::join!(provider.get_chain_id(), node_info_probe.request(provider));
             let execution_chain_id =
-                provider.get_chain_id().await.wrap_err("failed to fetch network chain ID")?;
-            self.fork_endpoint_identity(provider, execution_chain_id, None, node_info_probe).await
+                execution_chain_id.wrap_err("failed to fetch network chain ID")?;
+            self.fork_endpoint_identity(provider, execution_chain_id, None, node_info?).await
         }?;
         ensure_fork_network_supported(identity.source_chain_id)?;
         Ok(identity)
@@ -2128,16 +2132,19 @@ impl NodeConfig {
                     None,
                 )
             };
-            let block = provider
-                .get_block(BlockId::number(block_number))
-                .await
-                .wrap_err("failed to get fork block")?;
-            let gas_price = if let Some(gas_price) = fork_overrides.gas_price {
-                gas_price
-            } else {
-                provider.get_gas_price().await.unwrap_or(INITIAL_GAS_PRICE)
+            let gas_price = async {
+                match fork_overrides.gas_price {
+                    Some(gas_price) => gas_price,
+                    None => provider.get_gas_price().await.unwrap_or(INITIAL_GAS_PRICE),
+                }
             };
-            let tempo_epoch_length = self.fork_tempo_epoch_length(provider, before).await?;
+            let (block, gas_price, tempo_epoch_length) = tokio::join!(
+                provider.get_block(BlockId::number(block_number)),
+                gas_price,
+                self.fork_tempo_epoch_length(provider, before),
+            );
+            let block = block.wrap_err("failed to get fork block")?;
+            let tempo_epoch_length = tempo_epoch_length?;
             let after =
                 self.resolved_fork_endpoint_identity(provider, &mut node_info_probe).await?;
             if before == after {
