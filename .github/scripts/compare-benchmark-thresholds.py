@@ -91,7 +91,8 @@ def compare(base, candidate, rules):
 
         baseline = mean_of(base[key], key)
         nightly = mean_of(candidate[key], key)
-        delta = (nightly - baseline) / baseline * 100
+        # Round away float error so a 0.100s to 0.102s move counts as exactly 2%.
+        delta = round((nightly - baseline) / baseline * 100, 9)
         rule = rules.get(key)
         if rule is None:
             verdict = "⚪ Uncalibrated"
