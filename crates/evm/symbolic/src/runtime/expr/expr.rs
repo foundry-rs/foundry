@@ -1490,21 +1490,11 @@ impl SymExpr {
                     return None;
                 }
                 let index = 31 - shift / 8;
-                let source = byte.extracted_unshifted_byte_source(index)?;
+                let source = byte.extracted_byte_source(index)?;
                 Some((source, index))
             }
-            _ => self.extracted_unshifted_byte_source(31).map(|source| (source, 31)),
+            _ => self.extracted_byte_source(31).map(|source| (source, 31)),
         }
-    }
-
-    fn extracted_unshifted_byte_source(&self, index: usize) -> Option<Self> {
-        let expr = self.strip_low_byte_mask();
-        if index == 31 {
-            return Some(expr.clone());
-        }
-        let SymExprKind::BinOp(SymBinOp::Shr, source, shift) = expr.kind() else { return None };
-        let shift = shift.as_const()?;
-        (shift == U256::from((31 - index) * 8)).then(|| source.clone())
     }
 
     fn rebuild_from_shifted_word_fragments(terms: &[&Self]) -> Option<Self> {
