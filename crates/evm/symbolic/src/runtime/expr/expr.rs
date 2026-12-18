@@ -2740,7 +2740,7 @@ pub(crate) fn create2_address_word(
         // Concrete bytes padded up to a symbolic size's bound are not the bytes hashed.
         Ok(initcode) if size.is_none() => {
             let word = concrete_initcode_create2_address_word(cx, &deployer, salt, &initcode);
-            let address = state.world.symbolic_address_slot(word.clone());
+            let address = state.world.create2_symbolic_address_slot(word.clone());
             Ok((word, address))
         }
         Ok(_) | Err(SymbolicError::Unsupported("symbolic CREATE2 initcode")) => {
@@ -2761,7 +2761,7 @@ pub(crate) fn create2_address_word(
                 let init_code_hash = keccak_word(cx, initcode_bytes);
                 create2_hash_address_word(cx, &deployer, salt, &init_code_hash)
             };
-            let address = state.world.symbolic_address_slot(word.clone());
+            let address = state.world.create2_symbolic_address_slot(word.clone());
             Ok((word, address))
         }
         Err(err) => Err(err),
