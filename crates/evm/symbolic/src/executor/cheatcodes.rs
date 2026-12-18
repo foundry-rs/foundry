@@ -3282,16 +3282,6 @@ impl SymbolicExecutor {
             | assertEq_11Call::SELECTOR
             | assertEq_12Call::SELECTOR
             | assertEq_13Call::SELECTOR
-            | assertEq_14Call::SELECTOR
-            | assertEq_15Call::SELECTOR
-            | assertEq_16Call::SELECTOR
-            | assertEq_17Call::SELECTOR
-            | assertEq_18Call::SELECTOR
-            | assertEq_19Call::SELECTOR
-            | assertEq_20Call::SELECTOR
-            | assertEq_21Call::SELECTOR
-            | assertEq_22Call::SELECTOR
-            | assertEq_23Call::SELECTOR
             | assertEq_24Call::SELECTOR
             | assertEq_25Call::SELECTOR
             | assertEq_26Call::SELECTOR
@@ -3300,16 +3290,6 @@ impl SymbolicExecutor {
             | assertNotEq_11Call::SELECTOR
             | assertNotEq_12Call::SELECTOR
             | assertNotEq_13Call::SELECTOR
-            | assertNotEq_14Call::SELECTOR
-            | assertNotEq_15Call::SELECTOR
-            | assertNotEq_16Call::SELECTOR
-            | assertNotEq_17Call::SELECTOR
-            | assertNotEq_18Call::SELECTOR
-            | assertNotEq_19Call::SELECTOR
-            | assertNotEq_20Call::SELECTOR
-            | assertNotEq_21Call::SELECTOR
-            | assertNotEq_22Call::SELECTOR
-            | assertNotEq_23Call::SELECTOR
             | assertNotEq_24Call::SELECTOR
             | assertNotEq_25Call::SELECTOR
             | assertNotEq_26Call::SELECTOR
