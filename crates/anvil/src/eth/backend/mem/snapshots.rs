@@ -289,7 +289,7 @@ where
         // Only collect the last 256 block hashes since that's all BLOCKHASH can access.
         let block_hashes: Vec<_> = {
             let storage = self.blockchain.storage.read();
-            let min_block = common_block.header.number().saturating_sub(256);
+            let min_block = common_block.header.number().saturating_sub(BLOCK_HASH_HISTORY);
             storage
                 .hashes
                 .iter()
@@ -555,7 +555,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
         if let Some(block) = block_env.as_mut() {
             // Keep NUMBER aligned with the canonical local head chosen above. Arbitrum state dumps
             // can intentionally keep BlockEnv.number distinct from the best L2 block number.
-            if !is_arbitrum(self.protocol_chain_id())
+            if !arbitrum::is_arbitrum_chain(self.protocol_chain_id())
                 && let Some((number, _)) = selected_head
             {
                 block.number = U256::from(number);
@@ -642,7 +642,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
         // computed by `load_blocks` above. Only collect the last 256 blocks since that's all
         // BLOCKHASH can access.
         let block_hashes = {
-            let min_block = storage.best_number.saturating_sub(256);
+            let min_block = storage.best_number.saturating_sub(BLOCK_HASH_HISTORY);
             storage
                 .hashes
                 .iter()

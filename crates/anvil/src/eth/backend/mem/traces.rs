@@ -793,7 +793,7 @@ where
         };
 
         let mut headers = Vec::new();
-        for ancestor in (number.saturating_sub(BLOCKHASH_HISTORY)..number).rev() {
+        for ancestor in (number.saturating_sub(BLOCK_HASH_HISTORY)..number).rev() {
             let Some(header) =
                 self.with_block(ancestor, |block| alloy_rlp::encode(&block.header).into())
             else {

@@ -341,23 +341,29 @@ impl ContractOutputSelection {
     }
 }
 
-impl Serialize for ContractOutputSelection {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_str(self)
-    }
+macro_rules! impl_selection_serde {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl Serialize for $ty {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(self)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                crate::serde_helpers::display_from_str::deserialize(deserializer)
+            }
+        }
+    )+};
 }
 
-impl<'de> Deserialize<'de> for ContractOutputSelection {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        crate::serde_helpers::display_from_str::deserialize(deserializer)
-    }
-}
+impl_selection_serde!(
+    ContractOutputSelection,
+    EvmOutputSelection,
+    BytecodeOutputSelection,
+    DeployedBytecodeOutputSelection,
+    EwasmOutputSelection,
+);
 
 impl fmt::Display for ContractOutputSelection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -437,24 +443,6 @@ impl From<DeployedBytecodeOutputSelection> for EvmOutputSelection {
     }
 }
 
-impl Serialize for EvmOutputSelection {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for EvmOutputSelection {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        crate::serde_helpers::display_from_str::deserialize(deserializer)
-    }
-}
-
 impl fmt::Display for EvmOutputSelection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -504,24 +492,6 @@ pub enum BytecodeOutputSelection {
     GeneratedSources,
 }
 
-impl Serialize for BytecodeOutputSelection {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for BytecodeOutputSelection {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        crate::serde_helpers::display_from_str::deserialize(deserializer)
-    }
-}
-
 impl fmt::Display for BytecodeOutputSelection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -564,24 +534,6 @@ pub enum DeployedBytecodeOutputSelection {
     LinkReferences,
     GeneratedSources,
     ImmutableReferences,
-}
-
-impl Serialize for DeployedBytecodeOutputSelection {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for DeployedBytecodeOutputSelection {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        crate::serde_helpers::display_from_str::deserialize(deserializer)
-    }
 }
 
 impl fmt::Display for DeployedBytecodeOutputSelection {
@@ -627,24 +579,6 @@ pub enum EwasmOutputSelection {
     All,
     Wast,
     Wasm,
-}
-
-impl Serialize for EwasmOutputSelection {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for EwasmOutputSelection {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        crate::serde_helpers::display_from_str::deserialize(deserializer)
-    }
 }
 
 impl fmt::Display for EwasmOutputSelection {

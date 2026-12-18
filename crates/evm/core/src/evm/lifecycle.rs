@@ -570,6 +570,11 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         self.snapshots.get(id).is_some()
     }
 
+    /// Returns the id the next snapshot gets.
+    pub const fn next_snapshot_id(&self) -> U256 {
+        self.snapshots.peek_next_id()
+    }
+
     /// Creates an EVM over the active context without copying its accepted state.
     ///
     /// A context that never ran is initialized first (network genesis, sentinels). Pass the EVM to

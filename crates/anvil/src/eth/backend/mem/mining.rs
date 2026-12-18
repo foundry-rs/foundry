@@ -37,7 +37,7 @@ where
         replay: ForkTransactionReplay,
     ) -> Result<()> {
         let source_chain_id = self.protocol_chain_id();
-        let arbitrum_block_numbers = is_arbitrum(source_chain_id).then(|| {
+        let arbitrum_block_numbers = arbitrum::is_arbitrum_chain(source_chain_id).then(|| {
             (
                 replay.source_block.header().number(),
                 arbitrum_replay_block_number(&replay.source_block),

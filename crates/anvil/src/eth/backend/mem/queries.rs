@@ -261,7 +261,7 @@ impl<N: Network> Backend<N> {
         let mut block = WithOtherFields { inner: block, other };
 
         // If Arbitrum, apply chain specifics to converted block.
-        if is_arbitrum(self.protocol_chain_id()) {
+        if arbitrum::is_arbitrum_chain(self.protocol_chain_id()) {
             // Set `l1BlockNumber` field.
             block.other.insert(
                 "l1BlockNumber".to_string(),

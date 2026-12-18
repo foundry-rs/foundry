@@ -11,7 +11,7 @@ use crate::{
         backend::{
             cheats::{CheatsManager, NextBlockOverrides},
             db::{
-                AccountState, BLOCKHASH_HISTORY, BlockChanges, BlockchainDb, Cache, CacheDB,
+                AccountState, BLOCK_HASH_HISTORY, BlockChanges, BlockchainDb, Cache, CacheDB,
                 DatabaseRef, Db, DbAccount, EvmDb, ForkReplayedBlock, MaybeFullDatabase,
                 RevertStateSnapshotAction, SerializableState, StateDb, apply_block_overrides,
                 apply_state_overrides,
@@ -913,8 +913,6 @@ pub(crate) use base::eip8130_max_fee_charge;
 
 // Gas per transaction not creating a contract.
 pub const MIN_TRANSACTION_GAS: u128 = 21000;
-// Gas per transaction creating a contract.
-pub const MIN_CREATE_GAS: u128 = 53000;
 /// Standalone Base L1 base fee, in wei.
 #[cfg(feature = "base")]
 const DEFAULT_BASE_L1_BASE_FEE: u64 = 1_000_000_000;
@@ -1788,7 +1786,7 @@ impl<N: Network> Backend<N> {
             // its Orbit chains, Polygon PoS, and Sonic.
             eip4788: {
                 let chain_id = self.protocol_chain_id_at(evm_env);
-                !(is_arbitrum(chain_id)
+                !(arbitrum::is_arbitrum_chain(chain_id)
                     || matches!(
                         NamedChain::try_from(chain_id),
                         Ok(NamedChain::Scroll
@@ -3698,13 +3696,6 @@ fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) ->
             })
             .collect(),
     }
-}
-
-pub fn is_arbitrum(chain_id: u64) -> bool {
-    if let Ok(chain) = NamedChain::try_from(chain_id) {
-        return chain.is_arbitrum();
-    }
-    false
 }
 
 fn simulate_rpc_error(code: i64, message: impl Into<String>) -> BlockchainError {

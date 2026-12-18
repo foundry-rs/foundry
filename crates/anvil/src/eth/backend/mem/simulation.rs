@@ -358,7 +358,7 @@ impl Backend<FoundryNetwork> {
             // A post-merge block has zero difficulty, so, as in geth, an override of it is
             // rejected before any block is executed.
             if is_merge
-                && !is_arbitrum(self.protocol_chain_id())
+                && !arbitrum::is_arbitrum_chain(self.protocol_chain_id())
                 && let Some(number) = block_state_calls.iter().find_map(|block| {
                     let overrides = block.block_overrides.as_ref()?;
                     overrides.difficulty.and(overrides.number)
@@ -396,7 +396,7 @@ impl Backend<FoundryNetwork> {
                 }
                 block_env.basefee = if validation { next_base_fee } else { 0 };
                 block_env.prevrandao = Some(B256::ZERO);
-                if is_merge && !is_arbitrum(self.protocol_chain_id()) {
+                if is_merge && !arbitrum::is_arbitrum_chain(self.protocol_chain_id()) {
                     block_env.difficulty = U256::ZERO;
                 }
                 let mut call_res = Vec::with_capacity(calls.len());
@@ -1028,7 +1028,7 @@ impl Backend<FoundryNetwork> {
                 }
 
                 let mut block = AnyRpcBlock::new(WithOtherFields { inner: block, other });
-                if is_arbitrum(self.protocol_chain_id()) {
+                if arbitrum::is_arbitrum_chain(self.protocol_chain_id()) {
                     block
                         .other
                         .insert("l1BlockNumber".to_string(), serde_json::json!(block_env.number));
