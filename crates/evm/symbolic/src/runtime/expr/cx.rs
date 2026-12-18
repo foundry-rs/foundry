@@ -131,6 +131,12 @@ impl SymCx {
         self.concrete_keccak_preimages.get(&hash).cloned()
     }
 
+    pub(in crate::runtime) const fn concrete_keccak_preimages(
+        &self,
+    ) -> &BTreeMap<U256, Arc<[SymExpr]>> {
+        &self.concrete_keccak_preimages
+    }
+
     /// Returns a recorded concrete hash whose low 160 bits are `address`.
     pub(in crate::runtime) fn concrete_keccak_with_address(&self, address: U256) -> Option<U256> {
         self.concrete_keccak_addresses.get(&address).copied()
