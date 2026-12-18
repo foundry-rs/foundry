@@ -4579,14 +4579,21 @@ impl EthApi<FoundryNetwork> {
             // unwind blocks this call already mined, and so an interval's time increase stays
             // paired with the block it was applied for.
             let _mining_guard = this.backend.lock_mining_owned().await;
+            let time = this.backend.time();
             // mine all the blocks
-            for _ in 0..blocks.saturating_to::<u64>() {
-                // If we have an interval, jump forwards in time to the "next" timestamp
-                let pending_increase =
-                    interval.map(|interval| this.backend.time().apply_time_increase(interval));
+            for index in 0..blocks.saturating_to::<u64>() {
+                // With an interval, the first block jumps forwards in time by it and later blocks
+                // follow their parent plus it, so time spent mining cannot widen a gap.
+                let pending_increase = interval.map(|interval| {
+                    if interval > 0 && index > 0 {
+                        time.apply_logical_time_increase(interval)
+                    } else {
+                        time.apply_time_increase(interval)
+                    }
+                });
                 if let Err(error) = this.mine_one_locked(pin_timestamp).await {
                     if let Some(pending) = pending_increase {
-                        this.backend.time().revert_time_increase(pending);
+                        time.revert_time_increase(pending);
                     }
                     return Err(error);
                 }
