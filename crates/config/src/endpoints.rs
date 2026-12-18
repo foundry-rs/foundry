@@ -1,6 +1,7 @@
 //! Support for multiple RPC-endpoints
 
 use crate::resolve::{RE_PLACEHOLDER, UnresolvedEnvVarError, interpolate};
+use itertools::Itertools;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 use std::{
     collections::BTreeMap,
@@ -41,6 +42,11 @@ impl RpcEndpoints {
         ResolvedRpcEndpoints {
             endpoints: self.endpoints.into_iter().map(|(name, e)| (name, e.resolve())).collect(),
         }
+    }
+
+    /// Returns the resolved entry whose primary URL resolves to `url`, if every such entry agrees.
+    pub fn resolve_by_url(&self, url: &str) -> Option<ResolvedRpcEndpoint> {
+        self.clone().resolved().resolve_by_url(url)
     }
 }
 
@@ -475,6 +481,28 @@ impl ResolvedRpcEndpoint {
         endpoint_err || extra_err || auth_err
     }
 
+    /// Returns `headers` with the entry's `auth` as their `Authorization` header, or `None` if the
+    /// entry sets no `auth`.
+    pub fn headers_with_auth(
+        &self,
+        headers: &[String],
+    ) -> Result<Option<Vec<String>>, UnresolvedEnvVarError> {
+        let Some(auth) = self.auth.clone().transpose()? else { return Ok(None) };
+        let is_authorization = |header: &&String| {
+            header
+                .split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
+        };
+        Ok(Some(
+            headers
+                .iter()
+                .filter(|header| !is_authorization(header))
+                .cloned()
+                .chain([format!("Authorization: {auth}")])
+                .collect(),
+        ))
+    }
+
     // Attempts to resolve unresolved environment variables into a new instance
     pub fn try_resolve(mut self) -> Self {
         if !self.is_unresolved() {
@@ -505,6 +533,19 @@ impl ResolvedRpcEndpoints {
     /// Returns true if there's an endpoint that couldn't be resolved
     pub fn has_unresolved(&self) -> bool {
         self.endpoints.values().any(|e| e.is_unresolved())
+    }
+
+    /// Returns the entry whose primary URL resolves to `url`, if every such entry agrees.
+    ///
+    /// Unresolved entries are resolved again, so an environment variable set since they were
+    /// resolved matches too.
+    pub fn resolve_by_url(&self, url: &str) -> Option<ResolvedRpcEndpoint> {
+        self.endpoints
+            .values()
+            .map(|endpoint| endpoint.clone().try_resolve())
+            .filter(|endpoint| endpoint.endpoint.as_ref().is_ok_and(|resolved| resolved == url))
+            .all_equal_value()
+            .ok()
     }
 }
 

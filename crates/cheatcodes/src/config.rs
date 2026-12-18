@@ -9,7 +9,6 @@ use foundry_config::{
 };
 use foundry_evm_core::opts::EvmOpts;
 use foundry_evm_traces::identifier::ExternalIdentifierConfig;
-use itertools::Itertools;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -221,13 +220,7 @@ impl CheatsConfig {
         }
         if let Some(endpoint) = self.rpc_endpoints.get(url_or_alias) {
             Ok(endpoint.clone().try_resolve())
-        } else if let Ok(endpoint) = self
-            .rpc_endpoints
-            .values()
-            .map(|endpoint| endpoint.clone().try_resolve())
-            .filter(|endpoint| endpoint.endpoint.as_ref().is_ok_and(|url| url == url_or_alias))
-            .all_equal_value()
-        {
+        } else if let Some(endpoint) = self.rpc_endpoints.resolve_by_url(url_or_alias) {
             // A URL that entries resolve to, such as one `vm.rpcUrl` returns, keeps their settings
             // when they agree. Entries are resolved again, as `vm.rpcUrl` does, so an env var set
             // during the run matches too.

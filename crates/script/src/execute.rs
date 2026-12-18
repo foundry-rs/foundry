@@ -21,7 +21,7 @@ use foundry_common::{
     provider::ProviderBuilder,
 };
 use foundry_compilers::multi::MultiCompilerLanguage;
-use foundry_config::{Chain, NamedChain};
+use foundry_config::{Chain, Config, NamedChain};
 use foundry_debugger::DebuggerBuilder;
 use foundry_evm::{
     core::evm::FoundryEvmNetwork,
@@ -285,11 +285,14 @@ impl RpcData {
     }
 
     /// Checks if all RPCs support EIP-3855. Prints a warning if not.
-    async fn check_shanghai_support(&mut self) -> Result<()> {
+    pub(crate) async fn check_shanghai_support(&mut self, config: &Config) -> Result<()> {
         let chain_ids =
             self.total_rpcs.iter().filter(|rpc| !self.chain_ids.contains_key(*rpc)).map(
                 |rpc| async move {
-                    let provider = ProviderBuilder::<AnyNetwork>::new(rpc).build().ok()?;
+                    let provider = ProviderBuilder::<AnyNetwork>::from_config_with_url(config, rpc)
+                        .ok()?
+                        .build()
+                        .ok()?;
                     Some((rpc.clone(), provider.get_chain_id().await.ok()?))
                 },
             );
@@ -371,7 +374,7 @@ impl<FEN: FoundryEvmNetwork> ExecutedState<FEN> {
             }
         }
         if !silent {
-            rpc_data.check_shanghai_support().await?;
+            rpc_data.check_shanghai_support(&self.script_config.config).await?;
         }
 
         let decoder = self.build_trace_decoder(&rpc_data).await?;

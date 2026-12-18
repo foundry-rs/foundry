@@ -6116,6 +6116,7 @@ dependencies = [
  "alloy-signer",
  "alloy-signer-local",
  "anvil",
+ "axum",
  "clap",
  "dialoguer",
  "evm2",

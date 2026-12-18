@@ -48,13 +48,7 @@ impl CurlTransport {
         let mut cmd = String::from("curl -X POST");
         cmd.push_str(" -H 'Content-Type: application/json'");
 
-        if let Some(jwt_secret) = &self.jwt {
-            append_jwt_auth(&mut cmd, jwt_secret)?;
-        }
-
-        for h in &self.headers {
-            cmd.push_str(&format!(" -H '{}'", shell_escape(h)));
-        }
+        append_headers(&mut cmd, &self.headers, self.jwt.as_deref())?;
 
         cmd.push_str(&format!(" --data-raw '{escaped_payload}'"));
         cmd.push_str(&format!(" '{}'", shell_escape(self.url.as_str())));
@@ -133,11 +127,30 @@ fn build_jwt(jwt_secret: &str) -> eyre::Result<String> {
     Ok(token)
 }
 
-/// Appends a JWT Authorization header to a curl command.
-fn append_jwt_auth(cmd: &mut String, jwt_secret: &str) -> eyre::Result<()> {
-    let jwt = build_jwt(jwt_secret).wrap_err("Invalid --jwt-secret provided")?;
+/// Appends the JWT and the custom headers to a curl command.
+///
+/// A custom `Authorization` header replaces the JWT, as it does in an actual HTTP request, whereas
+/// curl would send both.
+fn append_headers(
+    cmd: &mut String,
+    headers: &[String],
+    jwt_secret: Option<&str>,
+) -> eyre::Result<()> {
+    let has_authorization = headers.iter().any(|header| {
+        header
+            .split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
+    });
+    if let Some(jwt_secret) = jwt_secret
+        && !has_authorization
+    {
+        let jwt = build_jwt(jwt_secret).wrap_err("Invalid --jwt-secret provided")?;
+        cmd.push_str(&format!(" -H 'Authorization: Bearer {}'", shell_escape(jwt.as_str())));
+    }
 
-    cmd.push_str(&format!(" -H 'Authorization: Bearer {}'", shell_escape(jwt.as_str())));
+    for header in headers {
+        cmd.push_str(&format!(" -H '{}'", shell_escape(header)));
+    }
 
     Ok(())
 }
@@ -165,15 +178,7 @@ pub fn generate_curl_command(
     let mut cmd = String::from("curl -X POST");
     cmd.push_str(" -H 'Content-Type: application/json'");
 
-    if let Some(secret) = jwt_secret {
-        append_jwt_auth(&mut cmd, secret)?;
-    }
-
-    if let Some(hdrs) = headers {
-        for h in hdrs {
-            cmd.push_str(&format!(" -H '{}'", shell_escape(h)));
-        }
-    }
+    append_headers(&mut cmd, headers.unwrap_or_default(), jwt_secret)?;
 
     cmd.push_str(&format!(" --data-raw '{escaped_payload}'"));
     cmd.push_str(&format!(" '{}'", shell_escape(url)));

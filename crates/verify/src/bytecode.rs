@@ -158,9 +158,6 @@ impl VerifyBytecodeArgs {
     async fn resolve_evm_opts(config: &Config) -> Result<EvmOpts> {
         let (_, mut evm_opts) = load_fork_config_and_evm_opts(config)?;
         evm_opts.networks = config.networks;
-        if evm_opts.fork_url.is_none() {
-            evm_opts.fork_url = Some(config.get_rpc_url_or_localhost_http()?.into_owned());
-        }
         evm_opts.infer_network_from_fork().await?;
         Ok(evm_opts)
     }
@@ -1056,6 +1053,7 @@ mod tests {
     use foundry_evm_networks::NetworkConfigs;
     use foundry_test_utils::rpc::{
         spawn_rpc_proxy_canned_method, spawn_rpc_proxy_method_not_found_before,
+        spawn_rpc_proxy_requiring_header,
     };
     use std::sync::atomic::Ordering;
 
@@ -1261,6 +1259,32 @@ mod tests {
             .unwrap();
             assert_eq!(chain_requests.load(Ordering::Relaxed), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn fork_resolution_uses_rpc_endpoint_auth() {
+        let (endpoint, _) = spawn_rpc_proxy_canned_method(
+            String::new(),
+            "eth_chainId",
+            serde_json::json!("0x7a69"),
+        )
+        .await;
+        let endpoint =
+            spawn_rpc_proxy_method_not_found_before(endpoint, "anvil_nodeInfo", usize::MAX).await;
+        let endpoint =
+            spawn_rpc_proxy_requiring_header(endpoint, "authorization", "Bearer endpoint").await;
+        let config = Config {
+            eth_rpc_url: Some("gateway".to_string()),
+            eth_rpc_headers: Some(vec!["Authorization: Bearer global".to_string()]),
+            rpc_endpoints: serde_json::from_value(serde_json::json!({
+                "gateway": { "endpoint": endpoint, "auth": "Bearer endpoint" },
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+
+        let opts = VerifyBytecodeArgs::resolve_evm_opts(&config).await.unwrap();
+        assert_eq!(opts.fork_endpoint.unwrap().source_chain_id, 31337);
     }
 
     #[test]

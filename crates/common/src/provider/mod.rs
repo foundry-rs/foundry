@@ -273,11 +273,15 @@ impl<N: Network> ProviderBuilder<N> {
             builder = builder.timeout(Duration::from_secs(rpc_timeout));
         }
 
-        if let Some(rpc_headers) = config.eth_rpc_headers.clone() {
-            builder = builder.headers(rpc_headers);
+        // Matches how a cheatcode fork of the same `rpc_endpoints` entry connects, so a script
+        // broadcasts with the credentials it simulated with.
+        if let Some(endpoint) = config.rpc_endpoints.resolve_by_url(url) {
+            builder = builder
+                .maybe_max_retry(endpoint.config.retries)
+                .maybe_initial_backoff(endpoint.config.retry_backoff);
         }
 
-        Ok(builder)
+        Ok(builder.maybe_headers(config.get_rpc_headers(url)))
     }
 
     /// Enables a request timeout.
@@ -741,6 +745,9 @@ fn resolve_path(path: &Path) -> Result<PathBuf, ()> {
 mod tests {
     use alloy_json_rpc::{ErrorPayload, Id, Request};
     use alloy_transport::TransportErrorKind;
+    use axum::{Json, Router, routing::post};
+    use reqwest::header::{AUTHORIZATION, HeaderMap};
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -880,6 +887,57 @@ mod tests {
         assert_eq!(builder.url.unwrap().as_str(), "http://sequence.example/");
         assert_eq!(builder.timeout, Duration::from_secs(7));
         assert_eq!(builder.chain, NamedChain::Mainnet);
+    }
+
+    #[tokio::test]
+    async fn from_config_with_url_applies_rpc_endpoint_settings() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/",
+            post(|headers: HeaderMap, Json(request): Json<Value>| async move {
+                let header =
+                    |name| headers.get(name).map(|value| value.to_str().unwrap().to_owned());
+                let result = (header(AUTHORIZATION.as_str()), header("x-global"));
+                Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let config = Config {
+            eth_rpc_headers: Some(vec![
+                "Authorization: Bearer global".to_string(),
+                "x-global: kept".to_string(),
+            ]),
+            rpc_endpoints: serde_json::from_value(json!({
+                "private": {
+                    "endpoint": url,
+                    "auth": "Bearer endpoint",
+                    "retries": 2,
+                    "retry_backoff": 5,
+                },
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+
+        let builder = ProviderBuilder::<AnyNetwork>::from_config_with_url(&config, &url).unwrap();
+        assert_eq!((builder.max_retry, builder.initial_backoff), (2, 5));
+        let headers: (Option<String>, Option<String>) =
+            builder.build().unwrap().raw_request("headers".into(), ()).await.unwrap();
+        assert_eq!(headers, (Some("Bearer endpoint".to_string()), Some("kept".to_string())));
+
+        // Without the trailing slash the URL belongs to no entry.
+        let headers: (Option<String>, Option<String>) =
+            ProviderBuilder::<AnyNetwork>::from_config_with_url(&config, url.trim_end_matches('/'))
+                .unwrap()
+                .build()
+                .unwrap()
+                .raw_request("headers".into(), ())
+                .await
+                .unwrap();
+        assert_eq!(headers, (Some("Bearer global".to_string()), Some("kept".to_string())));
+
+        server.abort();
     }
 
     #[test]

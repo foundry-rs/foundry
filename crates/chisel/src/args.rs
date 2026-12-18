@@ -69,6 +69,13 @@ pub async fn run_command(args: Chisel) -> Result<()> {
 
     evm_opts.networks =
         infer_network_from_chain_id(evm_opts.networks, config.chain.map(|chain| chain.id()))?;
+    // Like `!fork`, send the `rpc_endpoints` entry's `auth`. The entry's other settings stay off
+    // the options that `!fork` and cheatcode forks start from.
+    if let Some(fork_url) = &evm_opts.fork_url
+        && let Some(endpoint) = config.rpc_endpoints.resolve_by_url(fork_url)
+    {
+        evm_opts.apply_rpc_endpoint_auth(&endpoint);
+    }
     evm_opts.infer_network_from_fork().await?;
     evm_opts.pin_fork_block().await?;
     config.networks = evm_opts.networks;

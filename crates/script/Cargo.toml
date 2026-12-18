@@ -64,6 +64,7 @@ tempo-primitives.workspace = true
 anvil.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 alloy-signer-local.workspace = true
+axum.workspace = true
 
 [features]
 default = ["optimism"]

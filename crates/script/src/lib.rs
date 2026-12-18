@@ -44,7 +44,7 @@ use foundry_common::{
 };
 use foundry_compilers::{ArtifactId, artifacts::output_selection::ContractOutputSelection};
 use foundry_config::{
-    Config, Eip1559FeeEstimatePreset, FoundryHardfork, figment,
+    Config, Eip1559FeeEstimatePreset, FoundryHardfork, RpcEndpoint, RpcEndpointUrl, figment,
     figment::{
         Metadata, Profile, Provider,
         value::{Dict, Map},
@@ -395,6 +395,13 @@ impl ScriptArgs {
             }
             // If Tempo tx options or a session are set, select the Tempo network.
             evm_opts.networks = NetworkConfigs::with_tempo();
+        }
+        // The `--rpc-url` fork sends its `rpc_endpoints` entry's `auth`, as a broadcast to it does.
+        // Its other settings stay off the options that cheatcode and multichain forks start from.
+        if let Some(fork_url) = &evm_opts.fork_url
+            && let Some(endpoint) = config.rpc_endpoints.resolve_by_url(fork_url)
+        {
+            evm_opts.apply_rpc_endpoint_auth(&endpoint);
         }
         // Discover endpoint source identity and exact hardfork even when execution network is
         // explicit. Without an explicit selection this also infers the execution network.
@@ -1327,8 +1334,22 @@ impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
     }
 
     async fn select_rpc(&mut self, fork_url: String) -> Result<()> {
-        self.evm_opts.set_fork_url(fork_url);
+        self.set_fork_url(fork_url);
         self.select_backend().await
+    }
+
+    /// Selects `fork_url` with the settings of its `rpc_endpoints` entry, as a fork cheatcode
+    /// does.
+    ///
+    /// Callers select an RPC on a clone of the script's configuration, so one entry's settings do
+    /// not carry over to another RPC. A URL without an entry drops the `--rpc-url` entry's `auth`.
+    fn set_fork_url(&mut self, fork_url: String) {
+        let endpoint =
+            self.config.rpc_endpoints.resolve_by_url(&fork_url).unwrap_or_else(|| {
+                RpcEndpoint::new(RpcEndpointUrl::Url(fork_url.clone())).resolve()
+            });
+        self.evm_opts.apply_rpc_endpoint(&endpoint);
+        self.evm_opts.set_fork_url(fork_url);
     }
 
     async fn select_backend(&mut self) -> Result<()> {
@@ -1368,7 +1389,7 @@ impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
     ///
     /// Trace decoders only need the source chain and hardfork, so they do not open a fork cache.
     async fn resolve_rpc_execution_spec(&mut self, fork_url: String) -> Result<()> {
-        self.evm_opts.set_fork_url(fork_url);
+        self.set_fork_url(fork_url);
         if !self.prepare_requested_source().await? {
             self.resolve_execution_env().await?;
             return Ok(());
@@ -1645,6 +1666,7 @@ fn contains_json_null(value: &serde_json::Value, ty: &DynSolType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execute::RpcData;
     use alloy_chains::NamedChain;
     use alloy_network::Ethereum;
     use alloy_primitives::address;
@@ -1652,6 +1674,7 @@ mod tests {
     use alloy_rpc_types::TransactionRequest;
     use alloy_signer::SignerSync as _;
     use anvil::{NodeConfig, spawn};
+    use axum::{Router, http::StatusCode, response::IntoResponse, routing::post};
     use foundry_cli::opts::TEMPO_SESSION_ID_ENV;
     use foundry_common::tempo::{
         GeneratedSessionKey, SessionAuthorizationRequest, SessionEntry, TEMPO_HOME_ENV,
@@ -1661,6 +1684,7 @@ mod tests {
     use foundry_evm::traces::{
         CallKind, CallTrace, CallTraceArena, CallTraceNode, SparsedTraceArena, TraceKind,
     };
+    use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap};
     use semver::Version;
     use std::{fs, num::NonZeroU64, sync::LazyLock};
     use tempfile::tempdir;
@@ -2030,6 +2054,93 @@ mod tests {
             |evm_opts| evm_opts.rpc_jwt = Some(SECOND_JWT.to_string()),
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_rpc_forks_use_rpc_endpoint_auth() {
+        let (_api, handle) = spawn(NodeConfig::test()).await;
+        let upstream = handle.http_endpoint();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let router = Router::new().route(
+            "/",
+            post(move |headers: HeaderMap, body: String| {
+                let upstream = upstream.clone();
+                async move {
+                    if headers.get(AUTHORIZATION).is_none_or(|auth| auth != "Bearer token") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let response = reqwest::Client::builder()
+                        .no_proxy()
+                        .build()
+                        .unwrap()
+                        .post(upstream)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .send()
+                        .await
+                        .unwrap();
+                    ([(CONTENT_TYPE, "application/json")], response.text().await.unwrap())
+                        .into_response()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let config = Config {
+            rpc_endpoints: serde_json::from_value(serde_json::json!({
+                "private": { "endpoint": url, "auth": "Bearer token" },
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        // `--rpc-url` reaches the entry's endpoint before the script runs.
+        let (main_config, main_opts) = ScriptArgs::default()
+            .resolved_evm_opts(
+                config.clone(),
+                EvmOpts { fork_url: Some(url.clone()), ..Default::default() },
+            )
+            .await
+            .unwrap();
+        let main = ScriptConfig::<EthEvmNetwork>::new(
+            main_config,
+            main_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        // Another RPC without an entry does not receive the entry's `auth`.
+        let mut other = main.clone();
+        other.select_rpc(handle.http_endpoint()).await.unwrap();
+        assert_eq!(other.evm_opts.fork_headers, None);
+        let config = ScriptConfig::<EthEvmNetwork>::new(
+            config,
+            EvmOpts::default(),
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // On-chain simulation forks each RPC, and `--skip-simulation` still resolves its spec.
+        config.clone().select_rpc(url.clone()).await.unwrap();
+        config.clone().resolve_rpc_execution_spec(url.clone()).await.unwrap();
+
+        // The chain ID that transactions are bundled with comes from the same backend.
+        let mut rpc_data = RpcData {
+            total_rpcs: std::iter::once(url.clone()).collect(),
+            missing_rpc: false,
+            chain_ids: Default::default(),
+            hardforks: Default::default(),
+        };
+        rpc_data.check_shanghai_support(&main.config).await.unwrap();
+        assert_eq!(rpc_data.chain_ids.get(&url), Some(&31337));
+
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread")]

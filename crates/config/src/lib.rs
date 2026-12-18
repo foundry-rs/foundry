@@ -775,10 +775,10 @@ pub struct Config {
     /// Extra HTTP headers sent with every RPC request, each written as `name:value`.
     ///
     /// Each entry is split at its first `:`, and the name and value are trimmed; an entry without
-    /// a `:` or with an invalid header name is an error. The headers also apply to forks, except a
-    /// cheatcode fork whose `rpc_endpoints` entry sets `auth`, which sends only its
-    /// `Authorization` header. The `cast` flag `--rpc-headers` (or the `ETH_RPC_HEADERS`
-    /// environment variable, with comma-separated entries) overrides it.
+    /// a `:` or with an invalid header name is an error. The headers also apply to forks. Where an
+    /// `rpc_endpoints` entry's `auth` applies, it replaces their `Authorization` header. The
+    /// `cast` flag `--rpc-headers` (or the `ETH_RPC_HEADERS` environment variable, with
+    /// comma-separated entries) overrides it.
     ///
     /// ```toml
     /// [profile.default]
@@ -1463,13 +1463,18 @@ pub struct Config {
     /// - `endpoints`: an array of URLs, instead of `endpoint`. `anvil --fork-url <alias>`
     ///   load-balances across all of them with failover; other users take the first.
     /// - `auth`: a value sent as the `Authorization` header, such as `"Bearer <token>"`, to forks
-    ///   created by cheatcodes and to `chisel` forks.
+    ///   created by cheatcodes, to `chisel` forks, to `cast` and `forge verify-bytecode` requests,
+    ///   and when `forge script` forks, simulates on, or broadcasts to the entry's endpoint, in
+    ///   place of any `Authorization` header from `eth_rpc_headers` or `eth_rpc_jwt`.
     /// - `retries`: number of retries for forks created by cheatcodes, overriding
-    ///   `--fork-retries`.
+    ///   `--fork-retries`, and for the `cast`, `forge script` and `forge verify-bytecode` requests
+    ///   that `auth` applies to.
     /// - `retry_backoff`: initial retry backoff in milliseconds for forks created by cheatcodes,
-    ///   overriding `--fork-retry-backoff`.
+    ///   overriding `--fork-retry-backoff`, and for the `cast`, `forge script` and `forge
+    ///   verify-bytecode` requests that `auth` applies to.
     /// - `compute_units_per_second`: assumed compute units per second for forks created by
-    ///   cheatcodes, used only when the run sets none.
+    ///   cheatcodes, `cast`, `forge script` and `forge verify-bytecode`, used only when the run
+    ///   sets none.
     ///
     /// Exactly one of `endpoint` and `endpoints` is required. URLs and `auth` may contain `${VAR}`
     /// placeholders, which are resolved from the environment when the endpoint is used, so an
@@ -3356,6 +3361,22 @@ impl Config {
     /// ```
     pub fn get_rpc_jwt_secret(&self) -> Result<Option<Cow<'_, str>>, UnresolvedEnvVarError> {
         Ok(self.eth_rpc_jwt.as_ref().map(|jwt| Cow::Borrowed(jwt.as_str())))
+    }
+
+    /// Returns the headers for requests to `url`: `eth_rpc_headers`, with the `auth` of the
+    /// `rpc_endpoints` entry that `url` belongs to as their `Authorization` header.
+    ///
+    /// An `auth` with an unresolved environment variable is ignored.
+    pub fn get_rpc_headers(&self, url: &str) -> Option<Vec<String>> {
+        self.rpc_endpoints
+            .resolve_by_url(url)
+            .and_then(|endpoint| {
+                endpoint
+                    .headers_with_auth(self.eth_rpc_headers.as_deref().unwrap_or_default())
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| self.eth_rpc_headers.clone())
     }
 
     /// Returns the configured rpc url
