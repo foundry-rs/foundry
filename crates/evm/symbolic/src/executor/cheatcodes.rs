@@ -3727,12 +3727,7 @@ impl SymbolicExecutor {
                     "symbolic svm.createCalldata address",
                 )?;
                 let code = state.world.extcode(&mut self.cx, executor, address)?;
-                let code = code.concrete_range(
-                    &mut self.cx,
-                    0,
-                    code.len(),
-                    "symbolic svm.createCalldata code",
-                )?;
+                let code = code.concrete_bytes(&mut self.cx, "symbolic svm.createCalldata code")?;
                 known_contracts
                     .find_by_deployed_code_exact(&code)
                     .map(|(_, contract)| &contract.abi)
