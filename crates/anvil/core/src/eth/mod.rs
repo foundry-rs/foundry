@@ -31,6 +31,7 @@ use foundry_common::serde_helpers::{
 pub mod block;
 pub mod subscription;
 pub mod transaction;
+pub mod validity;
 pub mod wallet;
 
 pub mod serde_helpers;
@@ -245,6 +246,11 @@ pub enum EthRequest {
 
     #[serde(rename = "eth_sendRawTransactionConditional")]
     EthSendRawTransactionConditional(Bytes, TransactionConditional),
+
+    /// Submits a raw transaction that is only included where its validity predicates hold.
+    #[cfg(feature = "base")]
+    #[serde(rename = "base_sendRawTransactionValidity")]
+    BaseSendRawTransactionValidity(Bytes, validity::SendRawTransactionValidityOptions),
 
     /// Signs a raw Tempo transaction as the node's fee payer (sponsor) without broadcasting it.
     #[serde(rename = "eth_signRawTransaction", with = "sequence")]

@@ -10,7 +10,7 @@ use alloy_primitives::{
     map::{HashMap, HashSet},
 };
 use alloy_rlp::Encodable;
-use anvil_core::eth::transaction::PendingTransaction;
+use anvil_core::eth::{transaction::PendingTransaction, validity::ValidityPredicate};
 use parking_lot::RwLock;
 use std::{
     cmp::{Ordering, Reverse},
@@ -105,6 +105,8 @@ pub struct PoolTransaction<T> {
     pub priority: TransactionPriority,
     /// Whether this transaction is being replayed from chain history.
     pub is_replay: bool,
+    /// Predicates that must all hold where the transaction is included.
+    pub validity: Vec<ValidityPredicate>,
 }
 
 // == impl PoolTransaction ==
@@ -117,6 +119,7 @@ impl<T> PoolTransaction<T> {
             provides: vec![],
             priority: TransactionPriority { max_fee_per_gas: 0, max_priority_fee_per_gas: None },
             is_replay: false,
+            validity: vec![],
         }
     }
 
@@ -174,6 +177,7 @@ where
             provides: vec![],
             priority: TransactionPriority::default(),
             is_replay: false,
+            validity: vec![],
         })
     }
 }
