@@ -103,10 +103,8 @@ impl Compiler for SolcCompiler {
                     outputs.push(solc.compile(&part)?);
                     parts.push(part);
                 }
-                // solc reports some errors only for some output selections: in an import cycle
-                // it rejects a derived contract whose base is defined in a file that the part
-                // does not select (error 2449). The whole input is the source of truth for
-                // errors, so compile it once when any part fails.
+                // The whole input is the source of truth for errors, so compile it once when
+                // any part fails.
                 if outputs.iter().any(|output| output.errors.iter().any(|error| error.is_error())) {
                     trace!("a part reported errors, compiling the whole input");
                     solc.compile(&input.input)?
@@ -187,18 +185,18 @@ fn unlisted_part(
         .0
         .get("*")
         .filter(|all| all.values().any(|outputs| !outputs.is_empty()))?;
-    let selection = output
+    let mut selection = output
         .sources
         .keys()
         .map(|path| path.display().to_string())
-        .filter(|file| {
-            !parts.iter().any(|part| part.settings.output_selection.0.contains_key(file))
-        })
+        .filter(|file| !parts.iter().any(|part| selects_outputs(part, file)))
         .map(|file| (file, all.clone()))
         .collect::<BTreeMap<_, _>>();
     if selection.is_empty() {
         return None;
     }
+    // Request every source, as the whole input does, see `OutputSelection::split`.
+    selection.insert("*".to_string(), [("-".to_string(), vec![])].into());
     let mut part = input.clone();
     part.settings.output_selection = OutputSelection(selection);
     Some(part)
@@ -208,7 +206,8 @@ fn unlisted_part(
 ///
 /// Every part reports the same sources and the same analysis diagnostics again, so each source
 /// is kept once and repeated errors are dropped. Contracts come only from the part that selects
-/// their file, because old solc versions also report empty contracts for the other files.
+/// outputs for their file, because old solc versions also report empty contracts for the other
+/// files.
 fn merge_parts(
     parts: &[SolcInput],
     outputs: Vec<foundry_compilers_artifacts::CompilerOutput>,
@@ -220,15 +219,23 @@ fn merge_parts(
         for (path, source) in output.sources {
             merged.sources.entry(path).or_insert(source);
         }
-        let selection = &part.settings.output_selection.0;
         merged.contracts.extend(
             output
                 .contracts
                 .into_iter()
-                .filter(|(path, _)| selection.contains_key(&path.display().to_string())),
+                .filter(|(path, _)| selects_outputs(part, &path.display().to_string())),
         );
     }
     merged
+}
+
+/// Returns whether the part of a split input selects outputs for the file.
+fn selects_outputs(part: &SolcInput, file: &str) -> bool {
+    part.settings
+        .output_selection
+        .0
+        .get(file)
+        .is_some_and(|selection| selection.values().any(|outputs| !outputs.is_empty()))
 }
 
 fn compiler_output(
