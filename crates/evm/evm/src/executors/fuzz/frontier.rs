@@ -4,7 +4,7 @@ use alloy_primitives::{
     Address, I256, U256,
     map::{Entry, HashMap},
 };
-use evm2::interpreter::op as opcode;
+use evm2::interpreter::{op as opcode, opcode::OpCode};
 use foundry_common::fs;
 use foundry_evm_fuzz::{BasicTxDetails, FuzzRunMetadata};
 use serde::{Serialize, Serializer};
@@ -383,7 +383,7 @@ impl FuzzBranchFrontier {
                 address: cmp.address,
                 pc: cmp.pc,
                 opcode: cmp.opcode,
-                opcode_name: opcode_name(cmp.opcode),
+                opcode_name: OpCode::new_or_unknown(cmp.opcode).as_str(),
             },
             operands: FuzzBranchFrontierOperands {
                 lhs: cmp.op1,
@@ -479,40 +479,18 @@ pub(in crate::executors) fn comparison_result(cmp: &CmpOperands) -> Option<bool>
 fn operand_delta(cmp: &CmpOperands) -> U256 {
     match cmp.opcode {
         opcode::SLT | opcode::SGT => signed_operand_delta(cmp.op1, cmp.op2),
-        _ => unsigned_operand_delta(cmp.op1, cmp.op2),
+        _ => cmp.op1.abs_diff(cmp.op2),
     }
-}
-
-fn unsigned_operand_delta(left: U256, right: U256) -> U256 {
-    if left >= right { left - right } else { right - left }
 }
 
 fn signed_operand_delta(left: U256, right: U256) -> U256 {
-    let (left_negative, left_magnitude) = signed_magnitude(left);
-    let (right_negative, right_magnitude) = signed_magnitude(right);
+    let (left_sign, left_magnitude) = I256::from_raw(left).into_sign_and_abs();
+    let (right_sign, right_magnitude) = I256::from_raw(right).into_sign_and_abs();
 
-    if left_negative == right_negative {
-        unsigned_operand_delta(left_magnitude, right_magnitude)
+    if left_sign == right_sign {
+        left_magnitude.abs_diff(right_magnitude)
     } else {
         left_magnitude + right_magnitude
-    }
-}
-
-fn signed_magnitude(value: U256) -> (bool, U256) {
-    let negative = I256::from_raw(value) < I256::ZERO;
-    let magnitude = if negative { U256::ZERO.wrapping_sub(value) } else { value };
-    (negative, magnitude)
-}
-
-const fn opcode_name(op: u8) -> &'static str {
-    match op {
-        opcode::EQ => "EQ",
-        opcode::LT => "LT",
-        opcode::GT => "GT",
-        opcode::SLT => "SLT",
-        opcode::SGT => "SGT",
-        opcode::ISZERO => "ISZERO",
-        _ => "UNKNOWN",
     }
 }
 
