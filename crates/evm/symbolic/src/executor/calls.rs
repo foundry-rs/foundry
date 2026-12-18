@@ -702,6 +702,7 @@ impl SymbolicExecutor {
         let assumed_revert = status == CallStatus::Revert && assumption.is_some();
         if status == CallStatus::Revert {
             state.first_reverted_callee.get_or_insert(reverter);
+            state.reverter.get_or_insert(reverter);
         }
         if let Some(assumption) = &assumption
             && assumed_revert
@@ -1748,6 +1749,7 @@ impl SymbolicExecutor {
                 (!matches!(outcome.status, CallStatus::Success)).then_some(outcome.state.address);
             if matches!(outcome.status, CallStatus::Revert) {
                 outcome.state.first_reverted_callee.get_or_insert(outcome.state.address);
+                outcome.state.reverter.get_or_insert(outcome.state.address);
             }
             match self.join_call_outcome(
                 executor,

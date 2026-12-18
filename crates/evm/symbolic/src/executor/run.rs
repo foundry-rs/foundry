@@ -1187,7 +1187,7 @@ fn fuzz_reverter_ignored(input: &SymbolicRunInput<'_>, state: &PathState) -> boo
         should_ignore_revert(
             fail_on_revert,
             input.target,
-            Some(state.first_reverted_callee.unwrap_or(input.target)),
+            Some(state.reverter.unwrap_or(input.target)),
             input.executor.extra_cheatcode_addresses,
         )
     })

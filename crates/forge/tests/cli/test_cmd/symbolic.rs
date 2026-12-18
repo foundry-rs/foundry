@@ -6293,6 +6293,7 @@ fn symbolic_import_fuzz_corpus_fails_on_revert(prj: _, cmd: _) {
         "SymbolicFuzzCorpusReverts.t.sol",
         r#"
 import "forge-std/Test.sol";
+import {VmSafe} from "forge-std/Vm.sol";
 
 contract Reverter {
     function f(uint256 a) external pure {
@@ -6300,11 +6301,33 @@ contract Reverter {
     }
 }
 
+contract Counter {
+    uint256 public number;
+
+    function set(uint256 v) external {
+        number = v;
+    }
+}
+
 contract SymbolicFuzzCorpusReverts is Test {
     Reverter reverter;
+    Counter counter;
 
     function setUp() public {
         reverter = new Reverter();
+        counter = new Counter();
+    }
+
+    function onStore(address, bytes32, bytes32, bytes32 newValue) external pure {
+        require(uint256(newValue) != 42);
+    }
+
+    function onStoreHalt(address, bytes32, bytes32, bytes32 newValue) external pure {
+        if (uint256(newValue) == 42) {
+            assembly {
+                invalid()
+            }
+        }
     }
 
     function testFuzz_require(uint256 a) public pure {
@@ -6339,6 +6362,26 @@ contract SymbolicFuzzCorpusReverts is Test {
         try reverter.f(a) {} catch {}
         assertTrue(a != 9);
     }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_storageHookRevert(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStore.selector);
+        counter.set(a);
+    }
+
+    // Forge names the reverting frame, not a halting callback, so the revert is ignored.
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_storageHookHalt(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStoreHalt.selector);
+        counter.set(a);
+    }
+
+    // The hooked contract, not the callback, is the `vm.assumeNoRevert` reverter.
+    function testFuzz_storageHookAssumedRevert(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStore.selector);
+        vm.assumeNoRevert(VmSafe.PotentialRevert({reverter: address(counter), partialMatch: true, revertData: ""}));
+        counter.set(a);
+    }
 }
 "#,
     );
@@ -6368,6 +6411,10 @@ contract SymbolicFuzzCorpusReverts is Test {
     assert_eq!(status("checkRequire(uint256)"), "pass");
     assert_eq!(status("testFuzz_externalRevert(uint256)"), "pass");
     assert_eq!(status("testFuzz_caughtExternalRevert(uint256)"), "pass");
+    assert_eq!(status("testFuzz_storageHookRevert(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_storageHookRevert(uint256)"), "42");
+    assert_eq!(status("testFuzz_storageHookHalt(uint256)"), "pass");
+    assert_eq!(status("testFuzz_storageHookAssumedRevert(uint256)"), "pass");
 }
 
 #[forgetest_init]

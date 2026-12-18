@@ -322,6 +322,10 @@ pub(crate) struct PathState {
     /// Account of the first call that reverted in or below this frame since it was entered,
     /// which Forge reports as the `vm.assumeNoRevert` reverter.
     pub(crate) first_reverted_callee: Option<Address>,
+    /// Account of the first call that reverted anywhere in the run, also in a storage hook
+    /// callback, which Forge's inspector stack reports as the reverter for
+    /// `fuzz.fail_on_revert`.
+    pub(crate) reverter: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
     /// Whether the test frame ended in a revert that a `vm.expectRevert` settled, whose writes
@@ -422,6 +426,7 @@ impl PathState {
             outer_expected_revert: false,
             first_failed_callee: None,
             first_reverted_callee: None,
+            reverter: None,
             assertion_failed: false,
             test_revert_expected: false,
             state_snapshot_failure: false,
@@ -911,6 +916,7 @@ impl PathState {
 
     /// Takes the cheatcode state of `other`, which survives reverts and exceptional halts.
     fn take_inspector_state(&mut self, other: &mut Self) {
+        self.reverter = other.reverter;
         self.access_record = other.access_record.take();
         self.block = other.block.clone();
         self.gas_price = other.gas_price.clone();

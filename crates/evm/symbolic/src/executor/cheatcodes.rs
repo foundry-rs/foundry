@@ -520,6 +520,7 @@ impl SymbolicExecutor {
         if state.is_static {
             state.first_failed_callee.get_or_insert(CHEATCODE_ADDRESS);
             state.first_reverted_callee.get_or_insert(CHEATCODE_ADDRESS);
+            state.reverter.get_or_insert(CHEATCODE_ADDRESS);
             state.return_data = SymReturnData::empty(&mut self.cx);
             return Ok(StepOutcome::Revert);
         }
@@ -764,6 +765,7 @@ impl SymbolicExecutor {
                         // `vm.assumeNoRevert` unless a call reverted earlier, also for an
                         // assumption this frame set.
                         parent.first_reverted_callee.get_or_insert(CHEATCODE_ADDRESS);
+                        parent.reverter.get_or_insert(CHEATCODE_ADDRESS);
                         if let Some(assumption) = &mut parent.assume_no_revert_next_call {
                             assumption.reverted_by.get_or_insert(CHEATCODE_ADDRESS);
                         }
