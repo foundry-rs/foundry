@@ -4273,40 +4273,26 @@ mod tests {
         cheats
     }
 
-    fn create_inputs() -> MessageFor<EthEvmNetwork> {
-        MessageFor::<EthEvmNetwork> {
+    #[test]
+    fn create2_factory_requires_flag_and_matching_broadcast_depth() {
+        let input = MessageFor::<EthEvmNetwork> {
             kind: MessageKind::Create,
             gas_limit: 100_000,
             ..Default::default()
+        };
+        for (flag, broadcast_depth, expected) in [
+            (false, Some(1), false),
+            (true, None, false),
+            (true, Some(2), false),
+            (true, Some(1), true),
+        ] {
+            let broadcast = broadcast_depth.map(|depth| Broadcast { depth, ..Default::default() });
+            assert_eq!(
+                cheats(flag, broadcast).should_use_create2_factory(1, &input),
+                expected,
+                "flag={flag}, broadcast_depth={broadcast_depth:?}",
+            );
         }
-    }
-
-    fn broadcast_at(depth: usize) -> Broadcast {
-        Broadcast { depth, ..Default::default() }
-    }
-
-    #[test]
-    fn flag_off_with_broadcast_returns_false() {
-        let mut cheats = cheats(false, Some(broadcast_at(1)));
-        assert!(!cheats.should_use_create2_factory(1, &create_inputs()));
-    }
-
-    #[test]
-    fn flag_on_without_broadcast_returns_false() {
-        let mut cheats = cheats(true, None);
-        assert!(!cheats.should_use_create2_factory(1, &create_inputs()));
-    }
-
-    #[test]
-    fn flag_on_with_broadcast_depth_mismatch_returns_false() {
-        let mut cheats = cheats(true, Some(broadcast_at(2)));
-        assert!(!cheats.should_use_create2_factory(1, &create_inputs()));
-    }
-
-    #[test]
-    fn flag_on_with_broadcast_depth_match_returns_true() {
-        let mut cheats = cheats(true, Some(broadcast_at(1)));
-        assert!(cheats.should_use_create2_factory(1, &create_inputs()));
     }
 
     #[test]

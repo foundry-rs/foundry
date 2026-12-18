@@ -3064,275 +3064,6 @@ mod tests {
                 .to_vec(),
                 Some(vec!["0x6e73".to_string(), "0x6d7367".to_string(), "\"<pk>\"".to_string()]),
             ),
-            (
-                // cast calldata "createFork(string)" "https://eth-mainnet.g.alchemy.com/v2/api_key"
-                "createFork(string)",
-                hex!(
-                    "
-                    31ba3498
-                    0000000000000000000000000000000000000000000000000000000000000020
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                    "
-                )
-                .to_vec(),
-                Some(vec!["\"<rpc url>\"".to_string()]),
-            ),
-            (
-                // cast calldata "createFork(string)" "wss://eth-mainnet.g.alchemy.com/v2/api_key"
-                "createFork(string)",
-                hex!(
-                    "
-                    31ba3498
-                    0000000000000000000000000000000000000000000000000000000000000020
-                    000000000000000000000000000000000000000000000000000000000000002a
-                    7773733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f6d2f
-                    76322f6170695f6b657900000000000000000000000000000000000000000000
-                    "
-                )
-                .to_vec(),
-                Some(vec!["\"<rpc url>\"".to_string()]),
-            ),
-            (
-                // cast calldata "createFork(string)" "mainnet"
-                "createFork(string)",
-                hex!(
-                    "
-                    31ba3498
-                    0000000000000000000000000000000000000000000000000000000000000020
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                    "
-                )
-                .to_vec(),
-                Some(vec!["\"mainnet\"".to_string()]),
-            ),
-            (
-                // cast calldata "createFork(string,uint256)" "https://eth-mainnet.g.alchemy.com/v2/api_key" 1
-                "createFork(string,uint256)",
-                hex!(
-                    "
-                    6ba3ba2b
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    0000000000000000000000000000000000000000000000000000000000000001
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec!["\"<rpc url>\"".to_string(), "1".to_string()]),
-            ),
-            (
-                // cast calldata "createFork(string,uint256)" "mainnet" 1
-                "createFork(string,uint256)",
-                hex!(
-                    "
-                    6ba3ba2b
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    0000000000000000000000000000000000000000000000000000000000000001
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec!["\"mainnet\"".to_string(), "1".to_string()]),
-            ),
-            (
-                // cast calldata "createFork(string,bytes32)" "https://eth-mainnet.g.alchemy.com/v2/api_key" 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                "createFork(string,bytes32)",
-                hex!(
-                    "
-                    7ca29682
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"<rpc url>\"".to_string(),
-                    "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                        .to_string(),
-                ]),
-            ),
-            (
-                // cast calldata "createFork(string,bytes32)" "mainnet"
-                // 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                "createFork(string,bytes32)",
-                hex!(
-                    "
-                    7ca29682
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"mainnet\"".to_string(),
-                    "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                        .to_string(),
-                ]),
-            ),
-            (
-                // cast calldata "createSelectFork(string)" "https://eth-mainnet.g.alchemy.com/v2/api_key"
-                "createSelectFork(string)",
-                hex!(
-                    "
-                    98680034
-                    0000000000000000000000000000000000000000000000000000000000000020
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                    "
-                )
-                .to_vec(),
-                Some(vec!["\"<rpc url>\"".to_string()]),
-            ),
-            (
-                // cast calldata "createSelectFork(string)" "mainnet"
-                "createSelectFork(string)",
-                hex!(
-                    "
-                    98680034
-                    0000000000000000000000000000000000000000000000000000000000000020
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                    "
-                )
-                .to_vec(),
-                Some(vec!["\"mainnet\"".to_string()]),
-            ),
-            (
-                // cast calldata "createSelectFork(string,uint256)" "https://eth-mainnet.g.alchemy.com/v2/api_key" 1
-                "createSelectFork(string,uint256)",
-                hex!(
-                    "
-                    71ee464d
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    0000000000000000000000000000000000000000000000000000000000000001
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec!["\"<rpc url>\"".to_string(), "1".to_string()]),
-            ),
-            (
-                // cast calldata "createSelectFork(string,uint256)" "mainnet" 1
-                "createSelectFork(string,uint256)",
-                hex!(
-                    "
-                    71ee464d
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    0000000000000000000000000000000000000000000000000000000000000001
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec!["\"mainnet\"".to_string(), "1".to_string()]),
-            ),
-            (
-                // cast calldata "createSelectFork(string,bytes32)" "https://eth-mainnet.g.alchemy.com/v2/api_key" 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                "createSelectFork(string,bytes32)",
-                hex!(
-                    "
-                    84d52b7a
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"<rpc url>\"".to_string(),
-                    "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                        .to_string(),
-                ]),
-            ),
-            (
-                // cast calldata "createSelectFork(string,bytes32)" "mainnet"
-                // 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                "createSelectFork(string,bytes32)",
-                hex!(
-                    "
-                    84d52b7a
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"mainnet\"".to_string(),
-                    "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                        .to_string(),
-                ]),
-            ),
-            (
-                // cast calldata "rpc(string,string,string)" "https://eth-mainnet.g.alchemy.com/v2/api_key" "eth_getBalance" "[\"0x551e7784778ef8e048e495df49f2614f84a4f1dc\",\"0x0\"]"
-                "rpc(string,string,string)",
-                hex!(
-                    "
-                    0199a220
-                    0000000000000000000000000000000000000000000000000000000000000060
-                    00000000000000000000000000000000000000000000000000000000000000c0
-                    0000000000000000000000000000000000000000000000000000000000000100
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                    000000000000000000000000000000000000000000000000000000000000000e
-                    6574685f67657442616c616e6365000000000000000000000000000000000000
-                    0000000000000000000000000000000000000000000000000000000000000034
-                    5b22307835353165373738343737386566386530343865343935646634396632
-                    363134663834613466316463222c22307830225d000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"<rpc url>\"".to_string(),
-                    "\"eth_getBalance\"".to_string(),
-                    "\"[\\\"0x551e7784778ef8e048e495df49f2614f84a4f1dc\\\",\\\"0x0\\\"]\""
-                        .to_string(),
-                ]),
-            ),
-            (
-                // cast calldata "rpc(string,string,string)" "mainnet" "eth_getBalance"
-                // "[\"0x551e7784778ef8e048e495df49f2614f84a4f1dc\",\"0x0\"]"
-                "rpc(string,string,string)",
-                hex!(
-                    "
-                    0199a220
-                    0000000000000000000000000000000000000000000000000000000000000060
-                    00000000000000000000000000000000000000000000000000000000000000a0
-                    00000000000000000000000000000000000000000000000000000000000000e0
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                    000000000000000000000000000000000000000000000000000000000000000e
-                    6574685f67657442616c616e6365000000000000000000000000000000000000
-                    0000000000000000000000000000000000000000000000000000000000000034
-                    5b22307835353165373738343737386566386530343865343935646634396632
-                    363134663834613466316463222c22307830225d000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"mainnet\"".to_string(),
-                    "\"eth_getBalance\"".to_string(),
-                    "\"[\\\"0x551e7784778ef8e048e495df49f2614f84a4f1dc\\\",\\\"0x0\\\"]\""
-                        .to_string(),
-                ]),
-            ),
         ];
 
         // [function_signature, expected]
@@ -3357,6 +3088,55 @@ mod tests {
             let function = Function::parse(function_signature).unwrap();
             let result = Some(decoder.decode_cheatcode_outputs(&function).unwrap_or_default());
             assert_eq!(result, expected, "Output case failed for: {function_signature}");
+        }
+    }
+
+    #[test]
+    fn redact_rpc_urls_but_keep_aliases() {
+        let decoder = CallTraceDecoder::new();
+        let check = |signature: &str, args: &[DynSolValue], expected: &[&str]| {
+            let function = Function::parse(signature).unwrap();
+            let data = function.abi_encode_input(args).unwrap();
+            let decoded = decoder.decode_cheatcode_inputs(&function, &data).unwrap();
+            assert_eq!(decoded, expected, "{signature}: {args:?}");
+        };
+        for (url, expected) in [
+            ("https://eth-mainnet.g.alchemy.com/v2/api_key", r#""<rpc url>""#),
+            ("wss://eth-mainnet.g.alchemy.com/v2/api_key", r#""<rpc url>""#),
+            ("mainnet", r#""mainnet""#),
+        ] {
+            let url = DynSolValue::String(url.to_string());
+            for name in ["createFork", "createSelectFork"] {
+                check(&format!("{name}(string)"), std::slice::from_ref(&url), &[expected]);
+                check(
+                    &format!("{name}(string,uint256)"),
+                    &[url.clone(), DynSolValue::Uint(U256::ONE, 256)],
+                    &[expected, "1"],
+                );
+                check(
+                    &format!("{name}(string,bytes32)"),
+                    &[url.clone(), DynSolValue::FixedBytes(B256::repeat_byte(0xff), 32)],
+                    &[
+                        expected,
+                        "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                    ],
+                );
+            }
+            check(
+                "rpc(string,string,string)",
+                &[
+                    url,
+                    DynSolValue::String("eth_getBalance".to_string()),
+                    DynSolValue::String(
+                        r#"["0x551e7784778ef8e048e495df49f2614f84a4f1dc","0x0"]"#.to_string(),
+                    ),
+                ],
+                &[
+                    expected,
+                    r#""eth_getBalance""#,
+                    r#""[\"0x551e7784778ef8e048e495df49f2614f84a4f1dc\",\"0x0\"]""#,
+                ],
+            );
         }
     }
 
