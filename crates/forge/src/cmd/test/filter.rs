@@ -4,6 +4,7 @@ use clap::Parser;
 use eyre::Result;
 use foundry_common::{
     TestFilter, TestFunctionKind,
+    external_compiler::is_builtin_compiler_source,
     fs::{canonicalize_path, normalize_path},
 };
 use foundry_compilers::{
@@ -22,6 +23,11 @@ use std::{
     sync::Arc,
 };
 
+mod rerun;
+use rerun::RerunPlan;
+
+pub(super) use rerun::{RerunFailures, ScriptPhase};
+
 pub(super) type InputVersions = HashMap<PathBuf, Version>;
 
 /// A failed test persisted for `forge test --rerun`.
@@ -31,13 +37,6 @@ pub struct RerunFailure {
     pub contract: String,
     /// The test signature or invariant predicate name.
     pub test: String,
-}
-
-/// Persisted `forge test --rerun` failures.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RerunFailures {
-    pub version: u8,
-    pub failures: Vec<RerunFailure>,
 }
 
 /// Display names may include compiler version and profile suffixes.
@@ -240,7 +239,7 @@ impl fmt::Display for FilterArgs {
 pub struct ProjectPathsAwareFilter {
     args_filter: FilterArgs,
     paths: ProjectPathsConfig,
-    rerun_failures: Option<Vec<RerunFailure>>,
+    rerun_failures: Option<RerunPlan>,
     /// Scripts selected by contract name during discovery, before suffixes can change.
     selected_scripts: Option<Vec<SelectedScript>>,
     /// Artifact paths whose file stems collide across independently cached jobs.
@@ -253,7 +252,7 @@ pub struct ProjectPathsAwareFilter {
 impl ProjectPathsAwareFilter {
     /// Returns true if the filter is empty.
     pub const fn is_empty(&self) -> bool {
-        self.args_filter.is_empty()
+        !self.is_rerun() && self.args_filter.is_empty()
     }
 
     /// Returns the CLI arguments.
@@ -271,21 +270,23 @@ impl ProjectPathsAwareFilter {
         &self.paths
     }
 
-    /// Sets exact contract/test pairs persisted by `forge test --rerun`.
-    pub fn set_rerun_failures(&mut self, failures: Vec<RerunFailure>) {
-        self.rerun_failures = Some(failures);
-    }
-
-    /// Returns exact contract/test pairs persisted by `forge test --rerun`.
-    pub fn rerun_failures(&self) -> Option<&[RerunFailure]> {
-        self.rerun_failures.as_deref()
+    pub(in crate::cmd) const fn is_rerun(&self) -> bool {
+        self.rerun_failures.is_some()
     }
 
     /// Script inputs outside both discovery roots are only built directly by coverage.
     fn script_only(&self, path: &Path) -> bool {
         self.paths.is_script(path)
+            && is_builtin_compiler_source(path)
             && !self.paths.is_test(path)
             && !self.paths.root.join(path).starts_with(&self.paths.sources)
+    }
+
+    /// A discovery name may no longer match the final build's contract filter.
+    pub(super) fn has_filtered_scripts(&self) -> bool {
+        self.args().has_contract_filter()
+            && (self.has_script_targets()
+                || self.selected_scripts.as_ref().is_some_and(|s| !s.is_empty()))
     }
 
     /// Keep the discovery name even if a filtered build shortens the suite.
@@ -417,19 +418,25 @@ impl ProjectPathsAwareFilter {
         // A version suffix can come from a different profile. Only constrain versions
         // when the contract filter excluded another build within this profile.
         let excluded = excluded.iter().map(script_key).collect::<HashSet<_>>();
-        self.selected_scripts =
-            self.args().has_contract_filter().then(|| Vec::with_capacity(targets.len()));
+        let by_contract = !self.is_rerun() && self.args().has_contract_filter();
+        self.selected_scripts = by_contract.then(|| Vec::with_capacity(targets.len()));
         let mut versions = InputVersions::new();
         for id in targets {
             let exact_version = excluded.contains(&script_key(&id));
             let path = self.paths.root.join(&id.source);
             let job = (&id.version, id.profile.as_str());
-            let root = input_importers(graph, &path, job)
-                .min_by_key(|(path, depth)| (!files.contains(*path), *depth, *path));
-            // An existing root can switch compilers after filtering. Pin it only if the
-            // selected script would reject a different version.
+            let preferred = self.saved_job(&id).and_then(|job| job.input.as_deref());
+            let root = input_importers(graph, &path, job).min_by_key(|(path, depth)| {
+                (
+                    !files.contains(*path),
+                    preferred != Some(source_name(path, &self.paths.root)),
+                    *depth,
+                    *path,
+                )
+            });
+            // Pin existing roots only for a rerun or a version-specific selection.
             if let Some((root, _)) = root
-                && (files.insert(root.to_owned()) || exact_version)
+                && (files.insert(root.to_owned()) || self.is_rerun() || exact_version)
             {
                 versions.insert(root.to_owned(), id.version.clone());
             }
@@ -450,12 +457,7 @@ impl ProjectPathsAwareFilter {
             return false;
         };
         if failure_name != contract_name {
-            // A filtered script build can drop a suffix. Keep two explicit suffixes distinct.
-            let shortened = failure_name == original_name(contract_name)
-                || contract_name == original_name(failure_name);
-            if !shortened || !self.paths.is_script(Path::new(contract_path)) {
-                return false;
-            }
+            return false;
         }
 
         let normalize = |path: &str| {
@@ -519,6 +521,9 @@ impl TestFilter for ProjectPathsAwareFilter {
 
     fn matches_artifact(&self, id: &ArtifactId) -> bool {
         let job = (&id.version, id.profile.as_str());
+        if self.has_script_targets() && self.script_only(&id.source) {
+            return self.saved_job(id).is_some_and(|saved| saved.job() == job);
+        }
         if self.selected_scripts.is_some() && self.script_only(&id.source) {
             return self.selected_name(&id.source, &id.name, job).is_some();
         }
@@ -543,16 +548,12 @@ impl TestFilter for ProjectPathsAwareFilter {
         func: &Function,
         kind: TestFunctionKind,
     ) -> bool {
-        let signature = func.signature();
-        if !kind.is_any_test() || !self.args_filter.matches_test(&signature) {
-            return false;
+        let is_test = kind.is_any_test();
+        if !is_test || self.is_empty() {
+            return is_test;
         }
-        let Some(failures) = &self.rerun_failures else { return true };
-        let name = signature.split('(').next().unwrap_or(&signature);
-        failures.iter().any(|failure| {
-            self.matches_rerun_contract(&failure.contract, contract_id)
-                && (failure.test == signature || failure.test == name)
-        })
+        let signature = func.signature();
+        self.matches_test(&signature) && self.rerun_test(contract_id, func, &signature)
     }
 }
 

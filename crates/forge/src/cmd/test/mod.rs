@@ -47,7 +47,7 @@ use foundry_common::{
     sh_status, sh_warn, shell,
 };
 use foundry_compilers::{
-    Artifact, ArtifactId, Graph, ProjectCompileOutput,
+    Artifact, ArtifactId, Graph, Project, ProjectCompileOutput,
     artifacts::{
         BytecodeObject, ConfigurableContractArtifact, Source, ast::NodeType,
         output_selection::ContractOutputSelection,
@@ -104,7 +104,7 @@ mod evm_profile_server;
 mod filter;
 mod gas_snapshots;
 mod summary;
-use filter::{InputVersions, RerunFailures};
+use filter::{InputVersions, RerunFailures, ScriptPhase};
 use summary::{TestSummaryReport, format_invariant_metrics_table};
 
 pub use filter::{FilterArgs, ProjectPathsAwareFilter, RerunFailure};
@@ -327,24 +327,34 @@ impl TestExecutionOptions {
 #[derive(Default)]
 pub(super) struct TestInputs {
     pub(super) files: BTreeSet<PathBuf>,
+    pub(super) versions: InputVersions,
+    pub(super) excluded: BTreeSet<PathBuf>,
 }
 
 impl TestInputs {
     pub(super) fn collect(
         config: &Config,
+        project: &Project,
         filter: &ProjectPathsAwareFilter,
         extra: impl Iterator<Item = PathBuf>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut inputs = Self::default();
+        let recover = filter.has_script_targets();
         let extensions = MultiCompilerLanguage::FILE_EXTENSIONS;
         inputs.files.extend(source_files_iter(&config.src, extensions).chain(extra));
         for path in source_files_iter(&config.test, extensions) {
             // Keep fixtures even when the test path doesn't match.
             if !path.is_sol_test() || filter.matches_path(&path) {
                 inputs.files.insert(path);
+            } else if recover {
+                inputs.excluded.insert(path);
             }
         }
-        inputs
+        if recover {
+            inputs.versions =
+                filter.add_script_inputs(project, &mut inputs.files, &mut inputs.excluded)?;
+        }
+        Ok(inputs)
     }
 }
 
@@ -1409,12 +1419,7 @@ impl TestArgs {
                 (filter.is_outside_test_roots(&id.source)
                     && filter.matches_contract(&id.name)
                     && is_runnable_test_contract(output, config, &id, artifact, abi)
-                    && matcher
-                        .test_functions(id.identifier(), abi, |contract_id, func, kind| {
-                            filter.matches_test_function_kind_in_contract(contract_id, func, kind)
-                        })
-                        .next()
-                        .is_some())
+                    && matcher.matching_test_functions(filter, &id, abi, false).next().is_some())
                 .then(|| id.identifier())
             })
             .collect::<Vec<_>>();
@@ -1603,14 +1608,16 @@ impl TestArgs {
         test_filter: &ProjectPathsAwareFilter,
     ) -> Result<(BTreeSet<PathBuf>, ProjectCompileOutput)> {
         let mut project = config.create_project(config.cache, true)?;
-        let sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
+        let inputs = TestInputs::collect(config, &project, test_filter, std::iter::empty())?;
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
         // incremental ABI compilation after edits.
         let output = compile_abi_project_cached(
             &mut project,
             ProjectCompiler::new()
                 .external_compilers(config)
-                .files(sources.iter().cloned())
+                .allow_empty(test_filter.is_rerun())
+                .files(inputs.files.iter().cloned())
+                .input_versions(&inputs.versions)
                 .source_order_fallback(
                     source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
                         source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
@@ -1623,7 +1630,41 @@ impl TestArgs {
             bail!("Compilation failed");
         }
 
-        Ok((sources, output))
+        test_filter.check_excluded_inputs(&project, &output, &inputs.excluded)?;
+        Ok((inputs.files, output))
+    }
+
+    /// Only replace a stale failure if another selected test can actually run.
+    fn bind_rerun(
+        &self,
+        filter: &mut ProjectPathsAwareFilter,
+        output: &ProjectCompileOutput,
+        config: &Config,
+        matcher: &TestFunctionMatcher<'_>,
+        phase: ScriptPhase,
+    ) -> Result<()> {
+        let (stale, coverage) = filter.bind_script_jobs(output, phase)?;
+        if stale.is_empty() && !coverage {
+            return Ok(());
+        }
+        let runnable =
+            matching_test_contracts(output, config, matcher, filter).any(|(id, artifact, abi)| {
+                is_runnable_test_contract(output, config, &id, artifact, abi)
+                    && (!self.fuzz_only
+                        || matcher.matching_test_functions(filter, &id, abi, true).next().is_some())
+            });
+        if !runnable {
+            return Err(stale.into_iter().next().unwrap_or_else(|| eyre::eyre!(
+                "No matching failures can be rerun by forge test. Run `forge coverage --rerun` to retry standalone script failures."
+            )));
+        }
+        for error in stale {
+            sh_warn!("Skipping stale failure. {error}")?;
+        }
+        if coverage {
+            sh_warn!("Skipping script failures that require a standalone coverage build.")?;
+        }
+        Ok(())
     }
 
     /// Returns a list of files that need to be compiled in order to run all the tests that match
@@ -1655,6 +1696,7 @@ impl TestArgs {
         test_filter.resolve_script_names(&output, &mut inline_config)?;
         let test_matcher =
             TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
+        self.bind_rerun(test_filter, &output, config, &test_matcher, ScriptPhase::Discovery)?;
         let paths = test_filter.paths();
         let empty_filter = EmptyTestFilter::default();
         let filter_args = test_filter.args();
@@ -1735,7 +1777,7 @@ impl TestArgs {
             compiled.config,
             compiled.evm_opts,
             &compiled.output,
-            &compiled.filter,
+            compiled.filter,
             TestExecutionOptions {
                 replay_symbolic_artifact: compiled.replay_symbolic_artifact,
                 selected_sources: compiled.selected_sources,
@@ -1821,7 +1863,11 @@ impl TestArgs {
                 .dynamic_test_linking(config.dynamic_test_linking)
                 .quiet(shell::is_json() || self.junit)
         };
-        let (output, selected_sources, inline_config) = if self.list {
+        let (output, selected_sources, inline_config) = if self.list && filter.has_script_targets()
+        {
+            let (_, output) = self.compile_test_abis(&config, &filter)?;
+            (output, BTreeSet::new(), None)
+        } else if self.list {
             let compiler = compiler().external_artifacts(false);
             // Only the ABI is needed to list tests, so skip the full compile when possible.
             let compiler = if filter.args().path_pattern.is_some()
@@ -1860,7 +1906,11 @@ impl TestArgs {
                             )),
                     )
                 };
-                compiler.files(files.iter().cloned()).input_versions(&versions).compile(&project)
+                compiler
+                    .allow_empty(filter.is_rerun())
+                    .files(files.iter().cloned())
+                    .input_versions(&versions)
+                    .compile(&project)
             };
             let mut output = compile(&files);
             let mut reresolved = false;
@@ -2044,7 +2094,7 @@ impl TestArgs {
         mut config: Config,
         mut evm_opts: EvmOpts,
         output: &ProjectCompileOutput,
-        filter: &ProjectPathsAwareFilter,
+        mut resolved: ProjectPathsAwareFilter,
         mut execution: TestExecutionOptions,
     ) -> Result<TestOutcome> {
         self.ensure_mutation_mode_compatible(execution.coverage)?;
@@ -2053,18 +2103,18 @@ impl TestArgs {
             bail!("`fuzz.run` must be greater than 0");
         }
 
-        let mut resolved = filter.clone();
         resolved.resolve_script_names(output, &mut execution.inline_config)?;
+        let phase = if self.list { ScriptPhase::Discovery } else { ScriptPhase::Final };
+        let matcher = TestFunctionMatcher::new(
+            &config,
+            &execution.inline_config,
+            execution.replay_symbolic_artifact.as_ref(),
+        );
+        self.bind_rerun(&mut resolved, output, &config, &matcher, phase)?;
+        let deferred = resolved.take_deferred();
         let filter = &resolved;
         if self.list {
-            return list_from_output(
-                output,
-                &config,
-                &execution.inline_config,
-                filter,
-                self.fuzz_only,
-                execution.replay_symbolic_artifact.as_ref(),
-            );
+            return list_from_output(output, &config, &matcher, filter, self.fuzz_only);
         }
 
         execution.fuzz_input =
@@ -2136,7 +2186,7 @@ impl TestArgs {
                     network_passes(config, evm_opts, &override_networks);
                 let default_config = Arc::new(default_pass.config);
                 let default_verbosity = default_pass.evm_opts.verbosity;
-                let runner = self
+                let mut runner = self
                     .build_runner::<Net>(
                         default_config.clone(),
                         default_pass.evm_opts,
@@ -2149,7 +2199,12 @@ impl TestArgs {
                         ExecutorBuilder::<Net>::new(),
                     )
                     .await?;
+                filter.resolve_suites(&mut runner.contracts);
                 let libraries = runner.libraries.clone();
+                // Mutants only see final suite names. Preserve the exact baseline selection
+                // when a script lost a compiler or profile suffix after discovery.
+                let mutation_pairs = (self.mutate.is_some() && filter.has_filtered_scripts())
+                    .then(|| collect_test_pairs(runner.list_signatures(&filter)));
                 let mut outcome = self
                     .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
                     .await?;
@@ -2171,7 +2226,7 @@ impl TestArgs {
                 }
 
                 // Record failures once after merging all network passes, including successful runs.
-                persist_run_failures(&config_for_mutation, &outcome);
+                persist_run_failures(&config_for_mutation, &outcome, output, &filter, deferred);
 
                 if let Some(replay) = &execution.replay_symbolic_artifact {
                     let target = &replay.artifact.test;
@@ -2290,7 +2345,7 @@ impl TestArgs {
                         // `test_pattern`) and its isolation flag so every mutant exercises the
                         // exact same test set.
                         filter_args: filter.args().clone(),
-                        rerun_failures: filter.rerun_failures().map(<[RerunFailure]>::to_vec),
+                        rerun_failures: mutation_pairs.or_else(|| filter.rerun_failures().map(<[RerunFailure]>::to_vec)),
                         selected_sources_relative,
                         isolate: evm_opts_for_mutation.isolate,
                     };
@@ -2450,7 +2505,7 @@ impl TestArgs {
         let config = Arc::new(config);
         dispatch_network!(&evm_opts, |Net| {
             let backend = spawn_backend::<Net>(&config, &evm_opts)?;
-            let runner = self
+            let mut runner = self
                 .build_runner::<Net>(
                     config.clone(),
                     evm_opts,
@@ -2460,6 +2515,7 @@ impl TestArgs {
                     ExecutorBuilder::<Net>::new(),
                 )
                 .await?;
+            filter.resolve_suites(&mut runner.contracts);
             self.run_tests_inner(runner, config, verbosity, filter, output).await
         })
     }
@@ -2518,7 +2574,6 @@ impl TestArgs {
         let tracing = &config.tracing;
         let trace_verbosity = tracing.verbosity;
 
-        filter.resolve_suites(&mut runner.contracts);
         let mut num_filtered = runner.matching_test_functions(filter).count();
 
         if !self.opcodes.is_empty() && trace_verbosity < 5 {
@@ -2590,9 +2645,9 @@ impl TestArgs {
             && tui_mode().is_interactive()
             && debug_selection_term.is_term();
         let mut matching_debug_tests = if interactive_debug_selection {
-            collect_matching_debug_tests(&runner.list_signatures(filter))
+            collect_test_pairs(runner.list_signatures(filter))
         } else if self.debug && num_filtered != 1 {
-            collect_matching_debug_tests(&runner.list(filter))
+            collect_test_pairs(runner.list(filter))
         } else {
             Vec::new()
         };
@@ -3041,13 +3096,7 @@ impl TestArgs {
     /// Loads and applies filter from file if only last test run failures performed.
     pub fn filter(&self, config: &Config) -> Result<ProjectPathsAwareFilter> {
         let mut filter = self.filter.clone();
-        let rerun_failures = if self.rerun {
-            let failures = last_run_failures(config);
-            filter.test_pattern = failures.test_pattern;
-            failures.failures
-        } else {
-            None
-        };
+        let rerun_failures = if self.rerun { filter.load_rerun(config) } else { None };
         if filter.path_pattern.is_some() {
             if self.path.is_some() {
                 bail!("Can not supply both --match-path and |path|");
@@ -3056,8 +3105,8 @@ impl TestArgs {
             filter.path_pattern = self.path.clone();
         }
         let mut filter = filter.merge_with_config(config);
-        if let Some(failures) = rerun_failures {
-            filter.set_rerun_failures(failures);
+        if let Some(record) = rerun_failures {
+            filter.select_rerun_failures(record, self.filter.test_pattern.as_ref());
         }
         Ok(filter)
     }
@@ -3459,28 +3508,14 @@ fn matching_test_contracts<'a>(
 fn list_from_output(
     output: &ProjectCompileOutput,
     config: &Config,
-    inline_config: &InlineConfig,
+    matcher: &TestFunctionMatcher<'_>,
     filter: &ProjectPathsAwareFilter,
     fuzz_only: bool,
-    symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
 ) -> Result<TestOutcome> {
-    let matcher = TestFunctionMatcher::new(config, inline_config, symbolic_artifact_replay);
     let mut results = BTreeMap::<String, BTreeMap<String, Vec<String>>>::new();
-    for (id, _, abi) in matching_test_contracts(output, config, &matcher, filter) {
-        let identifier = id.identifier();
-        let generated_symbolic_regression = is_generated_symbolic_regression_contract(abi);
-        let tests = abi
-            .functions()
-            .filter(|func| {
-                let kind =
-                    matcher.test_function_kind(&identifier, func, generated_symbolic_regression);
-                (!fuzz_only
-                    || matches!(
-                        kind,
-                        TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest
-                    ))
-                    && filter.matches_test_function_kind_in_contract(&identifier, func, kind)
-            })
+    for (id, _, abi) in matching_test_contracts(output, config, matcher, filter) {
+        let tests = matcher
+            .matching_test_functions(filter, &id, abi, fuzz_only)
             .map(|func| func.name.clone())
             .collect::<Vec<_>>();
         if !tests.is_empty() {
@@ -3571,20 +3606,18 @@ fn merge_suite_results(
     }
 }
 
-fn collect_matching_debug_tests(
-    matching_tests: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
+fn collect_test_pairs(
+    matching_tests: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 ) -> Vec<RerunFailure> {
-    matching_tests
-        .iter()
-        .flat_map(|(source, contracts)| {
-            contracts.iter().flat_map(move |(contract, tests)| {
-                tests.iter().map(move |test| RerunFailure {
-                    contract: format!("{source}:{contract}"),
-                    test: test.clone(),
-                })
-            })
-        })
-        .collect()
+    let mut pairs = Vec::new();
+    for (source, contracts) in matching_tests {
+        for (contract, tests) in contracts {
+            for test in tests {
+                pairs.push(RerunFailure { contract: format!("{source}:{contract}"), test });
+            }
+        }
+    }
+    pairs
 }
 
 fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
@@ -3606,70 +3639,42 @@ fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
     output
 }
 
-struct LastRunFailures {
-    test_pattern: Option<Regex>,
-    failures: Option<Vec<RerunFailure>>,
-}
-
-/// Load persisted filter (with last test run failures) from file.
-fn last_run_failures(config: &Config) -> LastRunFailures {
-    let Ok(filter) = fs::read_to_string(&config.test_failures_file) else {
-        return LastRunFailures { test_pattern: None, failures: None };
-    };
-
-    if let Ok(failures) = serde_json::from_str::<RerunFailures>(&filter) {
-        if failures.failures.is_empty() {
-            return LastRunFailures { test_pattern: None, failures: None };
-        }
-        let test_pattern = failures
-            .failures
-            .iter()
-            .map(|failure| regex::escape(&failure.test))
-            .collect::<Vec<_>>()
-            .join("|");
-        let test_pattern = Regex::new(&test_pattern).ok();
-        return LastRunFailures { test_pattern, failures: Some(failures.failures) };
-    }
-
-    // Legacy format: a plain regex.
-    let test_pattern = Regex::new(&filter)
-        .inspect_err(|e| {
-            _ = sh_warn!("failed to parse test filter from {:?}: {e}", config.test_failures_file)
-        })
-        .ok();
-    LastRunFailures { test_pattern, failures: None }
-}
-
-/// Replace the last run failures, clearing the record when the run succeeds.
-fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
-    if outcome.failed() == 0 {
+/// Merge this run's failures with any script failures deferred to coverage.
+fn persist_run_failures(
+    config: &Config,
+    outcome: &TestOutcome,
+    output: &ProjectCompileOutput,
+    filter: &ProjectPathsAwareFilter,
+    mut record: RerunFailures,
+) {
+    if record.failures.is_empty() && outcome.failures().next().is_none() {
         let _ = fs::remove_file(&config.test_failures_file);
-    } else if fs::create_file(&config.test_failures_file).is_ok() {
-        let failures = outcome
-            .results
-            .iter()
-            .flat_map(|(contract, suite)| {
-                suite
-                    .failures()
-                    .flat_map(|(name, result)| rerun_filter_matches(name, result))
-                    .chain(suite.blocked_tests.iter().map(String::as_str))
-                    .map(move |test| {
-                        // Only rerun the failed symbolic overload.
-                        let kind = TestFunctionKind::classify(test, false, true);
-                        let test = if kind.is_symbolic_test() {
-                            test.to_owned()
-                        } else {
-                            test.split('(').next().unwrap_or(test).to_owned()
-                        };
-                        RerunFailure { contract: contract.clone(), test }
-                    })
-            })
-            .collect::<Vec<_>>();
-
-        if let Ok(output) = serde_json::to_string(&RerunFailures { version: 1, failures }) {
-            let _ = fs::write(&config.test_failures_file, output);
-        }
+        return;
     }
+    for (contract, suite) in &outcome.results {
+        let mut tests = suite
+            .failures()
+            .flat_map(|(name, result)| rerun_filter_matches(name, result))
+            .chain(suite.blocked_tests.iter().map(String::as_str))
+            .peekable();
+        if tests.peek().is_none() {
+            continue;
+        }
+        let script = filter.record_script(output, &mut record, contract);
+        let key = script.as_ref().unwrap_or(contract);
+        record.failures.extend(tests.map(|test| {
+            let kind = TestFunctionKind::classify(test, false, true);
+            // Scripts need signatures for filtering before ABI discovery.
+            let test = match (script.is_some(), test.split_once('(')) {
+                (false, Some((name, _))) if !kind.is_symbolic_test() => name.to_owned(),
+                // Invariant campaigns report bare names for zero-argument predicates.
+                (true, None) if kind.is_invariant_test() => format!("{test}()"),
+                _ => test.to_owned(),
+            };
+            RerunFailure { contract: key.clone(), test }
+        }));
+    }
+    let _ = fs::write_json_file(&config.test_failures_file, &record);
 }
 
 /// Returns the rerun keys of a failed test: its failed invariant predicates, or the test name when
@@ -3956,7 +3961,7 @@ mod tests {
             )]),
         )]);
 
-        let candidates = collect_matching_debug_tests(&matching);
+        let candidates = collect_test_pairs(matching);
 
         assert_eq!(candidates[0].contract, "test/Counter.t.sol:CounterTest");
         assert_eq!(candidates[0].test, "testFuzz_SetNumber(uint256)");

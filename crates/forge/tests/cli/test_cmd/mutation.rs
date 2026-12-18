@@ -4,7 +4,10 @@ use alloy_primitives::{U256, address};
 use anvil::{NodeConfig, spawn};
 use foundry_compilers::artifacts::Remapping;
 use foundry_test_utils::{
-    TestProject, rpc::spawn_rpc_proxy_recording_method, str, util::OutputExt,
+    TestProject,
+    rpc::spawn_rpc_proxy_recording_method,
+    str,
+    util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION},
 };
 use std::{fs, str::FromStr};
 
@@ -864,6 +867,71 @@ contract StrongTest {
             "expected --rerun to match the exact WeakTest baseline for `{key}`: weak={weak_summary}, rerun={rerun_summary}",
         );
     }
+}
+
+const ID_CONTRACT: &str = "pragma solidity ^0.8.0; contract Id { function id(uint x) public pure returns (uint) { return x; } }";
+const ID_MUTATIONS: &str = r#"{"summary":{"total":2,"killed":1,"survived":1,"invalid":0,"skipped":0,"timed_out":0,"mutation_score":50.0,"duration_secs":"{...}"},"survived_mutants":"{...}"}"#;
+
+#[forgetest]
+fn mutation_rerun_keeps_legacy_script_overload(prj: _) {
+    prj.add_source("Id.sol", ID_CONTRACT);
+    let import = r#"import "../script/Deploy.s.sol";"#;
+    prj.add_test("Importer.t.sol", import);
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"
+import "../src/Id.sol";
+contract Deploy {
+    function testId() public { assert(new Id().id(1) == 1); }
+    function testId(uint256) public { assert(new Id().id(2) == 2); }
+}"#,
+    );
+
+    // Only testId() leaves the constant-return mutant id(x) = 1 alive.
+    let args = ["test", "--mutate", "src/Id.sol", "--mt", r"^testId\(\)$", "--json"];
+    let check = |suite: &str, extra: &[&str]| {
+        let mut cmd = prj.forge_command();
+        cmd.args(args).args(extra).assert_json_stdout(ID_MUTATIONS);
+        super::core::legacy_script(&prj, suite, "testId");
+        cmd.arg("--rerun").assert_json_stdout(ID_MUTATIONS);
+    };
+    check("Deploy", &[]);
+
+    // Filtering out the default job shortens the mutant suite name.
+    prj.create_file("foundry.toml", super::core::SCRIPT_PROFILES);
+    prj.add_test("Prod.t.sol", import);
+    check("Deploy.prod", &["--mc", r"^Deploy\.prod$"]);
+}
+
+#[forgetest]
+fn mutation_keeps_script_compiler_versions(prj: _, cmd: _) {
+    prj.add_source("Id.sol", ID_CONTRACT);
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"pragma solidity ^0.8.0;
+import "../src/Id.sol";
+contract Deploy {
+    function testId() public { assert(new Id().id(1) == 1); }
+}"#,
+    );
+    // Filtering out Anchor lets the importers share the older compiler unless
+    // the worker preserves both baseline jobs. Neither qualified suite would match.
+    let import = r#"import "../script/Deploy.s.sol";"#;
+    prj.add_test("Anchor.t.sol", "contract Anchor {}");
+    let flexible = format!("pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION};");
+    prj.add_test("Flexible.t.sol", &format!("{flexible} {import}"));
+    prj.add_test("Older.t.sol", &format!("pragma solidity ={OTHER_SOLC_VERSION}; {import}"));
+    cmd.args([
+        "test",
+        "--mutate",
+        "src/Id.sol",
+        "--mc",
+        "^Deploy",
+        "--evm-version",
+        "cancun",
+        "--json",
+    ])
+    .assert_json_stdout(ID_MUTATIONS);
 }
 
 #[forgetest_init]
