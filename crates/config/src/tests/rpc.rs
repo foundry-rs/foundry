@@ -62,71 +62,33 @@ fn test_resolve_etherscan_with_chain() {
 
 #[test]
 fn test_resolve_etherscan() {
-    figment::Jail::expect_with(|jail| {
-        jail.create_file(
-            "foundry.toml",
-            r#"
-                [profile.default]
+    assert_etherscan_resolution(
+        r#"
+        [profile.default]
 
-                [etherscan]
-                mainnet = { key = "FX42Z3BBJJEWXWGYV2X1CIPRSCN" }
-                moonbeam = { key = "${_CONFIG_ETHERSCAN_MOONBEAM}" }
-            "#,
-        )?;
-
-        let config = Config::load().unwrap();
-
-        assert!(config.etherscan.clone().resolved().has_unresolved());
-
-        jail.set_env("_CONFIG_ETHERSCAN_MOONBEAM", "123456789");
-
-        let configs = config.etherscan.resolved();
-        assert!(!configs.has_unresolved());
-
-        let mb_urls = Moonbeam.etherscan_urls().unwrap();
-        let mainnet_urls = NamedChain::Mainnet.etherscan_urls().unwrap();
-        assert_eq!(
-            configs,
-            ResolvedEtherscanConfigs::new([
-                (
-                    "mainnet",
-                    ResolvedEtherscanConfig {
-                        api_url: mainnet_urls.0.to_string(),
-                        chain: Some(NamedChain::Mainnet.into()),
-                        browser_url: Some(mainnet_urls.1.to_string()),
-                        key: "FX42Z3BBJJEWXWGYV2X1CIPRSCN".to_string(),
-                    }
-                ),
-                (
-                    "moonbeam",
-                    ResolvedEtherscanConfig {
-                        api_url: mb_urls.0.to_string(),
-                        chain: Some(Moonbeam.into()),
-                        browser_url: Some(mb_urls.1.to_string()),
-                        key: "123456789".to_string(),
-                    }
-                ),
-            ])
-        );
-
-        Ok(())
-    });
+        [etherscan]
+        mainnet = { key = "FX42Z3BBJJEWXWGYV2X1CIPRSCN" }
+        moonbeam = { key = "${_CONFIG_ETHERSCAN_MOONBEAM}" }
+    "#,
+    );
 }
 
 #[test]
 fn test_resolve_etherscan_with_versions() {
+    assert_etherscan_resolution(
+        r#"
+        [profile.default]
+
+        [etherscan]
+        mainnet = { key = "FX42Z3BBJJEWXWGYV2X1CIPRSCN", api_version = "v2" }
+        moonbeam = { key = "${_CONFIG_ETHERSCAN_MOONBEAM}", api_version = "v1" }
+    "#,
+    );
+}
+
+fn assert_etherscan_resolution(toml: &str) {
     figment::Jail::expect_with(|jail| {
-        jail.create_file(
-            "foundry.toml",
-            r#"
-                [profile.default]
-
-                [etherscan]
-                mainnet = { key = "FX42Z3BBJJEWXWGYV2X1CIPRSCN", api_version = "v2" }
-                moonbeam = { key = "${_CONFIG_ETHERSCAN_MOONBEAM}", api_version = "v1" }
-            "#,
-        )?;
-
+        jail.create_file("foundry.toml", toml)?;
         let config = Config::load().unwrap();
 
         assert!(config.etherscan.clone().resolved().has_unresolved());

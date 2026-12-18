@@ -1288,39 +1288,21 @@ fn empty_foundry_env_does_not_override_toml() {
     });
 }
 
-// Empty `FOUNDRY_SOLC_VERSION` is read directly and must not replace toml `solc`.
 #[test]
 fn empty_foundry_solc_version_keeps_toml_solc() {
-    figment::Jail::expect_with(|jail| {
-        jail.create_file(
-            "foundry.toml",
-            r#"
-                [profile.default]
-                solc = "0.8.20"
-                "#,
-        )?;
-
-        jail.set_env("FOUNDRY_SOLC_VERSION", "");
-        let config = Config::load().unwrap();
-        assert_eq!(config.solc, Some(SolcReq::Version(Version::new(0, 8, 20))));
-
-        Ok(())
-    });
+    assert_empty_solc_version_keeps_toml_solc("FOUNDRY_SOLC_VERSION");
 }
 
-// Empty `DAPP_SOLC_VERSION` is read directly and must not replace toml `solc`.
 #[test]
 fn empty_dapp_solc_version_keeps_toml_solc() {
-    figment::Jail::expect_with(|jail| {
-        jail.create_file(
-            "foundry.toml",
-            r#"
-                [profile.default]
-                solc = "0.8.20"
-                "#,
-        )?;
+    assert_empty_solc_version_keeps_toml_solc("DAPP_SOLC_VERSION");
+}
 
-        jail.set_env("DAPP_SOLC_VERSION", "");
+// Both variables are read directly, outside the prefixed environment providers.
+fn assert_empty_solc_version_keeps_toml_solc(key: &str) {
+    figment::Jail::expect_with(|jail| {
+        jail.create_file("foundry.toml", "[profile.default]\nsolc = \"0.8.20\"\n")?;
+        jail.set_env(key, "");
         let config = Config::load().unwrap();
         assert_eq!(config.solc, Some(SolcReq::Version(Version::new(0, 8, 20))));
 
