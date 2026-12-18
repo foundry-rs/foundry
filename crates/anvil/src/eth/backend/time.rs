@@ -224,6 +224,29 @@ impl TimeManager {
         }
     }
 
+    /// Pins the next block `seconds` after the timestamp it would get without wall-clock progress,
+    /// returning the override's generation for [`Self::revert_pinned_timestamp`].
+    pub(crate) fn pin_next_timestamp_after(&self, seconds: u64) -> u64 {
+        let mut state = self.state.write();
+        state.next_override_generation = state.next_override_generation.wrapping_add(1);
+        let generation = state.next_override_generation;
+        let timestamp = state
+            .last_timestamp
+            .saturating_add(state.interval.unwrap_or_default())
+            .saturating_add(state.time_increase)
+            .saturating_add(seconds);
+        state.next_exact_timestamp = Some(TimestampOverride { timestamp, generation });
+        generation
+    }
+
+    /// Clears the override [`Self::pin_next_timestamp_after`] set, unless another replaced it.
+    pub(crate) fn revert_pinned_timestamp(&self, generation: u64) {
+        let mut state = self.state.write();
+        if state.next_exact_timestamp.is_some_and(|exact| exact.generation == generation) {
+            state.next_exact_timestamp = None;
+        }
+    }
+
     /// Sets the exact timestamp to use in the next block.
     /// Fails if it's before the last timestamp.
     pub fn set_next_block_timestamp(&self, timestamp: u64) -> Result<(), BlockchainError> {
@@ -429,6 +452,7 @@ pub fn duration_since_unix_epoch() -> Duration {
 mod tests {
     use super::*;
     use crate::{NodeConfig, spawn};
+    use alloy_consensus::BlockHeader;
     use alloy_primitives::U256;
 
     #[derive(Debug)]
@@ -450,6 +474,36 @@ mod tests {
         *now.write() += Duration::from_secs(30);
         api.backend.mine_block(Vec::new()).await.unwrap();
         assert_eq!(api.backend.evm_env().read().block_env.timestamp, U256::from(start + 30));
+    }
+
+    // Time spent mining a run of blocks with an interval does not widen the gaps between them.
+    #[tokio::test]
+    async fn mine_interval_ignores_elapsed_time() {
+        #[derive(Debug)]
+        struct TickingClock(Arc<RwLock<Duration>>);
+
+        impl ClockSource for TickingClock {
+            fn duration_since_unix_epoch(&self) -> Duration {
+                let mut now = self.0.write();
+                *now += Duration::from_secs(1);
+                *now
+            }
+        }
+
+        // A persistent block timestamp interval adds to each gap.
+        for (persistent_interval, gap) in [(None, 12), (Some(5), 17)] {
+            let now = Arc::new(RwLock::new(Duration::from_secs(1_800_000_000)));
+            let (api, _handle) = spawn(NodeConfig::test().with_clock(TickingClock(now))).await;
+            if let Some(interval) = persistent_interval {
+                api.backend.time().set_block_timestamp_interval(interval);
+            }
+            api.anvil_mine(Some(U256::from(4)), Some(U256::from(12))).await.unwrap();
+            let timestamps = (1..=4)
+                .map(|number| api.backend.get_block(number).unwrap().header.timestamp())
+                .collect::<Vec<_>>();
+            let gaps = timestamps.windows(2).map(|pair| pair[1] - pair[0]).collect::<Vec<_>>();
+            assert_eq!(gaps, [gap; 3], "{timestamps:?}");
+        }
     }
 
     #[test]
