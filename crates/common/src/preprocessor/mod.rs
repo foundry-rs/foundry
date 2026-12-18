@@ -19,10 +19,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     ops::{ControlFlow, Range},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 mod data;
@@ -41,8 +38,8 @@ use deps::{ConstructorContext, PreprocessorDependencies, remove_bytecode_depende
 /// See <https://github.com/foundry-rs/foundry/pull/10010>.
 #[derive(Clone, Debug, Default)]
 pub struct DynamicTestLinkingPreprocessor {
-    /// Set when preprocessing changes any compiler input. Shared by clones.
-    rewrote_sources: Arc<AtomicBool>,
+    /// Source units that preprocessing changed or generated. Shared by clones.
+    rewritten_sources: Arc<Mutex<HashSet<PathBuf>>>,
     /// One warning per compiler job that disabled DTL; printed after a successful compile.
     /// Skipping the print when solc fails avoids duplicating solc's own diagnostics
     /// (see <https://github.com/foundry-rs/foundry/issues/17913>).
@@ -52,7 +49,12 @@ pub struct DynamicTestLinkingPreprocessor {
 impl DynamicTestLinkingPreprocessor {
     /// Returns whether preprocessing changed any compiler input.
     pub fn rewrote_sources(&self) -> bool {
-        self.rewrote_sources.load(Ordering::Relaxed)
+        self.rewritten_sources.lock().is_ok_and(|sources| !sources.is_empty())
+    }
+
+    /// Returns whether preprocessing changed or generated the given source unit.
+    pub fn rewrote_source(&self, source_unit: &Path) -> bool {
+        self.rewritten_sources.lock().is_ok_and(|sources| sources.contains(source_unit))
     }
 
     /// Takes the pending "dynamic test linking disabled" warnings.
@@ -226,8 +228,15 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
         } else {
             // Lets source locations reported by the compiler be mapped back to the files on disk.
             preprocessor_state.record_source_updates(&updates);
-            if input.input.sources != original_sources {
-                self.rewrote_sources.store(true, Ordering::Relaxed);
+            if let Ok(mut rewritten) = self.rewritten_sources.lock() {
+                rewritten.extend(
+                    input
+                        .input
+                        .sources
+                        .iter()
+                        .filter(|(path, source)| original_sources.get(*path) != Some(*source))
+                        .map(|(path, _)| path.clone()),
+                );
             }
         }
 
