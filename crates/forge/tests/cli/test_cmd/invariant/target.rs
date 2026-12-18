@@ -171,6 +171,10 @@ contract TargetContracts is Test {
     );
 
     prj.add_test(
+        "TargetInterfacesAbi.t.sol",
+        "interface IChangeWorld { function changeWorld() external; }",
+    );
+    prj.add_test(
         "TargetInterfaces.t.sol",
         r#"
 import { DSTest as Test } from "src/test.sol";
@@ -190,7 +194,6 @@ contract Hello {
 
 interface IHello {
     function world() external view returns (bool);
-    function changeWorld() external;
 }
 
 contract HelloProxy {
@@ -230,8 +233,9 @@ contract TargetWorldInterfaces is Test {
     function targetInterfaces() public view returns (FuzzInterface[] memory) {
         FuzzInterface[] memory targets = new FuzzInterface[](1);
 
-        string[] memory artifacts = new string[](1);
+        string[] memory artifacts = new string[](2);
         artifacts[0] = "IHello";
+        artifacts[1] = "test/TargetInterfacesAbi.t.sol:IChangeWorld";
 
         targets[0] = FuzzInterface(address(proxy), artifacts);
 
@@ -602,8 +606,18 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]]);
 
-    // Test TargetInterfaces (should fail)
-    assert_invariant(cmd.forge_fuse().args(["test", "--mc", "TargetWorldInterfaces"]))
+    // The narrow filter and --rerun omit IChangeWorld even though IHello still resolves.
+    let missing = str![[r#"
+...
+[FAIL: failed to set up invariant testing environment: Target interface `test/TargetInterfacesAbi.t.sol:IChangeWorld` for 0x[..] not found in the compiled artifacts. Import the interface directly in the invariant test.] invariantTrueWorld() (runs: 0, calls: 0, reverts: 0)
+...
+"#]];
+    cmd.forge_fuse()
+        .args(["test", "--match-path", "test/TargetInterfaces.t.sol"])
+        .assert_failure()
+        .stdout_eq(missing.clone());
+
+    assert_invariant(cmd.forge_fuse().args(["test", "--match-path", "test/TargetInterfaces*"]))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -631,6 +645,8 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 [SEED] (use `--fuzz-seed` to reproduce)
 
 "#]]);
+
+    cmd.forge_fuse().args(["test", "--rerun"]).assert_failure().stdout_eq(missing);
 
     // Test TargetSelectors
     assert_invariant(cmd.forge_fuse().args(["test", "--mc", "TargetSelectors"]))
@@ -864,58 +880,4 @@ contract DynamicTargetContract is Test {
 ...
 
 "#]]);
-}
-
-// Only the other test imports IVault. Filtering it out must not leave the proxy's
-// own ABI as the fuzz target, even if the full run already cached the interface.
-#[forgetest_init]
-fn target_interface_missing_on_filtered_build(prj: _, cmd: _) {
-    prj.update_config(|config| {
-        config.invariant.runs = 1;
-        config.invariant.depth = 1;
-    });
-    prj.add_lib("vault/src/IVault.sol", "interface IVault { function redeem() external; }");
-    prj.add_test("Other.t.sol", r#"import "lib/vault/src/IVault.sol";"#);
-    prj.add_test(
-        "Suite.t.sol",
-        r#"
-import {StdInvariant} from "forge-std/StdInvariant.sol";
-
-contract Proxy {
-    bool public redeemed;
-    function proposeAdmin(address) external {}
-    fallback() external { redeemed = true; }
-}
-
-contract Suite is StdInvariant {
-    Proxy proxy;
-
-    function setUp() public {
-        proxy = new Proxy();
-        string[] memory ids = new string[](1);
-        ids[0] = "lib/vault/src/IVault.sol:IVault";
-        targetInterface(FuzzInterface(address(proxy), ids));
-    }
-
-    function invariant_noRedemption() public view {
-        require(!proxy.redeemed(), "unauthorized redemption");
-    }
-}
-"#,
-    );
-
-    let missing = str![[r#"
-...
-[FAIL: failed to set up invariant testing environment: Target interface `lib/vault/src/IVault.sol:IVault` for 0x[..] not found in the compiled artifacts. Import the interface directly in the invariant test.] invariant_noRedemption() (runs: 0, calls: 0, reverts: 0)
-...
-"#]];
-    cmd.args(["test", "--match-path", "test/Suite.t.sol"])
-        .assert_failure()
-        .stdout_eq(missing.clone());
-    cmd.forge_fuse().arg("test").assert_failure().stdout_eq(str![[r#"
-...
-[FAIL: unauthorized redemption]
-...
-"#]]);
-    cmd.forge_fuse().args(["test", "--rerun"]).assert_failure().stdout_eq(missing);
 }
