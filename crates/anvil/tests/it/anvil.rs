@@ -77,6 +77,49 @@ async fn test_can_change_mining_mode() {
     assert_eq!(num, 1);
 }
 
+// Toggling automine keeps interval mining, and turning interval mining off keeps automine.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_toggle_automine_and_interval_mining_independently() {
+    let block_time = std::time::Duration::from_secs(60);
+    let configs = [
+        NodeConfig::test(),
+        NodeConfig::test().with_blocktime(Some(block_time)),
+        NodeConfig::test().with_mixed_mining(true, Some(block_time)),
+    ];
+    for config in configs {
+        let (api, handle) = spawn(config).await;
+        let provider = handle.http_provider();
+        let from = handle.dev_accounts().next().unwrap();
+        let tx = TransactionRequest::default().from(from).to(Address::random()).value(U256::ONE);
+        let interval = api.anvil_get_interval_mining().unwrap();
+
+        api.anvil_set_auto_mine(false).await.unwrap();
+        assert!(!api.anvil_get_auto_mine().unwrap());
+        assert_eq!(api.anvil_get_interval_mining().unwrap(), interval);
+        let pending = provider.send_transaction(tx.clone().into()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(provider.get_block_number().await.unwrap(), 0);
+
+        // Enabling automine mines the waiting transaction.
+        api.anvil_set_auto_mine(true).await.unwrap();
+        assert!(api.anvil_get_auto_mine().unwrap());
+        assert_eq!(api.anvil_get_interval_mining().unwrap(), interval);
+        tokio::time::timeout(std::time::Duration::from_secs(5), pending.get_receipt())
+            .await
+            .unwrap()
+            .unwrap();
+
+        api.anvil_set_interval_mining(0).unwrap();
+        assert!(api.anvil_get_auto_mine().unwrap());
+        assert!(api.anvil_get_interval_mining().unwrap().is_none());
+        let pending = provider.send_transaction(tx.into()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), pending.get_receipt())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pause_interval_mining() {
     let (api, handle) = spawn(NodeConfig::test()).await;

@@ -351,39 +351,49 @@ impl<N: Network> EthApi<N> {
     /// Enables or disables, based on the single boolean argument, the automatic mining of new
     /// blocks with each new transaction submitted to the network.
     ///
+    /// Interval mining, if enabled, keeps running.
+    ///
     /// Handler for ETH RPC call: `evm_setAutomine`
     pub async fn anvil_set_auto_mine(&self, enable_automine: bool) -> Result<()> {
         rpc_info!("evm_setAutomine");
-        if self.miner.is_auto_mine() {
-            if enable_automine {
-                return Ok(());
-            }
-            self.miner.set_mining_mode(MiningMode::None);
-        } else if enable_automine {
+        if self.miner.is_auto_mine() == enable_automine {
+            return Ok(());
+        }
+        let auto = if enable_automine {
             let listener = self.pool.add_ready_listener();
             let window = self.backend.node_config.read().await.transaction_coalescing_window;
-            let mode = MiningMode::instant(1_000, listener).with_coalescing_window(window);
-            self.miner.set_mining_mode(mode);
-        }
+            MiningMode::instant(1_000, listener).with_coalescing_window(window).into_parts().0
+        } else {
+            None
+        };
+        self.miner.update_mining_mode(|mode| MiningMode::from_parts(auto, mode.into_parts().1));
         Ok(())
     }
 
     /// Sets the mining behavior to interval with the given interval (seconds)
     ///
+    /// Interval mining replaces automine, except on a node that already runs both, which keeps
+    /// automining. An interval of zero only stops interval mining.
+    ///
     /// Handler for ETH RPC call: `evm_setIntervalMining`
     pub fn anvil_set_interval_mining(&self, secs: u64) -> Result<()> {
         rpc_info!("evm_setIntervalMining");
-        let mining_mode = if secs == 0 {
-            MiningMode::None
-        } else {
+        let interval = (secs != 0).then(|| {
             let block_time = Duration::from_secs(secs);
 
             // This ensures that memory limits are stricter in interval-mine mode
             self.backend.update_interval_mine_block_time(block_time);
 
-            MiningMode::FixedBlockTime(FixedBlockTimeMiner::new(block_time))
-        };
-        self.miner.set_mining_mode(mining_mode);
+            FixedBlockTimeMiner::new(block_time)
+        });
+        self.miner.update_mining_mode(|mode| {
+            let auto = match mode {
+                MiningMode::Mixed(auto, _) => Some(auto),
+                MiningMode::Auto(auto) if interval.is_none() => Some(auto),
+                _ => None,
+            };
+            MiningMode::from_parts(auto, interval)
+        });
         Ok(())
     }
 
