@@ -17078,6 +17078,8 @@ contract SymbolicRerun {
         assert(x != 42);
     }
 
+    function checkFails(uint8) public pure {}
+
     function checkPasses(uint256 x) public pure {
         assert(x + 0 == x);
     }

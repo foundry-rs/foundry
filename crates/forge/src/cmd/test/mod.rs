@@ -3631,20 +3631,20 @@ fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
             .results
             .iter()
             .flat_map(|(contract, suite)| {
-                // Tests blocked by a suite failure, such as a failed `setUp()`, rerun by name.
-                let blocked_tests = suite
-                    .blocked_tests
-                    .iter()
-                    .map(|test| test.split('(').next().unwrap_or(test).to_owned());
                 suite
-                    .test_results
-                    .iter()
-                    .filter(|(_, result)| result.status.is_failure())
-                    .flat_map(|(test_name, test_result)| {
-                        rerun_filter_matches(test_name, test_result)
+                    .failures()
+                    .flat_map(|(name, result)| rerun_filter_matches(name, result))
+                    .chain(suite.blocked_tests.iter().map(String::as_str))
+                    .map(move |test| {
+                        // Only rerun the failed symbolic overload.
+                        let kind = TestFunctionKind::classify(test, false, true);
+                        let test = if kind.is_symbolic_test() {
+                            test.to_owned()
+                        } else {
+                            test.split('(').next().unwrap_or(test).to_owned()
+                        };
+                        RerunFailure { contract: contract.clone(), test }
                     })
-                    .chain(blocked_tests)
-                    .map(move |test| RerunFailure { contract: contract.clone(), test })
             })
             .collect::<Vec<_>>();
 
@@ -3659,18 +3659,14 @@ fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
 fn rerun_filter_matches<'a>(
     test_name: &'a str,
     test_result: &'a TestResult,
-) -> impl Iterator<Item = String> + 'a {
-    let predicate_failures =
-        test_result.invariant_failures.iter().filter_map(|failure| failure.predicate_name());
-    let has_predicate_failures = predicate_failures.clone().next().is_some();
-    // Only selected tests have results, so `check*` and `prove*` names are symbolic tests.
-    let fallback = TestFunctionKind::classify(test_name, false, true)
-        .is_any_test()
-        .then(|| test_name.split('(').next())
-        .flatten();
-    predicate_failures
-        .chain(fallback.into_iter().filter(move |_| !has_predicate_failures))
-        .map(str::to_owned)
+) -> impl Iterator<Item = &'a str> {
+    let mut predicates =
+        test_result.invariant_failures.iter().filter_map(|f| f.predicate_name()).peekable();
+    // Only selected tests have results, so `check*` and `prove*` are symbolic here.
+    let fallback = (predicates.peek().is_none()
+        && TestFunctionKind::classify(test_name, false, true).is_any_test())
+    .then_some(test_name);
+    predicates.chain(fallback)
 }
 
 /// Generate test report in JUnit XML report format.
