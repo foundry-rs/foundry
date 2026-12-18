@@ -610,8 +610,8 @@ impl<'a> AnchorIndex<'a> {
     }
 
     /// Returns whether the instruction `push` pushes the target of a dispatcher's selector check,
-    /// as in `PUSH4 <selector> EQ PUSH2 <target> JUMPI`. Compiler helpers that several blocks call
-    /// are entered by pushes that are not selector checks.
+    /// as in `PUSH4 <selector> EQ PUSH2 <target> JUMPI`. The jumps of a fallback and of other code
+    /// that no selector selects are not selector checks.
     fn is_selector_push(&self, push: usize) -> bool {
         let opcode_at =
             |ic: usize| self.pcs.get(ic).and_then(|&pc| self.bytecode.get(pc as usize)).copied();
