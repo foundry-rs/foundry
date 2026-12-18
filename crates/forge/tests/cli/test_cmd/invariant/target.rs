@@ -1,4 +1,5 @@
 use super::*;
+use foundry_test_utils::util::OTHER_SOLC_VERSION;
 
 #[forgetest]
 fn filters(prj: _, cmd: _) {
@@ -879,5 +880,59 @@ contract DynamicTargetContract is Test {
  invariant_dynamic_targets() ([RUNS])
 ...
 
+"#]]);
+}
+
+#[forgetest]
+fn target_interfaces_multi_solc(prj: _, cmd: _) {
+    // With AST output, this file also produces an artifact, but IWrite.errors isn't IWrite.
+    prj.update_config(|config| config.ast = true);
+    prj.add_source("IWrite.errors.sol", "error Oops();");
+
+    // Two pinned importers give both interfaces versioned artifact names.
+    prj.add_source(
+        "Interfaces.sol",
+        r#"
+pragma solidity ^0.8.0;
+interface IRead { function called() external view returns (bool); }
+interface IWrite { function ping() external; }
+"#,
+    );
+    prj.add_test(
+        "Other.t.sol",
+        &format!("pragma solidity ={OTHER_SOLC_VERSION}; import \"src/Interfaces.sol\";"),
+    );
+    prj.add_test(
+        "Target.t.sol",
+        r#"
+import "src/Interfaces.sol";
+
+contract Target is IRead, IWrite {
+    struct FuzzInterface { address target; string[] artifacts; }
+    bool public called;
+
+    function ping() external { called = true; }
+
+    function targetInterfaces() public view returns (FuzzInterface[] memory targets) {
+        string[] memory artifacts = new string[](2);
+        artifacts[0] = "src/Interfaces.sol:IRead";
+        artifacts[1] = "IWrite";
+        targets = new FuzzInterface[](1);
+        targets[0] = FuzzInterface(address(this), artifacts);
+    }
+
+    function invariant_notCalled() public view {
+        require(!called, "ping called");
+    }
+}
+"#,
+    );
+
+    assert_invariant(cmd.arg("test")).failure().stdout_eq(str![[r#"
+...
+[FAIL: ping called]
+	[SEQUENCE]
+ invariant_notCalled() ([RUNS])
+...
 "#]]);
 }
