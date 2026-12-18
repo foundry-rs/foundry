@@ -77,7 +77,8 @@ async fn test_can_change_mining_mode() {
     assert_eq!(num, 1);
 }
 
-// Toggling automine keeps interval mining, and turning interval mining off keeps automine.
+// Toggling automine keeps interval mining, turning interval mining off keeps automine, and
+// turning it on replaces automine.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_toggle_automine_and_interval_mining_independently() {
     let block_time = std::time::Duration::from_secs(60);
@@ -117,6 +118,14 @@ async fn test_toggle_automine_and_interval_mining_independently() {
             .await
             .unwrap()
             .unwrap();
+
+        // Interval mining replaces automine, also on a node that runs both.
+        api.anvil_set_interval_mining(60).unwrap();
+        assert!(!api.anvil_get_auto_mine().unwrap());
+        api.anvil_set_auto_mine(true).await.unwrap();
+        api.anvil_set_interval_mining(30).unwrap();
+        assert!(!api.anvil_get_auto_mine().unwrap());
+        assert_eq!(api.anvil_get_interval_mining().unwrap(), Some(30));
     }
 }
 

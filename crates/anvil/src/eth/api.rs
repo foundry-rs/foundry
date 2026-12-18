@@ -372,8 +372,7 @@ impl<N: Network> EthApi<N> {
 
     /// Sets the mining behavior to interval with the given interval (seconds)
     ///
-    /// Interval mining replaces automine, except on a node that already runs both, which keeps
-    /// automining. An interval of zero only stops interval mining.
+    /// Interval mining replaces automine. An interval of zero only stops interval mining.
     ///
     /// Handler for ETH RPC call: `evm_setIntervalMining`
     pub fn anvil_set_interval_mining(&self, secs: u64) -> Result<()> {
@@ -387,11 +386,7 @@ impl<N: Network> EthApi<N> {
             FixedBlockTimeMiner::new(block_time)
         });
         self.miner.update_mining_mode(|mode| {
-            let auto = match mode {
-                MiningMode::Mixed(auto, _) => Some(auto),
-                MiningMode::Auto(auto) if interval.is_none() => Some(auto),
-                _ => None,
-            };
+            let auto = if interval.is_none() { mode.into_parts().0 } else { None };
             MiningMode::from_parts(auto, interval)
         });
         Ok(())
