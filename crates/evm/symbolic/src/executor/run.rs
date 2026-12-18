@@ -293,67 +293,47 @@ impl SymbolicExecutor {
                 }
             };
 
-        // Preserve the cheap-path priority of the first pass. Only a deterministic stateless
-        // proof retries after nested hard arithmetic was its remaining limitation.
-        let retry_nested_deferred = branch_candidates.is_none()
-            && self.stateless_retry_safe
-            && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
-            && matches!(
-                &first,
-                SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
-            );
-        if !retry_nested_deferred {
+        if branch_candidates.is_some() {
             return first;
         }
 
-        if let Err(err) = self.check_timeout() {
-            return SymbolicRunResult::Incomplete {
-                kind: err.stop_reason(),
-                reason: err.to_string(),
-                stats: self.stats_with_paths(completed_paths),
-            };
-        }
+        // Preserve the cheap-path priority of the first pass, then drain what it deferred. Only a
+        // deterministic stateless proof retries after nested hard arithmetic was its remaining
+        // limitation.
+        let mut result = first;
+        for mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
+            let retry_nested_deferred = self.stateless_retry_safe
+                && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
+                && matches!(
+                    &result,
+                    SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
+                );
+            if !retry_nested_deferred {
+                return result;
+            }
 
-        self.deferred_incomplete = None;
-        self.nested_deferred_mode = DeferredPathMode::Yield;
-        let prioritized = match self.run_inner(&input, None, &mut completed_paths) {
-            Ok(result) => result,
-            Err(err) => {
+            if let Err(err) = self.check_timeout() {
                 return SymbolicRunResult::Incomplete {
                     kind: err.stop_reason(),
                     reason: err.to_string(),
                     stats: self.stats_with_paths(completed_paths),
                 };
             }
-        };
-        let drain_nested_deferred = self.stateless_retry_safe
-            && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
-            && matches!(
-                &prioritized,
-                SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
-            );
-        if !drain_nested_deferred {
-            return prioritized;
-        }
 
-        if let Err(err) = self.check_timeout() {
-            return SymbolicRunResult::Incomplete {
-                kind: err.stop_reason(),
-                reason: err.to_string(),
-                stats: self.stats_with_paths(completed_paths),
+            self.deferred_incomplete = None;
+            self.nested_deferred_mode = mode;
+            result = match self.run_inner(&input, None, &mut completed_paths) {
+                Ok(result) => result,
+                Err(err) => {
+                    return SymbolicRunResult::Incomplete {
+                        kind: err.stop_reason(),
+                        reason: err.to_string(),
+                        stats: self.stats_with_paths(completed_paths),
+                    };
+                }
             };
         }
-
-        self.deferred_incomplete = None;
-        self.nested_deferred_mode = DeferredPathMode::Drain;
-        match self.run_inner(&input, None, &mut completed_paths) {
-            Ok(result) => result,
-            Err(err) => SymbolicRunResult::Incomplete {
-                kind: err.stop_reason(),
-                reason: err.to_string(),
-                stats: self.stats_with_paths(completed_paths),
-            },
-        }
+        result
     }
 
     /// Returns corpus seed indexes that can be modeled by at least one symbolic calldata variant.
