@@ -980,14 +980,12 @@ impl SymbolicExecutor {
             &mut completed_paths,
         )? {
             if outcome.failed {
-                let (sequence, storage) =
-                    self.materialize_sequence(&initial.steps, &outcome.state, true)?;
-                return Ok(SymbolicInvariantRunResult::Counterexample {
-                    kind: SymbolicInvariantCounterexampleKind::Predicate,
-                    sequence,
-                    storage,
-                    stats: self.stats_with_paths(completed_paths),
-                });
+                return self.invariant_counterexample(
+                    SymbolicInvariantCounterexampleKind::Predicate,
+                    &initial.steps,
+                    &outcome.state,
+                    completed_paths,
+                );
             }
         }
 
@@ -1037,32 +1035,20 @@ impl SymbolicExecutor {
 
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
-                                        let (sequence, storage) = self.materialize_sequence(
+                                        return self.invariant_counterexample(
+                                            SymbolicInvariantCounterexampleKind::Handler,
                                             &steps,
                                             &outcome.state,
-                                            true,
-                                        )?;
-                                        return Ok(SymbolicInvariantRunResult::Counterexample {
-                                            kind: SymbolicInvariantCounterexampleKind::Handler,
-                                            sequence,
-                                            storage,
-                                            stats: self.stats_with_paths(completed_paths),
-                                        });
+                                            completed_paths,
+                                        );
                                     }
                                     CallStatus::Revert | CallStatus::ExceptionalHalt => {
                                         if input.fail_on_revert {
-                                            let (sequence, storage) = self.materialize_sequence(
+                                            return self.invariant_counterexample(
+                                                SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
                                                 &outcome.state,
-                                                true,
-                                            )?;
-                                            return Ok(
-                                                SymbolicInvariantRunResult::Counterexample {
-                                                    kind: SymbolicInvariantCounterexampleKind::Predicate,
-                                                    sequence,
-                                                    storage,
-                                                    stats: self.stats_with_paths(completed_paths),
-                                                },
+                                                completed_paths,
                                             );
                                         }
                                         // A reverted top-level call cannot change persistent
@@ -1092,17 +1078,12 @@ impl SymbolicExecutor {
                                         &mut completed_paths,
                                     )? {
                                         if invariant_outcome.failed {
-                                            let (sequence, storage) = self.materialize_sequence(
+                                            return self.invariant_counterexample(
+                                                SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
                                                 &invariant_outcome.state,
-                                                true,
-                                            )?;
-                                            return Ok(SymbolicInvariantRunResult::Counterexample {
-                                                kind: SymbolicInvariantCounterexampleKind::Predicate,
-                                                sequence,
-                                                storage,
-                                                stats: self.stats_with_paths(completed_paths),
-                                            });
+                                                completed_paths,
+                                            );
                                         }
                                         let mut state = post_state.clone();
                                         state.take_noncommitting_check_state(
