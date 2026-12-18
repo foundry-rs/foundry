@@ -42,14 +42,7 @@ impl SymbolicExecutor {
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
         self.unwritten_storage_counterexample = None;
-        self.deadline = if use_wall_clock_deadline {
-            self.config
-                .timeout
-                .filter(|seconds| *seconds > 0)
-                .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()))
-        } else {
-            None
-        };
+        self.deadline = if use_wall_clock_deadline { self.timeout_deadline() } else { None };
         self.solver.set_deadline(self.deadline);
     }
 
@@ -61,6 +54,14 @@ impl SymbolicExecutor {
             let deployer = SymExpr::constant(&mut self.cx, address_word(*deployer));
             concrete_initcode_create2_address_word(&mut self.cx, &deployer, salt, initcode);
         }
+    }
+
+    /// Returns the deadline one configured timeout from now, if a timeout is configured.
+    pub(super) fn timeout_deadline(&self) -> Option<Instant> {
+        self.config
+            .timeout
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()))
     }
 
     pub(super) fn check_timeout(&self) -> Result<(), SymbolicError> {
@@ -95,12 +96,7 @@ impl SymbolicExecutor {
             self.deferred_incomplete = Some(DeferredIncomplete::SolverUnknown);
         }
         if self.deadline.is_none() {
-            self.deadline = self.solver.unknown_deadline().or_else(|| {
-                self.config
-                    .timeout
-                    .filter(|seconds| *seconds > 0)
-                    .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()))
-            });
+            self.deadline = self.solver.unknown_deadline().or_else(|| self.timeout_deadline());
             self.solver.set_deadline(self.deadline);
         }
     }
