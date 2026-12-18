@@ -1323,6 +1323,7 @@ dependencies = [
  "anvil-core",
  "anvil-rpc",
  "anvil-server",
+ "arc-evm2",
  "async-trait",
  "auto_impl",
  "axum",
@@ -1506,6 +1507,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 dependencies = [
  "derive_arbitrary",
+]
+
+[[package]]
+name = "arc-evm2"
+version = "0.1.0"
+source = "git+https://github.com/foundry-rs/evm2-networks?rev=941d1c0bf4725e44dc3a21b50620f23326272ee0#941d1c0bf4725e44dc3a21b50620f23326272ee0"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-sol-types",
+ "evm2",
+ "evm2-macros",
+ "slh-dsa",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6764,6 +6780,7 @@ dependencies = [
  "alloy-signer-local",
  "alloy-sol-types",
  "anvil",
+ "arc-evm2",
  "base-common-consensus",
  "base-common-network",
  "base-common-rpc-types",
@@ -6854,6 +6871,7 @@ dependencies = [
  "alloy-hardforks",
  "alloy-op-hardforks",
  "alloy-rpc-types",
+ "arc-evm2",
  "base-common-genesis",
  "base-evm2",
  "evm2",
@@ -6872,6 +6890,7 @@ dependencies = [
  "alloy-eips",
  "alloy-op-hardforks",
  "alloy-primitives",
+ "arc-evm2",
  "base-common-base-tx",
  "base-evm2",
  "clap",
@@ -6926,6 +6945,7 @@ dependencies = [
  "alloy-network",
  "alloy-primitives",
  "alloy-sol-types",
+ "arc-evm2",
  "async-trait",
  "base-common-precompiles",
  "ciborium",

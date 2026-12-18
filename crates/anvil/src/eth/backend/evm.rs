@@ -49,6 +49,8 @@ pub use foundry_evm_core::evm::{
     TxPayload, TypesFor, bsc_p256,
 };
 
+#[cfg(feature = "arc")]
+pub use foundry_evm_core::evm::ArcEvmNetwork;
 #[cfg(feature = "base")]
 pub use foundry_evm_core::evm::BaseEvmNetwork;
 #[cfg(feature = "monad")]
@@ -74,6 +76,11 @@ macro_rules! with_evm_network {
             #[cfg(feature = "monad")]
             foundry_evm_networks::NetworkVariant::Monad => {
                 type $N = $crate::eth::backend::evm::MonadEvmNetwork;
+                $body
+            }
+            #[cfg(feature = "arc")]
+            foundry_evm_networks::NetworkVariant::Arc => {
+                type $N = $crate::eth::backend::evm::ArcEvmNetwork;
                 $body
             }
             foundry_evm_networks::NetworkVariant::Tempo => {
@@ -356,6 +363,20 @@ impl AnvilEvmNetwork for MonadEvmNetwork {
     /// Monad charges the full gas limit of ordinary transactions.
     fn charged_gas(result: &TxResult<TypesFor<Self>>) -> u64 {
         result.ext.charged_gas
+    }
+}
+
+#[cfg(feature = "arc")]
+impl AnvilEvmNetwork for ArcEvmNetwork {
+    fn spec(hardfork: FoundryHardfork) -> foundry_evm_hardforks::ArcSpecId {
+        hardfork.into()
+    }
+
+    fn apply_authority_overrides(
+        tx: &mut evm2::ethereum::TxEnvelope,
+        overrides: &[(usize, Address)],
+    ) {
+        EthEvmNetwork::apply_authority_overrides(tx, overrides);
     }
 }
 
@@ -681,6 +702,7 @@ pub trait AnyInspector:
     + OpInspector
     + BaseInspector
     + MonadInspector
+    + ArcInspector
 {
 }
 
@@ -690,6 +712,7 @@ impl<I> AnyInspector for I where
         + OpInspector
         + BaseInspector
         + MonadInspector
+        + ArcInspector
 {
 }
 
@@ -725,6 +748,17 @@ impl<I: Inspector<TypesFor<MonadEvmNetwork>>> MonadInspector for I {}
 pub trait MonadInspector {}
 #[cfg(not(feature = "monad"))]
 impl<I> MonadInspector for I {}
+
+/// An inspector usable with Arc.
+#[cfg(feature = "arc")]
+pub trait ArcInspector: Inspector<TypesFor<ArcEvmNetwork>> {}
+#[cfg(feature = "arc")]
+impl<I: Inspector<TypesFor<ArcEvmNetwork>>> ArcInspector for I {}
+/// An inspector usable with Arc.
+#[cfg(not(feature = "arc"))]
+pub trait ArcInspector {}
+#[cfg(not(feature = "arc"))]
+impl<I> ArcInspector for I {}
 
 /// Converts a family result into a network-neutral one.
 pub fn exec_result<N: AnvilEvmNetwork>(result: TxResult<TypesFor<N>>) -> ExecResult {
@@ -824,6 +858,24 @@ impl<T: evm2::EvmTypes> PrecompileProvider<T> for AnvilPrecompiles<'_, T> {
         addresses.sort_unstable();
         addresses.dedup();
         addresses
+    }
+
+    fn warm_addresses(&self, warm: &mut evm2::evm::PrewarmSet) {
+        // Network precompiles can start cold. Preserve accounts warmed by the transaction.
+        if self.removed.is_empty() {
+            self.inner.warm_addresses(warm);
+        } else {
+            let mut protocol = evm2::evm::PrewarmSet::default();
+            self.inner.warm_addresses(&mut protocol);
+            for address in self.inner.addresses() {
+                if !self.removed.contains(&address) && protocol.is_warm(&address) {
+                    warm.warm(&address);
+                }
+            }
+        }
+        for address in self.extra.keys() {
+            warm.warm(address);
+        }
     }
 
     fn precompile_ids(&self) -> Vec<(Address, PrecompileId)> {
@@ -986,5 +1038,16 @@ mod tests {
         let converted = EthEvmNetwork::transaction_envelope(&envelope).unwrap();
         assert_eq!(converted, decode_envelope::<EthEvmNetwork>(&envelope).unwrap());
         assert!(std::ptr::eq(converted.input().as_ptr(), envelope.input().as_ptr()));
+    }
+
+    #[cfg(feature = "arc")]
+    #[test]
+    fn arc_precompile_wrapper_preserves_network_warmth() {
+        let inner = arc_evm2::arc_precompiles(Default::default());
+        let provider = AnvilPrecompiles::new(Box::new(inner), &EvmOptions::default());
+        let mut warm = evm2::evm::PrewarmSet::default();
+        provider.warm_addresses(&mut warm);
+        assert!(warm.is_cold(&arc_evm2::NATIVE_COIN_AUTHORITY_ADDRESS));
+        assert!(warm.is_warm(&Address::with_last_byte(1)));
     }
 }

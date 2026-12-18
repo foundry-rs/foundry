@@ -247,9 +247,10 @@ use base_evm2::L1BlockInfo;
 #[cfg(feature = "base")]
 use base_execution_base_tx::{ResolvedSender, TransactionAuthorizer};
 #[cfg(feature = "base")]
-use evm2::bytecode::Bytecode;
-#[cfg(feature = "base")]
 use foundry_evm_hardforks::BaseUpgrade;
+
+#[cfg(any(feature = "base", feature = "arc"))]
+use evm2::bytecode::Bytecode;
 
 #[cfg(feature = "optimism")]
 use foundry_evm_hardforks::OpHardfork;
@@ -5291,6 +5292,12 @@ impl<N: Network> Backend<N> {
             Self::apply_base_genesis(&mut **self.db.write().await, upgrade)?;
         }
 
+        #[cfg(feature = "arc")]
+        if self.networks.is_arc() && !self.is_fork() {
+            let chain_id = self.evm_env.read().cfg_env.chain_id;
+            Self::apply_arc_genesis(&mut **self.db.write().await, chain_id)?;
+        }
+
         // Initialize Tempo precompiles and fee tokens when in Tempo mode (not in fork mode).
         // In fork mode, precompiles are inherited from the forked origin.
         if self.networks.is_tempo() && !self.is_fork() {
@@ -5496,6 +5503,22 @@ impl<N: Network> Backend<N> {
             }
         }
 
+        Ok(())
+    }
+
+    /// Installs Arc's genesis accounts, including the stub for not-yet-active CallFrom.
+    #[cfg(feature = "arc")]
+    fn apply_arc_genesis(db: &mut dyn Db, chain_id: u64) -> Result<(), DatabaseError> {
+        let stub =
+            Bytecode::new_legacy(Bytes::from_static(arc_evm2::arc_precompile_stub(chain_id)));
+        for address in arc_evm2::ARC_PRECOMPILE_ADDRESSES {
+            let mut account = db.basic_ref(address)?.unwrap_or_default();
+            if account.is_empty_code_hash() {
+                account.set_code(stub.clone());
+                account.nonce = account.nonce.max(1);
+                db.insert_account(address, account);
+            }
+        }
         Ok(())
     }
 
@@ -6037,6 +6060,10 @@ impl<N: Network> Backend<N> {
                 _ => BaseUpgrade::Azul,
             };
             Self::apply_base_genesis(&mut *staged_db, upgrade)?;
+        }
+        #[cfg(feature = "arc")]
+        if self.networks.is_arc() {
+            Self::apply_arc_genesis(&mut *staged_db, local_chain_id)?;
         }
 
         Ok(StagedMemoryReset {

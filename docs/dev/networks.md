@@ -197,6 +197,20 @@ execution (block prefix and target replay, Anvil forced and mined replays) enabl
 per transaction, and pool admission never does. Test canonical execution, foreign-envelope skips,
 malformed envelopes, and rollback after failed protocol prestate.
 
+### Arc transaction execution
+
+The `arc` feature uses `arc-evm2` for native transfers, fees and precompiles. Keep both parts of
+`ArcSpecId` when selecting a historical fork: testnet activated Osaka before Zero5, so
+`arc:Zero4Osaka` and `arc:Zero4` use different Ethereum rules. The precompile provider decides
+which addresses start warm. Standalone execution seeds the five precompile accounts with nonce 1
+and the chain's stub code. Forks read those accounts from the source instead.
+
+Use a fork for the deployed USDC contract and its supply. Standalone Anvil does not reproduce Arc's
+block executor, including its accounting writes and base fee calculation. The current evm2 handlers
+reject some first-frame transfers during validation where arc-node would charge gas and revert.
+Nested transfer checks also precede inspector changes to the sender or created address. Do not rely
+on prank or broadcast to reproduce blocklist checks for rewritten frames.
+
 ## Tool coverage
 
 An integration is incomplete until the supported user workflows dispatch to the same execution
