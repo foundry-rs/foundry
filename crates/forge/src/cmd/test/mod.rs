@@ -323,6 +323,31 @@ impl TestExecutionOptions {
     }
 }
 
+/// Native inputs used for both ABI discovery and coverage cache identity.
+#[derive(Default)]
+pub(super) struct TestInputs {
+    pub(super) files: BTreeSet<PathBuf>,
+}
+
+impl TestInputs {
+    pub(super) fn collect(
+        config: &Config,
+        filter: &ProjectPathsAwareFilter,
+        extra: impl Iterator<Item = PathBuf>,
+    ) -> Self {
+        let mut inputs = Self::default();
+        let extensions = MultiCompilerLanguage::FILE_EXTENSIONS;
+        inputs.files.extend(source_files_iter(&config.src, extensions).chain(extra));
+        for path in source_files_iter(&config.test, extensions) {
+            // Keep fixtures even when the test path doesn't match.
+            if !path.is_sol_test() || filter.matches_path(&path) {
+                inputs.files.insert(path);
+            }
+        }
+        inputs
+    }
+}
+
 /// Config and EVM options for one network pass of a multi-network run.
 struct NetworkPass {
     config: Config,
@@ -1578,14 +1603,7 @@ impl TestArgs {
         test_filter: &ProjectPathsAwareFilter,
     ) -> Result<(BTreeSet<PathBuf>, ProjectCompileOutput)> {
         let mut project = config.create_project(config.cache, true)?;
-        let sources = source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
-            .chain(
-                // Preserve path-filter behavior for conventional test files while still
-                // scanning non-test fixtures under the test root.
-                source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS)
-                    .filter(|path| !path.is_sol_test() || test_filter.matches_path(path)),
-            )
-            .collect::<BTreeSet<_>>();
+        let sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
         // incremental ABI compilation after edits.
         let output = compile_abi_project_cached(
