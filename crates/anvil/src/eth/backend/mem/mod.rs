@@ -135,7 +135,7 @@ use anvil_core::{
 use anvil_rpc::error::{ErrorCode, RpcError};
 use chrono::Datelike;
 use evm2::{
-    AccountInfo, PrecompileError, Version,
+    AccountInfo, EvmFeatures, PrecompileError, Version,
     ethereum::{
         access_list_counts, eip7702::eip7702_authorization_gas, intrinsic_and_floor_gas,
         validate_floor_gas, validate_intrinsic_gas,
@@ -10746,8 +10746,11 @@ impl Backend<FoundryNetwork> {
 
                     let mut inspector = self.build_inspector();
 
-                    // transact
-                    inspector = inspector.with_simulation_logs(trace_transfers);
+                    // EIP-7708 already logs the transfer, so traceTransfers adds nothing.
+                    inspector = inspector.with_simulation_logs(
+                        trace_transfers
+                            && !Version::new(*evm_env.spec_id()).feature(EvmFeatures::EIP7708),
+                    );
                     trace!(target: "backend", env=?evm_env, spec=?evm_env.spec_id(),"simulate evm env");
                     let mut opts = self.evm_options(&evm_env);
                     opts.precompile_overrides = precompile_overrides.clone();
