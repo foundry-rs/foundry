@@ -588,8 +588,63 @@ impl<'a> AnchorIndex<'a> {
         });
         match entry {
             Some(_) => ItemAnchor::from_instruction(entry, self.ic_pc_map, item_id, loc),
-            None => self.simple(item_id, loc),
+            None => {
+                let anchor = self.simple(item_id, loc)?;
+                // Code that the optimizer merged with another function's runs for both, so it
+                // counts for neither.
+                let enters = |push: usize| {
+                    self.source_map.get(push).is_some_and(|element| {
+                        element.index().is_none()
+                            || (element.index() == Some(loc.source_id as u32)
+                                && element.offset() <= loc.bytes.start
+                                && element.offset() + element.length() >= loc.bytes.end)
+                    })
+                };
+                let shared = self
+                    .pcs
+                    .binary_search(&anchor.instruction)
+                    .is_ok_and(|ic| !self.block_entered_once(ic, &enters));
+                ensure!(!shared, "the code of {loc} is shared with another function's");
+                Ok(anchor)
+            }
         }
+    }
+
+    /// Returns whether at most one of the jumps to the `JUMPDEST` at `pc` is one that `enters`
+    /// accepts. The dispatcher's jumps are mapped to no source or to the whole contract, so one of
+    /// them cannot tell a function's code from the code of another function that the optimizer
+    /// merged with it, which the jump of every selector enters.
+    fn entered_once(&self, pc: u32, enters: &dyn Fn(usize) -> bool) -> bool {
+        let start = self.address_pushes.partition_point(|&(target, _)| target < pc);
+        self.address_pushes[start..]
+            .iter()
+            .take_while(|&&(target, _)| target == pc)
+            .filter(|&&(_, push)| enters(push))
+            .count()
+            <= 1
+    }
+
+    /// Returns whether the block that holds the instruction `ic` is entered once, as
+    /// [`Self::entered_once`]. An instruction that does not start a block sits in the straight
+    /// line from the block's `JUMPDEST`.
+    fn block_entered_once(&self, ic: usize, enters: &dyn Fn(usize) -> bool) -> bool {
+        for before in (0..=ic).rev() {
+            let Some(&pc) = self.pcs.get(before) else { return false };
+            match self.bytecode.get(pc as usize) {
+                Some(&opcode::JUMPDEST) => return self.entered_once(pc, enters),
+                Some(
+                    &(opcode::JUMP
+                    | opcode::STOP
+                    | opcode::RETURN
+                    | opcode::REVERT
+                    | opcode::INVALID
+                    | opcode::SELFDESTRUCT),
+                ) if before < ic => return true,
+                Some(_) => {}
+                None => return false,
+            }
+        }
+        true
     }
 
     /// Returns whether execution can fall through from `from` into the `JUMPDEST` `to`.
@@ -897,19 +952,6 @@ impl<'a> AnchorIndex<'a> {
                         && element.offset() + element.length() >= arm.bytes.end)
             })
         };
-        // The dispatcher's jumps are mapped to no source or to the whole contract, so one of them
-        // cannot tell the arm's run from the run of another function that the optimizer merged
-        // with it, which every selector's jump enters. A run is the arm's only when one jump
-        // enters it.
-        let entered_once = |pc: u32| {
-            let start = self.address_pushes.partition_point(|&(target, _)| target < pc);
-            self.address_pushes[start..]
-                .iter()
-                .take_while(|&&(target, _)| target == pc)
-                .filter(|&&(_, push)| enters(push))
-                .count()
-                <= 1
-        };
         let mut ic = first;
         loop {
             let pc = *self.pcs.get(ic)?;
@@ -919,7 +961,7 @@ impl<'a> AnchorIndex<'a> {
                     .iter()
                     .take_while(|&&(target, _)| target == pc)
                     .any(|&(_, push)| push >= ic || !enters(push))
-                    || !entered_once(pc)
+                    || !self.entered_once(pc, &enters)
                 {
                     return None;
                 }
@@ -936,25 +978,8 @@ impl<'a> AnchorIndex<'a> {
                 _ => break,
             }
         }
-        // A run that does not start a block sits in the straight line from the block's `JUMPDEST`,
-        // which the jumps of other functions can enter too.
-        for ic in (0..=first).rev() {
-            let pc = *self.pcs.get(ic)?;
-            match *self.bytecode.get(pc as usize)? {
-                opcode::JUMPDEST if !entered_once(pc) => return None,
-                opcode::JUMPDEST => break,
-                opcode::JUMP
-                | opcode::STOP
-                | opcode::RETURN
-                | opcode::REVERT
-                | opcode::INVALID
-                | opcode::SELFDESTRUCT
-                    if ic < first =>
-                {
-                    break;
-                }
-                _ => {}
-            }
+        if !self.block_entered_once(first, &enters) {
+            return None;
         }
         let anchor =
             ItemAnchor::from_instruction(Some(first), self.ic_pc_map, item_id, arm).ok()?;
