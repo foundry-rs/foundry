@@ -283,11 +283,7 @@ impl SymbolicExecutor {
                     return self.retry_with_merged_loop_exits(&input, err, completed_paths);
                 }
                 Err(err) => {
-                    return SymbolicRunResult::Incomplete {
-                        kind: err.stop_reason(),
-                        reason: err.to_string(),
-                        stats: self.stats_with_paths(completed_paths),
-                    };
+                    return self.incomplete_with_paths(&err, completed_paths);
                 }
             };
 
@@ -311,11 +307,7 @@ impl SymbolicExecutor {
             }
 
             if let Err(err) = self.check_timeout() {
-                return SymbolicRunResult::Incomplete {
-                    kind: err.stop_reason(),
-                    reason: err.to_string(),
-                    stats: self.stats_with_paths(completed_paths),
-                };
+                return self.incomplete_with_paths(&err, completed_paths);
             }
 
             self.deferred_incomplete = None;
@@ -323,11 +315,7 @@ impl SymbolicExecutor {
             result = match self.run_inner(&input, None, &mut completed_paths) {
                 Ok(result) => result,
                 Err(err) => {
-                    return SymbolicRunResult::Incomplete {
-                        kind: err.stop_reason(),
-                        reason: err.to_string(),
-                        stats: self.stats_with_paths(completed_paths),
-                    };
+                    return self.incomplete_with_paths(&err, completed_paths);
                 }
             };
         }
@@ -1131,6 +1119,19 @@ impl SymbolicExecutor {
         let mut stats = self.solver.stats();
         stats.paths = paths;
         stats
+    }
+
+    /// Returns the incomplete result for a run that `err` stopped after `paths` completed paths.
+    pub(super) fn incomplete_with_paths(
+        &self,
+        err: &SymbolicError,
+        paths: usize,
+    ) -> SymbolicRunResult {
+        SymbolicRunResult::Incomplete {
+            kind: err.stop_reason(),
+            reason: err.to_string(),
+            stats: self.stats_with_paths(paths),
+        }
     }
 }
 
