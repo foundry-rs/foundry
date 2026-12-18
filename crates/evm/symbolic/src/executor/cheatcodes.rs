@@ -2432,6 +2432,11 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.revertToState snapshot",
                 )?;
+                if state.world.is_backend_snapshot(id) {
+                    return Err(SymbolicError::Unsupported(
+                        "symbolic vm.revertToState to a snapshot taken before the test",
+                    ));
+                }
                 // Like Forge, persistence survives the restore, so the aliases that name
                 // persistent accounts do too, including those of CREATE2s that collided with them.
                 let persistent_aliases = state

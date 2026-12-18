@@ -3179,6 +3179,86 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Snapshots `setUp` took keep their ids: the test cannot revert to one symbolically, but it can
+// delete one, and its own snapshots continue after them.
+#[forgetest_init]
+fn symbolic_vm_state_snapshots_from_setup(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSetupSnapshots.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SnapshotCounter {
+    uint256 public n;
+
+    function inc() external {
+        n++;
+    }
+}
+
+contract SymbolicSetupSnapshots is Test {
+    SnapshotCounter counter;
+    uint256 snapshotId;
+    uint256 deletedId;
+
+    function setUp() public {
+        counter = new SnapshotCounter();
+        snapshotId = vm.snapshotState();
+        deletedId = vm.snapshotState();
+        vm.deleteStateSnapshot(deletedId);
+    }
+
+    function checkRevertToSetupSnapshot(uint256 x) public {
+        counter.inc();
+        vm.revertToState(snapshotId);
+        if (x == 42) assertEq(counter.n(), 1);
+    }
+
+    function checkOwnSnapshotIds() public {
+        uint256 own = vm.snapshotState();
+        assertEq(own, 2);
+        counter.inc();
+        assertTrue(vm.revertToState(own));
+        assertEq(counter.n(), 0);
+        assertFalse(vm.revertToState(deletedId));
+    }
+
+    function checkDeleteSetupSnapshot() public {
+        assertTrue(vm.deleteStateSnapshot(snapshotId));
+        assertFalse(vm.revertToState(snapshotId));
+    }
+
+    function checkDeleteAllSnapshots() public {
+        vm.deleteStateSnapshots();
+        assertFalse(vm.revertToState(snapshotId));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicSetupSnapshots",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+Ran 4 tests for test/SymbolicSetupSnapshots.t.sol:SymbolicSetupSnapshots
+[PASS] checkDeleteAllSnapshots() ([METRICS])
+[PASS] checkDeleteSetupSnapshot() ([METRICS])
+[PASS] checkOwnSnapshotIds() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.revertToState to a snapshot taken before the test] checkRevertToSetupSnapshot(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+
+...
+"#]]);
+}
+
 // `vm.randomBytes` with concrete and bounded symbolic lengths, and the `vm.randomUint` edge
 // cases Forge rejects or fixes.
 #[forgetest_init]
