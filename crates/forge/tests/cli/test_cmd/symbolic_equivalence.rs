@@ -676,3 +676,509 @@ Error: forge equivalence only supports Ethereum hardforks, not `tempo:T3`
 
 "#]]);
 }
+
+#[forgetest]
+fn equivalence_shares_multi_call_token_pipeline_symbols(prj: _, cmd: _) {
+    prj.add_source(
+        "Pipelines.sol",
+        r#"
+interface IERC20Like {
+    function transferFrom(address from, address to, uint256 amount) external returns (bool);
+    function approve(address spender, uint256 amount) external returns (bool);
+}
+
+interface IVaultLike {
+    function deposit(uint256 assets, address receiver) external returns (uint256);
+}
+
+contract HighLevelRouter {
+    function _callOptionalReturnBool(address token, bytes memory data) private returns (bool ok) {
+        assembly {
+            mstore(0x00, 0)
+            let success := call(gas(), token, 0, add(data, 0x20), mload(data), 0x00, 0x20)
+            let rds := returndatasize()
+            ok := and(success, or(iszero(rds), and(gt(rds, 31), eq(mload(0x00), 1))))
+        }
+    }
+
+    function _safeTransferFrom(address token, address from, address to, uint256 amount) private {
+        require(
+            _callOptionalReturnBool(
+                token,
+                abi.encodeCall(IERC20Like.transferFrom, (from, to, amount))
+            )
+        );
+    }
+
+    function _forceApprove(address token, address spender, uint256 amount) private {
+        bytes memory approveCall = abi.encodeCall(IERC20Like.approve, (spender, amount));
+        if (!_callOptionalReturnBool(token, approveCall)) {
+            require(
+                _callOptionalReturnBool(token, abi.encodeCall(IERC20Like.approve, (spender, 0)))
+            );
+            require(_callOptionalReturnBool(token, approveCall));
+        }
+    }
+
+    function supply(address token, address vault, uint256 amount) external returns (uint256 shares) {
+        _safeTransferFrom(token, msg.sender, address(this), amount);
+        _forceApprove(token, vault, amount);
+        bytes memory dep = abi.encodeCall(IVaultLike.deposit, (amount, msg.sender));
+        assembly {
+            let success := call(gas(), vault, 0, add(dep, 0x20), mload(dep), 0x00, 0x20)
+            if or(iszero(success), lt(returndatasize(), 0x20)) {
+                revert(0, 0)
+            }
+            shares := mload(0x00)
+        }
+    }
+}
+
+contract AssemblyRouter {
+    function _optionalBoolCall(address token, uint256 ptr, uint256 len) private returns (bool ok) {
+        assembly {
+            mstore(0x00, 0)
+            let success := call(gas(), token, 0, ptr, len, 0x00, 0x20)
+            let rds := returndatasize()
+            ok := and(success, or(iszero(rds), and(gt(rds, 31), eq(mload(0x00), 1))))
+        }
+    }
+
+    function supply(address token, address vault, uint256 amount) external returns (uint256 shares) {
+        uint256 ptr;
+        assembly {
+            ptr := mload(0x40)
+            // transferFrom(msg.sender, address(this), amount) — unmasked caller() tests bound folding
+            mstore(ptr, shl(224, 0x23b872dd))
+            mstore(add(ptr, 0x04), caller())
+            mstore(add(ptr, 0x24), address())
+            mstore(add(ptr, 0x44), amount)
+        }
+        require(_optionalBoolCall(token, ptr, 0x64));
+
+        assembly {
+            // approve(vault, amount)
+            mstore(ptr, shl(224, 0x095ea7b3))
+            mstore(add(ptr, 0x04), and(vault, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 0x24), amount)
+        }
+        if (!_optionalBoolCall(token, ptr, 0x44)) {
+            assembly {
+                mstore(add(ptr, 0x24), 0)
+            }
+            require(_optionalBoolCall(token, ptr, 0x44));
+            assembly {
+                mstore(add(ptr, 0x24), amount)
+            }
+            require(_optionalBoolCall(token, ptr, 0x44));
+        }
+
+        assembly {
+            // deposit(amount, msg.sender) -> uint256
+            mstore(ptr, shl(224, 0x6e553f65))
+            mstore(add(ptr, 0x04), amount)
+            mstore(add(ptr, 0x24), caller())
+            let success := call(gas(), vault, 0, ptr, 0x44, 0x00, 0x20)
+            if or(iszero(success), lt(returndatasize(), 0x20)) {
+                revert(0, 0)
+            }
+            shares := mload(0x00)
+        }
+    }
+}
+
+contract BrokenFallbackRouter {
+    function _optionalBoolCall(address token, bytes memory data) private returns (bool ok) {
+        assembly {
+            mstore(0x00, 0)
+            let success := call(gas(), token, 0, add(data, 0x20), mload(data), 0x00, 0x20)
+            let rds := returndatasize()
+            ok := and(success, or(iszero(rds), and(gt(rds, 31), eq(mload(0x00), 1))))
+        }
+    }
+
+    function supply(address token, address vault, uint256 amount) external returns (uint256 shares) {
+        require(
+            _optionalBoolCall(
+                token,
+                abi.encodeCall(IERC20Like.transferFrom, (msg.sender, address(this), amount))
+            )
+        );
+        bytes memory approveCall = abi.encodeCall(IERC20Like.approve, (vault, amount));
+        if (!_optionalBoolCall(token, approveCall)) {
+            // Bug: resets allowance to 1 instead of 0.
+            require(_optionalBoolCall(token, abi.encodeCall(IERC20Like.approve, (vault, 1))));
+            require(_optionalBoolCall(token, approveCall));
+        }
+        bytes memory dep = abi.encodeCall(IVaultLike.deposit, (amount, msg.sender));
+        assembly {
+            let success := call(gas(), vault, 0, add(dep, 0x20), mload(dep), 0x00, 0x20)
+            if or(iszero(success), lt(returndatasize(), 0x20)) {
+                revert(0, 0)
+            }
+            shares := mload(0x00)
+        }
+    }
+}
+"#,
+    );
+
+    let high_level = deployed_bytecode(&mut cmd, "HighLevelRouter");
+    let assembly = deployed_bytecode(&mut cmd, "AssemblyRouter");
+    let broken = deployed_bytecode(&mut cmd, "BrokenFallbackRouter");
+
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &high_level,
+            "--code-b",
+            &assembly,
+            "--sig",
+            "supply(address,address,uint256)",
+            "--promise-no-reent",
+            "--value",
+            "0",
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let json: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(json["status"], "equivalent", "{json}");
+    // Symbol sharing prunes contradicting unknown-call branches on side B directly, keeping total
+    // explored paths linear rather than quadratic in per-side call outcomes.
+    let paths = json["stats"]["paths"].as_u64().unwrap();
+    assert!(paths <= 250, "expected linear path count with symbol sharing, got {paths}: {json}");
+
+    // Changing the fallback reset from `approve(vault, 0)` to `approve(vault, 1)` prevents call
+    // matching on the fallback path and is caught.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &high_level,
+            "--code-b",
+            &broken,
+            "--sig",
+            "supply(address,address,uint256)",
+            "--promise-no-reent",
+            "--value",
+            "0",
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 8 calls into unknown code, depends on GAS
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_respects_unknown_call_ordinals_and_commuted_calls(prj: _, cmd: _) {
+    prj.add_source(
+        "Ordinals.sol",
+        r#"
+contract RepeatReadA {
+    function _readWord(address target, bytes memory payload) private view returns (uint256 word) {
+        assembly {
+            let ok := staticcall(gas(), target, add(payload, 0x20), mload(payload), 0x00, 0x20)
+            if or(iszero(ok), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            word := mload(0x00)
+        }
+    }
+
+    function readTwice(address target, uint256 key) external view returns (uint256) {
+        bytes memory payload = abi.encodeWithSelector(bytes4(0x12345678), key);
+        uint256 w1 = _readWord(target, payload);
+        uint256 w2 = _readWord(target, payload);
+        return w1 ^ w2;
+    }
+}
+
+contract RepeatReadB {
+    function readTwice(address target, uint256 key) external view returns (uint256 out) {
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, shl(224, 0x12345678))
+            mstore(add(ptr, 0x04), key)
+            let ok1 := staticcall(gas(), target, ptr, 0x24, 0x00, 0x20)
+            if or(iszero(ok1), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            let first := mload(0x00)
+            let ok2 := staticcall(gas(), target, ptr, 0x24, 0x00, 0x20)
+            if or(iszero(ok2), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            out := xor(first, mload(0x00))
+        }
+    }
+}
+
+contract AssumeRepeatIdentical {
+    function readTwice(address target, uint256 key) external view returns (uint256) {
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, shl(224, 0x12345678))
+            mstore(add(ptr, 0x04), key)
+            let ok1 := staticcall(gas(), target, ptr, 0x24, 0x00, 0x20)
+            if or(iszero(ok1), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            let ok2 := staticcall(gas(), target, ptr, 0x24, 0x00, 0x20)
+            if or(iszero(ok2), lt(returndatasize(), 0x20)) { revert(0, 0) }
+        }
+        return 0;
+    }
+}
+
+contract CommutedAb {
+    function sum(address a, address b, uint256 x) external view returns (uint256 out) {
+        bytes memory payload = abi.encodeWithSelector(bytes4(0x12345678), x);
+        assembly {
+            let ptr := add(payload, 0x20)
+            let len := mload(payload)
+            let okA := staticcall(gas(), a, ptr, len, 0x00, 0x20)
+            let rdsA := returndatasize()
+            let valA := mload(0x00)
+            let okB := staticcall(gas(), b, ptr, len, 0x00, 0x20)
+            let rdsB := returndatasize()
+            let valB := mload(0x00)
+            if or(or(iszero(okA), iszero(okB)), or(lt(rdsA, 0x20), lt(rdsB, 0x20))) {
+                revert(0, 0)
+            }
+            out := add(valA, valB)
+        }
+    }
+}
+
+contract CommutedBa {
+    function sum(address a, address b, uint256 x) external view returns (uint256 out) {
+        bytes memory payload = abi.encodeWithSelector(bytes4(0x12345678), x);
+        assembly {
+            let ptr := add(payload, 0x20)
+            let len := mload(payload)
+            let okB := staticcall(gas(), b, ptr, len, 0x00, 0x20)
+            let rdsB := returndatasize()
+            let valB := mload(0x00)
+            let okA := staticcall(gas(), a, ptr, len, 0x00, 0x20)
+            let rdsA := returndatasize()
+            let valA := mload(0x00)
+            if or(or(iszero(okA), iszero(okB)), or(lt(rdsA, 0x20), lt(rdsB, 0x20))) {
+                revert(0, 0)
+            }
+            out := add(valA, valB)
+        }
+    }
+}
+"#,
+    );
+
+    let repeat_a = deployed_bytecode(&mut cmd, "RepeatReadA");
+    let repeat_b = deployed_bytecode(&mut cmd, "RepeatReadB");
+    let assume_same = deployed_bytecode(&mut cmd, "AssumeRepeatIdentical");
+    let commuted_ab = deployed_bytecode(&mut cmd, "CommutedAb");
+    let commuted_ba = deployed_bytecode(&mut cmd, "CommutedBa");
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &repeat_a,
+            "--code-b",
+            &repeat_b,
+            "--sig",
+            "readTwice(address,uint256)",
+            "--value",
+            "0",
+        ])
+        .assert_success();
+
+    // Two identical calls on the same path have ordinals 0 and 1, so their answers are not assumed
+    // equal to each other.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &repeat_a,
+            "--code-b",
+            &assume_same,
+            "--sig",
+            "readTwice(address,uint256)",
+            "--value",
+            "0",
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 4 calls into unknown code, depends on GAS
+
+"#]]);
+
+    // Commuted independent STATICCALLs remain equivalent even when `a == b`.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &commuted_ab,
+            "--code-b",
+            &commuted_ba,
+            "--sig",
+            "sum(address,address,uint256)",
+            "--value",
+            "0",
+        ])
+        .assert_success();
+}
+
+#[forgetest]
+fn equivalence_matches_aliased_symbolic_call_targets(prj: _, cmd: _) {
+    prj.add_source(
+        "AliasedTargets.sol",
+        r#"
+contract SymbolicAliasSecondCall {
+    function pair(address a, address b, uint256 x) external view returns (bool out) {
+        bytes memory payload = abi.encodeWithSelector(bytes4(0x12345678), x);
+        bool ok1;
+        assembly {
+            ok1 := staticcall(gas(), a, add(payload, 0x20), mload(payload), 0x00, 0x00)
+        }
+        require(ok1);
+        if (b == a) {
+            assembly {
+                out := staticcall(gas(), b, add(payload, 0x20), mload(payload), 0x00, 0x00)
+            }
+            return out;
+        }
+        return true;
+    }
+}
+
+contract DirectAliasSecondCall {
+    function pair(address a, address b, uint256 x) external view returns (bool out) {
+        bytes memory payload = abi.encodeWithSelector(bytes4(0x12345678), x);
+        bool ok1;
+        assembly {
+            ok1 := staticcall(gas(), a, add(payload, 0x20), mload(payload), 0x00, 0x00)
+        }
+        require(ok1);
+        if (b == a) {
+            assembly {
+                out := staticcall(gas(), a, add(payload, 0x20), mload(payload), 0x00, 0x00)
+            }
+            return out;
+        }
+        return true;
+    }
+}
+
+contract SymbolicCallerTarget {
+    function ping(address target, uint256 x) external view returns (bool ok) {
+        // Exclude pre-installed system/harness contracts so both sides reach unknown-code calls.
+        require(uint160(target) >= uint160(0x1000000000000000000000000000000000000000));
+        require(target != 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+        require(target != 0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+        require(target != 0x4e59b44847b379578588920cA78FbF26c0B4956C);
+        if (target == msg.sender) {
+            bytes memory payload = abi.encodeWithSelector(bytes4(0x12345678), x);
+            assembly {
+                ok := staticcall(gas(), target, add(payload, 0x20), mload(payload), 0x00, 0x00)
+            }
+            return ok;
+        }
+        return false;
+    }
+}
+
+contract DirectCallerTarget {
+    function ping(address target, uint256 x) external view returns (bool ok) {
+        require(uint160(target) >= uint160(0x1000000000000000000000000000000000000000));
+        require(target != 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+        require(target != 0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+        require(target != 0x4e59b44847b379578588920cA78FbF26c0B4956C);
+        if (target == msg.sender) {
+            bytes memory payload = abi.encodeWithSelector(bytes4(0x12345678), x);
+            assembly {
+                ok := staticcall(gas(), caller(), add(payload, 0x20), mload(payload), 0x00, 0x00)
+            }
+            return ok;
+        }
+        return false;
+    }
+}
+
+contract HardcodedDefaultSenderTarget {
+    function ping(address target, uint256 x) external view returns (bool ok) {
+        require(uint160(target) >= uint160(0x1000000000000000000000000000000000000000));
+        require(target != 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+        require(target != 0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+        require(target != 0x4e59b44847b379578588920cA78FbF26c0B4956C);
+        if (target == msg.sender) {
+            bytes memory payload = abi.encodeWithSelector(bytes4(0x12345678), x);
+            assembly {
+                ok := staticcall(
+                    gas(),
+                    0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38,
+                    add(payload, 0x20),
+                    mload(payload),
+                    0x00,
+                    0x00
+                )
+            }
+            return ok;
+        }
+        return false;
+    }
+}
+"#,
+    );
+
+    let symbolic_alias = deployed_bytecode(&mut cmd, "SymbolicAliasSecondCall");
+    let direct_alias = deployed_bytecode(&mut cmd, "DirectAliasSecondCall");
+    let symbolic_caller = deployed_bytecode(&mut cmd, "SymbolicCallerTarget");
+    let direct_caller = deployed_bytecode(&mut cmd, "DirectCallerTarget");
+    let hardcoded_default = deployed_bytecode(&mut cmd, "HardcodedDefaultSenderTarget");
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &symbolic_alias,
+            "--code-b",
+            &direct_alias,
+            "--sig",
+            "pair(address,address,uint256)",
+            "--value",
+            "0",
+        ])
+        .assert_success();
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &symbolic_caller,
+            "--code-b",
+            &direct_caller,
+            "--sig",
+            "ping(address,uint256)",
+            "--value",
+            "0",
+        ])
+        .assert_success();
+
+    // `input.sender` is only the internal representative slot for the symbolic `msg.sender`; a
+    // candidate branch `target == msg.sender` must record `env_caller`, not the concrete default
+    // sender address.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &hardcoded_default,
+            "--code-b",
+            &symbolic_caller,
+            "--sig",
+            "ping(address,uint256)",
+            "--value",
+            "0",
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS, needs tx.origin to differ from the sender
+
+"#]]);
+}

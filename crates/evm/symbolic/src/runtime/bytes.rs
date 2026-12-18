@@ -353,6 +353,18 @@ impl SymBytes {
         SymExpr::from_bytes(cx, bytes)
     }
 
+    pub(crate) fn try_word_fragment_at(
+        &self,
+        cx: &mut SymCx,
+        offset: usize,
+        len: usize,
+    ) -> Option<SymExpr> {
+        if offset >= self.len() {
+            return Some(SymExpr::zero(cx));
+        }
+        self.word_fragment_at(cx, offset, len, 0)
+    }
+
     fn word_fragment_at(
         &self,
         cx: &mut SymCx,

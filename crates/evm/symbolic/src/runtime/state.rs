@@ -21,6 +21,7 @@ struct ConstraintFacts {
     known_true: HashSet<SymBoolExpr>,
     known_false: HashSet<SymBoolExpr>,
     forced_exprs: HashMap<SymExpr, U256>,
+    upper_bounds: HashMap<SymExpr, U256>,
 }
 
 #[derive(Default)]
@@ -34,6 +35,14 @@ impl ConstraintFacts {
         let mut known_true = HashSet::default();
         let mut known_false = HashSet::default();
         let mut forced_exprs = HashMap::default();
+        let mut upper_bounds = HashMap::default();
+        let record_upper_bound =
+            |bounds: &mut HashMap<SymExpr, U256>, expr: &SymExpr, bound: U256| {
+                bounds
+                    .entry(expr.clone())
+                    .and_modify(|current| *current = (*current).min(bound))
+                    .or_insert(bound);
+            };
         let mut pending = constraints.iter().collect::<Vec<_>>();
         while let Some(constraint) = pending.pop() {
             if !known_true.insert(constraint.clone()) {
@@ -47,14 +56,34 @@ impl ConstraintFacts {
                 SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
                     if let Some(value) = right.as_const() {
                         forced_exprs.entry(left.clone()).or_insert(value);
+                        record_upper_bound(&mut upper_bounds, left, value);
                     } else if let Some(value) = left.as_const() {
                         forced_exprs.entry(right.clone()).or_insert(value);
+                        record_upper_bound(&mut upper_bounds, right, value);
+                    } else if let Some((source, mask)) =
+                        masked_eq_pair(left, right).or_else(|| masked_eq_pair(right, left))
+                    {
+                        record_upper_bound(&mut upper_bounds, source, mask);
+                    }
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Ult, expr, limit)
+                | SymBoolExprKind::Cmp(SymCmpOp::Ugt, limit, expr) => {
+                    if let Some(limit) = limit.as_const()
+                        && !limit.is_zero()
+                    {
+                        record_upper_bound(&mut upper_bounds, expr, limit - U256::ONE);
+                    }
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Ule, expr, limit)
+                | SymBoolExprKind::Cmp(SymCmpOp::Uge, limit, expr) => {
+                    if let Some(limit) = limit.as_const() {
+                        record_upper_bound(&mut upper_bounds, expr, limit);
                     }
                 }
                 SymBoolExprKind::Const(_) | SymBoolExprKind::Cmp(..) => {}
             }
         }
-        Self { known_true, known_false, forced_exprs }
+        Self { known_true, known_false, forced_exprs, upper_bounds }
     }
 
     fn eval_known_bool(&self, cond: &SymBoolExpr) -> Option<bool> {
@@ -83,6 +112,17 @@ impl ConstraintFacts {
             }
             SymBoolExprKind::Cmp(..) => None,
         }
+    }
+}
+
+fn masked_eq_pair<'a>(expr: &'a SymExpr, candidate: &'a SymExpr) -> Option<(&'a SymExpr, U256)> {
+    let SymExprKind::BinOp(SymBinOp::And, left, right) = candidate.kind() else { return None };
+    if left == expr {
+        right.as_const().map(|mask| (expr, mask))
+    } else if right == expr {
+        left.as_const().map(|mask| (expr, mask))
+    } else {
+        None
     }
 }
 
@@ -161,7 +201,30 @@ fn simplify_expr_cached(
         SymExprKind::BinOp(op, left, right) => {
             let left = simplify_expr_cached(cx, left, model, facts, cache);
             let right = simplify_expr_cached(cx, right, model, facts, cache);
-            SymExpr::binop(cx, *op, left, right)
+            if *op == SymBinOp::And {
+                if let Some(mask) = right.as_const()
+                    && mask_low_bits(mask).is_some()
+                    && facts.upper_bounds.get(&left).is_some_and(|ub| *ub <= mask)
+                {
+                    left
+                } else if let Some(mask) = left.as_const()
+                    && mask_low_bits(mask).is_some()
+                    && facts.upper_bounds.get(&right).is_some_and(|ub| *ub <= mask)
+                {
+                    right
+                } else {
+                    SymExpr::binop(cx, *op, left, right)
+                }
+            } else if *op == SymBinOp::Shr
+                && let Some(shift) = right.as_const()
+                && let Some(ub) = facts.upper_bounds.get(&left)
+                && (shift >= U256::from(256)
+                    || usize::try_from(shift).is_ok_and(|bits| (*ub >> bits).is_zero()))
+            {
+                SymExpr::zero(cx)
+            } else {
+                SymExpr::binop(cx, *op, left, right)
+            }
         }
         SymExprKind::TernOp(op, left, right, modulus) => {
             let left = simplify_expr_cached(cx, left, model, facts, cache);
@@ -1959,6 +2022,8 @@ pub(crate) struct UnknownCall {
     /// The caller's world when the call was made, whose storage the callee may read.
     pub(crate) caller_world: SymbolicWorld,
     pub(crate) caller_balance: SymExpr,
+    /// Number of earlier unknown calls on the same path that had equal inputs.
+    pub(crate) ordinal: SymExpr,
     pub(crate) success: SymExpr,
     pub(crate) output_len: SymExpr,
     pub(crate) output: SymBytes,
