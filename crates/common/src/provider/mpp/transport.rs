@@ -12,6 +12,7 @@ use mpp::{
     client::{
         PaymentContext, PaymentProvider, TempoAccountsProvider, channel_ops,
         tempo::{
+            TempoClientError,
             autoswap::{AutoswapConfig, DEFAULT_SLIPPAGE_BPS},
             session::store::{SqliteChannelStore, SqliteChannelStoreOptions},
         },
@@ -237,14 +238,10 @@ impl LazyAccountsProvider {
         challenge: &PaymentChallenge,
     ) -> Result<TempoAccountsProvider, MppError> {
         let (Some(accounts_store), Some(key)) = (store, key) else {
-            let chain_id = extract_challenge_chain_and_currency(challenge)
-                .0
-                .unwrap_or_else(|| channel_ops::resolve_chain_id(challenge));
             return Err(MppError::InvalidConfig(format!(
                 "RPC endpoint returned HTTP 402 Payment Required, but Foundry's Tempo Accounts \
-                 store has no access key that can pay it\n\nAuthorize an access key with:\n  \
-                 cast tempo login --chain-id {chain_id}\n\nIn a headless environment, use:\n  \
-                 cast tempo login --chain-id {chain_id} --no-browser"
+                 store has no access key that can pay it\n\n{}",
+                login_guidance(challenge)
             )));
         };
         let mut providers = lock_map(&self.inner);
@@ -382,13 +379,7 @@ impl PaymentProvider for LazyAccountsProvider {
 
     async fn pay(&self, challenge: &PaymentChallenge) -> Result<PaymentCredential, MppError> {
         let (provider, funding) = self.resolve_for_payment(challenge).await?;
-        match provider.pay(challenge).await {
-            Ok(credential) => Ok(credential),
-            Err(error @ MppError::InsufficientBalance(_)) => {
-                Err(with_funding_help(error, &funding))
-            }
-            Err(error) => Err(error),
-        }
+        provider.pay(challenge).await.map_err(|error| with_payment_help(error, challenge, &funding))
     }
 
     async fn pay_with_context(
@@ -397,13 +388,10 @@ impl PaymentProvider for LazyAccountsProvider {
         context: PaymentContext,
     ) -> Result<PaymentCredential, MppError> {
         let (provider, funding) = self.resolve_for_payment(challenge).await?;
-        match provider.pay_with_context(challenge, context).await {
-            Ok(credential) => Ok(credential),
-            Err(error @ MppError::InsufficientBalance(_)) => {
-                Err(with_funding_help(error, &funding))
-            }
-            Err(error) => Err(error),
-        }
+        provider
+            .pay_with_context(challenge, context)
+            .await
+            .map_err(|error| with_payment_help(error, challenge, &funding))
     }
 
     async fn prepare_http_payment_challenge(
@@ -725,6 +713,38 @@ fn with_funding_help(error: MppError, context: &FundingContext) -> MppError {
     MppError::InsufficientBalance(Some(format!("{error}{}", context.help())))
 }
 
+fn with_payment_help(
+    error: MppError,
+    challenge: &PaymentChallenge,
+    funding: &FundingContext,
+) -> MppError {
+    match error {
+        MppError::InsufficientBalance(_) => with_funding_help(error, funding),
+        MppError::Tempo(TempoClientError::SpendingLimitExceeded { .. })
+            if extract_challenge_chain_and_currency(challenge)
+                .1
+                .and_then(|currency| currency.parse::<Address>().ok())
+                == Some(crate::tempo::PATH_USD_ADDRESS) =>
+        {
+            MppError::InvalidConfig(format!(
+                "The Tempo access key that pays has used up its spending limit.\n\n{}",
+                login_guidance(challenge)
+            ))
+        }
+        error => error,
+    }
+}
+
+fn login_guidance(challenge: &PaymentChallenge) -> String {
+    let chain_id = extract_challenge_chain_and_currency(challenge)
+        .0
+        .unwrap_or_else(|| channel_ops::resolve_chain_id(challenge));
+    format!(
+        "Authorize an access key with:\n  cast tempo login --chain-id {chain_id}\n\nIn a headless \
+         environment, use:\n  cast tempo login --chain-id {chain_id} --no-browser"
+    )
+}
+
 fn insufficient_balance_details(error: &TransportError) -> Option<PaymentErrorDetails> {
     let RpcError::Transport(kind) = error else {
         return None;
@@ -818,7 +838,11 @@ mod tests {
     use alloy_provider::{ProviderBuilder, mock::Asserter};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
+    use alloy_sol_types::SolError;
+    use axum::{Json, Router, routing::post};
     use mpp::protocol::core::{Base64UrlJson, IntentName, MethodName};
+    use serde_json::{Value, json};
+    use tempo_alloy::contracts::precompiles::IAccountKeychain;
     use tempo_primitives::transaction::{
         AccountSignature, CallScope, ConfigurableAccountConfig, ConfigurableAccountOwner,
         ConfigurableAccountSignature, KeyAuthorization, PrimitiveSignature, SelectorRule,
@@ -1441,6 +1465,73 @@ mod tests {
 
         // SAFETY: serialized with every other test that mutates TEMPO_HOME.
         unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spent_limit_asks_for_login() {
+        let _guard = crate::tempo::test_env_mutex().lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
+        let key = store_login_key(&payer(), 42431, &[ALPHA_USD], |auth| auth);
+        let rpc = Router::new().route(
+            "/",
+            post(|Json(request): Json<Value>| async move {
+                let reply = match request["method"].as_str().unwrap_or_default() {
+                    "eth_chainId" => json!({"result": "0xa5bf"}),
+                    "eth_estimateGas" => json!({"error": {
+                        "code": 3,
+                        "message": "execution reverted",
+                        "data": alloy_primitives::hex::encode_prefixed(
+                            IAccountKeychain::SpendingLimitExceeded::SELECTOR
+                        ),
+                    }}),
+                    "eth_call" => {
+                        let call = &request["params"][0];
+                        let input = call["input"].as_str().or(call["data"].as_str());
+                        let output = if input.is_some_and(|input| {
+                            input.starts_with(&alloy_primitives::hex::encode_prefixed(
+                                ITIP20::balanceOfCall::SELECTOR,
+                            ))
+                        }) {
+                            U256::from(u64::MAX).to_be_bytes::<32>().to_vec()
+                        } else {
+                            vec![0; 32 * 16]
+                        };
+                        json!({"result": alloy_primitives::hex::encode_prefixed(output)})
+                    }
+                    _ => json!({"result": "0x1"}),
+                };
+                let mut reply = reply;
+                reply["jsonrpc"] = json!("2.0");
+                reply["id"] = request["id"].clone();
+                Json(reply)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        tokio::spawn(async move { axum::serve(listener, rpc).await });
+
+        let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
+        let charge = paid("charge", "1000", PATH_USD_ADDRESS);
+        let paying = provider.resolve(&charge).unwrap().with_rpc_url(url);
+        lock_map(&provider.inner).insert((payer().address(), 42431, key), paying);
+        let error = provider.pay(&charge).await.unwrap_err().to_string();
+        let other = provider.pay(&paid("charge", "1000", ALPHA_USD)).await.unwrap_err().to_string();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
+
+        assert_eq!(
+            error,
+            "Invalid configuration: The Tempo access key that pays has used up its spending \
+             limit.\n\nAuthorize an access key with:\n  cast tempo login --chain-id 42431\n\nIn \
+             a headless environment, use:\n  cast tempo login --chain-id 42431 --no-browser"
+        );
+        assert_eq!(
+            other,
+            "Spending limit exceeded for : limit is , need server returned an error response: \
+             error code 3: execution reverted, data: \"0x8a9e71ea\""
+        );
     }
 
     #[test]
