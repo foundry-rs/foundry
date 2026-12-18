@@ -244,15 +244,11 @@ impl SymbolicExecutor {
             parents.push_back(parent);
         }
 
-        let Some(first) = self.pop_next_path(&mut parents) else {
-            return Ok(StepOutcome::AssumeRejected);
-        };
-        *state = first;
-        worklist.extend(parents);
-        Ok(if std::mem::take(&mut state.pending_storage_hook_revert) {
-            StepOutcome::Revert
-        } else {
-            StepOutcome::Continue
+        Ok(match self.resume_parent_paths(state, worklist, parents) {
+            StepOutcome::Continue if std::mem::take(&mut state.pending_storage_hook_revert) => {
+                StepOutcome::Revert
+            }
+            outcome => outcome,
         })
     }
 
