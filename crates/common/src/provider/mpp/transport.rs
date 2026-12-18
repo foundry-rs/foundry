@@ -192,7 +192,7 @@ impl LazyAccountsProvider {
             Some(store) => payment_key(store, challenge, &|_| false)?,
             None => None,
         };
-        self.provider_for(store, key)
+        self.provider_for(store, key, challenge)
     }
 
     /// The provider that pays `challenge` from a key that may make the calls mpp will send: when
@@ -224,7 +224,7 @@ impl LazyAccountsProvider {
             (None, _) => None,
         };
         let funding = self.funding_context(challenge, key.map(|(account, ..)| account));
-        let provider = self.provider_for(store, key)?;
+        let provider = self.provider_for(store, key, challenge)?;
         let mut paid = lock_map(&self.paid_by_challenge);
         if paid.len() >= 32
             && !paid.contains_key(&challenge.id)
@@ -241,15 +241,18 @@ impl LazyAccountsProvider {
         &self,
         store: Option<TempoAccountsStore>,
         key: Option<PaymentKey>,
+        challenge: &PaymentChallenge,
     ) -> Result<TempoAccountsProvider, MppError> {
         let (Some(accounts_store), Some(key)) = (store, key) else {
-            return Err(MppError::InvalidConfig(
+            let chain_id = extract_challenge_chain_and_currency(challenge)
+                .0
+                .unwrap_or_else(|| channel_ops::resolve_chain_id(challenge));
+            return Err(MppError::InvalidConfig(format!(
                 "RPC endpoint returned HTTP 402 Payment Required, but Foundry's Tempo Accounts \
                  store has no access key that can pay it\n\nAuthorize an access key with:\n  \
-                 cast tempo login\n\nIn a headless environment, use:\n  \
-                 cast tempo login --no-browser"
-                    .to_owned(),
-            ));
+                 cast tempo login --chain-id {chain_id}\n\nIn a headless environment, use:\n  \
+                 cast tempo login --chain-id {chain_id} --no-browser"
+            )));
         };
         let mut providers = lock_map(&self.inner);
         if let Some(provider) = providers.get(&key) {

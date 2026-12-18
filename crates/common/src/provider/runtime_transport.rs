@@ -657,7 +657,7 @@ mod tests {
                 "amount": "1000",
                 "currency": "0x20c0000000000000000000000000000000000000",
                 "recipient": "0x0000000000000000000000000000000000000001",
-                "methodDetails": {"chainId": 4217}
+                "methodDetails": {"chainId": 42431}
             }))
             .unwrap(),
         );
@@ -677,8 +677,8 @@ mod tests {
             "MPP HTTP request to https://rpc.mpp.tempo.xyz/ failed: payment failed: Invalid \
              configuration: RPC endpoint returned HTTP 402 Payment Required, but Foundry's Tempo \
              Accounts store has no access key that can pay it\n\nAuthorize an access key \
-             with:\n  cast tempo login\n\nIn a headless environment, use:\n  cast tempo login \
-             --no-browser"
+             with:\n  cast tempo login --chain-id 42431\n\nIn a headless environment, use:\n  \
+             cast tempo login --chain-id 42431 --no-browser"
         );
     }
 
