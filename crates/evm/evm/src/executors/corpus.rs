@@ -2227,18 +2227,9 @@ mod tests {
         function: &Function,
         args: &[DynSolValue],
     ) -> BasicTxDetails {
-        BasicTxDetails {
-            warp: None,
-            roll: None,
-            sender: Address::ZERO,
-            call_details: foundry_evm_fuzz::CallDetails {
-                target,
-                calldata: Bytes::from(function.abi_encode_input(args).unwrap()),
-                value: None,
-                gas_price: None,
-                gas_starvation: None,
-            },
-        }
+        let mut tx = basic_tx_with_calldata(function.abi_encode_input(args).unwrap());
+        tx.call_details.target = target;
+        tx
     }
 
     fn empty_fuzz_state() -> EvmFuzzState {
@@ -3248,57 +3239,25 @@ mod tests {
         let bar_calldata = bar_selector.to_vec();
         let mut unknown_selector = vec![0u8; 36];
         unknown_selector[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
-        let value = U256::ONE;
-
-        let observed = vec![
-            ObservedCall {
-                depth: 1,
-                caller: observed_caller,
-                target: other,
-                calldata: Bytes::from(foo_calldata.clone()),
-                value: Some(value),
-            },
-            ObservedCall {
-                depth: 1,
-                caller: observed_caller,
-                target,
-                calldata: Bytes::from(foo_calldata),
-                value: None,
-            },
-            ObservedCall {
-                depth: 2,
-                caller: observed_caller,
-                target,
-                calldata: Bytes::from(bar_calldata),
-                value: None,
-            },
-            ObservedCall {
-                depth: 1,
-                caller: observed_caller,
-                target,
-                calldata: Bytes::from(unknown_selector),
-                value: None,
-            },
-            ObservedCall {
-                depth: 1,
-                caller: observed_caller,
-                target,
-                calldata: Bytes::from(vec![0u8; 3]),
-                value: None,
-            },
-        ];
-        let parent_tx = BasicTxDetails {
-            warp: Some(U256::from(123)),
-            roll: Some(U256::from(456)),
-            sender,
-            call_details: CallDetails {
-                target: Address::repeat_byte(0x99),
-                calldata: Bytes::new(),
-                value: None,
-                gas_price: None,
-                gas_starvation: None,
-            },
+        let call = |depth, target, calldata, value| ObservedCall {
+            depth,
+            caller: observed_caller,
+            target,
+            calldata: Bytes::from(calldata),
+            value,
         };
+        let observed = [
+            call(1, other, foo_calldata.clone(), Some(U256::ONE)),
+            call(1, target, foo_calldata, None),
+            call(2, target, bar_calldata, None),
+            call(1, target, unknown_selector, None),
+            call(1, target, vec![0u8; 3], None),
+        ];
+        let mut parent_tx = basic_tx();
+        parent_tx.warp = Some(U256::from(123));
+        parent_tx.roll = Some(U256::from(456));
+        parent_tx.sender = sender;
+        parent_tx.call_details.target = Address::repeat_byte(0x99);
         let mut manager = empty_worker_corpus(0, temp_corpus_dir());
 
         manager.hoist_observed_calls(
@@ -3331,25 +3290,30 @@ mod tests {
         assert_eq!(tx.call_details.value, None);
     }
 
-    #[test]
-    fn hoist_observed_calls_persists_immediately() {
+    fn observed_foo() -> (FuzzRunIdentifiedContracts, ObservedCall) {
         let target = Address::repeat_byte(0x42);
         let foo = Function::parse("foo()").unwrap();
         let selector = foo.selector();
         let targeted_contracts = targeted_contracts_with_selective_functions(target, vec![foo], []);
-        let observed = vec![ObservedCall {
+        let observed = ObservedCall {
             depth: 1,
             caller: Address::repeat_byte(0xaa),
             target,
             calldata: selector.into(),
             value: None,
-        }];
+        };
+        (targeted_contracts, observed)
+    }
+
+    #[test]
+    fn hoist_observed_calls_persists_immediately() {
+        let (targeted_contracts, observed) = observed_foo();
         let corpus_root = temp_corpus_dir();
         let worker_corpus_dir = corpus_root.join("worker1").join(CORPUS_DIR);
         let mut manager = empty_worker_corpus(1, corpus_root);
 
         manager.hoist_observed_calls(
-            &observed,
+            &[observed],
             &basic_tx(),
             &targeted_contracts,
             &SenderFilters::default(),
@@ -3362,17 +3326,7 @@ mod tests {
 
     #[test]
     fn hoist_observed_calls_skips_empty_or_non_coverage_guided_inputs() {
-        let target = Address::repeat_byte(0x42);
-        let foo = Function::parse("foo()").unwrap();
-        let selector = foo.selector();
-        let targeted_contracts = targeted_contracts_with_selective_functions(target, vec![foo], []);
-        let observed = vec![ObservedCall {
-            depth: 1,
-            caller: Address::repeat_byte(0xaa),
-            target,
-            calldata: selector.into(),
-            value: None,
-        }];
+        let (targeted_contracts, observed) = observed_foo();
 
         let mut no_corpus_config = corpus_config(temp_corpus_dir());
         no_corpus_config.corpus_dir = None;
@@ -3382,7 +3336,7 @@ mod tests {
             WorkerCorpus::from_seed(0, no_corpus_config, generator, WorkerCorpusSeed::default())
                 .unwrap();
         manager.hoist_observed_calls(
-            &observed,
+            &[observed],
             &basic_tx(),
             &targeted_contracts,
             &SenderFilters::default(),
@@ -3432,15 +3386,17 @@ mod tests {
             target_call(),
         ];
 
-        let sequence = sequence_from_test_trace(
-            &observed,
-            &targets,
-            &SenderFilters::default(),
-            U256::from(100),
-            U256::from(10),
-            SpecId::CANCUN,
-        )
-        .unwrap();
+        let replay = |calls: &[ObservedCall], spec_id| {
+            sequence_from_test_trace(
+                calls,
+                &targets,
+                &SenderFilters::default(),
+                U256::from(100),
+                U256::from(10),
+                spec_id,
+            )
+        };
+        let sequence = replay(&observed, SpecId::CANCUN).unwrap();
 
         assert_eq!(sequence.len(), 2);
         assert_eq!(sequence[0].warp, Some(U256::from(5)));
@@ -3454,32 +3410,14 @@ mod tests {
         }));
 
         for spec_id in [SpecId::PRAGUE, SpecId::OSAKA] {
-            assert!(
-                sequence_from_test_trace(
-                    &observed,
-                    &targets,
-                    &SenderFilters::default(),
-                    U256::from(100),
-                    U256::from(10),
-                    spec_id,
-                )
-                .is_none()
-            );
+            assert!(replay(&observed, spec_id).is_none());
 
             let unchanged_block = [
                 cheatcode_call(warpCall { newTimestamp: U256::from(105) }.abi_encode()),
                 cheatcode_call(rollCall { newHeight: U256::from(10) }.abi_encode()),
                 target_call(),
             ];
-            let sequence = sequence_from_test_trace(
-                &unchanged_block,
-                &targets,
-                &SenderFilters::default(),
-                U256::from(100),
-                U256::from(10),
-                spec_id,
-            )
-            .unwrap();
+            let sequence = replay(&unchanged_block, spec_id).unwrap();
             assert_eq!(sequence.len(), 1);
             assert_eq!(sequence[0].warp, Some(U256::from(5)));
             assert_eq!(sequence[0].roll, None);
@@ -3487,17 +3425,7 @@ mod tests {
 
         let backwards =
             [cheatcode_call(warpCall { newTimestamp: U256::from(99) }.abi_encode()), target_call()];
-        assert!(
-            sequence_from_test_trace(
-                &backwards,
-                &targets,
-                &SenderFilters::default(),
-                U256::from(100),
-                U256::from(10),
-                SpecId::CANCUN
-            )
-            .is_none()
-        );
+        assert!(replay(&backwards, SpecId::CANCUN).is_none());
 
         for calldata in [
             revertToCall { snapshotId: U256::ONE }.abi_encode(),
@@ -3512,17 +3440,7 @@ mod tests {
                 cheatcode_call(calldata),
                 target_call(),
             ];
-            assert!(
-                sequence_from_test_trace(
-                    &restored,
-                    &targets,
-                    &SenderFilters::default(),
-                    U256::from(100),
-                    U256::from(10),
-                    SpecId::CANCUN
-                )
-                .is_none()
-            );
+            assert!(replay(&restored, SpecId::CANCUN).is_none());
         }
     }
 
