@@ -1,6 +1,6 @@
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
-use super::symbolic_helpers::assert_symbolic_witness;
+use super::symbolic_helpers::{assert_symbolic_witness, symbolic_contract, symbolic_test};
 
 #[forgetest_init]
 fn symbolic_opcode_byte_and_signextend_accept_symbolic_index(prj: _, cmd: _) {
@@ -37,10 +37,9 @@ contract SymbolicByteSignextend {
 "#,
     );
 
-    let stdout =
-        assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkSymbolic"]))
-            .success()
-            .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSymbolic")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 2 tests for test/SymbolicByteSignextend.t.sol:SymbolicByteSignextend
 [PASS] checkSymbolicByteIndex(uint8) ([METRICS])
@@ -48,8 +47,8 @@ Ran 2 tests for test/SymbolicByteSignextend.t.sol:SymbolicByteSignextend
 Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-            .get_output()
-            .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic BYTE index"), "{stdout}");
     assert!(!stdout.contains("symbolic SIGNEXTEND index"), "{stdout}");
@@ -88,22 +87,17 @@ contract SymbolicShift {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicShiftAmount",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSymbolicShiftAmount")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicShift.t.sol:SymbolicShift
 [PASS] checkSymbolicShiftAmount(uint16) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic shift amount"), "{stdout}");
 }
@@ -153,7 +147,7 @@ contract SymbolicClz is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkClz(Witness)?\\("]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkClz(Witness)?\\(")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -223,14 +217,9 @@ contract SymbolicExp {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicExpBase",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSymbolicExpBase")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 3 tests for test/SymbolicExp.t.sol:SymbolicExp
 [PASS] checkSymbolicExpBase(uint8) ([METRICS])
@@ -239,8 +228,8 @@ Ran 3 tests for test/SymbolicExp.t.sol:SymbolicExp
 Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic EXP base"), "{stdout}");
 }
@@ -267,14 +256,9 @@ contract SymbolicExpExponent {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExpExponent",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExpExponent")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 2 tests for test/SymbolicExpExponent.t.sol:SymbolicExpExponent
 [PASS] checkRequireLeBoundsExponent(uint256) ([METRICS])
@@ -282,8 +266,8 @@ Ran 2 tests for test/SymbolicExpExponent.t.sol:SymbolicExpExponent
 Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic EXP exponent"), "{stdout}");
 }
@@ -305,22 +289,17 @@ contract SymbolicExpWideExponent {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicExpWideExponent",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSymbolicExpWideExponent")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicExpWideExponent.t.sol:SymbolicExpWideExponent
 [PASS] checkSymbolicExpWideExponent(uint8) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic EXP exponent"), "{stdout}");
 }
@@ -350,22 +329,17 @@ contract SymbolicExpShiftedExponent {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkShiftedFieldExponent",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkShiftedFieldExponent")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicExpShiftedExponent.t.sol:SymbolicExpShiftedExponent
 [PASS] checkShiftedFieldExponent(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic EXP exponent"), "{stdout}");
 }
@@ -422,12 +396,7 @@ contract SymbolicExpPowerOfTwo {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExpPowerOfTwo",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExpPowerOfTwo")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -461,12 +430,7 @@ contract SymbolicGasLeftBound {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkGasLeftIsBounded",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkGasLeftIsBounded")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -516,22 +480,17 @@ contract SymbolicGasCallOperand {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkGasOnlyFeedsCall",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkGasOnlyFeedsCall")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicGasCallOperand.t.sol:SymbolicGasCallOperand
 [PASS] checkGasOnlyFeedsCall(uint128) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("GAS/gasleft() not modeled"), "{stdout}");
 }
@@ -597,7 +556,7 @@ contract SymbolicExplicitCallGas {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "check"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("check")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -647,12 +606,7 @@ contract SymbolicDerivedGasCallOperand {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkDerivedGasCallOperand",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkDerivedGasCallOperand")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -707,12 +661,7 @@ contract SymbolicGasExcludedCallData {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicGasExcludedCallData",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicGasExcludedCallData")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -754,7 +703,7 @@ contract SymbolicGasCallData {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkGasInCallData"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkGasInCallData")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -782,12 +731,7 @@ contract SymbolicGasCallTarget {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkGasAsCallTarget",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkGasAsCallTarget")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -826,12 +770,7 @@ contract SymbolicGasCallInputBounds {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkGasAsCallInputOffset",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkGasAsCallInputOffset")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -876,12 +815,7 @@ contract SymbolicGasLeftIncomplete {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkGasGuardedBranch",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkGasGuardedBranch")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -915,12 +849,7 @@ contract SymbolicKeccakHeuristic {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkKeccakNeverZero",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkKeccakNeverZero")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -969,12 +898,7 @@ contract SymbolicKeccakInvalidModel {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicKeccakInvalidModel",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicKeccakInvalidModel")))
     .failure()
     .stdout_eq(str![[r#"
 ...
