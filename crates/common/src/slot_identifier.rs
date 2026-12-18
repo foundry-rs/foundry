@@ -128,7 +128,10 @@ impl SlotInfo {
 
                 if length_byte & 1 == 0 {
                     // Short string/bytes (less than 32 bytes)
-                    let length = ((length_byte >> 1) as usize).min(31);
+                    let length = (length_byte >> 1) as usize;
+                    if length > 31 {
+                        return None;
+                    }
                     // Extract data
                     let data = if length == 0 { Vec::new() } else { value.0[0..length].to_vec() };
 
@@ -1370,7 +1373,7 @@ const UDVT_TYPE_PREFIX: &str = "t_userDefinedValueType(";
 /// the common unsigned underlying types exactly. Other underlying types are displayed as raw
 /// unsigned bits, not their original signed, address, bool or fixed-bytes values. Mapping keys
 /// retain the full encoded key word, whose padding can differ from compact storage.
-fn resolve_sol_type(id: &str, storage_type: &StorageType) -> Option<DynSolType> {
+pub fn resolve_sol_type(id: &str, storage_type: &StorageType) -> Option<DynSolType> {
     // ERC-7201 namespaces scope their type IDs.
     if unscoped_type_id(id).starts_with(UDVT_TYPE_PREFIX) {
         let bytes = storage_type.number_of_bytes.parse::<usize>().ok()?;
@@ -1387,10 +1390,10 @@ fn resolve_sol_type(id: &str, storage_type: &StorageType) -> Option<DynSolType> 
 /// Parses a storage type label into a [`DynSolType`], returning `None` for labels that have no
 /// direct ABI equivalent (mappings, structs).
 ///
-/// Handles `contract X` types (which are addresses under the hood) and `enum X` types
-/// (which are uint8) that `DynSolType::parse` doesn't recognize.
+/// Handles `contract X` and `address payable` types (which are addresses under the hood) and
+/// `enum X` types (which are uint8) that `DynSolType::parse` doesn't recognize.
 fn parse_sol_type(label: &str) -> Option<DynSolType> {
-    let scalar = if label.starts_with("contract ") {
+    let scalar = if label.starts_with("contract ") || label.starts_with("address payable") {
         "address"
     } else if label.starts_with("enum ") {
         "uint8"
@@ -1490,11 +1493,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_short_string_marker_past_31_bytes() {
+        let mut word = B256::repeat_byte(b'a');
+        word.0[31] = 62;
+        assert_eq!(string_slot().decode(word), Some(DynSolValue::String("a".repeat(31))));
+        word.0[31] = 64;
+        assert_eq!(string_slot().decode(word), None);
+    }
+
+    #[test]
     fn preserves_contract_and_enum_array_dimensions() {
         for (label, expected) in [
             ("contract IERC20", "address"),
             ("contract IERC20[]", "address[]"),
             ("contract IERC20[4][]", "address[4][]"),
+            ("address payable", "address"),
+            ("address payable[2]", "address[2]"),
             ("enum Example.Status", "uint8"),
             ("enum Example.Status[4]", "uint8[4]"),
             ("enum Example.Status[][4]", "uint8[][4]"),
