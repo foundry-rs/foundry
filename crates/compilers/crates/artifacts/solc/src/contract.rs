@@ -168,38 +168,27 @@ impl<'a> From<&'a CompactContractBytecode> for CompactContractBytecodeCow<'a> {
 
 impl From<Contract> for CompactContractBytecode {
     fn from(c: Contract) -> Self {
-        let (bytecode, deployed_bytecode) = if let Some(evm) = c.evm {
-            let evm = evm.into_compact();
-            (evm.bytecode, evm.deployed_bytecode)
-        } else {
-            (None, None)
-        };
-
-        Self { abi: c.abi, bytecode, deployed_bytecode }
+        ContractBytecode::from(c).into()
     }
 }
 
 impl From<ContractBytecode> for CompactContractBytecode {
     fn from(c: ContractBytecode) -> Self {
-        let (maybe_bcode, maybe_runtime) = match (c.bytecode, c.deployed_bytecode) {
-            (Some(bcode), Some(dbcode)) => (Some(bcode.into()), Some(dbcode.into())),
-            (None, Some(dbcode)) => (None, Some(dbcode.into())),
-            (Some(bcode), None) => (Some(bcode.into()), None),
-            (None, None) => (None, None),
-        };
-        Self { abi: c.abi, bytecode: maybe_bcode, deployed_bytecode: maybe_runtime }
+        Self {
+            abi: c.abi,
+            bytecode: c.bytecode.map(Into::into),
+            deployed_bytecode: c.deployed_bytecode.map(Into::into),
+        }
     }
 }
 
 impl From<CompactContractBytecode> for ContractBytecode {
     fn from(c: CompactContractBytecode) -> Self {
-        let (maybe_bcode, maybe_runtime) = match (c.bytecode, c.deployed_bytecode) {
-            (Some(bcode), Some(dbcode)) => (Some(bcode.into()), Some(dbcode.into())),
-            (None, Some(dbcode)) => (None, Some(dbcode.into())),
-            (Some(bcode), None) => (Some(bcode.into()), None),
-            (None, None) => (None, None),
-        };
-        Self { abi: c.abi, bytecode: maybe_bcode, deployed_bytecode: maybe_runtime }
+        Self {
+            abi: c.abi,
+            bytecode: c.bytecode.map(Into::into),
+            deployed_bytecode: c.deployed_bytecode.map(Into::into),
+        }
     }
 }
 

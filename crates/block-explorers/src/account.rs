@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use alloy_primitives::{Address, B256, Bytes, U256};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -532,10 +532,7 @@ impl Client {
     ) -> Result<Vec<NormalTransaction>> {
         let mut tx_params: HashMap<&str, String> = params.unwrap_or_default().into();
         tx_params.insert("address", format!("{address:?}"));
-        let query = self.create_query("account", "txlist", tx_params);
-        let response: Response<Vec<NormalTransaction>> = self.get_json(&query).await?;
-
-        Ok(response.result)
+        self.account_list("txlist", tx_params).await
     }
 
     /// Returns the list of internal transactions performed by an address or within a transaction,
@@ -567,10 +564,7 @@ impl Client {
             }
             _ => {}
         }
-        let query = self.create_query("account", "txlistinternal", tx_params);
-        let response: Response<Vec<InternalTransaction>> = self.get_json(&query).await?;
-
-        Ok(response.result)
+        self.account_list("txlistinternal", tx_params).await
     }
 
     /// Returns the list of ERC-20 tokens transferred by an address, with optional filtering by
@@ -593,10 +587,7 @@ impl Client {
         params: Option<TxListParams>,
     ) -> Result<Vec<ERC20TokenTransferEvent>> {
         let params = event_query_option.into_params(params.unwrap_or_default());
-        let query = self.create_query("account", "tokentx", params);
-        let response: Response<Vec<ERC20TokenTransferEvent>> = self.get_json(&query).await?;
-
-        Ok(response.result)
+        self.account_list("tokentx", params).await
     }
 
     /// Returns the list of ERC-721 ( NFT ) tokens transferred by an address, with optional
@@ -619,10 +610,7 @@ impl Client {
         params: Option<TxListParams>,
     ) -> Result<Vec<ERC721TokenTransferEvent>> {
         let params = event_query_option.into_params(params.unwrap_or_default());
-        let query = self.create_query("account", "tokennfttx", params);
-        let response: Response<Vec<ERC721TokenTransferEvent>> = self.get_json(&query).await?;
-
-        Ok(response.result)
+        self.account_list("tokennfttx", params).await
     }
 
     /// Returns the list of ERC-1155 ( NFT ) tokens transferred by an address, with optional
@@ -646,10 +634,7 @@ impl Client {
         params: Option<TxListParams>,
     ) -> Result<Vec<ERC1155TokenTransferEvent>> {
         let params = event_query_option.into_params(params.unwrap_or_default());
-        let query = self.create_query("account", "token1155tx", params);
-        let response: Response<Vec<ERC1155TokenTransferEvent>> = self.get_json(&query).await?;
-
-        Ok(response.result)
+        self.account_list("token1155tx", params).await
     }
 
     /// Returns the list of blocks mined by an address.
@@ -675,10 +660,16 @@ impl Client {
             params.insert("page", page.to_string());
             params.insert("offset", offset.to_string());
         }
-        let query = self.create_query("account", "getminedblocks", params);
-        let response: Response<Vec<MinedBlock>> = self.get_json(&query).await?;
+        self.account_list("getminedblocks", params).await
+    }
 
-        Ok(response.result)
+    async fn account_list<T: DeserializeOwned>(
+        &self,
+        action: &'static str,
+        params: HashMap<&str, String>,
+    ) -> Result<Vec<T>> {
+        let query = self.create_query("account", action, params);
+        Ok(self.get_json(&query).await?.result)
     }
 }
 
