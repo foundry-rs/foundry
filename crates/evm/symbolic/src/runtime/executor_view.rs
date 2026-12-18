@@ -116,6 +116,10 @@ pub struct ExecutorView<'a> {
     pub(crate) persistent_accounts: Vec<Address>,
     /// The test contract whose `failed()` Forge also calls under `legacy_assertions`.
     pub(crate) legacy_failed_target: Option<Address>,
+    /// The id the backend gives its next state snapshot, which the test's snapshots continue from.
+    pub(crate) next_snapshot_id: u64,
+    /// State snapshots the backend holds, such as those `setUp` took.
+    pub(crate) backend_snapshots: Vec<U256>,
 }
 
 /// Block environment values exposed to symbolic execution.
@@ -240,6 +244,11 @@ impl<'a> ExecutorView<'a> {
             expects_safe_memory: cheats.is_some_and(|cheats| !cheats.allowed_mem_writes.is_empty()),
             persistent_accounts: backend.lifecycle().forks().persistent_accounts().collect(),
             legacy_failed_target: None,
+            next_snapshot_id: backend.lifecycle().next_snapshot_id().saturating_to(),
+            backend_snapshots: (0..backend.lifecycle().next_snapshot_id().saturating_to::<u64>())
+                .map(U256::from)
+                .filter(|&id| backend.lifecycle().has_snapshot(id))
+                .collect(),
         }
     }
 
