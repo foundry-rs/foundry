@@ -448,7 +448,7 @@ fn check_bounds(authorization: &KeyAuthorization, request: &KeyAuthorizationRequ
         ),
         None => eyre::bail!("Tempo ID approved an access key that never expires"),
     }
-    let Some(limits) = &authorization.limits else {
+    let Some(limits) = authorization.limits.as_ref().filter(|limits| !limits.is_empty()) else {
         eyre::bail!("Tempo ID approved an access key without spending limits");
     };
     for limit in limits {
@@ -1006,7 +1006,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn login_rejects_mismatched_authorizations() {
         let _guard = test_env_mutex().lock().await;
-        let cases: [(Edit, &str); 19] = [
+        let cases: [(Edit, &str); 20] = [
             (
                 |auth| auth["keyId"] = json!("0x000000000000000000000000000000000000beef"),
                 "locally generated key",
@@ -1027,6 +1027,7 @@ mod tests {
             (|auth| auth["signature"] = json!({ "type": "unknown" }), "does not parse"),
             (|auth| auth["signature"]["r"] = json!(SIGN_AS_STRANGER), "did not sign"),
             (|auth| auth["limits"] = Value::Null, "without spending limits"),
+            (|auth| auth["limits"] = json!([]), "without spending limits"),
             (|auth| auth["expiry"] = Value::Null, "never expires"),
             (|auth| auth["expiry"] = json!("0x2540be3ff"), "later than the requested"),
             (|auth| auth["expiry"] = json!("0x1"), "expired at 1"),
