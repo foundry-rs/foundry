@@ -2,9 +2,8 @@
 //! [`super::FoundryTxReceipt`].
 
 use crate::FoundryReceiptEnvelope;
-use alloy_consensus::{Receipt, ReceiptWithBloom, TxReceipt};
+use alloy_consensus::{Receipt, ReceiptWithBloom};
 use alloy_primitives::U64;
-use alloy_rpc_types::Log;
 use alloy_serde::OtherFields;
 use op_alloy_consensus::{OpDepositReceipt, OpDepositReceiptWithBloom};
 
@@ -12,12 +11,12 @@ use op_alloy_consensus::{OpDepositReceipt, OpDepositReceiptWithBloom};
 #[cfg(feature = "optimism")]
 pub type FoundryTransactionResponse = op_alloy_rpc_types::Transaction<crate::FoundryTxEnvelope>;
 
-/// Build a [`FoundryReceiptEnvelope::Deposit`] from a `ReceiptWithBloom<Log>` plus the OP
-/// deposit-specific fields decoded from the [`OtherFields`] of an `AnyTransactionReceipt`.
-pub(super) fn build_deposit_receipt_envelope(
-    receipt_with_bloom: ReceiptWithBloom<Receipt<Log>>,
+/// Build a [`FoundryReceiptEnvelope::Deposit`] from a receipt plus the OP deposit-specific fields
+/// decoded from the [`OtherFields`] of an `AnyTransactionReceipt`.
+pub(super) fn build_deposit_receipt_envelope<T>(
+    receipt_with_bloom: ReceiptWithBloom<Receipt<T>>,
     other: &OtherFields,
-) -> FoundryReceiptEnvelope<Log> {
+) -> FoundryReceiptEnvelope<T> {
     // These fields may not be present in all receipts, so missing/invalid values are None.
     let deposit_nonce = other
         .get_deserialized::<U64>("depositNonce")
@@ -35,8 +34,8 @@ pub(super) fn build_deposit_receipt_envelope(
     FoundryReceiptEnvelope::Deposit(OpDepositReceiptWithBloom {
         receipt: OpDepositReceipt {
             inner: Receipt {
-                status: alloy_consensus::Eip658Value::Eip658(receipt_with_bloom.status()),
-                cumulative_gas_used: receipt_with_bloom.cumulative_gas_used(),
+                status: receipt_with_bloom.receipt.status,
+                cumulative_gas_used: receipt_with_bloom.receipt.cumulative_gas_used,
                 logs: receipt_with_bloom.receipt.logs,
             },
             deposit_nonce,

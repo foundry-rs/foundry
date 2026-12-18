@@ -4233,7 +4233,7 @@ impl EthApi<FoundryNetwork> {
     /// Returns logs matching given filter object.
     ///
     /// Handler for ETH RPC call: `eth_getLogs`
-    pub async fn logs(&self, filter: Filter) -> Result<Vec<Log>> {
+    pub async fn logs(&self, filter: Filter) -> Result<Vec<WithOtherFields<Log>>> {
         rpc_info!("eth_getLogs");
         let best = self.backend.best_number();
         let to_block =
@@ -4310,7 +4310,7 @@ impl EthApi<FoundryNetwork> {
     /// Returns an array of all logs matching filter with given id.
     ///
     /// Handler for ETH RPC call: `eth_getFilterLogs`
-    pub async fn get_filter_logs(&self, id: &str) -> Result<Vec<Log>> {
+    pub async fn get_filter_logs(&self, id: &str) -> Result<Vec<WithOtherFields<Log>>> {
         rpc_info!("eth_getFilterLogs");
         if let Some(filter) = self.filters.get_log_filter(id).await {
             self.backend.logs(filter).await
@@ -4348,7 +4348,7 @@ impl EthApi<FoundryNetwork> {
             return Ok(receipts
                 .into_iter()
                 .map(|receipt| {
-                    receipt.0.inner.inner.map_logs(|log| log.inner).encoded_2718().into()
+                    receipt.0.inner.inner.map_logs(|log| log.inner.inner).encoded_2718().into()
                 })
                 .collect());
         }
@@ -5118,7 +5118,7 @@ impl EthApi<FoundryNetwork> {
                         && let Some(output) = receipt.out
                     {
                         // insert revert reason if failure
-                        if !receipt.inner.as_ref().status()
+                        if !receipt.inner.status()
                             && let Some(reason) = RevertDecoder::new().maybe_decode(&output, None)
                         {
                             tx.other.insert(

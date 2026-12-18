@@ -144,7 +144,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("ots_getTransactionError");
 
         if let Some(receipt) = self.backend.mined_transaction_receipt(hash)
-            && !receipt.inner.as_ref().status()
+            && !receipt.inner.status()
         {
             return Ok(receipt.out.unwrap_or_default());
         }
