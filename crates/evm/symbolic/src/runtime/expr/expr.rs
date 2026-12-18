@@ -1,4 +1,5 @@
 use super::{hashcons::HashConsed, *};
+use evm2::interpreter::i256::{i256_div, i256_mod};
 
 // Boolean selector recovery is an optional expression rewrite. Bound it to one word's worth of
 // unique nodes so adversarial expression trees cannot make construction unbounded.
@@ -2664,58 +2665,16 @@ impl SymBinOp {
             Self::Add => left.wrapping_add(right),
             Self::Sub => left.wrapping_sub(right),
             Self::Mul => left.wrapping_mul(right),
-            Self::UDiv => {
-                if right.is_zero() {
-                    U256::ZERO
-                } else {
-                    left / right
-                }
-            }
-            Self::URem => {
-                if right.is_zero() {
-                    U256::ZERO
-                } else {
-                    left % right
-                }
-            }
-            Self::SDiv => {
-                if right.is_zero() {
-                    U256::ZERO
-                } else {
-                    I256::from_raw(left).wrapping_div(I256::from_raw(right)).into_raw()
-                }
-            }
-            Self::SRem => {
-                if right.is_zero() {
-                    U256::ZERO
-                } else {
-                    I256::from_raw(left).wrapping_rem(I256::from_raw(right)).into_raw()
-                }
-            }
+            Self::UDiv => left.checked_div(right).unwrap_or_default(),
+            Self::URem => left.checked_rem(right).unwrap_or_default(),
+            Self::SDiv => i256_div(left, right),
+            Self::SRem => i256_mod(left, right),
             Self::And => left & right,
             Self::Or => left | right,
             Self::Xor => left ^ right,
-            Self::Shl => {
-                if right >= U256::from(256) {
-                    U256::ZERO
-                } else {
-                    left << usize::try_from(right).expect("checked word shift")
-                }
-            }
-            Self::Shr => {
-                if right >= U256::from(256) {
-                    U256::ZERO
-                } else {
-                    left >> usize::try_from(right).expect("checked word shift")
-                }
-            }
-            Self::Sar => {
-                if right >= U256::from(256) {
-                    left.arithmetic_shr(256)
-                } else {
-                    left.arithmetic_shr(usize::try_from(right).expect("checked word shift"))
-                }
-            }
+            Self::Shl => left << right,
+            Self::Shr => left >> right,
+            Self::Sar => left.arithmetic_shr(right.saturating_to()),
             Self::MulHigh => {
                 let product = left.widening_mul::<256, 4, 512, 8>(right);
                 U256::from_limbs_slice(&product.as_limbs()[4..])
