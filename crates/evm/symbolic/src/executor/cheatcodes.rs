@@ -2223,9 +2223,7 @@ impl SymbolicExecutor {
                     0,
                 )?;
                 let value = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
-                if !self.symbolic_gas() && value.contains_gasleft() {
-                    return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-                }
+                self.ensure_gas_modeled(&value)?;
                 let value = state
                     .constrained_word(&mut self.cx, &value)
                     .map(|value| SymExpr::constant(&mut self.cx, value))
