@@ -17,7 +17,7 @@ use alloy_sol_types::SolCall;
 use eyre::{Context, Result};
 use foundry_wallets::{RawWalletOpts, TempoWalletSpec, WalletOpts, WalletSigner};
 use std::sync::Arc;
-pub use tempo_alloy::contracts::precompiles::PATH_USD_ADDRESS;
+pub use tempo_alloy::contracts::precompiles::{OUSD_ADDRESS, PATH_USD_ADDRESS};
 use tempo_alloy::{
     accounts::TempoAccountsWallet,
     contracts::precompiles::{
@@ -65,13 +65,12 @@ mod tests;
 
 /// Reserved Tempo TIP20 fee-token addresses created during Foundry genesis.
 ///
-/// Unlike [`PATH_USD_ADDRESS`], these tokens are not defined by the canonical
-/// `tempo-contracts` crate; they only exist in Foundry's local genesis setup, so
+/// Unlike [`PATH_USD_ADDRESS`] and [`OUSD_ADDRESS`], these tokens are not defined by the
+/// canonical `tempo-contracts` crate; they only exist in Foundry's local genesis setup, so
 /// they are defined here as the single source of truth and re-exported elsewhere.
 pub const ALPHA_USD_ADDRESS: Address = address!("0x20C0000000000000000000000000000000000001");
 pub const BETA_USD_ADDRESS: Address = address!("0x20C0000000000000000000000000000000000002");
 pub const THETA_USD_ADDRESS: Address = address!("0x20C0000000000000000000000000000000000003");
-pub const OUSD_ADDRESS: Address = address!("0x20c0000000000000000000006a37DA5C996874BE");
 
 /// The balance a Tempo node answers `eth_getBalance` with, since Tempo has no native token.
 pub const NATIVE_BALANCE_PLACEHOLDER: U256 =
