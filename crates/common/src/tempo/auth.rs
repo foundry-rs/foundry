@@ -577,21 +577,16 @@ struct DeviceCode {
     device_code: String,
     user_code: String,
     verification_uri: String,
-    #[serde(default)]
     verification_uri_complete: Option<String>,
     expires_in: u64,
-    #[serde(default)]
     interval: Option<u64>,
 }
 
 /// The fields of Tempo ID's token response that Foundry reads. Tokens are never logged.
 #[derive(Deserialize)]
 struct TokenResponse {
-    #[serde(default)]
     account: Option<Address>,
-    #[serde(default)]
     key_authorization: Option<serde_json::Value>,
-    #[serde(default)]
     refresh_token: Option<String>,
 }
 
@@ -599,7 +594,6 @@ struct TokenResponse {
 #[derive(Debug, Deserialize)]
 struct OAuthError {
     error: String,
-    #[serde(default)]
     error_description: Option<String>,
 }
 
@@ -1139,7 +1133,6 @@ mod tests {
         let outcome = result.unwrap();
         let (account, _) = configurable_account();
         assert_eq!(outcome.wallet_address, account);
-        // The key that payments load is the stored one.
         let wallet = crate::tempo::try_tempo_accounts_wallet().unwrap().unwrap();
         wallet.access_key(account, 4217, outcome.key_address).unwrap();
         // SAFETY: serialized by the guard.

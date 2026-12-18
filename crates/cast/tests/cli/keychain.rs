@@ -1876,7 +1876,7 @@ async fn wallet_session_run_for_without_key_use_fails_closed_and_cleans_key_mate
 set -eu
 test -n "${TEMPO_SESSION_ID:-}"
 store_file="${TEMPO_HOME}/foundry/store.json"
-test ! -e "${TEMPO_HOME}/wallet/sessions.toml"
+test ! -e "${TEMPO_HOME}/foundry/sessions.toml"
 grep -q '"privateKey":' "${store_file}"
 grep -q '"keyAuthorization":' "${store_file}"
 printf '%s\n' "${TEMPO_SESSION_ID}" > "$1"
@@ -3085,7 +3085,7 @@ async fn wallet_session_run_for_cleans_key_material_when_child_fails(cmd: _) {
 set -eu
 test -n "${TEMPO_SESSION_ID:-}"
 store_file="${TEMPO_HOME}/foundry/store.json"
-test ! -e "${TEMPO_HOME}/wallet/sessions.toml"
+test ! -e "${TEMPO_HOME}/foundry/sessions.toml"
 grep -q '"privateKey":' "${store_file}"
 exit 7
 "#,

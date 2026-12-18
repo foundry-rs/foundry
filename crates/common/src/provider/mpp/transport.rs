@@ -225,14 +225,7 @@ impl LazyAccountsProvider {
         };
         let funding = self.funding_context(challenge, key.map(|(account, ..)| account));
         let provider = self.provider_for(store, key, challenge)?;
-        let mut paid = lock_map(&self.paid_by_challenge);
-        if paid.len() >= 32
-            && !paid.contains_key(&challenge.id)
-            && let Some(oldest) = paid.keys().next().cloned()
-        {
-            paid.remove(&oldest);
-        }
-        paid.insert(challenge.id.clone(), provider.clone());
+        insert_bounded(&self.paid_by_challenge, &challenge.id, provider.clone());
         Ok((provider, funding))
     }
 
@@ -321,29 +314,9 @@ impl LazyAccountsProvider {
         payer: Option<Address>,
     ) -> FundingContext {
         let (chain_id, token) = extract_challenge_chain_and_currency(challenge);
-        let store = crate::tempo::try_open_tempo_accounts_store().ok().flatten();
-        let context = FundingContext {
-            // The account that pays, or the store's active account when no key can pay yet.
-            wallet_address: payer.or_else(|| {
-                store.and_then(|store| {
-                    payment_key(&store, challenge, &|_| false)
-                        .ok()
-                        .flatten()
-                        .map(|(account, ..)| account)
-                        .or_else(|| store.active_account().ok())
-                })
-            }),
-            token,
-            chain_id: chain_id.map(Chain::from_id),
-        };
-        let mut contexts = lock_map(&self.funding_by_challenge);
-        if contexts.len() >= 32
-            && !contexts.contains_key(&challenge.id)
-            && let Some(oldest) = contexts.keys().next().cloned()
-        {
-            contexts.remove(&oldest);
-        }
-        contexts.insert(challenge.id.clone(), context.clone());
+        let context =
+            FundingContext { wallet_address: payer, token, chain_id: chain_id.map(Chain::from_id) };
+        insert_bounded(&self.funding_by_challenge, &challenge.id, context.clone());
         context
     }
 
@@ -438,7 +411,6 @@ impl PaymentProvider for LazyAccountsProvider {
         challenge: &PaymentChallenge,
         _context: PaymentContext,
     ) -> Result<Option<PaymentChallenge>, MppError> {
-        self.funding_context(challenge, None);
         let (Some(chain_id), currency) = extract_challenge_chain_and_currency(challenge) else {
             return Ok(Some(challenge.clone()));
         };
@@ -596,14 +568,13 @@ fn payment_key(
         )
     });
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let failed = |error| {
+    let keys = store.access_keys().map_err(|error| {
         MppError::InvalidConfig(format!(
             "failed to read Foundry's Tempo Accounts store at {}: {error}\nRemove or repair the \
              entry it names, or log in with a fresh TEMPO_HOME.",
             store.path().display()
         ))
-    };
-    let keys = store.access_keys().map_err(failed)?;
+    })?;
     // The wallet that pays loads the key, so a key that it refuses, such as one whose
     // authorization its account did not sign, is skipped.
     let wallet = TempoAccountsWallet::from_store(store.path()).map_err(|error| {
@@ -680,19 +651,6 @@ fn mach_route(challenge: &PaymentChallenge) -> Option<MachRoute> {
     Some(MachRoute { chain_id, amount, swapper, currency, transfers })
 }
 
-/// Whether mpp pays `route` from `account`, decided by mpp's own `find_route` from `rpc`. A read
-/// that fails other than by the node rejecting the route is an error, since mpp's own read may
-/// then succeed and take the route.
-async fn takes_mach_route<P: Provider<TempoNetwork>>(
-    rpc: &P,
-    account: Address,
-    route: &MachRoute,
-) -> Result<bool, MppError> {
-    machine_token::find_route(rpc, account, route.chain_id, route.currency, &route.transfers)
-        .await
-        .map(|route| route.is_some())
-}
-
 /// The key of `store` that pays `challenge`, a charge that `route` may pay. Each candidate key's
 /// account is checked as mpp checks the account it pays from, and an account that would take the
 /// route needs a key scoped for the swapper, which a Tempo ID login never grants.
@@ -707,27 +665,32 @@ async fn mach_payment_key<P: Provider<TempoNetwork>>(
     loop {
         match payment_key(store, challenge, &|account| holders.contains(&account))? {
             Some((account, ..)) if checked.insert(account) => {
-                if takes_mach_route(rpc, account, route).await? {
+                if machine_token::find_route(
+                    rpc,
+                    account,
+                    route.chain_id,
+                    route.currency,
+                    &route.transfers,
+                )
+                .await?
+                .is_some()
+                {
                     holders.push(account);
                 }
             }
             None if let Some(holder) = holders.first() => {
-                return Err(mach_route_error(*holder, route));
+                return Err(MppError::InvalidConfig(format!(
+                    "account {holder} holds MACH, so mpp would pay this machine-token charge \
+                     through the MACH swapper {}, but its Tempo ID access key may not approve \
+                     MACH to the swapper or call its swapTo, and the server offered no other \
+                     payment the key covers. Move the MACH out of the account, then rerun the \
+                     command",
+                    route.swapper
+                )));
             }
             key => return Ok(key),
         }
     }
-}
-
-/// Why a stored key cannot pay a charge that MACH routes through the swapper.
-fn mach_route_error(holder: Address, route: &MachRoute) -> MppError {
-    MppError::InvalidConfig(format!(
-        "account {holder} holds MACH, so mpp would pay this machine-token charge through the MACH \
-         swapper {}, but its Tempo ID access key may not approve MACH to the swapper or call its \
-         swapTo, and the server offered no other payment the key covers. Move the MACH out of the \
-         account, then rerun the command",
-        route.swapper
-    ))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -822,6 +785,17 @@ fn with_accept_payment(
 
 fn lock_map<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn insert_bounded<T>(map: &Mutex<HashMap<String, T>>, id: &str, value: T) {
+    let mut map = lock_map(map);
+    if map.len() >= 32
+        && !map.contains_key(id)
+        && let Some(evicted) = map.keys().next().cloned()
+    {
+        map.remove(&evicted);
+    }
+    map.insert(id.to_owned(), value);
 }
 
 fn redacted_url(raw: &str) -> String {
@@ -991,7 +965,6 @@ mod tests {
     }
     const ALPHA_USD: Address = address!("0x20c0000000000000000000000000000000000001");
 
-    /// A Tempo challenge on Moderato to pay `amount` of `currency`.
     /// A challenge to pay `amount` of `currency`, whose sessions open on TIP-1034's reserve.
     fn paid(intent: &str, amount: &str, currency: Address) -> PaymentChallenge {
         let mut details = serde_json::json!({"chainId": 42431});
@@ -1068,7 +1041,7 @@ mod tests {
             let pinned = resolved.wallet().active_access_key().unwrap();
             assert_eq!((pinned.account(), pinned.address()), (payer().address(), key));
             assert_eq!(
-                provider.funding_context(challenge, None).wallet_address,
+                provider.resolve_for_payment(challenge).await.unwrap().1.wallet_address,
                 Some(payer().address())
             );
         }
@@ -1101,7 +1074,10 @@ mod tests {
         provider.invalidate();
         let pinned = provider.resolve(&charge).unwrap().wallet().active_access_key().unwrap();
         assert_eq!((pinned.account(), pinned.address()), (other.address(), newer));
-        assert_eq!(provider.funding_context(&charge, None).wallet_address, Some(other.address()));
+        assert_eq!(
+            provider.resolve_for_payment(&charge).await.unwrap().1.wallet_address,
+            Some(other.address())
+        );
 
         // SAFETY: serialized with every other test that mutates TEMPO_HOME.
         unsafe { env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
