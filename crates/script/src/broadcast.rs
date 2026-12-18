@@ -966,7 +966,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                 .evm_opts
                 .networks
                 .is_tempo()
-                .then(TempoAccountsWallet::try_from_default_store)
+                .then(foundry_common::tempo::try_tempo_accounts_wallet)
                 .transpose()?
                 .flatten();
 
@@ -2116,7 +2116,7 @@ impl BundledState<TempoEvmNetwork> {
             } else {
                 // Try the Tempo Accounts store only for Tempo broadcasts.
                 if self.script_config.evm_opts.networks.is_tempo()
-                    && let Some(wallet) = TempoAccountsWallet::try_from_default_store()?
+                    && let Some(wallet) = foundry_common::tempo::try_tempo_accounts_wallet()?
                     && wallet.has_account(sender)?
                 {
                     BatchSigner::TempoKeychain(Box::new(wallet.with_chain_id(chain_id)))

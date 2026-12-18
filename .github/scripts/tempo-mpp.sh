@@ -81,9 +81,14 @@ file_sha256() {
 }
 
 CHAIN_ID=$("$CAST" chain-id --rpc-url "$RPC")
-WALLET_DIR="${TEMPO_HOME:-$HOME/.tempo}/wallet"
-STORE_PATH="$WALLET_DIR/store.json"
-CHANNELS_DB="$WALLET_DIR/channels.db"
+# Foundry's Tempo Accounts store, and the channels it opens beside it.
+if [ -n "${TEMPO_HOME:-}" ]; then
+  STORE_DIR="$TEMPO_HOME/foundry"
+else
+  STORE_DIR="$HOME/.foundry/tempo"
+fi
+STORE_PATH="$STORE_DIR/store.json"
+CHANNELS_DB="$STORE_DIR/channels.db"
 STORE_HASH_BEFORE=""
 
 TEMPO_ROTATE_WALLET="${TEMPO_ROTATE_WALLET:-0}"
@@ -92,8 +97,8 @@ if [ "$TEMPO_ROTATE_WALLET" = "1" ]; then
     echo "ERROR: TEMPO_ROTATE_WALLET=1 requires an explicit isolated TEMPO_HOME"
     exit 1
   fi
-  if [ -e "$TEMPO_HOME/wallet/store.json" ]; then
-    echo "ERROR: refusing to rotate into a non-empty Tempo Accounts store at $TEMPO_HOME/wallet/store.json"
+  if [ -e "$STORE_PATH" ]; then
+    echo "ERROR: refusing to rotate into a non-empty Tempo Accounts store at $STORE_PATH"
     exit 1
   fi
 
@@ -283,7 +288,7 @@ CHANNEL_ID1=$(printf '%s' "$CHANNEL1" | jq -r '.channel_id')
 CUMULATIVE1=$(printf '%s' "$CHANNEL1" | jq -r '.cumulative_amount')
 DEPOSIT1=$(printf '%s' "$CHANNEL1" | jq -r '.deposit')
 echo "Channel: $CHANNEL_ID1 cumulative=$CUMULATIVE1 deposit=$DEPOSIT1"
-if [ -e "$WALLET_DIR/sessions.toml" ]; then
+if [ -e "$STORE_DIR/sessions.toml" ]; then
   echo "ERROR: legacy sessions.toml was created" >&2
   exit 1
 fi
@@ -414,7 +419,7 @@ if [ "$CUMULATIVE_FINAL" -le "$CUMULATIVE2" ]; then
   echo "ERROR: Forge/Anvil/Chisel did not advance the cumulative voucher" >&2
   exit 1
 fi
-if [ -e "$WALLET_DIR/sessions.toml" ]; then
+if [ -e "$STORE_DIR/sessions.toml" ]; then
   echo "ERROR: legacy sessions.toml was created" >&2
   exit 1
 fi

@@ -5,7 +5,7 @@ use alloy_primitives::{Address, B256, Selector, U256};
 use eyre::ensure;
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64, time::SystemTime};
-use tempo_alloy::accounts::{TempoAccountsStore, TempoAccountsWallet};
+use tempo_alloy::accounts::TempoAccountsWallet;
 use tempo_primitives::transaction::{
     CallScope, KeyAuthorization, SelectorRule, SignatureType, SignedKeyAuthorization, TokenLimit,
 };
@@ -68,7 +68,7 @@ pub struct SessionCallScope {
 /// Foundry's command-facing view of one Accounts access key.
 ///
 /// This is not a persistence schema. The source of truth is always
-/// `$TEMPO_HOME/wallet/store.json`.
+/// Foundry's Tempo Accounts store, see [`super::tempo_accounts_store_path`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SessionEntry {
     pub session_id: B256,
@@ -126,7 +126,8 @@ pub fn resolve_live_session_signer(
         return Ok(None);
     }
 
-    let wallet = TempoAccountsWallet::from_default_store()?.with_chain_id(session.chain_id);
+    let wallet = TempoAccountsWallet::from_store(super::tempo_accounts_store()?.path())?
+        .with_chain_id(session.chain_id);
     let selected =
         wallet.access_key(session.root_account, session.chain_id, session.key_address)?;
     let access_key = TempoAccountsWallet::from_access_key(selected);
@@ -340,7 +341,7 @@ pub fn upsert_session_entry(entry: SessionEntry) -> eyre::Result<()> {
         .ok_or_else(|| eyre::eyre!("managed access key has no signed authorization"))?;
     let authorization = super::decode_key_authorization::<SignedKeyAuthorization>(encoded)?;
     validate_signed_session_authorization(&entry, SignatureType::Secp256k1, &authorization)?;
-    TempoAccountsStore::default_path()?.upsert_secp256k1_access_key(
+    super::tempo_accounts_store()?.upsert_secp256k1_access_key(
         entry.root_account,
         &signer,
         &authorization,
@@ -356,7 +357,7 @@ pub fn retire_session_entry(session_id: B256) -> eyre::Result<bool> {
     let Some(entry) = read_session_entry(session_id)? else {
         return Ok(false);
     };
-    TempoAccountsStore::default_path()?
+    super::tempo_accounts_store()?
         .retire_access_key(entry.root_account, entry.chain_id, entry.key_address)
         .map_err(Into::into)
 }
@@ -366,7 +367,7 @@ pub fn mark_expired_session_entries(now: u64) -> eyre::Result<usize> {
     let Some(entries) = read_session_entries(now)? else {
         return Ok(0);
     };
-    let store = TempoAccountsStore::default_path()?;
+    let store = super::tempo_accounts_store()?;
     let mut retired = 0;
     for entry in entries {
         if entry.status == SessionStatus::Expired
@@ -379,7 +380,7 @@ pub fn mark_expired_session_entries(now: u64) -> eyre::Result<usize> {
 }
 
 fn read_session_entries(now: u64) -> eyre::Result<Option<Vec<SessionEntry>>> {
-    let Some(store) = TempoAccountsStore::try_open_default()? else {
+    let Some(store) = super::try_open_tempo_accounts_store()? else {
         return Ok(None);
     };
     let sessions = store

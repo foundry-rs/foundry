@@ -1,10 +1,11 @@
 use alloy_primitives::Address;
 use clap::Parser;
 use eyre::{Result, eyre};
-use foundry_common::tempo::{EnsureAccessKeyConfig, decode_key_authorization, ensure_access_key};
+use foundry_common::tempo::{
+    EnsureAccessKeyConfig, decode_key_authorization, ensure_access_key, tempo_accounts_store,
+};
 use foundry_wallets::{error::PrivateKeyError, utils::create_local_signer};
 use std::{convert::Infallible, fmt, str::FromStr};
-use tempo_alloy::accounts::TempoAccountsStore;
 use tempo_primitives::transaction::SignedKeyAuthorization;
 
 mod zone;
@@ -29,24 +30,27 @@ pub enum TempoSubcommand {
     /// Deposit into and withdraw from Tempo zones.
     Zone(zone::ZoneArgs),
 
-    /// Authorize a new access key against your Tempo wallet via wallet.tempo.
+    /// Authorize a new access key for your Tempo account with Tempo ID.
     ///
-    /// Persists the key to `$TEMPO_HOME/wallet/store.json` (default
-    /// `~/.tempo/wallet/store.json`). Also runs automatically on a 402 from a
-    /// Tempo RPC when no local key is configured.
+    /// Generates a local access key and prints a code to confirm on Tempo ID's
+    /// device page, where you approve the key with your passkey. The key may
+    /// spend up to 10 pathUSD and expires after 30 days. It is saved to
+    /// `~/.foundry/tempo/store.json` (`$TEMPO_HOME/foundry/store.json` when
+    /// `TEMPO_HOME` is set). Also runs automatically on a 402 from a Tempo RPC
+    /// when no local key is configured.
     ///
-    /// Env: `TEMPO_HOME`, `TEMPO_CLI_AUTH_URL` (override auth service).
+    /// Env: `TEMPO_HOME`, `TEMPO_ID_URL` (override the Tempo ID origin).
     Login {
         /// Chain ID to authorize the key for. Defaults to Tempo mainnet (4217).
         #[arg(long, default_value_t = 4217)]
         chain_id: u64,
 
-        /// Print the authorization URL to stderr instead of opening a browser.
+        /// Print the device page's URL to stderr instead of opening a browser.
         #[arg(long)]
         no_browser: bool,
     },
 
-    /// Import a signed secp256k1 access key into the Tempo Accounts store.
+    /// Import a signed secp256k1 access key into Foundry's Tempo Accounts store.
     ///
     /// The signed authorization may be pending or already provisioned. The
     /// access-key private key is persisted to `store.json`; the authorizing
@@ -96,7 +100,7 @@ impl TempoSubcommand {
                     decode_key_authorization::<SignedKeyAuthorization>(&authorization)?;
                 let chain_id = authorization.chain_id;
                 let key_address = access_key.address();
-                let store = TempoAccountsStore::default_path()?;
+                let store = tempo_accounts_store()?;
                 store.upsert_secp256k1_access_key(account, &access_key, &authorization)?;
                 let _ = foundry_common::sh_status!(
                     "Imported access key {} for wallet {} on chain {} into {}",
