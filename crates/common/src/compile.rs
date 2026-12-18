@@ -1056,6 +1056,7 @@ pub fn etherscan_project(metadata: &Metadata, target_path: &Path) -> Result<Proj
         })
         .artifacts(artifacts)
         .paths(paths)
+        .solc_jobs(rayon::current_num_threads())
         .ephemeral()
         .no_artifacts()
         .build(compiler)?)
