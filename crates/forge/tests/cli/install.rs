@@ -71,7 +71,10 @@ fn skips_missing_deps_offline(prj: _, cmd: _) {
     fs::remove_dir_all(prj.root().join(".git/modules/lib/dep")).unwrap();
 
     cmd.env("GIT_ALLOW_PROTOCOL", "file");
-    cmd.args(["build", "--offline"]).assert_success().stderr_eq("");
+    cmd.args(["build", "--offline"]).assert_success().stderr_eq(str![[r#"
+Warning: Missing dependencies were not installed in offline mode. Run `forge install` if needed.
+
+"#]]);
     assert!(!prj.root().join("lib/dep").exists());
     assert!(!prj.root().join(FOUNDRY_LOCK).exists());
 }
