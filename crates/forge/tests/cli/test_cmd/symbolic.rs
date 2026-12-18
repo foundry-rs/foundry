@@ -6205,6 +6205,89 @@ contract SymbolicInlineImportFuzzCorpus {
 }
 
 #[forgetest_init]
+fn symbolic_import_fuzz_corpus_fails_on_revert(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFuzzCorpusReverts.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Reverter {
+    function f(uint256 a) external pure {
+        require(a != 9);
+    }
+}
+
+contract SymbolicFuzzCorpusReverts is Test {
+    Reverter reverter;
+
+    function setUp() public {
+        reverter = new Reverter();
+    }
+
+    function testFuzz_require(uint256 a) public pure {
+        require(a != 42);
+    }
+
+    function testFuzz_overflow(uint256 a, uint256 b) public pure {
+        uint256 c = a + b;
+        c;
+    }
+
+    function testFuzz_assume(uint256 a) public pure {
+        vm.assume(a != 42);
+    }
+
+    function checkRequire(uint256 a) public pure {
+        require(a != 42);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_externalRevert(uint256 a) public view {
+        reverter.f(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_ownRevert(uint256 a) public pure {
+        require(a != 42);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_caughtExternalRevert(uint256 a) public view {
+        try reverter.f(a) {} catch {}
+        assertTrue(a != 9);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-use-fuzz-corpus",
+            "--fuzz-corpus-dir",
+            "fuzz_corpus",
+            "--json",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let status = |test| json_test_result(&output, test)["symbolic"]["status"].clone();
+    let raw_args =
+        |test| json_test_result(&output, test)["symbolic"]["counterexample"]["raw_args"].clone();
+    assert_eq!(status("testFuzz_require(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_require(uint256)"), "42");
+    assert_eq!(status("testFuzz_overflow(uint256,uint256)"), "fail_counterexample");
+    assert_eq!(status("testFuzz_ownRevert(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_ownRevert(uint256)"), "42");
+    assert_eq!(status("testFuzz_assume(uint256)"), "pass");
+    assert_eq!(status("checkRequire(uint256)"), "pass");
+    assert_eq!(status("testFuzz_externalRevert(uint256)"), "pass");
+    assert_eq!(status("testFuzz_caughtExternalRevert(uint256)"), "pass");
+}
+
+#[forgetest_init]
 fn symbolic_invariant_respects_sequence_depth(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicInvariantDepth.t.sol",
