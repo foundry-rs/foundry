@@ -5391,6 +5391,14 @@ impl<N: Network> Backend<N> {
         fund_fee_tokens: bool,
     ) -> Result<(), DatabaseError> {
         let user = StagedForkDbUser { db: Some(db), cache_lease };
+        #[cfg(feature = "base")]
+        let denim =
+            matches!(hardfork, FoundryHardfork::Base(upgrade) if upgrade >= BaseUpgrade::Denim);
+        // The Denim checks below read Base system state one key at a time, so it is fetched
+        // alongside the genesis accounts.
+        #[cfg(feature = "base")]
+        let mut base_reads =
+            if denim { base::prefetch_fork_system_state(&user) } else { JoinSet::new() };
         let is_tempo = self.is_tempo();
         let tempo_hardfork = TempoHardfork::from(hardfork);
         let mut genesis_accounts = JoinSet::new();
@@ -5431,6 +5439,8 @@ impl<N: Network> Backend<N> {
                 }
             }
         }
+        #[cfg(feature = "base")]
+        while base_reads.join_next().await.is_some() {}
         let mut db_guard = user.db().write().await;
         for (address, mut info) in account_infos {
             info.balance = self.genesis.balance;
@@ -5451,7 +5461,7 @@ impl<N: Network> Backend<N> {
         // Denim blocks mined locally still send the BaseTime deposit. Existing deployments and
         // their admin are preserved.
         #[cfg(feature = "base")]
-        if matches!(hardfork, FoundryHardfork::Base(upgrade) if upgrade >= BaseUpgrade::Denim) {
+        if denim {
             base::ensure_base_time_predeploy(&mut **db_guard, false)?;
             self.ensure_fork_accepts_system_transactions(
                 &**db_guard,
