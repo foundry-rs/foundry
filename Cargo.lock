@@ -125,9 +125,9 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "alloy"
-version = "2.6.1"
+version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f7e4e9728092da19d5cd23bdd8858fa319958d37e48298cadbcc8ad0984c465"
+checksum = "88b12244d8e096e8385671b4ab0dc33a16586178338ddeae010a00840c3dcd55"
 dependencies = [
  "alloy-consensus",
  "alloy-contract",
@@ -1104,7 +1104,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-mpp"
 version = "0.2.0"
-source = "git+https://github.com/tempoxyz/mpp-rs?rev=e84bc6d6049639354aecc5dd3a233269bb1cb82d#e84bc6d6049639354aecc5dd3a233269bb1cb82d"
+source = "git+https://github.com/tempoxyz/mpp-rs?rev=627c344d0dd03e13b8c83c15bdb1c5927fda2a08#627c344d0dd03e13b8c83c15bdb1c5927fda2a08"
 dependencies = [
  "alloy-json-rpc",
  "alloy-pubsub",
@@ -1377,13 +1377,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tempo-alloy",
- "tempo-contracts",
+ "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tempo-dkg-onchain-artifacts",
  "tempo-evm",
- "tempo-hardfork",
+ "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tempo-precompiles",
- "tempo-primitives",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -1469,9 +1469,9 @@ dependencies = [
  "serde_json",
  "tempo-dkg-onchain-artifacts",
  "tempo-evm",
- "tempo-hardfork",
+ "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tempo-precompiles",
- "tempo-primitives",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tokio",
 ]
 
@@ -3527,10 +3527,10 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "tempo-alloy",
- "tempo-contracts",
- "tempo-hardfork",
- "tempo-primitives",
+ "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tokio",
  "tower",
  "tracing",
@@ -6036,7 +6036,7 @@ dependencies = [
  "soldeer-core",
  "svm-rs",
  "tempfile",
- "tempo-alloy",
+ "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "thiserror 2.0.21",
  "tokio",
  "toml_edit",
@@ -6141,8 +6141,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tempo-alloy",
- "tempo-primitives",
+ "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6320,10 +6320,10 @@ dependencies = [
  "sha2 0.10.9",
  "solar-compiler",
  "tempfile",
- "tempo-contracts",
- "tempo-hardfork",
+ "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tempo-precompiles",
- "tempo-primitives",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "thiserror 2.0.21",
  "toml",
  "toml_edit",
@@ -6392,8 +6392,8 @@ dependencies = [
  "soldeer-commands",
  "strsim",
  "tempfile",
- "tempo-alloy",
- "tempo-primitives",
+ "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tikv-jemallocator",
  "tokio",
  "toml",
@@ -6475,8 +6475,8 @@ dependencies = [
  "smolgen",
  "solar-compiler",
  "tempfile",
- "tempo-alloy",
- "tempo-primitives",
+ "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "thiserror 2.0.21",
  "tokio",
  "tower",
@@ -6512,7 +6512,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar-asserts",
- "tempo-alloy",
+ "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "yansi",
 ]
 
@@ -6723,7 +6723,7 @@ dependencies = [
  "serde_json",
  "soldb-core",
  "tempo-precompiles",
- "tempo-primitives",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6791,12 +6791,12 @@ dependencies = [
  "parking_lot 0.12.5",
  "serde",
  "serde_json",
- "tempo-alloy",
- "tempo-contracts",
+ "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tempo-evm",
- "tempo-hardfork",
+ "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tempo-precompiles",
- "tempo-primitives",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6861,7 +6861,7 @@ dependencies = [
  "monad-evm2",
  "op-evm2",
  "serde",
- "tempo-hardfork",
+ "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
 ]
 
 [[package]]
@@ -6879,7 +6879,7 @@ dependencies = [
  "monad-evm2",
  "serde",
  "serde_json",
- "tempo-contracts",
+ "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
 ]
 
 [[package]]
@@ -6954,7 +6954,7 @@ dependencies = [
  "solar-compiler",
  "soldb-core",
  "tempfile",
- "tempo-contracts",
+ "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tokio",
  "tracing",
  "yansi",
@@ -7026,8 +7026,8 @@ dependencies = [
  "op-alloy-rpc-types",
  "serde",
  "serde_json",
- "tempo-alloy",
- "tempo-primitives",
+ "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
 ]
 
 [[package]]
@@ -8689,9 +8689,9 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.39.1"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
  "cc",
  "pkg-config",
@@ -9070,8 +9070,8 @@ dependencies = [
 
 [[package]]
 name = "mpp"
-version = "0.22.0"
-source = "git+https://github.com/tempoxyz/mpp-rs?rev=e84bc6d6049639354aecc5dd3a233269bb1cb82d#e84bc6d6049639354aecc5dd3a233269bb1cb82d"
+version = "0.26.1"
+source = "git+https://github.com/tempoxyz/mpp-rs?rev=627c344d0dd03e13b8c83c15bdb1c5927fda2a08#627c344d0dd03e13b8c83c15bdb1c5927fda2a08"
 dependencies = [
  "alloy",
  "async-stream",
@@ -9093,7 +9093,7 @@ dependencies = [
  "serde_json_canonicalizer",
  "sha2 0.11.1",
  "subtle",
- "tempo-alloy",
+ "tempo-alloy 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -11986,11 +11986,10 @@ dependencies = [
 
 [[package]]
 name = "rsqlite-vfs"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "hashbrown 0.16.1",
  "thiserror 2.0.21",
 ]
 
@@ -12053,9 +12052,9 @@ dependencies = [
 
 [[package]]
 name = "rusqlite"
-version = "0.41.1"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
 dependencies = [
  "bitflags 2.13.2",
  "fallible-iterator",
@@ -13506,14 +13505,12 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.5.5"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
+checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
 dependencies = [
  "cc",
- "js-sys",
  "rsqlite-vfs",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -13878,6 +13875,47 @@ dependencies = [
 [[package]]
 name = "tempo-alloy"
 version = "1.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "939f24a97ea075e630f6113abd917f145ea366d7f8b7ca810e461429a56bac63"
+dependencies = [
+ "alloy-consensus",
+ "alloy-contract",
+ "alloy-eips",
+ "alloy-json-rpc",
+ "alloy-network",
+ "alloy-primitives",
+ "alloy-provider",
+ "alloy-rlp",
+ "alloy-rpc-client",
+ "alloy-rpc-types-eth",
+ "alloy-serde",
+ "alloy-signer",
+ "alloy-signer-local",
+ "alloy-sol-types",
+ "alloy-transport",
+ "async-trait",
+ "base64 0.22.1",
+ "dashmap",
+ "derive_more",
+ "dirs-next",
+ "futures",
+ "http",
+ "p256 0.13.2",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempo-chainspec 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tempo-contracts 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tempo-primitives 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "thiserror 2.0.21",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "tempo-alloy"
+version = "1.17.0"
 source = "git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb#708ff31ffc555c7e62ecbe1115ef77d61aac06cb"
 dependencies = [
  "alloy-consensus",
@@ -13907,12 +13945,29 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempo-chainspec",
- "tempo-contracts",
- "tempo-primitives",
+ "tempo-chainspec 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "thiserror 2.0.21",
  "tower",
  "tracing",
+]
+
+[[package]]
+name = "tempo-chainspec"
+version = "1.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffa505741adedb5e098ba22bc3513e3731c6e105afdb3e37601ae06a29092de4"
+dependencies = [
+ "alloy-eips",
+ "alloy-genesis",
+ "alloy-primitives",
+ "once_cell",
+ "paste",
+ "serde",
+ "serde_json",
+ "tempo-hardfork 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tempo-primitives 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -13934,9 +13989,27 @@ dependencies = [
  "serde",
  "serde_json",
  "tempo-dkg-onchain-artifacts",
- "tempo-hardfork",
- "tempo-primitives",
+ "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tempo-contracts"
+version = "1.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "181c1b314a63ca65c4a668ffc9884858606226669924e6ff461a5eda6eb7f98d"
+dependencies = [
+ "alloy-contract",
+ "alloy-network",
+ "alloy-primitives",
+ "alloy-provider",
+ "alloy-rpc-types-eth",
+ "alloy-sol-types",
+ "alloy-transport",
+ "k256 0.13.4",
+ "serde",
+ "tempo-hardfork 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -13953,7 +14026,7 @@ dependencies = [
  "alloy-transport",
  "k256 0.13.4",
  "serde",
- "tempo-hardfork",
+ "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
 ]
 
 [[package]]
@@ -13996,13 +14069,26 @@ dependencies = [
  "reth-storage-api",
  "reth-trie-common",
  "serde",
- "tempo-chainspec",
- "tempo-contracts",
+ "tempo-chainspec 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tempo-dkg-onchain-artifacts",
  "tempo-precompiles",
- "tempo-primitives",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "tempo-hardfork"
+version = "1.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91463b04ba1750226d941e2c965e467458bd7cd3b00471c54b57ea982ca91224"
+dependencies = [
+ "alloy-eips",
+ "alloy-hardforks",
+ "alloy-primitives",
+ "paste",
+ "serde",
 ]
 
 [[package]]
@@ -14049,11 +14135,11 @@ dependencies = [
  "paste",
  "scoped-tls",
  "serde",
- "tempo-chainspec",
- "tempo-contracts",
+ "tempo-chainspec 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "tempo-nitro-attestation",
  "tempo-precompiles-macros",
- "tempo-primitives",
+ "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -14067,6 +14153,34 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tempo-primitives"
+version = "1.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3fb7ef0d5db7d58dbeafc863013761036977b4102f3c504e8ae7b35d0feb58e"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eips",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-serde",
+ "base64 0.22.1",
+ "commonware-cryptography",
+ "derive_more",
+ "ml-dsa",
+ "once_cell",
+ "p256 0.13.2",
+ "rand 0.9.5",
+ "secp256k1 0.30.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sha3 0.11.0",
+ "slh-dsa",
+ "tempo-contracts 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tempo-hardfork 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -14096,8 +14210,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "slh-dsa",
- "tempo-contracts",
- "tempo-hardfork",
+ "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
 ]
 
 [[package]]

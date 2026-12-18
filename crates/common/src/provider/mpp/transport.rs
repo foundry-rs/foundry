@@ -20,11 +20,12 @@ use mpp::{
         core::{PaymentChallenge, PaymentCredential},
         intents::{ChargeRequest, SessionRequest},
         methods::tempo::{
-            TempoChargeExt, TempoSessionExt, get_transfers,
+            TempoChargeExt, TempoSessionExt, Transfer, get_transfers,
             machine_token::{self, IMachineTokenSwapper, MACH},
             network::TempoNetwork as TempoChain,
         },
     },
+    tempo_alloy::{TempoNetwork, accounts::TempoAccountsWallet},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -35,9 +36,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tempo_alloy::{
-    accounts::{TempoAccountsStore, TempoAccountsWallet},
+    accounts::TempoAccountsStore,
     contracts::precompiles::{ITIP20, ITIP20ChannelReserve, TIP20_CHANNEL_RESERVE_ADDRESS},
-    rpc::TempoTransactionRequest,
 };
 use tower::Service;
 use url::Url;
@@ -213,9 +213,8 @@ impl LazyAccountsProvider {
                     .map_err(|error| {
                         MppError::InvalidConfig(format!("invalid Tempo RPC URL: {error}"))
                     })?;
-                let rpc =
-                    alloy_provider::ProviderBuilder::<_, _, tempo_alloy::TempoNetwork>::default()
-                        .connect_http(url);
+                let rpc = alloy_provider::ProviderBuilder::<_, _, TempoNetwork>::default()
+                    .connect_http(url);
                 mach_payment_key(store, challenge, &route, &rpc).await?
             }
             (Some(store), None) => payment_key(store, challenge, &|_| false)?,
@@ -640,12 +639,13 @@ fn payment_key(
 }
 
 /// A charge that mpp pays through the MACH swapper when its payer holds `amount` of MACH and
-/// `calls` simulate.
+/// the route simulates.
 struct MachRoute {
     chain_id: u64,
     amount: U256,
     swapper: Address,
-    calls: TempoTransactionRequest,
+    currency: Address,
+    transfers: Vec<Transfer>,
 }
 
 /// The machine-token route of `challenge`, as mpp's `fund_routed` takes it: a non-zero,
@@ -666,42 +666,27 @@ fn mach_route(challenge: &PaymentChallenge) -> Option<MachRoute> {
     let recipient = request.recipient.as_deref()?.parse().ok()?;
     // The memo only labels the swapper's transfer, so any memo simulates as mpp's does.
     let transfers = get_transfers(amount, recipient, Some([0; 32]), None).ok()?;
-    let route = machine_token::route(chain_id, currency, &transfers)?;
-    let mut calls = TempoTransactionRequest { calls: route.calls.to_vec(), ..Default::default() };
-    calls.inner.chain_id = Some(chain_id);
-    Some(MachRoute { chain_id, amount, swapper: route.settlement_sender, calls })
+    let swapper = machine_token::route(chain_id, currency, &transfers)?.settlement_sender;
+    Some(MachRoute { chain_id, amount, swapper, currency, transfers })
 }
 
-/// Whether mpp pays `route` from `account`, decided as mpp's `find_route` decides it from `rpc`:
-/// the account holds the amount in MACH and the route simulates. Where `find_route` reads a failed
-/// read as no route, this fails, since mpp's own read may then succeed and take the route.
-async fn takes_mach_route<P: Provider<tempo_alloy::TempoNetwork>>(
+/// Whether mpp pays `route` from `account`, decided by mpp's own `find_route` from `rpc`. A read
+/// that fails other than by the node rejecting the route is an error, since mpp's own read may
+/// then succeed and take the route.
+async fn takes_mach_route<P: Provider<TempoNetwork>>(
     rpc: &P,
     account: Address,
     route: &MachRoute,
 ) -> Result<bool, MppError> {
-    let failed = |error: &dyn fmt::Display| {
-        MppError::Http(format!("failed to check the MACH route for account {account}: {error}"))
-    };
-    let balance =
-        ITIP20::new(MACH, rpc).balanceOf(account).call().await.map_err(|error| failed(&error))?;
-    if balance < route.amount {
-        return Ok(false);
-    }
-    let mut simulation = route.calls.clone();
-    simulation.inner.from = Some(account);
-    match rpc.call(simulation).await {
-        Ok(_) => Ok(true),
-        // A revert is mpp's signal to pay with a transfer instead.
-        Err(RpcError::ErrorResp(_)) => Ok(false),
-        Err(error) => Err(failed(&error)),
-    }
+    machine_token::find_route(rpc, account, route.chain_id, route.currency, &route.transfers)
+        .await
+        .map(|route| route.is_some())
 }
 
 /// The key of `store` that pays `challenge`, a charge that `route` may pay. Each candidate key's
 /// account is checked as mpp checks the account it pays from, and an account that would take the
 /// route needs a key scoped for the swapper, which a Tempo ID login never grants.
-async fn mach_payment_key<P: Provider<tempo_alloy::TempoNetwork>>(
+async fn mach_payment_key<P: Provider<TempoNetwork>>(
     store: &TempoAccountsStore,
     challenge: &PaymentChallenge,
     route: &MachRoute,
@@ -1300,7 +1285,7 @@ mod tests {
                     None => asserter.push_failure_msg("execution reverted"),
                 }
             }
-            let rpc = ProviderBuilder::<_, _, tempo_alloy::TempoNetwork>::default()
+            let rpc = ProviderBuilder::<_, _, TempoNetwork>::default()
                 .connect_mocked_client(asserter.clone());
             let paid = mach_payment_key(&store, &charge, &route, &rpc)
                 .await
@@ -1317,8 +1302,8 @@ mod tests {
             for answer in &answers {
                 asserter.push_success(answer);
             }
-            let rpc = ProviderBuilder::<_, _, tempo_alloy::TempoNetwork>::default()
-                .connect_mocked_client(asserter);
+            let rpc =
+                ProviderBuilder::<_, _, TempoNetwork>::default().connect_mocked_client(asserter);
             let error = mach_payment_key(&store, &charge, &route, &rpc).await.unwrap_err();
             assert!(matches!(error, MppError::Http(_)), "{error}");
         }
@@ -1333,7 +1318,7 @@ mod tests {
         asserter.push_success(&balance(1000));
         asserter.push_success(&simulated);
         asserter.push_success(&balance(0));
-        let rpc = ProviderBuilder::<_, _, tempo_alloy::TempoNetwork>::default()
+        let rpc = ProviderBuilder::<_, _, TempoNetwork>::default()
             .connect_mocked_client(asserter.clone());
         let paid = mach_payment_key(&store, &charge, &route, &rpc).await.unwrap();
         assert_eq!(paid, Some((payer().address(), 42431, key)));
