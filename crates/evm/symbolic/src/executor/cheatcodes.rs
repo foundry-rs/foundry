@@ -1226,12 +1226,7 @@ impl SymbolicExecutor {
             branches.push_back(branch);
         }
 
-        let Some(first_branch) = self.pop_next_path(&mut branches) else {
-            return Ok(Some(StepOutcome::AssumeRejected));
-        };
-        *state = first_branch;
-        worklist.extend(branches);
-        Ok(Some(StepOutcome::Continue))
+        Ok(Some(self.resume_parent_paths(state, worklist, branches)))
     }
 
     pub(super) fn accesses_return_data_for_target(

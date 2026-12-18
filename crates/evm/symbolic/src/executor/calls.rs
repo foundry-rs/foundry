@@ -2392,12 +2392,7 @@ impl SymbolicExecutor {
             }
         }
 
-        let Some(first) = self.pop_next_path(&mut parents) else {
-            return Ok(StepOutcome::AssumeRejected);
-        };
-        *state = first;
-        worklist.extend(parents);
-        Ok(StepOutcome::Continue)
+        Ok(self.resume_parent_paths(state, worklist, parents))
     }
 
     /// Decides mock and expectation matches before executing a symbolic-target candidate.
