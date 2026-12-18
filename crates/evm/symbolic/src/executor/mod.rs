@@ -189,11 +189,8 @@ impl SymbolicExecutor {
             }
             self.check_timeout()?;
             trace!("escalating deferred hard arithmetic branch to SMT solver");
-            match self.is_sat_with_state(&state, &state.constraints) {
-                Ok(true) => return Ok(Some(FeasiblePath { state, from_deferred: true })),
-                Ok(false) => {}
-                Err(SymbolicError::SolverUnknown) => self.defer_solver_unknown(),
-                Err(err) => return Err(err),
+            if self.branch_is_sat_or_defer(&state, &state.constraints)? {
+                return Ok(Some(FeasiblePath { state, from_deferred: true }));
             }
         }
     }
