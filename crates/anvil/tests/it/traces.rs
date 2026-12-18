@@ -22,7 +22,7 @@ use alloy_provider::{
 };
 use alloy_rlp::Encodable;
 use alloy_rpc_types::{
-    BlockNumberOrTag, Index, TransactionRequest,
+    BlockNumberOrTag, Bundle, Index, StateContext, TransactionIndex, TransactionRequest,
     state::StateOverride,
     trace::{
         filter::{TraceFilter, TraceFilterMode},
@@ -4655,5 +4655,64 @@ async fn test_debug_trace_transaction_unsupported_tracer() {
             .unwrap_err();
         let tx_err = api.debug_trace_transaction(receipt.transaction_hash, opts).await.unwrap_err();
         assert_eq!(tx_err.to_string(), call_err.to_string());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debug_trace_call_many_at_transaction_index() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let wallet = handle.dev_wallets().next().unwrap();
+    let provider = http_provider_with_signer(&handle.http_endpoint(), wallet.into());
+
+    let storage = SimpleStorage::deploy(&provider, "initial".to_string()).await.unwrap();
+
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let first = storage.setValue("first".to_string()).send().await.unwrap();
+    let second = storage.setValue("second".to_string()).send().await.unwrap();
+    api.mine_one().await.unwrap();
+    let block = first.get_receipt().await.unwrap().block_number.unwrap();
+    assert_eq!(second.get_receipt().await.unwrap().block_number, Some(block));
+
+    let call =
+        |input: Bytes| TransactionRequest::default().to(*storage.address()).input(input.into());
+    let get_value = call(storage.getValue().calldata().clone());
+    let set_value = call(storage.setValue("bundle".to_string()).calldata().clone());
+    let bundles = vec![
+        Bundle {
+            transactions: vec![get_value.clone(), set_value, get_value.clone()],
+            block_override: None,
+        },
+        Bundle { transactions: vec![get_value], block_override: None },
+    ];
+    let state_context = StateContext {
+        block_number: Some(block.into()),
+        transaction_index: Some(TransactionIndex::Index(1)),
+    };
+    let opts = GethDebugTracingCallOptions::default().with_tracing_options(
+        GethDebugTracingOptions::default()
+            .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer)),
+    );
+
+    let traces =
+        handle.http_provider().debug_trace_call_many(bundles, state_context, opts).await.unwrap();
+
+    // The calls start on the state before the second transaction of the block and each sees the
+    // state changes of the calls before it.
+    let values = traces
+        .into_iter()
+        .map(|bundle| {
+            bundle
+                .into_iter()
+                .map(|trace| trace.try_into_call_frame().unwrap().output)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values[0].len(), 3);
+    assert_eq!(values[1].len(), 1);
+    for (output, expected) in
+        [(&values[0][0], "first"), (&values[0][2], "bundle"), (&values[1][0], "bundle")]
+    {
+        let output = output.as_ref().unwrap();
+        assert_eq!(SimpleStorage::getValueCall::abi_decode_returns(output).unwrap(), expected);
     }
 }
