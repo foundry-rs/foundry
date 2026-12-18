@@ -4299,6 +4299,51 @@ end_of_record
     );
 }
 
+// Test that a fallback that the dispatcher also jumps to for the `receive` check is not merged
+// code, so it keeps its call count.
+#[forgetest]
+fn fallback_with_receive_counts_calls(prj: _, cmd: _) {
+    prj.insert_ds_test();
+    prj.add_source(
+        "AContract.sol",
+        r#"
+contract AContract {
+    uint256 public u;
+    fallback() external payable { u += 7; }
+    receive() external payable { u += 11; }
+}
+    "#,
+    );
+
+    prj.add_source(
+        "AContractTest.sol",
+        r#"
+import "./test.sol";
+import "./AContract.sol";
+
+contract AContractTest is DSTest {
+    function test_fallback() public {
+        AContract a = new AContract();
+        (bool success,) = address(a).call(hex"deadbeef");
+        require(success);
+    }
+}
+    "#,
+    );
+
+    assert_lcov(
+        cmd.arg("coverage"),
+        str![[r#"
+TN:
+SF:src/AContract.sol
+...
+FN:6,AContract.fallback
+FNDA:1,AContract.fallback
+...
+"#]],
+    );
+}
+
 // Test that a nonpayable fallback is not covered by a rejected value-bearing call.
 #[forgetest]
 fn empty_nonpayable_fallback_rejects_value(prj: _, cmd: _) {
