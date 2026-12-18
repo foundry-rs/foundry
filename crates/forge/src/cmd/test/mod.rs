@@ -3392,19 +3392,16 @@ impl Provider for TestArgs {
             "via_ir" => self.mutation_via_ir,
         };
 
-        let mut dict = dict! {
+        let dict = dict! {
             "fuzz" => Some(fuzz),
             "invariant" => (!invariant.is_empty()).then_some(invariant),
             "symbolic" => Some(symbolic),
+            "mutation" => (!mutation.is_empty()).then_some(mutation),
             "etherscan_api_key" =>
                 self.etherscan_api_key.as_ref().filter(|s| !s.trim().is_empty()).cloned(),
             "show_progress" => self.show_progress.then_some(true),
             "decode_external_storage" => self.decode_external_storage.then_some(true),
         };
-        // Mutation-testing CLI overrides
-        if !mutation.is_empty() {
-            dict.insert("mutation".to_string(), mutation.into());
-        }
         Ok(Map::from([(Config::selected_profile(), dict)]))
     }
 }
