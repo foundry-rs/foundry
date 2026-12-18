@@ -3385,25 +3385,22 @@ mod tests {
         assert_eq!(*new_value.get().unwrap().as_ref().unwrap(), U256::from(2));
     }
 
+    fn seed_cached_slot(backend: &Backend, target: Address, value: u64) {
+        let db = backend.cache.0.db();
+        db.storage.write().entry(target).or_default().insert(U256::ZERO, U256::from(value));
+    }
+
     /// A cached account or slot is served without a round trip to the handler: this handler is
     /// never polled, so a read that went to it would not return.
     #[tokio::test(flavor = "multi_thread")]
     async fn cached_reads_skip_the_handler() {
         let target = Address::with_last_byte(1);
-        let rpc = MockRpc::new(|method, _| Err(unsupported(method)));
+        let rpc = MockRpc::rejecting();
         let db = BlockchainDb::new(rpc.meta(), None);
         let (backend, _handler) = Backend::new(rpc.provider(), db, Some(123.into()));
         let account = AccountInfo { balance: U256::from(7), ..Default::default() };
         backend.cache.0.db().accounts.write().insert(target, account.clone());
-        backend
-            .cache
-            .0
-            .db()
-            .storage
-            .write()
-            .entry(target)
-            .or_default()
-            .insert(U256::ZERO, U256::from(9));
+        seed_cached_slot(&backend, target, 9);
 
         let reader = backend.clone();
         let (cached_account, cached_slot) = tokio::time::timeout(
@@ -3427,18 +3424,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn read_after_a_cache_write_waits_for_the_handler() {
         let target = Address::with_last_byte(1);
-        let rpc = MockRpc::new(|method, _| Err(unsupported(method)));
+        let rpc = MockRpc::rejecting();
         let db = BlockchainDb::new(rpc.meta(), None);
         let (backend, mut handler) = Backend::new(rpc.provider(), db, Some(123.into()));
-        backend
-            .cache
-            .0
-            .db()
-            .storage
-            .write()
-            .entry(target)
-            .or_default()
-            .insert(U256::ZERO, U256::from(1));
+        seed_cached_slot(&backend, target, 1);
 
         let mut slots = StorageInfo::default();
         slots.insert(U256::ZERO, U256::from(2));
@@ -3474,19 +3463,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn reads_fail_once_the_handler_is_gone() {
         let target = Address::with_last_byte(1);
-        let rpc = MockRpc::new(|method, _| Err(unsupported(method)));
+        let rpc = MockRpc::rejecting();
         let db = BlockchainDb::new(rpc.meta(), None);
         let (backend, handler) = Backend::new(rpc.provider(), db, Some(123.into()));
         backend.cache.0.db().accounts.write().insert(target, AccountInfo::default());
-        backend
-            .cache
-            .0
-            .db()
-            .storage
-            .write()
-            .entry(target)
-            .or_default()
-            .insert(U256::ZERO, U256::from(9));
+        seed_cached_slot(&backend, target, 9);
         drop(handler);
 
         backend.evict(target, None);
