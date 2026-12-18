@@ -20,10 +20,13 @@ use foundry_evm::{
 };
 use foundry_evm_symbolic::{
     ExecutorView, SymbolicEquivalenceEnv, SymbolicEquivalenceInput, SymbolicEquivalenceResult,
-    SymbolicExecutor, SymbolicStats, SymbolicStorageAssignment,
+    SymbolicExecutor, SymbolicStats, SymbolicStorageAssignment, is_valid_origin_code,
 };
 use serde_json::json;
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 /// CLI arguments for `forge equivalence`.
 #[derive(Clone, Debug, Parser)]
@@ -173,7 +176,17 @@ impl EquivalenceArgs {
             ignore_out_of_gas: self.ignore_out_of_gas,
         });
 
-        let (calldata, args, storage, env, unknown_calls, reads_gas, stats) = match result {
+        let (
+            calldata,
+            args,
+            storage,
+            env,
+            unknown_calls,
+            reads_gas,
+            reads_origin,
+            unknown_codehash,
+            stats,
+        ) = match result {
             SymbolicEquivalenceResult::Equivalent { stats } => {
                 if shell::is_json() {
                     sh_println!("{}", json!({ "status": "equivalent", "stats": stats }))?;
@@ -193,12 +206,24 @@ impl EquivalenceArgs {
                 env,
                 unknown_calls,
                 reads_gas,
+                reads_origin,
+                unknown_codehash,
                 stats,
-            } => (calldata, args, storage, env, unknown_calls, reads_gas, stats),
+            } => (
+                calldata,
+                args,
+                storage,
+                env,
+                unknown_calls,
+                reads_gas,
+                reads_origin,
+                unknown_codehash,
+                stats,
+            ),
         };
 
         let accounts = AccountMap { address: env.address, caller: env.caller };
-        prepare_replay(&mut executor, &env, &storage, &accounts)?;
+        prepare_replay(&mut executor, &env, &storage, &accounts, &calldata)?;
         let run_a = replay(&mut executor, &env, &code_a, &calldata)?;
         let run_b = replay(&mut executor, &env, &code_b, &calldata)?;
         let slots = run_a
@@ -264,11 +289,12 @@ impl EquivalenceArgs {
             .collect::<Vec<_>>();
         let both_succeeded = run_a.success && run_b.success;
         let logs_differ = both_succeeded && run_a.logs != run_b.logs;
-        let replayed = run_a.success != run_b.success
-            || run_a.output != run_b.output
-            || (both_succeeded
-                && (!slots.is_empty() || !balances.is_empty() || !accounts_differ.is_empty()))
-            || logs_differ;
+        let replayed = !(reads_origin && env.origin != env.caller)
+            && (run_a.success != run_b.success
+                || run_a.output != run_b.output
+                || (both_succeeded
+                    && (!slots.is_empty() || !balances.is_empty() || !accounts_differ.is_empty()))
+                || logs_differ);
         // Only a model that replays concretely is a counterexample. One that answers calls into
         // unknown code, reads `GAS` or picks a separate origin may not, so say why.
         if !replayed {
@@ -278,6 +304,13 @@ impl EquivalenceArgs {
             }
             if reads_gas {
                 reasons.push("depends on GAS".to_string());
+            }
+            if unknown_codehash {
+                reasons.push(
+                    "constrains EXTCODEHASH of unknown non-empty code (replay installs \
+                     zero-filled placeholder bytecode)"
+                        .to_string(),
+                );
             }
             if env.origin != env.caller {
                 reasons.push("needs tx.origin to differ from the sender".to_string());
@@ -347,6 +380,12 @@ impl EquivalenceArgs {
                 env.number,
                 env.timestamp
             )?;
+            for (account, code) in &env.code {
+                sh_println!("  pre-state code of {account}: {} bytes", code.len())?;
+            }
+            for (account, nonce) in &env.nonces {
+                sh_println!("  pre-state nonce of {account}: {nonce}")?;
+            }
             if run_a.out_of_gas != run_b.out_of_gas {
                 sh_println!(
                     "  Only one contract runs out of gas here; pass --ignore-out-of-gas to \
@@ -423,9 +462,38 @@ fn prepare_replay(
     env: &SymbolicEquivalenceEnv,
     storage: &[SymbolicStorageAssignment],
     accounts: &AccountMap,
+    calldata: &Bytes,
 ) -> Result<()> {
     for (account, balance) in &env.balances {
         executor.set_balance(accounts.map(*account), *balance)?;
+    }
+    for (account, nonce) in &env.nonces {
+        executor.set_account_nonce(*account, *nonce)?;
+    }
+    let spec_id = executor.spec_id();
+    for (account, code) in &env.code {
+        let bytecode = Bytecode::new_raw(code.clone());
+        if *account == env.origin && !is_valid_origin_code(spec_id, &bytecode) {
+            bail!(
+                "equivalence check incomplete (Error): the solver's counterexample {calldata} did \
+                 not replay concretely; tx.origin {} has deployed code invalid for the selected \
+                 hardfork",
+                env.origin
+            );
+        }
+        executor.set_code(*account, bytecode)?;
+    }
+    if executor
+        .backend()
+        .basic(env.origin)?
+        .and_then(|info| info.code)
+        .is_some_and(|code| !is_valid_origin_code(spec_id, &code))
+    {
+        bail!(
+            "equivalence check incomplete (Error): the solver's counterexample {calldata} did not \
+             replay concretely; tx.origin {} has deployed code invalid for the selected hardfork",
+            env.origin
+        );
     }
     for assignment in storage {
         executor.set_storage_slot(
@@ -470,6 +538,9 @@ fn replay(
         env.value,
     );
     evm_env.block.basefee = env.basefee;
+    // Enforce EIP-3607 when the transaction originates at `env.caller`, while still allowing a
+    // contract `msg.sender` to be replayed directly when `msg.sender != tx.origin`.
+    evm_env.set_feature(EvmFeatures::EIP3607, env.caller == env.origin);
     tx_env.set_gas_price(env.gas_price.saturating_to());
     let result = executor.call_with_env(evm_env, tx_env)?;
     let storage = result
@@ -556,7 +627,7 @@ fn final_account(
 }
 
 fn env_json(env: &SymbolicEquivalenceEnv) -> serde_json::Value {
-    json!({
+    let mut out = json!({
         "address": env.address,
         "caller": env.caller,
         "origin": env.origin,
@@ -569,7 +640,19 @@ fn env_json(env: &SymbolicEquivalenceEnv) -> serde_json::Value {
         "chain_id": env.chain_id,
         "coinbase": env.coinbase,
         "gas_price": env.gas_price,
-    })
+    });
+    if !env.code.is_empty() {
+        let code_sizes = env
+            .code
+            .iter()
+            .map(|(address, code)| (*address, code.len()))
+            .collect::<BTreeMap<_, _>>();
+        out["code_sizes"] = json!(code_sizes);
+    }
+    if !env.nonces.is_empty() {
+        out["nonces"] = json!(env.nonces);
+    }
+    out
 }
 
 fn log_json(log: &Log) -> serde_json::Value {

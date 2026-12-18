@@ -754,7 +754,12 @@ impl SymbolicExecutor {
                 let value = match op {
                     opcode::ADDRESS => state.address_word.clone(),
                     opcode::CALLER => state.caller_word.clone(),
-                    opcode::ORIGIN => state.origin_word.clone(),
+                    opcode::ORIGIN => {
+                        if let Some(mode) = &mut self.equivalence {
+                            mode.reads_origin = true;
+                        }
+                        state.origin_word.clone()
+                    }
                     _ => state.callvalue.clone(),
                 };
                 state.stack.push(value)?;
@@ -1396,7 +1401,7 @@ impl SymbolicExecutor {
                 let spec_id = executor.spec_id;
                 // A fresh symbolic beneficiary slot never aliases an existing account, so the
                 // credit would ignore the balance the beneficiary already holds.
-                let beneficiary = state.stack.pop()?;
+                let beneficiary = state.stack.pop()?.address_operand(&mut self.cx);
                 let beneficiary = word_to_address(state.expect_constrained_word(
                     &mut self.cx,
                     beneficiary,

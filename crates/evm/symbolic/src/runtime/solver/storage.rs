@@ -8,7 +8,6 @@
 //! pairs.
 
 use super::{normalize::ConstraintContext, *};
-use std::collections::BTreeMap;
 
 /// Maximum number of lazy Ackermann refinement rounds per solver query.
 pub(super) const MAX_STORAGE_CEGAR_ROUNDS: usize = 32;
