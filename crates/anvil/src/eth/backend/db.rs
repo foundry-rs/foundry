@@ -43,7 +43,7 @@ use std::{
 pub use super::env::{BlobExcessGasAndPrice, BlockEnv, SpecId};
 pub use evm2::{AccountInfo, bytecode::Bytecode};
 pub use foundry_evm_core::{backend::RevertStateSnapshotAction, state_snapshot::StateSnapshots};
-pub use foundry_fork_db::{DatabaseError, DatabaseResult};
+pub use foundry_fork_db::{DatabaseError, DatabaseResult, RemoteCallResult};
 
 /// The fork cache, keyed by Anvil's block environment.
 pub type BlockchainDb = foundry_fork_db::BlockchainDb<BlockEnv>;
@@ -318,6 +318,13 @@ pub trait DatabaseRef: Debug {
 
     /// Returns the hash of block `number`.
     fn block_hash_ref(&self, number: u64) -> DatabaseResult<B256>;
+
+    /// Executes `eth_call` to `to` with `input` on the latest block of the endpoint the state is
+    /// forked from, see [`SharedBackend::remote_call_uncached`]. Fails if it is not forked.
+    fn remote_call(&self, to: Address, _input: Bytes) -> DatabaseResult<RemoteCallResult> {
+        let err = eyre::eyre!("could not call {to}: the state is not forked");
+        Err(DatabaseError::AnyRequest(Arc::new(err)))
+    }
 }
 
 /// The empty backing database of local state: every account exists and is empty, and no block
@@ -725,6 +732,10 @@ impl<ExtDB: DatabaseRef> DatabaseRef for CacheDB<ExtDB> {
             Some(hash) => Ok(*hash),
             None => self.db.block_hash_ref(number),
         }
+    }
+
+    fn remote_call(&self, to: Address, input: Bytes) -> DatabaseResult<RemoteCallResult> {
+        self.db.remote_call(to, input)
     }
 }
 
@@ -1257,6 +1268,10 @@ impl DatabaseRef for StateDb {
 
     fn block_hash_ref(&self, number: u64) -> DatabaseResult<B256> {
         self.0.block_hash_ref(number)
+    }
+
+    fn remote_call(&self, to: Address, input: Bytes) -> DatabaseResult<RemoteCallResult> {
+        self.0.remote_call(to, input)
     }
 }
 

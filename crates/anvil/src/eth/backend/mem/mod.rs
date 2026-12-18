@@ -162,7 +162,7 @@ use foundry_evm_core::{
     utils::{get_blob_base_fee_update_fraction_by_spec_id, get_blob_params_by_hardfork},
 };
 use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
-use foundry_evm_networks::{NetworkConfigs, arbitrum};
+use foundry_evm_networks::{NetworkConfigs, arbitrum, hyperevm};
 use foundry_evm_traces::CallTraceDecoder;
 use foundry_primitives::{
     FoundryHeader, FoundryNetwork, FoundryReceiptEnvelope, FoundryTransactionRequest,
@@ -3123,6 +3123,7 @@ impl<N: Network> Backend<N> {
         };
         #[cfg(not(feature = "base"))]
         let base_activation_admin = None;
+        let fork = self.get_fork();
         EvmOptions {
             hardfork,
             celo_transfer: self.networks.is_celo(),
@@ -3131,8 +3132,9 @@ impl<N: Network> Backend<N> {
             arbitrum_block_number: self.arbitrum_block_number(evm_env),
             bsc_p256: bsc_p256(self.protocol_chain_id_at(evm_env), timestamp),
             precompile_overrides: PrecompileOverrides::default(),
-            fork_source_chain_id: self.get_fork().map(|fork| fork.chain_id()),
+            fork_source_chain_id: fork.as_ref().map(|fork| fork.chain_id()),
             base_activation_admin,
+            hyperevm_fork: fork.filter(|fork| hyperevm::is_hyperevm_chain(fork.chain_id())),
         }
     }
 
@@ -6185,6 +6187,7 @@ impl<N: Network> Backend<N> {
         if let Some(states) = self.tempo_proof_states() {
             states.write().remove_block_states(&removed_hashes);
         }
+        self.drop_hyperevm_reads_after(num);
 
         self.time.restore(time);
         self.cheats.restore_next_block_overrides(&next_block);
@@ -6210,6 +6213,15 @@ impl<N: Network> Backend<N> {
 
     fn tempo_proof_states(&self) -> Option<Arc<RwLock<InMemoryBlockStates>>> {
         self.blockchain.storage.read().tempo.as_ref().map(|tempo| Arc::clone(&tempo.proof_states))
+    }
+
+    /// Drops the HyperEVM reads of the blocks after `block`, so the blocks that replace them read
+    /// again. Requires the database write lock and the states of the blocks to be gone already,
+    /// so that no execution in them is still reading.
+    fn drop_hyperevm_reads_after(&self, block: u64) {
+        if let Some(fork) = self.get_fork() {
+            fork.storage.write().hyperevm_reads.unwind_to(block);
+        }
     }
 }
 
@@ -9048,6 +9060,7 @@ where
             if let Some(states) = self.tempo_proof_states() {
                 states.write().remove_block_states(&removed_hashes);
             }
+            self.drop_hyperevm_reads_after(common_block.header.number());
 
             // Set environment back to common block
             let mut env = self.evm_env.write();

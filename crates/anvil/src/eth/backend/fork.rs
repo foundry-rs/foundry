@@ -2,7 +2,7 @@
 
 use crate::eth::{
     backend::{
-        db::{BlockchainDb, Db},
+        db::{BlockchainDb, DatabaseError, DatabaseRef, DatabaseResult, Db},
         env::{BlobExcessGasAndPrice, SpecId},
         mem::state::storage_root,
     },
@@ -55,7 +55,7 @@ use foundry_evm_core::{
     fork::{cache_bal, validate_bal},
 };
 use foundry_evm_hardforks::FoundryHardfork;
-use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
+use foundry_evm_networks::{NetworkConfigs, NetworkVariant, hyperevm};
 use foundry_fork_db::AccountFetchPolicy;
 use foundry_primitives::{FoundryHeader, FoundryTxReceipt};
 use futures::{StreamExt, TryStreamExt};
@@ -63,7 +63,7 @@ use parking_lot::{
     RawRwLock, RwLock,
     lock_api::{RwLockReadGuard, RwLockWriteGuard},
 };
-use std::{num::NonZeroU64, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Duration};
 use tempo_primitives::transaction::ConfigurableAccountConfig;
 use tokio::sync::RwLock as AsyncRwLock;
 
@@ -900,6 +900,37 @@ impl<N: Network> ClientFork<N> {
         self.storage_write().configurable_account_configs.insert(key, config.clone());
         Ok(config)
     }
+
+    /// Reads HyperEVM's read precompile `address` from the endpoint `db` is forked from, or returns
+    /// `None` if the precompile rejects `input`.
+    ///
+    /// The endpoint serves HyperCore state only for its head, so this reads the latest block
+    /// whatever block was forked. The first output is kept for the local `block` it was read in:
+    /// reads in one block agree, also parallel ones, and a new block reads again.
+    pub fn hyperevm_read(
+        &self,
+        db: &dyn DatabaseRef,
+        address: Address,
+        input: Bytes,
+        block: u64,
+    ) -> DatabaseResult<Option<Bytes>> {
+        let key = (address, input);
+        if let Some(output) = self.storage_read().hyperevm_reads.get(block, &key) {
+            return Ok(Some(output));
+        }
+
+        let output = match db.remote_call(address, key.1.clone())? {
+            Ok(output) => output,
+            Err(err) if hyperevm::is_rejected_read(err.code, &err.message) => return Ok(None),
+            Err(err) => {
+                let err = TransportError::ErrorResp(err);
+                let context = format!("failed to read HyperEVM precompile {address}: {err}");
+                let err = eyre::Report::new(err).wrap_err(context);
+                return Err(DatabaseError::AnyRequest(Arc::new(err)));
+            }
+        };
+        Ok(Some(self.storage_write().hyperevm_reads.insert(block, key, output)))
+    }
 }
 
 impl ClientFork {
@@ -1302,6 +1333,7 @@ pub struct ForkedStorage<N: Network = AnyNetwork> {
     pub block_receipts: HashMap<u64, Vec<FoundryTxReceipt>>,
     pub code_at: HashMap<(Address, u64), Bytes>,
     pub configurable_account_configs: HashMap<(Address, B256), ConfigurableAccountConfig>,
+    pub hyperevm_reads: HyperEvmReads,
 }
 
 impl<N: Network> Default for ForkedStorage<N> {
@@ -1320,6 +1352,7 @@ impl<N: Network> Default for ForkedStorage<N> {
             block_receipts: Default::default(),
             code_at: Default::default(),
             configurable_account_configs: Default::default(),
+            hyperevm_reads: Default::default(),
         }
     }
 }
@@ -1329,5 +1362,35 @@ impl<N: Network> ForkedStorage<N> {
     pub fn clear(&mut self) {
         // simply replace with a completely new, empty instance
         *self = Self::default()
+    }
+}
+
+/// Outputs of HyperEVM's read precompiles, by address and input, for the latest local blocks they
+/// were read in.
+#[derive(Clone, Debug, Default)]
+pub struct HyperEvmReads {
+    blocks: BTreeMap<u64, HashMap<(Address, Bytes), Bytes>>,
+}
+
+impl HyperEvmReads {
+    /// Number of blocks whose outputs are kept.
+    const BLOCKS: usize = 256;
+
+    fn get(&self, block: u64, key: &(Address, Bytes)) -> Option<Bytes> {
+        self.blocks.get(&block)?.get(key).cloned()
+    }
+
+    /// Keeps `output` unless the read already has one in `block`, and returns the kept output.
+    fn insert(&mut self, block: u64, key: (Address, Bytes), output: Bytes) -> Bytes {
+        let output = self.blocks.entry(block).or_default().entry(key).or_insert(output).clone();
+        if self.blocks.len() > Self::BLOCKS {
+            self.blocks.pop_first();
+        }
+        output
+    }
+
+    /// Drops the outputs read in blocks after `block`, which are no longer part of the chain.
+    pub(crate) fn unwind_to(&mut self, block: u64) {
+        self.blocks.split_off(&block.saturating_add(1));
     }
 }

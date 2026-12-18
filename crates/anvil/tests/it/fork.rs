@@ -60,8 +60,8 @@ use foundry_test_utils::rpc::{
     self, next_http_rpc_endpoint, next_rpc_endpoint, spawn_rpc_proxy_canned_method,
     spawn_rpc_proxy_failing_account, spawn_rpc_proxy_failing_method_when_enabled,
     spawn_rpc_proxy_internal_error_after, spawn_rpc_proxy_mapping_method,
-    spawn_rpc_proxy_method_not_found_before, spawn_rpc_proxy_rejecting_method_after,
-    spawn_rpc_proxy_rejecting_method_when_enabled,
+    spawn_rpc_proxy_method_error, spawn_rpc_proxy_method_not_found_before,
+    spawn_rpc_proxy_rejecting_method_after, spawn_rpc_proxy_rejecting_method_when_enabled,
     spawn_rpc_proxy_retyping_first_block_transaction, spawn_rpc_proxy_unreachable_account,
 };
 use futures::{
@@ -6595,4 +6595,235 @@ async fn test_fork_automine_skips_tx_when_upstream_rejects_account() {
     // left out of one block and not retried.
     assert_eq!(provider.get_block_number().await.unwrap(), block_number + 1);
     assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_hyperevm_read_precompile() {
+    let oracle_px = address!("0x0000000000000000000000000000000000000807");
+    let px = Bytes::from(B256::from(U256::from(1234)));
+    let (_origin_api, origin) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    let (fork_url, reads) =
+        spawn_rpc_proxy_canned_method(origin.http_endpoint(), "eth_call", json!(px)).await;
+    let (api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let read = WithOtherFields::new(
+        TransactionRequest::default()
+            .from(from)
+            .to(oracle_px)
+            .input(Bytes::from(B256::with_last_byte(1)).into()),
+    );
+
+    // Reads in one block agree and reach the endpoint once. A call without a block runs on the
+    // pending one, which the transaction is then mined in. It uses 21000, 140 for the calldata and
+    // 1000 + 33 * 64 in the precompile, which is warm.
+    for _ in 0..2 {
+        assert_eq!(provider.call(read.clone()).await.unwrap(), px);
+    }
+    let receipt =
+        provider.send_transaction(read.clone()).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.gas_used(), 24_252);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+    // The block after it reads again. A read at the mined block uses that block's reads and leaves
+    // the pending block's alone.
+    let mined = BlockId::number(receipt.block_number.unwrap());
+    assert_eq!(provider.call(read.clone()).await.unwrap(), px);
+    assert_eq!(provider.call(read.clone()).block(mined).await.unwrap(), px);
+    assert_eq!(provider.call(read.clone()).await.unwrap(), px);
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+    // The precompile is warm for a contract as well. This one returns the gas its call to the
+    // precompile takes: 100 for the call, 3 for memory, 3112 in the precompile and 21 around it.
+    let caller = Address::random();
+    api.anvil_set_code(caller, bytes!("5a60206000602060006108075afa505a900360005260206000f3"))
+        .await
+        .unwrap();
+    let call = WithOtherFields::new(TransactionRequest::default().to(caller));
+    assert_eq!(provider.call(call).await.unwrap(), Bytes::from(B256::from(U256::from(3236))));
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+
+    // Code set at the address takes the precompile's place.
+    api.anvil_set_code(oracle_px, bytes!("600760005260206000f3")).await.unwrap();
+    assert_eq!(provider.call(read).await.unwrap(), Bytes::from(B256::with_last_byte(7)));
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_fork_hyperevm_reads_agree_per_block() {
+    let (_origin_api, origin) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    // Every read gets another output. The first two are answered once both arrived, so neither
+    // finds the output of the other before it reaches the endpoint.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let both = std::sync::Barrier::new(2);
+    let fork_url = spawn_rpc_proxy_mapping_method(origin.http_endpoint(), "eth_call", {
+        let reads = reads.clone();
+        move |_, _| {
+            let read = reads.fetch_add(1, Ordering::SeqCst);
+            if read < 2 {
+                both.wait();
+            }
+            json!(B256::from(U256::from(read)))
+        }
+    })
+    .await;
+    let (api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+    let provider = handle.http_provider();
+    let read = async |input, block| {
+        let call = TransactionRequest::default()
+            .to(address!("0x0000000000000000000000000000000000000807"))
+            .input(Bytes::from(B256::with_last_byte(input)).into());
+        provider.call(WithOtherFields::new(call)).block(block).await.unwrap()
+    };
+    let output = |read: u64| Bytes::from(B256::from(U256::from(read)));
+
+    let (first, second) = tokio::join!(read(1, BlockId::pending()), read(1, BlockId::pending()));
+    assert_eq!(first, second);
+    assert_eq!(read(1, BlockId::pending()).await, first);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    api.mine_one().await.unwrap();
+    let mined = BlockId::number(provider.get_block_number().await.unwrap());
+
+    // The block that replaces a reverted or rolled back one reads again. The block before it keeps
+    // its reads.
+    let snapshot = api.evm_snapshot().await.unwrap();
+    assert_eq!(read(1, BlockId::pending()).await, output(2));
+    assert!(api.evm_revert(snapshot).await.unwrap());
+    assert_eq!(read(1, mined).await, first);
+    assert_eq!(read(1, BlockId::pending()).await, output(3));
+    api.mine_one().await.unwrap();
+    api.anvil_rollback(Some(1)).await.unwrap();
+    assert_eq!(read(1, mined).await, first);
+    assert_eq!(read(1, BlockId::pending()).await, output(4));
+
+    // An input a past block did not read is read from the endpoint.
+    api.mine_one().await.unwrap();
+    assert_eq!(read(2, mined).await, output(5));
+}
+
+#[test]
+fn test_fork_hyperevm_reads_do_not_deadlock_saturated_runtime() {
+    // The origin is a separate node, so it gets its own runtime.
+    let origin_rt = tokio::runtime::Runtime::new().unwrap();
+    let (_origin_api, origin) = origin_rt
+        .block_on(spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))));
+    let (fork_url, _reads) = origin_rt.block_on(spawn_rpc_proxy_canned_method(
+        origin.http_endpoint(),
+        "eth_call",
+        json!(B256::ZERO),
+    ));
+
+    // With one worker and one blocking thread, two concurrent traces, which run on the workers,
+    // occupy every thread of the fork's runtime.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (api, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+            let reads = (0..8).map(|index| {
+                let call = TransactionRequest::default()
+                    .to(address!("0x0000000000000000000000000000000000000807"))
+                    .input(Bytes::from(B256::with_last_byte(index)).into());
+                let api = api.clone();
+                tokio::spawn(async move {
+                    api.debug_trace_call(WithOtherFields::new(call), None, Default::default()).await
+                })
+            });
+            for read in join_all(reads).await {
+                read.unwrap().unwrap();
+            }
+        });
+        done_tx.send(()).unwrap();
+    });
+
+    done_rx.recv_timeout(Duration::from_secs(60)).expect("fork node deadlocked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_automine_retries_tx_after_hyperevm_read_error() {
+    let oracle_px = address!("0x0000000000000000000000000000000000000807");
+    let (_origin_api, origin) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    let (fork_url, fail_reads) =
+        spawn_rpc_proxy_failing_method_when_enabled(origin.http_endpoint(), "eth_call").await;
+    let (_api, handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let nonce = provider.get_transaction_count(from).await.unwrap();
+    let block_number = provider.get_block_number().await.unwrap();
+
+    fail_reads.store(true, Ordering::SeqCst);
+    let tx = TransactionRequest::default()
+        .from(from)
+        .to(oracle_px)
+        .nonce(nonce)
+        .gas_limit(100_000)
+        .max_fee_per_gas(u128::from(INITIAL_BASE_FEE) * 10)
+        .max_priority_fee_per_gas(1);
+    let hash = *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The transaction waits for the endpoint and is not left out of an empty block.
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
+    assert_eq!(provider.get_block_number().await.unwrap(), block_number);
+
+    fail_reads.store(false, Ordering::SeqCst);
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(receipt) = provider.get_transaction_receipt(hash).await.unwrap() {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("automine did not retry the skipped transaction");
+    // The origin has no precompile at the address and answers without data, which costs nothing.
+    assert!(receipt.status());
+    assert_eq!(receipt.gas_used(), 21_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_hyperevm_read_precompile_errors() {
+    let oracle_px = address!("0x0000000000000000000000000000000000000807");
+    let (_origin_api, origin) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    let fork = async |message| {
+        let fork_url =
+            spawn_rpc_proxy_method_error(origin.http_endpoint(), "eth_call", -32003, message).await;
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await
+    };
+
+    // An input the precompile rejects fails the call and uses all of its gas.
+    let (_api, handle) = fork("EVM error: PrecompileError").await;
+    let provider = handle.http_provider();
+    let read = WithOtherFields::new(
+        TransactionRequest::default()
+            .from(handle.dev_accounts().next().unwrap())
+            .to(oracle_px)
+            .gas_limit(50_000),
+    );
+    let err = provider.call(read.clone()).await.unwrap_err();
+    assert_eq!(err.as_error_resp().unwrap().message, "EVM error PrecompileError");
+    let receipt = provider.send_transaction(read).await.unwrap().get_receipt().await.unwrap();
+    assert!(!receipt.status());
+    assert_eq!(receipt.gas_used(), 50_000);
+
+    // Any other endpoint error is reported and not taken for a result.
+    let (_api, handle) = fork("state unavailable").await;
+    let read = WithOtherFields::new(TransactionRequest::default().to(oracle_px));
+    let err = handle.http_provider().call(read).await.unwrap_err();
+    assert_eq!(
+        err.as_error_resp().unwrap().message,
+        "failed to process AnyRequest: failed to read HyperEVM precompile \
+         0x0000000000000000000000000000000000000807: server returned an error response: error \
+         code -32003: state unavailable"
+    );
 }
