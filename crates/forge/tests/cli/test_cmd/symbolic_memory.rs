@@ -1491,3 +1491,39 @@ contract SymbolicReturnedBytes {
     let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
     assert!(smt_queries <= 26, "expected at most 26 SMT queries, got {smt_queries}");
 }
+
+// An array whose length depends on the input moves the free memory pointer, so copying it reads
+// memory at a symbolic offset, whose byte expressions share subexpressions heavily. Each node
+// computes its known bytes and bit width once, so the run finishes instead of walking the shared
+// expressions exponentially.
+#[forgetest_init]
+fn symbolic_memory_symbolic_length_array_copy_finishes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLengthArrayCopy.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicLengthArrayCopy is Test {
+    function checkArrayEq(uint8 n) public pure {
+        vm.assume(n < 2);
+        uint256[] memory actual = new uint256[](n);
+        uint256[] memory expected = new uint256[](1);
+        assertEq(actual, expected);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicLengthArrayCopy",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: assertion failed: [] != [0]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkArrayEq(uint8) ([METRICS])
+...
+"#]]);
+}
