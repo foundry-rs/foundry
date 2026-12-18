@@ -5,19 +5,19 @@ use foundry_test_utils::{
 use serde_json::Value;
 use std::path::PathBuf;
 
-pub fn symbolic_test(pattern: &str) -> [&str; 4] {
+pub const fn symbolic_test(pattern: &str) -> [&str; 4] {
     ["test", "--symbolic", "--match-test", pattern]
 }
 
-pub fn symbolic_contract(pattern: &str) -> [&str; 4] {
+pub const fn symbolic_contract(pattern: &str) -> [&str; 4] {
     ["test", "--symbolic", "--match-contract", pattern]
 }
 
-pub fn symbolic_test_json(pattern: &str) -> [&str; 5] {
+pub const fn symbolic_test_json(pattern: &str) -> [&str; 5] {
     ["test", "--symbolic", "--json", "--match-test", pattern]
 }
 
-pub fn symbolic_contract_json(pattern: &str) -> [&str; 5] {
+pub const fn symbolic_contract_json(pattern: &str) -> [&str; 5] {
     ["test", "--symbolic", "--json", "--match-contract", pattern]
 }
 
