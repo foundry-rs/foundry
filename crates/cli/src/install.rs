@@ -111,6 +111,10 @@ impl DependencyInstallOpts {
     ///
     /// Returns true if any dependency was installed.
     pub fn install_missing_dependencies(self, config: &mut Config) -> bool {
+        if config.offline {
+            return false;
+        }
+
         let lib = config.install_lib_dir();
         if self.git(config).has_missing_dependencies(Some(lib)).unwrap_or(false) {
             let _ = sh_status!("Missing dependencies found. Installing now...");
