@@ -1574,6 +1574,40 @@ fn build_no_warning_without_soldeer_lock(prj: _, cmd: _) {
 "#]]);
 }
 
+// tests that build names the missing Soldeer dependencies and the command that installs them
+#[forgetest_init]
+fn build_warns_about_missing_soldeer_dependencies(prj: _, cmd: _) {
+    fs::write(
+        prj.root().join("soldeer.lock"),
+        r#"[[dependencies]]
+name = "dep-a"
+version = "1.0.0"
+url = "https://example.com/dep-a.zip"
+checksum = "00"
+integrity = "00"
+
+[[dependencies]]
+name = "dep-b"
+version = "2.1.0"
+url = "https://example.com/dep-b.zip"
+checksum = "00"
+integrity = "00"
+"#,
+    )
+    .unwrap();
+
+    // `dep-b` is installed, but its content does not match the integrity hash.
+    let dep_b = prj.root().join("dependencies").join("dep-b-2.1.0");
+    fs::create_dir_all(&dep_b).unwrap();
+    fs::write(dep_b.join("B.sol"), "contract B {}").unwrap();
+
+    cmd.args(["build"]).assert_success().stderr_eq(str![[r#"
+Warning: Soldeer dependencies listed in `soldeer.lock` are not installed: dep-a~1.0.0. Run `forge soldeer install` to install them.
+Warning: Soldeer dependencies do not match `soldeer.lock`: dep-b~2.1.0. Save any local changes before running `forge soldeer install` to reinstall them.
+
+"#]]);
+}
+
 #[forgetest_init]
 fn build_locked_succeeds_when_dependencies_match(cmd: _) {
     cmd.args(["build", "--locked"]).assert_success();
