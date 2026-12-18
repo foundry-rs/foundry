@@ -4640,20 +4640,17 @@ impl EthApi<FoundryNetwork> {
             // mine all the blocks
             for index in 0..blocks.saturating_to::<u64>() {
                 // With an interval, the first block jumps forwards in time by it and later blocks
-                // are pinned to their parent plus it, so time spent mining cannot widen a gap.
-                let (pending_increase, pinned) = match interval {
-                    Some(interval) if interval > 0 && index > 0 => {
-                        (None, Some(time.pin_next_timestamp_after(interval)))
+                // follow their parent plus it, so time spent mining cannot widen a gap.
+                let pending_increase = interval.map(|interval| {
+                    if interval > 0 && index > 0 {
+                        time.apply_logical_time_increase(interval)
+                    } else {
+                        time.apply_time_increase(interval)
                     }
-                    Some(interval) => (Some(time.apply_time_increase(interval)), None),
-                    None => (None, None),
-                };
+                });
                 if let Err(error) = this.mine_one_locked(pin_timestamp).await {
                     if let Some(pending) = pending_increase {
                         time.revert_time_increase(pending);
-                    }
-                    if let Some(generation) = pinned {
-                        time.revert_pinned_timestamp(generation);
                     }
                     return Err(error);
                 }
