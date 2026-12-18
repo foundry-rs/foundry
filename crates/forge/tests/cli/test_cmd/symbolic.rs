@@ -1535,6 +1535,30 @@ contract SymbolicAssert {
         if (x == 255) revert(string(abi.encodePacked("assertion failed: ", bytes1(uint8(x)))));
     }
 
+    // A symbolic byte can complete the assertion prefix.
+    function checkRejectsSymbolicBytePrefix(bytes1 c) public pure {
+        if (c == "f") revert(string(abi.encodePacked("assertion ", c, "ailed")));
+    }
+
+    // A symbolic message length can include the prefix, but a shorter message cuts it off.
+    function checkRejectsSymbolicLengthAssertionMessage(uint8 n) public pure {
+        if (n < 16 || n > 26) return;
+        bytes memory message = bytes("assertion failed: xxxxxxxx");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
+    function checkIgnoresShortSymbolicLengthAssertionMessage(uint8 n) public pure {
+        if (n >= 16) return;
+        bytes memory message = bytes("assertion failed: xxxxxxxx");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
     function checkIgnoresTrailingAssertionMessage(uint256 x) public pure {
         assembly {
             if eq(x, 1) {
@@ -1555,13 +1579,16 @@ contract SymbolicAssert {
             .failure()
             .stdout_eq(str![[r#"
 ...
-Ran 5 tests for test/SymbolicAssert.t.sol:SymbolicAssert
+Ran 8 tests for test/SymbolicAssert.t.sol:SymbolicAssert
 [PASS] checkIgnoresInvalidUtf8AssertionMessage(uint256) ([METRICS])
+[PASS] checkIgnoresShortSymbolicLengthAssertionMessage(uint8) ([METRICS])
 [PASS] checkIgnoresTrailingAssertionMessage(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xf24fa427000000000000000000000000000000000000000000000000000000000000002a args=[42]] checkRejectsFortyTwo(uint256) ([METRICS])
 [FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[42]] checkRejectsSymbolicAssertionMessage(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x66]] checkRejectsSymbolicBytePrefix(bytes1) ([METRICS])
+[FAIL: assertion failed[..]; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkRejectsSymbolicLengthAssertionMessage(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkRejectsSymbolicPanicCode(uint256) ([METRICS])
-Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
             .get_output()
