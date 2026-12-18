@@ -1779,7 +1779,7 @@ impl<N: Network> Backend<N> {
             // its Orbit chains, Polygon PoS, and Sonic.
             eip4788: {
                 let chain_id = self.protocol_chain_id_at(evm_env);
-                !(is_arbitrum(chain_id)
+                !(arbitrum::is_arbitrum_chain(chain_id)
                     || matches!(
                         NamedChain::try_from(chain_id),
                         Ok(NamedChain::Scroll
@@ -2923,7 +2923,7 @@ impl<N: Network> Backend<N> {
         let mut block = WithOtherFields { inner: block, other };
 
         // If Arbitrum, apply chain specifics to converted block.
-        if is_arbitrum(self.protocol_chain_id()) {
+        if arbitrum::is_arbitrum_chain(self.protocol_chain_id()) {
             // Set `l1BlockNumber` field.
             block.other.insert(
                 "l1BlockNumber".to_string(),
@@ -6597,7 +6597,7 @@ where
         replay: ForkTransactionReplay,
     ) -> Result<()> {
         let source_chain_id = self.protocol_chain_id();
-        let arbitrum_block_numbers = is_arbitrum(source_chain_id).then(|| {
+        let arbitrum_block_numbers = arbitrum::is_arbitrum_chain(source_chain_id).then(|| {
             (
                 replay.source_block.header().number(),
                 arbitrum_replay_block_number(&replay.source_block),
@@ -9901,7 +9901,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
         if let Some(block) = block_env.as_mut() {
             // Keep NUMBER aligned with the canonical local head chosen above. Arbitrum state dumps
             // can intentionally keep BlockEnv.number distinct from the best L2 block number.
-            if !is_arbitrum(self.protocol_chain_id())
+            if !arbitrum::is_arbitrum_chain(self.protocol_chain_id())
                 && let Some((number, _)) = selected_head
             {
                 block.number = U256::from(number);
@@ -10417,7 +10417,7 @@ impl Backend<FoundryNetwork> {
             // A post-merge block has zero difficulty, so, as in geth, an override of it is
             // rejected before any block is executed.
             if is_merge
-                && !is_arbitrum(self.protocol_chain_id())
+                && !arbitrum::is_arbitrum_chain(self.protocol_chain_id())
                 && let Some(number) = block_state_calls.iter().find_map(|block| {
                     let overrides = block.block_overrides.as_ref()?;
                     overrides.difficulty.and(overrides.number)
@@ -10455,7 +10455,7 @@ impl Backend<FoundryNetwork> {
                 }
                 block_env.basefee = if validation { next_base_fee } else { 0 };
                 block_env.prevrandao = Some(B256::ZERO);
-                if is_merge && !is_arbitrum(self.protocol_chain_id()) {
+                if is_merge && !arbitrum::is_arbitrum_chain(self.protocol_chain_id()) {
                     block_env.difficulty = U256::ZERO;
                 }
                 let mut call_res = Vec::with_capacity(calls.len());
@@ -11087,7 +11087,7 @@ impl Backend<FoundryNetwork> {
                 }
 
                 let mut block = AnyRpcBlock::new(WithOtherFields { inner: block, other });
-                if is_arbitrum(self.protocol_chain_id()) {
+                if arbitrum::is_arbitrum_chain(self.protocol_chain_id()) {
                     block
                         .other
                         .insert("l1BlockNumber".to_string(), serde_json::json!(block_env.number));
@@ -12342,13 +12342,6 @@ fn prove_account(db: &AddressMap<DbAccount>, address: Address, keys: &[B256]) ->
             })
             .collect(),
     }
-}
-
-pub fn is_arbitrum(chain_id: u64) -> bool {
-    if let Ok(chain) = NamedChain::try_from(chain_id) {
-        return chain.is_arbitrum();
-    }
-    false
 }
 
 fn simulate_rpc_error(code: i64, message: impl Into<String>) -> BlockchainError {
