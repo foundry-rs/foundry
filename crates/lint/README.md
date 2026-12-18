@@ -5,8 +5,8 @@ It helps enforce best practices and improve code quality within Foundry projects
 
 Files under the configured test and script directories are excluded from all lints except
 `unsafe-cheatcode`, `environment-read-across-mutation` and `nested-call-after-expect-revert`,
-including when a lint is explicitly selected. These exceptions still respect severity filters, exclusions, and
-inline suppressions. Production source files remain linted.
+including when a lint is explicitly selected. These exceptions still respect severity filters,
+exclusions, and inline suppressions. Production source files remain linted.
 
 ## Supported Lints
 
