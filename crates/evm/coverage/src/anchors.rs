@@ -1215,11 +1215,7 @@ fn constant_revert_selector(bytecode: &[u8], pc: usize) -> Option<[u8; 4]> {
             opcode::SHL => {
                 let shift = stack.pop()?;
                 let value = stack.pop()?;
-                stack.push(if shift < U256::from(256) {
-                    value << shift.to::<usize>()
-                } else {
-                    U256::ZERO
-                });
+                stack.push(value << shift);
             }
             opcode::MSTORE => {
                 let offset = usize::try_from(stack.pop()?).ok()?;
