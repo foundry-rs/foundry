@@ -200,6 +200,13 @@ impl DelegatedResolution {
     }
 }
 
+/// Submission and ordering information collected before polling deployments concurrently.
+pub(crate) struct PendingHashes {
+    pub durable: Vec<B256>,
+    pub replayable: Vec<B256>,
+    pub blocked: Vec<B256>,
+}
+
 pub struct ScriptSequenceKind<N: Network>
 where
     N::TxEnvelope: for<'d> Deserialize<'d> + Serialize,
@@ -342,8 +349,9 @@ where
         self.recovery.signed_payload(sequence, index)
     }
 
-    pub(crate) fn submission_hashes(&self, sequence: usize) -> (Vec<B256>, Vec<B256>) {
-        self.recovery.submission_hashes(sequence)
+    pub(crate) fn pending_hashes(&self, sequence: usize) -> PendingHashes {
+        let (durable, replayable) = self.recovery.submission_hashes(sequence);
+        PendingHashes { durable, replayable, blocked: blocked_pending(self.sequences(), sequence) }
     }
 
     pub(crate) fn persist_signed_payload(
@@ -487,12 +495,7 @@ where
                 }
                 DelegatedStatus::Pending { hash } if !batch => {
                     let deployment = &mut self.sequences_mut()[sequence];
-                    if !deployment.reverted.contains(&hash)
-                        && !deployment
-                            .receipts
-                            .iter()
-                            .any(|receipt| receipt.transaction_hash() == hash)
-                    {
+                    if !deployment.is_completed(hash) {
                         deployment.add_pending(index, hash);
                     }
                 }
@@ -510,10 +513,7 @@ where
                 continue;
             };
             let deployment = &self.sequences()[sequence];
-            if deployment.pending.contains(&hash)
-                || deployment.reverted.contains(&hash)
-                || deployment.receipts.iter().any(|receipt| receipt.transaction_hash() == hash)
-            {
+            if deployment.pending.contains(&hash) || deployment.is_completed(hash) {
                 continue;
             }
             let chain = deployment.chain;
@@ -659,10 +659,7 @@ pub(crate) fn operation_ordinal<N: Network>(
 /// Returns the pending hashes of `sequence` that cannot be mined yet, because an earlier
 /// transaction on the same chain from the same sender has no receipt, recorded revert, or pending
 /// hash.
-pub(crate) fn blocked_pending<N: Network>(
-    sequences: &[ScriptSequence<N>],
-    sequence: usize,
-) -> Vec<B256> {
+fn blocked_pending<N: Network>(sequences: &[ScriptSequence<N>], sequence: usize) -> Vec<B256> {
     let chain = sequences[sequence].chain;
     let mut gap_senders = Vec::new();
     let mut blocked = Vec::new();
@@ -678,9 +675,7 @@ pub(crate) fn blocked_pending<N: Network>(
                         blocked.push(hash);
                     }
                 }
-                Some(hash)
-                    if deployment.reverted.contains(&hash)
-                        || deployment.receipts.iter().any(|r| r.transaction_hash() == hash) => {}
+                Some(hash) if deployment.is_completed(hash) => {}
                 _ => gap_senders.push(sender),
             }
         }
