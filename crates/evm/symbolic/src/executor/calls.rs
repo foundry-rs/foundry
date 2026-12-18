@@ -2828,7 +2828,7 @@ fn constrained_byte(cx: &mut SymCx, state: &PathState, byte: &SymExpr) -> Option
 }
 
 impl SymbolicExecutor {
-    fn ensure_gas_modeled(&self, expr: &SymExpr) -> Result<(), SymbolicError> {
+    pub(super) fn ensure_gas_modeled(&self, expr: &SymExpr) -> Result<(), SymbolicError> {
         if !self.symbolic_gas() && expr.contains_gasleft() {
             Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"))
         } else {

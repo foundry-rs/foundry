@@ -2170,14 +2170,9 @@ impl SymbolicExecutor {
                     .read_bytes(&mut self.cx, 0, delegation_prefix.len())
                     .prefix_condition(&mut self.cx, &delegation_prefix);
                 if let Some(delegation) = delegation {
-                    let valid = if code.len() == EIP7702_BYTECODE_LEN {
-                        let delegation = SymBytes::concrete(&mut self.cx, vec![0xef, 0x01, 0x00]);
-                        code.read_bytes(&mut self.cx, 0, delegation.len())
-                            .prefix_condition(&mut self.cx, &delegation)
-                            .unwrap_or_else(|| SymBoolExpr::constant(&mut self.cx, false))
-                    } else {
-                        SymBoolExpr::constant(&mut self.cx, false)
-                    };
+                    let valid = code
+                        .eip7702_designator_condition(&mut self.cx)
+                        .unwrap_or_else(|| SymBoolExpr::constant(&mut self.cx, false));
                     let invalid = valid.not(&mut self.cx);
                     let malformed = SymBoolExpr::and(&mut self.cx, vec![delegation, invalid]);
                     let (_, malformed_sat) = self.constraints_with_condition(state, malformed)?;
@@ -2223,9 +2218,7 @@ impl SymbolicExecutor {
                     0,
                 )?;
                 let value = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 1)?;
-                if !self.symbolic_gas() && value.contains_gasleft() {
-                    return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-                }
+                self.ensure_gas_modeled(&value)?;
                 let value = state
                     .constrained_word(&mut self.cx, &value)
                     .map(|value| SymExpr::constant(&mut self.cx, value))
@@ -2267,13 +2260,7 @@ impl SymbolicExecutor {
                     read_abi_address_or_symbolic_slot_arg(&mut self.cx, state, args_offset, 0)?;
                 let code = state.world.extcode(&mut self.cx, executor, target)?;
                 // Like the concrete cheatcode, EIP-7702 delegated EOAs reset to 0.
-                let delegated = if !code.is_legacy() && code.len() == EIP7702_BYTECODE_LEN {
-                    let prefix = SymBytes::concrete(&mut self.cx, vec![0xef, 0x01, 0x00]);
-                    code.read_bytes(&mut self.cx, 0, prefix.len())
-                        .prefix_condition(&mut self.cx, &prefix)
-                } else {
-                    None
-                };
+                let delegated = code.eip7702_designator_condition(&mut self.cx);
                 let is_eoa = if let Some(delegated) = delegated {
                     let (_, delegated_sat) =
                         self.constraints_with_condition(state, delegated.clone())?;
@@ -2432,6 +2419,11 @@ impl SymbolicExecutor {
                     0,
                     "symbolic vm.revertToState snapshot",
                 )?;
+                if state.world.is_backend_snapshot(id) {
+                    return Err(SymbolicError::Unsupported(
+                        "symbolic vm.revertToState to a snapshot taken before the test",
+                    ));
+                }
                 // Like Forge, persistence survives the restore, so the aliases that name
                 // persistent accounts do too, including those of CREATE2s that collided with them.
                 let persistent_aliases = state
@@ -3282,16 +3274,6 @@ impl SymbolicExecutor {
             | assertEq_11Call::SELECTOR
             | assertEq_12Call::SELECTOR
             | assertEq_13Call::SELECTOR
-            | assertEq_14Call::SELECTOR
-            | assertEq_15Call::SELECTOR
-            | assertEq_16Call::SELECTOR
-            | assertEq_17Call::SELECTOR
-            | assertEq_18Call::SELECTOR
-            | assertEq_19Call::SELECTOR
-            | assertEq_20Call::SELECTOR
-            | assertEq_21Call::SELECTOR
-            | assertEq_22Call::SELECTOR
-            | assertEq_23Call::SELECTOR
             | assertEq_24Call::SELECTOR
             | assertEq_25Call::SELECTOR
             | assertEq_26Call::SELECTOR
@@ -3300,16 +3282,6 @@ impl SymbolicExecutor {
             | assertNotEq_11Call::SELECTOR
             | assertNotEq_12Call::SELECTOR
             | assertNotEq_13Call::SELECTOR
-            | assertNotEq_14Call::SELECTOR
-            | assertNotEq_15Call::SELECTOR
-            | assertNotEq_16Call::SELECTOR
-            | assertNotEq_17Call::SELECTOR
-            | assertNotEq_18Call::SELECTOR
-            | assertNotEq_19Call::SELECTOR
-            | assertNotEq_20Call::SELECTOR
-            | assertNotEq_21Call::SELECTOR
-            | assertNotEq_22Call::SELECTOR
-            | assertNotEq_23Call::SELECTOR
             | assertNotEq_24Call::SELECTOR
             | assertNotEq_25Call::SELECTOR
             | assertNotEq_26Call::SELECTOR

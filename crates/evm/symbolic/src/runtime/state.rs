@@ -476,6 +476,8 @@ impl PathState {
         self.storage_store_hooks.extend(executor.storage_store_hooks.iter().copied());
         self.mapping_storage_store_hooks
             .extend(executor.mapping_storage_store_hooks.iter().copied());
+        self.world.next_snapshot_id = executor.next_snapshot_id;
+        self.world.backend_snapshots = executor.backend_snapshots.iter().copied().collect();
         if executor.expects_safe_memory {
             return Err(SymbolicError::Unsupported(
                 "symbolic vm.expectSafeMemory inherited from setUp",
@@ -2927,6 +2929,8 @@ pub(crate) struct SymbolicWorld {
     state: Arc<SymbolicWorldState>,
     snapshots: HashMap<U256, SymbolicSnapshot>,
     next_snapshot_id: u64,
+    /// Snapshots the backend held when the run started, whose state the world cannot restore.
+    backend_snapshots: HashSet<U256>,
     /// Equalities between the value a read at a fixed symbolic key draws and the first value of
     /// its slot, for the path to add to its constraints.
     slot_symbol_links: Vec<SymBoolExpr>,
@@ -3748,11 +3752,12 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn delete_snapshot(&mut self, id: U256) -> bool {
-        self.snapshots.remove(&id).is_some()
+        self.snapshots.remove(&id).is_some() || self.backend_snapshots.remove(&id)
     }
 
     pub(crate) fn delete_snapshots(&mut self) {
         self.snapshots.clear();
+        self.backend_snapshots.clear();
     }
 
     /// Takes `other`'s snapshot registry; like Forge's backend, a failed call keeps the snapshots
@@ -3760,6 +3765,12 @@ impl SymbolicWorld {
     pub(crate) fn take_snapshots_from(&mut self, other: &mut Self) {
         self.snapshots = std::mem::take(&mut other.snapshots);
         self.next_snapshot_id = other.next_snapshot_id;
+        self.backend_snapshots = std::mem::take(&mut other.backend_snapshots);
+    }
+
+    /// Returns whether `id` is a snapshot the backend held when the run started.
+    pub(crate) fn is_backend_snapshot(&self, id: U256) -> bool {
+        self.backend_snapshots.contains(&id)
     }
 
     pub(crate) fn storage_base(
