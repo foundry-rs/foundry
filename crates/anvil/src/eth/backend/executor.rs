@@ -21,6 +21,7 @@ use crate::{
 use alloy_consensus::{Eip658Value, Receipt, Transaction, TransactionEnvelope};
 use alloy_eips::{
     eip2935::HISTORY_SERVE_WINDOW,
+    eip4895::Withdrawal,
     eip6110::DEPOSIT_REQUEST_TYPE,
     eip7002::WITHDRAWAL_REQUEST_TYPE,
     eip7251::CONSOLIDATION_REQUEST_TYPE,
@@ -29,15 +30,19 @@ use alloy_eips::{
     eip8282::{BUILDER_DEPOSIT_REQUEST_TYPE, BUILDER_EXIT_REQUEST_TYPE},
 };
 use alloy_hardforks::EthereumHardfork;
-use alloy_primitives::{Address, B256, Bytes, Log, U256, map::HashSet};
+use alloy_primitives::{
+    Address, B256, Bytes, Log, U256,
+    map::{AddressMap, HashSet},
+};
 use alloy_sol_types::{SolEvent, sol};
 use anvil_core::eth::transaction::{MaybeImpersonatedTransaction, TransactionInfo};
 use evm2::{
     AccountInfo, Evm,
     evm::{
-        BEACON_ROOTS_ADDRESS, BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS,
-        BlockAccessIndex, BlockStateAccumulator, CONSOLIDATION_REQUEST_ADDRESS,
-        HISTORY_STORAGE_ADDRESS, SystemTx, TxResult, WITHDRAWAL_REQUEST_ADDRESS,
+        AccountChangeRef, BEACON_ROOTS_ADDRESS, BUILDER_DEPOSIT_REQUEST_ADDRESS,
+        BUILDER_EXIT_REQUEST_ADDRESS, BlockAccessIndex, BlockStateAccumulator,
+        CONSOLIDATION_REQUEST_ADDRESS, HISTORY_STORAGE_ADDRESS, StateChangeSink, SystemTx,
+        TxResult, WITHDRAWAL_REQUEST_ADDRESS,
     },
     interpreter::InstrStop,
 };
@@ -251,6 +256,8 @@ pub struct AnvilBlockExecutor<'a, N: AnvilEvmNetwork> {
     pub(crate) deposit_hardfork: Option<FoundryHardfork>,
     /// Whether an EIP-7928 block access list is built.
     bal: bool,
+    /// EIP-4895 withdrawals credited in [`Self::finish`]. Empty for mined blocks.
+    pub(crate) withdrawals: Vec<Withdrawal>,
     /// Cheat state applied to EIP-7702 authorizations.
     cheats: Option<CheatsManager>,
 }
@@ -298,6 +305,7 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             #[cfg(any(feature = "base", feature = "optimism"))]
             deposit_hardfork: None,
             bal: false,
+            withdrawals: Vec::new(),
             cheats: None,
         }
     }
@@ -523,6 +531,55 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         Ok(result)
     }
 
+    /// Credits withdrawals at the post-block access index, before system calls.
+    ///
+    /// Mirrors evm2's private `apply_balance_increments`.
+    fn credit_withdrawals(&mut self) -> Result<(), BlockchainError> {
+        let Some(transitions) = self.ethereum_transitions else { return Ok(()) };
+        if transitions.hardfork < EthereumHardfork::Shanghai || self.withdrawals.is_empty() {
+            return Ok(());
+        }
+        let mut increments: AddressMap<U256> = AddressMap::default();
+        for withdrawal in &self.withdrawals {
+            let balance = increments.entry(withdrawal.address).or_default();
+            *balance = balance.saturating_add(withdrawal.amount_wei());
+        }
+
+        let mut changes = Vec::with_capacity(increments.len());
+        for (address, increment) in increments {
+            let original = self.evm.read_account_info(&address)?;
+            // A zero credit only touches the account, which EIP-161 removes when empty.
+            let current =
+                if increment.is_zero() && original.as_ref().is_none_or(AccountInfo::is_empty) {
+                    None
+                } else {
+                    let mut info = original.clone().unwrap_or_else(AccountInfo::empty);
+                    info.balance = info.balance.saturating_add(increment);
+                    Some(info)
+                };
+            if original == current {
+                // Zero-value withdrawals still count as account accesses in the BAL.
+                let _ = self.evm.overlay_db_mut().account_read(address, original.as_ref());
+                continue;
+            }
+            changes.push((address, original, current));
+        }
+
+        let mut recorded = BlockChanges::new(&mut self.state);
+        for (address, original, current) in &changes {
+            let change = AccountChangeRef {
+                address: *address,
+                original: original.as_ref(),
+                current: current.as_ref(),
+                created: false,
+                selfdestructed: false,
+            };
+            let _ = self.evm.overlay_db_mut().account(change);
+            let _ = recorded.account(change);
+        }
+        Ok(())
+    }
+
     /// Applies post-block transitions and returns the block's outputs, state changes and access
     /// list.
     pub(crate) fn finish(
@@ -536,6 +593,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 .state_mut()
                 .set_bal_index(BlockAccessIndex::new(self.receipts.len() as u64 + 1));
         }
+        // Withdrawals run first at the system calls' index, as in geth's PostExecution.
+        self.credit_withdrawals()?;
         let requests = match self.ethereum_transitions {
             Some(transitions)
                 if transitions.execution_kind == BlockExecutionKind::Complete

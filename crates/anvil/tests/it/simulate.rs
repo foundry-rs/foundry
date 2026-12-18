@@ -1,17 +1,17 @@
 //! general eth api tests
 
-use alloy_consensus::{Header, constants::EMPTY_WITHDRAWALS};
-
+use alloy_consensus::{Header, constants::EMPTY_WITHDRAWALS, proofs::calculate_withdrawals_root};
 use alloy_eips::{
     eip2935::HISTORY_STORAGE_ADDRESS,
     eip4788::BEACON_ROOTS_ADDRESS,
+    eip4895::{Withdrawal, Withdrawals},
     eip6110::DEPOSIT_REQUEST_TYPE,
     eip7002::{WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_TYPE},
     eip7251::{CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS, CONSOLIDATION_REQUEST_TYPE},
     eip7685::{EMPTY_REQUESTS_HASH, Requests},
     eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP,
     eip7928::{
-        AccountChanges, BlockAccessIndex, NonceChange, SlotChanges, StorageChange,
+        AccountChanges, BalanceChange, BlockAccessIndex, NonceChange, SlotChanges, StorageChange,
         compute_block_access_list_hash,
     },
 };
@@ -130,16 +130,43 @@ async fn test_simulate_block_access_list_hash_rpc() {
     expected.sort_by_key(|account| account.address());
     let expected_hash = compute_block_access_list_hash(&expected);
 
+    // One call, so post-block withdrawals land at index calls + 1. A zero amount still touches.
+    let recipient = Address::with_last_byte(0x44);
+    let zero_recipient = Address::with_last_byte(0x45);
+    let credit = Withdrawal { index: 0, validator_index: 0, address: recipient, amount: 1 };
+    let post_balance = credit.amount_wei();
+    let withdrawals = serde_json::to_value(Withdrawals::new(vec![
+        credit,
+        Withdrawal { index: 1, validator_index: 1, address: zero_recipient, amount: 0 },
+    ]))
+    .unwrap();
+    let mut amsterdam_block = block.clone();
+    amsterdam_block["blockOverrides"]["withdrawals"] = withdrawals;
+    let mut amsterdam_expected = expected.clone();
+    amsterdam_expected.push(
+        AccountChanges::new(recipient)
+            .with_balance_change(BalanceChange::new(BlockAccessIndex::new(2), post_balance)),
+    );
+    amsterdam_expected.push(AccountChanges::new(zero_recipient));
+    amsterdam_expected.sort_by_key(|account| account.address());
+    let amsterdam_hash = compute_block_access_list_hash(&amsterdam_expected);
+
     for hardfork in [EthereumHardfork::Osaka, EthereumHardfork::Amsterdam] {
         let (_api, handle) =
             spawn(NodeConfig::test().with_hardfork(Some(hardfork.into())).with_base_fee(Some(0)))
                 .await;
+        // The withdrawal is only on the first block. The second keeps the pre-withdrawal BAL.
+        let calls = if hardfork == EthereumHardfork::Amsterdam {
+            json!([amsterdam_block, block, {}])
+        } else {
+            json!([block, block, {}])
+        };
         for trace_transfers in [false, true] {
             let response = rpc_request(
                 &handle.http_endpoint(),
                 "eth_simulateV1",
                 json!([{
-                    "blockStateCalls": [block.clone(), block.clone(), {}],
+                    "blockStateCalls": calls.clone(),
                     "traceTransfers": trace_transfers,
                     "returnFullTransactions": true
                 }, "latest"]),
@@ -148,10 +175,11 @@ async fn test_simulate_block_access_list_hash_rpc() {
             assert!(response.get("error").is_none(), "{response}");
             let blocks = response["result"].as_array().unwrap();
             assert_eq!(blocks.len(), 3);
-            for block in &blocks[..2] {
+            for (index, block) in blocks.iter().take(2).enumerate() {
                 assert_eq!(block["calls"][0]["status"], "0x1");
                 if hardfork == EthereumHardfork::Amsterdam {
-                    assert_eq!(block["blockAccessListHash"], json!(expected_hash));
+                    let hash = if index == 0 { amsterdam_hash } else { expected_hash };
+                    assert_eq!(block["blockAccessListHash"], json!(hash));
                 } else {
                     assert!(block.get("blockAccessListHash").is_none());
                 }
@@ -161,6 +189,7 @@ async fn test_simulate_block_access_list_hash_rpc() {
             }
             if hardfork == EthereumHardfork::Amsterdam {
                 assert!(blocks[2]["blockAccessListHash"].is_string());
+                assert_ne!(blocks[2]["blockAccessListHash"], json!(amsterdam_hash));
                 assert_ne!(blocks[2]["blockAccessListHash"], json!(expected_hash));
             }
             for pair in blocks.windows(2) {
@@ -1152,6 +1181,59 @@ async fn test_simulate_scopes_block_overrides_and_derives_base_fee_rpc() {
     .await;
     assert_eq!(response["result"][0]["baseFeePerGas"], "0x3e8");
     assert_eq!(response["result"][1]["baseFeePerGas"], "0x36b");
+
+    // BALANCE in the withdrawal block sees the pre-balance. The next block sees both credits.
+    let recipient = address!("0x1111111111111111111111111111111111111111");
+    let pre_balance: u128 = 7;
+    let amount_gwei: u64 = 1_000_000_000;
+    let credit = 3 * u128::from(amount_gwei) * 1_000_000_000;
+    let withdrawal =
+        Withdrawal { index: 0, validator_index: 0, address: recipient, amount: amount_gwei };
+    let withdrawal_list =
+        vec![withdrawal, Withdrawal { index: 1, amount: 2 * amount_gwei, ..withdrawal }];
+    let withdrawals_root = calculate_withdrawals_root(&withdrawal_list);
+    let withdrawals = serde_json::to_value(Withdrawals::new(withdrawal_list)).unwrap();
+    let call_data = "0x0000000000000000000000001111111111111111111111111111111111111111";
+    let response = rpc_request(
+        &endpoint,
+        "eth_simulateV1",
+        json!([{
+            "blockStateCalls": [
+                {
+                    "blockOverrides": {"withdrawals": withdrawals},
+                    "stateOverrides": {
+                        "0x1111111111111111111111111111111111111111": {
+                            "balance": format!("0x{pre_balance:x}")
+                        },
+                        "0xc100000000000000000000000000000000000000": {
+                            "code": "0x6000353160005260206000f3"
+                        }
+                    },
+                    "calls": [{
+                        "to": "0xc100000000000000000000000000000000000000",
+                        "data": call_data,
+                        "gas": "0x100000"
+                    }]
+                },
+                {
+                    "calls": [{
+                        "to": "0xc100000000000000000000000000000000000000",
+                        "data": call_data,
+                        "gas": "0x100000"
+                    }]
+                }
+            ]
+        }, "latest"]),
+    )
+    .await;
+    assert!(response.get("error").is_none(), "{response}");
+    let blocks = response["result"].as_array().unwrap();
+    assert_eq!(blocks[0]["calls"][0]["returnData"], format!("0x{pre_balance:064x}"));
+    assert_eq!(blocks[1]["calls"][0]["returnData"], format!("0x{:064x}", pre_balance + credit));
+    assert_eq!(blocks[0]["withdrawals"], withdrawals);
+    assert_eq!(blocks[0]["withdrawalsRoot"], serde_json::to_value(withdrawals_root).unwrap());
+    assert_eq!(blocks[1]["withdrawals"], json!([]));
+    assert_eq!(blocks[1]["withdrawalsRoot"], serde_json::to_value(EMPTY_WITHDRAWALS).unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]
