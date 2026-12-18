@@ -938,23 +938,22 @@ impl<'a> AnchorIndex<'a> {
         }
         // A run that does not start a block sits in the straight line from the block's `JUMPDEST`,
         // which the jumps of other functions can enter too.
-        let mut prev = first;
-        while let Some(before) = prev.checked_sub(1) {
-            let pc = *self.pcs.get(before)?;
+        for ic in (0..=first).rev() {
+            let pc = *self.pcs.get(ic)?;
             match *self.bytecode.get(pc as usize)? {
-                opcode::JUMPDEST => {
-                    if !entered_once(pc) {
-                        return None;
-                    }
-                    break;
-                }
+                opcode::JUMPDEST if !entered_once(pc) => return None,
+                opcode::JUMPDEST => break,
                 opcode::JUMP
                 | opcode::STOP
                 | opcode::RETURN
                 | opcode::REVERT
                 | opcode::INVALID
-                | opcode::SELFDESTRUCT => break,
-                _ => prev = before,
+                | opcode::SELFDESTRUCT
+                    if ic < first =>
+                {
+                    break;
+                }
+                _ => {}
             }
         }
         let anchor =
