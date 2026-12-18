@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     env,
     process::Command,
-    sync::LazyLock,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempo_alloy::contracts::precompiles::{
@@ -25,7 +24,6 @@ use tempo_alloy::contracts::precompiles::{
     TIP20_CHANNEL_RESERVE_ADDRESS,
 };
 use tempo_primitives::transaction::{KeyAuthorization, SignatureType, SignedKeyAuthorization};
-use tokio::sync::Mutex;
 use url::Url;
 
 /// Tempo ID's production origin.
@@ -63,12 +61,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the revocation of the refresh token waits for its response, as the SDK's does.
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Per-process serialization of concurrent `ensure_access_key` calls.
-///
-/// Prevents two `cast` invocations in the same process from racing two browser
-/// popups for the same chain.
-static AUTH_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// Configuration for [`ensure_access_key`].
 #[derive(Clone, Debug)]
@@ -135,8 +127,6 @@ pub struct AccessKeyOutcome {
 /// Run Tempo ID's device login, persist the approved key to Foundry's Tempo Accounts store, and
 /// return the new entry's identifying fields.
 pub async fn ensure_access_key(cfg: EnsureAccessKeyConfig) -> Result<AccessKeyOutcome> {
-    let _guard = AUTH_LOCK.lock().await;
-
     let signer = PrivateKeySigner::random();
     let key_address = signer.address();
     let tempo_id = Url::parse(&cfg.tempo_id_url)

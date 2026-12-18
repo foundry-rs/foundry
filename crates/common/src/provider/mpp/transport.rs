@@ -64,6 +64,9 @@ const DEFAULT_MPP_SESSION_DEPOSIT: u128 = 20_000;
 /// Never let a paid RPC reserve more than one six-decimal token automatically.
 const MAX_MPP_SESSION_DEPOSIT: u128 = 1_000_000;
 
+/// Per-process serialization of 402 logins, so concurrent requests run one login, not one each.
+static LOGIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The MPP transport used by Foundry's runtime transport builder.
 #[derive(Clone, Debug)]
 pub struct LazyMppHttpTransport(MppHttpTransport<LazyAccountsProvider>);
@@ -445,6 +448,10 @@ impl PaymentProvider for LazyAccountsProvider {
 
         if !Self::needs_access_key(challenge)? {
             return Ok(Some(challenge.clone()));
+        }
+        let _login = LOGIN_LOCK.lock().await;
+        if !Self::needs_access_key(challenge)? {
+            return Ok(None);
         }
 
         let mut config = crate::tempo::EnsureAccessKeyConfig::from_env(chain_id);
