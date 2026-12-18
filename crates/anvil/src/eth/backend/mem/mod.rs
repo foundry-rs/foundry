@@ -3589,9 +3589,19 @@ impl<N: Network> Backend<N> {
             block_env,
             base_evm_env,
         )?;
-        // Without a gas limit, a priced call gets at most the gas its sender can pay for, rather
-        // than failing the funds check for the default limit. Tempo pays fees in tokens instead,
-        // and OP deposits mint funds before paying for execution.
+        if gas_omitted {
+            Self::cap_gas_by_balance(state, &mut prepared)?;
+        }
+        Ok(prepared)
+    }
+
+    /// Without a gas limit, a priced call gets at most the gas its sender can pay for, rather
+    /// than failing the funds check for the default limit. Tempo pays fees in tokens instead,
+    /// and OP deposits mint funds before paying for execution.
+    fn cap_gas_by_balance(
+        state: &dyn DatabaseRef,
+        prepared: &mut PreparedCall,
+    ) -> Result<(), BlockchainError> {
         let tx = &prepared.tx.tx;
         // A Base EIP-8130 simulation settles no fees and may be paid by a sponsor.
         #[cfg(feature = "base")]
@@ -3605,7 +3615,7 @@ impl<N: Network> Backend<N> {
             MIN_TRANSACTION_GAS as u64
         };
         let gas_price = tx.max_fee_per_gas();
-        if gas_omitted && cap_by_balance && gas_price > 0 {
+        if cap_by_balance && gas_price > 0 {
             let balance =
                 state.basic_ref(prepared.tx.sender)?.map(|info| info.balance).unwrap_or_default();
             let max_data_fee = U256::from(tx.blob_gas_used().unwrap_or_default())
@@ -3621,7 +3631,7 @@ impl<N: Network> Backend<N> {
                 prepared.tx.tx = with_gas_limit(prepared.tx.tx.clone(), gas_limit);
             }
         }
-        Ok(prepared)
+        Ok(())
     }
 
     /// Builds the executed transaction of an Ethereum-shaped call request.
@@ -4223,6 +4233,7 @@ impl<N: Network> Backend<N> {
         &self,
         state: &dyn DatabaseRef,
         request: FoundryTransactionRequest,
+        fee_details: FeeDetails,
         block_env: BlockEnv,
         monad_context: Option<MonadReplayContext>,
         deadline: Instant,
@@ -4230,11 +4241,37 @@ impl<N: Network> Backend<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
-        let block_fees = (block_env.basefee, block_env.blob_excess_gas_and_price);
+        // Like geth, a request that sets any fee field is priced, and one that sets none runs as
+        // `eth_call` does.
+        let FeeDetails {
+            gas_price,
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            max_fee_per_blob_gas,
+        } = fee_details;
+        let priced = gas_price.is_some()
+            || max_fee_per_gas.is_some()
+            || max_priority_fee_per_gas.is_some()
+            || max_fee_per_blob_gas.is_some();
+        let fee_details = if priced { fee_details } else { fee_details.or_zero_fees() };
+        let blob_fee = block_env.blob_excess_gas_and_price;
+        let blob_fee_omitted = max_fee_per_blob_gas.is_none();
         let initial = request.as_ref().access_list.clone().unwrap_or_default();
-        let PreparedCall { mut evm_env, mut tx, .. } =
-            self.prepare_typed_call_env(state, request, FeeDetails::zero(), block_env)?;
-        Self::use_block_fees(&mut evm_env, &mut tx, block_fees);
+        let gas_omitted = request.as_ref().gas.is_none();
+        let mut prepared = self.prepare_typed_call_env(state, request, fee_details, block_env)?;
+        // Like geth, a priced request gets blob fee defaults.
+        if priced {
+            Self::use_block_blob_fee(
+                &mut prepared.evm_env,
+                &mut prepared.tx,
+                blob_fee,
+                blob_fee_omitted,
+            );
+        }
+        if gas_omitted {
+            Self::cap_gas_by_balance(state, &mut prepared)?;
+        }
+        let PreparedCall { evm_env, mut tx, .. } = prepared;
         let mut inspector = (
             AccessListInspector::new(initial)
                 .with_excluded_from_tx(&tx.tx, evm_env.cfg_env.chain_id),
@@ -4281,18 +4318,15 @@ impl<N: Network> Backend<N> {
         .into())
     }
 
-    /// Restores the block's base and blob base fees that a zero-fee call env clears. Like geth,
-    /// access lists are built at the block's fees.
-    fn use_block_fees(
+    /// Restores the block's blob base fee and fills an omitted blob fee cap with it.
+    fn use_block_blob_fee(
         evm_env: &mut EvmEnv,
         tx: &mut PreparedTx,
-        (basefee, blob_excess_gas_and_price): (u64, Option<BlobExcessGasAndPrice>),
+        blob_excess_gas_and_price: Option<BlobExcessGasAndPrice>,
+        blob_fee_omitted: bool,
     ) {
-        evm_env.block_env.basefee = basefee;
         evm_env.block_env.blob_excess_gas_and_price = blob_excess_gas_and_price;
-        if let FoundryTxEnvelope::Eip4844(signed) = &tx.tx
-            && signed.tx().tx().max_fee_per_blob_gas == 0
-        {
+        if blob_fee_omitted && let FoundryTxEnvelope::Eip4844(signed) = &tx.tx {
             let blob_gasprice = evm_env.block_env.blob_gasprice().unwrap_or_default();
             let mut inner = signed.tx().tx().clone();
             inner.max_fee_per_blob_gas = blob_gasprice;

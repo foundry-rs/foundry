@@ -825,21 +825,53 @@ async fn zero_fee_calls_observe_zero_base_fee() {
         assert_eq!(U256::from_be_slice(&traced.output), expected);
     }
 
-    // Like geth, access lists are built at the block's base fee. The contract loads slot BASEFEE.
+    // Access lists see the same base fee. The contract loads slot BASEFEE.
     let sload_base_fee = Address::repeat_byte(0x54);
     api.anvil_set_code(sload_base_fee, bytes!("485400")).await.unwrap();
-    for request in [free.clone(), priced.clone()] {
+    for (request, expected) in [(free.clone(), U256::ZERO), (priced.clone(), base_fee)] {
         let request = WithOtherFields::new(request.inner.to(sload_base_fee));
         let result = api.create_access_list(request, None, None).await.unwrap();
-        assert_eq!(result.access_list.0[0].storage_keys, [B256::from(base_fee)]);
+        assert_eq!(result.access_list.0[0].storage_keys, [B256::from(expected)]);
     }
 
     // Each call in a batch gets its own fee environment.
-    let batch = [free.clone(), priced, free].map(|request| (request, trace()));
+    let batch = [free.clone(), priced.clone(), free.clone()].map(|request| (request, trace()));
     let traced = api.trace_call_many(batch.to_vec(), Some(BlockId::latest())).await.unwrap();
     let outputs =
         traced.iter().map(|result| U256::from_be_slice(&result.output)).collect::<Vec<_>>();
     assert_eq!(outputs, [U256::ZERO, base_fee, U256::ZERO]);
+
+    // Store slot 1 when BASEFEE, or GASPRICE, is non-zero. A priced list is the one a
+    // transaction uses. A sender funded for a few calls gets a balance-capped gas limit.
+    let base_fee_branch = Address::repeat_byte(0x15);
+    api.anvil_set_code(base_fee_branch, bytes!("4815600a5760016001555b00")).await.unwrap();
+    let gas_price_branch = Address::repeat_byte(0x3b);
+    api.anvil_set_code(gas_price_branch, bytes!("3a15600a5760016001555b00")).await.unwrap();
+    let funded = Address::repeat_byte(0xf0);
+    api.anvil_set_balance(funded, U256::from(200_000) * base_fee).await.unwrap();
+    let priced_funded = WithOtherFields::new(priced.inner.clone().from(funded));
+    for contract in [base_fee_branch, gas_price_branch] {
+        let to = |request: &WithOtherFields<TransactionRequest>| {
+            WithOtherFields::new(request.inner.clone().to(contract))
+        };
+        let result = api.create_access_list(to(&free), None, None).await.unwrap();
+        assert_eq!(result.access_list, AccessList::default());
+
+        let result = api.create_access_list(to(&priced_funded), None, None).await.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.access_list,
+            AccessList::from(vec![AccessListItem {
+                address: contract,
+                storage_keys: vec![B256::with_last_byte(1)],
+            }])
+        );
+
+        let request = to(&priced).with_access_list(result.access_list);
+        let receipt =
+            provider.send_transaction(request).await.unwrap().get_receipt().await.unwrap();
+        assert_eq!(U256::from(receipt.gas_used()), result.gas_used);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
