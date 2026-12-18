@@ -1081,37 +1081,6 @@ impl SymCode {
         }
     }
 
-    pub(crate) fn concrete_range(
-        &self,
-        cx: &mut SymCx,
-        offset: usize,
-        size: usize,
-        reason: &'static str,
-    ) -> Result<Vec<u8>, SymbolicError> {
-        if let Some(bytes) = self.bytes.as_concrete_slice() {
-            let mut out = Vec::with_capacity(size);
-            let end = offset.saturating_add(size).min(bytes.len());
-            if offset < end {
-                out.extend_from_slice(&bytes[offset..end]);
-            }
-            out.resize(size, 0);
-            return Ok(out);
-        }
-
-        let mut out = Vec::with_capacity(size);
-        for idx in 0..size {
-            if offset + idx >= self.len() {
-                out.push(0);
-                continue;
-            }
-            match self.bytes.byte(cx, offset + idx).as_const() {
-                Some(value) => out.push(value.to::<u8>()),
-                None => return Err(SymbolicError::Unsupported(reason)),
-            }
-        }
-        Ok(out)
-    }
-
     pub(crate) fn read_byte_exprs(
         &self,
         cx: &mut SymCx,
@@ -1152,7 +1121,7 @@ impl SymCode {
         cx: &mut SymCx,
         reason: &'static str,
     ) -> Result<Vec<u8>, SymbolicError> {
-        self.concrete_range(cx, 0, self.len(), reason)
+        self.bytes.concrete_bytes(cx, reason)
     }
 }
 
