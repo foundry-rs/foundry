@@ -1221,7 +1221,13 @@ where
         // Typed fields without an arm above (e.g. `withdrawals`) and unknown fields.
         other => {
             let value = serde_json::to_value(block).ok()?.get_mut(other)?.take();
-            Some(EthValue::from(value).pretty())
+            // `EthValue` would read a hash array (e.g. `uncles`) as `U256Array`.
+            match value {
+                serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                    Some(value.to_string())
+                }
+                value => Some(EthValue::from(value).pretty()),
+            }
         }
     }
 }
@@ -1959,7 +1965,7 @@ sendRoot             0x000000000000000000000000000000000000000000000000000000000
             "gasUsed": "0x9f759",
             "timestamp": "0x54e34e8e",
             "transactions": [],
-            "uncles": [],
+            "uncles": ["0x8ac8f3ed0dde8eff984881629e988b239564b36cb2d6da4c7619b8e8eacb21b8"],
             "withdrawalsRoot": "0x146ce0f7f71e21d3574e46729630ede6c6580b2ab48fbc5c013bc4d2dfced8bd",
             "parentBeaconBlockRoot": "0xc17713fd9f897a6ba829088662f4829a3bc2023c1ebdb021a7dce0402bf6dcc4",
             "withdrawals": [
@@ -1975,6 +1981,7 @@ sendRoot             0x000000000000000000000000000000000000000000000000000000000
           }
         );
 
+        let any_block: AnyRpcBlock = serde_json::from_value(json.clone()).unwrap();
         let block: Block = serde_json::from_value(json).unwrap();
 
         assert_eq!(None, get_pretty_block_attr::<Ethereum>(&block, ""));
@@ -2068,6 +2075,20 @@ sendRoot             0x000000000000000000000000000000000000000000000000000000000
         assert_eq!(
             Some("0x8ac8f3ed0dde8eff984881629e988b239564b36cb2d6da4c7619b8e8eacb21b8".to_string()),
             get_pretty_block_attr::<Ethereum>(&block, "blockAccessListHash")
+        );
+        assert_eq!(
+            Some(
+                r#"["0x8ac8f3ed0dde8eff984881629e988b239564b36cb2d6da4c7619b8e8eacb21b8"]"#
+                    .to_string()
+            ),
+            get_pretty_block_attr::<Ethereum>(&block, "uncles")
+        );
+        assert_eq!(
+            Some(
+                r#"["0xe04d296d2460cfb8472af2c5fd05b5a214109c25688d3704aed5484f9a7792f2","0x0000000000000042"]"#
+                    .to_string()
+            ),
+            get_pretty_block_attr::<AnyNetwork>(&any_block, "sealFields")
         );
         assert_eq!(None, get_pretty_block_attr::<Ethereum>(&block, "notAField"));
 
