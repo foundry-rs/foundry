@@ -1266,7 +1266,8 @@ mod tests {
     async fn dump_state_keeps_a_read_only_file() {
         let (api, _handle) = crate::spawn(NodeConfig::test()).await;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
+        // The error names the resolved path, such as macOS's `/private/var` for `/var`.
+        let path = dir.path().canonicalize().unwrap().join("state.json");
         std::fs::write(&path, "old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
         // Root ignores file permissions.
