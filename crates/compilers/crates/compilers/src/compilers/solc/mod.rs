@@ -103,6 +103,28 @@ impl Compiler for SolcCompiler {
                     outputs.push(solc.compile(&part)?);
                     parts.push(part);
                 }
+                // In an import cycle, a part can enter the cycle at another file than the whole
+                // input and fail with error 2449 on a derived contract that then precedes its
+                // base. Requesting every file of the whole input restores its order, so only
+                // such parts pay for analyzing it. Other errors compile the whole input anyway.
+                let out_of_order = |error: &Error| error.error_code == Some(2449);
+                if outputs.iter().flat_map(|output| &output.errors).any(out_of_order)
+                    && !outputs
+                        .iter()
+                        .flat_map(|output| &output.errors)
+                        .any(|error| error.is_error() && !out_of_order(error))
+                {
+                    trace!("a part entered an import cycle out of order, requesting every file");
+                    parts
+                        .par_iter_mut()
+                        .zip(&mut outputs)
+                        .filter(|(_, output)| output.errors.iter().any(out_of_order))
+                        .try_for_each(|(part, output)| {
+                            request_every_file(part, &input.input);
+                            *output = solc.compile(part)?;
+                            Ok::<_, SolcError>(())
+                        })?;
+                }
                 // The whole input is the source of truth for errors, so compile it once when
                 // any part fails.
                 if outputs.iter().any(|output| output.errors.iter().any(|error| error.is_error())) {
@@ -185,7 +207,7 @@ fn unlisted_part(
         .0
         .get("*")
         .filter(|all| all.values().any(|outputs| !outputs.is_empty()))?;
-    let mut selection = output
+    let selection = output
         .sources
         .keys()
         .map(|path| path.display().to_string())
@@ -195,11 +217,23 @@ fn unlisted_part(
     if selection.is_empty() {
         return None;
     }
-    // Request every source, as the whole input does, see `OutputSelection::split`.
-    selection.insert("*".to_string(), [("-".to_string(), vec![])].into());
     let mut part = input.clone();
     part.settings.output_selection = OutputSelection(selection);
     Some(part)
+}
+
+/// Makes `part` of a split input also request every file of the whole `input` without outputs,
+/// so that solc analyzes the sources in the same order as for the whole input.
+fn request_every_file(part: &mut SolcInput, input: &SolcInput) {
+    // `-` is not a contract name. Before 0.8.28, solc generates the code of every contract that a
+    // `*` contract key selects when any file requests code, even for an empty output list.
+    for file in input.settings.output_selection.0.keys() {
+        part.settings
+            .output_selection
+            .0
+            .entry(file.clone())
+            .or_insert_with(|| [("-".to_string(), vec![])].into());
+    }
 }
 
 /// Merges the outputs of the parts of one split input, see [`SolcInput::split`].

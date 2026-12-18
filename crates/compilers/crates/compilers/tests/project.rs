@@ -8932,11 +8932,26 @@ fn can_compile_split_output_selection_with_import_cycle() {
     let whole = solc.compile(&input).unwrap();
     assert!(whole.errors.is_empty(), "{:?}", whole.errors);
     assert_eq!(whole.contracts.len(), 2 * OutputSelection::MIN_FILES_PER_PART + 2);
-    // Each part compiles cleanly on its own, so the whole input is not compiled again.
-    for part in input.input.split(2).unwrap() {
+    // A part can enter the cycle out of order on its own, which requesting every file of the
+    // whole input for a contract that cannot exist repairs, so the whole input is not compiled
+    // again.
+    let mut out_of_order = 0;
+    for mut part in input.input.split(2).unwrap() {
         let output = compiler.compile(&part).unwrap();
-        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        if output.errors.iter().any(|error| error.error_code == Some(2449)) {
+            out_of_order += 1;
+            for file in input.input.settings.output_selection.0.keys() {
+                part.settings
+                    .output_selection
+                    .0
+                    .entry(file.clone())
+                    .or_insert_with(|| [("-".to_string(), vec![])].into());
+            }
+            let output = compiler.compile(&part).unwrap();
+            assert!(output.errors.is_empty(), "{:?}", output.errors);
+        }
     }
+    assert_eq!(out_of_order, 1);
     let parts = solc.compile_with_jobs(&input, 2).unwrap();
     assert_eq!(parts.errors, whole.errors);
     assert_eq!(parts.sources, whole.sources);

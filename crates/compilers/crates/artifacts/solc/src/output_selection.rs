@@ -189,11 +189,7 @@ impl OutputSelection {
     /// outputs, so that separate compiler processes can produce them in parallel.
     ///
     /// `sources` lists every source file with an estimate of its compile cost, which keeps the
-    /// parts balanced. A `*` file key is expanded over `sources`. Every part also requests the
-    /// files of the whole selection for a contract that cannot exist, so that solc analyzes the
-    /// sources in the same order as for the whole selection without generating their code: in
-    /// an import cycle, the order decides whether a derived contract follows its base (error
-    /// 2449).
+    /// parts balanced. A `*` file key is expanded over `sources`.
     ///
     /// Returns `None` when the selection requests file-level outputs such as the AST, whose node
     /// ids depend on the compilation unit, or when fewer than `2 * MIN_FILES_PER_PART` files
@@ -207,12 +203,6 @@ impl OutputSelection {
             return None;
         }
         let mut files = BTreeMap::new();
-        // `-` is not a contract name. Before 0.8.28, solc generates the code of every contract
-        // that a `*` contract key selects when any file requests code, even for an empty output
-        // list.
-        let requested = Self(
-            self.0.keys().map(|file| (file.clone(), [("-".to_string(), vec![])].into())).collect(),
-        );
         for (file, selection) in &self.0 {
             if file != "*" && selection.values().any(|outputs| !outputs.is_empty()) {
                 files.insert(file.clone(), (selection.clone(), 1));
@@ -251,7 +241,7 @@ impl OutputSelection {
             b_weight.cmp(a_weight).then_with(|| a_file.cmp(b_file))
         });
         let mut weights = vec![0; parts];
-        let mut selections = vec![requested; parts];
+        let mut selections = vec![Self::empty(); parts];
         for (file, (selection, weight)) in files {
             let lightest = (0..parts).min_by_key(|&part| weights[part]).unwrap();
             weights[lightest] += weight;
@@ -718,7 +708,7 @@ mod tests {
         let files = (0..4 * min).map(|i| format!("{i}.sol")).collect::<Vec<_>>();
         let mut selection =
             OutputSelection(files.iter().map(|file| file_outputs(file, &["abi"])).collect());
-        // Clean files request nothing.
+        // Clean files request nothing and are left out.
         selection.0.insert("clean.sol".to_string(), OutputSelection::empty_file_output_select());
         // One file is much heavier than the rest.
         let sources =
@@ -726,28 +716,13 @@ mod tests {
 
         let parts = selection.split(sources, 3).unwrap();
         assert_eq!(parts.len(), 3);
-        let owned = |part: &OutputSelection| {
-            part.0
-                .iter()
-                .filter(|(_, outputs)| outputs.values().any(|outputs| !outputs.is_empty()))
-                .map(|(file, outputs)| (file.clone(), outputs.clone()))
-                .collect::<BTreeMap<_, _>>()
-        };
-        let heavy = parts.iter().find(|part| owned(part).contains_key("0.sol")).unwrap();
-        assert_eq!(owned(heavy).len(), 1);
+        let heavy = parts.iter().find(|part| part.0.contains_key("0.sol")).unwrap();
+        assert_eq!(heavy.0.len(), 1);
         let mut seen = BTreeMap::new();
         for part in &parts {
-            // Every part requests the same files as the whole selection.
-            assert!(part.0.keys().eq(selection.0.keys()));
-            let owned = owned(part);
+            assert!(!part.0.contains_key("clean.sol"));
             for (file, outputs) in &part.0 {
-                if !owned.contains_key(file) {
-                    // Other files select no contract, as `*` would generate their code.
-                    assert_eq!(outputs, &BTreeMap::from([("-".to_string(), vec![])]));
-                }
-            }
-            for (file, outputs) in owned {
-                assert!(seen.insert(file.clone(), outputs).is_none(), "{file} twice");
+                assert!(seen.insert(file.clone(), outputs.clone()).is_none(), "{file} twice");
             }
         }
         selection.0.remove("clean.sol");
@@ -765,10 +740,7 @@ mod tests {
         let parts = selection.split(files.iter().map(|file| (file.clone(), 1)), 2).unwrap();
         let mut seen = BTreeMap::new();
         for part in parts {
-            assert_eq!(part.0["*"], BTreeMap::from([("-".to_string(), vec![])]));
-            seen.extend(
-                part.0.into_iter().filter(|(_, outputs)| outputs.values().any(|o| !o.is_empty())),
-            );
+            seen.extend(part.0);
         }
         assert_eq!(seen.len(), files.len());
         assert_eq!(seen["0.sol"]["*"], ["abi", "evm.bytecode"]);
