@@ -1210,13 +1210,11 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 .map(Graph::into_sources)
         };
         if let Ok((sources, edges)) = graph {
-            // Calculate content hashes for later comparison.
-            self.fill_hashes(&sources, edges.parser());
-
             let mut imports = ImportMatcher::new(&edges, self.project.root());
 
             // Pre-add all sources that are guaranteed to be dirty
-            for file in sources.keys() {
+            for (file, source) in &sources {
+                self.content_hash(source, file);
                 if self.is_dirty(file, false)
                     || self
                         .cache
@@ -1227,7 +1225,9 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 }
             }
 
-            if self.cache.preprocessed {
+            let has_dirty_sources = !self.dirty_sources.is_empty();
+            if has_dirty_sources && self.cache.preprocessed {
+                self.fill_interface_hashes(&sources, edges.parser());
                 let native_dependencies =
                     collapse_native_dependency_contexts(&self.cache.native_dependencies);
                 // Propagate changes until every importer has been considered. Native bytecode
@@ -1281,7 +1281,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                         break;
                     }
                 }
-            } else {
+            } else if has_dirty_sources {
                 // Perform DFS to find direct/indirect importers of dirty files.
                 for file in &self.dirty_sources.clone() {
                     populate_dirty_files(file, &mut self.dirty_sources, &edges);
@@ -1389,13 +1389,10 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         Ok(())
     }
 
-    /// Adds the file's hashes to the set if not set yet
-    fn fill_hashes(&mut self, sources: &Sources, parser: &C::Parser) {
+    /// Propagation can mark additional sources dirty, so their interfaces are needed too.
+    fn fill_interface_hashes(&mut self, sources: &Sources, parser: &C::Parser) {
         for (file, source) in sources {
-            let _ = self.content_hash(source, file);
-
-            // Fill interface representation hashes for source files
-            if self.cache.preprocessed && self.project.paths.is_source_file(file) {
+            if self.is_source_file(file) {
                 let _ = Self::interface_repr_hash_with_parser(
                     source,
                     file,
@@ -2263,6 +2260,30 @@ mod tests {
         }
         assert_eq!(matcher.touched.len(), 16);
         assert!(matcher.matches(&file, &expected));
+    }
+
+    #[test]
+    fn clean_preprocessed_cache_skips_interface_hashes() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::builder().no_remappings().build_with_root(root.path());
+        let file = paths.sources.join("A.sol");
+        fs::create_dir_all(&paths.sources).unwrap();
+        fs::write(&file, "contract A {}").unwrap();
+        let project = Project::builder().paths(paths).build(Default::default()).unwrap();
+        let (sources, edges) = Graph::resolve(&project.paths).unwrap().into_sources();
+        let ArtifactsCache::Cached(mut cache) = ArtifactsCache::new(&project, edges, None).unwrap()
+        else {
+            panic!("expected persistent cache");
+        };
+        cache.cache.preprocessed = true;
+        cache.create_cache_entry(file.clone(), &sources[&file]);
+        cache.interface_repr_hashes.clear();
+
+        cache.remove_dirty_sources();
+
+        assert!(cache.dirty_sources.is_empty());
+        assert!(cache.interface_repr_hashes.is_empty());
+        assert!(cache.edges.contains(&file));
     }
 
     #[test]
