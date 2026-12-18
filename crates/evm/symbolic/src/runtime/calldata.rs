@@ -18,6 +18,10 @@ impl SymCalldata {
         Self { size: bytes.len(), size_word, bytes }
     }
 
+    pub(crate) const fn max_len(&self) -> usize {
+        self.size
+    }
+
     pub(crate) fn size_word(&self) -> SymExpr {
         self.size_word.clone()
     }
