@@ -142,8 +142,12 @@ impl StorageArgs {
         // Check if we're in a forge project and if we can find the source's code.
         let project = build.project()?;
         if project.paths.has_input_files()
-            && let Some(artifact) =
-                compile_local_storage_layout(&project, &source_code, shell::is_json())?
+            && let Some(artifact) = compile_local_storage_layout(
+                &project,
+                &source_code,
+                shell::is_json(),
+                config.dynamic_test_linking,
+            )?
         {
             return fetch_and_print_storage(provider, address, block, &artifact).await;
         }
@@ -259,6 +263,7 @@ fn compile_local_storage_layout(
     project: &Project,
     address_code: &Bytes,
     json: bool,
+    dynamic_test_linking: bool,
 ) -> Result<Option<ConfigurableContractArtifact>> {
     // The JSON output exposes compiler-assigned AST IDs, which change when the compilation unit is
     // reduced to the target's dependency graph. Preserve those IDs by retaining the full compile.
@@ -267,7 +272,11 @@ fn compile_local_storage_layout(
         || !project.cache_path().is_file()
         || !project.paths.artifacts.is_dir();
     if !full_compile {
-        let output = ProjectCompiler::new().quiet(false).compile(project)?;
+        // Match the build's dynamic test linking so the build cache stays valid.
+        let output = ProjectCompiler::new()
+            .quiet(false)
+            .dynamic_test_linking(dynamic_test_linking)
+            .compile(project)?;
         let Some((target, artifact)) = find_unique_artifact(project, output, address_code)? else {
             return Ok(None);
         };
@@ -281,7 +290,8 @@ fn compile_local_storage_layout(
         }
     }
 
-    let output = compile_full_storage_layout(project, json)?;
+    // JSON keeps the native compile for its AST IDs; otherwise match the build cache.
+    let output = compile_full_storage_layout(project, json, !json && dynamic_test_linking)?;
     Ok(find_unique_artifact(project, output, address_code)?.map(|(_, artifact)| artifact))
 }
 
@@ -361,10 +371,14 @@ fn compile_target_storage_layout(
     ProjectCompiler::new().quiet(true).files([target.source.clone()]).compile(&project)
 }
 
-fn compile_full_storage_layout(project: &Project, quiet: bool) -> Result<ProjectCompileOutput> {
+fn compile_full_storage_layout(
+    project: &Project,
+    quiet: bool,
+    dynamic_test_linking: bool,
+) -> Result<ProjectCompileOutput> {
     let mut project = project.clone();
     add_storage_layout_output(&mut project);
-    ProjectCompiler::new().quiet(quiet).compile(&project)
+    ProjectCompiler::new().quiet(quiet).dynamic_test_linking(dynamic_test_linking).compile(&project)
 }
 
 /// Returns whether two artifact IDs identify the same contract across compiler runs.
@@ -529,7 +543,7 @@ contract Target is Base {
         assert_eq!(labels, ["baseValue", "value"]);
 
         let artifact =
-            compile_local_storage_layout(&project, &address_code, false).unwrap().unwrap();
+            compile_local_storage_layout(&project, &address_code, false, false).unwrap().unwrap();
         assert!(artifact.storage_layout.is_some());
         assert_eq!(std::fs::read(&target.path).unwrap(), artifact_before);
         assert_eq!(std::fs::read(project.cache_path()).unwrap(), cache_before);
@@ -552,7 +566,9 @@ contract Target is Base {
 
         let output = compile_target_storage_layout(&project, &target).unwrap();
         assert!(find_target_artifact(output, &target, &address_code).is_none());
-        assert!(compile_local_storage_layout(&project, &address_code, false).unwrap().is_none());
+        assert!(
+            compile_local_storage_layout(&project, &address_code, false, false).unwrap().is_none()
+        );
     }
 
     #[test]
@@ -622,7 +638,7 @@ contract Target is Base {
         assert!(!output.artifact_ids().any(|(id, _)| id.source == new_path));
         assert!(find_target_artifact(output, &target, &address_code).is_some());
         let artifact =
-            compile_local_storage_layout(&project, &address_code, false).unwrap().unwrap();
+            compile_local_storage_layout(&project, &address_code, false, false).unwrap().unwrap();
         assert_eq!(artifact.storage_layout.unwrap().storage[0].label, "oldValue");
     }
 
@@ -640,7 +656,8 @@ contract Target is Base {
             &address_code,
         )
         .unwrap();
-        let full = compile_local_storage_layout(&project, &address_code, true).unwrap().unwrap();
+        let full =
+            compile_local_storage_layout(&project, &address_code, true, false).unwrap().unwrap();
 
         assert_ne!(full.storage_layout, targeted.storage_layout);
         assert_eq!(full.storage_layout.unwrap().storage[0].label, "value");
@@ -656,7 +673,7 @@ contract Target is Base {
         let (_, address_code) = compile_target(&project, &target_path, "Target");
 
         let artifact =
-            compile_local_storage_layout(&project, &address_code, true).unwrap().unwrap();
+            compile_local_storage_layout(&project, &address_code, true, false).unwrap().unwrap();
         assert!(artifact.storage_layout.is_some());
     }
 
@@ -671,7 +688,7 @@ contract Target is Base {
         assert!(!project.cache_path().exists());
 
         let artifact =
-            compile_local_storage_layout(&project, &address_code, true).unwrap().unwrap();
+            compile_local_storage_layout(&project, &address_code, true, false).unwrap().unwrap();
         assert!(artifact.storage_layout.is_some());
     }
 
@@ -706,8 +723,9 @@ contract Pinned {
         assert!(has_deployed_code(artifact, &address_code));
 
         for json in [false, true] {
-            let artifact =
-                compile_local_storage_layout(&project, &address_code, json).unwrap().unwrap();
+            let artifact = compile_local_storage_layout(&project, &address_code, json, false)
+                .unwrap()
+                .unwrap();
             let labels = artifact
                 .storage_layout
                 .as_ref()
@@ -760,7 +778,9 @@ contract Pinned {
             assert!(!has_deployed_code(artifact, &address_code));
             for json in [false, true] {
                 assert!(
-                    compile_local_storage_layout(&project, &address_code, json).unwrap().is_none()
+                    compile_local_storage_layout(&project, &address_code, json, false)
+                        .unwrap()
+                        .is_none()
                 );
             }
         }
@@ -779,7 +799,8 @@ contract Pinned {
         assert_eq!(compile_target(&project, &second_path, "Second").1, address_code);
 
         for json in [false, true] {
-            let err = compile_local_storage_layout(&project, &address_code, json).unwrap_err();
+            let err =
+                compile_local_storage_layout(&project, &address_code, json, false).unwrap_err();
             assert_eq!(
                 err.to_string(),
                 "Deployed code matches multiple local contracts: src/First.sol:First, src/Second.sol:Second"

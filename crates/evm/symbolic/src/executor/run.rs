@@ -461,8 +461,7 @@ impl SymbolicExecutor {
         let account = input
             .executor
             .backend
-            .basic(input.target)
-            .map_err(|err| SymbolicError::Backend(err.to_string()))?
+            .basic(input.target)?
             .ok_or(SymbolicError::MissingAccount(input.target))?;
         let bytecode = account.code.ok_or(SymbolicError::MissingCode(input.target))?;
         let code = SymCode::from_bytecode(&mut self.cx, &bytecode);

@@ -1,9 +1,16 @@
 use foundry_cheatcodes_spec::Vm::*;
 use foundry_common::{contracts::ContractsByArtifact, shell, version::SEMVER_VERSION};
 use foundry_evm::{
-    core::{backend::GLOBAL_FAIL_SLOT, decode::ASSERTION_FAILED_PREFIX},
+    core::{
+        backend::GLOBAL_FAIL_SLOT,
+        decode::ASSERTION_FAILED_PREFIX,
+        eip2935::{
+            HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE,
+            forward_fill_start, history_storage_slot,
+        },
+    },
     executors::ITest,
-    inspectors::cheatcodes::current_execution_context,
+    inspectors::cheatcodes::{StorageHook, current_execution_context},
 };
 
 use super::{
@@ -1219,12 +1226,7 @@ impl SymbolicExecutor {
             branches.push_back(branch);
         }
 
-        let Some(first_branch) = self.pop_next_path(&mut branches) else {
-            return Ok(Some(StepOutcome::AssumeRejected));
-        };
-        *state = first_branch;
-        worklist.extend(branches);
-        Ok(Some(StepOutcome::Continue))
+        Ok(Some(self.resume_parent_paths(state, worklist, branches)))
     }
 
     pub(super) fn accesses_return_data_for_target(
@@ -1464,10 +1466,8 @@ impl SymbolicExecutor {
                     .read_concrete(&mut self.cx, args_offset + 32, 4)?
                     .try_into()
                     .map_err(|_| SymbolicError::Unsupported("symbolic storage hook callback"))?;
-                let hook = SymbolicStorageHook {
-                    callback_target: state.address,
-                    callback_selector: callback,
-                };
+                let hook =
+                    StorageHook { callback_target: state.address, callback_selector: callback };
                 if selector == registerSloadHookCall::SELECTOR {
                     state.storage_load_hooks.insert(target, hook);
                 } else {
@@ -1507,10 +1507,8 @@ impl SymbolicExecutor {
                     .map_err(|_| {
                         SymbolicError::Unsupported("symbolic mapping storage hook callback")
                     })?;
-                let hook = SymbolicStorageHook {
-                    callback_target: state.address,
-                    callback_selector: callback,
-                };
+                let hook =
+                    StorageHook { callback_target: state.address, callback_selector: callback };
                 if state.storage_store_hooks.contains_key(&target) {
                     return Ok(CheatcodeOutcome::Revert(error_string_return_data(
                         &mut self.cx,
@@ -2187,6 +2185,21 @@ impl SymbolicExecutor {
                         return Err(SymbolicError::Unsupported("symbolic vm.etch EIP-7702 code"));
                     }
                 }
+                // Forge clears the EIP-2935 history ring when local code other than the history
+                // contract's replaces it. The clear is not modeled for symbolic code, which
+                // could equal the history contract's, for which Forge keeps the ring.
+                let new_code = code.bytes().as_concrete_slice();
+                if target == HISTORY_STORAGE_ADDRESS
+                    && executor.active_fork_id.is_none()
+                    && new_code != Some(&HISTORY_STORAGE_CODE[..])
+                    && state.world.has_eip2935_history(&mut self.cx, executor)?
+                {
+                    let cleared = new_code.is_some()
+                        && state.world.clear_eip2935_ring(&mut self.cx, executor)?;
+                    if !cleared {
+                        state.world.mark_eip2935_history_unknown();
+                    }
+                }
                 state.world.install_code(target, code);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
@@ -2481,7 +2494,35 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             rollCall::SELECTOR => {
-                state.block.number = state.memory.load_word(&mut self.cx, in_offset + 4)?;
+                let number = state.memory.load_word(&mut self.cx, in_offset + 4)?;
+                // Like Forge, a roll forward on Prague and later fills the EIP-2935 history.
+                if executor.spec_id >= SpecId::PRAGUE
+                    && state.world.has_eip2935_history(&mut self.cx, executor)?
+                {
+                    match (
+                        state.constrained_word(&mut self.cx, &state.block.number.clone()),
+                        state.constrained_word(&mut self.cx, &number),
+                    ) {
+                        (Some(old), Some(new)) => {
+                            let mut block_number = forward_fill_start(old, new);
+                            while block_number < new {
+                                let hash = state.block.stored_block_hash(
+                                    &mut self.cx,
+                                    executor,
+                                    block_number,
+                                );
+                                let slot = SymExpr::constant(
+                                    &mut self.cx,
+                                    history_storage_slot(block_number),
+                                );
+                                state.world.sstore(HISTORY_STORAGE_ADDRESS, slot, hash);
+                                block_number += U256::from(1);
+                            }
+                        }
+                        _ => state.world.mark_eip2935_history_unknown(),
+                    }
+                }
+                state.block.number = number;
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             rollSlotCall::SELECTOR | getSlotNumberCall::SELECTOR
@@ -2512,11 +2553,22 @@ impl SymbolicExecutor {
                     "symbolic vm.setBlockhash block number",
                 )?;
                 let block_hash = state.memory.load_word(&mut self.cx, in_offset + 36)?;
-                if !state.block.set_block_hash(block_number, block_hash)? {
+                if !state.block.set_block_hash(block_number, block_hash.clone())? {
                     return Ok(CheatcodeOutcome::Revert(error_string_return_data(
                         &mut self.cx,
                         "vm.setBlockhash: block number must be less than or equal to the current block number",
                     )));
+                }
+                // Like Forge, a hash in the EIP-2935 window also lands in the history contract.
+                let current =
+                    state.block.number.as_const_or("symbolic vm.setBlockhash current number")?;
+                if executor.spec_id >= SpecId::PRAGUE
+                    && block_number < current
+                    && current - block_number <= U256::from(HISTORY_SERVE_WINDOW)
+                    && state.world.has_eip2935_history(&mut self.cx, executor)?
+                {
+                    let slot = SymExpr::constant(&mut self.cx, history_storage_slot(block_number));
+                    state.world.sstore(HISTORY_STORAGE_ADDRESS, slot, block_hash);
                 }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
@@ -3670,12 +3722,7 @@ impl SymbolicExecutor {
                     "symbolic svm.createCalldata address",
                 )?;
                 let code = state.world.extcode(&mut self.cx, executor, address)?;
-                let code = code.concrete_range(
-                    &mut self.cx,
-                    0,
-                    code.len(),
-                    "symbolic svm.createCalldata code",
-                )?;
+                let code = code.concrete_bytes(&mut self.cx, "symbolic svm.createCalldata code")?;
                 known_contracts
                     .find_by_deployed_code_exact(&code)
                     .map(|(_, contract)| &contract.abi)

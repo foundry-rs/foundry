@@ -44,7 +44,7 @@ use foundry_compilers::{
     error::SolcError,
     multi::{MultiCompilerLanguage, MultiCompilerParser, MultiCompilerRestrictions},
     solc::{CliSettings, SolcLanguage, SolcSettings},
-    utils::canonicalize,
+    utils::{canonicalize, canonicalized},
 };
 use regex::Regex;
 use semver::{BuildMetadata, Version, VersionReq};
@@ -2171,7 +2171,7 @@ impl Config {
     #[track_caller]
     pub fn load_dependency_with_root(root: impl AsRef<Path>) -> Result<Self, ExtractConfigError> {
         let figment = Self::with_root(root.as_ref()).to_figment(FigmentProviders::Dependency);
-        Self::from_figment_fallback(figment)
+        Self::from_figment(figment, false)
     }
 
     /// Attempts to extract a `Config` from `provider`, returning the result.
@@ -2191,7 +2191,7 @@ impl Config {
     #[doc(alias = "try_from")]
     pub fn from_provider<T: Provider>(provider: T) -> Result<Self, ExtractConfigError> {
         trace!("load config with provider: {:?}", provider.metadata());
-        Self::from_figment(Figment::from(provider.legacy_labels()))
+        Self::from_figment(Figment::from(provider.legacy_labels()), true)
     }
 
     /// Applies an inline provider on top of the current config without reloading external
@@ -2321,32 +2321,12 @@ impl Config {
         Self::from_provider(provider)
     }
 
-    fn from_figment(figment: Figment) -> Result<Self, ExtractConfigError> {
-        Self::from_figment_inner(figment, true)
-    }
-
-    /// Same as `from_figment` but allows unknown profiles, falling back to default profile.
-    /// Used when loading nested lib configs that may not define all profiles.
-    fn from_figment_fallback(figment: Figment) -> Result<Self, ExtractConfigError> {
-        Self::from_figment_inner(figment, false)
-    }
-
-    fn from_figment_inner(
-        figment: Figment,
-        strict_profile: bool,
-    ) -> Result<Self, ExtractConfigError> {
-        let invariant_corpus_random_sequence_weight_configured = figment
-            .extract_inner::<bool>("invariant.corpus_random_sequence_weight_configured")
-            .unwrap_or_else(|_| {
-                figment_value_is_configured(&figment, "invariant.corpus_random_sequence_weight")
-            });
-        let invariant_workers_configured = figment
-            .extract_inner::<bool>("invariant.workers_configured")
-            .unwrap_or_else(|_| figment_value_is_configured(&figment, "invariant.workers"));
+    fn from_figment(figment: Figment, strict_profile: bool) -> Result<Self, ExtractConfigError> {
         let mut config = figment.extract::<Self>().map_err(ExtractConfigError::new)?;
         config.invariant.corpus_random_sequence_weight_configured =
-            invariant_corpus_random_sequence_weight_configured;
-        config.invariant.workers_configured = invariant_workers_configured;
+            figment_value_is_configured(&figment, "invariant.corpus_random_sequence_weight");
+        config.invariant.workers_configured =
+            figment_value_is_configured(&figment, "invariant.workers");
         let selected_profile = figment.profile().clone();
 
         // The `"profile"` profile contains all the profiles as keys.
@@ -2496,14 +2476,8 @@ impl Config {
             figment = figment.merge(remappings);
         }
 
-        let invariant_corpus_random_sequence_weight_configured = self
-            .invariant
-            .corpus_random_sequence_weight_configured
-            || figment
-                .extract_inner::<bool>("invariant.corpus_random_sequence_weight_configured")
-                .unwrap_or_else(|_| {
-                    figment_value_is_configured(&figment, "invariant.corpus_random_sequence_weight")
-                });
+        let weight_configured = self.invariant.corpus_random_sequence_weight_configured
+            || figment_value_is_configured(&figment, "invariant.corpus_random_sequence_weight");
         let invariant_workers_configured = self.invariant.workers_configured
             || figment.extract_inner::<bool>("invariant.workers_configured").unwrap_or_else(|_| {
                 figment.extract_inner::<InvariantWorkers>("invariant.workers").is_ok()
@@ -2511,7 +2485,7 @@ impl Config {
 
         // normalize defaults
         figment = self.normalize_defaults(figment);
-        if invariant_corpus_random_sequence_weight_configured {
+        if weight_configured {
             figment = figment.merge(("invariant.corpus_random_sequence_weight_configured", true));
         }
         if invariant_workers_configured {
@@ -2550,29 +2524,19 @@ impl Config {
     /// ```
     #[must_use]
     pub fn canonic_at(mut self, root: impl Into<PathBuf>) -> Self {
-        let root = canonic(root);
-
-        fn p(root: &Path, rem: &Path) -> PathBuf {
-            canonic(root.join(rem))
-        }
-
-        self.src = p(&root, &self.src);
-        self.test = p(&root, &self.test);
-        self.script = p(&root, &self.script);
-        self.out = p(&root, &self.out);
-        self.broadcast = p(&root, &self.broadcast);
-        self.cache_path = p(&root, &self.cache_path);
-        self.snapshots = p(&root, &self.snapshots);
-        self.test_failures_file = p(&root, &self.test_failures_file);
-
-        if let Some(build_info_path) = self.build_info_path {
-            self.build_info_path = Some(p(&root, &build_info_path));
-        }
-        if let Some(path) = self.rpc_storage_caching.path {
-            self.rpc_storage_caching.path = Some(p(&root, &path));
-        }
-
-        self.libs = self.libs.into_iter().map(|lib| p(&root, &lib)).collect();
+        let root = canonicalized(root);
+        let resolve = |path: PathBuf| canonicalized(root.join(path));
+        self.src = resolve(self.src);
+        self.test = resolve(self.test);
+        self.script = resolve(self.script);
+        self.out = resolve(self.out);
+        self.broadcast = resolve(self.broadcast);
+        self.cache_path = resolve(self.cache_path);
+        self.snapshots = resolve(self.snapshots);
+        self.test_failures_file = resolve(self.test_failures_file);
+        self.build_info_path = self.build_info_path.map(resolve);
+        self.rpc_storage_caching.path = self.rpc_storage_caching.path.map(resolve);
+        self.libs = self.libs.into_iter().map(resolve).collect();
 
         self.remappings = self
             .remappings
@@ -2580,18 +2544,15 @@ impl Config {
             .map(|r| relative_remapping_preserving_context_boundary(r.into(), &root))
             .collect();
 
-        self.allow_paths = self.allow_paths.into_iter().map(|allow| p(&root, &allow)).collect();
-
-        self.include_paths = self.include_paths.into_iter().map(|allow| p(&root, &allow)).collect();
+        self.allow_paths = self.allow_paths.into_iter().map(resolve).collect();
+        self.include_paths = self.include_paths.into_iter().map(resolve).collect();
 
         self.fs_permissions.join_all(&root);
 
         if let Some(model_checker) = &mut self.model_checker {
             model_checker.contracts = std::mem::take(&mut model_checker.contracts)
                 .into_iter()
-                .map(|(path, contracts)| {
-                    (format!("{}", p(&root, path.as_ref()).display()), contracts)
-                })
+                .map(|(path, contracts)| (resolve(path.into()).display().to_string(), contracts))
                 .collect();
         }
 
@@ -4130,105 +4091,57 @@ impl Config {
     ///
     /// Returns warnings for any non-fatal deletion failures.
     pub fn clean_foundry_cache() -> eyre::Result<Vec<String>> {
-        if let Some(cache_dir) = Self::foundry_cache_dir() {
-            let path = cache_dir.as_path();
-            if let Err(err) = fs::remove_dir_all(path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                return Ok(vec![format!(
-                    "failed to remove foundry cache at {}: {err}",
-                    path.display()
-                )]);
-            }
-        } else {
-            eyre::bail!("failed to get foundry_cache_dir");
-        }
-
-        Ok(vec![])
+        let path = Self::foundry_cache_dir().wrap_err("failed to get foundry_cache_dir")?;
+        Ok(Self::remove_cache_dir(&path, "foundry cache"))
     }
 
     /// Clears the foundry cache for `chain`.
     ///
     /// Returns warnings for any non-fatal deletion failures.
     pub fn clean_foundry_chain_cache(chain: Chain) -> eyre::Result<Vec<String>> {
-        if let Some(cache_dir) = Self::foundry_chain_cache_dir(chain) {
-            let path = cache_dir.as_path();
-            if let Err(err) = fs::remove_dir_all(path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                return Ok(vec![format!(
-                    "failed to remove foundry cache for chain {chain} at {}: {err}",
-                    path.display()
-                )]);
-            }
-        } else {
-            eyre::bail!("failed to get foundry_chain_cache_dir");
-        }
-
-        Ok(vec![])
+        let path = Self::foundry_chain_cache_dir(chain)
+            .wrap_err("failed to get foundry_chain_cache_dir")?;
+        Ok(Self::remove_cache_dir(&path, format_args!("foundry cache for chain {chain}")))
     }
 
     /// Clears the foundry cache for `chain` and `block`.
     ///
     /// Returns warnings for any non-fatal deletion failures.
     pub fn clean_foundry_block_cache(chain: Chain, block: u64) -> eyre::Result<Vec<String>> {
-        if let Some(cache_dir) = Self::foundry_block_cache_dir(chain, block) {
-            let path = cache_dir.as_path();
-            if let Err(err) = fs::remove_dir_all(path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                return Ok(vec![format!(
-                    "failed to remove foundry cache for chain {chain} block {block} at {}: {err}",
-                    path.display()
-                )]);
-            }
-        } else {
-            eyre::bail!("failed to get foundry_block_cache_dir");
-        }
-
-        Ok(vec![])
+        let path = Self::foundry_block_cache_dir(chain, block)
+            .wrap_err("failed to get foundry_block_cache_dir")?;
+        Ok(Self::remove_cache_dir(
+            &path,
+            format_args!("foundry cache for chain {chain} block {block}"),
+        ))
     }
 
     /// Clears the foundry etherscan cache.
     ///
     /// Returns warnings for any non-fatal deletion failures.
     pub fn clean_foundry_etherscan_cache() -> eyre::Result<Vec<String>> {
-        if let Some(cache_dir) = Self::foundry_etherscan_cache_dir() {
-            let path = cache_dir.as_path();
-            if let Err(err) = fs::remove_dir_all(path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                return Ok(vec![format!(
-                    "failed to remove foundry etherscan cache at {}: {err}",
-                    path.display()
-                )]);
-            }
-        } else {
-            eyre::bail!("failed to get foundry_etherscan_cache_dir");
-        }
-
-        Ok(vec![])
+        let path = Self::foundry_etherscan_cache_dir()
+            .wrap_err("failed to get foundry_etherscan_cache_dir")?;
+        Ok(Self::remove_cache_dir(&path, "foundry etherscan cache"))
     }
 
     /// Clears the foundry etherscan cache for `chain`.
     ///
     /// Returns warnings for any non-fatal deletion failures.
     pub fn clean_foundry_etherscan_chain_cache(chain: Chain) -> eyre::Result<Vec<String>> {
-        if let Some(cache_dir) = Self::foundry_etherscan_chain_cache_dir(chain) {
-            let path = cache_dir.as_path();
-            if let Err(err) = fs::remove_dir_all(path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                return Ok(vec![format!(
-                    "failed to remove foundry etherscan cache for chain {chain} at {}: {err}",
-                    path.display()
-                )]);
-            }
-        } else {
-            eyre::bail!("failed to get foundry_etherscan_cache_dir for chain: {}", chain);
-        }
+        let path = Self::foundry_etherscan_chain_cache_dir(chain).wrap_err_with(|| {
+            format!("failed to get foundry_etherscan_cache_dir for chain: {chain}")
+        })?;
+        Ok(Self::remove_cache_dir(&path, format_args!("foundry etherscan cache for chain {chain}")))
+    }
 
-        Ok(vec![])
+    fn remove_cache_dir(path: &Path, cache: impl std::fmt::Display) -> Vec<String> {
+        if let Err(err) = fs::remove_dir_all(path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return vec![format!("failed to remove {cache} at {}: {err}", path.display())];
+        }
+        Vec::new()
     }
 
     /// List the data in the foundry cache.
@@ -4417,8 +4330,8 @@ impl Config {
         }
         let default_test =
             defaults.extract_inner::<PathBuf>("test").unwrap_or_else(|_| Self::DEFAULT_TEST.into());
-        let default_test = canonic(self.root.join(default_test));
-        let test = canonic(self.root.join(&self.test));
+        let default_test = canonicalized(self.root.join(default_test));
+        let test = canonicalized(self.root.join(&self.test));
         !default_test.starts_with(test)
     }
 
@@ -4581,7 +4494,11 @@ impl FigmentProviders {
 }
 
 fn figment_value_is_configured(figment: &Figment, key: &str) -> bool {
-    figment.find_metadata(key).is_some_and(|metadata| metadata.name.as_ref() != "Foundry Config")
+    figment.extract_inner::<bool>(&format!("{key}_configured")).unwrap_or_else(|_| {
+        figment
+            .find_metadata(key)
+            .is_some_and(|metadata| metadata.name.as_ref() != "Foundry Config")
+    })
 }
 
 /// Wrapper type for [`regex::Regex`] that implements [`PartialEq`] and [`serde`] traits.
@@ -5158,11 +5075,6 @@ pub(crate) mod from_str_lowercase {
     {
         String::deserialize(deserializer)?.to_lowercase().parse().map_err(serde::de::Error::custom)
     }
-}
-
-fn canonic(path: impl Into<PathBuf>) -> PathBuf {
-    let path = path.into();
-    foundry_compilers::utils::canonicalize(&path).unwrap_or(path)
 }
 
 fn root_default() -> PathBuf {
@@ -11045,6 +10957,28 @@ mod tests {
         });
     }
 
+    fn assert_unknown_keys(
+        warnings: &[Warning],
+        profile_keys: &[&str],
+        section_keys: &[(&str, &str)],
+    ) {
+        let mut profiles = Vec::new();
+        let mut sections = Vec::new();
+        for warning in warnings {
+            match warning {
+                Warning::UnknownKey { key, .. } => profiles.push(key.as_str()),
+                Warning::UnknownSectionKey { key, section, .. } => {
+                    sections.push((key.as_str(), section.as_str()))
+                }
+                _ => {}
+            }
+        }
+        profiles.sort_unstable();
+        sections.sort_unstable();
+        assert_eq!(profiles, profile_keys);
+        assert_eq!(sections, section_keys);
+    }
+
     #[test]
     fn warns_on_unknown_keys_in_all_config_sections() {
         figment::Jail::expect_with(|jail| {
@@ -11140,107 +11074,31 @@ mod tests {
 
             let cfg = Config::load().unwrap();
 
-            // Expected warnings for profile-level unknown key
-            assert!(
-                cfg.warnings.iter().any(|w| matches!(
-                    w,
-                    crate::Warning::UnknownKey { key, .. } if key == "unknown_profile_key"
-                )),
-                "Expected warning for 'unknown_profile_key' in profile, got: {:?}",
-                cfg.warnings
-            );
-
-            // Expected warnings for standalone sections
-            let standalone_expected = [
-                ("unknown_fmt_key", "fmt"),
-                ("unknown_lint_key", "lint"),
-                ("unknown_doc_key", "doc"),
-                ("unknown_fuzz_key", "fuzz"),
-                ("unknown_invariant_key", "invariant"),
-                ("unknown_symbolic_key", "symbolic"),
-                ("unknown_mutation_key", "mutation"),
-                ("unknown_vyper_key", "vyper"),
-                ("unknown_bind_json_key", "bind_json"),
-            ];
-
-            for (expected_key, expected_section) in standalone_expected {
-                assert!(
-                    cfg.warnings.iter().any(|w| matches!(
-                        w,
-                        crate::Warning::UnknownSectionKey { key, section, .. }
-                        if key == expected_key && section == expected_section
-                    )),
-                    "Expected warning for '{}' in standalone section '{}', got: {:?}",
-                    expected_key,
-                    expected_section,
-                    cfg.warnings
-                );
-            }
-
-            // Expected warnings for nested profile sections
-            let nested_expected = [
-                ("unknown_nested_fmt_key", "fmt"),
-                ("unknown_nested_lint_key", "lint"),
-                ("unknown_nested_doc_key", "doc"),
-                ("unknown_nested_fuzz_key", "fuzz"),
-                ("unknown_nested_invariant_key", "invariant"),
-                ("unknown_nested_symbolic_key", "symbolic"),
-                ("unknown_nested_mutation_key", "mutation"),
-                ("unknown_nested_vyper_key", "vyper"),
-                ("unknown_nested_bind_json_key", "bind_json"),
-            ];
-
-            for (expected_key, expected_section) in nested_expected {
-                assert!(
-                    cfg.warnings.iter().any(|w| matches!(
-                        w,
-                        crate::Warning::UnknownSectionKey { key, section, .. }
-                        if key == expected_key && section == expected_section
-                    )),
-                    "Expected warning for '{}' in nested section '{}', got: {:?}",
-                    expected_key,
-                    expected_section,
-                    cfg.warnings
-                );
-            }
-
-            // Expected warnings for array item sections
-            let array_expected = [
-                ("unknown_compilation_key", "compilation_restrictions"),
-                ("unknown_compiler_profile_key", "additional_compiler_profiles"),
-            ];
-
-            for (expected_key, expected_section) in array_expected {
-                assert!(
-                    cfg.warnings.iter().any(|w| matches!(
-                        w,
-                        crate::Warning::UnknownSectionKey { key, section, .. }
-                        if key == expected_key && section == expected_section
-                    )),
-                    "Expected warning for '{}' in array section '{}', got: {:?}",
-                    expected_key,
-                    expected_section,
-                    cfg.warnings
-                );
-            }
-
-            // Verify total count of unknown key warnings
-            let unknown_key_warnings: Vec<_> = cfg
-                .warnings
-                .iter()
-                .filter(|w| {
-                    matches!(w, crate::Warning::UnknownKey { .. })
-                        || matches!(w, crate::Warning::UnknownSectionKey { .. })
-                })
-                .collect();
-
-            // 1 profile key + 9 standalone + 9 nested + 2 array = 21 total
-            assert_eq!(
-                unknown_key_warnings.len(),
-                21,
-                "Expected 21 unknown key warnings (1 profile + 9 standalone + 9 nested + 2 array), got {}: {:?}",
-                unknown_key_warnings.len(),
-                unknown_key_warnings
+            assert_unknown_keys(
+                &cfg.warnings,
+                &["unknown_profile_key"],
+                &[
+                    ("unknown_bind_json_key", "bind_json"),
+                    ("unknown_compilation_key", "compilation_restrictions"),
+                    ("unknown_compiler_profile_key", "additional_compiler_profiles"),
+                    ("unknown_doc_key", "doc"),
+                    ("unknown_fmt_key", "fmt"),
+                    ("unknown_fuzz_key", "fuzz"),
+                    ("unknown_invariant_key", "invariant"),
+                    ("unknown_lint_key", "lint"),
+                    ("unknown_mutation_key", "mutation"),
+                    ("unknown_nested_bind_json_key", "bind_json"),
+                    ("unknown_nested_doc_key", "doc"),
+                    ("unknown_nested_fmt_key", "fmt"),
+                    ("unknown_nested_fuzz_key", "fuzz"),
+                    ("unknown_nested_invariant_key", "invariant"),
+                    ("unknown_nested_lint_key", "lint"),
+                    ("unknown_nested_mutation_key", "mutation"),
+                    ("unknown_nested_symbolic_key", "symbolic"),
+                    ("unknown_nested_vyper_key", "vyper"),
+                    ("unknown_symbolic_key", "symbolic"),
+                    ("unknown_vyper_key", "vyper"),
+                ],
             );
 
             Ok(())
@@ -11295,62 +11153,17 @@ mod tests {
             // Verify base config values are inherited
             assert_eq!(cfg.optimizer_runs, Some(800));
 
-            // Unknown keys from both base and local configs should be detected.
-            // Note: Due to how figment merges configs before validation, the source
-            // will show the local config file for all warnings. This is a known
-            // limitation - proper source attribution for extended configs would
-            // require validating each file before the merge.
-
-            // Verify all expected unknown keys are detected
-            let expected_unknown_keys = ["unknown_base_profile_key", "unknown_local_profile_key"];
-            for expected_key in expected_unknown_keys {
-                assert!(
-                    cfg.warnings.iter().any(|w| matches!(
-                        w,
-                        crate::Warning::UnknownKey { key, .. } if key == expected_key
-                    )),
-                    "Expected warning for '{}', got: {:?}",
-                    expected_key,
-                    cfg.warnings
-                );
-            }
-
-            let expected_section_keys = [
-                ("unknown_base_lint_key", "lint"),
-                ("unknown_base_fmt_key", "fmt"),
-                ("unknown_local_lint_key", "lint"),
-                ("unknown_local_fuzz_key", "fuzz"),
-                ("unknown_local_restriction_key", "compilation_restrictions"),
-            ];
-            for (expected_key, expected_section) in expected_section_keys {
-                assert!(
-                    cfg.warnings.iter().any(|w| matches!(
-                        w,
-                        crate::Warning::UnknownSectionKey { key, section, .. }
-                        if key == expected_key && section == expected_section
-                    )),
-                    "Expected warning for '{}' in section '{}', got: {:?}",
-                    expected_key,
-                    expected_section,
-                    cfg.warnings
-                );
-            }
-
-            // Verify total: 2 profile keys + 5 section keys = 7 warnings
-            let unknown_warnings: Vec<_> = cfg
-                .warnings
-                .iter()
-                .filter(|w| {
-                    matches!(w, crate::Warning::UnknownKey { .. })
-                        || matches!(w, crate::Warning::UnknownSectionKey { .. })
-                })
-                .collect();
-            assert_eq!(
-                unknown_warnings.len(),
-                7,
-                "Expected 7 unknown key warnings, got {}: {:?}",
-                unknown_warnings.len(),
-                unknown_warnings
+            // Figment merges before validation, so both files' warnings name the local source.
+            assert_unknown_keys(
+                &cfg.warnings,
+                &["unknown_base_profile_key", "unknown_local_profile_key"],
+                &[
+                    ("unknown_base_fmt_key", "fmt"),
+                    ("unknown_base_lint_key", "lint"),
+                    ("unknown_local_fuzz_key", "fuzz"),
+                    ("unknown_local_lint_key", "lint"),
+                    ("unknown_local_restriction_key", "compilation_restrictions"),
+                ],
             );
 
             Ok(())

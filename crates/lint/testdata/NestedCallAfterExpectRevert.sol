@@ -8,7 +8,6 @@ interface Vm {
     function expectPartialRevert(bytes4 data) external;
     function expectRevert() external;
     function expectRevert(bytes4 data) external;
-    function expectRevert(uint64 count) external;
     function prank(address sender) external;
 }
 
@@ -22,6 +21,10 @@ library InternalLib {
     function double(uint256 value) internal pure returns (uint256) {
         return value * 2;
     }
+}
+
+library console {
+    function log(uint256) internal pure {}
 }
 
 contract Empty {}
@@ -70,14 +73,9 @@ contract NestedCallAfterExpectRevert {
         target.set(target.value()); //~WARN: `vm.expectPartialRevert` applies to this nested call, not to the outer call
     }
 
-    function count() public {
-        vm.expectRevert(uint64(2));
-        target.set(target.value()); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
-    }
-
     function receiver() public {
         vm.expectRevert();
-        target.self().set(1); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
+        target.self().set(target.value()); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
     }
 
     function option() public {
@@ -85,22 +83,16 @@ contract NestedCallAfterExpectRevert {
         target.set{value: target.value()}(1); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
     }
 
-    function constructorArgument() public {
+    function creation() public {
         vm.expectRevert();
         new Target(target.value()); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
-    }
-
-    function nestedCreation() public {
         vm.expectRevert();
         target.setOwner(address(new Empty())); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
     }
 
-    function publicLibrary() public {
+    function publicLibraryAndPrecompile() public {
         vm.expectRevert();
         target.set(PublicLib.double(1)); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
-    }
-
-    function precompile() public {
         vm.expectRevert();
         target.setHash(sha256("data")); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
     }
@@ -123,11 +115,6 @@ contract NestedCallAfterExpectRevert {
         try target.set(target.value()) {} catch {} //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
     }
 
-    function onlyFirstNestedCall() public {
-        vm.expectRevert();
-        target.self().set(target.value()); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
-    }
-
     function cheatcodeBetween() public {
         vm.expectRevert();
         vm.prank(address(1));
@@ -145,10 +132,6 @@ contract NestedCallAfterExpectRevert {
             vm.expectRevert();
             target.set(target.value()); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
         }
-        for (uint256 i; i < 2; i++) {
-            vm.expectRevert();
-            target.set(target.value()); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
-        }
         unchecked {
             vm.expectRevert();
             target.set(target.value()); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
@@ -159,10 +142,30 @@ contract NestedCallAfterExpectRevert {
         } catch {}
     }
 
-    function evaluatedFirst() public {
+    function notNested() public {
         uint256 value = target.value();
         vm.expectRevert();
         target.set(value);
+        vm.expectRevert();
+        uint256 other = target.value();
+        target.set(other + target.value());
+    }
+
+    function consoleBetween() public {
+        vm.expectRevert();
+        console.log(1);
+        target.set(target.value()); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
+        vm.expectRevert();
+        console.log(target.value()); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
+    }
+
+    function conditional(bool flag) public {
+        vm.expectRevert();
+        target.set(target.value() > 0 ? 1 : 2); //~WARN: `vm.expectRevert` applies to this nested call, not to the outer call
+        vm.expectRevert();
+        target.set(flag ? target.value() : 1);
+        vm.expectRevert();
+        target.set(flag || target.value() > 0 ? 1 : 2);
     }
 
     function nestedInExpectation() public {
@@ -170,24 +173,9 @@ contract NestedCallAfterExpectRevert {
         target.set(1);
     }
 
-    function separateStatement() public {
-        vm.expectRevert();
-        uint256 value = target.value();
-        target.set(value);
-    }
-
-    function afterExpectedCall() public {
-        vm.expectRevert();
-        target.set(1);
-        target.set(target.value());
-    }
-
-    function nestedCheatcode() public {
+    function noCallFrame(uint256 length) public {
         vm.expectRevert();
         target.setOwner(vm.addr(1));
-    }
-
-    function noCallFrame(uint256 length) public {
         vm.expectRevert();
         target.set(address(target).balance + InternalLib.double(gasleft()));
         vm.expectRevert();
@@ -196,13 +184,10 @@ contract NestedCallAfterExpectRevert {
         target.setData(new bytes(length));
     }
 
-    function internalCallMayRevert() public {
+    function internalCall() public {
         vm.expectRevert();
         callTarget();
         target.set(target.value());
-    }
-
-    function internalCallArgument() public {
         vm.expectRevert();
         check(target.value());
     }

@@ -11,8 +11,8 @@ use crate::{
         backend::{
             cheats::{CheatsManager, NextBlockOverrides},
             db::{
-                AccountState, BLOCKHASH_HISTORY, BlockChanges, BlockchainDb, CacheDB, DatabaseRef,
-                Db, DbAccount, EvmDb, ForkReplayedBlock, MaybeFullDatabase,
+                AccountState, BLOCKHASH_HISTORY, BlockChanges, BlockchainDb, Cache, CacheDB,
+                DatabaseRef, Db, DbAccount, EvmDb, ForkReplayedBlock, MaybeFullDatabase,
                 RevertStateSnapshotAction, SerializableState, StateDb, apply_block_overrides,
                 apply_state_overrides,
             },
@@ -137,7 +137,8 @@ use chrono::Datelike;
 use evm2::{
     AccountInfo, PrecompileError, Version,
     ethereum::{
-        access_list_counts, intrinsic_and_floor_gas, validate_floor_gas, validate_intrinsic_gas,
+        access_list_counts, eip7702::eip7702_authorization_gas, intrinsic_and_floor_gas,
+        validate_floor_gas, validate_intrinsic_gas,
     },
     evm::{
         BalContext, BlockAccessIndex, BlockStateAccumulator, DynDatabase, PendingState,
@@ -598,6 +599,19 @@ struct ExecutedBlock {
     output: Vec<TxOutput>,
 }
 
+/// State of a reorg block after the transactions [`Backend::with_reorg_block_state`] has run, so
+/// each of them executes once however many requests are estimated on top of them.
+#[derive(Default)]
+pub(crate) struct ReorgBlockState {
+    /// Environment, number, and parent hash of the block, derived on the first call.
+    env: Option<(EvmEnv, u64, B256)>,
+    cache: Cache,
+    /// Number of the block's transactions already executed into `cache`.
+    executed: usize,
+    txs: Vec<MaybeImpersonatedTransaction<FoundryTxEnvelope>>,
+    tx_info: Vec<TransactionInfo>,
+}
+
 /// Deposit fields of an OP-stack call request.
 #[cfg(any(feature = "base", feature = "optimism"))]
 type DepositParts = foundry_primitives::DepositTransactionParts;
@@ -778,6 +792,18 @@ pub(crate) fn halt_reason(stop: InstrStop) -> String {
         stop => return format!("{stop:?}"),
     }
     .to_string()
+}
+
+/// Derives the `prevrandao` of block `block_number` on top of `parent_hash`.
+///
+/// On a reorg the hash of the replaced block is folded in, so the replacement differs from it.
+fn derive_prevrandao(parent_hash: B256, block_number: u64, replaced_block: Option<B256>) -> B256 {
+    let mut input = [0u8; 40];
+    input[..32].copy_from_slice(parent_hash.as_slice());
+    input[32..].copy_from_slice(&block_number.to_le_bytes());
+    let derived = keccak256(input);
+    replaced_block
+        .map_or(derived, |replaced| keccak256([derived.as_slice(), replaced.as_slice()].concat()))
 }
 
 /// Applies a transaction's detached state changes to `db`.
@@ -5365,6 +5391,14 @@ impl<N: Network> Backend<N> {
         fund_fee_tokens: bool,
     ) -> Result<(), DatabaseError> {
         let user = StagedForkDbUser { db: Some(db), cache_lease };
+        #[cfg(feature = "base")]
+        let denim =
+            matches!(hardfork, FoundryHardfork::Base(upgrade) if upgrade >= BaseUpgrade::Denim);
+        // The Denim checks below read Base system state one key at a time, so it is fetched
+        // alongside the genesis accounts.
+        #[cfg(feature = "base")]
+        let mut base_reads =
+            if denim { base::prefetch_fork_system_state(&user) } else { JoinSet::new() };
         let is_tempo = self.is_tempo();
         let tempo_hardfork = TempoHardfork::from(hardfork);
         let mut genesis_accounts = JoinSet::new();
@@ -5405,6 +5439,8 @@ impl<N: Network> Backend<N> {
                 }
             }
         }
+        #[cfg(feature = "base")]
+        while base_reads.join_next().await.is_some() {}
         let mut db_guard = user.db().write().await;
         for (address, mut info) in account_infos {
             info.balance = self.genesis.balance;
@@ -5425,7 +5461,7 @@ impl<N: Network> Backend<N> {
         // Denim blocks mined locally still send the BaseTime deposit. Existing deployments and
         // their admin are preserved.
         #[cfg(feature = "base")]
-        if matches!(hardfork, FoundryHardfork::Base(upgrade) if upgrade >= BaseUpgrade::Denim) {
+        if denim {
             base::ensure_base_time_predeploy(&mut **db_guard, false)?;
             self.ensure_fork_accepts_system_transactions(
                 &**db_guard,
@@ -5960,7 +5996,6 @@ impl<N: Network> Backend<N> {
         let (
             local_gas_limit,
             local_base_fee,
-            local_base_fee_is_explicit,
             local_gas_price,
             local_blob_params,
             local_blob_excess_gas_and_price,
@@ -5970,11 +6005,6 @@ impl<N: Network> Backend<N> {
             (
                 staged_config.gas_limit(),
                 staged_config.get_base_fee(),
-                staged_config.base_fee.is_some()
-                    || staged_config
-                        .genesis
-                        .as_ref()
-                        .is_some_and(|genesis| genesis.base_fee_per_gas.is_some()),
                 staged_config.get_gas_price(),
                 staged_config.get_blob_params(),
                 staged_config.get_blob_excess_gas_and_price(),
@@ -6000,15 +6030,9 @@ impl<N: Network> Backend<N> {
         staged_fees.set_blob_params(local_blob_params);
         staged_fees.set_blob_excess_gas_and_price(local_blob_excess_gas_and_price);
 
-        // Explicit local configuration always wins, while Tempo configuration uses the
-        // hardfork's own seed. An implicit in-memory Ethereum chain otherwise keeps its live base
-        // fee in the reset genesis; returning from a fork restores the local default instead of
-        // leaking remote fee state. Compute this up front so the env, storage, and fee manager all
-        // agree.
-        let preserve_live_base_fee =
-            !reset_from_fork && !local_base_fee_is_explicit && local_tempo_hardfork.is_none();
-        let genesis_base_fee =
-            if preserve_live_base_fee { staged_fees.base_fee() } else { local_base_fee };
+        // The reset genesis uses the configured base fee, as a fresh start does, so the env,
+        // storage, and fee manager all agree.
+        let genesis_base_fee = local_base_fee;
 
         let mut staged_cfg = CfgEnv::default();
         staged_config.set_cfg_spec(&mut staged_cfg, local_hardfork);
@@ -6038,9 +6062,8 @@ impl<N: Network> Backend<N> {
         let staged_storage =
             BlockchainStorage::new(foundry_header(staged_fees.tempo_hardfork(), header));
 
-        // Seed the next block's fee state. Tempo always advances through its hardfork rule, an
-        // implicit in-memory Ethereum reset restores Anvil's default, and explicit or
-        // fork-to-memory Ethereum resets retain the local configured value.
+        // Seed the next block's fee state. Tempo always advances through its hardfork rule, while
+        // Ethereum resets retain the local configured value.
         staged_fees.set_base_fee(genesis_base_fee);
         if staged_fees.is_eip1559() {
             let next_base_fee = if staged_fees.tempo_hardfork().is_some() {
@@ -6049,8 +6072,6 @@ impl<N: Network> Backend<N> {
                     staged_env.block_env.gas_limit,
                     genesis_base_fee,
                 )
-            } else if preserve_live_base_fee {
-                crate::eth::fees::INITIAL_BASE_FEE
             } else {
                 genesis_base_fee
             };
@@ -7122,21 +7143,17 @@ where
             evm_env.block_env.basefee = current_base_fee;
             evm_env.block_env.blob_excess_gas_and_price = current_excess_blob_gas_and_price;
 
-            let mut input = [0u8; 40];
-            input[..32].copy_from_slice(best_hash.as_slice());
-            input[32..].copy_from_slice(&block_number.to_le_bytes());
             // Use the values set via `anvil_setNextBlockPrevRandao` and
             // `anvil_setNextBlockParentBeaconBlockRoot` for this block if provided, otherwise
-            // derive `prevrandao` from the parent hash and block number and use the zero root.
-            // On a reorg the replaced block's hash is folded in, so the replacement differs.
+            // derive `prevrandao` and use the zero root.
             // The overrides are consumed once the block is committed so they only apply to it.
             let next_block = self.cheats.next_block_overrides();
-            evm_env.block_env.prevrandao = Some(next_block.prevrandao.value.unwrap_or_else(|| {
-                let derived = keccak256(input);
-                replaced_block.map_or(derived, |replaced| {
-                    keccak256([derived.as_slice(), replaced.as_slice()].concat())
-                })
-            }));
+            evm_env.block_env.prevrandao = Some(
+                next_block
+                    .prevrandao
+                    .value
+                    .unwrap_or_else(|| derive_prevrandao(best_hash, block_number, replaced_block)),
+            );
             let parent_beacon_block_root =
                 Some(next_block.parent_beacon_block_root.value.unwrap_or_default());
 
@@ -7525,6 +7542,10 @@ where
                 invalid,
                 not_yet_valid,
                 account_nonces,
+                timestamp: header.timestamp,
+                base_fee: header.base_fee_per_gas.unwrap_or_default(),
+                blob_base_fee: current_excess_blob_gas_and_price
+                    .map_or(0, |blob| blob.blob_gasprice),
             };
 
             (outcome, header, block_hash)
@@ -7535,35 +7556,149 @@ where
         Ok(outcome)
     }
 
-    /// Mines replacement blocks after the caller has rewound the chain for a reorg.
+    /// Mines a replacement block after the caller has rewound the chain for a reorg.
     ///
-    /// `replaced_blocks` holds the hashes of the removed blocks, lowest height first. Each
-    /// replacement block derives its `prevrandao` from the block it replaces, so the new chain
-    /// always differs from the old one.
+    /// `replaced_block` is the hash of the removed block at this height. The replacement block
+    /// derives its `prevrandao` from it, so the new chain always differs from the old one.
     ///
-    /// The caller must hold the mining lock across ancestor selection, rollback, and this method.
-    pub async fn reorg(
+    /// The caller must hold the mining lock across ancestor selection, rollback, and every
+    /// replacement block.
+    pub async fn mine_reorg_block(
         &self,
-        depth: u64,
-        tx_pairs: HashMap<u64, Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>>,
-        replaced_blocks: &[B256],
+        transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
+        replaced_block: B256,
         _mining_guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), BlockchainError> {
-        // Create the new reorged chain, filling the blocks with transactions if supplied
-        for i in 0..depth {
-            let to_be_mined = tx_pairs.get(&i).cloned().unwrap_or_else(Vec::new);
-            let replaced_block = replaced_blocks.get(i as usize).copied();
-            let outcome =
-                self.do_mine_block_locked(to_be_mined, false, false, replaced_block).await?;
-            node_info!(
-                "    Mined reorg block number {}. With {} valid txs and with invalid {} txs",
-                outcome.block_number,
-                outcome.included.len(),
-                outcome.invalid.len()
-            );
-        }
-
+        let outcome =
+            self.do_mine_block_locked(transactions, false, false, Some(replaced_block)).await?;
+        node_info!(
+            "    Mined reorg block number {}. With {} valid txs and with invalid {} txs",
+            outcome.block_number,
+            outcome.included.len(),
+            outcome.invalid.len()
+        );
         Ok(())
+    }
+
+    /// Runs `f` on the state of the reorg block that replaces `replaced_block`, after
+    /// `transactions`, the block's transactions so far.
+    ///
+    /// Only the transactions `state` has not executed yet run, on the block's environment and
+    /// `prevrandao`. Each call starts a new block gas budget, so a prefix that fills the block
+    /// still runs in full.
+    pub(crate) async fn with_reorg_block_state<T>(
+        &self,
+        state: &mut ReorgBlockState,
+        transactions: &[Arc<PoolTransaction<FoundryTxEnvelope>>],
+        replaced_block: B256,
+        f: impl FnOnce(
+            &dyn DatabaseRef,
+            BlockEnv,
+            Option<MonadReplayContext>,
+        ) -> Result<T, BlockchainError>,
+    ) -> Result<T, BlockchainError> {
+        let db = self.db.read().await;
+        // A Monad executor tracks the senders of the whole block, so run the prefix in one go.
+        #[cfg(feature = "monad")]
+        if self.is_monad() {
+            *state = ReorgBlockState::default();
+        }
+        let mut cache_db = CacheDB { cache: std::mem::take(&mut state.cache), db: &**db };
+        let advanced = (|| {
+            #[cfg(feature = "base")]
+            let first = state.env.is_none();
+            let (evm_env, block_number, parent_hash) = match state.env.take() {
+                Some(env) => env,
+                None => {
+                    let (block_number, parent_hash) = self.next_block_number_and_parent()?;
+                    let mut evm_env = self.next_evm_env(&**db)?;
+                    evm_env.block_env.prevrandao =
+                        Some(self.cheats.next_block_overrides().prevrandao.value.unwrap_or_else(
+                            || derive_prevrandao(parent_hash, block_number, Some(replaced_block)),
+                        ));
+                    (evm_env, block_number, parent_hash)
+                }
+            };
+
+            let new_transactions = &transactions[state.executed..];
+            #[cfg(feature = "base")]
+            let (new_transactions, system_transaction_count) = {
+                let mut system_transactions = if first {
+                    self.base_system_transactions(
+                        &**db,
+                        block_number,
+                        evm_env.block_env.timestamp.saturating_to(),
+                        parent_hash,
+                    )?
+                } else {
+                    Vec::new()
+                };
+                let count = system_transactions.len();
+                system_transactions.extend_from_slice(new_transactions);
+                (system_transactions, count)
+            };
+            let inspector_tx_config = InspectorTxConfig {
+                print_traces: false,
+                print_logs: false,
+                ..self.inspector_tx_config()
+            };
+            #[cfg_attr(not(feature = "base"), allow(unused_mut))]
+            let ExecutedBlock { pool: mut executed, state: changes, .. } = self
+                .execute_with_block_executor(
+                    &cache_db,
+                    &evm_env,
+                    parent_hash,
+                    self.hardfork(),
+                    Some(
+                        self.cheats
+                            .next_block_overrides()
+                            .parent_beacon_block_root
+                            .value
+                            .unwrap_or_default(),
+                    ),
+                    BlockExecutionKind::TransactionPrefix,
+                    &new_transactions,
+                    &self.pool_tx_gas_config(&evm_env),
+                    &inspector_tx_config,
+                    &|pool_tx, account| {
+                        self.validate_pool_transaction_for(
+                            &pool_tx.pending_transaction,
+                            account,
+                            &evm_env,
+                        )
+                    },
+                )?;
+            #[cfg(feature = "base")]
+            base::validate_system_transactions(
+                &new_transactions[..system_transaction_count],
+                &mut executed,
+            )
+            .map_err(BlockchainError::redact_fork_request)?;
+            cache_db.commit(&changes);
+            state.executed = transactions.len();
+            state.txs.extend(executed.txs);
+            state.tx_info.extend(executed.tx_info);
+            let context = self.active_monad_context_before_mined_transaction(
+                parent_hash,
+                &state.txs,
+                &state.tx_info,
+                state.txs.len(),
+            )?;
+            let block_env = evm_env.block_env.clone();
+            state.env = Some((evm_env, block_number, parent_hash));
+            Ok((context, block_env))
+        })();
+        let (context, block_env) = match advanced {
+            Ok(advanced) => advanced,
+            Err(err) => {
+                // The next call runs the whole prefix again.
+                *state = ReorgBlockState::default();
+                return Err(err);
+            }
+        };
+        let result = f(&cache_db, block_env, context);
+        state.cache = cache_db.cache;
+        result
     }
 
     /// Creates the pending block
@@ -11916,20 +12051,21 @@ where
                 return Err(InvalidTransactionError::GasTooLow);
             }
 
-            // Execution rejects a transaction whose gas limit does not cover its calldata
-            // intrinsic gas or EIP-7623 floor, so reject it here instead of dropping it after
-            // admission. Tempo and Monad, and deposit and EIP-8130 transactions, follow their own
-            // gas rules.
+            // Execution rejects a transaction whose gas limit does not cover its intrinsic gas,
+            // including its EIP-7702 authorizations, or its EIP-7623 floor, so reject it here
+            // instead of dropping it after admission. Tempo and Monad, and deposit and EIP-8130
+            // transactions, follow their own gas rules.
             if !self.is_tempo()
                 && !self.is_monad()
                 && !is_deposit_tx
                 && !is_eip8130_tx
                 && !is_tempo_tx
             {
+                let version = Version::new(evm_env.cfg_env.spec);
                 let (accounts, storage_keys) =
                     tx.access_list().map(access_list_counts).unwrap_or_default();
                 let (intrinsic_gas, floor_gas) = intrinsic_and_floor_gas(
-                    &Version::new(evm_env.cfg_env.spec),
+                    &version,
                     *pending.sender(),
                     tx.kind(),
                     tx.input(),
@@ -11937,6 +12073,11 @@ where
                     storage_keys,
                     tx.value(),
                 );
+                let intrinsic_gas = intrinsic_gas
+                    + eip7702_authorization_gas(
+                        &version,
+                        tx.authorization_list().map_or(0, <[_]>::len),
+                    );
                 validate_intrinsic_gas(tx.gas_limit(), intrinsic_gas, 0)
                     .and_then(|()| validate_floor_gas(tx.gas_limit(), floor_gas))
                     .map_err(|err| {

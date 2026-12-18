@@ -550,7 +550,8 @@ fn apply_bin(op: ast::BinOpKind, a: Num, b: Num) -> Option<Num> {
             BitAnd => x & y,
             BitOr => x | y,
             BitXor => x ^ y,
-            Shl => shift_amount(y).map_or(U256::ZERO, |s| x.wrapping_shl(s)),
+            // Shifts of 256 or more bits return zero, as in the EVM.
+            Shl => x << y,
             _ => unreachable!(),
         };
         return Some(Num::int(raw, signed, width));
@@ -610,7 +611,7 @@ fn apply_bin(op: ast::BinOpKind, a: Num, b: Num) -> Option<Num> {
             checked_arith(Some(r), r, width)?
         }
         // Unsigned `>>` is a logical shift.
-        Shr => shift_amount(y).map_or(U256::ZERO, |s| x.wrapping_shr(s)),
+        Shr => x >> y,
         // Comparisons and logical operators are not folded into values.
         _ => return None,
     };
@@ -687,11 +688,6 @@ fn type_min_max(ty: ast::ElementaryType, member: &str) -> Option<Num> {
         }
         _ => None,
     }
-}
-
-/// Returns the shift amount as a `usize`, or `None` if it is `>= 256` (which shifts out all bits).
-fn shift_amount(y: U256) -> Option<usize> {
-    (y < U256::from(256u64)).then(|| y.as_limbs()[0] as usize)
 }
 
 /// Reinterprets a folded value for an elementary type cast used inside a larger expression,

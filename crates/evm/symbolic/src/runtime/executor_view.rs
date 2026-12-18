@@ -1,34 +1,36 @@
 use super::*;
-use evm2::evm::{AccountInfo, DbResult};
+use evm2::evm::AccountInfo;
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
     core::backend::Backend,
     fuzz::strategies::LiteralsDictionary,
-    inspectors::cheatcodes::{CheatcodesCore, Prank, RecordAccess},
+    inspectors::cheatcodes::{CheatcodesCore, Prank, RecordAccess, StorageHook},
 };
 
 /// Reads of a backend's accepted state, independent of its network.
+///
+/// Backend failures surface as [`SymbolicError::Backend`].
 pub(crate) trait AcceptedState {
     /// Returns an account, with its code.
-    fn basic(&self, address: Address) -> DbResult<Option<AccountInfo>>;
+    fn basic(&self, address: Address) -> Result<Option<AccountInfo>, SymbolicError>;
 
     /// Returns a storage slot.
-    fn storage(&self, address: Address, slot: U256) -> DbResult<U256>;
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, SymbolicError>;
 
     /// Returns the cached storage slots of an account, with their values, in slot order.
     fn storage_slots(&self, address: Address) -> Vec<(U256, U256)>;
 
     /// Returns a block hash.
-    fn block_hash(&self, number: U256) -> DbResult<B256>;
+    fn block_hash(&self, number: U256) -> Result<B256, SymbolicError>;
 }
 
 impl<FEN: FoundryEvmNetwork> AcceptedState for Backend<FEN> {
-    fn basic(&self, address: Address) -> DbResult<Option<AccountInfo>> {
-        Self::basic(self, address)
+    fn basic(&self, address: Address) -> Result<Option<AccountInfo>, SymbolicError> {
+        Self::basic(self, address).map_err(backend_error)
     }
 
-    fn storage(&self, address: Address, slot: U256) -> DbResult<U256> {
-        Self::storage(self, address, slot)
+    fn storage(&self, address: Address, slot: U256) -> Result<U256, SymbolicError> {
+        Self::storage(self, address, slot).map_err(backend_error)
     }
 
     fn storage_slots(&self, address: Address) -> Vec<(U256, U256)> {
@@ -46,9 +48,13 @@ impl<FEN: FoundryEvmNetwork> AcceptedState for Backend<FEN> {
         slots
     }
 
-    fn block_hash(&self, number: U256) -> DbResult<B256> {
-        Self::block_hash(self, number)
+    fn block_hash(&self, number: U256) -> Result<B256, SymbolicError> {
+        Self::block_hash(self, number).map_err(backend_error)
     }
+}
+
+fn backend_error(err: impl std::fmt::Display) -> SymbolicError {
+    SymbolicError::Backend(err.to_string())
 }
 
 /// Network-independent, read-only view of a concrete Foundry executor.
@@ -91,12 +97,14 @@ pub struct ExecutorView<'a> {
     pub(crate) arbitrary_storage_explicit_slots: Vec<(Address, U256)>,
     /// Slots of arbitrary storage that hold a value `setUp` drew.
     pub(crate) arbitrary_storage_cached_slots: Vec<(Address, U256)>,
-    pub(crate) storage_load_hooks: Vec<(Address, SymbolicStorageHook)>,
-    pub(crate) storage_store_hooks: Vec<(Address, SymbolicStorageHook)>,
-    pub(crate) mapping_storage_store_hooks: Vec<((Address, U256), SymbolicStorageHook)>,
+    pub(crate) storage_load_hooks: Vec<(Address, StorageHook)>,
+    pub(crate) storage_store_hooks: Vec<(Address, StorageHook)>,
+    pub(crate) mapping_storage_store_hooks: Vec<((Address, U256), StorageHook)>,
     /// Cheatcode state that `setUp` left behind, which Forge keeps for the test.
     pub(crate) cheatcodes: Option<&'a CheatcodesCore>,
     pub(crate) pranks: Vec<Prank>,
+    /// Whether `setUp` left a broadcast active.
+    pub(crate) broadcasting: bool,
     pub(crate) accesses: Option<&'a RecordAccess>,
     pub(crate) recording_accesses: bool,
     /// Project artifacts, used to find the storage layouts of deployed contracts.
@@ -212,44 +220,19 @@ impl<'a> ExecutorView<'a> {
             storage_load_hooks: cheats
                 .into_iter()
                 .flat_map(|cheats| cheats.storage_load_hooks())
-                .map(|(target, hook)| {
-                    (
-                        target,
-                        SymbolicStorageHook {
-                            callback_target: hook.callback_target,
-                            callback_selector: hook.callback_selector,
-                        },
-                    )
-                })
                 .collect(),
             storage_store_hooks: cheats
                 .into_iter()
                 .flat_map(|cheats| cheats.storage_store_hooks())
-                .map(|(target, hook)| {
-                    (
-                        target,
-                        SymbolicStorageHook {
-                            callback_target: hook.callback_target,
-                            callback_selector: hook.callback_selector,
-                        },
-                    )
-                })
                 .collect(),
             mapping_storage_store_hooks: cheats
                 .into_iter()
                 .flat_map(|cheats| cheats.mapping_storage_store_hooks())
-                .map(|(target, root, hook)| {
-                    (
-                        (target, root.into()),
-                        SymbolicStorageHook {
-                            callback_target: hook.callback_target,
-                            callback_selector: hook.callback_selector,
-                        },
-                    )
-                })
+                .map(|(target, root, hook)| ((target, root.into()), hook))
                 .collect(),
             cheatcodes: cheats.map(|cheats| &cheats.core),
             pranks: cheats.into_iter().flat_map(|cheats| cheats.pranks.values().copied()).collect(),
+            broadcasting: cheats.is_some_and(|cheats| cheats.broadcast.is_some()),
             accesses: cheats.map(|cheats| &cheats.accesses),
             recording_accesses: cheats.is_some_and(|cheats| cheats.recording_accesses),
             known_contracts: None,

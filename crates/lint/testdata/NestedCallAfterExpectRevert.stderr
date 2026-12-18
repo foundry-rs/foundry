@@ -17,15 +17,7 @@ LL │         target.set(target.value());
 warning[nested-call-after-expect-revert]: `vm.expectRevert` applies to this nested call, not to the outer call
    ╭▸ ROOT/testdata/NestedCallAfterExpectRevert.sol:LL:CC
    │
-LL │         target.set(target.value());
-   │                    ━━━━━━━━━━━━━━
-   │
-   ╰ help: https://getfoundry.sh/forge/linting/nested-call-after-expect-revert
-
-warning[nested-call-after-expect-revert]: `vm.expectRevert` applies to this nested call, not to the outer call
-   ╭▸ ROOT/testdata/NestedCallAfterExpectRevert.sol:LL:CC
-   │
-LL │         target.self().set(1);
+LL │         target.self().set(target.value());
    │         ━━━━━━━━━━━━━
    │
    ╰ help: https://getfoundry.sh/forge/linting/nested-call-after-expect-revert
@@ -105,14 +97,6 @@ LL │         try target.set(target.value()) {} catch {}
 warning[nested-call-after-expect-revert]: `vm.expectRevert` applies to this nested call, not to the outer call
    ╭▸ ROOT/testdata/NestedCallAfterExpectRevert.sol:LL:CC
    │
-LL │         target.self().set(target.value());
-   │         ━━━━━━━━━━━━━
-   │
-   ╰ help: https://getfoundry.sh/forge/linting/nested-call-after-expect-revert
-
-warning[nested-call-after-expect-revert]: `vm.expectRevert` applies to this nested call, not to the outer call
-   ╭▸ ROOT/testdata/NestedCallAfterExpectRevert.sol:LL:CC
-   │
 LL │         target.set(target.value());
    │                    ━━━━━━━━━━━━━━
    │
@@ -153,8 +137,24 @@ LL │             target.set(target.value());
 warning[nested-call-after-expect-revert]: `vm.expectRevert` applies to this nested call, not to the outer call
    ╭▸ ROOT/testdata/NestedCallAfterExpectRevert.sol:LL:CC
    │
-LL │             target.set(target.value());
-   │                        ━━━━━━━━━━━━━━
+LL │         target.set(target.value());
+   │                    ━━━━━━━━━━━━━━
+   │
+   ╰ help: https://getfoundry.sh/forge/linting/nested-call-after-expect-revert
+
+warning[nested-call-after-expect-revert]: `vm.expectRevert` applies to this nested call, not to the outer call
+   ╭▸ ROOT/testdata/NestedCallAfterExpectRevert.sol:LL:CC
+   │
+LL │         console.log(target.value());
+   │                     ━━━━━━━━━━━━━━
+   │
+   ╰ help: https://getfoundry.sh/forge/linting/nested-call-after-expect-revert
+
+warning[nested-call-after-expect-revert]: `vm.expectRevert` applies to this nested call, not to the outer call
+   ╭▸ ROOT/testdata/NestedCallAfterExpectRevert.sol:LL:CC
+   │
+LL │         target.set(target.value() > 0 ? 1 : 2);
+   │                    ━━━━━━━━━━━━━━
    │
    ╰ help: https://getfoundry.sh/forge/linting/nested-call-after-expect-revert
 

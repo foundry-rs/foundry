@@ -1,5 +1,6 @@
 use super::*;
 use evm2::{constants::STACK_LIMIT, interpreter::opcode::OpCode};
+use foundry_evm::inspectors::cheatcodes::StorageHook;
 
 enum MappingStorageProvenance {
     None,
@@ -186,7 +187,7 @@ impl SymbolicExecutor {
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         used_paths: usize,
-        hook: SymbolicStorageHook,
+        hook: StorageHook,
         calldata: SymCalldata,
     ) -> Result<StepOutcome, SymbolicError> {
         let code = state.world.extcode(&mut self.cx, executor, hook.callback_target)?;
@@ -243,15 +244,11 @@ impl SymbolicExecutor {
             parents.push_back(parent);
         }
 
-        let Some(first) = self.pop_next_path(&mut parents) else {
-            return Ok(StepOutcome::AssumeRejected);
-        };
-        *state = first;
-        worklist.extend(parents);
-        Ok(if std::mem::take(&mut state.pending_storage_hook_revert) {
-            StepOutcome::Revert
-        } else {
-            StepOutcome::Continue
+        Ok(match self.resume_parent_paths(state, worklist, parents) {
+            StepOutcome::Continue if std::mem::take(&mut state.pending_storage_hook_revert) => {
+                StepOutcome::Revert
+            }
+            outcome => outcome,
         })
     }
 
@@ -1717,18 +1714,20 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Halt);
         }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
-        // or a `vm.skip` that reaches the top frame discards the run, and a test whose runs all
-        // skip is skipped. Invariant predicates still treat it as a revert. In the test frame, only
-        // the exact revert data of a `vm.skip` skips, and other revert data that starts like it is
-        // an ordinary revert.
+        // that reaches the top frame discards the run. A `vm.skip` skips only a test, and a test
+        // whose runs all skip is skipped; Forge's invariant campaign commits a handler's skip as a
+        // revert. Invariant predicates still treat both as a revert. In the test frame, only the
+        // exact revert data of a `vm.skip` skips, and other revert data that starts like it is an
+        // ordinary revert.
         if !state.invariant_predicate
             && let Ok(data) = data.as_deref()
-            && (data == MAGIC_ASSUME || data.starts_with(MAGIC_SKIP))
         {
-            if data == MAGIC_ASSUME || state.root_calldata.is_none() {
+            if data == MAGIC_ASSUME {
                 return Ok(StepOutcome::AssumeRejected);
             }
-            if state.skip_payloads.iter().any(|payload| payload == data) {
+            if state.root_calldata.is_some()
+                && state.skip_payloads.iter().any(|payload| payload == data)
+            {
                 return Ok(StepOutcome::Skipped);
             }
         }

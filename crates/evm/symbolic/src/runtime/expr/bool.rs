@@ -181,15 +181,14 @@ impl SymBoolExpr {
                         && matches!(*left_algorithm, "sha256" | "ripemd160")
                         && left_bytes.len() == right_bytes.len() =>
                     {
-                        // `hash(a) == hash(b) => bytes(a) == bytes(b)` for collision-resistant
-                        // hashes. Other precompile outputs, such as modexp, BLAKE2f with zero
-                        // rounds, and ecrecover, collide, so they compare as words.
-                        let conditions = left_bytes
-                            .iter()
-                            .cloned()
-                            .zip(right_bytes.iter().cloned())
-                            .map(|(left, right)| Self::eq(cx, left, right))
-                            .collect();
+                        // `hash(a) == hash(b) => len(a) == len(b) && bytes(a) == bytes(b)` for
+                        // collision-resistant hashes, whose first entry is the input length. Other
+                        // precompile outputs, such as modexp, BLAKE2f with zero rounds, and
+                        // ecrecover, collide, so they compare as words. The bytes compare as words
+                        // so a nested sha256 or Keccak hash reaches its rewrite again.
+                        let mut conditions =
+                            vec![Self::eq(cx, left_bytes[0].clone(), right_bytes[0].clone())];
+                        conditions.extend(Self::bytes_eq(cx, &left_bytes[1..], &right_bytes[1..]));
                         Self::and(cx, conditions)
                     }
                     _ => {
