@@ -106,12 +106,12 @@ impl EnsureAccessKeyConfig {
 }
 
 /// Open `url` via the OS default browser handler. On platforms without a known
-/// opener, this is a no-op (the URL is still printed by [`ensure_access_key`]).
+/// opener, this is a no-op (the URL is still printed by [`show_device_code`]).
 fn open_browser(_url: &str) {
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(_url).spawn();
     #[cfg(target_os = "windows")]
-    let _ = Command::new("cmd").args(["/c", "start", "", _url]).spawn();
+    let _ = Command::new("rundll32").args(["url.dll,FileProtocolHandler", _url]).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let _ = Command::new("xdg-open").arg(_url).spawn();
 }
