@@ -2170,14 +2170,9 @@ impl SymbolicExecutor {
                     .read_bytes(&mut self.cx, 0, delegation_prefix.len())
                     .prefix_condition(&mut self.cx, &delegation_prefix);
                 if let Some(delegation) = delegation {
-                    let valid = if code.len() == EIP7702_BYTECODE_LEN {
-                        let delegation = SymBytes::concrete(&mut self.cx, vec![0xef, 0x01, 0x00]);
-                        code.read_bytes(&mut self.cx, 0, delegation.len())
-                            .prefix_condition(&mut self.cx, &delegation)
-                            .unwrap_or_else(|| SymBoolExpr::constant(&mut self.cx, false))
-                    } else {
-                        SymBoolExpr::constant(&mut self.cx, false)
-                    };
+                    let valid = code
+                        .eip7702_designator_condition(&mut self.cx)
+                        .unwrap_or_else(|| SymBoolExpr::constant(&mut self.cx, false));
                     let invalid = valid.not(&mut self.cx);
                     let malformed = SymBoolExpr::and(&mut self.cx, vec![delegation, invalid]);
                     let (_, malformed_sat) = self.constraints_with_condition(state, malformed)?;
@@ -2265,13 +2260,7 @@ impl SymbolicExecutor {
                     read_abi_address_or_symbolic_slot_arg(&mut self.cx, state, args_offset, 0)?;
                 let code = state.world.extcode(&mut self.cx, executor, target)?;
                 // Like the concrete cheatcode, EIP-7702 delegated EOAs reset to 0.
-                let delegated = if !code.is_legacy() && code.len() == EIP7702_BYTECODE_LEN {
-                    let prefix = SymBytes::concrete(&mut self.cx, vec![0xef, 0x01, 0x00]);
-                    code.read_bytes(&mut self.cx, 0, prefix.len())
-                        .prefix_condition(&mut self.cx, &prefix)
-                } else {
-                    None
-                };
+                let delegated = code.eip7702_designator_condition(&mut self.cx);
                 let is_eoa = if let Some(delegated) = delegated {
                     let (_, delegated_sat) =
                         self.constraints_with_condition(state, delegated.clone())?;
