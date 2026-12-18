@@ -62,7 +62,7 @@ impl NatSpec {
 
             let used_solc = if !used_solar
                 && let Some(ast) = &artifact.ast
-                && let Some(node) = solc.contract_root_node(&ast.nodes, &contract)
+                && let Some(node) = solc.contract_root_node(&ast.nodes, contract_name)
             {
                 solc.parse(&mut natspecs, &contract, node, true);
                 true
@@ -422,20 +422,12 @@ impl SolcParser {
         Self { _private: () }
     }
 
-    /// Given a list of nodes, find a "ContractDefinition" node that matches
-    /// the provided contract_id.
-    fn contract_root_node<'a>(&self, nodes: &'a [Node], contract_id: &str) -> Option<&'a Node> {
-        for n in nodes {
-            if n.node_type == NodeType::ContractDefinition {
-                let contract_data = &n.other;
-                if let Value::String(contract_name) = contract_data.get("name")?
-                    && contract_id.ends_with(contract_name)
-                {
-                    return Some(n);
-                }
-            }
-        }
-        None
+    /// Finds the contract definition with the requested name.
+    fn contract_root_node<'a>(&self, nodes: &'a [Node], contract_name: &str) -> Option<&'a Node> {
+        nodes.iter().find(|node| {
+            node.node_type == NodeType::ContractDefinition
+                && node.other.get("name").and_then(Value::as_str) == Some(contract_name)
+        })
     }
 
     /// Implements a DFS over a compiler output node and its children.
@@ -1134,5 +1126,18 @@ contract SymbolicHalmosLengths {
     fn split_halmos_args_rejects_unterminated_quote() {
         let err = split_halmos_args(r#"--width "unterm"#).unwrap_err();
         assert_eq!(err, "invalid shell quoting in @custom:halmos config");
+    }
+
+    #[test]
+    fn solc_matches_the_exact_contract_name() {
+        let nodes: Vec<Node> = serde_json::from_value(json!([
+            {"nodeType": "ContractDefinition", "name": "Test", "src": "0:10:0"},
+            {"nodeType": "ContractDefinition", "name": "TokenTest", "src": "11:20:0"}
+        ]))
+        .unwrap();
+        let parser = SolcParser::new();
+        let node = parser.contract_root_node(&nodes, "TokenTest").unwrap();
+        assert_eq!(node.other["name"], "TokenTest");
+        assert!(parser.contract_root_node(&nodes, "OtherTest").is_none());
     }
 }
