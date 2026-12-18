@@ -5,9 +5,8 @@ use alloy_primitives::{
     B256, Bytes, U256, keccak256,
     map::{AddressMap, B256Map, HashSet, U256Map},
 };
-use alloy_rlp::Encodable;
 use alloy_trie::{
-    EMPTY_ROOT_HASH, HashBuilder, Nibbles, TrieMask,
+    EMPTY_ROOT_HASH, HashBuilder, Nibbles, TrieAccount, TrieMask,
     nodes::{BranchNodeRef, ExtensionNodeRef, LeafNodeRef, RlpNode},
 };
 use evm2::evm::BlockStateAccumulator;
@@ -560,12 +559,7 @@ pub fn trie_account_rlp(info: &AccountInfo, storage: &U256Map<U256>) -> Vec<u8> 
 
 /// Returns the RLP for this account with an already computed storage root.
 fn trie_account_rlp_with_storage_root(info: &AccountInfo, storage_root: B256) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let list: [&dyn Encodable; 4] = [&info.nonce, &info.balance, &storage_root, &info.code_hash];
-
-    alloy_rlp::encode_list::<_, dyn Encodable>(&list, &mut out);
-
-    out
+    alloy_rlp::encode(TrieAccount::new(info.nonce, info.balance, storage_root, info.code_hash))
 }
 
 #[cfg(test)]
