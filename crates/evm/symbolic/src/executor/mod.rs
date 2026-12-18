@@ -184,11 +184,7 @@ impl SymbolicExecutor {
                 return Ok(None);
             };
             if self.deadline.is_none() {
-                self.deadline = self
-                    .config
-                    .timeout
-                    .filter(|seconds| *seconds > 0)
-                    .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()));
+                self.deadline = self.timeout_deadline();
                 self.solver.set_deadline(self.deadline);
             }
             self.check_timeout()?;

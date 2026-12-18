@@ -1987,40 +1987,25 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         sent
     }
 
+    fn send_update(&self, req: BackendRequest<N>) {
+        if let Err(e) = self.send_write(req) {
+            error!(target: "sharedbackend", "Failed to send update address request: {:?}", e);
+        }
+    }
+
     /// Inserts or updates data for multiple addresses
     pub fn insert_or_update_address(&self, address_data: AddressData) {
-        let req = BackendRequest::UpdateAddress(address_data);
-        let err = self.send_write(req);
-        match err {
-            Ok(_) => (),
-            Err(e) => {
-                error!(target: "sharedbackend", "Failed to send update address request: {:?}", e)
-            }
-        }
+        self.send_update(BackendRequest::UpdateAddress(address_data));
     }
 
     /// Inserts or updates data for multiple storage slots
     pub fn insert_or_update_storage(&self, storage_data: StorageData) {
-        let req = BackendRequest::UpdateStorage(storage_data);
-        let err = self.send_write(req);
-        match err {
-            Ok(_) => (),
-            Err(e) => {
-                error!(target: "sharedbackend", "Failed to send update address request: {:?}", e)
-            }
-        }
+        self.send_update(BackendRequest::UpdateStorage(storage_data));
     }
 
     /// Inserts or updates data for multiple block hashes
     pub fn insert_or_update_block_hashes(&self, block_hash_data: BlockHashData) {
-        let req = BackendRequest::UpdateBlockHash(block_hash_data);
-        let err = self.send_write(req);
-        match err {
-            Ok(_) => (),
-            Err(e) => {
-                error!(target: "sharedbackend", "Failed to send update address request: {:?}", e)
-            }
-        }
+        self.send_update(BackendRequest::UpdateBlockHash(block_hash_data));
     }
 
     /// Returns any arbitrary request on the provider

@@ -53,7 +53,7 @@ use foundry_evm::{
         CallResult, DynamicTargetCtx, EvmError, Executor, ITest, InvariantReplayOptions,
         MinimizationReplayInput, RawCallResult, RawFailure, ShowmapOpts, ShowmapReplayTarget,
         StatelessReplayTarget, canonical_replay_dirs,
-        fuzz::FuzzedExecutor,
+        fuzz::{FuzzedExecutor, comparison_result},
         invariant::{
             CandidateReplay, CheckSequenceFailureSite, CheckSequenceOptions, CheckSequenceOutcome,
             HandlerAssertionFailure, InvariantExecutor, InvariantFuzzError, LiveInvariantSolution,
@@ -117,6 +117,26 @@ struct FuzzBranchFrontierArtifact {
     frontiers: Vec<FuzzBranchFrontierRecord>,
 }
 
+impl FuzzBranchFrontierArtifact {
+    fn read(path: &Path, kind: &str, schema: &str, version: u32) -> Option<Self> {
+        let artifact = foundry_common::fs::read_json_file::<Self>(path)
+            .inspect_err(|err| {
+                debug!(%err, path = %path.display(), "failed to read {kind} branch frontier artifact");
+            })
+            .ok()?;
+        if artifact.schema != schema || artifact.version != version {
+            warn!(
+                schema = %artifact.schema,
+                version = artifact.version,
+                path = %path.display(),
+                "unsupported {kind} branch frontier artifact"
+            );
+            return None;
+        }
+        Some(artifact)
+    }
+}
+
 #[derive(Deserialize)]
 struct FuzzBranchFrontierRecord {
     id: u64,
@@ -128,6 +148,13 @@ struct FuzzBranchFrontierRecord {
     sequence_index: Option<usize>,
     site: FuzzBranchFrontierSite,
     operands: FuzzBranchFrontierOperands,
+}
+
+impl FuzzBranchFrontierRecord {
+    const fn target(&self) -> SymbolicBranchTarget {
+        let FuzzBranchFrontierSite { address, pc, opcode } = self.site;
+        SymbolicBranchTarget::new(address, pc, opcode, self.operands.result)
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -270,18 +297,6 @@ fn sample_stateful_frontiers(
         .collect()
 }
 
-fn comparison_result(opcode: u8, lhs: U256, rhs: U256) -> Option<bool> {
-    match opcode {
-        opcode::EQ => Some(lhs == rhs),
-        opcode::LT => Some(lhs < rhs),
-        opcode::GT => Some(lhs > rhs),
-        opcode::SLT => Some(I256::from_raw(lhs) < I256::from_raw(rhs)),
-        opcode::SGT => Some(I256::from_raw(lhs) > I256::from_raw(rhs)),
-        opcode::ISZERO => Some(lhs.is_zero()),
-        _ => None,
-    }
-}
-
 fn frontier_comparison_flipped(
     site: FuzzBranchFrontierSite,
     observed_result: bool,
@@ -291,8 +306,7 @@ fn frontier_comparison_flipped(
         comparison.address == site.address
             && comparison.pc == site.pc
             && comparison.opcode == site.opcode
-            && comparison_result(comparison.opcode, comparison.op1, comparison.op2)
-                == Some(!observed_result)
+            && comparison_result(comparison).is_some_and(|result| result != observed_result)
     })
 }
 
@@ -2442,29 +2456,14 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         };
 
         let frontier_path = frontier_dir.join(FUZZ_BRANCH_FRONTIER_FILE);
-        let artifact = match foundry_common::fs::read_json_file::<FuzzBranchFrontierArtifact>(
+        let Some(artifact) = FuzzBranchFrontierArtifact::read(
             &frontier_path,
-        ) {
-            Ok(artifact) => artifact,
-            Err(err) => {
-                debug!(
-                    %err,
-                    path = %frontier_path.display(),
-                    "failed to read fuzz branch frontier artifact"
-                );
-                return Vec::new();
-            }
-        };
-
-        if artifact.schema != FUZZ_BRANCH_FRONTIER_SCHEMA || artifact.version != 1 {
-            warn!(
-                schema = %artifact.schema,
-                version = artifact.version,
-                path = %frontier_path.display(),
-                "unsupported fuzz branch frontier artifact"
-            );
+            "fuzz",
+            FUZZ_BRANCH_FRONTIER_SCHEMA,
+            1,
+        ) else {
             return Vec::new();
-        }
+        };
         let signature = func.signature();
         if artifact.test != signature {
             warn!(
@@ -2529,13 +2528,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 debug!(id = frontier.id, "skipping fuzz branch frontier with incompatible call");
                 continue;
             };
-            let target = SymbolicBranchTarget::new(
-                frontier.site.address,
-                frontier.site.pc,
-                frontier.site.opcode,
-                frontier.operands.result,
-            );
-            imported.push((frontier.id, call.sender, target, input));
+            imported.push((frontier.id, call.sender, frontier.target(), input));
             imported_ids.push(frontier.id);
             imported_pcs.push(frontier.site.pc);
             imported_selectors.extend(selector);
@@ -2594,28 +2587,14 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             return Vec::new();
         };
         let frontier_path = frontier_dir.join(FUZZ_BRANCH_FRONTIER_FILE);
-        let artifact = match foundry_common::fs::read_json_file::<FuzzBranchFrontierArtifact>(
+        let Some(artifact) = FuzzBranchFrontierArtifact::read(
             &frontier_path,
-        ) {
-            Ok(artifact) => artifact,
-            Err(err) => {
-                debug!(
-                    %err,
-                    path = %frontier_path.display(),
-                    "failed to read invariant branch frontier artifact"
-                );
-                return Vec::new();
-            }
-        };
-        if artifact.schema != STATEFUL_FUZZ_BRANCH_FRONTIER_SCHEMA || artifact.version != 2 {
-            warn!(
-                schema = %artifact.schema,
-                version = artifact.version,
-                path = %frontier_path.display(),
-                "unsupported invariant branch frontier artifact"
-            );
+            "invariant",
+            STATEFUL_FUZZ_BRANCH_FRONTIER_SCHEMA,
+            2,
+        ) else {
             return Vec::new();
-        }
+        };
         let signature = invariant_contract.anchor().signature();
         // Boolean frontiers describe handler execution, so their recorded predicate anchor is
         // provenance; candidates are replayed against the currently selected predicates.
@@ -4002,12 +3981,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             }
 
             let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
-            let target = SymbolicBranchTarget::new(
-                frontier.site.address,
-                frontier.site.pc,
-                frontier.site.opcode,
-                frontier.operands.result,
-            );
+            let target = frontier.target();
             let search = symbolic.search_branch_target(SymbolicRunInput {
                 executor: ExecutorView::new(&prefix_executor)
                     .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.invariant_literals),
@@ -4612,18 +4586,20 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             if failure_site.is_some_and(|expected| expected != confirmed_failure_site) {
                 continue;
             }
-            if replay_invariant != anchor && !fuzz_failure_replay {
+            let is_anchor = replay_invariant == anchor;
+            if !fuzz_failure_replay && (!is_anchor || is_campaign) {
                 let is_revert = match confirmed_failure_site {
-                    SymbolicInvariantFailureSite::Invariant { selector, .. }
-                        if selector == replay_invariant.selector() =>
-                    {
-                        false
-                    }
                     SymbolicInvariantFailureSite::SequenceCall { .. }
                         if fail_on_revert && !replay.sequence_assertion_failure =>
                     {
                         true
                     }
+                    SymbolicInvariantFailureSite::Invariant { selector, .. }
+                        if selector == replay_invariant.selector() =>
+                    {
+                        false
+                    }
+                    _ if is_anchor => false,
                     _ => continue,
                 };
                 confirmed_persisted_invariants.insert(replay_anchor_idx);
@@ -4642,30 +4618,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     storage,
                     confirmed_failure_site,
                 ));
-                continue;
-            }
-            if is_campaign && !fuzz_failure_replay {
-                let is_revert = matches!(
-                    confirmed_failure_site,
-                    SymbolicInvariantFailureSite::SequenceCall { .. }
-                ) && fail_on_revert
-                    && !replay.sequence_assertion_failure;
-                confirmed_persisted_invariants.insert(replay_anchor_idx);
-                replayed_predicate_failures.push((
-                    replay_invariant.name.clone(),
-                    InvariantFuzzError::from_replayed_invariant(
-                        self.address,
-                        replay_invariant,
-                        txes,
-                        replay.reason,
-                        invariant_config,
-                        fail_on_revert,
-                        assertion_failure,
-                        is_revert,
-                    ),
-                    storage,
-                    confirmed_failure_site,
-                ));
+                if !is_anchor {
+                    continue;
+                }
                 evm.skip_fresh_runs();
                 break;
             }
@@ -6820,14 +6775,12 @@ fn solve_live_invariant_frontier<FEN: FoundryEvmNetwork>(
     {
         return outcome;
     }
-    let Some(selector) =
-        call.call_details.calldata.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok())
-    else {
+    let Some(selector) = call.call_details.calldata.get(..4).map(Selector::from_slice) else {
         return outcome;
     };
     let function = targets
         .get(&call.call_details.target)
-        .and_then(|target| target.fuzzed_function_by_selector(Selector::from(selector)).cloned());
+        .and_then(|target| target.fuzzed_function_by_selector(selector).cloned());
     let Some(function) = function else { return outcome };
     let Ok(args) = function.abi_decode_input(&call.call_details.calldata[4..]) else {
         return outcome;

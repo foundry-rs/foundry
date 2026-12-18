@@ -61,6 +61,24 @@ No files changed, compilation skipped
 "#]]);
 }
 
+#[forgetest]
+fn skips_missing_deps_offline(prj: _, cmd: _) {
+    cmd.git_init();
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    add_local_submodule(prj.root(), source.path());
+    fs::remove_dir_all(prj.root().join("lib/dep")).unwrap();
+    fs::remove_dir_all(prj.root().join(".git/modules/lib/dep")).unwrap();
+
+    cmd.env("GIT_ALLOW_PROTOCOL", "file");
+    cmd.args(["build", "--offline"]).assert_success().stderr_eq(str![[r#"
+Warning: Missing dependencies were not installed in offline mode. Run `forge install` if needed.
+
+"#]]);
+    assert!(!prj.root().join("lib/dep").exists());
+    assert!(!prj.root().join(FOUNDRY_LOCK).exists());
+}
+
 // checks missing dependencies are auto installed
 #[forgetest_init]
 fn can_install_missing_deps_test(prj: _, cmd: _) {

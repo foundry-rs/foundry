@@ -2961,20 +2961,26 @@ impl AccountGenerator {
 
 impl AccountGenerator {
     pub fn generate(&self) -> eyre::Result<Vec<PrivateKeySigner>> {
-        let builder = MnemonicBuilder::<English>::default().phrase(self.phrase.as_str());
+        let path = foundry_common::wallet::derive_key_path_checked(self.get_derivation_path(), 0)
+            .map_err(|e| eyre::eyre!(e))?;
+        if self.amount == 0 {
+            return Ok(Vec::new());
+        }
 
-        // use the derivation path
-        let derivation_path = self.get_derivation_path();
-        foundry_common::wallet::validate_bip32_path(derivation_path).map_err(|e| eyre::eyre!(e))?;
+        // Alloy drops the final index to derive the shared parent.
+        let parent = MnemonicBuilder::<English>::default()
+            .phrase(self.phrase.as_str())
+            .derivation_path(path)?
+            .build_parent_key()?;
 
+        let limit = foundry_common::wallet::BIP32_HARDEN;
+        eyre::ensure!(
+            self.amount <= limit as usize,
+            "BIP32 index {limit} already sets harden bit (must be < {limit})"
+        );
         let mut wallets = Vec::with_capacity(self.amount);
-        for idx in 0..self.amount {
-            let idx = u32::try_from(idx).map_err(|_| eyre::eyre!("account index overflows u32"))?;
-            let full_path = foundry_common::wallet::derive_key_path_checked(derivation_path, idx)
-                .map_err(|e| eyre::eyre!(e))?;
-            let builder = builder.clone().derivation_path(full_path)?;
-            let wallet = builder.build()?.with_chain_id(Some(self.chain_id));
-            wallets.push(wallet)
+        for wallet in parent.into_iter().take(self.amount) {
+            wallets.push(wallet?.with_chain_id(Some(self.chain_id)));
         }
         Ok(wallets)
     }
@@ -3356,6 +3362,28 @@ mod tests {
             config.get_hardfork(),
             FoundryHardfork::Monad(foundry_evm_hardforks::MonadHardfork::MonadEight)
         );
+    }
+
+    #[test]
+    fn account_generator_matches_individual_derivations() {
+        let path = "m/44'/60'/1'/1";
+        let generator =
+            AccountGenerator::new(2).phrase(DEFAULT_MNEMONIC).derivation_path(path).chain_id(1u64);
+        let expected = [0, 1].map(|idx| {
+            MnemonicBuilder::<English>::default()
+                .phrase(DEFAULT_MNEMONIC)
+                .derivation_path(format!("{path}/{idx}"))
+                .unwrap()
+                .build()
+                .unwrap()
+                .with_chain_id(Some(1))
+        });
+        assert_eq!(generator.generate().unwrap(), expected);
+    }
+
+    #[test]
+    fn account_generator_skips_mnemonic_for_zero_accounts() {
+        assert!(AccountGenerator::new(0).phrase("invalid").generate().unwrap().is_empty());
     }
 
     #[test]

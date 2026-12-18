@@ -7,6 +7,7 @@ use crate::{
     },
 };
 use solar::{
+    ast::{BinOpKind, ContractKind},
     interface::Symbol,
     sema::{
         Gcx,
@@ -34,9 +35,7 @@ impl<'gcx> LateLintPass<'gcx> for NestedCallAfterExpectRevert {
                     check_stmts(ctx, gcx, block.stmts)
                 }
                 StmtKind::Try(stmt) => {
-                    for clause in stmt.clauses {
-                        check_stmts(ctx, gcx, clause.block.stmts);
-                    }
+                    stmt.clauses.iter().for_each(|clause| check_stmts(ctx, gcx, clause.block.stmts))
                 }
                 _ => {}
             }
@@ -94,10 +93,26 @@ fn next_call<'gcx>(
     expr: &'gcx Expr<'gcx>,
     nested: bool,
 ) -> ControlFlow<Option<&'gcx Expr<'gcx>>> {
-    let kind = match &expr.kind {
-        ExprKind::Call(callee, _) => call_kind(gcx, callee),
-        _ => CallKind::None,
+    // A call in an operand that may be skipped may not run, so the next call is unknown.
+    let skippable = |exprs: &[&'gcx Expr<'gcx>]| {
+        if exprs.iter().any(|expr| next_call(gcx, expr, nested).is_break()) {
+            ControlFlow::Break(None)
+        } else {
+            ControlFlow::Continue(())
+        }
     };
+    match &expr.kind {
+        ExprKind::Ternary(cond, then, otherwise) => {
+            next_call(gcx, cond, nested)?;
+            return skippable(&[then, otherwise]);
+        }
+        ExprKind::Binary(lhs, op, rhs) if matches!(op.kind, BinOpKind::And | BinOpKind::Or) => {
+            next_call(gcx, lhs, nested)?;
+            return skippable(&[rhs]);
+        }
+        _ => {}
+    }
+    let kind = call_kind(gcx, expr);
     let nested_child = nested || matches!(kind, CallKind::External | CallKind::Cheatcode);
     let mut flow = ControlFlow::Continue(());
     for_each_child(expr, &mut |child| {
@@ -117,17 +132,28 @@ fn next_call<'gcx>(
 enum CallKind {
     /// Runs in a new call frame, which `vm.expectRevert` applies to.
     External,
-    /// A cheatcode, which `vm.expectRevert` skips.
+    /// A cheatcode or console call, which `vm.expectRevert` skips.
     Cheatcode,
     Internal,
-    /// A cast, constructor of a struct or a builtin without a call frame.
+    /// Not a call, or a cast, constructor of a struct or builtin without a call frame.
     None,
 }
 
-fn call_kind<'gcx>(gcx: Gcx<'gcx>, callee: &Expr<'gcx>) -> CallKind {
+fn call_kind<'gcx>(gcx: Gcx<'gcx>, expr: &Expr<'gcx>) -> CallKind {
+    let ExprKind::Call(callee, _) = &expr.kind else { return CallKind::None };
     let (callee, _) = callee.split_call_options();
     if let ExprKind::Member(receiver, _) = &callee.peel_parens().kind
         && is_cheatcode_address(gcx, receiver)
+    {
+        return CallKind::Cheatcode;
+    }
+    // forge-std's console libraries call the console address, which `vm.expectRevert` also skips.
+    if let Some(function) =
+        gcx.resolved_callee(callee.peel_parens().id).and_then(|callee| callee.res.as_function())
+        && let Some(contract) = gcx.hir.function(function).contract
+        && let contract = gcx.hir.contract(contract)
+        && contract.kind == ContractKind::Library
+        && matches!(contract.name.as_str(), "console" | "console2" | "safeconsole")
     {
         return CallKind::Cheatcode;
     }

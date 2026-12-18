@@ -119,6 +119,10 @@ pub struct ExecutorView<'a> {
     /// Cheatcode addresses of the network besides the standard one, whose reverts Forge never
     /// ignores under `fuzz.fail_on_revert = false`.
     pub(crate) extra_cheatcode_addresses: &'static [Address],
+    /// The id the backend gives its next state snapshot, which the test's snapshots continue from.
+    pub(crate) next_snapshot_id: u64,
+    /// State snapshots the backend holds, such as those `setUp` took.
+    pub(crate) backend_snapshots: Vec<U256>,
 }
 
 /// Block environment values exposed to symbolic execution.
@@ -244,6 +248,11 @@ impl<'a> ExecutorView<'a> {
             persistent_accounts: backend.lifecycle().forks().persistent_accounts().collect(),
             legacy_failed_target: None,
             extra_cheatcode_addresses: executor.inspector().extra_cheatcode_addresses(),
+            next_snapshot_id: backend.lifecycle().next_snapshot_id().saturating_to(),
+            backend_snapshots: (0..backend.lifecycle().next_snapshot_id().saturating_to::<u64>())
+                .map(U256::from)
+                .filter(|&id| backend.lifecycle().has_snapshot(id))
+                .collect(),
         }
     }
 

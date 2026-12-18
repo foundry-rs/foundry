@@ -401,29 +401,12 @@ impl<T> Artifacts<T> {
 
     ///  Finds the artifact with a matching path and name
     pub fn find(&self, contract_path: &Path, contract_name: &str) -> Option<&T> {
-        self.0.iter().filter(|(path, _)| path.as_path() == contract_path).find_map(
-            |(_file, contracts)| {
-                contracts.get(contract_name).and_then(|c| c.first().map(|a| &a.artifact))
-            },
-        )
+        Some(&self.0.get(contract_path)?.get(contract_name)?.first()?.artifact)
     }
 
     /// Removes the artifact with matching file and name
     pub fn remove(&mut self, contract_path: &Path, contract_name: &str) -> Option<T> {
-        self.0.iter_mut().filter(|(path, _)| path.as_path() == contract_path).find_map(
-            |(_file, contracts)| {
-                let mut artifact = None;
-                if let Some((c, mut artifacts)) = contracts.remove_entry(contract_name) {
-                    if !artifacts.is_empty() {
-                        artifact = Some(artifacts.remove(0).artifact);
-                    }
-                    if !artifacts.is_empty() {
-                        contracts.insert(c, artifacts);
-                    }
-                }
-                artifact
-            },
-        )
+        Some(remove_first_version(self.0.get_mut(contract_path)?, contract_name)?.artifact)
     }
 
     /// Removes the first artifact `T` with a matching contract name
@@ -431,19 +414,23 @@ impl<T> Artifacts<T> {
     /// *Note:* if there are multiple artifacts (contract compiled with different solc) then this
     /// returns the first artifact in that set
     pub fn remove_first(&mut self, contract_name: &str) -> Option<T> {
-        self.0.iter_mut().find_map(|(_file, contracts)| {
-            let mut artifact = None;
-            if let Some((c, mut artifacts)) = contracts.remove_entry(contract_name) {
-                if !artifacts.is_empty() {
-                    artifact = Some(artifacts.remove(0).artifact);
-                }
-                if !artifacts.is_empty() {
-                    contracts.insert(c, artifacts);
-                }
-            }
-            artifact
-        })
+        self.0
+            .values_mut()
+            .find_map(|contracts| remove_first_version(contracts, contract_name))
+            .map(|a| a.artifact)
     }
+}
+
+pub(crate) fn remove_first_version<T>(
+    contracts: &mut BTreeMap<String, Vec<T>>,
+    name: &str,
+) -> Option<T> {
+    let versions = contracts.get_mut(name)?;
+    let first = (!versions.is_empty()).then(|| versions.remove(0));
+    if versions.is_empty() {
+        contracts.remove(name);
+    }
+    first
 }
 
 /// A trait representation for a [`crate::compilers::CompilerContract`] artifact

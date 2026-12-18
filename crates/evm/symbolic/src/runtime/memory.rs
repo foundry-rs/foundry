@@ -1,5 +1,5 @@
 use super::*;
-use evm2::constants::STACK_LIMIT;
+use evm2::constants::{EIP7702_MAGIC_BYTES, EIP7702_VERSION, STACK_LIMIT};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SymStack(Vec<SymExpr>);
@@ -1017,8 +1017,14 @@ impl SymCode {
         Ok(self.jump_table.is_valid(dest))
     }
 
-    pub(crate) const fn is_legacy(&self) -> bool {
-        self.legacy
+    /// Returns the condition under which this code is an EIP-7702 delegation designator,
+    /// `0xef0100 || delegate`, or `None` when it cannot be one.
+    pub(crate) fn eip7702_designator_condition(&self, cx: &mut SymCx) -> Option<SymBoolExpr> {
+        if self.legacy || self.len() != EIP7702_BYTECODE_LEN {
+            return None;
+        }
+        let prefix = SymBytes::concrete(cx, [EIP7702_MAGIC_BYTES, &[EIP7702_VERSION]].concat());
+        self.read_bytes(cx, 0, prefix.len()).prefix_condition(cx, &prefix)
     }
 
     /// Returns the delegate of an EIP-7702 delegation designator, `0xef0100 || delegate`, as its
@@ -1027,18 +1033,13 @@ impl SymCode {
         &self,
         cx: &mut SymCx,
     ) -> Result<Option<SymBytes>, SymbolicError> {
-        if self.legacy || self.len() != EIP7702_BYTECODE_LEN {
-            return Ok(None);
-        }
-        let prefix = SymBytes::concrete(cx, vec![0xef, 0x01, 0x00]);
-        let Some(delegated) = self.read_bytes(cx, 0, prefix.len()).prefix_condition(cx, &prefix)
-        else {
+        let Some(delegated) = self.eip7702_designator_condition(cx) else {
             return Ok(None);
         };
         if delegated.as_const() != Some(true) {
             return Err(SymbolicError::Unsupported("symbolic EIP-7702 delegation"));
         }
-        Ok(Some(self.read_bytes(cx, prefix.len(), 20)))
+        Ok(Some(self.read_bytes(cx, EIP7702_MAGIC_BYTES.len() + 1, 20)))
     }
 
     pub(crate) fn opcode(&self, cx: &mut SymCx, pc: usize) -> Result<Option<u8>, SymbolicError> {

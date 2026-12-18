@@ -434,6 +434,19 @@ async fn payable_inferred_fee_token<N: Network>(
     None
 }
 
+/// Fee selection treats a missing token or failed balance lookup as a zero balance.
+async fn fee_token_balance<N: Network>(
+    provider: &dyn Provider<N>,
+    token: Address,
+    account: Address,
+) -> U256 {
+    let tx = N::TransactionRequest::default()
+        .with_to(token)
+        .with_input(ITIP20::balanceOfCall { account }.abi_encode());
+    let Ok(output) = provider.call(tx).await else { return U256::ZERO };
+    ITIP20::balanceOfCall::abi_decode_returns(&output).unwrap_or_default()
+}
+
 /// Returns whether `fee_payer` holds a non-zero balance of at least `needed` in `token`, and the
 /// FeeAMM can swap `max_fee` of `token` to [`DEFAULT_FEE_TOKEN`].
 ///
@@ -449,12 +462,7 @@ async fn can_pay_fee<N: Network>(
     needed: U256,
     max_fee: U256,
 ) -> bool {
-    let balance = async {
-        let call = ITIP20::balanceOfCall { account: fee_payer };
-        let tx = N::TransactionRequest::default().with_to(token).with_input(call.abi_encode());
-        let output = provider.call(tx).await.ok()?;
-        ITIP20::balanceOfCall::abi_decode_returns(&output).ok()
-    };
+    let balance = fee_token_balance(provider, token, fee_payer);
     let swappable = async {
         if token == DEFAULT_FEE_TOKEN {
             return true;
@@ -470,7 +478,7 @@ async fn can_pay_fee<N: Network>(
         })
     };
     let (balance, swappable) = tokio::join!(balance, swappable);
-    swappable && balance.is_some_and(|balance| !balance.is_zero() && balance >= needed)
+    swappable && !balance.is_zero() && balance >= needed
 }
 
 /// Returns the TIP-20 the protocol infers as fee token from `calls` and the amount they transfer.
@@ -638,12 +646,9 @@ where
     P: Provider<N>,
 {
     if let Some(fee_token) = fee_token {
-        let symbol = if let Some(symbol) = known_fee_token_symbol(fee_token) {
-            Some(symbol.to_string())
-        } else if let Some(provider) = provider {
-            resolve_fee_token_symbol(provider, fee_token).await
-        } else {
-            None
+        let symbol = match provider {
+            Some(provider) => resolve_fee_token_symbol(provider, fee_token).await,
+            None => known_fee_token_symbol(fee_token).map(str::to_owned),
         };
         match symbol {
             Some(symbol) => sh_status!("Paying gas in {} ({})", symbol, fee_token)?,
@@ -705,15 +710,7 @@ where
     let max_fee = calc_gas_balance_spending(gas_cap, fee_per_gas);
     let mut balances = Vec::with_capacity(tokens.len());
     for token in tokens {
-        let call = ITIP20::balanceOfCall { account: payer };
-        let tx = N::TransactionRequest::default().with_to(token).with_input(call.abi_encode());
-        let balance = provider
-            .call(tx)
-            .await
-            .ok()
-            .and_then(|output| ITIP20::balanceOfCall::abi_decode_returns(&output).ok())
-            .unwrap_or_default();
-        balances.push((token, balance));
+        balances.push((token, fee_token_balance(provider, token, payer).await));
     }
     let charged = if charges_first {
         balances.first()
