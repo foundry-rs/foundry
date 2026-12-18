@@ -288,7 +288,7 @@ CHANNEL_ID1=$(printf '%s' "$CHANNEL1" | jq -r '.channel_id')
 CUMULATIVE1=$(printf '%s' "$CHANNEL1" | jq -r '.cumulative_amount')
 DEPOSIT1=$(printf '%s' "$CHANNEL1" | jq -r '.deposit')
 echo "Channel: $CHANNEL_ID1 cumulative=$CUMULATIVE1 deposit=$DEPOSIT1"
-if [ -e "$WALLET_DIR/sessions.toml" ]; then
+if [ -e "$STORE_DIR/sessions.toml" ]; then
   echo "ERROR: legacy sessions.toml was created" >&2
   exit 1
 fi
@@ -419,7 +419,7 @@ if [ "$CUMULATIVE_FINAL" -le "$CUMULATIVE2" ]; then
   echo "ERROR: Forge/Anvil/Chisel did not advance the cumulative voucher" >&2
   exit 1
 fi
-if [ -e "$WALLET_DIR/sessions.toml" ]; then
+if [ -e "$STORE_DIR/sessions.toml" ]; then
   echo "ERROR: legacy sessions.toml was created" >&2
   exit 1
 fi
