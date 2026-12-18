@@ -2243,6 +2243,11 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                 contract_data.storage_layout.as_ref().map(Arc::clone);
                             contract
                         });
+                } else {
+                    eyre::bail!(
+                        "Target interface `{identifier}` for {addr} not found in the compiled artifacts. \
+                         Import the interface directly in the invariant test."
+                    );
                 }
             }
         }

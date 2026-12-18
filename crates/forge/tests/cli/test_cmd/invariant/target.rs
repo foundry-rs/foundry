@@ -865,3 +865,57 @@ contract DynamicTargetContract is Test {
 
 "#]]);
 }
+
+// Only the other test imports IVault. Filtering it out must not leave the proxy's
+// own ABI as the fuzz target, even if the full run already cached the interface.
+#[forgetest_init]
+fn target_interface_missing_on_filtered_build(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 1;
+    });
+    prj.add_lib("vault/src/IVault.sol", "interface IVault { function redeem() external; }");
+    prj.add_test("Other.t.sol", r#"import "lib/vault/src/IVault.sol";"#);
+    prj.add_test(
+        "Suite.t.sol",
+        r#"
+import {StdInvariant} from "forge-std/StdInvariant.sol";
+
+contract Proxy {
+    bool public redeemed;
+    function proposeAdmin(address) external {}
+    fallback() external { redeemed = true; }
+}
+
+contract Suite is StdInvariant {
+    Proxy proxy;
+
+    function setUp() public {
+        proxy = new Proxy();
+        string[] memory ids = new string[](1);
+        ids[0] = "lib/vault/src/IVault.sol:IVault";
+        targetInterface(FuzzInterface(address(proxy), ids));
+    }
+
+    function invariant_noRedemption() public view {
+        require(!proxy.redeemed(), "unauthorized redemption");
+    }
+}
+"#,
+    );
+
+    let missing = str![[r#"
+...
+[FAIL: failed to set up invariant testing environment: Target interface `lib/vault/src/IVault.sol:IVault` for 0x[..] not found in the compiled artifacts. Import the interface directly in the invariant test.] invariant_noRedemption() (runs: 0, calls: 0, reverts: 0)
+...
+"#]];
+    cmd.args(["test", "--match-path", "test/Suite.t.sol"])
+        .assert_failure()
+        .stdout_eq(missing.clone());
+    cmd.forge_fuse().arg("test").assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: unauthorized redemption]
+...
+"#]]);
+    cmd.forge_fuse().args(["test", "--rerun"]).assert_failure().stdout_eq(missing);
+}
