@@ -227,6 +227,7 @@ impl SymbolicExecutor {
                 std::mem::take(&mut outcome.state.mapping_hook_keccak_preimages);
             parent.persistent_writes = std::mem::take(&mut outcome.state.persistent_writes);
             parent.storage_hook_active = false;
+            parent.reverter = outcome.state.reverter;
 
             match outcome.status {
                 CallStatus::Success => {
@@ -234,6 +235,9 @@ impl SymbolicExecutor {
                     parent.block = outcome.state.block;
                 }
                 CallStatus::Revert | CallStatus::ExceptionalHalt | CallStatus::Failure => {
+                    if outcome.status == CallStatus::Revert {
+                        parent.reverter.get_or_insert(hook.callback_target);
+                    }
                     parent.world.merge_replay_metadata_from(&outcome.state.world);
                     let start = state.persistent_writes.len();
                     parent.replay_persistent_writes(&mut self.cx, executor, start)?;
