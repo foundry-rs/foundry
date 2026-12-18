@@ -58,9 +58,11 @@ pub struct OutputSelection(pub BTreeMap<String, FileOutputSelection>);
 impl OutputSelection {
     /// The smallest number of files with outputs that each part of a split selection keeps.
     ///
-    /// Every part parses and analyzes all sources again, so smaller parts cost more than they
-    /// save.
-    pub const MIN_FILES_PER_PART: usize = 16;
+    /// Every part parses and analyzes all sources again, which usually costs less than generating
+    /// the code of its files, so even a part with a single file saves wall time at the cost of
+    /// more CPU time. This keeps an incremental build, which compiles only the few files an edit
+    /// dirties, from running in one compiler process.
+    pub const MIN_FILES_PER_PART: usize = 1;
 
     /// select all outputs the compiler can possibly generate, use
     /// `{ "*": { "*": [ "*" ], "": [ "*" ] } }`
