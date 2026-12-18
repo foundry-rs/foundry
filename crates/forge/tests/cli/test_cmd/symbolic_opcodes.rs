@@ -1,6 +1,6 @@
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
-use super::symbolic_helpers::assert_symbolic_witness;
+use super::symbolic_helpers::{assert_symbolic_witness, json_test_result};
 
 #[forgetest_init]
 fn symbolic_opcode_byte_and_signextend_accept_symbolic_index(prj: _, cmd: _) {
@@ -1106,6 +1106,187 @@ Suite result: FAILED. 4 passed; 1 failed; 0 skipped; [ELAPSED]
 Ran 1 test for test/SymbolicAmsterdamOpcodes.t.sol:SymbolicAmsterdamOpcodes
 [PASS] checkHaltBeforeAmsterdam(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_packed_word_shifted_mask_folds_constant_fields_without_solver(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPackedWordFields.t.sol",
+        r#"
+contract SymbolicPackedWordFields {
+    function checkPackedFieldFoldsWithoutSolver(uint224 lanes) public pure {
+        uint256 word = uint256(
+            bytes32(
+                abi.encodePacked(
+                    uint96(lanes >> 128),
+                    uint32(lanes >> 96),
+                    uint32(lanes >> 64),
+                    uint32(lanes >> 32),
+                    uint32(lanes),
+                    uint16(2),
+                    uint16(1)
+                )
+            )
+        );
+        uint256 low = word & type(uint16).max;
+        uint256 mid = (word >> 16) & type(uint16).max;
+        assert(low == 1);
+        assert(mid == 2);
+
+        uint256 sum = 0;
+        for (uint256 i = 0; i < mid; ++i) {
+            sum += i + 1;
+        }
+        assert(sum == 3);
+
+        uint256 updated = (word & ~(uint256(type(uint16).max) << 16)) | (uint256(5) << 16);
+        assert(((updated >> 16) & type(uint16).max) == 5);
+        assert((updated & type(uint16).max) == 1);
+    }
+
+    function checkSymbolicPackedFieldPreserved(uint224 lanes, uint16 midIn, uint16 lowIn) public pure {
+        uint256 word = (uint256(lanes) << 32) | (uint256(midIn) << 16) | uint256(lowIn);
+        assert(((word >> 16) & type(uint16).max) == midIn);
+        assert((word & type(uint16).max) == lowIn);
+    }
+
+    function checkSymbolicPackedFieldFindsCounterexample(uint224 lanes, uint16 midIn, uint16 lowIn) public pure {
+        uint256 word = (uint256(lanes) << 32) | (uint256(midIn) << 16) | uint256(lowIn);
+        assert(((word >> 16) & type(uint16).max) != 7);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-test",
+            "checkPackedFieldFoldsWithoutSolver|checkSymbolicPackedFieldPreserved",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+
+    for signature in [
+        "checkPackedFieldFoldsWithoutSolver(uint224)",
+        "checkSymbolicPackedFieldPreserved(uint224,uint16,uint16)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{signature}: {result}");
+        let stats = &result["symbolic"]["solver"]["stats"];
+        assert_eq!(stats["paths"], 1, "{signature}: {result}");
+        assert_eq!(stats["smt_queries"], 0, "{signature}: {result}");
+    }
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkSymbolicPackedFieldFindsCounterexample",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicPackedWordFields.t.sol:SymbolicPackedWordFields
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicPackedFieldFindsCounterexample(uint224,uint16,uint16) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_or_zero_and_bit_bounds_fold_without_solver(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicBitwiseBoolFolding.t.sol",
+        r#"
+contract BoolCallee {
+    function isNonZero(uint256 x) external pure returns (bool) {
+        return x != 0;
+    }
+}
+
+contract SymbolicBitwiseBoolFolding {
+    BoolCallee immutable callee;
+
+    constructor() {
+        callee = new BoolCallee();
+    }
+
+    function checkCombinedOrZeroImpliesTermZero(uint256 a, uint256 b) public pure {
+        if (((a >> 32) | (b >> 32)) != 0) return;
+        assert((a >> 32) == 0);
+        assert((b >> 32) == 0);
+    }
+
+    function checkBoolReturnDecodeDoesNotFork(uint256 x) public view {
+        bool ok = callee.isNonZero(x);
+        if (x != 0) {
+            assert(ok);
+        } else {
+            assert(!ok);
+        }
+    }
+
+    function checkBitBoundedComparisonsFold(uint8 a, uint16 b) public pure {
+        uint256 wideA = uint256(a);
+        uint256 wideB = uint256(b);
+        assert(wideA <= 0xff);
+        assert(!(wideA > 0xff));
+        assert(wideA != 0x100);
+        assert(wideB <= 0xffff);
+        assert(!(0xffff < wideB));
+    }
+
+    function checkOrZeroFindsCounterexample(uint256 a, uint256 b) public pure {
+        if (((a >> 32) | (b >> 32)) == 0) return;
+        assert((a >> 32) != 0);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-test",
+            "checkCombinedOrZeroImpliesTermZero|checkBoolReturnDecodeDoesNotFork|checkBitBoundedComparisonsFold",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+
+    for signature in [
+        "checkCombinedOrZeroImpliesTermZero(uint256,uint256)",
+        "checkBoolReturnDecodeDoesNotFork(uint256)",
+        "checkBitBoundedComparisonsFold(uint8,uint16)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{signature}: {result}");
+        let stats = &result["symbolic"]["solver"]["stats"];
+        assert_eq!(stats["smt_queries"], 0, "{signature}: {result}");
+    }
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkOrZeroFindsCounterexample",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicBitwiseBoolFolding.t.sol:SymbolicBitwiseBoolFolding
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOrZeroFindsCounterexample(uint256,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
