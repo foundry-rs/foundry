@@ -1260,6 +1260,30 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
+    /// Restores overrides before revert handling can exit the call or create hook early.
+    #[inline]
+    fn restore_call_overrides(&mut self, depth: usize, tx_origin: Address) {
+        if let Some(prank) = self.get_prank(depth).copied()
+            && depth == prank.depth
+        {
+            self.set_origin(tx_origin, prank.prank_origin);
+            if prank.single_call {
+                self.pranks.remove(&depth);
+            }
+        }
+
+        self.restore_next_call_gas_price(depth);
+
+        if let Some(broadcast) = self.broadcast.clone()
+            && depth == broadcast.depth
+        {
+            self.set_origin(tx_origin, broadcast.original_origin);
+            if broadcast.single_call {
+                self.broadcast = None;
+            }
+        }
+    }
+
     /// Adds a delegation to the active delegations list.
     pub fn add_delegation(&mut self, authorization: SignedAuthorization) {
         self.active_delegations.push(authorization);
@@ -2614,35 +2638,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             curr_depth,
         );
 
-        // Clean up pranks/broadcasts if it's not a cheatcode call end. We shouldn't do
-        // it for cheatcode calls because they are not applied for cheatcodes in the `call` hook.
-        // This should be placed before the revert handling, because we might exit early there
+        // The call hook does not apply overrides to cheatcode calls.
         if !cheatcode_call {
-            // Clean up pranks
-            if let Some(prank) = self.get_prank(curr_depth).copied()
-                && curr_depth == prank.depth
-            {
-                self.set_origin(tx_origin, prank.prank_origin);
-
-                // Clean single-call prank once we have returned to the original depth
-                if prank.single_call {
-                    self.pranks.remove(&curr_depth);
-                }
-            }
-
-            self.restore_next_call_gas_price(curr_depth);
-
-            // Clean up broadcast
-            if let Some(broadcast) = self.broadcast.clone()
-                && curr_depth == broadcast.depth
-            {
-                self.set_origin(tx_origin, broadcast.original_origin);
-
-                // Clean single-call broadcast once we have returned to the original depth
-                if broadcast.single_call {
-                    let _ = self.broadcast.take();
-                }
-            }
+            self.restore_call_overrides(curr_depth, tx_origin);
         }
 
         // Handle assume no revert cheatcode.
@@ -3083,31 +3081,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             curr_depth,
         );
 
-        // Clean up pranks
-        if let Some(prank) = self.get_prank(curr_depth).copied()
-            && curr_depth == prank.depth
-        {
-            self.set_origin(tx_origin, prank.prank_origin);
-
-            // Clean single-call prank once we have returned to the original depth
-            if prank.single_call {
-                self.pranks.remove(&curr_depth);
-            }
-        }
-
-        self.restore_next_call_gas_price(curr_depth);
-
-        // Clean up broadcasts
-        if let Some(broadcast) = self.broadcast.clone()
-            && curr_depth == broadcast.depth
-        {
-            self.set_origin(tx_origin, broadcast.original_origin);
-
-            // Clean single-call broadcast once we have returned to the original depth
-            if broadcast.single_call {
-                std::mem::take(&mut self.broadcast);
-            }
-        }
+        self.restore_call_overrides(curr_depth, tx_origin);
 
         // Handle expected reverts.
         if let Some(expected_revert) = &mut self.expected_revert {
@@ -3866,172 +3840,89 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return;
         };
 
-        // The `mem_opcode_match` macro is used to match the current opcode against a list of
-        // opcodes that can mutate memory (either directly or expansion via reading). If the
-        // opcode is a match, the memory offsets that are being written to are checked to be
-        // within the allowed ranges. If not, the test is failed and the transaction is
-        // reverted. For all opcodes that can mutate memory aside from MSTORE,
-        // MSTORE8, and MLOAD, the size and destination offset are on the stack, and
-        // the macro expands all of these cases. For MSTORE, MSTORE8, and MLOAD, the
-        // size of the memory write is implicit, so these cases are hard-coded.
-        macro_rules! mem_opcode_match {
-            ($(($opcode:ident, $offset_depth:expr, $size_depth:expr, $writes:expr)),* $(,)?) => {
-                match interpreter.opcode() {
-                    ////////////////////////////////////////////////////////////////
-                    //    OPERATIONS THAT CAN EXPAND/MUTATE MEMORY BY WRITING     //
-                    ////////////////////////////////////////////////////////////////
-
-                    op::MSTORE => {
-                        // The offset of the mstore operation is at the top of the stack.
-                        let offset = try_or_return!(interpreter.stack().peek(0)).saturating_to::<u64>();
-
-                        // If none of the allowed ranges contain [offset, offset + 32), memory has been
-                        // unexpectedly mutated.
-                        if !ranges.iter().any(|range| {
-                            range.contains(&offset) && range.contains(&(offset + 31))
-                        }) {
-                            // SPECIAL CASE: When the compiler attempts to store the selector for
-                            // `stopExpectSafeMemory`, this is allowed. It will do so at the current free memory
-                            // pointer, which could have been updated to the exclusive upper bound during
-                            // execution.
-                            let value = try_or_return!(interpreter.stack().peek(1)).to_be_bytes::<32>();
-                            if value[..SELECTOR_LEN] == stopExpectSafeMemoryCall::SELECTOR {
-                                return
-                            }
-
-                            disallowed_mem_write(offset, 32, interpreter, ranges);
-                            return
-                        }
+        let opcode = interpreter.opcode();
+        let (offset_depth, size_depth, writes) = match opcode {
+            // MLOAD only checks the starting offset for expansion, unlike reads with a
+            // size on the stack.
+            op::MSTORE | op::MLOAD => {
+                let offset = try_or_return!(interpreter.stack().peek(0)).saturating_to::<u64>();
+                if opcode == op::MLOAD && offset < interpreter.memory().len() as u64 {
+                    return;
+                }
+                if ranges
+                    .iter()
+                    .any(|range| range.contains(&offset) && range.contains(&(offset + 31)))
+                {
+                    return;
+                }
+                // Allow storing the stop selector at the free memory pointer.
+                if opcode == op::MSTORE {
+                    let value = try_or_return!(interpreter.stack().peek(1)).to_be_bytes::<32>();
+                    if value[..SELECTOR_LEN] == stopExpectSafeMemoryCall::SELECTOR {
+                        return;
                     }
-                    op::MSTORE8 => {
-                        // The offset of the mstore8 operation is at the top of the stack.
-                        let offset = try_or_return!(interpreter.stack().peek(0)).saturating_to::<u64>();
-
-                        // If none of the allowed ranges contain the offset, memory has been
-                        // unexpectedly mutated.
-                        if !ranges.iter().any(|range| range.contains(&offset)) {
-                            disallowed_mem_write(offset, 1, interpreter, ranges);
-                            return
-                        }
+                }
+                disallowed_mem_write(offset, 32, interpreter, ranges);
+                return;
+            }
+            op::MSTORE8 => {
+                let offset = try_or_return!(interpreter.stack().peek(0)).saturating_to::<u64>();
+                if !ranges.iter().any(|range| range.contains(&offset)) {
+                    disallowed_mem_write(offset, 1, interpreter, ranges);
+                }
+                return;
+            }
+            op::CALLDATACOPY | op::CODECOPY | op::RETURNDATACOPY => (0, 2, true),
+            op::EXTCODECOPY => (1, 3, true),
+            op::CALL | op::CALLCODE => (5, 6, true),
+            op::STATICCALL | op::DELEGATECALL => (4, 5, true),
+            op::KECCAK256
+            | op::LOG0
+            | op::LOG1
+            | op::LOG2
+            | op::LOG3
+            | op::LOG4
+            | op::RETURN
+            | op::REVERT => (0, 1, false),
+            op::CREATE | op::CREATE2 => (1, 2, false),
+            _ => return,
+        };
+        let offset = try_or_return!(interpreter.stack().peek(offset_depth)).saturating_to::<u64>();
+        let size = try_or_return!(interpreter.stack().peek(size_depth)).saturating_to::<u64>();
+        if ranges.iter().any(|range| {
+            range.contains(&offset) && range.contains(&(offset + size.saturating_sub(1)))
+        }) {
+            return;
+        }
+        // Reads outside the allowed ranges are fine unless they expand memory.
+        if !writes
+            && [offset, (offset + size).saturating_sub(1)]
+                .into_iter()
+                .all(|at| at < interpreter.memory().len() as u64)
+        {
+            return;
+        }
+        // Allow the call to stopExpectSafeMemory itself. CALL has not expanded input memory yet.
+        if opcode == op::CALL {
+            let to = Address::from_word(
+                try_or_return!(interpreter.stack().peek(1)).to_be_bytes::<32>().into(),
+            );
+            if to == CHEATCODE_ADDRESS {
+                let args_offset =
+                    try_or_return!(interpreter.stack().peek(3)).saturating_to::<usize>();
+                let args_size =
+                    try_or_return!(interpreter.stack().peek(4)).saturating_to::<usize>();
+                if args_size >= SELECTOR_LEN
+                    && args_offset.saturating_add(args_size) <= interpreter.memory().len()
+                {
+                    let memory_word = interpreter.memory().slice(args_offset, args_size);
+                    if memory_word[..SELECTOR_LEN] == stopExpectSafeMemoryCall::SELECTOR {
+                        return;
                     }
-
-                    ////////////////////////////////////////////////////////////////
-                    //        OPERATIONS THAT CAN EXPAND MEMORY BY READING        //
-                    ////////////////////////////////////////////////////////////////
-
-                    op::MLOAD => {
-                        // The offset of the mload operation is at the top of the stack
-                        let offset = try_or_return!(interpreter.stack().peek(0)).saturating_to::<u64>();
-
-                        // If the offset being loaded is >= than the memory size, the
-                        // memory is being expanded. If none of the allowed ranges contain
-                        // [offset, offset + 32), memory has been unexpectedly mutated.
-                        if offset >= interpreter.memory().len() as u64 && !ranges.iter().any(|range| {
-                            range.contains(&offset) && range.contains(&(offset + 31))
-                        }) {
-                            disallowed_mem_write(offset, 32, interpreter, ranges);
-                            return
-                        }
-                    }
-
-                    ////////////////////////////////////////////////////////////////
-                    //          OPERATIONS WITH OFFSET AND SIZE ON STACK          //
-                    ////////////////////////////////////////////////////////////////
-
-                    op::CALL => {
-                        // The destination offset of the operation is the fifth element on the stack.
-                        let dest_offset = try_or_return!(interpreter.stack().peek(5)).saturating_to::<u64>();
-
-                        // The size of the data that will be copied is the sixth element on the stack.
-                        let size = try_or_return!(interpreter.stack().peek(6)).saturating_to::<u64>();
-
-                        // If none of the allowed ranges contain [dest_offset, dest_offset + size),
-                        // memory outside of the expected ranges has been touched. If the opcode
-                        // only reads from memory, this is okay as long as the memory is not expanded.
-                        let fail_cond = !ranges.iter().any(|range| {
-                            range.contains(&dest_offset) &&
-                                range.contains(&(dest_offset + size.saturating_sub(1)))
-                        });
-
-                        // If the failure condition is met, set the output buffer to a revert string
-                        // that gives information about the allowed ranges and revert.
-                        if fail_cond {
-                            // SPECIAL CASE: When a call to `stopExpectSafeMemory` is performed, this is allowed.
-                            // It allocated calldata at the current free memory pointer, and will attempt to read
-                            // from this memory region to perform the call.
-                            let to = Address::from_word(try_or_return!(interpreter.stack().peek(1)).to_be_bytes::<32>().into());
-                            if to == CHEATCODE_ADDRESS {
-                                let args_offset = try_or_return!(interpreter.stack().peek(3)).saturating_to::<usize>();
-                                let args_size = try_or_return!(interpreter.stack().peek(4)).saturating_to::<usize>();
-                                // CALL has not expanded input memory yet.
-                                if args_size >= SELECTOR_LEN
-                                    && args_offset.saturating_add(args_size) <= interpreter.memory().len()
-                                {
-                                    let memory_word = interpreter.memory().slice(args_offset, args_size);
-                                    if memory_word[..SELECTOR_LEN] == stopExpectSafeMemoryCall::SELECTOR {
-                                        return
-                                    }
-                                }
-                            }
-
-                            disallowed_mem_write(dest_offset, size, interpreter, ranges);
-                            return
-                        }
-                    }
-
-                    $(op::$opcode => {
-                        // The destination offset of the operation.
-                        let dest_offset = try_or_return!(interpreter.stack().peek($offset_depth)).saturating_to::<u64>();
-
-                        // The size of the data that will be copied.
-                        let size = try_or_return!(interpreter.stack().peek($size_depth)).saturating_to::<u64>();
-
-                        // If none of the allowed ranges contain [dest_offset, dest_offset + size),
-                        // memory outside of the expected ranges has been touched. If the opcode
-                        // only reads from memory, this is okay as long as the memory is not expanded.
-                        let fail_cond = !ranges.iter().any(|range| {
-                                range.contains(&dest_offset) &&
-                                    range.contains(&(dest_offset + size.saturating_sub(1)))
-                            }) && ($writes ||
-                                [dest_offset, (dest_offset + size).saturating_sub(1)].into_iter().any(|offset| {
-                                    offset >= interpreter.memory().len() as u64
-                                })
-                            );
-
-                        // If the failure condition is met, set the output buffer to a revert string
-                        // that gives information about the allowed ranges and revert.
-                        if fail_cond {
-                            disallowed_mem_write(dest_offset, size, interpreter, ranges);
-                            return
-                        }
-                    })*
-
-                    _ => {}
                 }
             }
         }
-
-        // Check if the current opcode can write to memory, and if so, check if the memory
-        // being written to is registered as safe to modify.
-        mem_opcode_match!(
-            (CALLDATACOPY, 0, 2, true),
-            (CODECOPY, 0, 2, true),
-            (RETURNDATACOPY, 0, 2, true),
-            (EXTCODECOPY, 1, 3, true),
-            (CALLCODE, 5, 6, true),
-            (STATICCALL, 4, 5, true),
-            (DELEGATECALL, 4, 5, true),
-            (KECCAK256, 0, 1, false),
-            (LOG0, 0, 1, false),
-            (LOG1, 0, 1, false),
-            (LOG2, 0, 1, false),
-            (LOG3, 0, 1, false),
-            (LOG4, 0, 1, false),
-            (CREATE, 1, 2, false),
-            (CREATE2, 1, 2, false),
-            (RETURN, 0, 1, false),
-            (REVERT, 0, 1, false),
-        );
+        disallowed_mem_write(offset, size, interpreter, ranges);
     }
 
     #[cold]

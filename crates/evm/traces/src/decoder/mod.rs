@@ -1317,6 +1317,14 @@ impl CallTraceDecoder {
         if let Some(redacted) = self.redact_cheatcode_secret_inputs(func, data) {
             return Some(redacted);
         }
+        let redact_document = |token: &str| {
+            if self.verbosity >= 5 {
+                return None;
+            }
+            let mut decoded = func.abi_decode_input(&data[SELECTOR_LEN..]).ok()?;
+            decoded[0] = DynSolValue::String(token.to_string());
+            Some(decoded.iter().map(format_token).collect())
+        };
         match func.name.as_str() {
             "expectRevert" => {
                 let decoded = data
@@ -1338,66 +1346,32 @@ impl CallTraceDecoder {
                         .collect(),
                 )
             }
-            "parseJson" |
-            "parseJsonUint" |
-            "parseJsonUintArray" |
-            "parseJsonInt" |
-            "parseJsonIntArray" |
-            "parseJsonString" |
-            "parseJsonStringArray" |
-            "parseJsonAddress" |
-            "parseJsonAddressArray" |
-            "parseJsonBool" |
-            "parseJsonBoolArray" |
-            "parseJsonBytes" |
-            "parseJsonBytesArray" |
-            "parseJsonBytes32" |
-            "parseJsonBytes32Array" |
-            "writeJson" |
-            // `keyExists` is being deprecated in favor of `keyExistsJson`. It will be removed in future versions.
-            "keyExists" |
-            "keyExistsJson" |
-            "serializeBool" |
-            "serializeUint" |
-            "serializeUintToHex" |
-            "serializeInt" |
-            "serializeAddress" |
-            "serializeBytes32" |
-            "serializeString" |
-            "serializeBytes" => {
-                if self.verbosity >= 5 {
-                    None
-                } else {
-                    let mut decoded = func.abi_decode_input(&data[SELECTOR_LEN..]).ok()?;
-                    let token = if func.name.as_str() == "parseJson" ||
-                        // `keyExists` is being deprecated in favor of `keyExistsJson`. It will be removed in future versions.
-                        func.name.as_str() == "keyExists" ||
-                        func.name.as_str() == "keyExistsJson"
-                    {
-                        "<JSON file>"
-                    } else {
-                        "<stringified JSON>"
-                    };
-                    decoded[0] = DynSolValue::String(token.to_string());
-                    Some(decoded.iter().map(format_token).collect())
-                }
-            }
-            s if s.contains("Toml") => {
-                if self.verbosity >= 5 {
-                    None
-                } else {
-                    let mut decoded = func.abi_decode_input(&data[SELECTOR_LEN..]).ok()?;
-                    let token = if func.name.as_str() == "parseToml" ||
-                        func.name.as_str() == "keyExistsToml"
-                    {
-                        "<TOML file>"
-                    } else {
-                        "<stringified TOML>"
-                    };
-                    decoded[0] = DynSolValue::String(token.to_string());
-                    Some(decoded.iter().map(format_token).collect())
-                }
-            }
+            "parseJson" | "keyExists" | "keyExistsJson" => redact_document("<JSON file>"),
+            "parseJsonUint"
+            | "parseJsonUintArray"
+            | "parseJsonInt"
+            | "parseJsonIntArray"
+            | "parseJsonString"
+            | "parseJsonStringArray"
+            | "parseJsonAddress"
+            | "parseJsonAddressArray"
+            | "parseJsonBool"
+            | "parseJsonBoolArray"
+            | "parseJsonBytes"
+            | "parseJsonBytesArray"
+            | "parseJsonBytes32"
+            | "parseJsonBytes32Array"
+            | "writeJson"
+            | "serializeBool"
+            | "serializeUint"
+            | "serializeUintToHex"
+            | "serializeInt"
+            | "serializeAddress"
+            | "serializeBytes32"
+            | "serializeString"
+            | "serializeBytes" => redact_document("<stringified JSON>"),
+            "parseToml" | "keyExistsToml" => redact_document("<TOML file>"),
+            s if s.contains("Toml") => redact_document("<stringified TOML>"),
             "sign" | "signCompact" => {
                 // Digest-only and signer-address overloads carry no key material.
                 let decoded = func.abi_decode_input(data.get(SELECTOR_LEN..)?).ok()?;
@@ -1419,28 +1393,26 @@ impl CallTraceDecoder {
     /// Returns `None` when the call carries no secret. This is the single source of truth for
     /// both the decoded arguments and [`Self::redact_raw_cheatcode_secrets`].
     fn redact_cheatcode_secret_inputs(&self, func: &Function, data: &[u8]) -> Option<Vec<String>> {
+        let first_type = func.inputs.first().map(|input| input.ty.as_str());
+        let redact_signing_key = |index: usize| {
+            // Fail closed rather than letting generic rendering expose undecodable key material.
+            let Ok(mut decoded) = func.abi_decode_input(&data[SELECTOR_LEN..]) else {
+                return Some(vec!["<redacted>".to_string()]);
+            };
+            decoded[index] = DynSolValue::String("<pk>".to_string());
+            if func.name == "signWithNonceUnsafe" {
+                // The raw ECDSA nonce and returned signature can reveal the private key.
+                decoded[2] = DynSolValue::String("<nonce>".to_string());
+            }
+            Some(decoded.iter().map(|value| self.format_value(value)).collect())
+        };
         match func.name.as_str() {
             "addr" | "createEd25519Key" | "createWallet" | "deriveKey" | "publicKeyEd25519"
-            | "publicKeyP256" | "rememberKey" | "rememberKeys" => {
-                // Redact private key in all cases
+            | "publicKeyP256" | "rememberKey" | "rememberKeys" => Some(vec!["<pk>".to_string()]),
+            "broadcast" | "startBroadcast" if first_type == Some("uint256") => {
                 Some(vec!["<pk>".to_string()])
             }
-            "broadcast" | "startBroadcast" => {
-                // Redact private key if defined
-                // broadcast(uint256) / startBroadcast(uint256)
-                func.inputs
-                    .first()
-                    .is_some_and(|input| input.ty == "uint256")
-                    .then(|| vec!["<pk>".to_string()])
-            }
-            "getNonce" => {
-                // Redact private key if defined
-                // getNonce(Wallet)
-                func.inputs
-                    .first()
-                    .is_some_and(|input| input.ty == "tuple")
-                    .then(|| vec!["<pk>".to_string()])
-            }
+            "getNonce" if first_type == Some("tuple") => Some(vec!["<pk>".to_string()]),
             "sign"
             | "signCompact"
             | "signP256"
@@ -1449,44 +1421,12 @@ impl CallTraceDecoder {
             | "signConfigurableAccount"
             | "signKeychainConfigurableAccount"
             | "signTypedData"
-                if !matches!(
-                    func.inputs.first().map(|input| input.ty.as_str()),
-                    Some("bytes32" | "address" | "string")
-                ) =>
+                if !matches!(first_type, Some("bytes32" | "address" | "string")) =>
             {
-                // Fail closed: when the arguments of a key-taking cheatcode cannot be
-                // decoded, redact everything instead of deferring to generic rendering.
-                let Ok(mut decoded) = func.abi_decode_input(&data[SELECTOR_LEN..]) else {
-                    return Some(vec!["<redacted>".to_string()]);
-                };
-
-                // Redact private key and replace in trace: the first parameter is a raw
-                // private key (uint256), a Wallet struct (tuple), or a list of owner keys
-                // (uint256[] or OwnerKey[]).
-                decoded[0] = DynSolValue::String("<pk>".to_string());
-                Some(decoded.iter().map(|value| self.format_value(value)).collect())
+                redact_signing_key(0)
             }
-            "signWithNonceUnsafe" => {
-                let Ok(mut decoded) = func.abi_decode_input(&data[SELECTOR_LEN..]) else {
-                    return Some(vec!["<redacted>".to_string()]);
-                };
-                // Redact private key and nonce and replace in trace for
-                // signWithNonceUnsafe(uint256 privateKey, bytes32 digest, uint256 nonce).
-                // The nonce is the raw ECDSA k value: together with the digest and the
-                // returned signature it allows recovering the private key.
-                decoded[0] = DynSolValue::String("<pk>".to_string());
-                decoded[2] = DynSolValue::String("<nonce>".to_string());
-                Some(decoded.iter().map(|value| self.format_value(value)).collect())
-            }
-            "signEd25519" => {
-                let Ok(mut decoded) = func.abi_decode_input(&data[SELECTOR_LEN..]) else {
-                    return Some(vec!["<redacted>".to_string()]);
-                };
-                // Redact private key and replace in trace for
-                // signEd25519(bytes namespace, bytes message, bytes32 privateKey)
-                decoded[2] = DynSolValue::String("<pk>".to_string());
-                Some(decoded.iter().map(|value| self.format_value(value)).collect())
-            }
+            "signWithNonceUnsafe" => redact_signing_key(0),
+            "signEd25519" => redact_signing_key(2),
             "signDelegation" | "signAndAttachDelegation" => {
                 let Ok(mut decoded) = func.abi_decode_input(&data[SELECTOR_LEN..]) else {
                     return Some(vec!["<redacted>".to_string()]);
