@@ -1,11 +1,7 @@
-use super::{
-    CoverageItemKind, ExecutionAnchor, ExecutionAnchorKind, ItemAnchor, ItemAnchors, SourceLocation,
-};
-use crate::analysis::{
-    BranchKind, EmptySpecialFunctionKind, IfArms, SourceAnalysis, TernaryArms, UniqueCallee,
-};
+use super::{CoverageItemKind, ExecutionAnchor, ItemAnchor, ItemAnchors, SourceLocation};
+use crate::analysis::{BranchKind, IfArms, SourceAnalysis, TernaryArms, UniqueCallee};
 use alloy_primitives::{U256, map::rustc_hash::FxHashSet};
-use evm2::interpreter::op as opcode;
+use evm2::interpreter::opcode::{OpCode, op as opcode};
 use eyre::ensure;
 use foundry_compilers::artifacts::sourcemap::{Jump, SourceElement, SourceMap};
 use foundry_evm_core::{bytecode::InstIter, ic::IcPcMap};
@@ -62,14 +58,15 @@ pub fn find_anchors(
     let index = AnchorIndex::new(bytecode, source_map, ic_pc_map);
     // Path 0 is the fallthrough and path 1 the jump target, unless `swapped`. The jump target
     // counts the jump's executions minus its fallthrough's.
-    let select_branch = |(fallthrough, taken): (ItemAnchor, ItemAnchor), path_id, swapped| {
-        let jump = Some(fallthrough.instruction - 1);
-        match (path_id, swapped) {
-            (0, false) | (1, true) => (fallthrough, None, Vec::new()),
-            (1, false) | (0, true) => (taken, jump, Vec::new()),
-            _ => panic!("too many path IDs for branch"),
-        }
-    };
+    let select_branch =
+        |(fallthrough, taken): (ItemAnchor, ItemAnchor), path_id, swapped, entries| {
+            let jump = Some(fallthrough.instruction - 1);
+            match (path_id, swapped) {
+                (0, false) | (1, true) => (fallthrough, None, entries),
+                (1, false) | (0, true) => (taken, jump, entries),
+                _ => panic!("too many path IDs for branch"),
+            }
+        };
     let mut seen_sources = FxHashSet::default();
     source_map
         .iter()
@@ -88,19 +85,14 @@ pub fn find_anchors(
                 {
                     return Some((anchor, jump, vec![]));
                 }
-                hints
+                let anchor = hints
                     .alias_function
                     .as_ref()
-                    .and_then(|function| {
-                        index.alias_return(item_id, function).map(|anchor| (anchor, None, vec![]))
-                    })
+                    .and_then(|function| index.alias_return(item_id, function))
                     .or_else(|| {
-                        hints.unique_callee.as_ref().and_then(|hint| {
-                            index
-                                .unique_callee_entry(item_id, hint)
-                                .map(|anchor| (anchor, None, vec![]))
-                        })
-                    })
+                        index.unique_callee_entry(item_id, hints.unique_callee.as_ref()?)
+                    })?;
+                Some((anchor, None, vec![]))
             };
             if let CoverageItemKind::Branch { branch_id, path_id, .. } = item.kind
                 && let Some(BranchKind::If(arms)) =
@@ -126,7 +118,7 @@ pub fn find_anchors(
                         |_| {
                             index
                                 .branch(item_id, &item.loc, false, None)
-                                .map(|anchors| select_branch(anchors, 1, false))
+                                .map(|anchors| select_branch(anchors, 1, false, vec![]))
                         },
                     )
                 }
@@ -156,8 +148,7 @@ pub fn find_anchors(
                                 .unwrap_or_else(|| index.jump_is_body(&anchors, body)),
                             None | Some(BranchKind::If(_)) => false,
                         };
-                        let (anchor, jump, _) = select_branch(anchors, path_id, swapped);
-                        (anchor, jump, entries)
+                        select_branch(anchors, path_id, swapped, entries)
                     })
                 }
                 CoverageItemKind::Function { .. } => {
@@ -191,14 +182,8 @@ pub fn find_execution_anchors(
     analysis
         .empty_special_function_ids(source_id, contract_name)
         .filter_map(|item_id| {
-            analysis.empty_special_function_kind(item_id).map(|kind| ExecutionAnchor {
-                item_id,
-                kind: match kind {
-                    EmptySpecialFunctionKind::Constructor => ExecutionAnchorKind::Constructor,
-                    EmptySpecialFunctionKind::Receive => ExecutionAnchorKind::Receive,
-                    EmptySpecialFunctionKind::Fallback => ExecutionAnchorKind::Fallback,
-                },
-            })
+            let kind = analysis.empty_special_function_kind(item_id)?;
+            Some(ExecutionAnchor { item_id, kind })
         })
         .collect()
 }
@@ -262,15 +247,7 @@ impl<'a> AnchorIndex<'a> {
         let mut prev_target = None;
         for (ic, (pc, inst)) in InstIter::new(bytecode).with_pc().enumerate() {
             opcodes.push(inst.opcode.get());
-            falls_through.push(!matches!(
-                prev,
-                opcode::JUMP
-                    | opcode::STOP
-                    | opcode::RETURN
-                    | opcode::REVERT
-                    | opcode::INVALID
-                    | opcode::SELFDESTRUCT
-            ));
+            falls_through.push(prev != opcode::JUMP && !is_halt(prev));
             pcs.push(pc as u32);
             match inst.opcode.get() {
                 opcode::JUMPDEST => jumpdests.push((pc, ic)),
@@ -283,11 +260,7 @@ impl<'a> AnchorIndex<'a> {
                         run_ends.push(ic);
                     }
                 }
-                opcode::STOP
-                | opcode::RETURN
-                | opcode::REVERT
-                | opcode::INVALID
-                | opcode::SELFDESTRUCT => run_ends.push(ic),
+                op if is_halt(op) => run_ends.push(ic),
                 _ => {}
             }
             prev_target = (opcode::PUSH1..=opcode::PUSH4)
@@ -301,15 +274,11 @@ impl<'a> AnchorIndex<'a> {
                 // A JUMPDEST begins a basic block, so a failure stub led by one is part of its run.
                 // Adjacent JUMPDESTs share the run started by the first.
                 opcode::JUMPDEST if prev != opcode::JUMPDEST => run_start = ic,
-                opcode::JUMP
-                | opcode::JUMPI
-                | opcode::STOP
-                | opcode::RETURN
-                | opcode::SELFDESTRUCT => run_start = ic + 1,
+                op if ends_block(op) => run_start = ic + 1,
                 _ => {}
             }
             prev = inst.opcode.get();
-            if (opcode::PUSH1..=opcode::PUSH32).contains(&inst.opcode.get()) {
+            if inst.opcode.is_push() {
                 // Stop where the source map ends.
                 if source_map.get(ic).is_none() {
                     break;
@@ -342,11 +311,7 @@ impl<'a> AnchorIndex<'a> {
         for (ic, &op) in opcodes.iter().enumerate().rev() {
             next = match op {
                 opcode::JUMP | opcode::JUMPI => true,
-                opcode::STOP
-                | opcode::RETURN
-                | opcode::REVERT
-                | opcode::INVALID
-                | opcode::SELFDESTRUCT => false,
+                op if is_halt(op) => false,
                 _ => next,
             };
             reaches_jump[ic] = next;
@@ -481,13 +446,17 @@ impl<'a> AnchorIndex<'a> {
         jump.is_some_and(|jump| self.starts_in_range(jump - 1, loc))
     }
 
-    /// Returns whether the first instruction at `pc` after any `JUMPDEST`s is mapped inside `loc`.
-    fn starts_in(&self, pc: u32, loc: &SourceLocation) -> bool {
-        let Ok(mut ic) = self.pcs.binary_search(&pc) else { return false };
+    /// Source element at `pc`, skipping leading `JUMPDEST`s.
+    fn block_start(&self, pc: u32) -> Option<&SourceElement> {
+        let mut ic = self.pcs.binary_search(&pc).ok()?;
         while self.pcs.get(ic).is_some_and(|&p| self.bytecode[p as usize] == opcode::JUMPDEST) {
             ic += 1;
         }
-        self.maps_inside(ic, loc)
+        self.source_map.get(ic)
+    }
+
+    fn starts_in(&self, pc: u32, loc: &SourceLocation) -> bool {
+        self.block_start(pc).is_some_and(|element| is_within_source_span(element, loc))
     }
 
     /// Returns whether the instruction `ic` is mapped inside `loc`.
@@ -533,19 +502,10 @@ impl<'a> AnchorIndex<'a> {
     fn block_maps_inside(&self, pc: u32, loc: &SourceLocation) -> bool {
         let Ok(start) = self.pcs.binary_search(&pc) else { return false };
         for (ic, &next) in self.pcs.iter().enumerate().skip(start) {
-            if self.source_map.get(ic).is_some_and(|element| is_within_source_span(element, loc)) {
+            if self.maps_inside(ic, loc) {
                 return true;
             }
-            if matches!(
-                self.bytecode[next as usize],
-                opcode::JUMP
-                    | opcode::JUMPI
-                    | opcode::STOP
-                    | opcode::RETURN
-                    | opcode::REVERT
-                    | opcode::INVALID
-                    | opcode::SELFDESTRUCT
-            ) {
+            if ends_block(self.bytecode[next as usize]) {
                 break;
             }
         }
@@ -719,11 +679,7 @@ impl<'a> AnchorIndex<'a> {
         let mut anchors = None;
         for &(ic, next_pc, immediate) in &self.branches {
             let matches = if exact {
-                self.source_map.get(ic + 1).is_some_and(|jump| {
-                    jump.index() == Some(loc.source_id as u32)
-                        && jump.offset() == loc.bytes.start
-                        && jump.length() == loc.len()
-                })
+                self.source_map.get(ic + 1).is_some_and(|jump| exact_span(jump, loc))
             } else {
                 is_in_source_range(&self.source_map[ic], loc)
             };
@@ -783,11 +739,7 @@ impl<'a> AnchorIndex<'a> {
         // Solar to no source, but the `if`'s own jump is mapped to the whole statement, while a
         // check's is mapped to the expression it guards.
         let fails_in_condition = |pc: u32, unmapped: bool| {
-            let Ok(mut ic) = self.pcs.binary_search(&pc) else { return false };
-            while self.pcs.get(ic).is_some_and(|&p| self.bytecode[p as usize] == opcode::JUMPDEST) {
-                ic += 1;
-            }
-            self.source_map.get(ic).is_some_and(|element| {
+            self.block_start(pc).is_some_and(|element| {
                 (unmapped && element.index().is_none()) || in_condition(element)
             }) && self.fails(pc)
         };
@@ -990,12 +942,7 @@ impl<'a> AnchorIndex<'a> {
                         next = push.and_then(|target| self.pcs.binary_search(&target).ok());
                         break;
                     }
-                    opcode::JUMPI
-                    | opcode::STOP
-                    | opcode::RETURN
-                    | opcode::REVERT
-                    | opcode::INVALID
-                    | opcode::SELFDESTRUCT => return trace,
+                    op if ends_block(op) => return trace,
                     op @ opcode::PUSH1..=opcode::PUSH4 => {
                         let immediate = &self.bytecode[pc as usize + 1..];
                         let len = (op - opcode::PUSH0) as usize;
@@ -1075,11 +1022,7 @@ impl<'a> AnchorIndex<'a> {
     /// entry, an explicit function-exit marker mapped to the declaration or the closing brace, and
     /// a pure return stub; never infer hits for inlined or aborting code.
     fn alias_return(&self, item_id: u32, function: &SourceLocation) -> Option<ItemAnchor> {
-        let exact = |element: &SourceElement| {
-            element.index() == Some(function.source_id as u32)
-                && element.offset() == function.bytes.start
-                && element.length() == function.len()
-        };
+        let exact = |element: &SourceElement| exact_span(element, function);
         let closing_brace = |element: &SourceElement| {
             element.index() == Some(function.source_id as u32)
                 && element.offset() == function.bytes.end.saturating_sub(1)
@@ -1127,13 +1070,8 @@ impl<'a> AnchorIndex<'a> {
         item_id: u32,
         guard: &super::RevertGuard,
     ) -> Option<(ItemAnchor, Option<u32>)> {
-        let loc = &guard.condition;
         let mut decisions = self.branches.iter().filter(|&&(ic, _, _)| {
-            self.source_map.get(ic + 1).is_some_and(|jump| {
-                jump.index() == Some(loc.source_id as u32)
-                    && jump.offset() == loc.bytes.start
-                    && jump.length() == loc.len()
-            })
+            self.source_map.get(ic + 1).is_some_and(|jump| exact_span(jump, &guard.condition))
         });
         let &(_, jump_pc, immediate) = decisions.next()?;
         if decisions.next().is_some() || self.bytecode.get(jump_pc + 1) == Some(&opcode::JUMPDEST) {
@@ -1161,19 +1099,14 @@ impl<'a> AnchorIndex<'a> {
             .skip_while(|(_, (pc, _))| *pc < start)
             .take(32)
         {
-            match instruction.opcode.get() {
-                opcode::JUMP
-                | opcode::JUMPI
-                | opcode::REVERT
-                | opcode::INVALID
-                | opcode::STOP
-                | opcode::RETURN
-                | opcode::SELFDESTRUCT
-                | opcode::CALL
-                | opcode::STATICCALL
-                | opcode::DELEGATECALL
-                | opcode::CALLCODE => return false,
-                _ => {}
+            let op = instruction.opcode.get();
+            if ends_block(op)
+                || matches!(
+                    op,
+                    opcode::CALL | opcode::STATICCALL | opcode::DELEGATECALL | opcode::CALLCODE
+                )
+            {
+                return false;
             }
             if self.source_map.get(ic).is_some_and(|element| {
                 element.index() == Some(guard.function.source_id as u32)
@@ -1240,6 +1173,21 @@ fn constant_revert_selector(bytecode: &[u8], pc: usize) -> Option<[u8; 4]> {
     None
 }
 
+fn is_halt(op: u8) -> bool {
+    // Unknown bytes have terminating metadata but are not explicit halts in the source map.
+    OpCode::new(op).is_some_and(|op| op.info().is_terminating())
+}
+
+fn ends_block(op: u8) -> bool {
+    matches!(op, opcode::JUMP | opcode::JUMPI) || is_halt(op)
+}
+
+fn exact_span(element: &SourceElement, location: &SourceLocation) -> bool {
+    element.index() == Some(location.source_id as u32)
+        && element.offset() == location.bytes.start
+        && element.length() == location.len()
+}
+
 /// Returns whether `instruction` is in one of the ordered, disjoint `runs`.
 fn in_reverting_run(runs: &[Range<usize>], instruction: usize) -> bool {
     let next = runs.partition_point(|run| run.end <= instruction);
@@ -1258,22 +1206,11 @@ fn is_within_source_span(element: &SourceElement, location: &SourceLocation) -> 
 
 /// Calculates whether `element` is within the range of the target `location`.
 fn is_in_source_range(element: &SourceElement, location: &SourceLocation) -> bool {
-    // Source IDs must match.
-    let source_ids_match = element.index_i32() == location.source_id as i32;
-    if !source_ids_match {
-        return false;
-    }
-
-    // Needed because some source ranges in the source map mark the entire contract...
-    let is_within_start = element.offset() >= location.bytes.start;
-    if !is_within_start {
-        return false;
-    }
-
-    let start_of_ranges = location.bytes.start.max(element.offset());
-    let end_of_ranges =
-        (location.bytes.start + location.len()).min(element.offset() + element.length());
-    start_of_ranges <= end_of_ranges
+    // Exclude enclosing spans, but allow the element to extend past a trailing semicolon.
+    element.index_i32() == location.source_id as i32
+        && element.offset() >= location.bytes.start
+        && element.offset()
+            <= (location.bytes.start + location.len()).min(element.offset() + element.length())
 }
 
 #[cfg(test)]

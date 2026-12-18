@@ -301,6 +301,24 @@ struct ReplayOutcome {
     failed_replays: usize,
 }
 
+impl ReplayOutcome {
+    fn new(len: usize) -> Self {
+        Self {
+            keep_entry: true,
+            new_coverage: false,
+            new_edge: false,
+            cmp_seq: Vec::with_capacity(len),
+            failed_replays: 0,
+        }
+    }
+
+    fn unmatched(&mut self, reject: bool) {
+        self.failed_replays += 1;
+        self.cmp_seq.push(CmpHints::default());
+        self.keep_entry = !reject;
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct StatelessReplayTarget<'a> {
     pub function: &'a Function,
@@ -325,6 +343,12 @@ pub(crate) struct ReplayTarget<'a> {
     pub(crate) dynamic: Option<&'a DynamicTargetCtx<'a>>,
     /// Current invariant sender policy; persisted transactions from other senders are rejected.
     pub(crate) senders: Option<&'a SenderFilters>,
+}
+
+impl ReplayTarget<'_> {
+    fn can_replay(self, tx: &BasicTxDetails) -> bool {
+        WorkerCorpus::can_replay_tx(tx, self.stateless, self.fuzzed_contracts, self.senders)
+    }
 }
 
 /// How a corpus sequence is replayed.
@@ -877,80 +901,36 @@ fn replay_corpus_sequence_with_executor<FEN: FoundryEvmNetwork>(
     options: ReplayOptions,
 ) -> Result<ReplayOutcome> {
     let ReplayOptions { trace_sync, reject_unmatched_function, solve_patches } = options;
-    let mut cmp_seq = Vec::with_capacity(tx_seq.len());
-    let mut failed_replays = 0;
-    let mut new_coverage_for_entry = false;
-    let mut new_edge_for_entry = false;
-    let mut created: Vec<Address> = Vec::new();
+    let mut outcome = ReplayOutcome::new(tx_seq.len());
+    let mut created = Vec::new();
 
     for tx in tx_seq {
-        if WorkerCorpus::can_replay_tx(
-            tx,
-            target.stateless,
-            target.fuzzed_contracts,
-            target.senders,
-        ) {
-            let ReplayedCall { kind, result: call_result, new_coverage, new_edge: is_edge, cmp } =
-                replay_call(executor, tx, target, &mut coverage, solve_patches)?;
-            cmp_seq.push(cmp);
-            if new_coverage {
-                new_coverage_for_entry = true;
-                new_edge_for_entry |= is_edge;
-                if let Some(metrics) = coverage.metrics.as_deref_mut() {
-                    metrics.update_seen(is_edge);
-                }
-            }
-
-            if kind == CampaignCallKind::Accepted {
-                register_replay_created(
-                    &call_result.state_changeset,
-                    target.dynamic,
-                    target.fuzzed_contracts,
-                    &mut created,
-                );
-            }
-
-            if trace_sync {
-                trace!(
-                    target: "corpus",
-                    %new_coverage,
-                    ?tx,
-                    "replayed tx for syncing",
-                );
-            }
-        } else {
-            cmp_seq.push(CmpHints::default());
-            failed_replays += 1;
-
+        if !target.can_replay(tx) {
             // The campaign executes loaded sequences verbatim, so a persisted sequence with any
             // transaction outside the current targets, selectors, or senders must be dropped.
-            if reject_unmatched_function {
-                rollback_replay_created(target.fuzzed_contracts, created);
-                return Ok(ReplayOutcome {
-                    keep_entry: false,
-                    new_coverage: new_coverage_for_entry,
-                    new_edge: new_edge_for_entry,
-                    cmp_seq,
-                    failed_replays,
-                });
+            outcome.unmatched(reject_unmatched_function);
+            if !outcome.keep_entry {
+                break;
             }
+            continue;
+        }
+        let ReplayedCall { new_coverage, new_edge, cmp } =
+            replay_call(executor, tx, target, &mut coverage, solve_patches, &mut created)?;
+        outcome.cmp_seq.push(cmp);
+        if new_coverage {
+            outcome.new_coverage = true;
+            outcome.new_edge |= new_edge;
+        }
+        if trace_sync {
+            trace!(target: "corpus", %new_coverage, ?tx, "replayed tx for syncing");
         }
     }
     rollback_replay_created(target.fuzzed_contracts, created);
-
-    Ok(ReplayOutcome {
-        keep_entry: true,
-        new_coverage: new_coverage_for_entry,
-        new_edge: new_edge_for_entry,
-        cmp_seq,
-        failed_replays,
-    })
+    Ok(outcome)
 }
 
 /// A replayed call with what it added to the corpus.
-struct ReplayedCall<FEN: FoundryEvmNetwork> {
-    kind: CampaignCallKind,
-    result: RawCallResult<FEN>,
+struct ReplayedCall {
     new_coverage: bool,
     new_edge: bool,
     cmp: CmpHints,
@@ -966,7 +946,8 @@ fn replay_call<FEN: FoundryEvmNetwork>(
     target: ReplayTarget<'_>,
     coverage: &mut ReplayCoverage<'_>,
     solve_patches: bool,
-) -> Result<ReplayedCall<FEN>> {
+    created: &mut Vec<Address>,
+) -> Result<ReplayedCall> {
     let mut merge_and_solve = |executor: &Executor<FEN>, result: &mut RawCallResult<FEN>| {
         let (new_coverage, new_edge) = result.merge_all_coverage(
             coverage.history_map,
@@ -1010,7 +991,18 @@ fn replay_call<FEN: FoundryEvmNetwork>(
             .into_iter()
             .map(|cmp| ComparisonHint { lhs: cmp.op1, rhs: cmp.op2 }),
     );
-    Ok(ReplayedCall { kind, result, new_coverage, new_edge, cmp: CmpHints { operands, patches } })
+    if new_coverage && let Some(metrics) = coverage.metrics.as_deref_mut() {
+        metrics.update_seen(new_edge);
+    }
+    if kind == CampaignCallKind::Accepted {
+        register_replay_created(
+            &result.state_changeset,
+            target.dynamic,
+            target.fuzzed_contracts,
+            created,
+        );
+    }
+    Ok(ReplayedCall { new_coverage, new_edge, cmp: CmpHints { operands, patches } })
 }
 
 /// Replays persisted corpus sequences, executing each distinct prefix once.
@@ -1037,10 +1029,7 @@ fn replay_corpus_sequences<FEN: FoundryEvmNetwork>(
         children: Vec<usize>,
         /// Whether a sequence that measures patches runs this call.
         solve: bool,
-        replayed: bool,
-        new_coverage: bool,
-        new_edge: bool,
-        cmp: CmpHints,
+        replayed: Option<ReplayedCall>,
     }
 
     let mut nodes = vec![Node::default()];
@@ -1076,34 +1065,19 @@ fn replay_corpus_sequences<FEN: FoundryEvmNetwork>(
     while let Some((node, mut executor, created_len)) = pending.pop() {
         rollback_replay_created(target.fuzzed_contracts, created.split_off(created_len));
         let tx = nodes[node].tx.expect("only the root has no call");
-        if !WorkerCorpus::can_replay_tx(
-            tx,
-            target.stateless,
-            target.fuzzed_contracts,
-            target.senders,
-        ) {
+        if !target.can_replay(tx) {
             debug!(target: "corpus", ?tx, "persisted call is outside the current targets");
             continue;
         }
 
-        let ReplayedCall { kind, result: call_result, new_coverage, new_edge, cmp } =
-            replay_call(&mut executor, tx, target, &mut coverage, nodes[node].solve)?;
-        if new_coverage && let Some(metrics) = coverage.metrics.as_deref_mut() {
-            metrics.update_seen(new_edge);
-        }
-        if kind == CampaignCallKind::Accepted {
-            register_replay_created(
-                &call_result.state_changeset,
-                target.dynamic,
-                target.fuzzed_contracts,
-                &mut created,
-            );
-        }
-        let replayed = &mut nodes[node];
-        replayed.replayed = true;
-        replayed.new_coverage = new_coverage;
-        replayed.new_edge = new_edge;
-        replayed.cmp = cmp;
+        nodes[node].replayed = Some(replay_call(
+            &mut executor,
+            tx,
+            target,
+            &mut coverage,
+            nodes[node].solve,
+            &mut created,
+        )?);
 
         // The first child continues on this state; later children get their own clone.
         if let Some((&first, rest)) = nodes[node].children.split_first() {
@@ -1123,26 +1097,17 @@ fn replay_corpus_sequences<FEN: FoundryEvmNetwork>(
                 path.push(node);
                 node = nodes[node].parent;
             }
-            let mut outcome = ReplayOutcome {
-                keep_entry: true,
-                new_coverage: false,
-                new_edge: false,
-                cmp_seq: Vec::with_capacity(path.len()),
-                failed_replays: 0,
-            };
+            let mut outcome = ReplayOutcome::new(path.len());
             for &node in path.iter().rev() {
-                let node = &nodes[node];
-                if !node.replayed {
+                let Some(call) = &nodes[node].replayed else {
                     // Loaded sequences run verbatim, so a call outside the current targets,
                     // selectors, or senders drops the entry.
-                    outcome.keep_entry = false;
-                    outcome.failed_replays = 1;
-                    outcome.cmp_seq.push(CmpHints::default());
+                    outcome.unmatched(true);
                     break;
-                }
-                outcome.new_coverage |= node.new_coverage;
-                outcome.new_edge |= node.new_edge;
-                outcome.cmp_seq.push(node.cmp.clone());
+                };
+                outcome.new_coverage |= call.new_coverage;
+                outcome.new_edge |= call.new_edge;
+                outcome.cmp_seq.push(call.cmp.clone());
             }
             outcome
         })
@@ -1846,11 +1811,7 @@ impl WorkerCorpus {
     #[instrument(skip_all)]
     fn export_to_workers(&mut self, num_workers: usize) -> Result<()> {
         assert_eq!(self.id, 0, "master worker only");
-        if self.worker_dir.is_none() {
-            return Ok(());
-        }
-
-        let worker_dir = self.worker_dir.as_ref().unwrap();
+        let Some(worker_dir) = &self.worker_dir else { return Ok(()) };
         let master_corpus_dir = worker_dir.join(CORPUS_DIR);
         let startup_entries = if let Some(replay_dirs) = &self.initial_export_dirs {
             let mut seen_entries = HashSet::new();
@@ -1895,12 +1856,8 @@ impl WorkerCorpus {
         }
 
         let mut any_distributed = false;
-        let mut startup_delivered = true;
-        for path in &startup_entries {
-            let Some(name) = path.file_name() else {
-                startup_delivered = false;
-                continue;
-            };
+        let mut distribute = |path: &Path| {
+            let Some(name) = path.file_name() else { return false };
             let mut delivered_to_all = true;
             for target_dir in &target_dirs {
                 let sync_path = target_dir.join(name);
@@ -1911,22 +1868,14 @@ impl WorkerCorpus {
                     delivered_to_all = false;
                 }
             }
-            startup_delivered &= delivered_to_all;
+            delivered_to_all
+        };
+        let mut startup_delivered = true;
+        for path in &startup_entries {
+            startup_delivered &= distribute(path);
         }
-
         for (index, path) in pending_entries {
-            let Some(name) = path.file_name() else { continue };
-            let mut delivered_to_all = true;
-            for target_dir in &target_dirs {
-                let sync_path = target_dir.join(name);
-                if link_corpus_file(&path, &sync_path) {
-                    any_distributed = true;
-                    trace!(target: "corpus", name=%name.to_string_lossy(), ?target_dir, "distributed corpus");
-                } else {
-                    delivered_to_all = false;
-                }
-            }
-            if delivered_to_all {
+            if distribute(&path) {
                 delivered.insert(index);
             }
         }
@@ -2076,34 +2025,34 @@ impl WorkerCorpus {
     }
 }
 
+fn observed_tx(call: &ObservedCall) -> BasicTxDetails {
+    BasicTxDetails {
+        warp: None,
+        roll: None,
+        sender: call.caller,
+        call_details: CallDetails {
+            target: call.target,
+            calldata: call.calldata.clone(),
+            value: call.value,
+            gas_price: None,
+            gas_starvation: None,
+        },
+    }
+}
+
 fn sequence_from_observed(
     observed: &[ObservedCall],
     targets: &TargetedContracts,
     senders: &SenderFilters,
-    first_delay: Option<(Option<U256>, Option<U256>)>,
+    mut first_delay: Option<(Option<U256>, Option<U256>)>,
 ) -> Vec<BasicTxDetails> {
-    let mut first_delay = first_delay;
     observed
         .iter()
-        .filter_map(|call| {
-            let mut tx = BasicTxDetails {
-                warp: None,
-                roll: None,
-                sender: call.caller,
-                call_details: CallDetails {
-                    target: call.target,
-                    calldata: call.calldata.clone(),
-                    value: call.value,
-                    gas_price: None,
-                    gas_starvation: None,
-                },
-            };
-            (targets.can_replay(&tx) && senders.allows(tx.sender)).then(|| {
-                let (warp, roll) = first_delay.take().unwrap_or((None, None));
-                tx.warp = warp;
-                tx.roll = roll;
-                tx
-            })
+        .map(observed_tx)
+        .filter(|tx| targets.can_replay(tx) && senders.allows(tx.sender))
+        .map(|mut tx| {
+            (tx.warp, tx.roll) = first_delay.take().unwrap_or_default();
+            tx
         })
         .collect()
 }
@@ -2162,14 +2111,7 @@ fn sequence_from_test_trace(
         let tx = BasicTxDetails {
             warp: next_timestamp.checked_sub(timestamp).filter(|delay| !delay.is_zero()),
             roll: next_block_number.checked_sub(block_number).filter(|delay| !delay.is_zero()),
-            sender: call.caller,
-            call_details: CallDetails {
-                target: call.target,
-                calldata: call.calldata.clone(),
-                value: call.value,
-                gas_price: None,
-                gas_starvation: None,
-            },
+            ..observed_tx(call)
         };
         if targets.can_replay(&tx) && senders.allows(tx.sender) {
             timestamp = next_timestamp;
