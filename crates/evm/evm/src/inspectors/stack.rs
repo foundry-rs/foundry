@@ -9,7 +9,6 @@ use alloy_primitives::{
     Address, B256, Bytes, Log, TxKind, U256, keccak256,
     map::{AddressHashMap, AddressMap, AddressSet, HashSet},
 };
-use alloy_sol_types::{Revert, SolError};
 use evm2::{
     EvmFeatures, ExecutedTx, ExecutionError, Inspector, InspectorConfig, OpcodeSet,
     TxResultWithState,
@@ -25,7 +24,7 @@ use foundry_cheatcodes::{
 use foundry_common::{compile::Analysis, sh_warn};
 use foundry_config::FuzzCorpusConfig;
 use foundry_evm_core::{
-    backend::{Backend, transaction_error},
+    backend::{Backend, DatabaseError, transaction_error},
     constants::{CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER_CODEHASH},
     evm::{
         BlockEnvFor, DestructedAccount, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, ExecutedNested,
@@ -41,7 +40,7 @@ use foundry_evm_core::{
 };
 use foundry_evm_coverage::HitMaps;
 use foundry_evm_networks::{arbitrum, hyperevm};
-use foundry_evm_traces::{SparsedTraceArena, TraceRequirements};
+use foundry_evm_traces::{SparsedTraceArena, TraceRequirements, TransientStorageTracer};
 use std::{
     mem,
     ops::{Deref, DerefMut},
@@ -461,6 +460,7 @@ pub struct InspectorStackInner {
     pub script_execution_inspector: Option<Box<ScriptExecutionInspector>>,
     pub tempo_labels: Option<Box<TempoLabels>>,
     pub tracer: Option<Box<TracingInspector>>,
+    pub transient_storage_tracer: Option<Box<TransientStorageTracer>>,
 
     // FoundryInspectorExt and other internal data.
     /// Whether to collect sancov edge coverage from instrumented native crates.
@@ -1048,7 +1048,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         } else {
             self.debug_recorder = None;
         }
-        self.refresh_static_opcode_dispatch();
+        self.refresh_tracing();
     }
 
     /// Replaces the tracer, such as with one taken before changing the trace requirements.
@@ -1061,6 +1061,15 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
             self.revert_diag = Some(Default::default());
         }
         self.tracer = tracer;
+        self.refresh_tracing();
+    }
+
+    fn refresh_tracing(&mut self) {
+        if self.tracer.as_ref().is_some_and(|t| t.config().record_state_diff) {
+            self.transient_storage_tracer.get_or_insert_with(Default::default);
+        } else {
+            self.transient_storage_tracer = None;
+        }
         self.refresh_static_opcode_dispatch();
     }
 
@@ -1101,6 +1110,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
                     log_collector,
                     tempo_labels,
                     tracer,
+                    transient_storage_tracer,
                     revert_diag,
                     reverter,
                     ..
@@ -1109,6 +1119,8 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
 
         let trace_diagnostics =
             revert_diag.map(|revert_diag| revert_diag.into_diagnostics()).unwrap_or_default();
+        let transient_storage =
+            transient_storage_tracer.map(|transient| transient.changes).unwrap_or_default();
 
         let traces = tracer.map(|tracer| tracer.into_traces()).map(|arena| {
             let ignored = cheatcodes
@@ -1129,6 +1141,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
                 arena,
                 ignored,
                 diagnostics: trace_diagnostics,
+                transient_storage,
                 debug_steps: debug_recorder.as_deref_mut().map(DebugRecorder::finish),
             };
             traces.lift_single_top_level_call();
@@ -1237,6 +1250,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let backend = Some(&mut *self.backend);
         let cheats = self.cheatcodes.as_deref_mut();
         'inspectors: {
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.exit_node();
+            }
             if let Some(tracer) = &mut self.inner.tracer
                 && changed!(
                     result,
@@ -1301,6 +1317,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 )
             {
                 break 'inspectors;
+            }
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.exit_node();
             }
             if let Some(tracer) = &mut self.inner.tracer
                 && changed!(
@@ -1654,6 +1673,12 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 }
                 return outcome;
             }
+            // A failed fork read, such as an endpoint error, stops the running transaction as it
+            // would without isolation, instead of becoming a revert the caller can handle.
+            Err(HandlerError::Database(error)) if error.is_fatal() => {
+                let _ = interp.fail(error);
+                return not_executed(Bytes::new());
+            }
             // Should we match, encode and propagate error as a revert reason?
             Err(_) => return not_executed(Bytes::new()),
         };
@@ -1960,10 +1985,10 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let opcode = interp.opcode();
         if self.inner.hooked_steps.contains(opcode) {
             // Line coverage steps every opcode, so most of them reach only its hook. This mirrors
-            // what `step_hooks_slow` does for such an opcode.
+            // what `step_hooks_slow` does for such an opcode. While a storage hook can run, the
+            // cheatcodes step every opcode, so none of them comes here.
             let inner = &mut *self.inner;
             if !inner.line_coverage_slow_steps.contains(opcode)
-                && !self.cheatcodes.as_deref().is_some_and(Cheatcodes::is_storage_hook_active)
                 && let Some(line_coverage) = inner.line_coverage.as_deref_mut()
             {
                 inner.stepped = 0;
@@ -2016,6 +2041,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                     ],
                     |inspector| Inspector::<TypesFor<FEN>>::step(&mut **inspector, interp),
                 );
+                if let Some(tracer) = inner.tracer.as_deref()
+                    && let Some(transient) = inner.transient_storage_tracer.as_deref_mut()
+                {
+                    transient.start_step(interp, tracer);
+                }
             } else if let Some(script) = inner.script_execution_inspector.as_deref_mut() {
                 Inspector::<TypesFor<FEN>>::step(script, interp);
             }
@@ -2067,6 +2097,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 ],
                 |inspector| Inspector::<TypesFor<FEN>>::step_end(&mut **inspector, interp),
             );
+            if let Some(transient) = inner.transient_storage_tracer.as_deref_mut() {
+                transient.end_step(interp);
+            }
         }
 
         if self.inner.stepped & STEPPED_CHEAT != 0
@@ -2366,6 +2399,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             self.inner
                 .pending_call_traces
                 .push(PendingCallTrace { trace_idx, executed_address: None });
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.enter_node(trace_idx);
+            }
             if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
                 revert_diag.set_trace_node(trace_idx);
             }
@@ -2568,6 +2604,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             crate::utils::cold_path();
             let output = Inspector::<TypesFor<FEN>>::create(tracer, interp, message);
             let trace_idx = tracer.traces().nodes().len() - 1;
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.enter_node(trace_idx);
+            }
             if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
                 revert_diag.set_trace_node(trace_idx);
             }
@@ -2805,8 +2844,8 @@ impl InspectorStackInner {
 
     /// Returns the union of the opcodes of every inspector the step hooks call besides the
     /// cheatcodes, the part of it that the inspectors the `step_end` hook calls step, and whether
-    /// line coverage is the only inspector without a `step_end` hook. An inspector that does not
-    /// declare its opcodes steps all of them.
+    /// line coverage is the only step inspector without a `step_end` hook. An inspector that does
+    /// not declare its opcodes steps all of them.
     fn static_steps<FEN: FoundryEvmNetwork>(&self) -> (OpcodeSet, OpcodeSet, bool) {
         if !self.has_static_step_inspectors && !self.has_static_step_end_inspectors {
             return (OpcodeSet::EMPTY, OpcodeSet::EMPTY, false);
@@ -2833,8 +2872,8 @@ impl InspectorStackInner {
             steps
         };
         let end_steps = union(OpcodeSet::EMPTY, &step_end_inspectors);
-        // Matches the whole array, so that adding an inspector to it fails to compile until the
-        // fast path in `step_hooks` handles it.
+        // Matches the whole array, so that adding an inspector to it fails to compile until this
+        // accounts for it.
         let line_coverage_only = matches!(step_inspectors, [None, Some(_), None]);
         (union(end_steps, &step_inspectors), end_steps, line_coverage_only)
     }
@@ -3142,14 +3181,13 @@ fn handle_hyperevm_read_precompile<FEN: FoundryEvmNetwork>(
             result.gas.spend_all();
             return Some(result);
         }
-        // The endpoint could not answer, which says nothing about the call.
+        // The endpoint could not answer, which says nothing about the call, so execution stops
+        // like on any other failed fork read instead of letting the caller handle a revert.
         Err(err) => {
-            let error = format!("failed to read HyperEVM precompile {address}: {err}");
-            return Some(message_result(
-                message,
-                InstrStop::Revert,
-                Revert::from(error).abi_encode().into(),
-            ));
+            let err = err.wrap_err(format!("failed to read HyperEVM precompile {address}"));
+            let err = DatabaseError::AnyRequest(Arc::new(err));
+            let _ = interp.fail(evm2::DatabaseError::new(err, true));
+            return Some(message_result(message, InstrStop::Revert, Bytes::new()));
         }
     };
 
@@ -3320,8 +3358,24 @@ mod tests {
 
         stack.tracing_requirements(TraceRequirements::none().with_all_steps(true));
         assert_eq!(steps(&mut stack), OpcodeSet::ALL);
+        // A state diff steps storage and transient storage opcodes and the opcodes that end a
+        // frame, plus the revert diagnostic's.
         stack.tracing_requirements(TraceRequirements::none().with_state_changes(true));
-        assert_eq!(steps(&mut stack), OpcodeSet::ALL);
+        assert_eq!(
+            steps(&mut stack),
+            set(&[
+                op::REVERT,
+                op::EXTCODESIZE,
+                op::SLOAD,
+                op::SSTORE,
+                op::TLOAD,
+                op::TSTORE,
+                op::STOP,
+                op::RETURN,
+                op::INVALID,
+                op::SELFDESTRUCT,
+            ])
+        );
 
         // The fuzzer does not step, and cancellation polls at jumps and calls.
         stack.tracing_requirements(TraceRequirements::none().with_calls(true));

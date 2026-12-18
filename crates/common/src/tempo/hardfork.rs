@@ -1,18 +1,15 @@
 //! Tempo hardfork activation queries.
 
-use super::{keeps_fee_token_unset, resolve_and_set_fee_token};
+use super::{fee_token_balance, keeps_fee_token_unset, resolve_and_set_fee_token};
 use crate::{FoundryTransactionBuilder, provider::is_rpc_method_not_found};
 use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::{Address, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
-use alloy_sol_types::SolCall;
 use alloy_transport::{TransportError, TransportErrorKind};
 use eyre::Result;
 use serde::Deserialize;
-use tempo_alloy::{
-    chainspec::hardfork::TempoHardfork, contracts::precompiles::ITIP20, rpc::ForkSchedule,
-};
+use tempo_alloy::{chainspec::hardfork::TempoHardfork, rpc::ForkSchedule};
 use tempo_primitives::transaction::{FEE_PAYER_SIGNATURE_MARKER, TEMPO_EXPIRING_NONCE_KEY};
 
 #[derive(Debug, Deserialize)]
@@ -158,14 +155,7 @@ pub async fn held_fallback_fee_tokens<N: Network, P: Provider<N>>(
     let mut held = Vec::new();
     if fallback_tokens.len() > 1 {
         for &token in fallback_tokens {
-            // A fallback token missing from this chain, like OUSD on a devnet, fails the lookup.
-            let request = N::TransactionRequest::default()
-                .with_to(token)
-                .with_input(ITIP20::balanceOfCall { account }.abi_encode());
-            if let Ok(output) = provider.call(request).await
-                && let Ok(balance) = ITIP20::balanceOfCall::abi_decode_returns(&output)
-                && balance > U256::ZERO
-            {
+            if fee_token_balance(provider, token, account).await > U256::ZERO {
                 held.push(token);
             }
         }

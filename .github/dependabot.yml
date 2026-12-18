@@ -52,7 +52,3 @@ updates:
     multi-ecosystem-group: code-weekly
     cooldown:
       default-days: 7
-    # accounts 1.x is the Tempo ID SDK, which has no `Provider` export.
-    ignore:
-      - dependency-name: accounts
-        update-types: ["version-update:semver-major"]

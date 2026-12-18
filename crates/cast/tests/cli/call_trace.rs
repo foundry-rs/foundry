@@ -400,7 +400,7 @@ async fn cast_call_trace_selects_tempo_network(cmd: _) {
 // <https://github.com/foundry-rs/foundry/issues/15357>
 #[forgetest]
 async fn cast_call_trace_respects_gas_limits(prj: _, cmd: _) {
-    let (_api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let (_api, handle) = anvil::spawn(NodeConfig::test().with_gas_limit(Some(10_000_000))).await;
     let endpoint = handle.http_endpoint();
     prj.update_config(|config| config.gas_limit = 1_000_000.into());
 
@@ -410,6 +410,7 @@ async fn cast_call_trace_respects_gas_limits(prj: _, cmd: _) {
         r#"
 contract GasDependent {
     function run(uint256 maxGas) external view returns (uint256) {
+        require(block.gaslimit == 10_000_000, "wrong block gas limit");
         require(gasleft() < maxGas, "unrealistic gas limit");
         return gasleft();
     }

@@ -14,9 +14,6 @@ use crate::wallet_browser::{
     types::{BrowserSignRequest, BrowserTransactionRequest, Connection, SignRequest, SignType},
 };
 
-#[cfg(feature = "tempo")]
-use alloy_primitives::Bytes;
-
 #[derive(Clone, Debug)]
 pub struct BrowserSigner<N: Network> {
     server: Arc<BrowserWalletServer<N>>,
@@ -176,34 +173,6 @@ impl<N: Network> BrowserSigner<N> {
         *self.chain_id.write().expect("chain ID lock poisoned") = switched_chain_id;
 
         Ok(())
-    }
-
-    /// Ask the connected browser wallet to sign a Tempo `KeyAuthorization`, with this signer's
-    /// address as the root account.
-    ///
-    /// `key_authorization` is the authorization serialized as JSON, `authorization_chain_id` its
-    /// chain ID, and `digest` its signature hash. Rejects an authorization bound to a chain other
-    /// than the connected wallet's. Returns the signed authorization's RLP bytes unverified: see
-    /// [`BrowserWalletServer::request_key_authorization`](crate::wallet_browser::server::BrowserWalletServer::request_key_authorization).
-    #[cfg(feature = "tempo")]
-    pub async fn sign_key_authorization(
-        &self,
-        key_authorization: serde_json::Value,
-        authorization_chain_id: ChainId,
-        digest: B256,
-    ) -> Result<Bytes> {
-        let chain_id = self.chain_id();
-        if authorization_chain_id != 0 && authorization_chain_id != chain_id {
-            return Err(alloy_signer::Error::other(format!(
-                "KeyAuthorization chainId {authorization_chain_id} does not match connected \
-                 wallet chain ID {chain_id}",
-            )));
-        }
-
-        self.server
-            .request_key_authorization(key_authorization, digest, self.address)
-            .await
-            .map_err(alloy_signer::Error::other)
     }
 }
 

@@ -53,9 +53,10 @@ use foundry_evm_core::{
         CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS, MAGIC_ASSUME,
     },
     evm::{
-        BlockEnvFor, EthEvmNetwork, EvmEnvFor, FoundryEvmFor, FoundryEvmNetwork, InterpreterFor,
-        MessageFor, MessageResultFor, PersistentWrite, SnapshotRestores, SpecFor,
-        TransactionRequestFor, TxFor, TxResultFor, restore_access_warmth,
+        BlockEnvFor, EthEvmNetwork, EvmEnvFor, FoundryEvmFor, FoundryEvmNetwork,
+        FoundryExecutionHooks, InterpreterFor, MessageFor, MessageResultFor, PersistentWrite,
+        PrecompileStorageAccess, SnapshotRestores, SpecFor, TransactionRequestFor, TxFor,
+        TxResultFor, TypesFor, restore_access_warmth,
     },
     utils::opcodes,
 };
@@ -287,9 +288,6 @@ struct StorageHookInspectorState {
 pub struct GasMetering {
     /// True if gas metering is paused.
     pub paused: bool,
-    /// True if gas metering was resumed or reset during the test.
-    /// Used to reconcile gas when frame ends (if spent less than refunded).
-    pub touched: bool,
     /// True if gas metering should be reset to frame limit.
     pub reset: bool,
     /// Stores paused gas frames.
@@ -341,17 +339,13 @@ impl GasMetering {
 
     /// Resume paused gas metering.
     pub fn resume(&mut self) {
-        if self.paused {
-            self.paused = false;
-            self.touched = true;
-        }
+        self.paused = false;
         self.paused_frames.clear();
     }
 
     /// Reset gas to limit.
     pub fn reset(&mut self) {
         self.paused = false;
-        self.touched = true;
         self.reset = true;
         self.paused_frames.clear();
     }
@@ -1436,6 +1430,24 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         data
     }
 
+    /// Records the storage accesses native precompiles made since the last call boundary, or
+    /// discards them when not recording.
+    fn record_precompile_storage_accesses(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
+        TypesFor::<FEN>::track_precompile_storage_accesses(interp.host(), |access| {
+            if !self.recording_accesses {
+                return;
+            }
+            match access {
+                PrecompileStorageAccess::Read { address, slot } => {
+                    self.accesses.record_read(address, slot)
+                }
+                PrecompileStorageAccess::Write { address, slot } => {
+                    self.accesses.record_write(address, slot)
+                }
+            }
+        });
+    }
+
     /// Handles a call, accounting for whether the executor will isolate it as a transaction.
     ///
     /// If `isolate_call` is true, the executor owns the transaction nonce increment when the call
@@ -1448,6 +1460,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         executor: &mut dyn CheatcodesExecutor<FEN>,
         isolate_call: bool,
     ) -> Option<MessageResultFor<FEN>> {
+        // Settles accesses made outside any call, such as by fee handling, before cheatcodes run.
+        self.record_precompile_storage_accesses(interp);
         let tx_origin = interp.host().tx_env().origin;
         let curr_depth = usize::from(call.depth);
         let is_root = curr_depth == self.root_depth;
@@ -2102,10 +2116,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return OpcodeSet::ALL;
         }
         let mut steps = OpcodeSet::EMPTY;
-        // After a resume or reset, the gas check runs when a frame returns or reverts.
-        if self.gas_metering.touched {
-            steps = steps.union(FRAME_END_OPCODES);
-        }
         if self.recorded_account_diffs_stack.is_some() {
             steps = steps.union(STATE_DIFF_OPCODES);
         }
@@ -2377,10 +2387,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             self.meter_gas_end(interp);
         }
 
-        if self.gas_metering.touched {
-            self.meter_gas_check(interp);
-        }
-
         // `setArbitraryStorage` and `copyStorage`: add arbitrary values to storage.
         if self.core.arbitrary_storage.is_some() {
             self.arbitrary_storage_end(interp);
@@ -2576,6 +2582,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         outcome: &mut MessageResultFor<FEN>,
         backend: &mut dyn CheatcodesBackend<FEN>,
     ) {
+        self.record_precompile_storage_accesses(interp);
         let curr_depth = usize::from(call.depth);
         self.drop_next_call_gas_price(curr_depth);
         let halted_frame_gas = self
@@ -3378,24 +3385,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.gas_metering.reset = false;
     }
 
-    #[cold]
-    fn meter_gas_check(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
-        // The caller discards the gas and refund of a halting frame, so whichever other hook steps
-        // the halting instruction, its gas stays as the protocol leaves it.
-        if interp.result().is_err_and(|stop| !stop.is_halt()) {
-            // Reset gas if spent is less than refunded.
-            // This can happen if gas was paused / resumed or reset.
-            // https://github.com/foundry-rs/foundry/issues/4370
-            let gas = interp.gas();
-            if gas.spent() < u64::try_from(gas.refunded()).unwrap_or_default() {
-                interp.set_gas(Gas::new_with_execution_gas_and_reservoir(
-                    gas.limit(),
-                    gas.reservoir(),
-                ));
-            }
-        }
-    }
-
     /// Applies opcode-level overrides for `BASEFEE`, `GASPRICE`, `BLOBHASH` and `CHAINID`.
     ///
     /// Called from `step_end` *after* the opcode has executed and only when the
@@ -4099,10 +4088,6 @@ const LOG_EMITTING_OPCODES: OpcodeSet = opcodes([
     op::SELFDESTRUCT,
 ]);
 
-/// The instructions that end a frame with a result its caller reads: a halt discards the gas and
-/// refund of the frame.
-const FRAME_END_OPCODES: OpcodeSet = opcodes([op::STOP, op::RETURN, op::REVERT, op::SELFDESTRUCT]);
-
 /// The instructions that `startStateDiffRecording` records.
 const STATE_DIFF_OPCODES: OpcodeSet = opcodes([
     op::SELFDESTRUCT,
@@ -4448,10 +4433,6 @@ mod tests {
         assert_eq!(cheats.steps(), [op::SLOAD, op::SSTORE].into_iter().collect());
 
         cheats.recording_accesses = false;
-        cheats.gas_metering.touched = true;
-        assert_eq!(cheats.steps(), opcodes([op::STOP, op::RETURN, op::REVERT, op::SELFDESTRUCT]));
-
-        cheats.gas_metering.touched = false;
         cheats.recorded_account_diffs_stack = Some(Vec::new());
         assert_eq!(
             cheats.steps(),

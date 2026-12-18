@@ -39,9 +39,7 @@ use foundry_common::{
     },
 };
 use foundry_config::Config;
-use foundry_wallets::{
-    BrowserWalletOpts, WalletOpts, WalletSigner, wallet_browser::signer::BrowserSigner,
-};
+use foundry_wallets::{WalletOpts, WalletSigner, wallet_browser::signer::BrowserSigner};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Display;
@@ -455,9 +453,6 @@ pub enum KeyAuthorizationSubcommand {
 
         #[command(flatten)]
         wallet: Box<WalletOpts>,
-
-        #[command(flatten)]
-        browser: BrowserWalletOpts,
     },
 
     /// Decode and inspect a Tempo key authorization (signed or unsigned).
@@ -933,13 +928,8 @@ impl KeyAuthorizationSubcommand {
                     hex::encode_prefixed(&encoded),
                 )
             }
-            Self::Sign { authorization, configurable, rpc, account, wallet, browser } => {
+            Self::Sign { authorization, configurable, rpc, account, wallet } => {
                 if let Some(configurable_account) = configurable.account() {
-                    eyre::ensure!(
-                        !browser.browser,
-                        "browser wallets cannot sign as a configurable account owner; pass \
-                         browser approvals with --tempo.owner-signature"
-                    );
                     return sign_configurable_key_authorization(
                         authorization,
                         *configurable,
@@ -950,7 +940,7 @@ impl KeyAuthorizationSubcommand {
                     )
                     .await;
                 }
-                run_key_auth_sign(authorization, account, *wallet, browser).await
+                run_key_auth_sign(authorization, account, *wallet).await
             }
             Self::Inspect { authorization, account } => {
                 run_key_auth_inspect(&authorization, account)
@@ -1241,15 +1231,8 @@ async fn remaining_limit<P: Provider<TempoNetwork>>(
 // `cast keychain doctor`
 // ---------------------------------------------------------------------------
 //
-// TODO(OSS-160 follow-up): browser-wallet KeyAuthorization signing still needs a
-// wallet-facing probe once the upstream browser-wallet surface lands. TIP-1009
-// and sponsorship have config-level diagnostics below, but full fee-payer digest
+// TIP-1009 and sponsorship have config-level diagnostics below, but full fee-payer digest
 // validation needs a concrete transaction payload.
-//
-//   * Browser-wallet `KeyAuthorization` signing — wallet capability is being added in
-//     foundry-rs/foundry#14743 + foundry-rs/foundry-core#67 + foundry-rs/foundry-browser-wallet#67.
-//     Once merged, doctor can probe whether the connected browser/passkey wallet can sign the
-//     digest.
 
 /// A doctor check as `(name, label)`.
 type Check = (&'static str, &'static str);
@@ -2691,37 +2674,9 @@ async fn run_key_auth_sign(
     args: KeyAuthorizationArgs,
     account: Option<Address>,
     wallet: WalletOpts,
-    browser: BrowserWalletOpts,
 ) -> Result<()> {
     let is_admin = args.admin;
     let chain_id = args.chain_id;
-
-    // TODO: remove this check once browser supports T5/T6 KeyAuthorization fields. Guard before
-    // `browser.run()` so the browser flow never starts for unsupported authorizations.
-    if browser.browser && (args.witness.is_some() || is_admin || account.is_some()) {
-        eyre::bail!(
-            "browser key authorization signing does not support T5/T6 fields yet: witness, admin, account"
-        );
-    }
-    // TODO: remove once the browser wallet serializes configurable account key authorizations.
-    if browser.browser && args.key_type == AuthSignatureType::ConfigurableAccount {
-        eyre::bail!(
-            "browser key authorization signing does not support the configurable key type yet"
-        );
-    }
-
-    if let Some(browser) = browser.run::<TempoNetwork>().await? {
-        let signer_address = browser.address();
-        ensure_root_sender(signer_address, wallet.from, "key authorization")?;
-        // The browser path rejects admin/witness/account above, so there is nothing to bind.
-        let authorization = args.into_authorization(None)?;
-        let key_type = authorization.key_type;
-        let signature_hash = authorization.signature_hash();
-        let signed =
-            foundry_common::tempo::sign_key_authorization_with_browser(&browser, authorization)
-                .await?;
-        return print_signed_key_authorization(&signed, signature_hash, signer_address, key_type);
-    }
 
     let (signer, tempo_access_key) =
         foundry_common::tempo::maybe_signer(&wallet, Some(chain_id)).await?;
@@ -2730,7 +2685,7 @@ async fn run_key_auth_sign(
         (None, Some(wallet)) => wallet.key_id()?,
         _ => eyre::bail!(
             "a signer is required to sign key authorizations; pass a signer with \
-             --browser, --private-key, --keystore, Ledger, Trezor, AWS, GCP, or Turnkey"
+             --private-key, --keystore, Ledger, Trezor, AWS, GCP, or Turnkey"
         ),
     };
 
@@ -3126,9 +3081,9 @@ async fn keychain_wallet_signer(
         eyre::bail!(
             "submitting AccountKeychain admin mutators (authorize / revoke / policy) signed by a \
              Tempo access key currently reverts on-chain with UnauthorizedCaller() on the pinned \
-             Tempo build, even for an active admin key. Use a root account signer (--browser for \
-             passkey roots, or --private-key / --keystore / Ledger / Trezor / AWS / GCP / Turnkey) \
-             for direct mutations."
+             Tempo build, even for an active admin key. Use a root account signer (--browser, \
+             --private-key / --keystore / Ledger / Trezor / AWS / GCP / Turnkey) for direct \
+             mutations."
         );
     }
     Ok(signer)
@@ -3146,7 +3101,7 @@ async fn keychain_root_wallet(
         Some(signer) => signer,
         None if print_sponsor_hash => eyre::bail!(
             "--tempo.print-sponsor-hash requires a root account signer, such as \
-             --browser, --private-key, or --keystore"
+             --private-key or --keystore"
         ),
         None => send_tx.eth.wallet.signer().await?,
     };
@@ -3178,6 +3133,7 @@ pub(crate) async fn send_keychain_tx(
     let explicit = tx_opts.tempo.has_configurable_account_options();
     let root_signer = if send_tx.browser.browser {
         eyre::ensure!(!explicit, "browser wallets cannot approve as a configurable account owner");
+        tx_opts.tempo.ensure_browser_unsponsored(true)?;
         resolve_keychain_root_signer(send_tx, expected_from, print_sponsor_hash).await?
     } else {
         // Only the account's owners can manage its keys.
@@ -3360,8 +3316,12 @@ pub(crate) async fn send_precompile_tx_with_root_signer(
     else {
         return Ok(KeychainTxOutcome::Aborted);
     };
-    apply_fee_payment::<TempoNetwork, _>(tempo_sponsor.as_ref(), fee_provider, &mut tx, from)
-        .await?;
+    if is_browser {
+        foundry_common::tempo::ensure_browser_request::<TempoNetwork>(&tx)?;
+    } else {
+        apply_fee_payment::<TempoNetwork, _>(tempo_sponsor.as_ref(), fee_provider, &mut tx, from)
+            .await?;
+    }
     before_submit()?;
 
     match root_signer {

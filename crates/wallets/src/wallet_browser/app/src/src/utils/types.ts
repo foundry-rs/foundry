@@ -1,10 +1,6 @@
 import type { Hex, TransactionReceipt, TransactionRequest } from "viem";
 
 declare global {
-  interface Window {
-    __ACCOUNTS_PROVIDER__?: unknown;
-  }
-
   interface WindowEventMap {
     "eip6963:announceProvider": EIP6963AnnounceProviderEvent;
     "eip6963:requestProvider": Event;
@@ -86,12 +82,6 @@ export type TxStatus = "pending" | "sent" | "mined" | "failed";
 // - `failed`:  the wallet rejected or signing failed
 export type SignStatus = "pending" | "signed" | "failed";
 
-// Status of a key authorization in the in-session history.
-// - `pending`:   user is being prompted to authorize
-// - `authorized`: wallet returned the signed key authorization
-// - `failed`:    the wallet rejected or authorization failed
-export type KeyAuthorizationStatus = "pending" | "authorized" | "failed";
-
 export type TxHistoryEntry = {
   kind: "tx";
   id: string;
@@ -114,49 +104,4 @@ export type SignHistoryEntry = {
   error?: string;
 };
 
-export type KeyAuthorizationHistoryEntry = {
-  kind: "key-authorization";
-  id: string;
-  ts: number;
-  keyAuthorization: KeyAuthorization;
-  rootAccount: `0x${string}`;
-  status: KeyAuthorizationStatus;
-  signedHex?: Hex;
-  error?: string;
-};
-
-export type HistoryEntry = TxHistoryEntry | SignHistoryEntry | KeyAuthorizationHistoryEntry;
-
-// --- Tempo KeyAuthorization types -------------------------------------------
-
-export type SignatureType = "secp256k1" | "p256" | "webAuthn";
-
-export type KeyAuthorizationLimit = {
-  token: `0x${string}`;
-  limit: `0x${string}`;
-  period?: `0x${string}`;
-};
-
-export type KeyAuthorizationCallScope = {
-  target: `0x${string}`;
-  selectorRules?: Array<{
-    selector: `0x${string}`;
-    recipients?: `0x${string}`[];
-  }>;
-};
-
-export type KeyAuthorization = {
-  chainId: `0x${string}`;
-  keyType: SignatureType;
-  keyId: `0x${string}`;
-  expiry?: `0x${string}` | null;
-  limits?: KeyAuthorizationLimit[] | null;
-  allowedCalls?: KeyAuthorizationCallScope[] | null;
-};
-
-export type PendingKeyAuthorization = {
-  id: string;
-  rootAccount: `0x${string}`;
-  keyAuthorization: KeyAuthorization;
-  digest: `0x${string}`;
-};
+export type HistoryEntry = TxHistoryEntry | SignHistoryEntry;

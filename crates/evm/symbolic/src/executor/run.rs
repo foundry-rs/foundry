@@ -461,8 +461,7 @@ impl SymbolicExecutor {
         let account = input
             .executor
             .backend
-            .basic(input.target)
-            .map_err(|err| SymbolicError::Backend(err.to_string()))?
+            .basic(input.target)?
             .ok_or(SymbolicError::MissingAccount(input.target))?;
         let bytecode = account.code.ok_or(SymbolicError::MissingCode(input.target))?;
         let code = SymCode::from_bytecode(&mut self.cx, &bytecode);
@@ -569,9 +568,11 @@ impl SymbolicExecutor {
                     break;
                 }
                 let outcome = match outcome {
-                    // Like Forge, a test that ends with the global fail slot set has failed.
+                    // Like Forge, a test that ends with the global fail slot set has failed, and
+                    // so has one whose `failed()` reports a failure under `legacy_assertions`.
                     StepOutcome::Halt
-                        if self.global_fail_slot_set(&input.executor, &mut state)? =>
+                        if self.global_fail_slot_set(&input.executor, &mut state)?
+                            || self.legacy_failed(&input.executor, &mut state)? =>
                     {
                         StepOutcome::Failure
                     }
@@ -711,10 +712,7 @@ impl SymbolicExecutor {
                                         | opcode::CREATE
                                         | opcode::CREATE2
                                 )
-                            ) && !state
-                                .expected_emit
-                                .as_ref()
-                                .is_some_and(ExpectedEmit::failed),
+                            ) && !state.expected_emit_failed(),
                             stats: self.stats_with_paths(*completed_paths + 1),
                             fallback: None,
                         };

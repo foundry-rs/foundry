@@ -174,7 +174,7 @@ impl InMemoryBlockStates {
         }
 
         // enforce on disk limit and purge the oldest state cached on disk
-        while !self.is_memory_only() && self.oldest_on_disk.len() >= self.max_on_disk_limit {
+        while !self.is_memory_only() && self.oldest_on_disk.len() > self.max_on_disk_limit {
             // evict the oldest block
             if let Some(hash) = self.oldest_on_disk.pop_front()
                 && self.on_disk_states.remove(&hash).is_some_and(|state| !state.is_persistent())
@@ -643,6 +643,12 @@ pub struct MinedBlockOutcome<T> {
     pub not_yet_valid: Vec<Arc<PoolTransaction<T>>>,
     /// Nonces of the accounts that the block changed.
     pub account_nonces: AddressMap<u64>,
+    /// The block's timestamp.
+    pub timestamp: u64,
+    /// The block's base fee, or zero before London.
+    pub base_fee: u64,
+    /// The block's blob base fee, or zero before Cancun.
+    pub blob_base_fee: u128,
 }
 
 impl<T> Clone for MinedBlockOutcome<T> {
@@ -654,6 +660,9 @@ impl<T> Clone for MinedBlockOutcome<T> {
             invalid: self.invalid.clone(),
             not_yet_valid: self.not_yet_valid.clone(),
             account_nonces: self.account_nonces.clone(),
+            timestamp: self.timestamp,
+            base_fee: self.base_fee,
+            blob_base_fee: self.blob_base_fee,
         }
     }
 }
@@ -667,6 +676,9 @@ impl<T> fmt::Debug for MinedBlockOutcome<T> {
             .field("invalid", &self.invalid.len())
             .field("not_yet_valid", &self.not_yet_valid.len())
             .field("account_nonces", &self.account_nonces.len())
+            .field("timestamp", &self.timestamp)
+            .field("base_fee", &self.base_fee)
+            .field("blob_base_fee", &self.blob_base_fee)
             .finish()
     }
 }
@@ -782,7 +794,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn can_read_write_cached_state() {
-        let mut storage = InMemoryBlockStates::new(1, MAX_ON_DISK_HISTORY_LIMIT);
+        let mut storage = InMemoryBlockStates::new(1, 1);
         let one = B256::with_last_byte(1);
         let two = B256::with_last_byte(2);
 
@@ -803,6 +815,10 @@ mod tests {
 
         let acc = loaded.basic_ref(addr).unwrap().unwrap();
         assert_eq!(acc.balance, U256::from(1337u64));
+
+        storage.insert(B256::with_last_byte(3), StateDb::new(MemDb::default()));
+        assert!(!storage.on_disk_states.contains_key(&one));
+        assert!(storage.on_disk_states.contains_key(&two));
     }
 
     #[test]

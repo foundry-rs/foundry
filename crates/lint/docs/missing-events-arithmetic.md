@@ -9,7 +9,8 @@ Flags protected public or external functions that update scalar integer state va
 arithmetic by an unprotected entry point without emitting an event. Updates include
 assignments from function input and arithmetic changes.
 
-Constructors, unprotected setters, fixed-value assignments, mappings, and arrays are excluded.
+Constructors, unprotected setters, fixed-value assignments, transient state, mappings, and arrays
+are excluded.
 
 ## Why is this bad?
 

@@ -11,8 +11,8 @@ use crate::{
         backend::{
             cheats::{CheatsManager, NextBlockOverrides},
             db::{
-                AccountState, BLOCKHASH_HISTORY, BlockChanges, BlockchainDb, CacheDB, DatabaseRef,
-                Db, DbAccount, EvmDb, ForkReplayedBlock, MaybeFullDatabase,
+                AccountState, BLOCKHASH_HISTORY, BlockChanges, BlockchainDb, Cache, CacheDB,
+                DatabaseRef, Db, DbAccount, EvmDb, ForkReplayedBlock, MaybeFullDatabase,
                 RevertStateSnapshotAction, SerializableState, StateDb, apply_block_overrides,
                 apply_state_overrides,
             },
@@ -137,7 +137,8 @@ use chrono::Datelike;
 use evm2::{
     AccountInfo, PrecompileError, Version,
     ethereum::{
-        access_list_counts, intrinsic_and_floor_gas, validate_floor_gas, validate_intrinsic_gas,
+        access_list_counts, eip7702::eip7702_authorization_gas, intrinsic_and_floor_gas,
+        validate_floor_gas, validate_intrinsic_gas,
     },
     evm::{
         BalContext, BlockAccessIndex, BlockStateAccumulator, DynDatabase, PendingState,
@@ -598,6 +599,19 @@ struct ExecutedBlock {
     output: Vec<TxOutput>,
 }
 
+/// State of a reorg block after the transactions [`Backend::with_reorg_block_state`] has run, so
+/// each of them executes once however many requests are estimated on top of them.
+#[derive(Default)]
+pub(crate) struct ReorgBlockState {
+    /// Environment, number, and parent hash of the block, derived on the first call.
+    env: Option<(EvmEnv, u64, B256)>,
+    cache: Cache,
+    /// Number of the block's transactions already executed into `cache`.
+    executed: usize,
+    txs: Vec<MaybeImpersonatedTransaction<FoundryTxEnvelope>>,
+    tx_info: Vec<TransactionInfo>,
+}
+
 /// Deposit fields of an OP-stack call request.
 #[cfg(any(feature = "base", feature = "optimism"))]
 type DepositParts = foundry_primitives::DepositTransactionParts;
@@ -778,6 +792,18 @@ pub(crate) fn halt_reason(stop: InstrStop) -> String {
         stop => return format!("{stop:?}"),
     }
     .to_string()
+}
+
+/// Derives the `prevrandao` of block `block_number` on top of `parent_hash`.
+///
+/// On a reorg the hash of the replaced block is folded in, so the replacement differs from it.
+fn derive_prevrandao(parent_hash: B256, block_number: u64, replaced_block: Option<B256>) -> B256 {
+    let mut input = [0u8; 40];
+    input[..32].copy_from_slice(parent_hash.as_slice());
+    input[32..].copy_from_slice(&block_number.to_le_bytes());
+    let derived = keccak256(input);
+    replaced_block
+        .map_or(derived, |replaced| keccak256([derived.as_slice(), replaced.as_slice()].concat()))
 }
 
 /// Applies a transaction's detached state changes to `db`.
@@ -1284,6 +1310,7 @@ struct MiningCommitHook {
 type StorageAccessHook = Box<dyn Fn() + Send + Sync>;
 
 /// Owns the chain state and executes transactions on evm2.
+#[derive(Clone)]
 pub struct Backend<N: Network> {
     /// Access to Anvil's [`Db`] abstraction.
     ///
@@ -1374,48 +1401,6 @@ pub struct Backend<N: Network> {
     startup_fork_cache_user: StagedForkDbUser<Box<dyn Db>>,
 }
 
-impl<N: Network> Clone for Backend<N> {
-    fn clone(&self) -> Self {
-        Self {
-            db: self.db.clone(),
-            blockchain: self.blockchain.clone(),
-            states: self.states.clone(),
-            evm_env: self.evm_env.clone(),
-            networks: self.networks,
-            #[cfg(feature = "base")]
-            base_activation_admin: self.base_activation_admin,
-            hardfork: self.hardfork.clone(),
-            fork: self.fork.clone(),
-            last_fork_cache_source: self.last_fork_cache_source.clone(),
-            instance_id: self.instance_id.clone(),
-            time: self.time.clone(),
-            cheats: self.cheats.clone(),
-            fees: self.fees.clone(),
-            genesis: self.genesis.clone(),
-            new_block_listeners: self.new_block_listeners.clone(),
-            active_state_snapshots: self.active_state_snapshots.clone(),
-            fork_replayed_blocks: self.fork_replayed_blocks.clone(),
-            print_logs: self.print_logs,
-            print_traces: self.print_traces,
-            call_trace_decoder: self.call_trace_decoder.clone(),
-            prune_state_history_config: self.prune_state_history_config,
-            transaction_block_keeper: self.transaction_block_keeper,
-            node_config: self.node_config.clone(),
-            slots_in_an_epoch: self.slots_in_an_epoch,
-            precompile_factory: self.precompile_factory.clone(),
-            mining: self.mining.clone(),
-            #[cfg(test)]
-            mining_commit_hook: self.mining_commit_hook.clone(),
-            #[cfg(test)]
-            mining_state_root_hook: self.mining_state_root_hook.clone(),
-            #[cfg(test)]
-            rollback_unwind_hook: self.rollback_unwind_hook.clone(),
-            disable_pool_balance_checks: self.disable_pool_balance_checks,
-            startup_fork_cache_user: self.startup_fork_cache_user.clone(),
-        }
-    }
-}
-
 impl<N: Network> fmt::Debug for Backend<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Backend").finish_non_exhaustive()
@@ -1428,11 +1413,9 @@ impl<N: Network> Backend<N> {
     ///
     /// Returns `true` if the account is already impersonated
     pub fn impersonate(&self, addr: Address) -> bool {
-        if self.cheats.impersonated_accounts().contains(&addr) {
-            return true;
-        }
-        // Ensure EIP-3607 is disabled
-        self.evm_env.write().cfg_env.disable_eip3607 = true;
+        // Publish the override and the account together with respect to environment updates.
+        let mut env = self.evm_env.write();
+        env.cfg_env.disable_eip3607 = true;
         self.cheats.impersonate(addr)
     }
 
@@ -1534,6 +1517,22 @@ impl<N: Network> Backend<N> {
         &self.evm_env
     }
 
+    /// Impersonation can change while a mined or replayed block is executing.
+    fn publish_block_env(&self, mut next: EvmEnv) {
+        next.block_env.difficulty = U256::ZERO;
+        let mut live = self.evm_env.write();
+        next.cfg_env.disable_eip3607 = live.cfg_env.disable_eip3607;
+        *live = next;
+    }
+
+    /// Resets restore the configured check unless an explicit impersonation is still active.
+    fn publish_reset_env(&self, mut next: EvmEnv, config: &NodeConfig) {
+        let mut live = self.evm_env.write();
+        next.cfg_env.disable_eip3607 =
+            !config.enable_eip3607 || self.cheats.has_explicit_impersonation();
+        *live = next;
+    }
+
     /// Returns the current best hash of the chain
     pub fn best_hash(&self) -> B256 {
         self.blockchain.storage.read().best_hash
@@ -1542,6 +1541,16 @@ impl<N: Network> Backend<N> {
     /// Returns the current best number of the chain
     pub fn best_number(&self) -> u64 {
         self.blockchain.storage.read().best_number
+    }
+
+    /// Reads the next RPC block number and its parent hash from the same head.
+    fn next_block_number_and_parent(&self) -> Result<(u64, B256), BlockchainError> {
+        let storage = self.blockchain.storage.read();
+        let number = storage
+            .best_number
+            .checked_add(1)
+            .ok_or_else(|| BlockchainError::Internal("block height overflow".into()))?;
+        Ok((number, storage.best_hash))
     }
 
     /// Returns the client coinbase address.
@@ -1765,12 +1774,22 @@ impl<N: Network> Backend<N> {
             hardfork,
             deposit_contract_address: self.ethereum_deposit_contract_address(),
             parent_beacon_block_root,
-            // Scroll's l2geth applies EIP-2935 but has no beacon chain: its headers carry no
-            // beacon root and it never calls the EIP-4788 contract.
-            eip4788: !matches!(
-                NamedChain::try_from(self.protocol_chain_id_at(evm_env)),
-                Ok(NamedChain::Scroll | NamedChain::ScrollSepolia)
-            ),
+            // Chains without a beacon chain never call the EIP-4788 contract, and their headers
+            // carry no beacon root: Scroll's l2geth (which still applies EIP-2935), Arbitrum and
+            // its Orbit chains, Polygon PoS, and Sonic.
+            eip4788: {
+                let chain_id = self.protocol_chain_id_at(evm_env);
+                !(is_arbitrum(chain_id)
+                    || matches!(
+                        NamedChain::try_from(chain_id),
+                        Ok(NamedChain::Scroll
+                            | NamedChain::ScrollSepolia
+                            | NamedChain::Polygon
+                            | NamedChain::PolygonAmoy
+                            | NamedChain::Sonic
+                            | NamedChain::SonicTestnet)
+                    ))
+            },
             execution_kind,
         })
     }
@@ -1947,6 +1966,11 @@ impl<N: Network> Backend<N> {
     }
 
     fn simulation_blob_params_at_timestamp(&self, timestamp: u64) -> BlobParams {
+        // A custom genesis blob schedule defines the local chain, even on a known chain ID. Outside
+        // forks, only that schedule sets the per-transaction blob limit.
+        if self.get_fork().is_none() && self.evm_env.read().cfg_env.max_blobs_per_tx.is_some() {
+            return self.blob_params();
+        }
         let configured_hardfork = self.hardfork();
         if let FoundryHardfork::Ethereum(
             configured
@@ -1969,7 +1993,7 @@ impl<N: Network> Backend<N> {
             };
             return get_blob_params_by_hardfork(hardfork.into());
         }
-        get_blob_params_by_hardfork(configured_hardfork)
+        self.blob_params()
     }
 
     #[cfg(feature = "optimism")]
@@ -2424,16 +2448,6 @@ impl<N: Network> Backend<N> {
         &self,
         block: &Block,
         mined: &[MinedTransaction<N>],
-        parent_state: &'a StateDb,
-    ) -> Result<(CacheDB<&'a dyn DatabaseRef>, EvmEnv, FoundryHardfork), BlockchainError> {
-        self.prepare_block_replay_with_db(block, mined, parent_state)
-    }
-
-    /// Creates an overlay and applies block-start transitions for a locally mined block replay.
-    fn prepare_block_replay_with_db<'a>(
-        &self,
-        block: &Block,
-        mined: &[MinedTransaction<N>],
         db: &'a dyn DatabaseRef,
     ) -> Result<(CacheDB<&'a dyn DatabaseRef>, EvmEnv, FoundryHardfork), BlockchainError> {
         let (evm_env, hardfork) = self.tx_replay_evm_env(block, mined);
@@ -2458,17 +2472,16 @@ impl<N: Network> Backend<N> {
         Ok((cache_db, evm_env, hardfork))
     }
 
-    /// Replays the stored transaction prefix `[0, end)`, whose stored records are `mined`, into
-    /// an existing block overlay.
-    fn replay_mined_transaction_prefix(
+    /// Builds the block overlay after replaying the stored transaction prefix `[0, end)`.
+    fn replay_mined_transaction_prefix<'a>(
         &self,
-        cache_db: &mut CacheDB<&dyn DatabaseRef>,
-        evm_env: &EvmEnv,
-        hardfork: FoundryHardfork,
         block: &Block,
         mined: &[MinedTransaction<N>],
+        parent_state: &'a StateDb,
         end: usize,
-    ) -> Result<(), BlockchainError> {
+    ) -> Result<(CacheDB<&'a dyn DatabaseRef>, EvmEnv, FoundryHardfork), BlockchainError> {
+        let (mut cache_db, evm_env, hardfork) =
+            self.prepare_block_replay(block, mined, parent_state)?;
         let monad_context = self.active_monad_context_for_mined_block(block, mined)?;
         for (index, (transaction, mined)) in
             block.body.transactions[..end].iter().zip(mined).enumerate()
@@ -2477,16 +2490,16 @@ impl<N: Network> Backend<N> {
             let mut inspector = self.build_replay_inspector(&mined.info);
             let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
             let executed = self.replay_envelope_with_inspector_ref_and_context(
-                &*cache_db,
-                evm_env,
+                &cache_db,
+                &evm_env,
                 &mut inspector,
                 &pending,
                 EnvelopeExecution::replay(transaction_context, hardfork, &mined.info),
             )?;
             ensure_replay_matches_mined(&mined.info, &executed)?;
-            commit_pending(cache_db, &executed.state);
+            commit_pending(&mut cache_db, &executed.state);
         }
-        Ok(())
+        Ok((cache_db, evm_env, hardfork))
     }
 
     /// Returns the records of the transactions of the stored `block`.
@@ -3508,7 +3521,8 @@ impl<N: Network> Backend<N> {
             evm_env.cfg_env.tx_gas_limit_cap = Some(u64::MAX);
         }
 
-        // Disable the nonce check.
+        // Calls can originate from contracts and need no matching nonce.
+        evm_env.cfg_env.disable_eip3607 = true;
         evm_env.cfg_env.disable_nonce_check = true;
 
         let gas_price = fee_details.call_gas_price(evm_env.block_env.basefee);
@@ -4697,6 +4711,25 @@ impl<N: Network> Backend<N> {
         .map(Some)
     }
 
+    /// Keep the parent state locked during replay, upgrading only for a disk lookup.
+    fn with_parent_state<T>(
+        &self,
+        block: &Block,
+        replay: impl FnOnce(&StateDb) -> Result<T, BlockchainError>,
+    ) -> Result<T, BlockchainError> {
+        let hash = &block.header.parent_hash;
+        let states = self.states.upgradable_read();
+        if let Some(state) = states.get_state(hash) {
+            return replay(state);
+        }
+
+        let mut states = RwLockUpgradableReadGuard::upgrade(states);
+        let state = states
+            .get_on_disk_state(hash)
+            .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
+        replay(state)
+    }
+
     /// Replays the transactions of a mined block on the parent state and traces each of them.
     ///
     /// `f` receives the stored record, tracer, and result of each transaction, and the state
@@ -4724,7 +4757,7 @@ impl<N: Network> Backend<N> {
         }
 
         let mined = self.mined_block_transactions(block)?;
-        let mut replay = |parent_state: &StateDb| -> Result<Vec<T>, BlockchainError> {
+        self.with_parent_state(block, |parent_state| {
             let (mut cache_db, evm_env, hardfork) =
                 self.prepare_block_replay(block, &mined, parent_state)?;
             let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
@@ -4750,18 +4783,7 @@ impl<N: Network> Backend<N> {
                 commit_pending(&mut cache_db, &executed.state);
             }
             Ok(results)
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            replay(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            replay(state)
-        }
+        })
     }
 
     /// Replays the mined transaction `hash` on the parent state.
@@ -4810,17 +4832,9 @@ impl<N: Network> Backend<N> {
             .expect("transaction not found in block");
         let target = &mined[index].info;
 
-        let trace = |parent_state: &StateDb| -> Result<T, BlockchainError> {
-            let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay_with_db(block, mined, parent_state)?;
-            self.replay_mined_transaction_prefix(
-                &mut cache_db,
-                &evm_env,
-                hardfork,
-                block,
-                mined,
-                index,
-            )?;
+        self.with_parent_state(block, |parent_state| {
+            let (cache_db, evm_env, hardfork) =
+                self.replay_mined_transaction_prefix(block, mined, parent_state, index)?;
 
             let target_tx = block.body.transactions[index].clone();
             let target_tx = self.pending_mined_transaction(target_tx, target)?;
@@ -4838,18 +4852,7 @@ impl<N: Network> Backend<N> {
             let prepared = PreparedTx::pending(&target_tx);
 
             Ok(f(executed, &cache_db, inspector, prepared, evm_env))
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            trace(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            trace(state)
-        }
+        })
     }
 
     // Returns the traces matching a given filter
@@ -5163,7 +5166,7 @@ impl<N: Network> Backend<N> {
             StagedForkDbUser { db: Some(Arc::clone(&db)), cache_lease: startup_cache_lease };
         #[cfg(feature = "base")]
         let base_activation_admin = node_config.read().await.base_activation_admin;
-        let time = TimeManager::new(start_timestamp);
+        let time = TimeManager::with_clock(start_timestamp, node_config.read().await.clock.clone());
         time.set_allow_equal_timestamps(node_config.read().await.allow_equal_timestamps);
 
         let backend = Self {
@@ -5325,6 +5328,14 @@ impl<N: Network> Backend<N> {
         fund_fee_tokens: bool,
     ) -> Result<(), DatabaseError> {
         let user = StagedForkDbUser { db: Some(db), cache_lease };
+        #[cfg(feature = "base")]
+        let denim =
+            matches!(hardfork, FoundryHardfork::Base(upgrade) if upgrade >= BaseUpgrade::Denim);
+        // The Denim checks below read Base system state one key at a time, so it is fetched
+        // alongside the genesis accounts.
+        #[cfg(feature = "base")]
+        let mut base_reads =
+            if denim { base::prefetch_fork_system_state(&user) } else { JoinSet::new() };
         let is_tempo = self.is_tempo();
         let tempo_hardfork = TempoHardfork::from(hardfork);
         let mut genesis_accounts = JoinSet::new();
@@ -5365,6 +5376,8 @@ impl<N: Network> Backend<N> {
                 }
             }
         }
+        #[cfg(feature = "base")]
+        while base_reads.join_next().await.is_some() {}
         let mut db_guard = user.db().write().await;
         for (address, mut info) in account_infos {
             info.balance = self.genesis.balance;
@@ -5385,7 +5398,7 @@ impl<N: Network> Backend<N> {
         // Denim blocks mined locally still send the BaseTime deposit. Existing deployments and
         // their admin are preserved.
         #[cfg(feature = "base")]
-        if matches!(hardfork, FoundryHardfork::Base(upgrade) if upgrade >= BaseUpgrade::Denim) {
+        if denim {
             base::ensure_base_time_predeploy(&mut **db_guard, false)?;
             self.ensure_fork_accepts_system_transactions(
                 &**db_guard,
@@ -5869,7 +5882,7 @@ impl<N: Network> Backend<N> {
         *node_config = staged_node_config;
         *db = staged_db;
         self.fees.replace_from(&fees);
-        *self.evm_env.write() = evm_env;
+        self.publish_reset_env(evm_env, &node_config);
         // Readers of a state read the fork while holding it, so no state outlives its fork.
         self.states.write().clear();
         *self.fork.write() = Some(fork);
@@ -5920,7 +5933,6 @@ impl<N: Network> Backend<N> {
         let (
             local_gas_limit,
             local_base_fee,
-            local_base_fee_is_explicit,
             local_gas_price,
             local_blob_params,
             local_blob_excess_gas_and_price,
@@ -5930,11 +5942,6 @@ impl<N: Network> Backend<N> {
             (
                 staged_config.gas_limit(),
                 staged_config.get_base_fee(),
-                staged_config.base_fee.is_some()
-                    || staged_config
-                        .genesis
-                        .as_ref()
-                        .is_some_and(|genesis| genesis.base_fee_per_gas.is_some()),
                 staged_config.get_gas_price(),
                 staged_config.get_blob_params(),
                 staged_config.get_blob_excess_gas_and_price(),
@@ -5960,21 +5967,16 @@ impl<N: Network> Backend<N> {
         staged_fees.set_blob_params(local_blob_params);
         staged_fees.set_blob_excess_gas_and_price(local_blob_excess_gas_and_price);
 
-        // Explicit local configuration always wins, while Tempo configuration uses the
-        // hardfork's own seed. An implicit in-memory Ethereum chain otherwise keeps its live base
-        // fee in the reset genesis; returning from a fork restores the local default instead of
-        // leaking remote fee state. Compute this up front so the env, storage, and fee manager all
-        // agree.
-        let preserve_live_base_fee =
-            !reset_from_fork && !local_base_fee_is_explicit && local_tempo_hardfork.is_none();
-        let genesis_base_fee =
-            if preserve_live_base_fee { staged_fees.base_fee() } else { local_base_fee };
+        // The reset genesis uses the configured base fee, as a fresh start does, so the env,
+        // storage, and fee manager all agree.
+        let genesis_base_fee = local_base_fee;
 
         let mut staged_cfg = CfgEnv::default();
         staged_config.set_cfg_spec(&mut staged_cfg, local_hardfork);
+        staged_cfg.max_blobs_per_tx =
+            staged_config.genesis_blob_params().map(|params| params.max_blobs_per_tx as usize);
         staged_cfg.chain_id = local_chain_id;
         staged_cfg.limit_contract_code_size = staged_config.code_size_limit;
-        staged_cfg.disable_eip3607 = true;
         staged_cfg.disable_block_gas_limit = staged_config.disable_block_gas_limit;
         if let Some(memory_limit) = staged_config.memory_limit {
             staged_cfg.memory_limit = memory_limit;
@@ -5997,9 +5999,8 @@ impl<N: Network> Backend<N> {
         let staged_storage =
             BlockchainStorage::new(foundry_header(staged_fees.tempo_hardfork(), header));
 
-        // Seed the next block's fee state. Tempo always advances through its hardfork rule, an
-        // implicit in-memory Ethereum reset restores Anvil's default, and explicit or
-        // fork-to-memory Ethereum resets retain the local configured value.
+        // Seed the next block's fee state. Tempo always advances through its hardfork rule, while
+        // Ethereum resets retain the local configured value.
         staged_fees.set_base_fee(genesis_base_fee);
         if staged_fees.is_eip1559() {
             let next_base_fee = if staged_fees.tempo_hardfork().is_some() {
@@ -6008,8 +6009,6 @@ impl<N: Network> Backend<N> {
                     staged_env.block_env.gas_limit,
                     genesis_base_fee,
                 )
-            } else if preserve_live_base_fee {
-                crate::eth::fees::INITIAL_BASE_FEE
             } else {
                 genesis_base_fee
             };
@@ -6084,7 +6083,7 @@ impl<N: Network> Backend<N> {
         *live_config = node_config;
         *live_db = db;
         self.fees.replace_from(&fees);
-        *self.evm_env.write() = evm_env;
+        self.publish_reset_env(evm_env, &live_config);
         *self.hardfork.write() = hardfork;
         // Readers of a state read the fork while holding it, so no state outlives its fork.
         self.states.write().clear();
@@ -6632,14 +6631,12 @@ where
             evm_env.cfg_env.disable_base_fee = true;
         }
 
-        let best_number = self.blockchain.storage.read().best_number;
-        let block_number = best_number.saturating_add(1);
+        let (block_number, best_hash) = self.next_block_number_and_parent()?;
         evm_env.block_env.number = evm_env.block_env.number.saturating_add(U256::ONE);
         evm_env.block_env.basefee = current_base_fee;
         evm_env.block_env.blob_excess_gas_and_price = current_excess_blob_gas_and_price;
         evm_env.block_env.timestamp = U256::from(timestamp);
 
-        let best_hash = self.blockchain.storage.read().best_hash;
         let mut prevrandao_input = [0u8; 40];
         prevrandao_input[..32].copy_from_slice(best_hash.as_slice());
         prevrandao_input[32..].copy_from_slice(&block_number.to_le_bytes());
@@ -6823,8 +6820,7 @@ where
             self.finalize_monad_fork_replay(replay, &mut evm_env);
         }
 
-        evm_env.block_env.difficulty = U256::ZERO;
-        *self.evm_env.write() = evm_env;
+        self.publish_block_env(evm_env);
         self.fork_replayed_blocks
             .lock()
             .insert(block_hash, ForkReplayedBlock { local_gas_limit, hardfork: Some(hardfork) });
@@ -7073,10 +7069,7 @@ where
                 evm_env.cfg_env.disable_base_fee = true;
             }
 
-            let (block_number, best_hash) = {
-                let storage = self.blockchain.storage.read();
-                (storage.best_number.saturating_add(1), storage.best_hash)
-            };
+            let (block_number, best_hash) = self.next_block_number_and_parent()?;
             let tempo_parent_timestamp_millis =
                 self.is_tempo().then(|| self.tempo_timestamp_millis(best_hash));
 
@@ -7087,21 +7080,17 @@ where
             evm_env.block_env.basefee = current_base_fee;
             evm_env.block_env.blob_excess_gas_and_price = current_excess_blob_gas_and_price;
 
-            let mut input = [0u8; 40];
-            input[..32].copy_from_slice(best_hash.as_slice());
-            input[32..].copy_from_slice(&block_number.to_le_bytes());
             // Use the values set via `anvil_setNextBlockPrevRandao` and
             // `anvil_setNextBlockParentBeaconBlockRoot` for this block if provided, otherwise
-            // derive `prevrandao` from the parent hash and block number and use the zero root.
-            // On a reorg the replaced block's hash is folded in, so the replacement differs.
+            // derive `prevrandao` and use the zero root.
             // The overrides are consumed once the block is committed so they only apply to it.
             let next_block = self.cheats.next_block_overrides();
-            evm_env.block_env.prevrandao = Some(next_block.prevrandao.value.unwrap_or_else(|| {
-                let derived = keccak256(input);
-                replaced_block.map_or(derived, |replaced| {
-                    keccak256([derived.as_slice(), replaced.as_slice()].concat())
-                })
-            }));
+            evm_env.block_env.prevrandao = Some(
+                next_block
+                    .prevrandao
+                    .value
+                    .unwrap_or_else(|| derive_prevrandao(best_hash, block_number, replaced_block)),
+            );
             let parent_beacon_block_root =
                 Some(next_block.parent_beacon_block_root.value.unwrap_or_default());
 
@@ -7458,8 +7447,7 @@ where
             // mined state. The database is always the outer lock, and no path holds a storage,
             // environment, or fee guard while waiting for it, so these acquisitions cannot form a
             // lock cycle.
-            evm_env.block_env.difficulty = U256::ZERO;
-            *self.evm_env.write() = evm_env;
+            self.publish_block_env(evm_env);
             self.fees.set_next_block_fees(next_block_base_fee, next_block_blob_fees);
             let finalization =
                 storage.tempo.as_ref().map_or(Ok(None), TempoChain::pending_finalization);
@@ -7491,6 +7479,10 @@ where
                 invalid,
                 not_yet_valid,
                 account_nonces,
+                timestamp: header.timestamp,
+                base_fee: header.base_fee_per_gas.unwrap_or_default(),
+                blob_base_fee: current_excess_blob_gas_and_price
+                    .map_or(0, |blob| blob.blob_gasprice),
             };
 
             (outcome, header, block_hash)
@@ -7501,35 +7493,149 @@ where
         Ok(outcome)
     }
 
-    /// Mines replacement blocks after the caller has rewound the chain for a reorg.
+    /// Mines a replacement block after the caller has rewound the chain for a reorg.
     ///
-    /// `replaced_blocks` holds the hashes of the removed blocks, lowest height first. Each
-    /// replacement block derives its `prevrandao` from the block it replaces, so the new chain
-    /// always differs from the old one.
+    /// `replaced_block` is the hash of the removed block at this height. The replacement block
+    /// derives its `prevrandao` from it, so the new chain always differs from the old one.
     ///
-    /// The caller must hold the mining lock across ancestor selection, rollback, and this method.
-    pub async fn reorg(
+    /// The caller must hold the mining lock across ancestor selection, rollback, and every
+    /// replacement block.
+    pub async fn mine_reorg_block(
         &self,
-        depth: u64,
-        tx_pairs: HashMap<u64, Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>>,
-        replaced_blocks: &[B256],
+        transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
+        replaced_block: B256,
         _mining_guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), BlockchainError> {
-        // Create the new reorged chain, filling the blocks with transactions if supplied
-        for i in 0..depth {
-            let to_be_mined = tx_pairs.get(&i).cloned().unwrap_or_else(Vec::new);
-            let replaced_block = replaced_blocks.get(i as usize).copied();
-            let outcome =
-                self.do_mine_block_locked(to_be_mined, false, false, replaced_block).await?;
-            node_info!(
-                "    Mined reorg block number {}. With {} valid txs and with invalid {} txs",
-                outcome.block_number,
-                outcome.included.len(),
-                outcome.invalid.len()
-            );
-        }
-
+        let outcome =
+            self.do_mine_block_locked(transactions, false, false, Some(replaced_block)).await?;
+        node_info!(
+            "    Mined reorg block number {}. With {} valid txs and with invalid {} txs",
+            outcome.block_number,
+            outcome.included.len(),
+            outcome.invalid.len()
+        );
         Ok(())
+    }
+
+    /// Runs `f` on the state of the reorg block that replaces `replaced_block`, after
+    /// `transactions`, the block's transactions so far.
+    ///
+    /// Only the transactions `state` has not executed yet run, on the block's environment and
+    /// `prevrandao`. Each call starts a new block gas budget, so a prefix that fills the block
+    /// still runs in full.
+    pub(crate) async fn with_reorg_block_state<T>(
+        &self,
+        state: &mut ReorgBlockState,
+        transactions: &[Arc<PoolTransaction<FoundryTxEnvelope>>],
+        replaced_block: B256,
+        f: impl FnOnce(
+            &dyn DatabaseRef,
+            BlockEnv,
+            Option<MonadReplayContext>,
+        ) -> Result<T, BlockchainError>,
+    ) -> Result<T, BlockchainError> {
+        let db = self.db.read().await;
+        // A Monad executor tracks the senders of the whole block, so run the prefix in one go.
+        #[cfg(feature = "monad")]
+        if self.is_monad() {
+            *state = ReorgBlockState::default();
+        }
+        let mut cache_db = CacheDB { cache: std::mem::take(&mut state.cache), db: &**db };
+        let advanced = (|| {
+            #[cfg(feature = "base")]
+            let first = state.env.is_none();
+            let (evm_env, block_number, parent_hash) = match state.env.take() {
+                Some(env) => env,
+                None => {
+                    let (block_number, parent_hash) = self.next_block_number_and_parent()?;
+                    let mut evm_env = self.next_evm_env(&**db)?;
+                    evm_env.block_env.prevrandao =
+                        Some(self.cheats.next_block_overrides().prevrandao.value.unwrap_or_else(
+                            || derive_prevrandao(parent_hash, block_number, Some(replaced_block)),
+                        ));
+                    (evm_env, block_number, parent_hash)
+                }
+            };
+
+            let new_transactions = &transactions[state.executed..];
+            #[cfg(feature = "base")]
+            let (new_transactions, system_transaction_count) = {
+                let mut system_transactions = if first {
+                    self.base_system_transactions(
+                        &**db,
+                        block_number,
+                        evm_env.block_env.timestamp.saturating_to(),
+                        parent_hash,
+                    )?
+                } else {
+                    Vec::new()
+                };
+                let count = system_transactions.len();
+                system_transactions.extend_from_slice(new_transactions);
+                (system_transactions, count)
+            };
+            let inspector_tx_config = InspectorTxConfig {
+                print_traces: false,
+                print_logs: false,
+                ..self.inspector_tx_config()
+            };
+            #[cfg_attr(not(feature = "base"), allow(unused_mut))]
+            let ExecutedBlock { pool: mut executed, state: changes, .. } = self
+                .execute_with_block_executor(
+                    &cache_db,
+                    &evm_env,
+                    parent_hash,
+                    self.hardfork(),
+                    Some(
+                        self.cheats
+                            .next_block_overrides()
+                            .parent_beacon_block_root
+                            .value
+                            .unwrap_or_default(),
+                    ),
+                    BlockExecutionKind::TransactionPrefix,
+                    &new_transactions,
+                    &self.pool_tx_gas_config(&evm_env),
+                    &inspector_tx_config,
+                    &|pool_tx, account| {
+                        self.validate_pool_transaction_for(
+                            &pool_tx.pending_transaction,
+                            account,
+                            &evm_env,
+                        )
+                    },
+                )?;
+            #[cfg(feature = "base")]
+            base::validate_system_transactions(
+                &new_transactions[..system_transaction_count],
+                &mut executed,
+            )
+            .map_err(BlockchainError::redact_fork_request)?;
+            cache_db.commit(&changes);
+            state.executed = transactions.len();
+            state.txs.extend(executed.txs);
+            state.tx_info.extend(executed.tx_info);
+            let context = self.active_monad_context_before_mined_transaction(
+                parent_hash,
+                &state.txs,
+                &state.tx_info,
+                state.txs.len(),
+            )?;
+            let block_env = evm_env.block_env.clone();
+            state.env = Some((evm_env, block_number, parent_hash));
+            Ok((context, block_env))
+        })();
+        let (context, block_env) = match advanced {
+            Ok(advanced) => advanced,
+            Err(err) => {
+                // The next call runs the whole prefix again.
+                *state = ReorgBlockState::default();
+                return Err(err);
+            }
+        };
+        let result = f(&cache_db, block_env, context);
+        state.cache = cache_db.cache;
+        result
     }
 
     /// Creates the pending block
@@ -7592,12 +7698,9 @@ where
         ) -> T,
     {
         let db = self.db.read().await;
+        let (block_number, parent_hash) = self.next_block_number_and_parent()?;
         let evm_env = self.next_evm_env(&**db)?;
-
         let mut cache_db = CacheDB::new(&**db);
-
-        let parent_hash = self.blockchain.storage.read().best_hash;
-        let block_number = self.best_number().saturating_add(1);
 
         #[cfg(feature = "base")]
         let (pool_transactions, system_transaction_count) = {
@@ -7902,17 +8005,9 @@ where
         }
 
         let mined = self.mined_block_transactions(block)?;
-        let trace = |parent_state: &StateDb| -> Result<GethTrace, BlockchainError> {
-            let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay_with_db(block, &mined, parent_state)?;
-            self.replay_mined_transaction_prefix(
-                &mut cache_db,
-                &evm_env,
-                hardfork,
-                block,
-                &mined,
-                tx_index,
-            )?;
+        self.with_parent_state(block, |parent_state| {
+            let (cache_db, evm_env, hardfork) =
+                self.replay_mined_transaction_prefix(block, &mined, parent_state, tx_index)?;
             self.trace_call_with_state(
                 request,
                 fee_details,
@@ -7929,18 +8024,7 @@ where
                 )?,
                 Some((evm_env, hardfork)),
             )
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            trace(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            trace(state)
-        }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8156,6 +8240,15 @@ where
             return Err(BlockchainError::BlockOutOfRange(current_number, block_number));
         }
 
+        self.with_mined_database_at(block_number, current_number, f).await
+    }
+
+    async fn with_mined_database_at<T>(
+        &self,
+        block_number: u64,
+        current_number: u64,
+        f: impl FnOnce(Box<dyn MaybeFullDatabase + '_>, BlockEnv) -> T,
+    ) -> Result<T, BlockchainError> {
         // The head can advance while waiting for the database lock. Serve the live state only if
         // the requested block is still the head or no state history is kept. Otherwise hold the
         // lock so the requested block's state cannot be pruned before it is read below.
@@ -8267,36 +8360,8 @@ where
         #[cfg(not(feature = "monad"))]
         let context = None;
 
-        // See `with_database_at`: re-check the head under the read guard.
-        let _head_guard = if block_number == current_number {
-            let db = self.db.read().await;
-            if self.best_number() == block_number
-                || !self.prune_state_history_config.is_state_history_supported()
-            {
-                let block = self.evm_env.read().block_env.clone();
-                return f(Box::new(&**db), block, context);
-            }
-            Some(db)
-        } else {
-            None
-        };
-
-        if let Some((block_hash, block_env)) = self.block_hash_and_env(block_number).await? {
-            let read_guard = self.states.upgradable_read();
-            if let Some(state_db) = read_guard.get_state(&block_hash) {
-                return f(Box::new(state_db), block_env, context);
-            }
-
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            if let Some(state) = write_guard.get_on_disk_state(&block_hash) {
-                return f(Box::new(state), block_env, context);
-            }
-
-            warn!(target: "backend", "Not historic state found for block={}", block_number);
-            return Err(BlockchainError::StateUnavailable(block_number));
-        }
-
-        Err(BlockchainError::BlockOutOfRange(self.best_number(), block_number))
+        self.with_mined_database_at(block_number, current_number, |db, block| f(db, block, context))
+            .await?
     }
 
     /// Executes a closure with the state and network context of a block after its first
@@ -8356,30 +8421,11 @@ where
             mined.iter().map(|tx| &tx.info),
             index,
         )?;
-        let replay = |parent_state: &StateDb| -> Result<T, BlockchainError> {
-            let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay_with_db(&block, &mined, parent_state)?;
-            self.replay_mined_transaction_prefix(
-                &mut cache_db,
-                &evm_env,
-                hardfork,
-                &block,
-                &mined,
-                index,
-            )?;
+        self.with_parent_state(&block, |parent_state| {
+            let (cache_db, evm_env, hardfork) =
+                self.replay_mined_transaction_prefix(&block, &mined, parent_state, index)?;
             f(&cache_db, evm_env.block_env.clone(), context, Some((evm_env, hardfork)))
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            replay(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            replay(state)
-        }
+        })
     }
 
     pub async fn storage_at(
@@ -8727,10 +8773,8 @@ where
             });
         }
 
-        let parent_hash = block.header.parent_hash;
-
         let mined = self.mined_block_transactions(block)?;
-        let trace = |parent_state: &StateDb| -> Result<Vec<TransactionOpcodeGas>, BlockchainError> {
+        let transactions = self.with_parent_state(block, |parent_state| {
             let (mut cache_db, evm_env, hardfork) =
                 self.prepare_block_replay(block, &mined, parent_state)?;
             let mut transactions = Vec::with_capacity(block.body.transactions.len());
@@ -8760,18 +8804,7 @@ where
             }
 
             Ok(transactions)
-        };
-
-        let read_guard = self.states.upgradable_read();
-        let transactions = if let Some(state) = read_guard.get_state(&parent_hash) {
-            trace(state)?
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            trace(state)?
-        };
+        })?;
 
         Ok(BlockOpcodeGas { block_hash, block_number: block.header.number(), transactions })
     }
@@ -8895,32 +8928,13 @@ where
         }
 
         let mined = self.mined_block_transactions(block)?;
-        let trace = |parent_state: &StateDb| -> Result<RpcAccountInfo, BlockchainError> {
-            let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay_with_db(block, &mined, parent_state)?;
-            self.replay_mined_transaction_prefix(
-                &mut cache_db,
-                &evm_env,
-                hardfork,
-                block,
-                &mined,
-                tx_index + 1,
-            )?;
+        self.with_parent_state(block, |parent_state| {
+            let (cache_db, _, _) =
+                self.replay_mined_transaction_prefix(block, &mined, parent_state, tx_index + 1)?;
             let account = cache_db.basic_ref(address)?.unwrap_or_default();
             let code = self.get_code_with_state(&cache_db, address)?;
             Ok(rpc_account_info(&account, code))
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            trace(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            trace(state)
-        }
+        })
     }
 
     /// Rollback the chain to a common height.
@@ -9266,7 +9280,7 @@ where
         build_trace: impl Fn(&TracingInspector, u64, bool, Bytes) -> GethTrace,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
         let mined = self.mined_block_transactions(block)?;
-        let trace = |parent_state: &StateDb| -> Result<Vec<TraceResult>, BlockchainError> {
+        self.with_parent_state(block, |parent_state| {
             let (mut cache_db, evm_env, hardfork) =
                 self.prepare_block_replay(block, &mined, parent_state)?;
             let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
@@ -9295,18 +9309,7 @@ where
                 commit_pending(&mut cache_db, &executed.state);
             }
             Ok(traces)
-        };
-
-        let read_guard = self.states.upgradable_read();
-        if let Some(state) = read_guard.get_state(&block.header.parent_hash) {
-            trace(state)
-        } else {
-            let mut write_guard = RwLockUpgradableReadGuard::upgrade(read_guard);
-            let state = write_guard
-                .get_on_disk_state(&block.header.parent_hash)
-                .ok_or(BlockchainError::HistoricalStateUnavailable(block.header.number()))?;
-            trace(state)
-        }
+        })
     }
 
     fn geth_trace(
@@ -11590,9 +11593,19 @@ where
         tx: &PendingTransaction<FoundryTxEnvelope>,
     ) -> Result<(), BlockchainError> {
         let address = *tx.sender();
-        let account = self.get_account(address).await?;
         #[cfg_attr(not(feature = "base"), allow(unused_mut))]
-        let mut evm_env = self.next_evm_env(&**self.db.read().await)?;
+        let (account, mut evm_env) = {
+            let db = self.db.read().await;
+            let env = self.next_evm_env(&**db)?;
+            let mut account = db.basic_ref(address)?.unwrap_or_default();
+            if !env.cfg_env.disable_eip3607
+                && !account.is_empty_code_hash()
+                && account.code.is_none()
+            {
+                account.code = Some(db.code_by_hash_ref(account.code_hash)?);
+            }
+            (account, env)
+        };
         #[cfg(feature = "base")]
         if tx.transaction.as_ref().is_eip8130() {
             evm_env.block_env.timestamp = U256::from(self.eip8130_pool_timestamp());
@@ -11789,7 +11802,7 @@ where
                 .map_err(|error| InvalidTransactionError::Eip8130(error.to_string()))?;
         }
 
-        // Nonce validation — skip for deposits (L1→L2), EIP-8130, and Tempo.
+        // Deposits, EIP-8130 and Tempo AA have their own sender and nonce rules.
         #[cfg(any(feature = "base", feature = "optimism"))]
         let is_deposit_tx = pending.transaction.as_ref().is_deposit();
         #[cfg(not(any(feature = "base", feature = "optimism")))]
@@ -11799,8 +11812,18 @@ where
         #[cfg(not(feature = "base"))]
         let is_eip8130_tx = false;
         let is_tempo_tx = pending.transaction.as_ref().is_tempo();
+        let check_sender = !is_deposit_tx && !is_eip8130_tx && !is_tempo_tx;
+        if check_sender
+            && !evm_env.cfg_env.disable_eip3607
+            && let Some(code) = &account.code
+            && !code.is_empty()
+            && !code.is_eip7702()
+        {
+            return Err(InvalidTransactionError::SenderNoEOA);
+        }
+
         let nonce = tx.nonce();
-        if nonce < account.nonce && !is_deposit_tx && !is_eip8130_tx && !is_tempo_tx {
+        if check_sender && nonce < account.nonce {
             debug!(target: "backend", "[{:?}] nonce too low", tx.hash());
             return Err(InvalidTransactionError::NonceTooLow);
         }
@@ -11824,7 +11847,9 @@ where
             }
 
             // Ensure the tx does not exceed the max blobs per transaction.
-            let max_blobs_per_tx = self.blob_params().max_blobs_per_tx as usize;
+            // Execution can cap it lower than the blob schedule, for example from Osaka on.
+            let max_blobs_per_tx = (self.blob_params().max_blobs_per_tx as usize)
+                .min(evm_env.cfg_env.blobs_per_tx_limit());
             if blob_count > max_blobs_per_tx {
                 return Err(InvalidTransactionError::TooManyBlobs(blob_count, max_blobs_per_tx));
             }
@@ -11863,20 +11888,21 @@ where
                 return Err(InvalidTransactionError::GasTooLow);
             }
 
-            // Execution rejects a transaction whose gas limit does not cover its calldata
-            // intrinsic gas or EIP-7623 floor, so reject it here instead of dropping it after
-            // admission. Tempo and Monad, and deposit and EIP-8130 transactions, follow their own
-            // gas rules.
+            // Execution rejects a transaction whose gas limit does not cover its intrinsic gas,
+            // including its EIP-7702 authorizations, or its EIP-7623 floor, so reject it here
+            // instead of dropping it after admission. Tempo and Monad, and deposit and EIP-8130
+            // transactions, follow their own gas rules.
             if !self.is_tempo()
                 && !self.is_monad()
                 && !is_deposit_tx
                 && !is_eip8130_tx
                 && !is_tempo_tx
             {
+                let version = Version::new(evm_env.cfg_env.spec);
                 let (accounts, storage_keys) =
                     tx.access_list().map(access_list_counts).unwrap_or_default();
                 let (intrinsic_gas, floor_gas) = intrinsic_and_floor_gas(
-                    &Version::new(evm_env.cfg_env.spec),
+                    &version,
                     *pending.sender(),
                     tx.kind(),
                     tx.input(),
@@ -11884,6 +11910,11 @@ where
                     storage_keys,
                     tx.value(),
                 );
+                let intrinsic_gas = intrinsic_gas
+                    + eip7702_authorization_gas(
+                        &version,
+                        tx.authorization_list().map_or(0, <[_]>::len),
+                    );
                 validate_intrinsic_gas(tx.gas_limit(), intrinsic_gas, 0)
                     .and_then(|()| validate_floor_gas(tx.gas_limit(), floor_gas))
                     .map_err(|err| {
@@ -12637,8 +12668,11 @@ mod tests {
     use alloy_network::{AnyHeader, AnyRpcBlock, AnyRpcHeader, TransactionBuilder};
     use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
     use alloy_provider::Provider;
-    use alloy_rpc_types::{Block, BlockTransactions, TransactionRequest, state::EvmOverrides};
+    use alloy_rpc_types::{
+        Block, BlockId, BlockTransactions, TransactionRequest, anvil::Forking, state::EvmOverrides,
+    };
     use alloy_serde::WithOtherFields;
+    use evm2::bytecode::Bytecode;
     use foundry_config::NamedChain;
     use foundry_evm_hardforks::{EthereumHardfork, FoundryHardfork};
     use foundry_evm_networks::arbitrum;
@@ -12703,6 +12737,38 @@ mod tests {
             !api.backend
                 .is_optimism_jovian_at_header(&Header { timestamp, ..Default::default() }, None)
         );
+    }
+
+    #[tokio::test]
+    async fn reject_block_height_overflow() {
+        let config = NodeConfig::test().with_genesis_block_number(Some(u64::MAX - 1));
+        let (api, _handle) = spawn(config).await;
+        let backend = &api.backend;
+        let pending = backend.pending_block(Vec::new()).await.unwrap();
+        assert_eq!(pending.block.header.number, u64::MAX);
+        let mined = backend.mine_block(Vec::new()).await.unwrap();
+        assert_eq!(mined.block_number, u64::MAX);
+        let hash = backend.best_hash();
+
+        assert!(matches!(
+            backend.pending_block(Vec::new()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert!(matches!(
+            backend.mine_block(Vec::new()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        let request = WithOtherFields::new(TransactionRequest::default().to(Address::ZERO));
+        assert!(matches!(
+            api.estimate_gas(request.clone(), None, EvmOverrides::default()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert!(matches!(
+            api.call(request, Some(BlockId::pending()), EvmOverrides::default()).await,
+            Err(BlockchainError::Internal(message)) if message == "block height overflow"
+        ));
+        assert_eq!(backend.best_number(), u64::MAX);
+        assert_eq!(backend.best_hash(), hash);
     }
 
     #[tokio::test]
@@ -12784,6 +12850,114 @@ mod tests {
             source_fork_block_number: None,
             source_fork_block_hash: None,
         }
+    }
+
+    #[tokio::test]
+    async fn eip3607_is_opt_in_until_impersonation() {
+        for enabled in [false, true] {
+            let (api, _handle) = spawn(NodeConfig::test().with_eip3607(enabled)).await;
+            let env = api.backend.evm_env();
+            assert_eq!(env.read().cfg_env.disable_eip3607, !enabled);
+            let sender = Address::random();
+            assert!(!api.backend.impersonate(sender));
+            assert!(env.read().cfg_env.disable_eip3607);
+
+            api.anvil_reset(None).await.unwrap();
+            assert!(env.read().cfg_env.disable_eip3607);
+            assert!(api.backend.impersonate(sender));
+
+            api.backend.stop_impersonating(sender);
+            api.backend.auto_impersonate_account(true);
+            api.anvil_reset(None).await.unwrap();
+            assert_eq!(env.read().cfg_env.disable_eip3607, !enabled);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eip3607_impersonation_during_mining() {
+        let config = NodeConfig::test().with_eip3607(true).with_no_mining(true);
+        let (api, _handle) = spawn(config).await;
+        let sender = Address::random();
+        api.anvil_set_code(sender, vec![0x00].into()).await.unwrap();
+        api.anvil_set_balance(sender, U256::from(u64::MAX)).await.unwrap();
+
+        let hook =
+            MiningCommitHook { reached: Arc::new(Notify::new()), resume: Arc::new(Notify::new()) };
+        *api.backend.mining_commit_hook.lock() = Some(hook.clone());
+        let mining_api = api.clone();
+        let mining = tokio::spawn(async move { mining_api.mine_one().await });
+        hook.reached.notified().await;
+        api.backend.impersonate(sender);
+        hook.resume.notify_one();
+        mining.await.unwrap().unwrap();
+        *api.backend.mining_commit_hook.lock() = None;
+
+        let tx = TransactionRequest::default().from(sender).to(Address::random());
+        let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+        api.mine_one().await.unwrap();
+        assert!(api.transaction_receipt(hash).await.unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eip3607_fork_reset_uses_current_impersonation() {
+        let (_, origin) = spawn(NodeConfig::test()).await;
+        let (api, _handle) = spawn(NodeConfig::test().with_eip3607(true)).await;
+        let sender = Address::random();
+        let fork = Forking { json_rpc_url: Some(origin.http_endpoint()), block_number: None };
+        let staged = api.backend.prepare_fork_reset(fork.clone(), api.instance_id()).await.unwrap();
+        api.backend.impersonate(sender);
+        {
+            let _mining = api.backend.lock_mining().await;
+            api.backend.commit_fork_reset(staged).await.unwrap();
+        }
+        assert!(api.backend.evm_env().read().cfg_env.disable_eip3607);
+
+        api.backend.stop_impersonating(sender);
+        api.anvil_reset(Some(fork)).await.unwrap();
+        assert!(!api.backend.evm_env().read().cfg_env.disable_eip3607);
+    }
+
+    #[tokio::test]
+    async fn eip3607_checks_sends_but_allows_contract_calls() {
+        // Existing delegations work even before Prague enables new authorizations.
+        let config = NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Cancun.into()))
+            .with_eip3607(true)
+            .with_no_mining(true);
+        let (api, handle) = spawn(config).await;
+        let sender = handle.dev_wallets().next().unwrap().address();
+        let tx =
+            WithOtherFields::new(TransactionRequest::default().from(sender).to(Address::random()));
+        api.anvil_set_code(sender, vec![0x00].into()).await.unwrap();
+
+        api.call(tx.clone(), None, Default::default()).await.unwrap();
+        api.estimate_gas(tx.clone(), None, Default::default()).await.unwrap();
+        api.create_access_list(tx.clone(), None, None).await.unwrap();
+        api.debug_trace_call(tx.clone(), None, Default::default()).await.unwrap();
+        let err = api.send_transaction(tx.clone()).await.unwrap_err();
+        assert_eq!(err.to_string(), "sender not an eoa");
+
+        let delegation = Bytecode::new_eip7702(Address::random()).original_bytes();
+        api.anvil_set_code(sender, delegation).await.unwrap();
+        let hash = api.send_transaction(tx).await.unwrap();
+        api.mine_one().await.unwrap();
+        assert!(api.transaction_receipt(hash).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn eip3607_mines_impersonated_contract_after_reset() {
+        let config = NodeConfig::test().with_eip3607(true).with_no_mining(true);
+        let (api, _handle) = spawn(config).await;
+        let sender = Address::random();
+        api.anvil_impersonate_account(sender).await.unwrap();
+        api.anvil_reset(None).await.unwrap();
+
+        api.anvil_set_code(sender, vec![0x00].into()).await.unwrap();
+        api.anvil_set_balance(sender, U256::from(u64::MAX)).await.unwrap();
+        let tx = TransactionRequest::default().from(sender).to(Address::random());
+        let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+        api.mine_one().await.unwrap();
+        assert!(api.transaction_receipt(hash).await.unwrap().is_some());
     }
 
     #[tokio::test]

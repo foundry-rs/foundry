@@ -5459,6 +5459,34 @@ contract StaleFailureTest {
 }
 
 #[forgetest_init]
+fn gas_report_counts_each_fuzz_sample_once(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+
+    // Each run reads and writes once. setUp also writes once.
+    let report = |runs: u32| {
+        serde_json::json!([{
+            "contract": "src/Counter.sol:Counter",
+            "functions": {
+                "number()": { "calls": runs, "...": "{...}" },
+                "setNumber(uint256)": { "calls": runs + 1, "...": "{...}" }
+            },
+            "...": "{...}"
+        }])
+        .to_string()
+    };
+    cmd.args(["test", "--mt", "testFuzz_SetNumber", "--fuzz-runs", "2", "--gas-report", "--json"])
+        .assert_json_stdout(report(2));
+
+    let abi = artifact_abi(prj.root(), "out/Counter.t.sol/CounterTest.json");
+    let calldata = calldata_for(&abi, "testFuzz_SetNumber", 1);
+    prj.create_file("failure.json", &serde_json::json!({ "calldata": calldata }).to_string());
+    cmd.forge_fuse()
+        .args(["fuzz", "replay", "--mt", "testFuzz_SetNumber"])
+        .args(["--fuzz-input-file", "failure.json", "--gas-report", "--json"])
+        .assert_json_stdout(report(1));
+}
+
+#[forgetest_init]
 fn fuzz_basic(prj: _, cmd: _) {
     prj.add_test(
         "Fuzz.t.sol",

@@ -137,6 +137,14 @@ LL │         q *= c;
 warning[divide-before-multiply]: division before multiplication may lose precision
    ╭▸ ROOT/testdata/DivideBeforeMultiply.sol:LL:CC
    │
+LL │         return a * c;
+   │                ━━━━━
+   │
+   ╰ help: https://getfoundry.sh/forge/linting/divide-before-multiply
+
+warning[divide-before-multiply]: division before multiplication may lose precision
+   ╭▸ ROOT/testdata/DivideBeforeMultiply.sol:LL:CC
+   │
 LL │         x = x * c;
    │             ━━━━━
    │

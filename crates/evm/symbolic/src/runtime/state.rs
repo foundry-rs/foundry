@@ -3,10 +3,13 @@ use alloy_sol_types::{Revert, SolError};
 use evm2::interpreter::{InstrStop, gas::CALL_STIPEND};
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
-    core::backend::GLOBAL_FAIL_SLOT,
-    inspectors::cheatcodes::{Error, ExpectedCallType, expect_revert_mismatch},
+    core::{
+        backend::GLOBAL_FAIL_SLOT,
+        eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
+    },
+    inspectors::cheatcodes::{Error, ExpectedCallType, StorageHook, expect_revert_mismatch},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_BOUND_ANALYSIS_VISITS: usize = 256;
 
@@ -321,6 +324,9 @@ pub(crate) struct PathState {
     pub(crate) first_reverted_callee: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
+    /// Whether the test frame ended in a revert that a `vm.expectRevert` settled, whose writes
+    /// Forge rolls back before it calls `failed()` under `legacy_assertions`.
+    pub(crate) test_revert_expected: bool,
     /// Like Forge's `has_state_snapshot_failure`, `vm.revertToState` sets this when the global
     /// fail slot was set before the restore. Reverts and later writes to the slot keep it.
     pub(crate) state_snapshot_failure: bool,
@@ -329,7 +335,8 @@ pub(crate) struct PathState {
     /// Pc of the memory access beyond `memory_limit` or the host word that halted this path.
     pub(crate) memory_halt_pc: Option<usize>,
     pub(crate) assume_no_revert_next_call: Option<AssumeNoRevert>,
-    pub(crate) expected_emit: Option<ExpectedEmit>,
+    /// Pending `vm.expectEmit` expectations, ordered as Forge's tracker orders them.
+    pub(crate) expected_emits: Vec<ExpectedEmit>,
     pub(crate) expected_calls: Vec<ExpectedCall>,
     pub(crate) expected_creates: Vec<ExpectedCreate>,
     pub(crate) call_mocks: Vec<CallMock>,
@@ -337,9 +344,11 @@ pub(crate) struct PathState {
     pub(crate) persistent_accounts: HashSet<Address>,
     pub(crate) wallets: IndexSet<Address>,
     pub(crate) labels: HashMap<Address, String>,
-    pub(crate) storage_load_hooks: HashMap<Address, SymbolicStorageHook>,
-    pub(crate) storage_store_hooks: HashMap<Address, SymbolicStorageHook>,
-    pub(crate) mapping_storage_store_hooks: HashMap<(Address, U256), SymbolicStorageHook>,
+    /// Addresses labeled while symbolic, or with a symbolic label, whose labels are not modeled.
+    pub(crate) symbolic_labels: Vec<SymExpr>,
+    pub(crate) storage_load_hooks: HashMap<Address, StorageHook>,
+    pub(crate) storage_store_hooks: HashMap<Address, StorageHook>,
+    pub(crate) mapping_storage_store_hooks: HashMap<(Address, U256), StorageHook>,
     pub(crate) mapping_hook_keccak_preimages: HashMap<(Address, SymExpr), Arc<[SymExpr]>>,
     pub(crate) storage_hook_active: bool,
     pub(crate) pending_storage_hook_revert: bool,
@@ -414,11 +423,12 @@ impl PathState {
             first_failed_callee: None,
             first_reverted_callee: None,
             assertion_failed: false,
+            test_revert_expected: false,
             state_snapshot_failure: false,
             skip_payloads: Vec::new(),
             memory_halt_pc: None,
             assume_no_revert_next_call: None,
-            expected_emit: None,
+            expected_emits: Vec::new(),
             expected_calls: Vec::new(),
             expected_creates: Vec::new(),
             call_mocks: Vec::new(),
@@ -426,6 +436,7 @@ impl PathState {
             persistent_accounts: HashSet::default(),
             wallets: IndexSet::default(),
             labels: HashMap::default(),
+            symbolic_labels: Vec::new(),
             storage_load_hooks: HashMap::default(),
             storage_store_hooks: HashMap::default(),
             mapping_storage_store_hooks: HashMap::default(),
@@ -469,6 +480,9 @@ impl PathState {
             return Err(SymbolicError::Unsupported(
                 "symbolic vm.expectSafeMemory inherited from setUp",
             ));
+        }
+        if executor.broadcasting {
+            return Err(SymbolicError::Unsupported("symbolic broadcast inherited from setUp"));
         }
         self.persistent_accounts.extend(executor.persistent_accounts.iter().copied());
 
@@ -630,7 +644,7 @@ impl PathState {
         child.outer_expected_revert = false;
         child.recorded_logs = None;
         child.access_record = None;
-        child.expected_emit = None;
+        child.expected_emits.clear();
         child.expected_calls.clear();
         child.expected_creates.clear();
         child.call_mocks.clear();
@@ -885,7 +899,7 @@ impl PathState {
         self.recorded_logs_generation = child.recorded_logs_generation;
         self.assertion_failed |= child.assertion_failed;
         self.state_snapshot_failure |= child.state_snapshot_failure;
-        self.expected_emit = child.expected_emit.clone();
+        self.expected_emits = child.expected_emits.clone();
         self.take_inspector_state(child);
         self.persistent_writes = std::mem::take(&mut child.persistent_writes);
         // Results of unknown calls stay observed even when the frame that made them reverts.
@@ -900,6 +914,7 @@ impl PathState {
         self.gas_price = other.gas_price.clone();
         self.wallets = std::mem::take(&mut other.wallets);
         self.labels = std::mem::take(&mut other.labels);
+        self.symbolic_labels = std::mem::take(&mut other.symbolic_labels);
         self.persistent_accounts = std::mem::take(&mut other.persistent_accounts);
         self.expected_calls = std::mem::take(&mut other.expected_calls);
         self.expected_creates = std::mem::take(&mut other.expected_creates);
@@ -932,7 +947,7 @@ impl PathState {
         self.assertion_failed = reverted.assertion_failed;
         self.state_snapshot_failure = reverted.state_snapshot_failure;
         self.assume_no_revert_next_call = reverted.assume_no_revert_next_call;
-        self.expected_emit = reverted.expected_emit;
+        self.expected_emits = reverted.expected_emits;
         // Like Forge's pranks, the root frames' pranks survive the revert. `self.prank` is
         // already parked in `reverted.root_pranks` under this frame's address.
         self.root_pranks = reverted.root_pranks;
@@ -1352,10 +1367,29 @@ impl PathState {
             } else {
                 SYMBOLIC_EXP_CONCRETE_EXPONENT_LIMIT
             };
-            let max_exponent = self
+            let Some(max_exponent) = self
                 .upper_bound_usize(cx, &exponent)
                 .filter(|exponent| *exponent <= exponent_limit as usize)
-                .ok_or(SymbolicError::Unsupported("symbolic EXP exponent"))?;
+            else {
+                // `(2**k)**e` is `1 << k*e` while `k*e < 256`, and wraps to zero after, which
+                // covers the `exp(256, offset)` solc emits for packed storage bytes.
+                let shift = base
+                    .as_const()
+                    .and_then(power_of_two_shift)
+                    .ok_or(SymbolicError::Unsupported("symbolic EXP exponent"))?;
+                let shift_word = SymExpr::constant(cx, U256::from(shift));
+                let bits = SymExpr::binop(cx, SymBinOp::Mul, exponent.clone(), shift_word);
+                let one = SymExpr::one(cx);
+                let power = SymExpr::binop(cx, SymBinOp::Shl, one, bits);
+                let fits = SymBoolExpr::cmp_word_const(
+                    cx,
+                    SymCmpOp::Ult,
+                    &exponent,
+                    U256::from(256usize.div_ceil(shift)),
+                );
+                let zero = SymExpr::zero(cx);
+                return self.stack.push(SymExpr::ite(cx, fits, power, zero));
+            };
             // The exponent is at most `max_exponent`, so its power ends the chain without a
             // condition. An unreachable zero there would let `x / 10 ** decimals` divide by zero.
             let mut expr = exp_expr_for_concrete_exponent(cx, base.clone(), max_exponent);
@@ -1575,31 +1609,6 @@ impl PathState {
         (0..len).map(|_| self.fresh_bounded_uint(cx, U256::from(8))).collect()
     }
 
-    pub(crate) fn fresh_printable_ascii_bytes(
-        &mut self,
-        cx: &mut SymCx,
-        len: usize,
-    ) -> Vec<SymExpr> {
-        (0..len)
-            .map(|_| {
-                let byte = self.fresh_bounded_uint(cx, U256::from(8));
-                self.constraints.push(SymBoolExpr::cmp_word_const(
-                    cx,
-                    SymCmpOp::Uge,
-                    &byte,
-                    U256::from(0x20),
-                ));
-                self.constraints.push(SymBoolExpr::cmp_word_const(
-                    cx,
-                    SymCmpOp::Ule,
-                    &byte,
-                    U256::from(0x7e),
-                ));
-                byte
-            })
-            .collect()
-    }
-
     pub(crate) fn fresh_bounded_int(&mut self, cx: &mut SymCx, bits: U256) -> SymExpr {
         let value = self.fresh_word(cx, "symbolic");
         if bits.is_zero() {
@@ -1746,31 +1755,51 @@ impl PathState {
         }
     }
 
-    /// Checks a `vm.expectEmit` declared in this frame after a call from it returns without
-    /// reverting, and returns whether the call fails it.
+    /// Checks the `vm.expectEmit` expectations after a call returns without reverting from a
+    /// frame that declared one, and returns whether the call fails them.
     ///
-    /// Like Forge's `call_end`, the call fails a `count >= 1` expectation it did not meet, which
-    /// stays pending, and ends a `count = 0` one. Static calls keep it. Callers skip calls that
-    /// `vm.expectRevert` handles, which also keep it.
+    /// Like Forge's `check_call_emits`, the call fails when a `count >= 1` expectation is unmet,
+    /// and all stay pending; otherwise they all end. Static calls keep them. Callers skip calls
+    /// that `vm.expectRevert` handles, which also keep them.
     pub(crate) fn check_expected_emit_after_call(&mut self, kind: CallKind) -> bool {
-        if self.is_static || matches!(kind, CallKind::StaticCall) {
+        if self.is_static
+            || matches!(kind, CallKind::StaticCall)
+            || !self.expected_emits.iter().any(|expected| expected.depth == self.call_depth)
+        {
             return false;
         }
-        let Some(expected) = &mut self.expected_emit else { return false };
-        if expected.depth != self.call_depth {
-            return false;
+        if let Some(unmet) = self
+            .expected_emits
+            .iter_mut()
+            .find(|expected| !expected.found && !expected.is_forbidden())
+        {
+            unmet.failed = true;
+            return true;
         }
-        if expected.is_forbidden() {
-            self.expected_emit = None;
-            return false;
+        self.expected_emits.clear();
+        false
+    }
+
+    /// Returns whether a call ended with a `vm.expectEmit` expectation unmet.
+    pub(crate) fn expected_emit_failed(&self) -> bool {
+        self.expected_emits.iter().any(|expected| expected.failed)
+    }
+
+    /// Returns the index of the expectation that Forge's `observe_log` fills or checks with the
+    /// next log, or `None` when the log changes no expectation.
+    pub(crate) fn expected_emit_to_observe(&self) -> Option<usize> {
+        let emits = &self.expected_emits;
+        if emits.iter().any(|expected| expected.template.is_none()) {
+            // Fill the newest expectation that is not found yet.
+            let found = emits.iter().position(|expected| expected.found).unwrap_or(emits.len());
+            return Some(found.saturating_sub(1));
         }
-        expected.failed = true;
-        true
+        emits.iter().position(|expected| !expected.found && !expected.is_forbidden())
     }
 
     pub(crate) fn expectations_satisfied(&self) -> bool {
         self.expected_revert.is_none()
-            && self.expected_emit.as_ref().is_none_or(ExpectedEmit::is_forbidden)
+            && self.expected_emits.iter().all(|expected| expected.found || expected.is_forbidden())
             && self.expected_calls.iter().all(ExpectedCall::is_satisfied)
             && self.expected_creates.is_empty()
     }
@@ -1907,12 +1936,6 @@ impl PathState {
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SymbolicStorageHook {
-    pub(crate) callback_target: Address,
-    pub(crate) callback_selector: [u8; 4],
 }
 
 /// One call into code the equivalence check does not know, with its inputs and its fresh results.
@@ -2456,7 +2479,11 @@ impl FunctionMock {
 pub(crate) struct ExpectedEmit {
     checks: ExpectedEmitChecks,
     emitter: Option<SymExpr>,
-    remaining: u64,
+    count: u64,
+    /// Number of logs that matched the template so far.
+    matched: u64,
+    /// Whether `count` logs matched, after which the expectation moves to the back.
+    found: bool,
     template: Option<SymbolicLog>,
     /// Set by `vm.expectEmitAnonymous`, which lets a log without topics fill the template.
     anonymous: bool,
@@ -2470,24 +2497,31 @@ impl ExpectedEmit {
     pub(crate) const fn new(
         checks: ExpectedEmitChecks,
         emitter: Option<SymExpr>,
-        remaining: u64,
+        count: u64,
         anonymous: bool,
         depth: usize,
     ) -> Self {
-        Self { checks, emitter, remaining, template: None, anonymous, depth, failed: false }
+        Self {
+            checks,
+            emitter,
+            count,
+            matched: 0,
+            found: false,
+            template: None,
+            anonymous,
+            depth,
+            failed: false,
+        }
     }
 
-    /// Returns whether a call ended with this expectation unmet.
-    pub(crate) const fn failed(&self) -> bool {
-        self.failed
+    /// Returns whether `count` logs matched this expectation.
+    pub(crate) const fn found(&self) -> bool {
+        self.found
     }
 
     /// Returns whether this expectation forbids logs matching its template (`count = 0`).
-    ///
-    /// A `count >= 1` expectation is dropped once consumed, so a stored expectation with nothing
-    /// remaining is a `count = 0` expectation, which is met while no log matches it.
     pub(crate) const fn is_forbidden(&self) -> bool {
-        self.remaining == 0
+        self.count == 0
     }
 
     /// Returns whether this expectation was declared by `vm.expectEmitAnonymous`.
@@ -2503,10 +2537,13 @@ impl ExpectedEmit {
         self.template = Some(log);
     }
 
-    /// Consumes one matching log and returns whether the expectation is met.
+    /// Counts one matching log and returns whether the expectation is now found. A found
+    /// expectation is met, so a call that failed it earlier no longer marks it failed.
     pub(crate) const fn consume_one(&mut self) -> bool {
-        self.remaining = self.remaining.saturating_sub(1);
-        self.remaining == 0
+        self.matched += 1;
+        self.found = self.matched >= self.count;
+        self.failed &= !self.found;
+        self.found
     }
 
     pub(crate) fn match_condition(
@@ -2827,6 +2864,11 @@ pub(crate) struct SymbolicWorldState {
     /// Counts the journal states that reverts, transactions, and resets of arbitrary storage
     /// start, so reads of untracked journal values in different states use different symbols.
     journal_generation: u64,
+    /// Set by a `vm.roll` whose block numbers the path does not fix, where Forge fills EIP-2935
+    /// history with writes the world does not hold, or a `vm.etch` that replaces the history
+    /// contract where the world cannot clear the ring as Forge does. Reverts and snapshot restores
+    /// clear it with the rest of the world.
+    eip2935_history_unknown: bool,
 }
 
 /// Storage slots that a condition on their reads covers.
@@ -2893,6 +2935,10 @@ pub(crate) struct SymbolicWorld {
     symbolic_account_guard: Option<SymBoolExpr>,
     /// While an untracked read runs, the fresh value it reads where arbitrary storage would draw.
     untracked_value: Option<SymExpr>,
+    /// During `failed()`, Forge exposes only this contract and the cheatcode account.
+    pub(crate) legacy_failed_target: Option<Address>,
+    /// Even a discarded `failed()` path must report unsupported state access.
+    pub(crate) legacy_failed_unmodeled: bool,
 }
 
 impl SymbolicWorldState {
@@ -2943,6 +2989,16 @@ impl SymbolicWorld {
         self.read_storage(cx, executor, address, key, concrete_key, false)
     }
 
+    pub(crate) const fn in_legacy_failed_call(&self) -> bool {
+        self.legacy_failed_target.is_some()
+    }
+
+    fn check_legacy_failed_account(&mut self, address: Address) {
+        self.legacy_failed_unmodeled |= self
+            .legacy_failed_target
+            .is_some_and(|test| address != test && address != CHEATCODE_ADDRESS);
+    }
+
     /// Reads storage like `SLOAD`, or like `vm.load` with `cheatcode`, which draws arbitrary
     /// values only for cold zero slots, also with `overwrite`.
     fn read_storage(
@@ -2954,6 +3010,26 @@ impl SymbolicWorld {
         concrete_key: Option<U256>,
         cheatcode: bool,
     ) -> Result<SymExpr, SymbolicError> {
+        if address == HISTORY_STORAGE_ADDRESS && self.eip2935_history_unknown {
+            return Err(SymbolicError::Unsupported("unmodeled EIP-2935 history storage"));
+        }
+        if self.in_legacy_failed_call() {
+            self.check_legacy_failed_account(address);
+            let Some(slot) = concrete_key.or_else(|| key.as_const()) else {
+                self.legacy_failed_unmodeled = true;
+                return Ok(SymExpr::zero(cx));
+            };
+            self.legacy_failed_unmodeled |= self.arbitrary_storage_all
+                || self.arbitrary_storage_accounts.contains_key(&address)
+                || self.arbitrary_storage_copies.contains_key(&address);
+            // Forge copies only changed slots. Even a slot written then restored reads as zero.
+            let key = SymExpr::constant(cx, slot);
+            let base = self.storage_base(cx, executor, address, &key, Some(slot))?;
+            let after = StorageWrite::select_from(cx, &self.storage, address, key, base.clone());
+            let unchanged = SymBoolExpr::eq(cx, after.clone(), base);
+            let zero = SymExpr::zero(cx);
+            return Ok(SymExpr::ite(cx, unchanged, zero, after));
+        }
         self.record_state_read(address);
         if let Some(value) =
             self.arbitrary_storage_read(cx, executor, address, &key, concrete_key, cheatcode)?
@@ -2966,6 +3042,7 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn sstore(&mut self, address: Address, key: SymExpr, value: SymExpr) {
+        self.legacy_failed_unmodeled |= self.in_legacy_failed_call();
         Arc::make_mut(&mut self.state).storage.push(StorageWrite::new(address, key, value));
     }
 
@@ -2977,6 +3054,7 @@ impl SymbolicWorld {
         value: SymExpr,
         guard: SymBoolExpr,
     ) {
+        self.legacy_failed_unmodeled |= self.in_legacy_failed_call();
         let write = StorageWrite { address, key, value, guard: Some(guard) };
         Arc::make_mut(&mut self.state).storage.push(write);
     }
@@ -2990,8 +3068,7 @@ impl SymbolicWorld {
         let base = executor
             .backend
             .storage(CHEATCODE_ADDRESS, GLOBAL_FAIL_SLOT)
-            .map(|value| SymExpr::constant(cx, value))
-            .map_err(|err| SymbolicError::Backend(err.to_string()))?;
+            .map(|value| SymExpr::constant(cx, value))?;
         let key = SymExpr::constant(cx, GLOBAL_FAIL_SLOT);
         Ok(StorageWrite::select_from(cx, &self.storage, CHEATCODE_ADDRESS, key, base))
     }
@@ -3295,6 +3372,7 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn record_state_read(&mut self, address: Address) {
+        self.check_legacy_failed_account(address);
         if !self.state_reads.contains(&address) {
             Arc::make_mut(&mut self.state).state_reads.insert(address);
         }
@@ -3371,11 +3449,7 @@ impl SymbolicWorld {
             let chosen = || -> Result<bool, SymbolicError> {
                 Ok(unaliased
                     && !self.created_accounts.contains(&account)
-                    && executor
-                        .backend
-                        .basic(account)
-                        .map_err(|err| SymbolicError::Backend(err.to_string()))?
-                        .is_none_or(|info| info.is_empty()))
+                    && executor.backend.basic(account)?.is_none_or(|info| info.is_empty()))
             };
             let other = if opaque(expr) {
                 Some(word.as_ref().map_or(Some(address_word(account)), SymExpr::as_const))
@@ -3703,15 +3777,10 @@ impl SymbolicWorld {
             return executor
                 .backend
                 .storage(address, key)
-                .map(|value| SymExpr::constant(cx, value))
-                .map_err(|err| SymbolicError::Backend(err.to_string()));
+                .map(|value| SymExpr::constant(cx, value));
         }
         if let Some(key) = key.as_const() {
-            executor
-                .backend
-                .storage(address, key)
-                .map(|value| SymExpr::constant(cx, value))
-                .map_err(|err| SymbolicError::Backend(err.to_string()))
+            executor.backend.storage(address, key).map(|value| SymExpr::constant(cx, value))
         } else {
             if let Some(value) = self.symbolic_key_base_reads.get(&(address, key.clone())) {
                 return Ok(value.clone());
@@ -3777,10 +3846,7 @@ impl SymbolicWorld {
             && account_overwrite != Some(true)
             && !self.arbitrary_storage_all
         {
-            let concrete = executor
-                .backend
-                .storage(address, slot)
-                .map_err(|err| SymbolicError::Backend(err.to_string()))?;
+            let concrete = executor.backend.storage(address, slot)?;
             if !concrete.is_zero() {
                 let value = SymExpr::constant(cx, concrete);
                 return Ok(Some(StorageWrite::select_from(
@@ -4108,8 +4174,7 @@ impl SymbolicWorld {
             return executor
                 .backend
                 .storage(address, slot)
-                .map(|value| SymExpr::constant(cx, value))
-                .map_err(|err| SymbolicError::Backend(err.to_string()));
+                .map(|value| SymExpr::constant(cx, value));
         }
         // Like other storage, slots the backend has not loaded read zero under zero-init and an
         // abstract value otherwise. Without a fork, the backend holds all storage, so arbitrary
@@ -4306,6 +4371,8 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn merge_replay_metadata_from(&mut self, other: &Self) {
+        // A reverted call inside `failed()` still read what it read.
+        self.legacy_failed_unmodeled |= other.legacy_failed_unmodeled;
         for (symbol, slots) in &other.replay_storage_slots {
             for slot in slots {
                 self.record_replay_storage_slot(*symbol, slot.address, slot.slot);
@@ -4339,7 +4406,6 @@ impl SymbolicWorld {
         executor
             .backend
             .basic(address)
-            .map_err(|err| SymbolicError::Backend(err.to_string()))
             .map(|account| account.map(|account| account.balance).unwrap_or_default())
     }
 
@@ -4429,7 +4495,6 @@ impl SymbolicWorld {
         executor
             .backend
             .basic(address)
-            .map_err(|err| SymbolicError::Backend(err.to_string()))
             .map(|account| account.map(|account| account.nonce).unwrap_or_default())
     }
 
@@ -4543,16 +4608,14 @@ impl SymbolicWorld {
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<SymCode, SymbolicError> {
+        self.check_legacy_failed_account(address);
         if self.destroyed_accounts.contains(&address) {
             return Ok(SymCode::empty(cx));
         }
         if let Some(code) = self.code_cache.get(&address) {
             return Ok(code.clone());
         }
-        let account = executor
-            .backend
-            .basic(address)
-            .map_err(|err| SymbolicError::Backend(err.to_string()))?;
+        let account = executor.backend.basic(address)?;
         if let Some(account) = account.as_ref()
             && (account.nonce != 0
                 || !account.balance.is_zero()
@@ -4575,6 +4638,75 @@ impl SymbolicWorld {
         Ok(code)
     }
 
+    /// Returns whether the EIP-2935 history contract holds its code, which is when Forge's
+    /// `vm.roll` and `vm.setBlockhash` write its storage.
+    pub(crate) fn has_eip2935_history(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) -> Result<bool, SymbolicError> {
+        let code = self.extcode(cx, executor, HISTORY_STORAGE_ADDRESS)?;
+        let bytes = code.bytes();
+        if let Some(code) = bytes.as_concrete_slice() {
+            return Ok(code == &HISTORY_STORAGE_CODE[..]);
+        }
+        // Symbolic code that is shorter or has a fixed byte that differs, such as a delegation to a
+        // symbolic address, is not the history contract.
+        let differs = bytes.len() < HISTORY_STORAGE_CODE.len()
+            || HISTORY_STORAGE_CODE.iter().enumerate().any(|(offset, expected)| {
+                bytes.byte(cx, offset).as_const().is_some_and(|byte| byte != U256::from(*expected))
+            });
+        if differs {
+            return Ok(false);
+        }
+        Err(SymbolicError::Unsupported("symbolic EIP-2935 history code"))
+    }
+
+    /// Zeroes the EIP-2935 history ring as Forge does when local code replaces the history
+    /// contract, returning `false` when a ring slot may hold a value the world cannot name, such as
+    /// one written at a symbolic key or drawn from arbitrary storage.
+    pub(crate) fn clear_eip2935_ring(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) -> Result<bool, SymbolicError> {
+        if self.arbitrary_storage_all
+            || self.arbitrary_storage_accounts.contains_key(&HISTORY_STORAGE_ADDRESS)
+            || self.arbitrary_storage_copies.contains_key(&HISTORY_STORAGE_ADDRESS)
+        {
+            return Ok(false);
+        }
+        let window = U256::from(HISTORY_SERVE_WINDOW);
+        let mut slots = BTreeSet::new();
+        for key in self.storage_write_keys(HISTORY_STORAGE_ADDRESS) {
+            match key.as_const() {
+                Some(slot) if slot < window => {
+                    slots.insert(slot);
+                }
+                Some(_) => {}
+                None => return Ok(false),
+            }
+        }
+        for slot in 0..HISTORY_SERVE_WINDOW {
+            let slot = U256::from(slot);
+            let value = executor.backend.storage(HISTORY_STORAGE_ADDRESS, slot)?;
+            if !value.is_zero() {
+                slots.insert(slot);
+            }
+        }
+        for slot in slots {
+            let key = SymExpr::constant(cx, slot);
+            let zero = SymExpr::zero(cx);
+            self.sstore(HISTORY_STORAGE_ADDRESS, key, zero);
+        }
+        Ok(true)
+    }
+
+    /// Marks EIP-2935 history storage as holding values the world does not model.
+    pub(crate) fn mark_eip2935_history_unknown(&mut self) {
+        Arc::make_mut(&mut self.state).eip2935_history_unknown = true;
+    }
+
     pub(crate) fn extcode_hash_for_address(
         &mut self,
         cx: &mut SymCx,
@@ -4588,10 +4720,7 @@ impl SymbolicWorld {
         // until `vm.etch` or a self-destruct writes their code.
         if (address == CHEATCODE_ADDRESS || address == SYMBOLIC_VM_COMPAT_ADDRESS)
             && !self.written_code.contains(&address)
-            && let Some(account) = executor
-                .backend
-                .basic(address)
-                .map_err(|err| SymbolicError::Backend(err.to_string()))?
+            && let Some(account) = executor.backend.basic(address)?
         {
             return Ok(SymExpr::constant(cx, account.code_hash.into()));
         }
@@ -4992,11 +5121,24 @@ impl SymbolicBlock {
         if let Some(hash) = self.block_hashes.get(&block_number) {
             return Ok(hash.clone());
         }
-        let hash = executor
-            .backend
-            .block_hash(block_number)
-            .map_err(|err| SymbolicError::Backend(err.to_string()))?;
+        let hash = executor.backend.block_hash(block_number)?;
         Ok(SymExpr::constant(cx, U256::from_be_slice(hash.as_slice())))
+    }
+
+    /// Returns the hash of a block as Forge's `vm.roll` reads it to fill EIP-2935 history: the
+    /// `vm.setBlockhash` value, else the backend's without the BLOCKHASH window, or zero where the
+    /// backend fails.
+    pub(crate) fn stored_block_hash(
+        &self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        block_number: U256,
+    ) -> SymExpr {
+        if let Some(hash) = self.block_hashes.get(&block_number) {
+            return hash.clone();
+        }
+        let hash = executor.backend.block_hash(block_number).unwrap_or_default();
+        SymExpr::constant(cx, U256::from_be_slice(hash.as_slice()))
     }
 
     pub(crate) fn block_hash_word(

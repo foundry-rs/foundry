@@ -13,7 +13,7 @@ use alloy_primitives::{B256, U256, hex, keccak256, map::B256Map};
 use foundry_common_fmt::format_token_raw;
 use foundry_compilers::artifacts::{Storage, StorageLayout, StorageType};
 use serde::{
-    Serialize,
+    Deserialize, Serialize,
     ser::{SerializeMap, SerializeStruct},
 };
 use std::{collections::BTreeMap, fmt, str::FromStr, sync::Arc};
@@ -98,6 +98,34 @@ impl fmt::Display for StorageTypeInfo {
 }
 
 impl SlotInfo {
+    fn new(
+        label: String,
+        type_label: String,
+        dyn_sol_type: DynSolType,
+        slot: U256,
+        offset: i64,
+    ) -> Self {
+        Self {
+            label,
+            slot_type: StorageTypeInfo { label: type_label, dyn_sol_type },
+            offset,
+            slot: slot.to_string(),
+            members: None,
+            decoded: None,
+            keys: None,
+        }
+    }
+
+    fn data_word(label: &str, type_label: &str, index: usize, slot: U256) -> Self {
+        Self::new(
+            format!("{label}[{index}]"),
+            type_label.to_owned(),
+            DynSolType::FixedBytes(32),
+            slot,
+            0,
+        )
+    }
+
     /// Decodes a single storage value based on the slot's type information.
     ///
     /// Note: For decoding [`DynSolType::Bytes`] or [`DynSolType::String`] that span multiple slots,
@@ -118,33 +146,15 @@ impl SlotInfo {
             actual_type = elem_type.as_ref();
         }
 
-        // Special handling for bytes and string types
         match actual_type {
             DynSolType::Bytes | DynSolType::String => {
-                // Decode bytes/string from storage
-                // The last byte contains the length * 2 for short strings/bytes
-                // or length * 2 + 1 for long strings/bytes
-                let length_byte = value.0[31];
-
-                if length_byte & 1 == 0 {
-                    // Short string/bytes (less than 32 bytes)
-                    let length = ((length_byte >> 1) as usize).min(31);
-                    // Extract data
-                    let data = if length == 0 { Vec::new() } else { value.0[0..length].to_vec() };
-
-                    // Create the appropriate value based on type
-                    if matches!(actual_type, DynSolType::String) {
-                        let str_val = String::from_utf8(data).ok()?;
-                        Some(DynSolValue::String(str_val))
-                    } else {
-                        Some(DynSolValue::Bytes(data))
-                    }
-                } else {
-                    // Long string/bytes (32 bytes or more)
-                    // The actual data is stored at keccak256(slot)
-                    // Return None for long values - they need decode_bytes_or_string()
-                    None
+                // Short values end in length * 2. An odd last byte points to data at
+                // keccak256(slot).
+                if value[31] & 1 != 0 {
+                    return None;
                 }
+                let len = usize::from(value[31] >> 1).min(31);
+                bytes_or_string(actual_type, value[..len].to_vec())
             }
             // A dynamic array's own slot holds its length; the elements live at keccak256(slot).
             DynSolType::Array(_) => DynSolType::Uint(256).abi_decode(&value.0).ok(),
@@ -172,18 +182,8 @@ impl SlotInfo {
         base_slot: &B256,
         storage_values: &B256Map<B256>,
     ) -> Option<DynSolValue> {
-        // Only process bytes/string types
-        if !self.is_bytes_or_string() {
-            return None;
-        }
-
-        // Try to handle as long bytes/string
-        self.aggregate_bytes_or_strings(base_slot, storage_values).and_then(|data| {
-            match self.slot_type.dyn_sol_type {
-                DynSolType::String => String::from_utf8(data).ok().map(DynSolValue::String),
-                DynSolType::Bytes => Some(DynSolValue::Bytes(data)),
-                _ => unreachable!(),
-            }
+        self.decode_long(base_slot, *storage_values.get(base_slot)?, |slot| {
+            storage_values.get(slot).copied()
         })
     }
 
@@ -196,108 +196,49 @@ impl SlotInfo {
         base_slot: &B256,
         storage_accesses: &BTreeMap<B256, (B256, B256)>,
     ) {
-        // Only process bytes/string types
         if !self.is_bytes_or_string() {
             return;
         }
-
-        // Get both previous and new values from the storage accesses
-        if let Some((prev_base_value, new_base_value)) = storage_accesses.get(base_slot) {
-            // Reusable closure to decode bytes/string based on length encoding
-            let mut decode_value = |base_value: B256, is_new: bool| {
-                let length_byte = base_value.0[31];
-                if length_byte & 1 == 1 {
-                    // Long bytes/string - aggregate from multiple slots
-                    let value_map = storage_accesses
-                        .iter()
-                        .map(|(slot, (prev, new))| (*slot, if is_new { *new } else { *prev }))
-                        .collect::<B256Map<_>>();
-                    self.decode_bytes_or_string(base_slot, &value_map)
-                } else {
-                    // Short bytes/string - decode directly from base slot
-                    self.decode(base_value)
-                }
-            };
-
-            // Decode previous value
-            let prev_decoded = decode_value(*prev_base_value, false);
-
-            // Decode new value
-            let new_decoded = decode_value(*new_base_value, true);
-
-            // Set decoded values if both were successfully decoded
-            if let (Some(prev), Some(new)) = (prev_decoded, new_decoded) {
-                self.decoded = Some(DecodedSlotValues { previous_value: prev, new_value: new });
+        let mut decode = |select: fn(&(B256, B256)) -> B256| {
+            let read = |slot: &B256| storage_accesses.get(slot).map(select);
+            let value = read(base_slot)?;
+            if value[31] & 1 == 0 {
+                self.decode(value)
+            } else {
+                self.decode_long(base_slot, value, read)
             }
+        };
+        if let (Some(previous_value), Some(new_value)) = (decode(|v| v.0), decode(|v| v.1)) {
+            self.decoded = Some(DecodedSlotValues { previous_value, new_value });
         }
     }
 
-    /// Aggregates a [`DynSolType::Bytes`] or [`DynSolType::String`] value that spans across
-    /// multiple slots by looking up the length in the base_slot.
-    ///
-    /// Returns the aggregated raw bytes.
-    fn aggregate_bytes_or_strings(
+    fn decode_long(
         &mut self,
         base_slot: &B256,
-        storage_values: &B256Map<B256>,
-    ) -> Option<Vec<u8>> {
-        if !self.is_bytes_or_string() {
+        value: B256,
+        read: impl Fn(&B256) -> Option<B256>,
+    ) -> Option<DynSolValue> {
+        if !self.is_bytes_or_string() || value[31] & 1 == 0 {
             return None;
         }
-
-        // Check if it's a long bytes/string by looking at the base value
-        if let Some(base_value) = storage_values.get(base_slot) {
-            let length_byte = base_value.0[31];
-
-            // Check if value is long
-            if length_byte & 1 == 1 {
-                // Long bytes/string - populate members
-                let length: U256 = Into::<U256>::into(*base_value) >> 1;
-                let byte_len = length.saturating_to::<usize>();
-                let num_slots = byte_len.div_ceil(32).min(256);
-                let data_start = Into::<U256>::into(keccak256(base_slot.0));
-
-                let mut members = Vec::new();
-                let mut full_data = Vec::with_capacity(num_slots * 32);
-
-                for i in 0..num_slots {
-                    let data_slot = B256::from(data_start + U256::from(i));
-                    let data_slot_u256 = data_start + U256::from(i);
-
-                    // Create member info for this data slot with indexed label
-                    let member_info = Self {
-                        label: format!("{}[{}]", self.label, i),
-                        slot_type: StorageTypeInfo {
-                            label: self.slot_type.label.clone(),
-                            dyn_sol_type: DynSolType::FixedBytes(32),
-                        },
-                        offset: 0,
-                        slot: data_slot_u256.to_string(),
-                        members: None,
-                        decoded: None,
-                        keys: None,
-                    };
-
-                    if let Some(value) = storage_values.get(&data_slot) {
-                        // Collect data
-                        let bytes_to_take =
-                            std::cmp::min(32, byte_len.saturating_sub(full_data.len()));
-                        full_data.extend_from_slice(&value.0[..bytes_to_take]);
-                    }
-
-                    members.push(member_info);
-                }
-
-                // Set the members field
-                if !members.is_empty() {
-                    self.members = Some(members);
-                }
-
-                return Some(full_data);
+        let length: U256 = Into::<U256>::into(value) >> 1;
+        let len = length.saturating_to::<usize>();
+        let count = len.div_ceil(32).min(256);
+        let start = Into::<U256>::into(keccak256(base_slot));
+        let mut members = Vec::with_capacity(count);
+        let mut data = Vec::with_capacity(count * 32);
+        for i in 0..count {
+            let slot = start + U256::from(i);
+            members.push(Self::data_word(&self.label, &self.slot_type.label, i, slot));
+            if let Some(word) = read(&slot.into()) {
+                data.extend_from_slice(&word[..32.min(len - data.len())]);
             }
         }
-
-        None
+        if !members.is_empty() {
+            self.members = Some(members);
+        }
+        bytes_or_string(&self.slot_type.dyn_sol_type, data)
     }
 
     /// Decodes storage values (previous and new) and populates the decoded field.
@@ -328,7 +269,14 @@ impl SlotInfo {
     }
 }
 
-/// Custom serializer for StorageTypeInfo that only outputs the label
+fn bytes_or_string(ty: &DynSolType, data: Vec<u8>) -> Option<DynSolValue> {
+    match ty {
+        DynSolType::String => String::from_utf8(data).ok().map(DynSolValue::String),
+        DynSolType::Bytes => Some(DynSolValue::Bytes(data)),
+        _ => unreachable!(),
+    }
+}
+
 fn serialize_slot_type<S>(info: &StorageTypeInfo, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -387,25 +335,14 @@ pub fn identify_eip1967_slot(slot: &B256) -> Option<SlotInfo> {
         EIP1967_BEACON_SLOT => "eip1967.proxy.beacon",
         _ => return None,
     };
-    Some(SlotInfo {
-        label: label.to_string(),
-        slot_type: StorageTypeInfo {
-            label: "address".to_string(),
-            dyn_sol_type: DynSolType::Address,
-        },
-        offset: 0,
-        slot: Into::<U256>::into(*slot).to_string(),
-        members: None,
-        decoded: None,
-        keys: None,
-    })
+    Some(SlotInfo::new(label.into(), "address".into(), DynSolType::Address, (*slot).into(), 0))
 }
 
 /// Storage slot identifier that uses Solidity [`StorageLayout`] to identify storage slots.
 #[derive(Clone)]
 pub struct SlotIdentifier {
     storage_layout: Arc<StorageLayout>,
-    parsed_types: BTreeMap<String, Option<DynSolType>>,
+    parsed_types: BTreeMap<String, DynSolType>,
 }
 
 impl SlotIdentifier {
@@ -414,13 +351,17 @@ impl SlotIdentifier {
         let parsed_types = storage_layout
             .types
             .iter()
-            .map(|(id, storage_type)| (id.clone(), resolve_sol_type(id, storage_type)))
+            .filter_map(|(id, storage_type)| {
+                Some((id.clone(), resolve_sol_type(id, storage_type)?))
+            })
             .collect();
         Self { storage_layout, parsed_types }
     }
 
-    fn parsed_type(&self, storage_type: &str) -> Option<&DynSolType> {
-        self.parsed_types.get(storage_type).and_then(Option::as_ref)
+    fn variable(&self, label: String, storage: &Storage, slot: U256) -> Option<SlotInfo> {
+        let ty = self.storage_layout.types.get(&storage.storage_type)?;
+        let parsed = self.parsed_types.get(&storage.storage_type)?;
+        Some(SlotInfo::new(label, ty.label.clone(), parsed.clone(), slot, storage.offset))
     }
 
     /// Identifies a storage slots type using the [`StorageLayout`].
@@ -449,30 +390,28 @@ impl SlotIdentifier {
                 .iter()
                 .filter(|storage| storage.slot == slot_str)
                 .map(|storage| (storage.label.clone(), storage)),
-            &slot_str,
+            slot_u256,
         ) {
             return Some(slot_info);
         }
 
         for storage in &self.storage_layout.storage {
             let storage_type = self.storage_layout.types.get(&storage.storage_type)?;
-            let dyn_type = self.parsed_type(&storage.storage_type);
+            let dyn_type = self.parsed_types.get(&storage.storage_type);
 
             // Encoding types: <https://docs.soliditylang.org/en/latest/internals/layout_in_storage.html#json-output>
             if storage_type.encoding == ENCODING_INPLACE {
                 // Can be of type FixedArrays or Structs
                 // Handles the case where the accessed `slot` is maybe different from the base slot.
-                let array_start_slot = U256::from_str(&storage.slot).ok()?;
+                let base_slot = U256::from_str(&storage.slot).ok()?;
 
-                if let Some(parsed_type) = dyn_type
-                    && let DynSolType::FixedArray(_, _) = parsed_type
-                    && let Some(slot_info) = self.handle_array_slot(
+                if let Some(parsed_type @ DynSolType::FixedArray(..)) = dyn_type
+                    && let Some(slot_info) = Self::handle_array_slot(
                         &storage.label,
                         storage_type,
                         parsed_type,
                         slot_u256,
-                        array_start_slot,
-                        &slot_str,
+                        base_slot,
                     )
                 {
                     return Some(slot_info);
@@ -480,14 +419,12 @@ impl SlotIdentifier {
 
                 // If type parsing fails and the label is a struct
                 if is_struct(&storage_type.label) {
-                    let struct_start_slot = U256::from_str(&storage.slot).ok()?;
                     if let Some(slot_info) = self.handle_struct(
                         &storage.label,
                         storage_type,
                         slot_u256,
-                        struct_start_slot,
+                        base_slot,
                         storage.offset,
-                        &slot_str,
                         0,
                     ) {
                         return Some(slot_info);
@@ -496,9 +433,8 @@ impl SlotIdentifier {
                         && let Some(slot_info) = self.handle_struct_mapping(
                             &storage.label,
                             storage_type,
-                            struct_start_slot,
+                            base_slot,
                             slot,
-                            &slot_str,
                             mapping_slots,
                         )
                     {
@@ -507,14 +443,8 @@ impl SlotIdentifier {
                 }
             } else if storage_type.encoding == ENCODING_DYN_ARRAY
                 && let Ok(base_slot) = U256::from_str(&storage.slot)
-                && let Some(info) = self.handle_dynamic_array(
-                    &storage.label,
-                    storage_type,
-                    base_slot,
-                    slot_u256,
-                    &slot_str,
-                    0,
-                )
+                && let Some(info) =
+                    self.handle_dynamic_array(&storage.label, storage_type, base_slot, slot_u256, 0)
             {
                 return Some(info);
             } else if storage_type.encoding == ENCODING_MAPPING
@@ -525,7 +455,6 @@ impl SlotIdentifier {
                     storage_type,
                     base_slot.into(),
                     slot,
-                    &slot_str,
                     mapping_slots,
                 )
             {
@@ -533,9 +462,8 @@ impl SlotIdentifier {
             }
         }
 
-        mapping_slots.and_then(|mapping_slots| {
-            self.handle_hashed_array(slot_u256, &slot_str, mapping_slots, depth)
-        })
+        mapping_slots
+            .and_then(|mapping_slots| self.handle_hashed_array(slot_u256, mapping_slots, depth))
     }
 
     /// Identifies an element of a dynamic array whose own slot is computed, e.g. a mapping value
@@ -547,7 +475,6 @@ impl SlotIdentifier {
     fn handle_hashed_array(
         &self,
         slot: U256,
-        slot_str: &str,
         mapping_slots: &MappingSlots,
         depth: usize,
     ) -> Option<SlotInfo> {
@@ -563,7 +490,6 @@ impl SlotIdentifier {
                 array_type,
                 array_slot.into(),
                 slot,
-                slot_str,
                 depth + 1,
             )?;
             info.keys = array.keys;
@@ -587,21 +513,12 @@ impl SlotIdentifier {
     /// The elements of the array at `base_slot` start at `keccak256(base_slot)`, several to a slot
     /// when they are value types that fit, otherwise each taking whole slots. The length is not
     /// checked, so an element just cleared by `pop` is still identified.
-    ///
-    /// # Arguments
-    /// * `label` - The label of the array
-    /// * `array_type` - Type information for the array
-    /// * `base_slot` - The slot holding the array's length
-    /// * `slot` - The target slot being identified
-    /// * `slot_str` - String representation of the slot for output
-    /// * `depth` - Current recursion depth
     fn handle_dynamic_array(
         &self,
         label: &str,
         array_type: &StorageType,
         base_slot: U256,
         slot: U256,
-        slot_str: &str,
         depth: usize,
     ) -> Option<SlotInfo> {
         if depth > MAX_DEPTH || array_type.encoding != ENCODING_DYN_ARRAY {
@@ -614,7 +531,7 @@ impl SlotIdentifier {
         let element_id = array_type.other.get("base")?.as_str()?;
         let element_type = self.storage_layout.types.get(element_id)?;
         let element_bytes = element_type.number_of_bytes.parse::<u128>().ok()?;
-        let element = self.parsed_type(element_id);
+        let element = self.parsed_types.get(element_id);
 
         // Value types up to 16 bytes share slots; structs and static arrays fill whole slots.
         if element_bytes <= 16 {
@@ -624,21 +541,13 @@ impl SlotIdentifier {
             let first = index_slot * per_slot;
             // The array length is unknown here, so the slot is labeled with the whole range of
             // elements it can hold, and decodes as an array of them, see `SlotInfo::decode`.
-            return Some(SlotInfo {
-                label: format!("{label}[{first}..{}]", first + per_slot - 1),
-                slot_type: StorageTypeInfo {
-                    label: format!("{}[{per_slot}]", element_type.label),
-                    dyn_sol_type: DynSolType::FixedArray(
-                        Box::new(element.clone()),
-                        per_slot as usize,
-                    ),
-                },
-                offset: 0,
-                slot: slot_str.to_string(),
-                members: None,
-                decoded: None,
-                keys: None,
-            });
+            return Some(SlotInfo::new(
+                format!("{label}[{first}..{}]", first + per_slot - 1),
+                format!("{}[{per_slot}]", element_type.label),
+                DynSolType::FixedArray(Box::new(element.clone()), per_slot as usize),
+                slot,
+                0,
+            ));
         }
 
         let element_slots = element_bytes.div_ceil(32).max(1);
@@ -654,7 +563,6 @@ impl SlotIdentifier {
                 slot,
                 element_start,
                 0,
-                slot_str,
                 depth + 1,
             );
         }
@@ -669,13 +577,12 @@ impl SlotIdentifier {
             if leaves != element_slots {
                 return None;
             }
-            return self.handle_array_slot(
+            return Self::handle_array_slot(
                 &element_label,
                 element_type,
                 element,
                 slot,
                 element_start,
-                slot_str,
             );
         }
         // An element without an ABI equivalent is shown raw if it fills one slot; a slot of a
@@ -683,15 +590,8 @@ impl SlotIdentifier {
         let element = element
             .cloned()
             .or_else(|| (element_slots == 1).then_some(DynSolType::FixedBytes(32)))?;
-        (slot == element_start).then(|| SlotInfo {
-            label: element_label,
-            slot_type: StorageTypeInfo { label: element_type.label.clone(), dyn_sol_type: element },
-            offset: 0,
-            slot: slot_str.to_string(),
-            members: None,
-            decoded: None,
-            keys: None,
-        })
+        (slot == element_start)
+            .then(|| SlotInfo::new(element_label, element_type.label.clone(), element, slot, 0))
     }
 
     /// Identifies a bytes or string storage slot by checking all bytes/string variables
@@ -705,105 +605,69 @@ impl SlotIdentifier {
         slot: &B256,
         storage_values: &B256Map<B256>,
     ) -> Option<SlotInfo> {
-        let slot_u256 = Into::<U256>::into(*slot);
-        let slot_str = slot_u256.to_string();
-
-        // Search through all bytes/string variables in the storage layout
-        for storage in &self.storage_layout.storage {
-            if let Some(storage_type) = self.storage_layout.types.get(&storage.storage_type)
-                && storage_type.encoding == ENCODING_BYTES
-            {
-                let Some(base_slot) = U256::from_str(&storage.slot).map(B256::from).ok() else {
-                    continue;
-                };
-                // Get the base slot value from storage_values
-                if let Some(base_value) = storage_values.get(&base_slot)
-                    && let Some(info) = self.handle_bytes_string(
-                        storage,
-                        storage_type,
-                        slot_u256,
-                        &slot_str,
-                        base_value,
-                    )
-                {
-                    return Some(info);
-                }
+        let slot = Into::<U256>::into(*slot);
+        self.storage_layout.storage.iter().find_map(|storage| {
+            let ty = self.storage_layout.types.get(&storage.storage_type)?;
+            if ty.encoding != ENCODING_BYTES {
+                return None;
             }
-        }
+            let base = U256::from_str(&storage.slot).ok()?;
+            let value = *storage_values.get(&B256::from(base))?;
+            if slot == base {
+                let parsed = match ty.label.as_str() {
+                    "string" => DynSolType::String,
+                    "bytes" => DynSolType::Bytes,
+                    _ => return None,
+                };
+                return Some(SlotInfo::new(
+                    storage.label.clone(),
+                    ty.label.clone(),
+                    parsed,
+                    slot,
+                    storage.offset,
+                ));
+            }
 
-        None
+            // Long values store length * 2 + 1 in the base slot and data at keccak256(base).
+            if value[31] & 1 == 0 {
+                return None;
+            }
+            let start = Into::<U256>::into(keccak256(B256::from(base)));
+            let length: U256 = Into::<U256>::into(value) >> 1;
+            let count = (length + U256::from(31)) / U256::from(32);
+            (slot >= start && slot < start + count).then(|| {
+                SlotInfo::data_word(&storage.label, &ty.label, (slot - start).saturating_to(), slot)
+            })
+        })
     }
 
-    /// Handles identification of array slots.
-    ///
-    /// # Arguments
-    /// * `label` - The label of the array
-    /// * `storage_type` - Type information for the storage slot
-    /// * `slot` - The target slot being identified
-    /// * `array_start_slot` - The starting slot of the array in storage i.e base_slot
-    /// * `slot_str` - String representation of the slot for output
+    /// Identifies a fixed array element that occupies a whole slot.
     fn handle_array_slot(
-        &self,
         label: &str,
         storage_type: &StorageType,
         parsed_type: &DynSolType,
         slot: U256,
         array_start_slot: U256,
-        slot_str: &str,
     ) -> Option<SlotInfo> {
-        // Check if slot is within array bounds
-        let total_bytes = storage_type.number_of_bytes.parse::<u64>().ok()?;
-        let total_slots = total_bytes.div_ceil(32);
-
-        if slot >= array_start_slot && slot < array_start_slot + U256::from(total_slots) {
-            let index = (slot - array_start_slot).to::<u64>();
-            // Format the array element label based on array dimensions
-            let label = match parsed_type {
-                DynSolType::FixedArray(inner, _) => {
-                    if let DynSolType::FixedArray(_, inner_size) = inner.as_ref() {
-                        // 2D array: calculate row and column
-                        let row = index / (*inner_size as u64);
-                        let col = index % (*inner_size as u64);
-                        format!("{label}[{row}][{col}]")
-                    } else {
-                        // 1D array
-                        format!("{label}[{index}]")
-                    }
-                }
-                _ => label.to_string(),
-            };
-
-            return Some(SlotInfo {
-                label,
-                slot_type: StorageTypeInfo {
-                    label: storage_type.label.clone(),
-                    dyn_sol_type: parsed_type.clone(),
-                },
-                offset: 0,
-                slot: slot_str.to_string(),
-                members: None,
-                decoded: None,
-                keys: None,
-            });
+        if slot < array_start_slot || slot >= array_start_slot + slot_count(storage_type)? {
+            return None;
         }
-
-        None
+        let index = (slot - array_start_slot).to::<u64>();
+        let label = if let DynSolType::FixedArray(inner, _) = parsed_type
+            && let DynSolType::FixedArray(_, width) = inner.as_ref()
+        {
+            let width = *width as u64;
+            format!("{label}[{}][{}]", index / width, index % width)
+        } else {
+            format!("{label}[{index}]")
+        };
+        Some(SlotInfo::new(label, storage_type.label.clone(), parsed_type.clone(), slot, 0))
     }
 
     /// Handles identification of struct slots.
     ///
     /// Recursively resolves struct members to find the exact member corresponding
     /// to the target slot. Handles both single-slot (packed) and multi-slot structs.
-    ///
-    /// # Arguments
-    /// * `base_label` - The label/name for this struct or member
-    /// * `storage_type` - Type information for the storage
-    /// * `target_slot` - The target slot being identified
-    /// * `struct_start_slot` - The starting slot of this struct
-    /// * `offset` - Offset within the slot (for packed storage)
-    /// * `slot_str` - String representation of the slot for output
-    /// * `depth` - Current recursion depth
-    #[allow(clippy::too_many_arguments)]
     fn handle_struct(
         &self,
         base_label: &str,
@@ -811,7 +675,6 @@ impl SlotIdentifier {
         target_slot: U256,
         struct_start_slot: U256,
         offset: i64,
-        slot_str: &str,
         depth: usize,
     ) -> Option<SlotInfo> {
         // Limit recursion depth to prevent stack overflow
@@ -819,14 +682,18 @@ impl SlotIdentifier {
             return None;
         }
 
-        let members = storage_type
-            .other
-            .get("members")
-            .and_then(|v| serde_json::from_value::<Vec<Storage>>(v.clone()).ok())?;
+        let members = struct_members(storage_type)?;
+        let variables_at = |slot: &str| {
+            self.slot_variables(
+                members
+                    .iter()
+                    .filter(|m| m.slot == slot)
+                    .map(|m| (format!("{base_label}.{}", m.label), m)),
+                target_slot,
+            )
+        };
 
-        // If this is the exact slot we're looking for (struct's base slot)
         if struct_start_slot == target_slot
-        // Find the member at slot offset 0 (the member that starts at this slot)
             && let Some(first_member) = members.iter().find(|m| m.slot == "0")
         {
             let member_type_info = self.storage_layout.types.get(&first_member.storage_type)?;
@@ -840,70 +707,38 @@ impl SlotIdentifier {
                     target_slot,
                     struct_start_slot,
                     first_member.offset,
-                    slot_str,
                     depth + 1,
                 );
             }
 
             // Structs fill whole slots; a sole member at slot "0" can still span several.
             if storage_type.number_of_bytes == "32" {
-                // Build member info for single-slot struct
-                let mut member_infos = Vec::new();
-                for member in &members {
-                    if let Some(member_type_info) =
-                        self.storage_layout.types.get(&member.storage_type)
-                        && let Some(member_type) = self.parsed_type(&member.storage_type).cloned()
-                    {
-                        member_infos.push(SlotInfo {
-                            label: member.label.clone(),
-                            slot_type: StorageTypeInfo {
-                                label: member_type_info.label.clone(),
-                                dyn_sol_type: member_type,
-                            },
-                            offset: member.offset,
-                            slot: slot_str.to_string(),
-                            members: None,
-                            decoded: None,
-                            keys: None,
-                        });
-                    }
-                }
-
-                // Build the CustomStruct type
+                let member_infos = members
+                    .iter()
+                    .filter_map(|m| self.variable(m.label.clone(), m, target_slot))
+                    .collect::<Vec<_>>();
                 let struct_name =
                     storage_type.label.strip_prefix("struct ").unwrap_or(&storage_type.label);
-                let prop_names: Vec<String> = members.iter().map(|m| m.label.clone()).collect();
-                let member_types: Vec<DynSolType> =
-                    member_infos.iter().map(|info| info.slot_type.dyn_sol_type.clone()).collect();
-
                 let parsed_type = DynSolType::CustomStruct {
                     name: struct_name.to_string(),
-                    prop_names,
-                    tuple: member_types,
+                    prop_names: members.iter().map(|m| m.label.clone()).collect(),
+                    tuple: member_infos
+                        .iter()
+                        .map(|info| info.slot_type.dyn_sol_type.clone())
+                        .collect(),
                 };
-
-                return Some(SlotInfo {
-                    label: base_label.to_string(),
-                    slot_type: StorageTypeInfo {
-                        label: storage_type.label.clone(),
-                        dyn_sol_type: parsed_type,
-                    },
+                let mut info = SlotInfo::new(
+                    base_label.to_owned(),
+                    storage_type.label.clone(),
+                    parsed_type,
+                    target_slot,
                     offset,
-                    slot: slot_str.to_string(),
-                    decoded: None,
-                    members: if member_infos.is_empty() { None } else { Some(member_infos) },
-                    keys: None,
-                });
+                );
+                info.members = (!member_infos.is_empty()).then_some(member_infos);
+                return Some(info);
             }
 
-            // Multi-slot struct - return the primitive members packed into the first slot.
-            return self.slot_variables(
-                members
-                    .iter()
-                    .filter(|m| m.slot == "0")
-                    .map(|m| (format!("{base_label}.{}", m.label), m)),
-                slot_str,
-            );
+            return variables_at("0");
         }
 
         // Not the base slot - search through members
@@ -921,7 +756,6 @@ impl SlotIdentifier {
                     target_slot,
                     member_slot,
                     member.offset,
-                    slot_str,
                     depth + 1,
                 );
 
@@ -936,7 +770,6 @@ impl SlotIdentifier {
                     member_type_info,
                     member_slot,
                     target_slot,
-                    slot_str,
                     depth + 1,
                 )
             {
@@ -945,13 +778,7 @@ impl SlotIdentifier {
 
             if member_slot == target_slot {
                 // Found the exact member slot, which may be shared by packed members.
-                return self.slot_variables(
-                    members
-                        .iter()
-                        .filter(|m| m.slot == member.slot)
-                        .map(|m| (format!("{base_label}.{}", m.label), m)),
-                    slot_str,
-                );
+                return variables_at(&member.slot);
             }
         }
 
@@ -967,21 +794,12 @@ impl SlotIdentifier {
     /// types: every key is decoded with its mapping's key type, a struct member holding the next
     /// mapping is added to the label, and the final value is identified within the entry, by
     /// [`Self::handle_struct`] when it is a struct, or as a whole when its fields can't be.
-    ///
-    /// # Arguments
-    /// * `base_label` - The label of the mapping variable or struct member
-    /// * `storage_type` - Type information for the mapping
-    /// * `base_slot` - The slot of the mapping
-    /// * `slot` - The accessed slot being identified
-    /// * `slot_str` - String representation of the slot for output
-    /// * `mapping_slots` - Tracked mapping slot accesses for key resolution
     fn handle_mapping(
         &self,
         base_label: &str,
         storage_type: &StorageType,
         base_slot: B256,
         slot: &B256,
-        slot_str: &str,
         mapping_slots: &MappingSlots,
     ) -> Option<SlotInfo> {
         trace!(
@@ -1028,14 +846,16 @@ impl SlotIdentifier {
                 return None;
             }
             let decoded_key = self
-                .parsed_type(mapping_type.key.as_ref()?)
+                .parsed_types
+                .get(mapping_type.key.as_ref()?)
                 .and_then(|sol_type| sol_type.abi_decode(&key.0).ok())
                 .map(|decoded| format_token_raw(&decoded))
                 .unwrap_or_else(|| hex::encode_prefixed(key.0));
             label = format!("{label}[{decoded_key}]");
             decoded_keys.push(decoded_key);
 
-            let value_type = self.storage_layout.types.get(mapping_type.value.as_ref()?)?;
+            let value_id = mapping_type.value.as_ref()?;
+            let value_type = self.storage_layout.types.get(value_id)?;
 
             if i + 1 < levels.len() {
                 // The next level is a mapping `offset` slots into this value: the value itself, or
@@ -1057,33 +877,13 @@ impl SlotIdentifier {
             // array of structs), the entry slot is still identified as the whole value.
             let entry_slot = U256::from_be_bytes(entry.0);
             let mut info = if is_struct(&value_type.label)
-                && let Some(info) = self.handle_struct(
-                    &label,
-                    value_type,
-                    entry_slot + *offset,
-                    entry_slot,
-                    0,
-                    slot_str,
-                    0,
-                ) {
+                && let Some(info) =
+                    self.handle_struct(&label, value_type, entry_slot + *offset, entry_slot, 0, 0)
+            {
                 info
             } else if *offset == U256::ZERO {
-                // Contract types (e.g., "contract IPool") are addresses under the hood.
-                SlotInfo {
-                    label,
-                    slot_type: StorageTypeInfo {
-                        label: type_label,
-                        dyn_sol_type: self
-                            .parsed_type(mapping_type.value.as_ref()?)
-                            .cloned()
-                            .unwrap_or(DynSolType::Bytes),
-                    },
-                    offset: 0,
-                    slot: slot_str.to_string(),
-                    members: None,
-                    decoded: None,
-                    keys: None,
-                }
+                let parsed = self.parsed_types.get(value_id).cloned().unwrap_or(DynSolType::Bytes);
+                SlotInfo::new(label, type_label, parsed, entry_slot, 0)
             } else {
                 return None;
             };
@@ -1106,11 +906,9 @@ impl SlotIdentifier {
         struct_type: &StorageType,
         struct_start_slot: U256,
         slot: &B256,
-        slot_str: &str,
         mapping_slots: &MappingSlots,
     ) -> Option<SlotInfo> {
-        let struct_slots =
-            U256::from(struct_type.number_of_bytes.parse::<u64>().ok()?.div_ceil(32));
+        let struct_slots = slot_count(struct_type)?;
         let mut current = *slot;
         for _ in 0..=mapping_slots.seen_sha3.len() {
             let (entry, _) = mapping_entry(&current, mapping_slots)?;
@@ -1125,7 +923,6 @@ impl SlotIdentifier {
                     member_type,
                     parent,
                     slot,
-                    slot_str,
                     mapping_slots,
                 );
             }
@@ -1145,115 +942,20 @@ impl SlotIdentifier {
         if depth > MAX_DEPTH || !is_struct(&struct_type.label) {
             return None;
         }
-        let members = struct_type
-            .other
-            .get("members")
-            .and_then(|v| serde_json::from_value::<Vec<Storage>>(v.clone()).ok())?;
-        for member in &members {
+        for member in struct_members(struct_type)? {
             let member_slot = U256::from_str(&member.slot).ok()?;
             let member_type = self.storage_layout.types.get(&member.storage_type)?;
-            let member_slots =
-                U256::from(member_type.number_of_bytes.parse::<u64>().ok()?.div_ceil(32));
+            let member_slots = slot_count(member_type)?;
             if offset < member_slot || offset >= member_slot + member_slots {
                 continue;
             }
             if member_type.encoding == ENCODING_MAPPING && offset == member_slot {
-                return Some((member.label.clone(), member_type));
+                return Some((member.label, member_type));
             }
             let (nested_label, nested_type) =
                 self.mapping_member(member_type, offset - member_slot, depth + 1)?;
             return Some((format!("{}.{nested_label}", member.label), nested_type));
         }
-        None
-    }
-
-    /// Handles identification of bytes/string storage slots.
-    ///
-    /// Bytes and strings in Solidity use a special storage layout:
-    /// - Short values (<32 bytes): stored in the same slot with length * 2
-    /// - Long values (>=32 bytes): length * 2 + 1 in main slot, data at keccak256(slot)
-    ///
-    /// This function checks if the given slot is:
-    /// 1. A main slot for a bytes/string variable
-    /// 2. A data slot for any long bytes/string variable in the storage layout
-    ///
-    /// # Arguments
-    /// * `slot` - The accessed slot being identified
-    /// * `slot_str` - String representation of the slot for output
-    /// * `base_slot_value` - The value at the base slot (used to determine length for long
-    ///   bytes/strings)
-    fn handle_bytes_string(
-        &self,
-        storage: &Storage,
-        storage_type: &StorageType,
-        slot: U256,
-        slot_str: &str,
-        base_slot_value: &B256,
-    ) -> Option<SlotInfo> {
-        // Only handle bytes/string encoded variables for this specific storage entry
-        if storage_type.encoding != ENCODING_BYTES {
-            return None;
-        }
-
-        // Check if this is the main slot for this variable
-        let base_slot = U256::from_str(&storage.slot).ok()?;
-        if slot == base_slot {
-            // Parse the type to get the correct DynSolType
-            let dyn_type = if storage_type.label == "string" {
-                DynSolType::String
-            } else if storage_type.label == "bytes" {
-                DynSolType::Bytes
-            } else {
-                return None;
-            };
-
-            return Some(SlotInfo {
-                label: storage.label.clone(),
-                slot_type: StorageTypeInfo {
-                    label: storage_type.label.clone(),
-                    dyn_sol_type: dyn_type,
-                },
-                offset: storage.offset,
-                slot: slot_str.to_string(),
-                members: None,
-                decoded: None,
-                keys: None,
-            });
-        }
-
-        // Check if it could be a data slot for this long bytes/string
-        // Calculate where data slots would start for this variable
-        let data_start = Into::<U256>::into(keccak256(B256::from(base_slot)));
-
-        // Get the length from the base slot value to calculate exact number of slots
-        // For long bytes/strings, the length is stored as (length * 2 + 1) in the base slot
-        let length_byte = base_slot_value.0[31];
-        if length_byte & 1 == 1 {
-            // It's a long bytes/string
-            let length = Into::<U256>::into(*base_slot_value) >> 1;
-            // Calculate number of slots needed (round up)
-            let num_slots = (length + U256::from(31)) / U256::from(32);
-
-            // Check if our slot is within the data region
-            if slot >= data_start && slot < data_start + num_slots {
-                let slot_index = (slot - data_start).saturating_to::<usize>();
-
-                return Some(SlotInfo {
-                    label: format!("{}[{}]", storage.label, slot_index),
-                    slot_type: StorageTypeInfo {
-                        label: storage_type.label.clone(),
-                        // Type is assigned as FixedBytes(32) for data slots
-                        dyn_sol_type: DynSolType::FixedBytes(32),
-                    },
-                    offset: 0,
-                    slot: slot_str.to_string(),
-                    members: None,
-                    decoded: None,
-                    keys: None,
-                });
-            }
-        }
-
         None
     }
 
@@ -1265,35 +967,25 @@ impl SlotIdentifier {
     fn slot_variables<'a>(
         &self,
         entries: impl IntoIterator<Item = (String, &'a Storage)>,
-        slot_str: &str,
+        slot: U256,
     ) -> Option<SlotInfo> {
-        let entries = entries.into_iter().collect::<Vec<_>>();
-        let entry_count = entries.len();
+        let mut entry_count = 0;
         let mut variables = entries
             .into_iter()
             .filter_map(|(label, storage)| {
-                let storage_type = self.storage_layout.types.get(&storage.storage_type)?;
-                let parsed_type = self.parsed_type(&storage.storage_type)?.clone();
+                entry_count += 1;
+                let mut info = self.variable(label, storage, slot)?;
+                let mut ty = &info.slot_type.dyn_sol_type;
                 // An array packed into the slot is labeled with the range of its elements.
-                let label = if let Some((_, len, _)) = packed_array(&parsed_type) {
-                    format!("{label}[0..{}]", len - 1)
-                } else if let DynSolType::FixedArray(_, _) = &parsed_type {
-                    format!("{label}{}", get_array_base_indices(&parsed_type))
+                if let Some((_, len, _)) = packed_array(ty) {
+                    info.label = format!("{}[0..{}]", info.label, len - 1);
                 } else {
-                    label
-                };
-                Some(SlotInfo {
-                    label,
-                    slot_type: StorageTypeInfo {
-                        label: storage_type.label.clone(),
-                        dyn_sol_type: parsed_type,
-                    },
-                    offset: storage.offset,
-                    slot: slot_str.to_string(),
-                    members: None,
-                    decoded: None,
-                    keys: None,
-                })
+                    while let DynSolType::FixedArray(inner, _) = ty {
+                        info.label.push_str("[0]");
+                        ty = inner;
+                    }
+                }
+                Some(info)
             })
             .collect::<Vec<_>>();
         // A lone variable is decoded from the whole word, so it stands alone only if it doesn't
@@ -1305,16 +997,18 @@ impl SlotIdentifier {
         let label = variables.iter().map(|v| v.label.as_str()).collect::<Vec<_>>().join(", ");
         let types = variables.iter().map(|v| v.slot_type.dyn_sol_type.clone()).collect::<Vec<_>>();
         let tuple = DynSolType::Tuple(types);
-        Some(SlotInfo {
-            label,
-            slot_type: StorageTypeInfo { label: tuple.to_string(), dyn_sol_type: tuple },
-            offset: 0,
-            slot: slot_str.to_string(),
-            members: Some(variables),
-            decoded: None,
-            keys: None,
-        })
+        let mut info = SlotInfo::new(label, tuple.to_string(), tuple, slot, 0);
+        info.members = Some(variables);
+        Some(info)
     }
+}
+
+fn struct_members(ty: &StorageType) -> Option<Vec<Storage>> {
+    Vec::deserialize(ty.other.get("members")?).ok()
+}
+
+fn slot_count(ty: &StorageType) -> Option<U256> {
+    Some(U256::from(ty.number_of_bytes.parse::<u64>().ok()?.div_ceil(32)))
 }
 
 /// How deep nested structs, mappings and dynamic arrays are followed when identifying a slot.
@@ -1339,22 +1033,6 @@ fn mapping_entry(slot: &B256, mapping_slots: &MappingSlots) -> Option<(B256, U25
         let entry = B256::from(slot.checked_sub(offset)?);
         mapping_slots.seen_sha3.contains_key(&entry).then_some((entry, offset))
     })
-}
-
-/// Returns the base indices for array types, e.g. "\[0\]\[0\]" for 2D arrays.
-fn get_array_base_indices(dyn_type: &DynSolType) -> String {
-    match dyn_type {
-        DynSolType::FixedArray(inner, _) => {
-            if let DynSolType::FixedArray(_, _) = inner.as_ref() {
-                // Nested array (2D or higher)
-                format!("[0]{}", get_array_base_indices(inner))
-            } else {
-                // Simple 1D array
-                "[0]".to_string()
-            }
-        }
-        _ => String::new(),
-    }
 }
 
 /// Prefix of the layout's type ids for user-defined value types, e.g.
@@ -1457,15 +1135,11 @@ mod tests {
     use alloy_primitives::Address;
 
     fn string_slot() -> SlotInfo {
-        SlotInfo {
-            label: "value".into(),
-            slot_type: StorageTypeInfo { label: "string".into(), dyn_sol_type: DynSolType::String },
-            offset: 0,
-            slot: "0".into(),
-            members: None,
-            decoded: None,
-            keys: None,
-        }
+        SlotInfo::new("value".into(), "string".into(), DynSolType::String, U256::ZERO, 0)
+    }
+
+    fn from_layout(layout: serde_json::Value) -> SlotIdentifier {
+        SlotIdentifier::new(Arc::new(serde_json::from_value(layout).unwrap()))
     }
 
     #[test]
@@ -1520,7 +1194,7 @@ mod tests {
 
     #[test]
     fn decodes_each_packed_variable() {
-        let layout = serde_json::from_value::<StorageLayout>(serde_json::json!({
+        let identifier = from_layout(serde_json::json!({
             "storage": [
                 { "astId": 1, "contract": "C", "label": "initialized", "offset": 0, "slot": "5", "type": "t_uint64" },
                 { "astId": 2, "contract": "C", "label": "initializing", "offset": 8, "slot": "5", "type": "t_bool" },
@@ -1530,9 +1204,7 @@ mod tests {
                 "t_uint64": { "encoding": "inplace", "label": "uint64", "numberOfBytes": "8" },
                 "t_bool": { "encoding": "inplace", "label": "bool", "numberOfBytes": "1" }
             }
-        }))
-        .unwrap();
-        let identifier = SlotIdentifier::new(Arc::new(layout));
+        }));
 
         let mut info = identifier.identify(&B256::from(U256::from(5)), None).unwrap();
         assert_eq!(info.label, "initialized, initializing");
@@ -1554,7 +1226,7 @@ mod tests {
 
     #[test]
     fn decodes_packed_struct_members_past_the_first_slot() {
-        let layout = serde_json::from_value::<StorageLayout>(serde_json::json!({
+        let identifier = from_layout(serde_json::json!({
             "storage": [
                 { "astId": 1, "contract": "C", "label": "data", "offset": 0, "slot": "0", "type": "t_struct(Data)" }
             ],
@@ -1571,9 +1243,7 @@ mod tests {
                 "t_address": { "encoding": "inplace", "label": "address", "numberOfBytes": "20" },
                 "t_bool": { "encoding": "inplace", "label": "bool", "numberOfBytes": "1" }
             }
-        }))
-        .unwrap();
-        let identifier = SlotIdentifier::new(Arc::new(layout));
+        }));
 
         let info = identifier.identify(&B256::ZERO, None).unwrap();
         assert_eq!(info.label, "data.total");
@@ -1597,7 +1267,7 @@ mod tests {
 
     #[test]
     fn decodes_packed_signed_variables() {
-        let layout = serde_json::from_value::<StorageLayout>(serde_json::json!({
+        let identifier = from_layout(serde_json::json!({
             "storage": [
                 { "astId": 1, "contract": "C", "label": "a", "offset": 0, "slot": "0", "type": "t_int8" },
                 { "astId": 2, "contract": "C", "label": "b", "offset": 1, "slot": "0", "type": "t_int8" }
@@ -1605,9 +1275,7 @@ mod tests {
             "types": {
                 "t_int8": { "encoding": "inplace", "label": "int8", "numberOfBytes": "1" }
             }
-        }))
-        .unwrap();
-        let identifier = SlotIdentifier::new(Arc::new(layout));
+        }));
         let mut info = identifier.identify(&B256::ZERO, None).unwrap();
 
         info.decode_values(B256::from(U256::from(0x7fff)), B256::from(U256::from(0x80fe)));
@@ -1631,7 +1299,7 @@ mod tests {
 
     #[test]
     fn decodes_packed_fixed_bytes() {
-        let layout = serde_json::from_value::<StorageLayout>(serde_json::json!({
+        let identifier = from_layout(serde_json::json!({
             "storage": [
                 { "astId": 1, "contract": "C", "label": "counter", "offset": 0, "slot": "0", "type": "t_uint8" },
                 { "astId": 2, "contract": "C", "label": "tag", "offset": 1, "slot": "0", "type": "t_bytes1" },
@@ -1642,9 +1310,7 @@ mod tests {
                 "t_bytes1": { "encoding": "inplace", "label": "bytes1", "numberOfBytes": "1" },
                 "t_bytes16": { "encoding": "inplace", "label": "bytes16", "numberOfBytes": "16" }
             }
-        }))
-        .unwrap();
-        let identifier = SlotIdentifier::new(Arc::new(layout));
+        }));
         let mut info = identifier.identify(&B256::ZERO, None).unwrap();
         let previous =
             U256::from(0x0123456789abcdef0123456789abcdef_u128) << 16 | U256::from(0xab07);
@@ -1667,7 +1333,7 @@ mod tests {
     /// A layout with mappings to structs holding mappings, as OpenZeppelin's `AccessManager` has,
     /// and mappings to values whose fields can't be identified.
     fn mapping_struct_layout() -> SlotIdentifier {
-        let layout = serde_json::from_value::<StorageLayout>(serde_json::json!({
+        from_layout(serde_json::json!({
             "storage": [
                 { "astId": 1, "contract": "C", "label": "roles", "offset": 0, "slot": "0", "type": "t_mapping(t_uint64,t_struct(Role))" },
                 { "astId": 2, "contract": "C", "label": "pools", "offset": 0, "slot": "1", "type": "t_mapping(t_uint256,t_struct(Pool))" },
@@ -1760,8 +1426,6 @@ mod tests {
                 "t_address": { "encoding": "inplace", "label": "address", "numberOfBytes": "20" }
             }
         }))
-        .unwrap();
-        SlotIdentifier::new(Arc::new(layout))
     }
 
     /// Records the mapping entry `keccak256(key . parent)` as the EVM would, and returns it.
@@ -1862,7 +1526,7 @@ mod tests {
     /// OpenZeppelin `EnumerableSet.AddressSet`, whose `_positions` mapping is a member of the
     /// nested `Set` struct.
     fn struct_mapping_layout() -> SlotIdentifier {
-        let layout = serde_json::from_value::<StorageLayout>(serde_json::json!({
+        from_layout(serde_json::json!({
             "storage": [
                 { "astId": 1, "contract": "C", "label": "s", "offset": 0, "slot": "0", "type": "t_struct(S)" },
                 { "astId": 2, "contract": "C", "label": "set", "offset": 0, "slot": "3", "type": "t_struct(AddressSet)" }
@@ -1917,8 +1581,6 @@ mod tests {
                 "t_address": { "encoding": "inplace", "label": "address", "numberOfBytes": "20" }
             }
         }))
-        .unwrap();
-        SlotIdentifier::new(Arc::new(layout))
     }
 
     /// `s.balances[user]`: a mapping that is a member of a struct variable.
@@ -1990,14 +1652,12 @@ mod tests {
             });
             value_id = id;
         }
-        let layout = serde_json::from_value(serde_json::json!({
+        let identifier = from_layout(serde_json::json!({
             "storage": [
                 { "astId": 1, "contract": "C", "label": "deep", "offset": 0, "slot": "0", "type": value_id }
             ],
             "types": types
-        }))
-        .unwrap();
-        let identifier = SlotIdentifier::new(Arc::new(layout));
+        }));
         let mut slots = MappingSlots::default();
         let mut slot = U256::ZERO;
         for key in 1..=34 {
@@ -2073,7 +1733,7 @@ mod tests {
     /// Every type ID is prefixed by `scope`, as ERC-7201 namespaces scope theirs.
     fn udvt_layout(scope: &str) -> SlotIdentifier {
         let t = |id: &str| format!("{scope}{id}");
-        let layout = serde_json::from_value::<StorageLayout>(serde_json::json!({
+        from_layout(serde_json::json!({
             "storage": [
                 { "astId": 1, "contract": "C", "label": "config", "offset": 0, "slot": "0", "type": t("t_struct(Config)") },
                 { "astId": 2, "contract": "C", "label": "ids", "offset": 0, "slot": "2", "type": t("t_array(t_userDefinedValueType(FileId)10)3_storage") },
@@ -2101,8 +1761,6 @@ mod tests {
                 t("t_address"): { "encoding": "inplace", "label": "address", "numberOfBytes": "20" }
             }
         }))
-        .unwrap();
-        SlotIdentifier::new(Arc::new(layout))
     }
 
     /// Unscoped type IDs, and IDs scoped the way [`crate::namespaced_storage`] scopes a namespace.
@@ -2171,7 +1829,7 @@ mod tests {
     /// packed single-slot struct.
     #[test]
     fn descends_into_a_struct_whose_sole_member_is_a_struct() {
-        let layout = serde_json::from_value::<StorageLayout>(serde_json::json!({
+        let identifier = from_layout(serde_json::json!({
             "storage": [
                 { "astId": 1, "contract": "C", "label": "set", "offset": 0, "slot": "0", "type": "t_struct(AddressSet)" },
                 { "astId": 5, "contract": "C", "label": "wrapped", "offset": 0, "slot": "2", "type": "t_struct(A)" }
@@ -2215,9 +1873,7 @@ mod tests {
                 "t_bytes32": { "encoding": "inplace", "label": "bytes32", "numberOfBytes": "32" },
                 "t_uint256": { "encoding": "inplace", "label": "uint256", "numberOfBytes": "32" }
             }
-        }))
-        .unwrap();
-        let identifier = SlotIdentifier::new(Arc::new(layout));
+        }));
 
         let mut info = identifier.identify(&B256::ZERO, None).unwrap();
         assert_eq!(info.label, "set._inner._values");
@@ -2240,7 +1896,7 @@ mod tests {
     }
 
     fn dynamic_array_layout() -> SlotIdentifier {
-        let layout = serde_json::from_value::<StorageLayout>(serde_json::json!({
+        from_layout(serde_json::json!({
             "storage": [
                 { "astId": 1, "contract": "C", "label": "name", "offset": 0, "slot": "0", "type": "t_string_storage" },
                 { "astId": 2, "contract": "C", "label": "pairs", "offset": 0, "slot": "1", "type": "t_array(t_array(t_uint128)2_storage)dyn_storage" },
@@ -2271,8 +1927,6 @@ mod tests {
                 "t_uint256": { "encoding": "inplace", "label": "uint256", "numberOfBytes": "32" }
             }
         }))
-        .unwrap();
-        SlotIdentifier::new(Arc::new(layout))
     }
 
     /// The slot `index` slots into the data of the dynamic array at `base`.
@@ -2329,7 +1983,7 @@ mod tests {
     /// Narrow values alone in their slot are stored unpadded in its low-order bytes.
     #[test]
     fn decodes_narrow_values_alone_in_their_slot() {
-        let layout = serde_json::from_value::<StorageLayout>(serde_json::json!({
+        let identifier = from_layout(serde_json::json!({
             "storage": [
                 { "astId": 1, "contract": "C", "label": "small", "offset": 0, "slot": "0", "type": "t_int8" },
                 { "astId": 2, "contract": "C", "label": "tag", "offset": 0, "slot": "1", "type": "t_bytes4" },
@@ -2350,13 +2004,10 @@ mod tests {
                     "encoding": "inplace", "label": "uint8[4]", "numberOfBytes": "32", "base": "t_uint8"
                 }
             }
-        }))
-        .unwrap();
-        let identifier = SlotIdentifier::new(Arc::new(layout));
+        }));
         let mut slots = MappingSlots::default();
         let key = B256::from(U256::from(7));
-        let entry = keccak256([key.0, B256::from(U256::from(2)).0].concat());
-        slots.record_hash(entry, key, B256::from(U256::from(2)));
+        let entry = B256::from(entry(&mut slots, key, U256::from(2)));
         slots.insert(entry);
 
         let new_value = |slot: B256, value: U256| {

@@ -53,6 +53,42 @@ use rexpect::{Encoding, process::wait::WaitStatus, reader::Options, spawn_with_o
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
+fn successful_broadcast_stdout() -> impl IntoData {
+    str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Script ran successfully.
+
+## Setting up 1 EVM.
+
+==========================
+
+Chain 31337
+
+[ESTIMATED_MAX_FEE_PER_GAS]
+[ESTIMATED_BASE_FEE_PER_GAS]
+[ESTIMATED_PRIORITY_FEE_PER_GAS]
+
+[ESTIMATED_TOTAL_GAS_USED]
+
+[ESTIMATED_AMOUNT_REQUIRED]
+
+==========================
+
+
+==========================
+
+ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
+
+[SAVED_TRANSACTIONS]
+
+[SAVED_SENSITIVE_VALUES]
+
+
+"#]]
+}
+
 #[forgetest]
 fn script_non_interactive_help_covers_confirmations(cmd: _) {
     cmd.args(["script", "--help"]).assert_success().stderr_eq(str![""]).stdout_eq(str![[r#"
@@ -4409,39 +4445,7 @@ contract SimpleScript is Script {
         "SimpleScript",
     ]);
 
-    cmd.assert_success().stdout_eq(str![[r#"
-[COMPILING_FILES] with [SOLC_VERSION]
-[SOLC_VERSION] [ELAPSED]
-Compiler run successful!
-Script ran successfully.
-
-## Setting up 1 EVM.
-
-==========================
-
-Chain 31337
-
-[ESTIMATED_MAX_FEE_PER_GAS]
-[ESTIMATED_BASE_FEE_PER_GAS]
-[ESTIMATED_PRIORITY_FEE_PER_GAS]
-
-[ESTIMATED_TOTAL_GAS_USED]
-
-[ESTIMATED_AMOUNT_REQUIRED]
-
-==========================
-
-
-==========================
-
-ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
-
-[SAVED_TRANSACTIONS]
-
-[SAVED_SENSITIVE_VALUES]
-
-
-"#]]);
+    cmd.assert_success().stdout_eq(successful_broadcast_stdout());
 
     assert!(
         !api.get_code(address!("0x4e59b44847b379578588920cA78FbF26c0B4956C"), Default::default())
@@ -6206,39 +6210,7 @@ contract BatchCallDelegationScript is Script {
         "prague",
     ])
     .assert_success()
-    .stdout_eq(str![[r#"
-[COMPILING_FILES] with [SOLC_VERSION]
-[SOLC_VERSION] [ELAPSED]
-Compiler run successful!
-Script ran successfully.
-
-## Setting up 1 EVM.
-
-==========================
-
-Chain 31337
-
-[ESTIMATED_MAX_FEE_PER_GAS]
-[ESTIMATED_BASE_FEE_PER_GAS]
-[ESTIMATED_PRIORITY_FEE_PER_GAS]
-
-[ESTIMATED_TOTAL_GAS_USED]
-
-[ESTIMATED_AMOUNT_REQUIRED]
-
-==========================
-
-
-==========================
-
-ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
-
-[SAVED_TRANSACTIONS]
-
-[SAVED_SENSITIVE_VALUES]
-
-
-"#]]);
+    .stdout_eq(successful_broadcast_stdout());
 
     // Alice nonce should be 2 (tx sender and one auth)
     let alice_acc = api
@@ -6344,39 +6316,7 @@ contract SponsoredDelegationScript is Script {
         "prague",
     ])
     .assert_success()
-    .stdout_eq(str![[r#"
-[COMPILING_FILES] with [SOLC_VERSION]
-[SOLC_VERSION] [ELAPSED]
-Compiler run successful!
-Script ran successfully.
-
-## Setting up 1 EVM.
-
-==========================
-
-Chain 31337
-
-[ESTIMATED_MAX_FEE_PER_GAS]
-[ESTIMATED_BASE_FEE_PER_GAS]
-[ESTIMATED_PRIORITY_FEE_PER_GAS]
-
-[ESTIMATED_TOTAL_GAS_USED]
-
-[ESTIMATED_AMOUNT_REQUIRED]
-
-==========================
-
-
-==========================
-
-ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
-
-[SAVED_TRANSACTIONS]
-
-[SAVED_SENSITIVE_VALUES]
-
-
-"#]]);
+    .stdout_eq(successful_broadcast_stdout());
 
     let alice = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
     let bob = address!("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC");
@@ -13030,6 +12970,28 @@ contract BroadcastsThroughTwoUrls is Base {
 }
 "#;
 
+#[forgetest]
+fn missing_explicit_dotenv_json(cmd: _) {
+    cmd.env("FOUNDRY_ENV_FILE", ".env.missing");
+    cmd.args(["script", "Deploy", "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": false,
+  "data": null,
+  "errors": [{"level": "error", "code": "config.error", "message": "Failed to load FOUNDRY_ENV_FILE .env.missing: [..]"}],
+  "warnings": []
+}
+"#]],
+        )
+        .stderr_eq(str![[r#"
+Error: Failed to load FOUNDRY_ENV_FILE .env.missing: [..]
+
+"#]]);
+}
+
 // With `--json`, a failure ends stdout with an envelope whose code tells reverts and config
 // failures apart, while stderr is unchanged.
 #[forgetest]
@@ -13613,4 +13575,43 @@ async fn script_retries_rejection_in_later_sequence_on_chain_fork(prj: _, cmd: _
     cmd.args(["script", "BroadcastsThroughTwoUrls", "--broadcast"]).assert_success();
     let sender = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
     assert_eq!(api.transaction_count(sender, None).await.unwrap(), U256::from(1));
+}
+
+// Decoding internal calls collects the contract sources that a plain script run skips.
+#[forgetest]
+fn script_decode_internal(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "Internal.s.sol",
+        r#"
+contract InternalScript {
+    uint256 public value;
+
+    function run() external {
+        set(1);
+    }
+
+    function set(uint256 newValue) internal {
+        value = newValue;
+    }
+}
+"#,
+    );
+
+    cmd.arg("script").arg(&script).args(["--decode-internal", "-vvvv"]).assert_success().stdout_eq(
+        str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Traces:
+  [22285] InternalScript::run()
+    ├─ [22132] InternalScript::set(uint256)(1)
+    │   └─ ← 
+    └─ ← [Stop]
+
+
+Script ran successfully.
+[GAS]
+
+"#]],
+    );
 }

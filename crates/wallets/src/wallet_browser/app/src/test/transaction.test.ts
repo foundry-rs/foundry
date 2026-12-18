@@ -54,7 +54,6 @@ for (const [rpc, sdk] of [
   ["0x2", "eip1559"],
   ["0x3", "eip4844"],
   ["0x4", "eip7702"],
-  ["0x76", "tempo"],
 ]) {
   test(`normalizes ${rpc} and preserves SDK type ${sdk}`, () => {
     assert.deepEqual(prepareTransactionRequest({ type: rpc }), { type: sdk, account: undefined });
@@ -74,16 +73,14 @@ test("passes unrecognized types through to viem", () => {
   });
 });
 
-test("preserves Tempo type and calls through its formatter", async () => {
-  const calls = [{ to, data: "0x" }];
-  const request = await capture({ ...base, type: "0x76", calls }, tempo);
-  assert.equal(request.type, "0x76");
-  assert.deepEqual(request.calls, [{ to, data: "0x", value: "0x" }]);
-});
-
-test("omits empty Tempo calls and preserves the single-call fallback", async () => {
-  assert.equal(Object.hasOwn(prepareTransactionRequest({ ...base, calls: [] }), "calls"), false);
-  const request = await capture({ ...base, type: "0x76", calls: [] }, tempo);
-  assert.equal(request.type, "0x76");
-  assert.deepEqual(request.calls, [{ to, data: "0x", value: "0x" }]);
+// Tempo selects viem's `tempo` chain, whose formatter turns a request with any Tempo field into a
+// Tempo transaction, so calls and CREATEs must reach the wallet as plain EIP-1559 requests.
+test("sends Tempo call and CREATE requests as generic EVM requests", async () => {
+  const fees = { type: "0x2", maxFeePerGas: "0x2", maxPriorityFeePerGas: "0x1" };
+  const { to: _to, input: _input, ...fields } = base;
+  const tempoFees = { ...fees, chainId: "0x1079" };
+  const call = await capture({ ...base, ...tempoFees, input: "0xa9059cbb" }, tempo);
+  assert.deepEqual(call, { ...fields, ...fees, to, data: "0xa9059cbb" });
+  const create = await capture({ ...fields, ...tempoFees, input: "0x6000" }, tempo);
+  assert.deepEqual(create, { ...fields, ...fees, data: "0x6000" });
 });

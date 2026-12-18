@@ -183,14 +183,9 @@ async fn sponsored_tempo_request(
         max_fee_per_gas: gas_price * 2,
         gas_limit,
         calls,
-        access_list: Default::default(),
         nonce_key: U256::ZERO,
-        nonce: 0,
         fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false)),
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
     let fee_payer_hash = transaction.fee_payer_signature_hash(from);
     let fee_payer_signature = dev_key(1).sign_hash(&fee_payer_hash).await.unwrap();
@@ -1844,22 +1839,12 @@ async fn test_tempo_t5_key_authorization_witness_burn_flow() {
             value: U256::ZERO,
             input: calldata,
         }],
-        access_list: Default::default(),
         nonce_key: U256::ZERO,
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
         key_authorization: Some(signed_key_auth),
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let receipt =
         provider.send_raw_transaction(&encoded).await.unwrap().get_receipt().await.unwrap();
@@ -1929,22 +1914,12 @@ async fn test_tempo_t5_tip20_channel_reserve_basic_views() {
             value: U256::ZERO,
             input: open_call.calldata().clone(),
         }],
-        access_list: Default::default(),
         nonce_key: U256::MAX,
-        nonce: 0,
-        fee_payer_signature: None,
         valid_before: NonZeroU64::new(block.header.timestamp + 25),
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
     let receipt =
         provider.send_raw_transaction(&encoded).await.unwrap().get_receipt().await.unwrap();
     assert!(receipt.status(), "channel reserve open should succeed at T5");
@@ -2511,6 +2486,11 @@ async fn sign_eip1559(signer: &PrivateKeySigner, tx: TxEip1559) -> Vec<u8> {
     FoundryTxEnvelope::Eip1559(tx.into_signed(signature)).encoded_2718()
 }
 
+async fn sign_tempo(signer: &PrivateKeySigner, tx: TempoTransaction) -> Vec<u8> {
+    let signature = signer.sign_hash(&tx.signature_hash()).await.unwrap();
+    TempoTxEnvelope::AA(tx.into_signed(signature.into())).encoded_2718()
+}
+
 /// The pool resolves the fee token like execution does: a sender holding only AlphaUSD that
 /// transfers AlphaUSD pays its fee in AlphaUSD, without any pathUSD or stored preference.
 #[tokio::test(flavor = "multi_thread")]
@@ -2963,22 +2943,11 @@ async fn test_tempo_aa_transaction_basic() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::ZERO,
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt = tx_hash.get_receipt().await.unwrap();
 
@@ -3058,14 +3027,9 @@ async fn test_tempo_send_transaction_preserves_signed_identity() {
         max_fee_per_gas: gas_price * 2,
         gas_limit: 1_000_000,
         calls: calls.clone(),
-        access_list: Default::default(),
         nonce_key,
-        nonce: 0,
         fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false)),
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
     let fee_payer_signature =
         dev_key(1).sign_hash(&expected_tx.fee_payer_signature_hash(from)).await.unwrap();
@@ -3130,14 +3094,10 @@ async fn sponsorship_requested_transfer(
         max_fee_per_gas: gas_price * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![tempo_transfer(recipient, amount)],
-        access_list: Default::default(),
         nonce_key: U256::ZERO,
         nonce,
         fee_payer_signature: Some(FEE_PAYER_SIGNATURE_MARKER),
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
     let signature = dev_key(sender_index).sign_hash(&tempo_tx.signature_hash()).await.unwrap();
     tempo_tx.into_signed(signature.into())
@@ -4291,14 +4251,10 @@ async fn test_tempo_simulate_rejects_expiring_nonce_replay_with_different_fee_pa
         max_fee_per_gas: gas_price * 2,
         gas_limit: 2_000_000,
         calls: calls.clone(),
-        access_list: Default::default(),
         nonce_key: U256::MAX,
-        nonce: 0,
         fee_payer_signature: Some(Signature::new(U256::ZERO, U256::ZERO, false)),
         valid_before: NonZeroU64::new(valid_before),
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
     let fee_payer_hash = tempo_tx.fee_payer_signature_hash(from);
     let first_signature = dev_key(1).sign_hash(&fee_payer_hash).await.unwrap();
@@ -4500,14 +4456,9 @@ async fn configurable_account_tx(
         max_fee_per_gas: base_fee * 2,
         gas_limit: CONFIGURABLE_ACCOUNT_GAS,
         calls,
-        access_list: Default::default(),
         nonce_key: U256::ZERO,
         nonce,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     }
 }
 
@@ -5250,14 +5201,9 @@ async fn test_tempo_estimate_gas_with_provisioned_key() {
         max_fee_per_gas: base_fee * 2,
         gas_limit,
         calls: vec![transfer],
-        access_list: Default::default(),
         nonce_key: U256::ZERO,
         nonce,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
     let signing_hash = KeychainSignature::signing_hash(tempo_tx.signature_hash(), account);
     let signature = access_key.sign_hash(&signing_hash).await.unwrap();
@@ -5384,22 +5330,11 @@ async fn test_tempo_aa_transaction_with_2d_nonce() {
             max_fee_per_gas: base_fee * 2,
             gas_limit: TIP20_TRANSFER_GAS,
             calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-            access_list: Default::default(),
             nonce_key: *nonce_key,
-            nonce: 0,
-            fee_payer_signature: None,
-            valid_before: None,
-            valid_after: None,
-            key_authorization: None,
-            tempo_authorization_list: vec![],
+            ..Default::default()
         };
 
-        let sig_hash = tempo_tx.signature_hash();
-        let signature = signer.sign_hash(&sig_hash).await.unwrap();
-        let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-        let mut encoded = Vec::new();
-        envelope.encode_2718(&mut encoded);
+        let encoded = sign_tempo(&signer, tempo_tx).await;
         let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
         let receipt = tx_hash.get_receipt().await.unwrap();
 
@@ -5437,22 +5372,12 @@ async fn test_tempo_nonzero_lane_pending_tx_does_not_advance_scalar_nonce() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::from(42),
         nonce: 7,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
     let _ = provider.send_raw_transaction(&encoded).await.unwrap();
 
     let pending_nonce =
@@ -5625,12 +5550,7 @@ async fn test_tempo_txpool_keeps_nonzero_nonce_lanes_separate() {
             ..Default::default()
         };
 
-        let sig_hash = tempo_tx.signature_hash();
-        let signature = signer.sign_hash(&sig_hash).await.unwrap();
-        let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-        let mut encoded = Vec::new();
-        envelope.encode_2718(&mut encoded);
+        let encoded = sign_tempo(&signer, tempo_tx).await;
         let _ = provider.send_raw_transaction(&encoded).await.unwrap();
     }
 
@@ -5674,22 +5594,12 @@ async fn test_tempo_aa_transaction_with_valid_before() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::from(3),
-        nonce: 0,
-        fee_payer_signature: None,
         valid_before: NonZeroU64::new(valid_before),
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt = tx_hash.get_receipt().await.unwrap();
 
@@ -5724,22 +5634,13 @@ async fn test_tempo_aa_transaction_with_valid_after() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::from(4),
-        nonce: 0,
-        fee_payer_signature: None,
         valid_before: NonZeroU64::new(valid_before),
         valid_after: NonZeroU64::new(valid_after),
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt = tx_hash.get_receipt().await.unwrap();
 
@@ -5782,22 +5683,12 @@ async fn test_tempo_aa_expired_valid_before() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::from(100),
-        nonce: 0,
-        fee_payer_signature: None,
         valid_before: NonZeroU64::new(valid_before),
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let result = provider.send_raw_transaction(&encoded).await;
     assert_eq!(
@@ -5839,22 +5730,13 @@ async fn test_tempo_aa_valid_after_future() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::from(101),
-        nonce: 0,
-        fee_payer_signature: None,
         valid_before: NonZeroU64::new(valid_before),
         valid_after: NonZeroU64::new(valid_after),
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     // Transaction enters pool but is not yet valid
     let pending = provider.send_raw_transaction(&encoded).await.unwrap();
@@ -5904,14 +5786,9 @@ async fn test_tempo_aa_valid_after_pool_limit() {
                 value: U256::ZERO,
                 input: calldata.clone(),
             }],
-            access_list: Default::default(),
             nonce_key: U256::from(offset),
-            nonce: 0,
-            fee_payer_signature: None,
-            valid_before: None,
             valid_after: NonZeroU64::new(pool_time + offset),
-            key_authorization: None,
-            tempo_authorization_list: vec![],
+            ..Default::default()
         };
         let signature = dev_key(0).sign_hash(&tempo_tx.signature_hash()).await.unwrap();
         let signed_tx = tempo_tx.into_signed(signature.into());
@@ -5954,14 +5831,10 @@ async fn test_tempo_drops_transactions_that_cannot_be_included() {
             value: U256::ZERO,
             input: calldata.clone(),
         }],
-        access_list: Default::default(),
         nonce_key: U256::from(nonce_key),
         nonce,
-        fee_payer_signature: None,
         valid_before,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
     let encode = async |tx: TempoTransaction, signer: &PrivateKeySigner| {
         let signature = signer.sign_hash(&tx.signature_hash()).await.unwrap();
@@ -6063,22 +5936,11 @@ async fn test_tempo_aa_nonce_replay_same_key() {
             value: U256::ZERO,
             input: calldata.clone(),
         }],
-        access_list: Default::default(),
         nonce_key,
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx1.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx1.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx1).await;
 
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt = tx_hash.get_receipt().await.unwrap();
@@ -6095,22 +5957,12 @@ async fn test_tempo_aa_nonce_replay_same_key() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata2 }],
-        access_list: Default::default(),
         nonce_key,
         nonce: 1,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx2.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx2.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx2).await;
 
     let tx_hash2 = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt2 = tx_hash2.get_receipt().await.unwrap();
@@ -6146,22 +5998,11 @@ async fn test_tempo_aa_parallel_nonces_different_keys() {
             max_fee_per_gas: base_fee * 2,
             gas_limit: TIP20_TRANSFER_GAS,
             calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-            access_list: Default::default(),
             nonce_key: U256::from(nonce_key_val),
-            nonce: 0,
-            fee_payer_signature: None,
-            valid_before: None,
-            valid_after: None,
-            key_authorization: None,
-            tempo_authorization_list: vec![],
+            ..Default::default()
         };
 
-        let sig_hash = tempo_tx.signature_hash();
-        let signature = signer.sign_hash(&sig_hash).await.unwrap();
-        let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-        let mut encoded = Vec::new();
-        envelope.encode_2718(&mut encoded);
+        let encoded = sign_tempo(&signer, tempo_tx).await;
 
         let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
         tx_hashes.push(tx_hash);
@@ -6890,22 +6731,12 @@ async fn test_tempo_aa_transaction_expiring_nonce() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::MAX,
-        nonce: 0,
-        fee_payer_signature: None,
         valid_before: NonZeroU64::new(valid_before),
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt = tx_hash.get_receipt().await.unwrap();
 
@@ -6946,14 +6777,9 @@ async fn test_tempo_expiring_nonce_valid_before_pool_limits() {
                     value: U256::ZERO,
                     input: calldata.clone(),
                 }],
-                access_list: Default::default(),
                 nonce_key: U256::MAX,
-                nonce: 0,
-                fee_payer_signature: None,
                 valid_before: NonZeroU64::new(pool_time + offset),
-                valid_after: None,
-                key_authorization: None,
-                tempo_authorization_list: vec![],
+                ..Default::default()
             };
             let signature = dev_key(0).sign_hash(&tempo_tx.signature_hash()).await.unwrap();
             let signed_tx = tempo_tx.into_signed(signature.into());
@@ -7026,22 +6852,12 @@ async fn test_tempo_aa_expiring_nonce_replay() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::MAX,
-        nonce: 0,
-        fee_payer_signature: None,
         valid_before: NonZeroU64::new(valid_before),
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let first_tx_hash = *tx_hash.tx_hash();
@@ -7097,22 +6913,11 @@ async fn test_tempo_aa_transaction_multiple_calls() {
             Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: call1_data },
             Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: call2_data },
         ],
-        access_list: Default::default(),
         nonce_key: U256::from(5),
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt = tx_hash.get_receipt().await.unwrap();
 
@@ -7156,22 +6961,11 @@ async fn test_tempo_aa_nonce_keys_are_isolated() {
             value: U256::ZERO,
             input: calldata.clone(),
         }],
-        access_list: Default::default(),
         nonce_key: U256::from(100),
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx1.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx1.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx1).await;
 
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt = tx_hash.get_receipt().await.unwrap();
@@ -7184,22 +6978,11 @@ async fn test_tempo_aa_nonce_keys_are_isolated() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::from(101),
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx2.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx2.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx2).await;
 
     let tx_hash2 = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt2 = tx_hash2.get_receipt().await.unwrap();
@@ -7241,22 +7024,11 @@ async fn test_tempo_aa_explicit_fee_token_selection() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::from(400),
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt = tx_hash.get_receipt().await.unwrap();
@@ -7364,22 +7136,11 @@ async fn test_tempo_aa_transaction_receipt_fields() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::from(500),
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt = tx_hash.get_receipt().await.unwrap();
@@ -7420,22 +7181,11 @@ async fn test_tempo_aa_get_transaction_by_hash() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::from(501),
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let pending = provider.send_raw_transaction(&encoded).await.unwrap();
     let tx_hash = *pending.tx_hash();
@@ -7479,22 +7229,11 @@ async fn test_tempo_aa_raw_transaction() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::from(502),
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let pending = provider.send_raw_transaction(&encoded).await.unwrap();
     let tx_hash = *pending.tx_hash();
@@ -7538,22 +7277,11 @@ async fn test_tempo_aa_wrong_chain_id_rejected() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: TIP20_TRANSFER_GAS,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::ONE,
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let result = provider.send_raw_transaction(&encoded).await;
     assert_eq!(
@@ -7589,22 +7317,11 @@ async fn test_tempo_aa_gas_too_low_rejected() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: 1000,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::from(2),
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let result = provider.send_raw_transaction(&encoded).await;
     assert_eq!(
@@ -7640,22 +7357,11 @@ async fn test_tempo_aa_value_in_call_rejected() {
             value: U256::from(1_000_000),
             input: Bytes::new(),
         }],
-        access_list: Default::default(),
         nonce_key: U256::from(3),
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let result = provider.send_raw_transaction(&encoded).await;
     assert_eq!(
@@ -7692,31 +7398,6 @@ async fn test_gas_estimation_tempo_aa_transaction() {
     assert!(
         gas_estimate > 21000,
         "Tempo AA gas estimate should be greater than 21000, got: {gas_estimate}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tempo_browser_webauthn_gas_estimation() {
-    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
-    let provider = alloy_provider::ProviderBuilder::new_with_network::<TempoNetwork>()
-        .connect_http(handle.http_endpoint().parse().unwrap());
-    let accounts: Vec<Address> = handle.dev_accounts().collect();
-    let request = tempo_alloy::rpc::TempoTransactionRequest {
-        inner: TransactionRequest::default().from(accounts[0]),
-        fee_token: Some(PATH_USD),
-        nonce_key: Some(U256::ZERO),
-        calls: vec![Call { to: TxKind::Call(accounts[1]), value: U256::ZERO, input: Bytes::new() }],
-        ..Default::default()
-    };
-
-    let secp256k1_estimate = provider.estimate_gas(request.clone()).await.unwrap();
-    let webauthn_estimate =
-        provider.estimate_gas(request.browser_wallet_gas_estimation_request()).await.unwrap();
-
-    assert!(
-        webauthn_estimate > secp256k1_estimate + 7_000,
-        "WebAuthn estimate should cover its variable signature data: \
-         secp256k1={secp256k1_estimate}, webauthn={webauthn_estimate}"
     );
 }
 
@@ -8086,22 +7767,11 @@ async fn test_gas_estimation_2d_nonce_converges() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: gas_estimate,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key,
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt = tx_hash.get_receipt().await.unwrap();
@@ -8157,22 +7827,11 @@ async fn test_gas_estimation_converges_for_tempo_intrinsic_gas() {
         max_fee_per_gas: base_fee * 2,
         gas_limit: gas_estimate,
         calls: vec![Call { to: TxKind::Call(PATH_USD), value: U256::ZERO, input: calldata }],
-        access_list: Default::default(),
         nonce_key: U256::ZERO,
-        nonce: 0,
-        fee_payer_signature: None,
-        valid_before: None,
-        valid_after: None,
-        key_authorization: None,
-        tempo_authorization_list: vec![],
+        ..Default::default()
     };
 
-    let sig_hash = tempo_tx.signature_hash();
-    let signature = signer.sign_hash(&sig_hash).await.unwrap();
-    let envelope = TempoTxEnvelope::AA(tempo_tx.into_signed(signature.into()));
-
-    let mut encoded = Vec::new();
-    envelope.encode_2718(&mut encoded);
+    let encoded = sign_tempo(&signer, tempo_tx).await;
 
     let tx_hash = provider.send_raw_transaction(&encoded).await.unwrap();
     let receipt = tx_hash.get_receipt().await.unwrap();

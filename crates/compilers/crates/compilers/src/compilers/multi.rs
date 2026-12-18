@@ -215,6 +215,11 @@ pub struct MultiCompilerSettings {
 impl CompilerSettings for MultiCompilerSettings {
     type Restrictions = MultiCompilerRestrictions;
 
+    fn can_use_cached_outputs(&self, other: &Self) -> bool {
+        self.solc.can_use_cached_outputs(&other.solc)
+            && self.vyper.can_use_cached_outputs(&other.vyper)
+    }
+
     fn can_use_cached(&self, other: &Self) -> bool {
         self.solc.can_use_cached(&other.solc) && self.vyper.can_use_cached(&other.vyper)
     }

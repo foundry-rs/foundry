@@ -15,13 +15,10 @@ use alloy_provider::Provider;
 use alloy_signer::Signer;
 use alloy_sol_types::SolCall;
 use eyre::{Context, Result};
-use foundry_wallets::{
-    RawWalletOpts, TempoWalletSpec, WalletOpts, WalletSigner, wallet_browser::signer::BrowserSigner,
-};
+use foundry_wallets::{RawWalletOpts, TempoWalletSpec, WalletOpts, WalletSigner};
 use std::sync::Arc;
-pub use tempo_alloy::contracts::precompiles::PATH_USD_ADDRESS;
+pub use tempo_alloy::contracts::precompiles::{OUSD_ADDRESS, PATH_USD_ADDRESS};
 use tempo_alloy::{
-    TempoNetwork,
     accounts::TempoAccountsWallet,
     contracts::precompiles::{
         DEFAULT_FEE_TOKEN, IFeeManager, INonce, IStablecoinDEX, ITIP20, ITIPFeeAMM,
@@ -30,10 +27,7 @@ use tempo_alloy::{
 };
 use tempo_primitives::{
     TempoAddressExt,
-    transaction::{
-        KeyAuthorization, SignedKeyAuthorization, TEMPO_EXPIRING_NONCE_KEY,
-        calc_gas_balance_spending,
-    },
+    transaction::{TEMPO_EXPIRING_NONCE_KEY, calc_gas_balance_spending},
 };
 
 mod hardfork;
@@ -71,13 +65,12 @@ mod tests;
 
 /// Reserved Tempo TIP20 fee-token addresses created during Foundry genesis.
 ///
-/// Unlike [`PATH_USD_ADDRESS`], these tokens are not defined by the canonical
-/// `tempo-contracts` crate; they only exist in Foundry's local genesis setup, so
+/// Unlike [`PATH_USD_ADDRESS`] and [`OUSD_ADDRESS`], these tokens are not defined by the
+/// canonical `tempo-contracts` crate; they only exist in Foundry's local genesis setup, so
 /// they are defined here as the single source of truth and re-exported elsewhere.
 pub const ALPHA_USD_ADDRESS: Address = address!("0x20C0000000000000000000000000000000000001");
 pub const BETA_USD_ADDRESS: Address = address!("0x20C0000000000000000000000000000000000002");
 pub const THETA_USD_ADDRESS: Address = address!("0x20C0000000000000000000000000000000000003");
-pub const OUSD_ADDRESS: Address = address!("0x20c0000000000000000000006a37DA5C996874BE");
 
 /// The balance a Tempo node answers `eth_getBalance` with, since Tempo has no native token.
 pub const NATIVE_BALANCE_PLACEHOLDER: U256 =
@@ -441,6 +434,19 @@ async fn payable_inferred_fee_token<N: Network>(
     None
 }
 
+/// Fee selection treats a missing token or failed balance lookup as a zero balance.
+async fn fee_token_balance<N: Network>(
+    provider: &dyn Provider<N>,
+    token: Address,
+    account: Address,
+) -> U256 {
+    let tx = N::TransactionRequest::default()
+        .with_to(token)
+        .with_input(ITIP20::balanceOfCall { account }.abi_encode());
+    let Ok(output) = provider.call(tx).await else { return U256::ZERO };
+    ITIP20::balanceOfCall::abi_decode_returns(&output).unwrap_or_default()
+}
+
 /// Returns whether `fee_payer` holds a non-zero balance of at least `needed` in `token`, and the
 /// FeeAMM can swap `max_fee` of `token` to [`DEFAULT_FEE_TOKEN`].
 ///
@@ -456,12 +462,7 @@ async fn can_pay_fee<N: Network>(
     needed: U256,
     max_fee: U256,
 ) -> bool {
-    let balance = async {
-        let call = ITIP20::balanceOfCall { account: fee_payer };
-        let tx = N::TransactionRequest::default().with_to(token).with_input(call.abi_encode());
-        let output = provider.call(tx).await.ok()?;
-        ITIP20::balanceOfCall::abi_decode_returns(&output).ok()
-    };
+    let balance = fee_token_balance(provider, token, fee_payer);
     let swappable = async {
         if token == DEFAULT_FEE_TOKEN {
             return true;
@@ -477,7 +478,7 @@ async fn can_pay_fee<N: Network>(
         })
     };
     let (balance, swappable) = tokio::join!(balance, swappable);
-    swappable && balance.is_some_and(|balance| !balance.is_zero() && balance >= needed)
+    swappable && !balance.is_zero() && balance >= needed
 }
 
 /// Returns the TIP-20 the protocol infers as fee token from `calls` and the amount they transfer.
@@ -645,12 +646,9 @@ where
     P: Provider<N>,
 {
     if let Some(fee_token) = fee_token {
-        let symbol = if let Some(symbol) = known_fee_token_symbol(fee_token) {
-            Some(symbol.to_string())
-        } else if let Some(provider) = provider {
-            resolve_fee_token_symbol(provider, fee_token).await
-        } else {
-            None
+        let symbol = match provider {
+            Some(provider) => resolve_fee_token_symbol(provider, fee_token).await,
+            None => known_fee_token_symbol(fee_token).map(str::to_owned),
         };
         match symbol {
             Some(symbol) => sh_status!("Paying gas in {} ({})", symbol, fee_token)?,
@@ -712,15 +710,7 @@ where
     let max_fee = calc_gas_balance_spending(gas_cap, fee_per_gas);
     let mut balances = Vec::with_capacity(tokens.len());
     for token in tokens {
-        let call = ITIP20::balanceOfCall { account: payer };
-        let tx = N::TransactionRequest::default().with_to(token).with_input(call.abi_encode());
-        let balance = provider
-            .call(tx)
-            .await
-            .ok()
-            .and_then(|output| ITIP20::balanceOfCall::abi_decode_returns(&output).ok())
-            .unwrap_or_default();
-        balances.push((token, balance));
+        balances.push((token, fee_token_balance(provider, token, payer).await));
     }
     let charged = if charges_first {
         balances.first()
@@ -779,51 +769,6 @@ pub async fn maybe_signer(
     Ok((signer, tempo_wallet))
 }
 
-/// Asks the browser wallet to sign `authorization` with its connected root account, and verifies
-/// the result.
-///
-/// The browser wallet cannot display T5/T6 fields (witness, account, admin) yet, so callers must
-/// reject them before starting the browser flow.
-pub async fn sign_key_authorization_with_browser(
-    browser: &BrowserSigner<TempoNetwork>,
-    authorization: KeyAuthorization,
-) -> Result<SignedKeyAuthorization> {
-    let signed = browser
-        .sign_key_authorization(
-            serde_json::to_value(&authorization)?,
-            authorization.chain_id,
-            authorization.signature_hash(),
-        )
-        .await?;
-    verify_browser_key_authorization(&signed, &authorization, browser.address())
-}
-
-/// Decodes a `SignedKeyAuthorization` returned by the browser wallet and checks that it signs
-/// exactly `requested` and recovers to `root_account`.
-fn verify_browser_key_authorization(
-    signed: &[u8],
-    requested: &KeyAuthorization,
-    root_account: Address,
-) -> Result<SignedKeyAuthorization> {
-    let signed = alloy_rlp::decode_exact::<SignedKeyAuthorization>(signed)
-        .wrap_err("invalid SignedKeyAuthorization RLP from wallet")?;
-    eyre::ensure!(
-        signed.authorization() == requested,
-        "wallet returned a mutated KeyAuthorization payload: signed digest {} but requested {}",
-        signed.authorization().signature_hash(),
-        requested.signature_hash(),
-    );
-    let recovered = signed
-        .recover_signer()
-        .wrap_err("wallet returned an unrecoverable SignedKeyAuthorization signature")?;
-    eyre::ensure!(
-        recovered == root_account,
-        "wallet returned a SignedKeyAuthorization signed by {recovered} but the connected root \
-         account is {root_account}"
-    );
-    Ok(signed)
-}
-
 /// Returns the next nonce of `account` on the Tempo 2D nonce lane `nonce_key`, which the Nonce
 /// Manager precompile counts apart from the protocol nonce. `nonce_key` must be a lane, see
 /// [`is_lane_nonce_key`].
@@ -844,4 +789,20 @@ pub async fn lane_nonce<N: Network, P: Provider<N>>(
 /// protocol key `0` and the expiring nonce key.
 pub fn is_lane_nonce_key(nonce_key: U256) -> bool {
     !nonce_key.is_zero() && nonce_key != TEMPO_EXPIRING_NONCE_KEY
+}
+
+/// Why `--browser` rejects Tempo transaction options.
+pub const BROWSER_TEMPO_OPTIONS_ERROR: &str = "Tempo transaction options cannot be combined with \
+    --browser: browser wallets sign standard EVM transactions";
+
+/// Rejects a request a browser wallet would sign wrongly: the page hands it to a standard EVM
+/// wallet, which drops every Tempo transaction field, such as a nonce key, validity window or
+/// calls.
+pub fn ensure_browser_request<N>(tx: &N::TransactionRequest) -> Result<()>
+where
+    N: Network,
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    eyre::ensure!(!tx.is_tempo_aa(), BROWSER_TEMPO_OPTIONS_ERROR);
+    Ok(())
 }

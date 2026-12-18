@@ -310,7 +310,9 @@ fn push_halmos_array_lengths(values: &mut Vec<String>, value: &str) -> Result<()
                 "default.symbolic.dynamic_lengths = {{ {} }}",
                 lengths
                     .iter()
-                    .map(|(name, lengths)| format!("{name} = [{}]", lengths.iter().format(", ")))
+                    .map(|(name, lengths)| {
+                        format!("{} = [{}]", toml_string(name), lengths.iter().format(", "))
+                    })
                     .format(", ")
             ));
         }
@@ -350,6 +352,19 @@ fn parse_halmos_array_lengths(value: &str) -> Result<HalmosArrayLengths, String>
             let name = name.trim();
             if name.is_empty() {
                 return Err(format!("missing name in --array-lengths `{value}`"));
+            }
+            // Halmos names struct members `name.member`, which symbolic inputs cannot match yet.
+            if name.contains('.') {
+                return Err(format!(
+                    "struct member `{name}` in --array-lengths `{value}` is not supported"
+                ));
+            }
+            // Halmos names elements of an unnamed parameter `[i]`, which symbolic inputs cannot
+            // match.
+            if name.starts_with('[') {
+                return Err(format!(
+                    "unnamed parameter element `{name}` in --array-lengths `{value}` is not supported"
+                ));
             }
             named
                 .insert(name.to_string(), parse_halmos_lengths(lengths.trim(), "--array-lengths")?);
@@ -944,12 +959,14 @@ contract FuzzInlineConf is DSTest {
             contract: "dir/TestContract.t.sol:SymbolicContract".to_string(),
             function: Some("checkBytes".to_string()),
             line: "10:1".to_string(),
-            docs: "@custom:halmos --array-lengths values={2,4},data=8".to_string(),
+            docs: "@custom:halmos --array-lengths values={2,4},data=8,data[1]=3".to_string(),
         };
 
         assert_eq!(
             natspec.halmos_config_values().unwrap(),
-            vec!["default.symbolic.dynamic_lengths = { data = [8], values = [2, 4] }"]
+            vec![
+                r#"default.symbolic.dynamic_lengths = { "data" = [8], "data[1]" = [3], "values" = [2, 4] }"#
+            ]
         );
     }
 
@@ -1087,6 +1104,38 @@ contract FuzzInlineConf is DSTest {
 
         assert!(err.to_string().contains("invalid @custom:halmos annotation"));
         assert!(err.to_string().contains("invalid length `nope`"));
+    }
+
+    #[test]
+    fn rejects_halmos_struct_member_array_lengths() {
+        let natspec = NatSpec {
+            contract: "dir/TestContract.t.sol:SymbolicContract".to_string(),
+            function: Some("checkBytes".to_string()),
+            line: "10:1".to_string(),
+            docs: "@custom:halmos --array-lengths s.c=5".to_string(),
+        };
+
+        let err = natspec.halmos_config_values().unwrap_err();
+
+        assert!(err.to_string().contains("invalid @custom:halmos annotation"));
+        assert!(err.to_string().contains("struct member `s.c` in --array-lengths `s.c=5`"));
+    }
+
+    #[test]
+    fn rejects_halmos_unnamed_parameter_element_array_lengths() {
+        let natspec = NatSpec {
+            contract: "dir/TestContract.t.sol:SymbolicContract".to_string(),
+            function: Some("checkBytes".to_string()),
+            line: "10:1".to_string(),
+            docs: "@custom:halmos --array-lengths [0]=3".to_string(),
+        };
+
+        let err = natspec.halmos_config_values().unwrap_err();
+
+        assert!(err.to_string().contains("invalid @custom:halmos annotation"));
+        assert!(
+            err.to_string().contains("unnamed parameter element `[0]` in --array-lengths `[0]=3`")
+        );
     }
 
     #[test]

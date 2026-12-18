@@ -1,4 +1,5 @@
 use super::{hashcons::HashConsed, *};
+use evm2::interpreter::i256::{i256_div, i256_mod};
 
 // Boolean selector recovery is an optional expression rewrite. Bound it to one word's worth of
 // unique nodes so adversarial expression trees cannot make construction unbounded.
@@ -343,7 +344,7 @@ pub(crate) fn mask_low_bits(mask: U256) -> Option<usize> {
     (mask == mask_bits(U256::MAX, bits)).then_some(bits)
 }
 
-fn power_of_two_shift(value: U256) -> Option<usize> {
+pub(crate) fn power_of_two_shift(value: U256) -> Option<usize> {
     if value <= U256::ONE || !value.is_power_of_two() {
         return None;
     }
@@ -1076,6 +1077,16 @@ impl SymExpr {
             // `byte_parts(a) | byte_parts(a) => a`.
             return rebuilt;
         }
+        for (shifted, value) in [(&left, &right), (&right, &left)] {
+            // `((a >> k) << k) | a => a`, since the shifted term only keeps bits of `a`.
+            if let SymExprKind::BinOp(SymBinOp::Shl, high, shift) = shifted.kind()
+                && let SymExprKind::BinOp(SymBinOp::Shr, source, source_shift) = high.kind()
+                && shift == source_shift
+                && source == value
+            {
+                return value.clone();
+            }
+        }
         Self::commutative_binop(cx, SymBinOp::Or, left, right)
     }
 
@@ -1270,6 +1281,12 @@ impl SymExpr {
     }
 
     fn and_const(cx: &mut SymCx, expr: Self, mask: U256) -> Self {
+        Self::and_const_probing(cx, expr, mask, true)
+    }
+
+    /// Like [`Self::and_const`]. With `probe_shr` off, a shift inside `expr` is not probed for a
+    /// constant, which keeps a shift probe from probing every shift nested under it.
+    fn and_const_probing(cx: &mut SymCx, expr: Self, mask: U256, probe_shr: bool) -> Self {
         if mask.is_zero() {
             // `a & 0 => 0`.
             return Self::zero(cx);
@@ -1284,8 +1301,8 @@ impl SymExpr {
             SymExprKind::Const(value) => Self::constant(cx, *value & mask),
             SymExprKind::BinOp(SymBinOp::Or, left, right) => {
                 // `(a | b) & mask => (a & mask) | (b & mask)`.
-                let left = Self::and_const(cx, left.clone(), mask);
-                let right = Self::and_const(cx, right.clone(), mask);
+                let left = Self::and_const_probing(cx, left.clone(), mask, probe_shr);
+                let right = Self::and_const_probing(cx, right.clone(), mask, probe_shr);
                 Self::binop(cx, SymBinOp::Or, left, right)
             }
             SymExprKind::BinOp(SymBinOp::Shl, _, shift)
@@ -1298,6 +1315,19 @@ impl SymExpr {
             {
                 // `(a << n) & low_mask(n) => 0`.
                 Self::zero(cx)
+            }
+            SymExprKind::BinOp(SymBinOp::Shr, value, shift)
+                if probe_shr
+                    && let Some(shift) =
+                        shift.as_const().and_then(|shift| usize::try_from(shift).ok())
+                    && shift < 256
+                    && let Some(bits) =
+                        Self::and_const_probing(cx, value.clone(), mask << shift, false)
+                            .as_const() =>
+            {
+                // `(a >> n) & mask => c >> n` when `a & (mask << n)` is the constant `c`, as when
+                // reading the length of a short `bytes` that shares its slot with symbolic data.
+                Self::constant(cx, bits >> shift)
             }
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
                 let inner = right.as_const();
@@ -1312,7 +1342,7 @@ impl SymExpr {
                     expr
                 } else if left == right {
                     // `(a & a) & mask => a & mask`.
-                    Self::and_const(cx, left.clone(), mask)
+                    Self::and_const_probing(cx, left.clone(), mask, probe_shr)
                 } else {
                     let mask = Self::constant(cx, mask);
                     Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::And, expr, mask))
@@ -2635,58 +2665,16 @@ impl SymBinOp {
             Self::Add => left.wrapping_add(right),
             Self::Sub => left.wrapping_sub(right),
             Self::Mul => left.wrapping_mul(right),
-            Self::UDiv => {
-                if right.is_zero() {
-                    U256::ZERO
-                } else {
-                    left / right
-                }
-            }
-            Self::URem => {
-                if right.is_zero() {
-                    U256::ZERO
-                } else {
-                    left % right
-                }
-            }
-            Self::SDiv => {
-                if right.is_zero() {
-                    U256::ZERO
-                } else {
-                    I256::from_raw(left).wrapping_div(I256::from_raw(right)).into_raw()
-                }
-            }
-            Self::SRem => {
-                if right.is_zero() {
-                    U256::ZERO
-                } else {
-                    I256::from_raw(left).wrapping_rem(I256::from_raw(right)).into_raw()
-                }
-            }
+            Self::UDiv => left.checked_div(right).unwrap_or_default(),
+            Self::URem => left.checked_rem(right).unwrap_or_default(),
+            Self::SDiv => i256_div(left, right),
+            Self::SRem => i256_mod(left, right),
             Self::And => left & right,
             Self::Or => left | right,
             Self::Xor => left ^ right,
-            Self::Shl => {
-                if right >= U256::from(256) {
-                    U256::ZERO
-                } else {
-                    left << usize::try_from(right).expect("checked word shift")
-                }
-            }
-            Self::Shr => {
-                if right >= U256::from(256) {
-                    U256::ZERO
-                } else {
-                    left >> usize::try_from(right).expect("checked word shift")
-                }
-            }
-            Self::Sar => {
-                if right >= U256::from(256) {
-                    left.arithmetic_shr(256)
-                } else {
-                    left.arithmetic_shr(usize::try_from(right).expect("checked word shift"))
-                }
-            }
+            Self::Shl => left << right,
+            Self::Shr => left >> right,
+            Self::Sar => left.arithmetic_shr(right.saturating_to()),
             Self::MulHigh => {
                 let product = left.widening_mul::<256, 4, 512, 8>(right);
                 U256::from_limbs_slice(&product.as_limbs()[4..])

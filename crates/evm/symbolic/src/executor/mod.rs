@@ -19,6 +19,9 @@ mod run;
 
 pub(crate) use loop_merge::LoopMerge;
 
+const LEGACY_FAILED_UNMODELED: &str =
+    "legacy_assertions failed() touches state Forge does not give it";
+
 #[derive(Debug)]
 struct CallOutcome {
     status: CallStatus,
@@ -348,15 +351,15 @@ impl SymbolicExecutor {
                 state.persistent_writes.len(),
             )?;
         }
-        // Forge keeps the changes a failed call makes to a count 0 `expectEmit`, such as declaring,
-        // filling, or dropping it, which the symbolic expectation does not follow, so report them
-        // as unsupported.
+        // Like Forge, the parent keeps the queue changes a failed call made. Changes to count 0
+        // expectations, such as declaring, filling, or dropping one, stay unsupported.
         if !matches!(outcome.status, CallStatus::Success)
-            && outcome.state.expected_emit != state.expected_emit
-            && [&outcome.state.expected_emit, &state.expected_emit]
-                .into_iter()
-                .flatten()
-                .any(ExpectedEmit::is_forbidden)
+            && outcome
+                .state
+                .expected_emits
+                .iter()
+                .filter(|expected| expected.is_forbidden())
+                .ne(state.expected_emits.iter().filter(|expected| expected.is_forbidden()))
         {
             return Err(SymbolicError::Unsupported(
                 "symbolic vm.expectEmit count 0 across a failed call",
@@ -622,6 +625,10 @@ impl SymbolicExecutor {
                         break;
                     }
                     StepOutcome::AssumeRejected | StepOutcome::Skipped | StepOutcome::Forked => {
+                        // A discarded path can still have read state unavailable to `failed()`.
+                        if state.world.legacy_failed_unmodeled {
+                            return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+                        }
                         break;
                     }
                 }
@@ -647,8 +654,8 @@ impl SymbolicExecutor {
         }
     }
 
-    /// Like Forge, a sequence call fails if an expectation is unmet, an assertion failed, or the
-    /// global fail slot is set.
+    /// Like Forge, a sequence call fails if an assertion failed or the global fail slot is set,
+    /// and Forge's cheatcode inspector reverts one that leaves an expectation unmet.
     fn successful_call_status(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -656,13 +663,18 @@ impl SymbolicExecutor {
         state: &mut PathState,
     ) -> Result<CallStatus, SymbolicError> {
         if matches!(kind, CallPathKind::External)
-            || (state.expectations_satisfied()
-                && !state.assertion_failed
-                && !self.global_fail_slot_set(executor, state)?)
+            // Forge decodes any normal return from `failed()`, even after a caught assertion.
+            || state.world.in_legacy_failed_call()
         {
             Ok(CallStatus::Success)
-        } else {
+        } else if state.assertion_failed || self.global_fail_slot_set(executor, state)? {
             Ok(CallStatus::Failure)
+        } else if !state.expectations_satisfied() {
+            // Forge's inspector takes a pending `vm.expectRevert` off as the call ends.
+            state.expected_revert = None;
+            Ok(Self::failed_call_status(kind, state, CallStatus::Revert))
+        } else {
+            Ok(CallStatus::Success)
         }
     }
 }

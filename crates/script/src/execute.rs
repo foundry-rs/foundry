@@ -33,7 +33,7 @@ use foundry_evm::{
         debug::ContractSources,
         decode_trace_arena,
         identifier::{SignaturesIdentifier, TraceIdentifiers},
-        prune_trace_depth, render_trace_arena_inner, trace_arena_at_depth,
+        render_trace_arena_with_depth, trace_arena_at_depth,
     },
 };
 use foundry_wallets::wallet_browser::signer::BrowserSigner;
@@ -573,10 +573,15 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
                 if should_include {
                     let mut trace = trace.clone();
                     decode_trace_arena(&mut trace, decoder).await;
-                    if let Some(trace_depth) = tracing.trace_depth {
-                        prune_trace_depth(&mut trace, trace_depth);
-                    }
-                    sh_println!("{}", render_trace_arena_inner(&trace, false, verbosity > 4))?;
+                    sh_println!(
+                        "{}",
+                        render_trace_arena_with_depth(
+                            &mut trace,
+                            false,
+                            verbosity > 4,
+                            tracing.trace_depth
+                        )
+                    )?;
                 }
             }
             sh_println!()?;
