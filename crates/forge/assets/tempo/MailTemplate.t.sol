@@ -6,6 +6,7 @@ import {ITIP20} from "tempo-std/interfaces/ITIP20.sol";
 import {ITIP20RolesAuth} from "tempo-std/interfaces/ITIP20RolesAuth.sol";
 import {StdPrecompiles} from "tempo-std/StdPrecompiles.sol";
 import {StdTokens} from "tempo-std/StdTokens.sol";
+import {TempoCall, TempoTransaction, TempoTransactionLib} from "tempo-std/tx/TempoTransactionLib.sol";
 import {Mail} from "../src/Mail.sol";
 
 /// @notice Tests for direct mail sending (no signature verification).
@@ -67,9 +68,12 @@ contract MailTest is Test {
 
 /// @notice Tests for relayed mail using the TIP-1020 SignatureVerifier precompile (requires T3+).
 contract MailRelayTest is MailTest {
+    using TempoTransactionLib for TempoTransaction;
+
     // secp256k1 keys (used by vm.sign / vm.addr)
     uint256 internal constant ALICE_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
     uint256 internal constant BAD_SIGNER_PK = 0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d;
+    uint256 internal constant SPONSOR_PK = 0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a;
 
     // P256 key (used by vm.signP256 / vm.publicKeyP256)
     uint256 internal constant CAROL_P256_PK = 0x1;
@@ -133,6 +137,26 @@ contract MailRelayTest is MailTest {
 
         assertEq(token.balanceOf(BOB), attachment.amount);
         assertEq(mail.nonces(CAROL), 1);
+    }
+
+    /// @notice One Tempo transaction that approves and sends, signed by Alice with fees paid by a sponsor.
+    function test_SendMailInSponsoredBatch() public {
+        token.mint(ALICE, 100_000 * 10 ** token.decimals());
+
+        Mail.Attachment memory attachment =
+            Mail.Attachment({amount: 100 * 10 ** token.decimals(), memo: "Invoice #1234"});
+
+        TempoCall[] memory calls = new TempoCall[](2);
+        calls[0] = TempoCall(address(token), 0, abi.encodeCall(ITIP20.approve, (address(mail), attachment.amount)));
+        calls[1] = TempoCall(
+            address(mail),
+            0,
+            abi.encodeWithSignature("sendMail(address,string,(uint256,bytes32))", BOB, "Hello Bob!", attachment)
+        );
+        TempoTransaction memory batch = TempoTransactionLib.create().withGasLimit(2_000_000).withCalls(calls);
+        vm.executeTransaction(batch.sign(ALICE_PK, SPONSOR_PK));
+
+        assertEq(token.balanceOf(BOB), attachment.amount);
     }
 
     /// @notice Replaying the same signature fails (nonce incremented).
