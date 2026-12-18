@@ -715,11 +715,17 @@ impl PathState {
         result
     }
 
-    /// Adds the equalities that the world's latest storage reads at fixed symbolic keys made.
+    /// Adds the equalities that the world's latest storage reads at fixed symbolic keys made, and
+    /// the preferences their zero-init reads made.
     pub(crate) fn link_slot_symbols(&mut self) {
         for link in self.world.take_slot_symbol_links() {
             if !self.constraints.contains(&link) {
                 self.constraints.push(link);
+            }
+        }
+        for preference in self.world.take_unaliased_slot_preferences() {
+            if !self.witness_preferences.contains(&preference) {
+                self.witness_preferences.push(preference);
             }
         }
     }
@@ -2930,6 +2936,9 @@ pub(crate) struct SymbolicWorld {
     /// Equalities between the value a read at a fixed symbolic key draws and the first value of
     /// its slot, for the path to add to its constraints.
     slot_symbol_links: Vec<SymBoolExpr>,
+    /// Conditions that zero-init reads at symbolic keys did not alias a slot `setUp` wrote at a
+    /// key the run did not recognize, for the path to prefer in its counterexample models.
+    unaliased_slot_preferences: Vec<SymBoolExpr>,
     /// While a read through a symbolic address reads one account it may denote, the condition
     /// that it denotes that account. The read happens only where the condition holds.
     symbolic_account_guard: Option<SymBoolExpr>,
@@ -3806,7 +3815,12 @@ impl SymbolicWorld {
                 }
                 let slot = SymExpr::constant(cx, slot);
                 let slot_value = SymExpr::constant(cx, slot_value);
-                value = key.clone().select_storage_write(cx, slot, slot_value, value);
+                value = if self.zero_init_symbolic_storage {
+                    let preferences = &mut self.unaliased_slot_preferences;
+                    key.clone().select_cached_storage_slot(cx, slot, slot_value, value, preferences)
+                } else {
+                    key.clone().select_storage_write(cx, slot, slot_value, value)
+                };
             }
             Arc::make_mut(&mut self.state)
                 .symbolic_key_base_reads
@@ -4192,7 +4206,13 @@ impl SymbolicWorld {
         for (slot, slot_value) in executor.backend.storage_slots(address) {
             let slot = SymExpr::constant(cx, slot);
             let slot_value = SymExpr::constant(cx, slot_value);
-            value = key.clone().select_storage_write(cx, slot, slot_value, value);
+            // This read cannot hand preferences to the path, so a counterexample may pick an
+            // alias that does not validate, which reports the run as incomplete.
+            value = if self.zero_init_symbolic_storage {
+                key.clone().select_cached_storage_slot(cx, slot, slot_value, value, &mut Vec::new())
+            } else {
+                key.clone().select_storage_write(cx, slot, slot_value, value)
+            };
         }
         Ok(value)
     }
@@ -4210,6 +4230,11 @@ impl SymbolicWorld {
     /// Returns the equalities that reads at fixed symbolic keys made since the last call.
     pub(crate) fn take_slot_symbol_links(&mut self) -> Vec<SymBoolExpr> {
         std::mem::take(&mut self.slot_symbol_links)
+    }
+
+    /// Returns the preferences that zero-init reads at symbolic keys made since the last call.
+    pub(crate) fn take_unaliased_slot_preferences(&mut self) -> Vec<SymBoolExpr> {
+        std::mem::take(&mut self.unaliased_slot_preferences)
     }
 
     /// Marks `slot` of `address` as written by `vm.store` where `guard` holds. Like Forge's

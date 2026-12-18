@@ -4413,3 +4413,80 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// Under zero-init, a symbolic key may still name an entry `setUp` wrote at a key the run did not
+// recognize, so a property that entry breaks is not proven, while a counterexample that replays is
+// still preferred and a property it keeps still passes.
+#[forgetest_init]
+fn symbolic_zero_init_keeps_setup_mapping_entries(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicZeroInitSetupEntries.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ZeroInitToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+    uint256 public totalSupply;
+
+    constructor() {
+        allowance[address(0xA11CE)][address(0xB0B)] = 1;
+    }
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+        totalSupply += amount;
+    }
+
+    function approveFixed() external {
+        allowance[address(this)][msg.sender] = 5;
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicZeroInitSetupEntries is Test {
+    ZeroInitToken token;
+
+    function setUp() public {
+        token = new ZeroInitToken();
+        token.mint(makeAddr("alice"), 100);
+    }
+
+    function checkSetupBalance(address account) public view {
+        assert(token.balanceOf(account) == 0);
+    }
+
+    function checkConstructorAllowance(address owner, address spender) public view {
+        assert(token.allowance(owner, spender) == 0);
+    }
+
+    function checkBalanceWithinSupply(address account) public view {
+        assert(token.balanceOf(account) <= token.totalSupply());
+    }
+
+    function checkRunAllowance(address owner, address spender) public {
+        token.approveFixed();
+        assert(token.allowance(owner, spender) == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicZeroInitSetupEntries",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicZeroInitSetupEntries.t.sol:SymbolicZeroInitSetupEntries
+[PASS] checkBalanceWithinSupply(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkConstructorAllowance(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRunAllowance(address,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkSetupBalance(address) ([METRICS])
+Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
