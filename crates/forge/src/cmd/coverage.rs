@@ -1,5 +1,5 @@
 use super::{
-    test::{ProjectPathsAwareFilter, TestArgs, TestExecutionOptions},
+    test::{ProjectPathsAwareFilter, TestArgs, TestExecutionOptions, TestInputs},
     watch::WatchArgs,
 };
 use crate::coverage::{
@@ -16,9 +16,9 @@ use alloy_primitives::{
 };
 use clap::{Parser, ValueHint};
 use eyre::Result;
-use foundry_cli::utils::{FoundryPathExt, LoadConfig, STATIC_FUZZ_SEED};
+use foundry_cli::utils::{LoadConfig, STATIC_FUZZ_SEED};
 use foundry_common::{
-    ContractsByArtifactBuilder, TestFilter, compile::ProjectCompiler, errors::convert_solar_errors,
+    ContractsByArtifactBuilder, compile::ProjectCompiler, errors::convert_solar_errors,
     version::SHORT_VERSION,
 };
 use foundry_compilers::{
@@ -45,7 +45,7 @@ use globset::{Glob, GlobSetBuilder};
 use rayon::prelude::*;
 use semver::Version;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     ops::Range,
     path::{Path, PathBuf},
@@ -364,48 +364,46 @@ impl CoverageArgs {
             }
         }
 
-        let files = (filter.args().path_pattern.is_some()
-            || filter.args().path_pattern_inverse.is_some())
-        .then(|| {
-            source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
-                .chain(
-                    source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS)
-                        // Preserve path-filter behavior for conventional test files while still
-                        // scanning non-test fixtures under the test root.
-                        .filter(|path| !path.is_sol_test() || filter.matches_path(path)),
-                )
-                // Coverage reports include scripts even though they are not test targets.
-                .chain(source_files_iter(&config.script, MultiCompilerLanguage::FILE_EXTENSIONS))
-                .collect::<BTreeSet<_>>()
-        });
+        let inputs = if filter.args().path_pattern.is_some()
+            || filter.args().path_pattern_inverse.is_some()
+            || filter.is_rerun()
+        {
+            // Coverage also builds scripts directly, independently of their importing tests.
+            TestInputs::collect(
+                config,
+                &project,
+                filter,
+                source_files_iter(&config.script, MultiCompilerLanguage::FILE_EXTENSIONS),
+            )?
+        } else {
+            TestInputs::default()
+        };
         let compile = |project: &Project| {
-            let mut compiler = ProjectCompiler::new()
+            ProjectCompiler::new()
                 .allow_linked_libraries(config.allow_linked_libraries)
                 .external_compilers(config)
                 .external_artifacts(false)
-                .dynamic_test_linking(config.dynamic_test_linking);
-            if let Some(files) = &files {
-                compiler = compiler.files(files.iter().cloned());
-            }
-            compiler.compile(project)
+                .dynamic_test_linking(config.dynamic_test_linking)
+                .allow_empty(filter.is_rerun())
+                .files(inputs.files.iter().cloned())
+                .input_versions(&inputs.versions)
+                .compile(project)
         };
         // Coverage needs complete build contexts, including sources without contract artifacts.
         // Invalidate the owned cache as a whole on edits so source IDs, artifact names, and
         // build-info files all belong to the same compilation.
         let cached_output = (|| -> Result<Option<ProjectCompileOutput>> {
             let Some((path, _)) = &cache else { return Ok(None) };
-            let mut sources = if let Some(files) = &files
-                && !files.is_empty()
-            {
-                Source::read_all(files)?
-            } else {
+            let mut sources = if inputs.files.is_empty() && !filter.is_rerun() {
                 project.paths.read_input_files()?
+            } else {
+                Source::read_all(&inputs.files)?
             };
             if let Some(filter) = &project.sparse_output {
                 sources.retain(|path, _| filter.is_match(path));
             }
             let graph = Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources)?;
-            let resolved = graph.into_sources_by_version(&project)?;
+            let resolved = graph.into_sources_with_versions(&project, &inputs.versions)?;
             let mut jobs = resolved
                 .sources
                 .iter()
@@ -490,6 +488,7 @@ impl CoverageArgs {
                 compile(&project)?
             }
         };
+        filter.check_excluded_inputs(&project, &output, &inputs.excluded)?;
         let output = output.with_stripped_file_prefixes(project.root());
 
         Ok((project, output))
@@ -612,6 +611,7 @@ impl CoverageArgs {
         evm_opts: EvmOpts,
         filter: ProjectPathsAwareFilter,
     ) -> Result<()> {
+        let excluded = filter.args().coverage_pattern_inverse.clone();
         let inline_config = Arc::new(InlineConfig::new_parsed(output, &config)?);
         let outcome = self
             .test
@@ -620,7 +620,7 @@ impl CoverageArgs {
                 config,
                 evm_opts,
                 output,
-                &filter,
+                filter,
                 TestExecutionOptions::coverage(inline_config),
             )
             .await?;
@@ -710,10 +710,9 @@ impl CoverageArgs {
         }
 
         // Filter out ignored sources from the report.
-        let file_root = filter.paths().root.as_path();
-        if let Some(not_re) = &filter.args().coverage_pattern_inverse {
+        if let Some(not_re) = excluded {
             report.retain_sources(|path: &Path| {
-                let path = path.strip_prefix(file_root).unwrap_or(path);
+                let path = path.strip_prefix(project_root).unwrap_or(path);
                 !not_re.is_match(&path.to_string_lossy())
             });
         }
@@ -729,7 +728,7 @@ impl CoverageArgs {
                 .build()
                 .map_err(|e| eyre::eyre!("failed to build coverage.skip_files glob set: {e}"))?;
             report.retain_sources(|path: &Path| {
-                let path = path.strip_prefix(file_root).unwrap_or(path);
+                let path = path.strip_prefix(project_root).unwrap_or(path);
                 !set.is_match(path)
             });
         }
