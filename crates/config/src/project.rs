@@ -38,6 +38,9 @@ use std::{
     str::FromStr,
 };
 
+#[cfg(doc)]
+use foundry_compilers::artifacts::EvmVersion;
+
 #[cfg(windows)]
 use path_slash::PathBufExt as _;
 
