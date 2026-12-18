@@ -2339,6 +2339,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             collect_success_input,
             corpus_seeds,
             branch_target,
+            fuzz_fail_on_revert: None,
         }
     }
 
@@ -2741,8 +2742,15 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         }
         let symbolic_config = self.config.symbolic.clone();
         let mut symbolic = SymbolicExecutor::new(symbolic_config.clone());
-        let result =
-            symbolic.run(self.symbolic_run_input(func, self.sender, false, corpus_seeds, None));
+        // A fuzz test run symbolically keeps failing on reverts, as in a fuzz campaign.
+        let input = SymbolicRunInput {
+            fuzz_fail_on_revert: func
+                .test_function_kind()
+                .is_fuzz_test()
+                .then_some(self.config.fuzz.fail_on_revert),
+            ..self.symbolic_run_input(func, self.sender, false, corpus_seeds, None)
+        };
+        let result = symbolic.run(input);
 
         let (status, reason, counterexample, symbolic_result) = match result {
             SymbolicRunResult::Safe { stats, .. } => {
@@ -2945,12 +2953,22 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             });
         // A path the test frame itself failed must not replay into a revert the engine prunes. A
         // failure the engine reports inside a call, which Forge returns to the test as a
-        // catchable revert, can replay into any later revert.
-        let pruned_revert = test_frame_failure && replay_reverted_without_symbolic_failure(&raw);
+        // catchable revert, can replay into any later revert. A fuzz test passes or fails as in a
+        // fuzz campaign, where a revert fails it unless `fail_on_revert` ignores its reverter.
+        let fuzz_test = func.test_function_kind().is_fuzz_test();
+        let pruned_revert =
+            !fuzz_test && test_frame_failure && replay_reverted_without_symbolic_failure(&raw);
         if rejected_by_assume
             || svm_exhausted
             || out_of_gas
             || pruned_revert
+            || (fuzz_test
+                && should_ignore_revert(
+                    self.config.fuzz.fail_on_revert,
+                    self.address,
+                    raw.reverter,
+                    self.executor.inspector().extra_cheatcode_addresses(),
+                ))
             || self.executor.is_raw_call_success(
                 self.address,
                 Cow::Borrowed(&raw.state_changeset),
@@ -3975,6 +3993,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 collect_success_input: false,
                 corpus_seeds: vec![input],
                 branch_target: Some(target),
+                fuzz_fail_on_revert: None,
             });
             if let SymbolicRunResult::Incomplete { kind, reason, .. } = &search.execution {
                 debug!(
@@ -6796,6 +6815,7 @@ fn solve_live_invariant_frontier<FEN: FoundryEvmNetwork>(
             calldata: call.call_details.calldata.clone(),
         }],
         branch_target: Some(SymbolicBranchTarget::new(cmp.address, cmp.pc, cmp.opcode, result)),
+        fuzz_fail_on_revert: None,
     });
     let stats = match &search.execution {
         SymbolicRunResult::Safe { stats, .. }

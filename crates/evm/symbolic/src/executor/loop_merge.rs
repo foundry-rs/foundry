@@ -92,11 +92,7 @@ impl SymbolicExecutor {
         err: SymbolicError,
         completed_paths: usize,
     ) -> SymbolicRunResult {
-        let first = SymbolicRunResult::Incomplete {
-            kind: err.stop_reason(),
-            reason: err.to_string(),
-            stats: self.stats_with_paths(completed_paths),
-        };
+        let first = self.incomplete_with_paths(&err, completed_paths);
         if !self.stateless_retry_safe
             || !self.loop_merge.candidate_seen
             || self.config.loop_bound.is_some()
