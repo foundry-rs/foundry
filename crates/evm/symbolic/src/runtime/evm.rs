@@ -203,8 +203,7 @@ pub(crate) fn assertion_revert_condition(
 /// Returns the condition under which symbolic revert data is an `Error(string)` whose message
 /// contains the assertion prefix, validated like `is_revert_assertion_failure`: the prefix may lie
 /// anywhere in the message, also in its symbolic bytes, the message must be within the data, and
-/// a message of concrete length must be valid UTF-8. A symbolic length leaves the UTF-8 check to
-/// replay, which rejects a model that breaks it.
+/// the message must be valid UTF-8 up to its length.
 fn assertion_message_condition(cx: &mut SymCx, data: &SymReturnData) -> Option<SymBoolExpr> {
     let mut header = Revert::SELECTOR.to_vec();
     header.extend(U256::from(32).to_be_bytes::<32>());
@@ -238,12 +237,11 @@ fn assertion_message_condition(cx: &mut SymCx, data: &SymReturnData) -> Option<S
         return None;
     }
     let mut conditions = vec![header, SymBoolExpr::or(cx, windows)];
-    if message_len.as_const().is_some() {
-        conditions.extend(utf8_conditions(cx, &message));
-    } else {
+    if message_len.as_const().is_none() {
         let max_len = U256::from(max_len);
         conditions.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &message_len, max_len));
     }
+    conditions.extend(utf8_conditions(cx, &message, Some(&message_len)));
     let min_len = SymExpr::constant(cx, U256::from(ERROR_DATA_MIN_LEN));
     let end = SymExpr::binop(cx, SymBinOp::Add, message_len, min_len);
     conditions.push(SymBoolExpr::cmp_word_expr(cx, SymCmpOp::Uge, &data.len_word, end));

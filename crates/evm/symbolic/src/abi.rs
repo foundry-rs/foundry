@@ -416,7 +416,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                     let bytes = (0..len as usize)
                         .map(|idx| self.fresh_byte(&mut state, &format!("{name}_{idx}")))
                         .collect::<Vec<_>>();
-                    state.constraints.extend(utf8_conditions(self.cx, &bytes));
+                    state.constraints.extend(utf8_conditions(self.cx, &bytes, None));
                     let value = SymbolicAbiValue::String { bytes: SymBytes::exprs(self.cx, bytes) };
                     push_variant(&mut variants, (state, value), limit)?;
                 }
@@ -995,8 +995,13 @@ pub(super) fn encode_packed_bytes_with_len(
 }
 
 /// Returns the conditions under which `bytes` are well-formed UTF-8, the strings Forge
-/// generates, replays, and decodes as revert messages.
-pub(crate) fn utf8_conditions(cx: &mut SymCx, bytes: &[SymExpr]) -> Vec<SymBoolExpr> {
+/// generates, replays, and decodes as revert messages. With `total`, only the first `total` bytes
+/// must be well-formed.
+pub(crate) fn utf8_conditions(
+    cx: &mut SymCx,
+    bytes: &[SymExpr],
+    total: Option<&SymExpr>,
+) -> Vec<SymBoolExpr> {
     let ge = |cx: &mut SymCx, byte: &SymExpr, value: u8| {
         SymBoolExpr::cmp_word_const(cx, SymCmpOp::Uge, byte, U256::from(value))
     };
@@ -1030,6 +1035,14 @@ pub(crate) fn utf8_conditions(cx: &mut SymCx, bytes: &[SymExpr]) -> Vec<SymBoolE
         for (len, low, high) in leads.into_iter().filter(|(len, ..)| idx + len <= bytes.len()) {
             let mut conditions = vec![range(cx, byte, low, high)];
             conditions.extend((1..len).map(|next| range(cx, &bytes[idx + next], 0x80, 0xbf)));
+            if let Some(total) = total {
+                conditions.push(SymBoolExpr::cmp_word_const(
+                    cx,
+                    SymCmpOp::Uge,
+                    total,
+                    U256::from(idx + len),
+                ));
+            }
             let next = &bytes[idx + 1];
             match len {
                 3 => {
@@ -1054,6 +1067,9 @@ pub(crate) fn utf8_conditions(cx: &mut SymCx, bytes: &[SymExpr]) -> Vec<SymBoolE
                 _ => {}
             }
             cases.push(SymBoolExpr::and(cx, conditions));
+        }
+        if let Some(total) = total {
+            cases.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, total, U256::from(idx)));
         }
         valid.push(SymBoolExpr::or(cx, cases));
     }
