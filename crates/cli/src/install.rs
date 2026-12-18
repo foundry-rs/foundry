@@ -113,6 +113,14 @@ impl DependencyInstallOpts {
     pub fn install_missing_dependencies(self, config: &mut Config) -> bool {
         let lib = config.install_lib_dir();
         if self.git(config).has_missing_dependencies(Some(lib)).unwrap_or(false) {
+            if config.offline {
+                let _ = sh_warn!(
+                    "Missing dependencies were not installed in offline mode. \
+                     Run `forge install` if needed."
+                );
+                return false;
+            }
+
             let _ = sh_status!("Missing dependencies found. Installing now...");
 
             if self.install_existing_dependencies(config).is_err() {
