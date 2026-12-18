@@ -9283,10 +9283,16 @@ where
                 self.prepare_block_replay(block, &mined, parent_state)?;
             let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
             let mut traces = Vec::with_capacity(block.body.transactions.len());
+            let mut next_log_index = 0;
             for (index, (tx, mined)) in block.body.transactions.iter().zip(&mined).enumerate() {
+                let log_count = mined.receipt.logs().len();
                 let mined = &mined.info;
                 let mut inspector =
                     self.build_replay_inspector(mined).with_tracing_config(tracing_config);
+                if let Some(tracer) = inspector.tracer.as_mut() {
+                    tracer.set_next_log_index(next_log_index);
+                }
+                next_log_index += log_count;
                 let pending = self.pending_mined_transaction(tx.clone(), mined)?;
                 let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
                 let executed = self.replay_envelope_with_inspector_ref_and_context(
@@ -9331,9 +9337,22 @@ where
                     GethDebugBuiltInTracerType::CallTracer => {
                         return match call_config_from_tracer_config(tracer_config) {
                             Ok(call_config) => {
-                                let inspector = TracingInspector::new(
+                                let mut inspector = TracingInspector::new(
                                     TracingInspectorConfig::from_geth_call_config(&call_config),
                                 );
+                                let next_log_index = {
+                                    let storage = self.blockchain.storage.read();
+                                    storage.blocks.get(&tx.block_hash).and_then(|block| {
+                                        Self::block_log_index_before(
+                                            &storage,
+                                            block,
+                                            tx.info.transaction_index as usize,
+                                        )
+                                    })
+                                };
+                                if let Some(index) = next_log_index {
+                                    inspector.set_next_log_index(index);
+                                }
                                 let frame = self.replay_tx_with_inspector(
                                     tx.info.transaction_hash,
                                     |_| inspector,
@@ -9412,6 +9431,18 @@ where
                     .into()
             },
         )
+    }
+
+    /// Returns the number of logs emitted by the transactions before `index` in `block`.
+    fn block_log_index_before(
+        storage: &BlockchainStorage<N>,
+        block: &Block,
+        index: usize,
+    ) -> Option<usize> {
+        block.body.transactions[..index]
+            .iter()
+            .map(|tx| storage.transactions.get(&tx.hash()).map(|tx| tx.receipt.logs().len()))
+            .sum()
     }
 
     async fn mined_geth_trace_transaction(
@@ -9498,11 +9529,7 @@ where
 
         let index = transaction.info.transaction_index as usize;
         let block = storage.blocks.get(&transaction.block_hash)?;
-        let mut next_log_index = 0;
-        for block_transaction in &block.body.transactions[..index] {
-            next_log_index +=
-                storage.transactions.get(&block_transaction.hash())?.receipt.logs().len();
-        }
+        let next_log_index = Self::block_log_index_before(&storage, block, index)?;
 
         Some(self.build_mined_transaction_receipt(
             &transaction.info,

@@ -27,7 +27,7 @@ use alloy_rpc_types::{
     trace::{
         filter::{TraceFilter, TraceFilterMode},
         geth::{
-            AccountState, CallConfig, GethDebugBuiltInTracerType, GethDebugTracerType,
+            AccountState, CallConfig, CallFrame, GethDebugBuiltInTracerType, GethDebugTracerType,
             GethDebugTracingCallOptions, GethDebugTracingOptions, GethDefaultTracingOptions,
             GethTrace, PreStateConfig, PreStateFrame, TraceResult,
         },
@@ -1490,6 +1490,101 @@ async fn test_call_tracer_debug_trace_call() {
             expected,
         );
     }
+}
+
+sol!(
+    #[sol(rpc, bytecode = "0x608080604052346015576101fc908161001a8239f35b5f80fdfe604060808152600480361015610013575f80fd5b5f915f3560e01c9081631b59eeee14610142578163ed237c0e14610062575063f1c0c0df14610040575f80fd5b3461005e57602036600319011261005e5761005b9035610186565b80f35b5080fd5b90503461013e57602036600319011261013e576020918151606481527f48257dc961b6f792c2b78a080dacfed693b660960a702de21cee364e20270e2f938491a1303b1561013e57815163f1c0c0df60e01b81526001828201525f8160248183305af1801561013457610121575b508390303b1561005e57825190630dacf77760e11b8252803590820152818160248183305af1610109575b50506020905160658152a180f35b6101129061015e565b61011d57825f6100fb565b8280fd5b61012c91945061015e565b5f925f6100d0565b83513d5f823e3d90fd5b5f80fd5b823461013e57602036600319011261013e5761013e9035610186565b67ffffffffffffffff811161017257604052565b634e487b7160e01b5f52604160045260245ffd5b5f5b818110610193575050565b6001907f48257dc961b6f792c2b78a080dacfed693b660960a702de21cee364e20270e2f6020604051838152a10161018856fea26469706673582212202fd896eddfb268b5f830d26fee5748f4255f3ce0bec84b9b8e11b6eedf0eba1364736f6c63430008190033")]
+    contract LogEmitter {
+        event Ping(uint256 i);
+
+        function emitN(uint256 n) public {
+            for (uint256 i; i < n; ++i) emit Ping(i);
+        }
+
+        function emitNThenRevert(uint256 n) external {
+            emitN(n);
+            revert();
+        }
+
+        function emitAroundRevertedCall(uint256 n) external {
+            emit Ping(100);
+            this.emitN(1);
+            try this.emitNThenRevert(n) {} catch {}
+            emit Ping(101);
+        }
+    }
+);
+
+fn call_frame_logs(frame: &CallFrame, logs: &mut Vec<(Option<u64>, Bytes)>) {
+    logs.extend(frame.logs.iter().map(|log| (log.index, log.data.clone().unwrap_or_default())));
+    for call in &frame.calls {
+        call_frame_logs(call, logs);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_call_tracer_log_index_matches_receipts() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let wallets = handle.dev_wallets().collect::<Vec<_>>();
+    let from = wallets[0].address();
+    let provider = http_provider_with_signer(&handle.http_endpoint(), wallets[0].clone().into());
+    let contract = LogEmitter::deploy(&provider).await.unwrap();
+
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let nonce = provider.get_transaction_count(from).await.unwrap();
+    let calls = [
+        contract.emitN(U256::from(1)).calldata().to_owned(),
+        contract.emitN(U256::from(3)).calldata().to_owned(),
+        contract.emitNThenRevert(U256::from(2)).calldata().to_owned(),
+        contract.emitAroundRevertedCall(U256::from(2)).calldata().to_owned(),
+    ];
+    let mut hashes = Vec::new();
+    for (offset, input) in calls.into_iter().enumerate() {
+        let tx = TransactionRequest::default()
+            .from(from)
+            .to(*contract.address())
+            .with_input(input)
+            .nonce(nonce + offset as u64)
+            .gas_limit(500_000);
+        hashes.push(api.send_transaction(WithOtherFields::new(tx)).await.unwrap());
+    }
+    api.mine_one().await.unwrap();
+
+    let options = serde_json::from_value::<GethDebugTracingOptions>(serde_json::json!({
+        "tracer": "callTracer", "tracerConfig": {"withLog": true},
+    }))
+    .unwrap();
+    let block_traces = api
+        .backend
+        .debug_trace_block_by_number(
+            provider.get_block_number().await.unwrap().into(),
+            options.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(block_traces.len(), hashes.len());
+
+    let mut receipt_log_counts = Vec::new();
+    for (hash, block_trace) in hashes.iter().zip(block_traces) {
+        let receipt = provider.get_transaction_receipt(*hash).await.unwrap().unwrap();
+        let expected = receipt
+            .inner
+            .logs()
+            .iter()
+            .map(|log| (log.log_index, log.data().data.clone()))
+            .collect::<Vec<_>>();
+        receipt_log_counts.push((receipt.status(), expected.len()));
+        let TraceResult::Success { result: block_trace, .. } = block_trace else { unreachable!() };
+        let tx_trace = api.backend.debug_trace_transaction(*hash, options.clone()).await.unwrap();
+        for trace in [tx_trace, block_trace] {
+            let GethTrace::CallTracer(frame) = trace else { unreachable!() };
+            let mut logs = Vec::new();
+            call_frame_logs(&frame, &mut logs);
+            logs.sort_by_key(|(index, _)| *index);
+            assert_eq!(logs, expected);
+        }
+    }
+    assert_eq!(receipt_log_counts, [(true, 1), (true, 3), (false, 0), (true, 3)]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
