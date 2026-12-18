@@ -3890,13 +3890,16 @@ FNDA:5,Merged.g2
     );
     // Via-IR and Solar anchor fewer of the live arms, but no arm that does not run may report
     // hits, also when the optimizer merges its function's code with another function's, and
-    // neither may the function: merged code counts for no function, so `g2` reports no calls.
+    // neither may its function or statements: merged code counts for no function, so `g2` reports
+    // no calls.
     prj.update_config(|config| config.via_ir = true);
     assert_lcov(
         cmd.forge_fuse().args(optimized),
         str![[r#"
 ...
 BRDA:20,2,0,-
+...
+DA:26,0
 ...
 FNDA:0,Merged.a
 ...

@@ -163,7 +163,9 @@ pub fn find_anchors(
                 CoverageItemKind::Function { .. } => {
                     index.function(item_id, anchor_loc).map(|anchor| (anchor, None, vec![]))
                 }
-                _ => index.simple(item_id, anchor_loc).map(|anchor| (anchor, None, vec![])),
+                _ => {
+                    index.simple_unshared(item_id, anchor_loc).map(|anchor| (anchor, None, vec![]))
+                }
             }
             .or_else(|error| recover().ok_or(error))
             .inspect_err(|err| warn!(%item, %err, "could not find anchor"))
@@ -588,26 +590,34 @@ impl<'a> AnchorIndex<'a> {
         });
         match entry {
             Some(_) => ItemAnchor::from_instruction(entry, self.ic_pc_map, item_id, loc),
-            None => {
-                let anchor = self.simple(item_id, loc)?;
-                // Code that the optimizer merged with another function's runs for both, so it
-                // counts for neither.
-                let enters = |push: usize| {
-                    self.source_map.get(push).is_some_and(|element| {
-                        element.index().is_none()
-                            || (element.index() == Some(loc.source_id as u32)
-                                && element.offset() <= loc.bytes.start
-                                && element.offset() + element.length() >= loc.bytes.end)
-                    })
-                };
-                let shared = self
-                    .pcs
-                    .binary_search(&anchor.instruction)
-                    .is_ok_and(|ic| !self.block_entered_once(ic, &enters));
-                ensure!(!shared, "the code of {loc} is shared with another function's");
-                Ok(anchor)
-            }
+            None => self.simple_unshared(item_id, loc),
         }
+    }
+
+    /// Like [`Self::simple`], but fails for code that several external functions run.
+    ///
+    /// The optimizer merges identical code of different functions, such as the body of an
+    /// internal function with the body of an external one. The merged code maps to one of them and
+    /// runs for all of them, so its hits are no function's own count.
+    fn simple_unshared(&self, item_id: u32, loc: &SourceLocation) -> eyre::Result<ItemAnchor> {
+        let anchor = self.simple(item_id, loc)?;
+        let shared = self
+            .pcs
+            .binary_search(&anchor.instruction)
+            .is_ok_and(|ic| !self.block_entered_once(ic, &|push| self.is_selector_push(push)));
+        ensure!(!shared, "the code of {loc} is shared by several external functions");
+        Ok(anchor)
+    }
+
+    /// Returns whether the instruction `push` pushes the target of a dispatcher's selector check,
+    /// as in `PUSH4 <selector> EQ PUSH2 <target> JUMPI`. Compiler helpers that several blocks call
+    /// are entered by pushes that are not selector checks.
+    fn is_selector_push(&self, push: usize) -> bool {
+        let opcode_at =
+            |ic: usize| self.pcs.get(ic).and_then(|&pc| self.bytecode.get(pc as usize)).copied();
+        push >= 2
+            && opcode_at(push - 1) == Some(opcode::EQ)
+            && opcode_at(push - 2) == Some(opcode::PUSH4)
     }
 
     /// Returns whether at most one of the jumps to the `JUMPDEST` at `pc` is one that `enters`
