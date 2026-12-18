@@ -11,7 +11,7 @@ use crate::{
         backend::{
             cheats::{CheatsManager, NextBlockOverrides},
             db::{
-                AccountState, BLOCKHASH_HISTORY, BlockChanges, BlockchainDb, Cache, CacheDB,
+                AccountState, BLOCK_HASH_HISTORY, BlockChanges, BlockchainDb, Cache, CacheDB,
                 DatabaseRef, Db, DbAccount, EvmDb, ForkReplayedBlock, MaybeFullDatabase,
                 RevertStateSnapshotAction, SerializableState, StateDb, apply_block_overrides,
                 apply_state_overrides,
@@ -904,8 +904,6 @@ pub(crate) use base::eip8130_max_fee_charge;
 
 // Gas per transaction not creating a contract.
 pub const MIN_TRANSACTION_GAS: u128 = 21000;
-// Gas per transaction creating a contract.
-pub const MIN_CREATE_GAS: u128 = 53000;
 /// Standalone Base L1 base fee, in wei.
 #[cfg(feature = "base")]
 const DEFAULT_BASE_L1_BASE_FEE: u64 = 1_000_000_000;
@@ -8967,7 +8965,7 @@ where
         };
 
         let mut headers = Vec::new();
-        for ancestor in (number.saturating_sub(BLOCKHASH_HISTORY)..number).rev() {
+        for ancestor in (number.saturating_sub(BLOCK_HASH_HISTORY)..number).rev() {
             let Some(header) =
                 self.with_block(ancestor, |block| alloy_rlp::encode(&block.header).into())
             else {
@@ -9217,7 +9215,7 @@ where
         // Only collect the last 256 block hashes since that's all BLOCKHASH can access.
         let block_hashes: Vec<_> = {
             let storage = self.blockchain.storage.read();
-            let min_block = common_block.header.number().saturating_sub(256);
+            let min_block = common_block.header.number().saturating_sub(BLOCK_HASH_HISTORY);
             storage
                 .hashes
                 .iter()
@@ -10141,7 +10139,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Backend<N> {
         // computed by `load_blocks` above. Only collect the last 256 blocks since that's all
         // BLOCKHASH can access.
         let block_hashes = {
-            let min_block = storage.best_number.saturating_sub(256);
+            let min_block = storage.best_number.saturating_sub(BLOCK_HASH_HISTORY);
             storage
                 .hashes
                 .iter()
