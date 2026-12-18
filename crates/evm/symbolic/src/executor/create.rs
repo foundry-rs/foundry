@@ -17,8 +17,9 @@ impl SymbolicExecutor {
             return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
         }
 
-        // A free pranked creator and origin first fork over the accounts the run knows now.
-        let pranked_words = self.pranked_words(executor, state, Vec::new());
+        // A free pranked creator first forks over the accounts the run knows now, while any
+        // guarded prank words settle first.
+        let pranked_words = self.create_prank_targets(executor, state, Vec::new());
         if !pranked_words.is_empty() {
             self.guard_free_address_words(state, &pranked_words);
             let pre_create_state = state.clone();
@@ -120,7 +121,7 @@ impl SymbolicExecutor {
         // CREATE consumes the pending prank, so a later prank can replace it.
         let inherited_prank = state.callers();
         let (creator, creator_word, pranked_origin) =
-            state.prank_for_next_call(&mut self.cx, executor);
+            state.prank_for_next_call(&mut self.cx, executor, true, self.equivalence.is_some());
         // The nonce and balance of a symbolic pranked creator would ignore the accounts it can
         // alias.
         if creator != state.address

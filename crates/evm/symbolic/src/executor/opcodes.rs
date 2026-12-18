@@ -1393,10 +1393,43 @@ impl SymbolicExecutor {
                     state.return_data = SymReturnData::empty(&mut self.cx);
                     return Ok(StepOutcome::ExceptionalHalt);
                 }
+                let beneficiary_peek = state.stack.peek(0)?.clone();
+                let mut free_targets = self.known_guarded_words(
+                    executor,
+                    state,
+                    std::slice::from_ref(&beneficiary_peek),
+                    Vec::new(),
+                    false,
+                );
+                free_targets = self.known_pranked_words(
+                    executor,
+                    state,
+                    std::slice::from_ref(&beneficiary_peek),
+                    free_targets,
+                );
+                if !free_targets.is_empty() {
+                    self.guard_free_address_words(state, &free_targets);
+                    let pre_step_state = state.clone();
+                    let step_pc = state.pc.saturating_sub(1);
+                    for (write_target, candidates) in &free_targets {
+                        if self.branch_free_address_write_if_needed(
+                            executor,
+                            state,
+                            worklist,
+                            &pre_step_state,
+                            step_pc,
+                            write_target,
+                            candidates,
+                        )? {
+                            return Ok(StepOutcome::Forked);
+                        }
+                    }
+                    state.settle_fixed_addresses(&mut self.cx, executor)?;
+                }
                 let spec_id = executor.spec_id;
                 // A fresh symbolic beneficiary slot never aliases an existing account, so the
                 // credit would ignore the balance the beneficiary already holds.
-                let beneficiary = state.stack.pop()?;
+                let beneficiary = state.stack.pop()?.address_operand(&mut self.cx);
                 let beneficiary = word_to_address(state.expect_constrained_word(
                     &mut self.cx,
                     beneficiary,

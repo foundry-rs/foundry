@@ -558,7 +558,8 @@ pub(crate) fn read_abi_constrained_address_arg(
     index: usize,
     reason: &'static str,
 ) -> Result<Address, SymbolicError> {
-    Ok(word_to_address(read_abi_constrained_word_arg(cx, state, args_offset, index, reason)?))
+    let word = read_abi_word_arg(cx, &state.memory, args_offset, index)?.address_operand(cx);
+    Ok(word_to_address(state.expect_constrained_word(cx, word, reason)?))
 }
 
 pub(crate) fn read_abi_address_or_symbolic_slot_arg(
