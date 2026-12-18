@@ -3796,7 +3796,7 @@ impl SymbolicWorld {
             }
             // Unwritten slots are zero under zero-init and abstract otherwise, but the backend's
             // cached slots, such as the slots `setUp` wrote, are known concrete state.
-            let mut value = if self.zero_init_symbolic_storage {
+            let value = if self.zero_init_symbolic_storage {
                 SymExpr::zero(cx)
             } else {
                 let name = symbolic_storage_symbol(cx, address, key);
@@ -3809,19 +3809,7 @@ impl SymbolicWorld {
                 }
                 SymExpr::get_var(cx, name)
             };
-            for (slot, slot_value) in executor.backend.storage_slots(address) {
-                if self.zero_init_symbolic_storage && slot_value.is_zero() {
-                    continue;
-                }
-                let slot = SymExpr::constant(cx, slot);
-                let slot_value = SymExpr::constant(cx, slot_value);
-                value = if self.zero_init_symbolic_storage {
-                    let preferences = &mut self.unaliased_slot_preferences;
-                    key.clone().select_cached_storage_slot(cx, slot, slot_value, value, preferences)
-                } else {
-                    key.clone().select_storage_write(cx, slot, slot_value, value)
-                };
-            }
+            let value = self.select_cached_slots(cx, executor, address, key, value);
             Arc::make_mut(&mut self.state)
                 .symbolic_key_base_reads
                 .insert((address, key.clone()), value.clone());
@@ -4144,7 +4132,7 @@ impl SymbolicWorld {
     /// Returns the value that Forge's journal holds at `key` of `address` below the writes of
     /// this world: the value a live read drew and saved there, or else the value before the run.
     fn journal_storage_word(
-        &self,
+        &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
@@ -4175,7 +4163,7 @@ impl SymbolicWorld {
     /// Returns the value of `key` of `address` before the run, which Forge's journal holds
     /// where no live read saved a draw and no write landed.
     fn original_storage_word(
-        &self,
+        &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
@@ -4195,7 +4183,7 @@ impl SymbolicWorld {
         // storage and its copies hold zero there, where Forge draws.
         let arbitrary = self.arbitrary_storage_accounts.contains_key(&address)
             || self.arbitrary_storage_copies.contains_key(&address);
-        let mut value = if self.zero_init_symbolic_storage
+        let value = if self.zero_init_symbolic_storage
             || (arbitrary && executor.active_fork_id.is_none())
         {
             SymExpr::zero(cx)
@@ -4203,18 +4191,33 @@ impl SymbolicWorld {
             let symbol = original_storage_symbol(cx, address, key);
             SymExpr::get_var(cx, symbol)
         };
+        Ok(self.select_cached_slots(cx, executor, address, key, value))
+    }
+
+    /// Returns `value` with the backend's cached slots of `address` selected where `key` names
+    /// them, such as the slots `setUp` wrote.
+    fn select_cached_slots(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        key: &SymExpr,
+        mut value: SymExpr,
+    ) -> SymExpr {
         for (slot, slot_value) in executor.backend.storage_slots(address) {
+            if self.zero_init_symbolic_storage && slot_value.is_zero() {
+                continue;
+            }
             let slot = SymExpr::constant(cx, slot);
             let slot_value = SymExpr::constant(cx, slot_value);
-            // This read cannot hand preferences to the path, so a counterexample may pick an
-            // alias that does not validate, which reports the run as incomplete.
             value = if self.zero_init_symbolic_storage {
-                key.clone().select_cached_storage_slot(cx, slot, slot_value, value, &mut Vec::new())
+                let preferences = &mut self.unaliased_slot_preferences;
+                key.clone().select_cached_storage_slot(cx, slot, slot_value, value, preferences)
             } else {
                 key.clone().select_storage_write(cx, slot, slot_value, value)
             };
         }
-        Ok(value)
+        value
     }
 
     /// Returns the symbol of the first read of `slot` of `address` at a concrete key, and records

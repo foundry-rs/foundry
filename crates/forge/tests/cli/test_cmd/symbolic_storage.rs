@@ -4490,3 +4490,74 @@ Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// Under zero-init, arbitrary storage reads of a `setUp` mapping entry prefer a hashed key that
+// does not alias it, while a raw key may still name its slot.
+#[forgetest_init]
+fn symbolic_zero_init_arbitrary_storage_prefers_replayable_keys(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicZeroInitArbitraryEntries.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ArbitraryBalances {
+    mapping(address => uint256) public balances;
+
+    function setBalance(address who, uint256 amount) external {
+        balances[who] = amount;
+    }
+
+    function rawLoad(uint256 slot) external view returns (uint256 value) {
+        assembly {
+            value := sload(slot)
+        }
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicZeroInitArbitraryEntries is Test {
+    // The slot of `balances[makeAddr("alice")]`.
+    uint256 constant ALICE_SLOT =
+        0xd3751b735d9edcdf3462f9493be94138f68ee6a5bfd2c14f7e1a7b0b58f11cca;
+
+    ArbitraryBalances source;
+    ArbitraryBalances copy;
+
+    function setUp() public {
+        source = new ArbitraryBalances();
+        copy = new ArbitraryBalances();
+        vm.setArbitraryStorage(address(source));
+        source.setBalance(makeAddr("alice"), 100);
+        vm.copyStorage(address(source), address(copy));
+    }
+
+    function checkMappingEntry(address account) public view {
+        uint256 balance = source.balances(account);
+        assert(balance % 50 != 0 || balance == 0 || balance > 100);
+    }
+
+    function checkRawSlot(uint256 slot) public view {
+        vm.assume(slot >= ALICE_SLOT && slot <= ALICE_SLOT + 1);
+        uint256 balance = copy.rawLoad(slot);
+        assert(balance % 50 != 0 || balance == 0 || balance > 100);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicZeroInitArbitraryEntries",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicZeroInitArbitraryEntries.t.sol:SymbolicZeroInitArbitraryEntries
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMappingEntry(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRawSlot(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

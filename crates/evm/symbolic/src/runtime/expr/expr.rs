@@ -31,8 +31,9 @@ impl SymExpr {
 
     /// Like [`Self::select_storage_write`] for a slot the backend cached, but a slot that may be
     /// a mapping entry folded from a key the run did not recognize stays a possible alias, as
-    /// zero-init storage needs to keep the entries `setUp` wrote. Adds to `unaliased` the
-    /// condition that it is not one, which a counterexample that replays usually meets.
+    /// zero-init storage needs to keep the entries `setUp` wrote. For a key built on a symbolic
+    /// hash, adds to `unaliased` the condition that the key does not name the slot, which a
+    /// counterexample that replays usually meets, while a raw key naming the slot is a real alias.
     pub(crate) fn select_cached_storage_slot(
         self,
         cx: &mut SymCx,
@@ -42,8 +43,11 @@ impl SymExpr {
         unaliased: &mut Vec<SymBoolExpr>,
     ) -> Self {
         if value != base && is_unresolved_slot(cx, &slot, &self) {
+            let hashed = self.contains_keccak();
             let condition = SymBoolExpr::eq(cx, self, slot);
-            unaliased.push(condition.clone().not(cx));
+            if hashed {
+                unaliased.push(condition.clone().not(cx));
+            }
             return Self::ite(cx, condition, value, base);
         }
         self.select_storage_write(cx, slot, value, base)
