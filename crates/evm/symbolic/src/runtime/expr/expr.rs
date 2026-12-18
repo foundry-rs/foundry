@@ -616,19 +616,6 @@ impl SymExpr {
                 (SymExprKind::Const(value), _) if value.is_zero() => right,
                 // `a + 0 => a`.
                 (_, SymExprKind::Const(value)) if value.is_zero() => left,
-                // `bool_word(c) + MAX => ite(c, 0, MAX)`.
-                (SymExprKind::Const(value), _) | (_, SymExprKind::Const(value))
-                    if *value == U256::MAX
-                        && let Some(condition) = if left.as_const() == Some(U256::MAX) {
-                            right.bitwise_bool_word_condition(cx)
-                        } else {
-                            left.bitwise_bool_word_condition(cx)
-                        } =>
-                {
-                    let zero = Self::zero(cx);
-                    let max = Self::constant(cx, U256::MAX);
-                    Self::ite(cx, condition, zero, max)
-                }
                 // `one_bit_word(c) + k => ite(c, k + 1, k)`.
                 (SymExprKind::Const(value), _)
                     if let Some(condition) = right.bitwise_bool_word_condition(cx) =>
