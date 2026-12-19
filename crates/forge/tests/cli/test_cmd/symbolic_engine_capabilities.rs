@@ -1,4 +1,6 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness};
+use super::symbolic_helpers::{
+    assert_symbolic, assert_symbolic_witness, symbolic_contract, symbolic_test,
+};
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -67,7 +69,7 @@ contract ReentrancyDao is Test {
     );
 
     // No symbolic args — fully deterministic.
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkVaultCannotBeDrained"]))
+    assert_symbolic(cmd.args(symbolic_test("checkVaultCannotBeDrained")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -137,12 +139,7 @@ contract TxOriginBypass is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkOnlyOwnerCanTrigger",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkOnlyOwnerCanTrigger")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -181,12 +178,7 @@ contract EcrecoverBasic {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkEcrecoverNeverHitsZero",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkEcrecoverNeverHitsZero")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -297,7 +289,7 @@ contract EcrecoverReplayRevert is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "EcrecoverReplayRevert"]))
+    assert_symbolic(cmd.args(symbolic_contract("EcrecoverReplayRevert")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -349,14 +341,14 @@ contract SoladyMinMax {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkMinMaxIdentities"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkMinMaxIdentities"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 1 test for test/SoladyMinMax.t.sol:SoladyMinMax
 [PASS] checkMinMaxIdentities(uint256,uint256) ([METRICS])
 ...
-"#]]);
+"#
+    ]]);
 }
 
 // ---------------------------------------------------------------------------
@@ -382,14 +374,14 @@ contract WordRingDistributivity is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkDistributivity"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkDistributivity"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 1 test for test/WordRingDistributivity.t.sol:WordRingDistributivity
 [PASS] checkDistributivity(uint256,uint256,uint256) ([METRICS])
 ...
-"#]]);
+"#
+    ]]);
 }
 
 // ---------------------------------------------------------------------------
@@ -418,14 +410,14 @@ contract CancunTransient {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkTloadAfterTstore"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkTloadAfterTstore"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 1 test for test/CancunTransient.t.sol:CancunTransient
 [PASS] checkTloadAfterTstore(uint256) ([METRICS])
 ...
-"#]]);
+"#
+    ]]);
 }
 
 // With call isolation, each CALL or CREATE made by the test runs as its own
@@ -552,12 +544,7 @@ contract SymbolicNoIsolation is IsolationChecks {}
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "^SymbolicIsolation$",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("^SymbolicIsolation$")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -574,14 +561,9 @@ Suite result: FAILED. 2 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicNoIsolation",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicNoIsolation")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 8 tests for test/SymbolicIsolation.t.sol:SymbolicNoIsolation
 [PASS] checkCallKeepsNonce() ([METRICS])
@@ -620,9 +602,7 @@ contract Push0Shanghai {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkZeroIsZero"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkZeroIsZero"))).success().stdout_eq(str![[r#"
 ...
 Ran 1 test for test/Push0Shanghai.t.sol:Push0Shanghai
 [PASS] checkZeroIsZero() ([METRICS])
@@ -654,9 +634,7 @@ contract ByteswapInvolution {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkInvolution"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkInvolution"))).success().stdout_eq(str![[r#"
 ...
 Ran 1 test for test/ByteswapInvolution.t.sol:ByteswapInvolution
 [PASS] checkInvolution(uint16) ([METRICS])
@@ -690,14 +668,14 @@ contract McopyCancun {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkMcopyRoundtrip"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkMcopyRoundtrip"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 1 test for test/McopyCancun.t.sol:McopyCancun
 [PASS] checkMcopyRoundtrip(bytes32) ([METRICS])
 ...
-"#]]);
+"#
+    ]]);
 }
 
 // ---------------------------------------------------------------------------
@@ -739,9 +717,7 @@ contract CancunBlobOps {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkBlob"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkBlob"))).success().stdout_eq(str![[r#"
 ...
 Ran 2 tests for test/CancunBlobOps.t.sol:CancunBlobOps
 [PASS] checkBlobHashPastListIsZero() ([METRICS])
@@ -774,14 +750,14 @@ contract IstanbulOps {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkChainIdAndSelfBalance"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkChainIdAndSelfBalance"))).success().stdout_eq(
+        str![[r#"
 ...
 Ran 1 test for test/IstanbulOps.t.sol:IstanbulOps
 [PASS] checkChainIdAndSelfBalance() ([METRICS])
 ...
-"#]]);
+"#]],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -810,14 +786,14 @@ contract SdivMinInt {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkSdivMinByNegOne"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkSdivMinByNegOne"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 1 test for test/SdivMinInt.t.sol:SdivMinInt
 [PASS] checkSdivMinByNegOne() ([METRICS])
 ...
-"#]]);
+"#
+    ]]);
 }
 
 // ---------------------------------------------------------------------------
@@ -848,9 +824,7 @@ contract ExpSmallBounded is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkExpSmall"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkExpSmall"))).success().stdout_eq(str![[r#"
 ...
 Ran 1 test for test/ExpSmallBounded.t.sol:ExpSmallBounded
 [PASS] checkExpSmall(uint8) ([METRICS])
@@ -906,19 +880,14 @@ contract PrankedValueTransfer is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkDepositWithdrawRoundtrip",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkDepositWithdrawRoundtrip"))).success().stdout_eq(
+        str![[r#"
 ...
 Ran 1 test for test/PrankedValueTransfer.t.sol:PrankedValueTransfer
 [PASS] checkDepositWithdrawRoundtrip(uint96) ([METRICS])
 ...
-"#]]);
+"#]],
+    );
 }
 
 #[forgetest_init]
@@ -944,14 +913,9 @@ contract PrankedSelfValueTransfer is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSelfTransferPreservesBalance",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkSelfTransferPreservesBalance")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/PrankedSelfValueTransfer.t.sol:PrankedSelfValueTransfer
 [PASS] checkSelfTransferPreservesBalance(uint96) ([METRICS])
@@ -1093,16 +1057,16 @@ contract RoleManagerTest is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "RoleManagerTest"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_contract("RoleManagerTest"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 3 tests for test/RoleManager.t.sol:RoleManagerTest
 [PASS] checkGuardianCancels(address,address,address,bytes4) ([METRICS])
 [PASS] checkParentGuardianCancels(address,address,address,bytes4) ([METRICS])
 [PASS] checkUnauthorizedCancelReverts(address,address,address,bytes4) ([METRICS])
 ...
-"#]]);
+"#
+    ]]);
 }
 
 // A ternary whose arms are distinct constants keeps forking, so a value that is concrete on every
@@ -1147,9 +1111,8 @@ contract ConstantTernary is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "ConstantTernary"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_contract("ConstantTernary"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 4 tests for test/ConstantTernary.t.sol:ConstantTernary
 [PASS] checkConstantTernaryLength(bool) ([METRICS])
@@ -1157,7 +1120,8 @@ Ran 4 tests for test/ConstantTernary.t.sol:ConstantTernary
 [PASS] checkTernaryInLoop(uint256,uint8,uint8) ([METRICS])
 [PASS] checkZeroOneTernaryLength(uint256) ([METRICS])
 ...
-"#]]);
+"#
+    ]]);
 }
 
 // A ternary forks when the path constraints already decide what a fork would see. Arms that
@@ -1189,15 +1153,15 @@ contract ConstrainedTernary {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "ConstrainedTernary"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_contract("ConstrainedTernary"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 2 tests for test/ConstrainedTernary.t.sol:ConstrainedTernary
 [PASS] checkConstrainedTernaryIndex(bool,uint256,uint256) ([METRICS])
 [PASS] checkUnreachableArmDepth(uint256,uint256) ([METRICS])
 ...
-"#]]);
+"#
+    ]]);
 }
 
 // A merged ternary whose operands become fixed only after the merge, or under its own branch
@@ -1295,9 +1259,8 @@ contract PostMergeTernary is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "PostMergeTernary"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_contract("PostMergeTernary"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 9 tests for test/PostMergeTernary.t.sol:PostMergeTernary
 [PASS] checkPostMergeMockCallCallee(bool,address,address) ([METRICS])
@@ -1310,7 +1273,8 @@ Ran 9 tests for test/PostMergeTernary.t.sol:PostMergeTernary
 [PASS] checkPostMergeZeroConditionIndex(uint256,uint256) ([METRICS])
 [PASS] checkSingleConstantArmKeyBeforeBranch(uint256,address) ([METRICS])
 ...
-"#]]);
+"#
+    ]]);
 }
 
 // ---------------------------------------------------------------------------
