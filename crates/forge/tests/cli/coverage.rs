@@ -4347,6 +4347,54 @@ FNDA:1,AContract.fallback
     );
 }
 
+// Test that two comparisons of a constant in a function, which the optimizer can merge into one
+// jump target, are not selector checks, so the statement after them keeps its hits.
+#[forgetest]
+fn constant_comparisons_are_not_selector_checks(prj: _, cmd: _) {
+    prj.insert_ds_test();
+    prj.add_source(
+        "AContract.sol",
+        r#"
+contract AContract {
+    uint256 public t = 0x12345678;
+    function f() external {
+        while (true) {
+            if (0x12345678 == t) break;
+            if (0x12131415 == t) break;
+            revert();
+        }
+        t = t + 1;
+    }
+}
+    "#,
+    );
+
+    prj.add_source(
+        "AContractTest.sol",
+        r#"
+import "./test.sol";
+import "./AContract.sol";
+
+contract AContractTest is DSTest {
+    function test_f() public {
+        new AContract().f();
+    }
+}
+    "#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/AContract.sol
+...
+DA:12,1
+...
+"#]],
+    );
+}
+
 // Test that a nonpayable fallback is not covered by a rejected value-bearing call.
 #[forgetest]
 fn empty_nonpayable_fallback_rejects_value(prj: _, cmd: _) {
