@@ -1996,6 +1996,107 @@ mod tests {
         }
     }
 
+    /// Returns which of the named functions can run the function `target`, as
+    /// [`SourceAnalysis::function_reaches`] decides.
+    fn reaching(main: &str, target: &str, functions: &[&str]) -> Vec<(String, bool)> {
+        let session = solar::interface::Session::builder()
+            .with_buffer_emitter(solar::interface::ColorChoice::Never)
+            .build();
+        let mut compiler = solar::sema::Compiler::new(session);
+        let mut result = Vec::new();
+        compiler.enter_mut(|compiler| {
+            let mut parsing = compiler.parse();
+            parsing.add_file(
+                compiler
+                    .sess()
+                    .source_map()
+                    .new_source_file(PathBuf::from("Main.sol"), main.to_owned())
+                    .unwrap(),
+            );
+            parsing.parse();
+            assert_eq!(compiler.lower_asts().unwrap(), ControlFlow::Continue(()));
+            let gcx = compiler.gcx();
+            let main_id = gcx.get_hir_source(PathBuf::from("Main.sol")).unwrap().0;
+            let source_ids = Arc::new([(main_id, 0)].into_iter().collect());
+            let calls = Arc::new(unique_internal_calls(gcx));
+            let mut visitor = SourceVisitor::new(0, gcx, source_ids, calls);
+            let (_, source) = gcx.get_ast_source(PathBuf::from("Main.sol")).unwrap();
+            for item in source.ast.as_ref().unwrap().items.iter() {
+                match &item.kind {
+                    ItemKind::Contract(contract) => visitor.visit_contract(contract),
+                    ItemKind::Function(_) => {
+                        visitor.contract_name = Arc::default();
+                        let _ = ast::Visit::visit_item(&mut visitor, item);
+                    }
+                    _ => {}
+                }
+            }
+            visitor.resolve_function_calls(main_id);
+            let mut call_edges = HashMap::<_, Vec<_>>::default();
+            for (caller, reference) in visitor.call_edges {
+                call_edges.entry(caller).or_default().push(reference);
+            }
+            let analysis = SourceAnalysis {
+                map: vec![(0, visitor.items.len() as u32)],
+                all_items: visitor.items,
+                call_edges,
+                ..Default::default()
+            };
+            let loc = analysis
+                .all_items
+                .iter()
+                .find(|item| matches!(&item.kind, CoverageItemKind::Function { name } if &**name == target))
+                .unwrap()
+                .loc
+                .clone();
+            result.extend(
+                functions.iter().map(|name| (name.to_string(), analysis.function_reaches(name, &loc))),
+            );
+        });
+        result
+    }
+
+    #[test]
+    fn function_reach_follows_references() {
+        let main = "
+            struct S { uint256 n; }
+            function shared(S storage s) { s.n += 1; }
+            library L { function wrap(S storage s) internal { shared(s); } }
+            contract C {
+                using L for S;
+                S s;
+                uint256 public t;
+                function target() internal { t += 1; }
+                modifier m() { target(); _; }
+                function none() external { t += 2; }
+                function viaCall() external { target(); }
+                function viaPointer() external { function() internal p = target; p(); }
+                function viaModifier() external m {}
+                function viaLibrary() external { L.wrap(s); }
+                function viaBound() external { s.wrap(); }
+            }
+            abstract contract Base {
+                function hook() internal virtual;
+                function run() external { hook(); }
+            }
+            contract Impl is Base {
+                uint256 public u;
+                function hook() internal override { u += 1; }
+            }
+        ";
+        let functions =
+            ["none", "viaCall", "viaPointer", "viaModifier", "viaLibrary", "viaBound", "run"];
+        for (target, expected) in [
+            ("target", vec!["viaCall", "viaPointer", "viaModifier"]),
+            ("shared", vec!["viaLibrary", "viaBound"]),
+            ("hook", vec!["run"]),
+        ] {
+            for (name, reached) in reaching(main, target, &functions) {
+                assert_eq!(reached, expected.contains(&name.as_str()), "{name} reaches {target}");
+            }
+        }
+    }
+
     #[test]
     fn non_virtual_override_is_ineligible() {
         let main = "
