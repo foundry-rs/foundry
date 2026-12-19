@@ -3868,6 +3868,13 @@ contract PointerCallers {
     function g1() external { function() internal f = a; f(); }
     function g2() external { function() internal f = a; f(); }
 }
+contract ModifierCallers {
+    uint256 public t;
+    modifier bump() { a(); _; }
+    function a() internal { t = 42; }
+    function g1() external bump {}
+    function g2() external bump {}
+}
 "#,
     );
     prj.add_test(
@@ -3890,6 +3897,9 @@ contract SharedTest {
         PointerCallers pointers = new PointerCallers();
         pointers.g1();
         pointers.g2();
+        ModifierCallers modifiers = new ModifierCallers();
+        modifiers.g1();
+        modifiers.g2();
         for (uint256 i = 0; i < 3; i++) {
             looped.live();
             equal.live();
@@ -3933,6 +3943,10 @@ DA:52,2
 FN:52,PointerCallers.a
 FNDA:2,PointerCallers.a
 ...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
+...
 "#]],
     );
     // Via-IR and Solar anchor fewer of the live arms, but no arm that does not run may report
@@ -3962,6 +3976,10 @@ DA:42,2
 FN:42,Counters.inc
 FNDA:2,Counters.inc
 ...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
+...
 "#]],
     );
     prj.update_config(|config| config.via_ir = false);
@@ -3987,6 +4005,10 @@ FNDA:2,Counters.inc
 DA:52,2
 FN:52,PointerCallers.a
 FNDA:2,PointerCallers.a
+...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
 ...
 "#]],
     );
