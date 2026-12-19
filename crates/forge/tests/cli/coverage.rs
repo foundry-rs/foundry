@@ -3925,8 +3925,12 @@ DA:34,2
 FN:34,Callers.a
 FNDA:2,Callers.a
 ...
+DA:42,2
+FN:42,Counters.inc
 FNDA:2,Counters.inc
 ...
+DA:52,2
+FN:52,PointerCallers.a
 FNDA:2,PointerCallers.a
 ...
 "#]],
@@ -3954,6 +3958,8 @@ DA:34,2
 FN:34,Callers.a
 FNDA:2,Callers.a
 ...
+DA:42,2
+FN:42,Counters.inc
 FNDA:2,Counters.inc
 ...
 "#]],
@@ -3974,8 +3980,12 @@ DA:34,2
 FN:34,Callers.a
 FNDA:2,Callers.a
 ...
+DA:42,2
+FN:42,Counters.inc
 FNDA:2,Counters.inc
 ...
+DA:52,2
+FN:52,PointerCallers.a
 FNDA:2,PointerCallers.a
 ...
 "#]],
