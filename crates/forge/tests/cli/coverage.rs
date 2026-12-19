@@ -3842,6 +3842,32 @@ contract Merged {
     function g1() external { if (true) { a(); } }
     function g2() external { t += 1; }
 }
+// Two external functions that both call `a` run its body, which the optimizer can merge into one
+// block that both selectors enter.
+contract Callers {
+    uint256 public t;
+    function a() internal { t = t + 1; }
+    function g1() external { a(); }
+    function g2() external { a(); }
+}
+// A function that is only referenced, through a library call, a bound call or a function pointer,
+// still runs for every function that references it.
+struct Counter { uint256 n; }
+library Counters {
+    function inc(Counter storage c) internal { c.n += 1; }
+}
+contract LibraryCallers {
+    using Counters for Counter;
+    Counter c;
+    function g1() external { Counters.inc(c); }
+    function g2() external { c.inc(); }
+}
+contract PointerCallers {
+    uint256 public t;
+    function a() internal { t = t + 1; }
+    function g1() external { function() internal f = a; f(); }
+    function g2() external { function() internal f = a; f(); }
+}
 "#,
     );
     prj.add_test(
@@ -3855,6 +3881,15 @@ contract SharedTest {
         Equal equal = new Equal();
         Dead dead = new Dead();
         Merged merged = new Merged();
+        Callers callers = new Callers();
+        callers.g1();
+        callers.g2();
+        LibraryCallers libs = new LibraryCallers();
+        libs.g1();
+        libs.g2();
+        PointerCallers pointers = new PointerCallers();
+        pointers.g1();
+        pointers.g2();
         for (uint256 i = 0; i < 3; i++) {
             looped.live();
             equal.live();
@@ -3880,12 +3915,23 @@ BRDA:13,1,0,3
 ...
 BRDA:20,2,0,-
 ...
+FNDA:0,Merged.a
+...
 BRDA:27,3,0,-
+...
+FNDA:5,Merged.g2
+...
+FNDA:2,Callers.a
+...
+FNDA:2,Counters.inc
+...
+FNDA:2,PointerCallers.a
 ...
 "#]],
     );
     // Via-IR and Solar anchor fewer of the live arms, but no arm that does not run may report
-    // hits, also when the optimizer merges its function's code with another function's.
+    // hits, also when the optimizer merges its function's code with another function's, and
+    // neither may the function: merged code counts for no function, so `g2` reports no calls.
     prj.update_config(|config| config.via_ir = true);
     assert_lcov(
         cmd.forge_fuse().args(optimized),
@@ -3893,7 +3939,15 @@ BRDA:27,3,0,-
 ...
 BRDA:20,2,0,-
 ...
+FNDA:0,Merged.a
+...
 BRDA:27,3,0,-
+...
+FNDA:0,Merged.g2
+...
+FNDA:2,Callers.a
+...
+FNDA:2,Counters.inc
 ...
 "#]],
     );
@@ -3905,7 +3959,15 @@ BRDA:27,3,0,-
 ...
 BRDA:20,2,0,-
 ...
+FNDA:0,Merged.a
+...
 BRDA:27,3,0,-
+...
+FNDA:2,Callers.a
+...
+FNDA:2,Counters.inc
+...
+FNDA:2,PointerCallers.a
 ...
 "#]],
     );
@@ -4284,6 +4346,51 @@ BRF:0
 BRH:0
 end_of_record
 
+"#]],
+    );
+}
+
+// Test that a fallback that the dispatcher also jumps to for the `receive` check is not merged
+// code, so it keeps its call count.
+#[forgetest]
+fn fallback_with_receive_counts_calls(prj: _, cmd: _) {
+    prj.insert_ds_test();
+    prj.add_source(
+        "AContract.sol",
+        r#"
+contract AContract {
+    uint256 public u;
+    fallback() external payable { u += 7; }
+    receive() external payable { u += 11; }
+}
+    "#,
+    );
+
+    prj.add_source(
+        "AContractTest.sol",
+        r#"
+import "./test.sol";
+import "./AContract.sol";
+
+contract AContractTest is DSTest {
+    function test_fallback() public {
+        AContract a = new AContract();
+        (bool success,) = address(a).call(hex"deadbeef");
+        require(success);
+    }
+}
+    "#,
+    );
+
+    assert_lcov(
+        cmd.arg("coverage"),
+        str![[r#"
+TN:
+SF:src/AContract.sol
+...
+FN:6,AContract.fallback
+FNDA:1,AContract.fallback
+...
 "#]],
     );
 }

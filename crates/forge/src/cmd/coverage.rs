@@ -581,7 +581,7 @@ impl CoverageArgs {
                 report.add_execution_anchors(
                     artifact.contract_id.clone(),
                     execution_anchors,
-                    artifact.function_selectors.iter().copied(),
+                    artifact.function_selectors.iter().map(|(selector, _)| *selector),
                     artifact.has_receive,
                     artifact.fallback_payable,
                 );
@@ -795,7 +795,7 @@ pub struct ArtifactData {
     pub contract_id: ContractId,
     pub creation: BytecodeData,
     pub deployed: BytecodeData,
-    pub function_selectors: Vec<[u8; 4]>,
+    pub function_selectors: Vec<([u8; 4], Arc<str>)>,
     pub has_receive: bool,
     pub fallback_payable: bool,
 }
@@ -810,7 +810,11 @@ impl ArtifactData {
         let abi = artifact.get_abi();
         let function_selectors = abi
             .as_ref()
-            .map(|abi| abi.functions().map(|function| function.selector().into()).collect())
+            .map(|abi| {
+                abi.functions()
+                    .map(|function| (function.selector().into(), Arc::from(function.name.as_str())))
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         let has_receive = abi.as_ref().is_some_and(|abi| abi.receive.is_some());
         let fallback_payable = abi
@@ -829,12 +833,14 @@ impl ArtifactData {
                 artifact
                     .get_bytecode()
                     .and_then(|bytecode| dummy_link_bytecode(bytecode.into_owned()))?,
+                function_selectors.clone(),
             ),
             deployed: BytecodeData::new(
                 to_original_source_map(artifact.get_source_map_deployed()?.ok()?, source_edits),
                 artifact
                     .get_deployed_bytecode()
                     .and_then(|bytecode| dummy_link_deployed_bytecode(bytecode.into_owned()))?,
+                function_selectors.clone(),
             ),
             function_selectors,
             has_receive,
@@ -910,16 +916,28 @@ pub struct BytecodeData {
     /// Since our line coverage inspector collects hit data using program counters, the anchors
     /// also need to be based on program counters.
     ic_pc_map: IcPcMap,
+    /// The selectors and names of the contract's external functions.
+    function_selectors: Vec<([u8; 4], Arc<str>)>,
 }
 
 impl BytecodeData {
-    fn new(source_map: SourceMap, bytecode: Bytes) -> Self {
+    fn new(
+        source_map: SourceMap,
+        bytecode: Bytes,
+        function_selectors: Vec<([u8; 4], Arc<str>)>,
+    ) -> Self {
         let ic_pc_map = IcPcMap::new(&bytecode);
-        Self { source_map, bytecode, ic_pc_map }
+        Self { source_map, bytecode, ic_pc_map, function_selectors }
     }
 
     pub fn find_anchors(&self, source_analysis: &SourceAnalysis) -> ItemAnchors {
-        find_anchors(&self.bytecode, &self.source_map, &self.ic_pc_map, source_analysis)
+        find_anchors(
+            &self.bytecode,
+            &self.source_map,
+            &self.ic_pc_map,
+            source_analysis,
+            &self.function_selectors,
+        )
     }
 }
 

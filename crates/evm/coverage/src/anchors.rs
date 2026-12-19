@@ -9,7 +9,7 @@ use evm2::interpreter::op as opcode;
 use eyre::ensure;
 use foundry_compilers::artifacts::sourcemap::{Jump, SourceElement, SourceMap};
 use foundry_evm_core::{bytecode::InstIter, ic::IcPcMap};
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 impl ItemAnchor {
     fn from_instruction(
@@ -57,9 +57,16 @@ pub fn find_anchors(
     source_map: &SourceMap,
     ic_pc_map: &IcPcMap,
     analysis: &SourceAnalysis,
+    function_selectors: &[([u8; 4], Arc<str>)],
 ) -> ItemAnchors {
     let mut anchors = ItemAnchors::default();
     let index = AnchorIndex::new(bytecode, source_map, ic_pc_map);
+    // Whether the external function with the selector can run the function that holds `loc`.
+    let reaches = |selector: [u8; 4], loc: &SourceLocation| {
+        function_selectors
+            .iter()
+            .any(|(known, name)| *known == selector && analysis.function_reaches(name, loc))
+    };
     // Path 0 is the fallthrough and path 1 the jump target, unless `swapped`. The jump target
     // counts the jump's executions minus its fallthrough's.
     let select_branch = |(fallthrough, taken): (ItemAnchor, ItemAnchor), path_id, swapped| {
@@ -160,9 +167,9 @@ pub fn find_anchors(
                         (anchor, jump, entries)
                     })
                 }
-                CoverageItemKind::Function { .. } => {
-                    index.function(item_id, anchor_loc).map(|anchor| (anchor, None, vec![]))
-                }
+                CoverageItemKind::Function { .. } => index
+                    .function(item_id, anchor_loc, &reaches)
+                    .map(|anchor| (anchor, None, vec![])),
                 _ => index.simple(item_id, anchor_loc).map(|anchor| (anchor, None, vec![])),
             }
             .or_else(|error| recover().ok_or(error))
@@ -563,7 +570,12 @@ impl<'a> AnchorIndex<'a> {
     /// to [`Self::simple`] when there is none, as for inlined constructors and fallbacks, and for
     /// functions that only their own modifier wrapper jumps to, such as with solc via-IR and the
     /// optimizer.
-    fn function(&self, item_id: u32, loc: &SourceLocation) -> eyre::Result<ItemAnchor> {
+    fn function(
+        &self,
+        item_id: u32,
+        loc: &SourceLocation,
+        reaches: &dyn Fn([u8; 4], &SourceLocation) -> bool,
+    ) -> eyre::Result<ItemAnchor> {
         let source = loc.source_id as i32;
         let start = self
             .entries
@@ -588,8 +600,117 @@ impl<'a> AnchorIndex<'a> {
         });
         match entry {
             Some(_) => ItemAnchor::from_instruction(entry, self.ic_pc_map, item_id, loc),
-            None => self.simple(item_id, loc),
+            None => self.simple_unshared(item_id, loc, reaches),
         }
+    }
+
+    /// Like [`Self::simple`], but fails for code that external functions run without reaching
+    /// the function of `loc`.
+    ///
+    /// The optimizer merges identical code of different functions, such as the body of an
+    /// internal function with the body of an external one that does not call it. The merged code
+    /// maps to one of them and runs for all, so its hits are no function's own count. They count
+    /// when every selector that enters the code is one of a function that `reaches` the function
+    /// of `loc`, as when several external functions call the same internal one.
+    fn simple_unshared(
+        &self,
+        item_id: u32,
+        loc: &SourceLocation,
+        reaches: &dyn Fn([u8; 4], &SourceLocation) -> bool,
+    ) -> eyre::Result<ItemAnchor> {
+        let anchor = self.simple(item_id, loc)?;
+        if let Ok(ic) = self.pcs.binary_search(&anchor.instruction)
+            && let Ok(pc) = self.block_start(ic)
+        {
+            let selectors = self.entering_selectors(pc, loc);
+            ensure!(
+                selectors.len() <= 1 || selectors.iter().all(|&selector| reaches(selector, loc)),
+                "the code of {loc} is shared by external functions that do not call its function"
+            );
+        }
+        Ok(anchor)
+    }
+
+    /// Returns the selectors whose dispatcher checks jump to the `JUMPDEST` at `pc`.
+    fn entering_selectors(&self, pc: u32, loc: &SourceLocation) -> Vec<[u8; 4]> {
+        let start = self.address_pushes.partition_point(|&(target, _)| target < pc);
+        let mut selectors = self.address_pushes[start..]
+            .iter()
+            .take_while(|&&(target, _)| target == pc)
+            .filter(|&&(_, push)| self.is_selector_push(push, loc))
+            .filter_map(|&(_, push)| {
+                let selector_pc = *self.pcs.get(push - 2)? as usize;
+                self.bytecode.get(selector_pc + 1..selector_pc + 5)?.try_into().ok()
+            })
+            .collect::<Vec<_>>();
+        selectors.sort_unstable();
+        selectors.dedup();
+        selectors
+    }
+
+    /// Returns whether the instruction `push` pushes the target of a dispatcher's selector check,
+    /// as in `PUSH4 <selector> EQ PUSH2 <target> JUMPI`, which the compiler maps to no source or
+    /// to the whole contract. The jumps of a fallback and of other code that no selector selects
+    /// are not selector checks, and neither are comparisons with a constant inside a function.
+    fn is_selector_push(&self, push: usize, loc: &SourceLocation) -> bool {
+        let opcode_at =
+            |ic: usize| self.pcs.get(ic).and_then(|&pc| self.bytecode.get(pc as usize)).copied();
+        push >= 2
+            && opcode_at(push - 1) == Some(opcode::EQ)
+            && opcode_at(push - 2) == Some(opcode::PUSH4)
+            && self.source_map.get(push).is_some_and(|element| {
+                element.index().is_none()
+                    || (element.index() == Some(loc.source_id as u32)
+                        && element.offset() <= loc.bytes.start
+                        && element.offset() + element.length() >= loc.bytes.end)
+            })
+    }
+
+    /// Returns whether at most one of the jumps to the `JUMPDEST` at `pc` is one that `enters`
+    /// accepts. The dispatcher's jumps are mapped to no source or to the whole contract, so one of
+    /// them cannot tell a function's code from the code of another function that the optimizer
+    /// merged with it, which the jump of every selector enters.
+    fn entered_once(&self, pc: u32, enters: &dyn Fn(usize) -> bool) -> bool {
+        let start = self.address_pushes.partition_point(|&(target, _)| target < pc);
+        self.address_pushes[start..]
+            .iter()
+            .take_while(|&&(target, _)| target == pc)
+            .filter(|&&(_, push)| enters(push))
+            .count()
+            <= 1
+    }
+
+    /// Returns whether the block that holds the instruction `ic` is entered once, as
+    /// [`Self::entered_once`].
+    fn block_entered_once(&self, ic: usize, enters: &dyn Fn(usize) -> bool) -> bool {
+        match self.block_start(ic) {
+            Ok(pc) => self.entered_once(pc, enters),
+            Err(entered_once) => entered_once,
+        }
+    }
+
+    /// Returns the program counter of the `JUMPDEST` that starts the block of the instruction
+    /// `ic`, since an instruction that does not start a block sits in the straight line from it.
+    /// Otherwise returns whether the block is entered once, which no known jump contradicts when
+    /// the straight line ends in a halt or jump before `ic`.
+    fn block_start(&self, ic: usize) -> Result<u32, bool> {
+        for before in (0..=ic).rev() {
+            let Some(&pc) = self.pcs.get(before) else { return Err(false) };
+            match self.bytecode.get(pc as usize) {
+                Some(&opcode::JUMPDEST) => return Ok(pc),
+                Some(
+                    &(opcode::JUMP
+                    | opcode::STOP
+                    | opcode::RETURN
+                    | opcode::REVERT
+                    | opcode::INVALID
+                    | opcode::SELFDESTRUCT),
+                ) if before < ic => return Err(true),
+                Some(_) => {}
+                None => return Err(false),
+            }
+        }
+        Err(true)
     }
 
     /// Returns whether execution can fall through from `from` into the `JUMPDEST` `to`.
@@ -897,19 +1018,6 @@ impl<'a> AnchorIndex<'a> {
                         && element.offset() + element.length() >= arm.bytes.end)
             })
         };
-        // The dispatcher's jumps are mapped to no source or to the whole contract, so one of them
-        // cannot tell the arm's run from the run of another function that the optimizer merged
-        // with it, which every selector's jump enters. A run is the arm's only when one jump
-        // enters it.
-        let entered_once = |pc: u32| {
-            let start = self.address_pushes.partition_point(|&(target, _)| target < pc);
-            self.address_pushes[start..]
-                .iter()
-                .take_while(|&&(target, _)| target == pc)
-                .filter(|&&(_, push)| enters(push))
-                .count()
-                <= 1
-        };
         let mut ic = first;
         loop {
             let pc = *self.pcs.get(ic)?;
@@ -919,7 +1027,7 @@ impl<'a> AnchorIndex<'a> {
                     .iter()
                     .take_while(|&&(target, _)| target == pc)
                     .any(|&(_, push)| push >= ic || !enters(push))
-                    || !entered_once(pc)
+                    || !self.entered_once(pc, &enters)
                 {
                     return None;
                 }
@@ -936,25 +1044,8 @@ impl<'a> AnchorIndex<'a> {
                 _ => break,
             }
         }
-        // A run that does not start a block sits in the straight line from the block's `JUMPDEST`,
-        // which the jumps of other functions can enter too.
-        for ic in (0..=first).rev() {
-            let pc = *self.pcs.get(ic)?;
-            match *self.bytecode.get(pc as usize)? {
-                opcode::JUMPDEST if !entered_once(pc) => return None,
-                opcode::JUMPDEST => break,
-                opcode::JUMP
-                | opcode::STOP
-                | opcode::RETURN
-                | opcode::REVERT
-                | opcode::INVALID
-                | opcode::SELFDESTRUCT
-                    if ic < first =>
-                {
-                    break;
-                }
-                _ => {}
-            }
+        if !self.block_entered_once(first, &enters) {
+            return None;
         }
         let anchor =
             ItemAnchor::from_instruction(Some(first), self.ic_pc_map, item_id, arm).ok()?;
@@ -1392,7 +1483,7 @@ mod tests {
         let analysis = SourceAnalysis::for_test(items, kinds);
         let source_map = sourcemap::parse(source_map).unwrap();
         let ic_pc_map = IcPcMap::new(bytecode);
-        find_anchors(bytecode, &source_map, &ic_pc_map, &analysis)
+        find_anchors(bytecode, &source_map, &ic_pc_map, &analysis, &[])
     }
 
     fn require_anchors(
@@ -1805,7 +1896,7 @@ mod tests {
         let analysis = SourceAnalysis::for_test(items, vec![(0, BranchKind::Ternary(arms))]);
         let source_map = sourcemap::parse(source_map).unwrap();
         let ic_pc_map = IcPcMap::new(bytecode);
-        let anchors = find_anchors(bytecode, &source_map, &ic_pc_map, &analysis);
+        let anchors = find_anchors(bytecode, &source_map, &ic_pc_map, &analysis, &[]);
         (0..anchors.anchors.len())
             .map(|i| (anchors.anchors[i].instruction, anchors.jumps.get(&i).copied()))
             .collect()
@@ -2526,7 +2617,11 @@ mod tests {
             let source_map = sourcemap::parse(source_map).unwrap();
             let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
             assert_eq!(index.simple(0, &loc).unwrap().instruction, 0);
-            assert_eq!(index.function(0, &loc).unwrap().instruction, expected, "{source_map:?}");
+            assert_eq!(
+                index.function(0, &loc, &|_, _| false).unwrap().instruction,
+                expected,
+                "{source_map:?}"
+            );
         }
 
         // A lower exact-span `JUMPDEST` that nothing jumps to, such as a via-IR return point, and
@@ -2762,7 +2857,7 @@ mod tests {
             let source_map = sourcemap::parse(source_map).unwrap();
             let ic_pc_map = IcPcMap::new(&bytecode);
             let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
-            assert_eq!(index.function(0, &loc).unwrap().instruction, expected);
+            assert_eq!(index.function(0, &loc, &|_, _| false).unwrap().instruction, expected);
         }
 
         // An exact-span instruction that nothing jumps to is not an entry, as in an inlined
@@ -2771,7 +2866,7 @@ mod tests {
         let source_map = sourcemap::parse("15:5:0;;10:20:0;;").unwrap();
         let ic_pc_map = IcPcMap::new(&bytecode);
         let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
-        assert_eq!(index.function(0, &loc).unwrap().instruction, 0);
+        assert_eq!(index.function(0, &loc, &|_, _| false).unwrap().instruction, 0);
     }
 
     /// Returns the `(instruction, jump)` of the anchors for the paths of an `if` spanning bytes
@@ -2834,7 +2929,7 @@ mod tests {
         }
         let source_map = sourcemap::parse(source_map).unwrap();
         let ic_pc_map = IcPcMap::new(bytecode);
-        find_anchors(bytecode, &source_map, &ic_pc_map, &analysis)
+        find_anchors(bytecode, &source_map, &ic_pc_map, &analysis, &[])
     }
 
     #[test]
