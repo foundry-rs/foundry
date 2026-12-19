@@ -63,9 +63,11 @@ struct SourceVisitor<'gcx> {
     value_refs: HashMap<(usize, u32, u32), u32>,
     /// The spans of the callees that are bare names of calls, which `callee_calls` counts.
     callee_idents: FxHashSet<Span>,
-    /// The calls by name, as the [`callee_key`] of the calling function and of the function it
-    /// calls.
-    call_edges: Vec<(FunctionKey, FunctionKey)>,
+    /// What each function can run through references, by the [`callee_key`] of the function
+    /// that holds them, or `None` for references outside of any function.
+    call_edges: Vec<(Option<FunctionKey>, Reference)>,
+    /// The function that the HIR walk is in, when it has a body.
+    hir_function: Option<FunctionKey>,
     /// Direct revert guards, resolved against HIR after collecting their source items.
     revert_guards: Vec<PendingRevertGuard>,
     current_function: Option<SourceLocation>,
@@ -209,6 +211,15 @@ fn resolve_empty_special_functions(
 /// A function's source ID and byte range.
 type FunctionKey = (usize, u32, u32);
 
+/// What a function can run by referencing it.
+#[derive(Clone, Debug)]
+enum Reference {
+    /// A function that type checking resolved.
+    Function(FunctionKey),
+    /// Every function with the name, as an override or an unresolved member can run.
+    Name(Arc<str>),
+}
+
 const fn callee_key(loc: &SourceLocation) -> FunctionKey {
     (loc.source_id, loc.bytes.start, loc.bytes.end)
 }
@@ -237,6 +248,7 @@ impl<'gcx> SourceVisitor<'gcx> {
             value_refs: Default::default(),
             callee_idents: Default::default(),
             call_edges: Default::default(),
+            hir_function: None,
             revert_guards: Default::default(),
             current_function: None,
             items: Default::default(),
@@ -336,6 +348,7 @@ impl<'gcx> SourceVisitor<'gcx> {
             .collect::<Vec<_>>();
         for key in operator_functions {
             *self.value_refs.entry(key).or_default() += 1;
+            self.call_edges.push((None, Reference::Function(key)));
         }
         self.callees.sort_unstable_by_key(|(range, _)| range.start);
         let callees = std::mem::take(&mut self.callees);
@@ -482,13 +495,7 @@ impl<'gcx> SourceVisitor<'gcx> {
     /// Records the functions that a call by name can run, from the functions its callee names
     /// resolve to. An overloaded name resolves to every overload. A call of a contract that is
     /// dropped from the report, as a test's, only counts as a call to those functions.
-    fn push_callees(
-        &mut self,
-        call: &hir::Expr<'_>,
-        callee: &hir::Expr<'_>,
-        record: bool,
-        caller: Option<&SourceLocation>,
-    ) {
+    fn push_callees(&mut self, call: &hir::Expr<'_>, callee: &hir::Expr<'_>, record: bool) {
         let hir::ExprKind::Ident(res) = &callee.peel_parens().kind else { return };
         let functions = res
             .iter()
@@ -504,6 +511,9 @@ impl<'gcx> SourceVisitor<'gcx> {
             && let Some(name) = &function.name
         {
             *self.member_calls.entry(Arc::from(name.as_str())).or_default() += 1;
+        }
+        for function in &functions {
+            self.push_reference(function);
         }
         let callees = functions
             .into_iter()
@@ -527,14 +537,26 @@ impl<'gcx> SourceVisitor<'gcx> {
             .collect::<Vec<_>>();
         for (callee, calls, name) in &callees {
             self.callee_calls.entry(callee_key(callee)).or_insert((0, Arc::from(*name))).0 += calls;
-            if let Some(caller) = caller {
-                self.call_edges.push((callee_key(caller), callee_key(callee)));
-            }
         }
         let callees = callees.into_iter().map(|(callee, ..)| callee).collect::<Vec<_>>();
         if record && !callees.is_empty() {
             let bytes = self.gcx.sess.source_map().span_to_source(call.span).unwrap().data;
             self.callees.push((bytes.start as u32..bytes.end as u32, callees));
+        }
+    }
+
+    /// Records that the function in the walk references `function`, as a call, a value or a
+    /// modifier. A virtual function, and one without a body, can run as an override, so its name
+    /// stands for every function with that name.
+    fn push_reference(&mut self, function: &hir::Function<'_>) {
+        let caller = self.hir_function;
+        if let Some(key) = self.function_key(function) {
+            self.call_edges.push((caller, Reference::Function(key)));
+        }
+        if (function.virtual_ || function.body.is_none())
+            && let Some(name) = &function.name
+        {
+            self.call_edges.push((caller, Reference::Name(Arc::from(name.as_str()))));
         }
     }
 
@@ -734,7 +756,11 @@ impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
                     expr.span,
                     PendingFunctionCall {
                         contract: self.contract_name.clone(),
-                        caller: self.current_function.clone(),
+                        caller: self
+                            .unique_calls
+                            .contains_key(&expr.span)
+                            .then(|| self.current_function.clone())
+                            .flatten(),
                     },
                 ));
 
@@ -863,6 +889,19 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
         &self.gcx.hir
     }
 
+    fn visit_function(&mut self, func: &'gcx hir::Function<'gcx>) -> ControlFlow<Self::BreakValue> {
+        let key = self.function_key(func);
+        let previous = std::mem::replace(&mut self.hir_function, key);
+        for modifier in func.modifiers {
+            if let hir::ItemId::Function(id) = modifier.id {
+                self.push_reference(self.gcx.hir.function(id));
+            }
+        }
+        let result = self.walk_function(func);
+        self.hir_function = previous;
+        result
+    }
+
     fn visit_expr(&mut self, expr: &'gcx hir::Expr<'gcx>) -> ControlFlow<Self::BreakValue> {
         match &expr.kind {
             hir::ExprKind::Member(base, member) => {
@@ -875,22 +914,28 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
                 match self.gcx.resolved_expr(expr) {
                     // Type checking selected the function that the access names.
                     Some(hir::Res::Item(hir::ItemId::Function(id))) if !is_super => {
-                        if let Some(key) = self.function_key(self.gcx.hir.function(id)) {
+                        let function = self.gcx.hir.function(id);
+                        if let Some(key) = self.function_key(function) {
                             *self.value_refs.entry(key).or_default() += 1;
                         }
+                        self.push_reference(function);
                     }
                     Some(_) if !is_super => {}
                     _ => {
                         *self.member_calls.entry(Arc::from(member.as_str())).or_default() += 1;
+                        let name = Arc::from(member.as_str());
+                        self.call_edges.push((self.hir_function, Reference::Name(name)));
                     }
                 }
             }
             hir::ExprKind::Ident(res) if !self.callee_idents.contains(&expr.span) => {
                 for res in *res {
-                    if let hir::Res::Item(hir::ItemId::Function(id)) = res
-                        && let Some(key) = self.function_key(self.gcx.hir.function(*id))
-                    {
-                        *self.value_refs.entry(key).or_default() += 1;
+                    if let hir::Res::Item(hir::ItemId::Function(id)) = res {
+                        let function = self.gcx.hir.function(*id);
+                        if let Some(key) = self.function_key(function) {
+                            *self.value_refs.entry(key).or_default() += 1;
+                        }
+                        self.push_reference(function);
                     }
                 }
             }
@@ -929,7 +974,6 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
         {
             let scope = self.function_call_scopes.get(&expr.span).cloned();
             let record = scope.is_some();
-            let caller = scope.as_ref().and_then(|scope| scope.caller.clone());
             if let Some(scope) = scope {
                 // Attribute the call with the scope captured where it was collected, not the
                 // visitor's final scope (which leaks across free functions and contracts).
@@ -948,7 +992,7 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
             if matches!(lhs.peel_parens().kind, hir::ExprKind::Ident(_)) {
                 self.callee_idents.insert(lhs.peel_parens().span);
             }
-            self.push_callees(expr, lhs, record, caller.as_ref());
+            self.push_callees(expr, lhs, record);
         }
         self.walk_expr(expr)
     }
@@ -1283,8 +1327,9 @@ pub struct SourceAnalysis {
     member_calls: HashMap<Arc<str>, u32>,
     /// How many references to each function are not the callee of a call, by [`callee_key`].
     value_refs: HashMap<(usize, u32, u32), u32>,
-    /// The functions that each function calls by name, by [`callee_key`].
-    call_edges: HashMap<FunctionKey, Vec<FunctionKey>>,
+    /// What each function can run through references, by [`callee_key`], or `None` for what
+    /// references outside of any function and operator bindings run.
+    call_edges: HashMap<Option<FunctionKey>, Vec<Reference>>,
     /// Source ID to `(offset, len)` into `all_items`.
     map: Vec<(u32, u32)>,
     /// Empty receive and fallback items keyed by coverage item ID.
@@ -1516,9 +1561,9 @@ impl SourceAnalysis {
         })
     }
 
-    /// Returns whether a function named `name` can run the function that holds `loc`, directly or
-    /// through calls by name. An overloaded name stands for every overload, and a call that is
-    /// not by name, such as a library's or a function pointer's, is not followed.
+    /// Returns whether a function named `name` can run the function that holds `loc`, through
+    /// calls, references to its value, and the modifiers that functions apply. An overloaded or
+    /// virtual name stands for every function with that name.
     pub(crate) fn function_reaches(&self, name: &str, loc: &SourceLocation) -> bool {
         let functions = |source: usize| {
             self.items_for_source(source as u32)
@@ -1535,23 +1580,35 @@ impl SourceAnalysis {
         else {
             return false;
         };
-        let mut pending = (0..self.map.len())
-            .flat_map(functions)
-            .filter(|item| {
-                matches!(&item.kind, CoverageItemKind::Function { name: function }
-                    if function.split('.').next() == Some(name))
-            })
-            .map(|item| callee_key(&item.loc))
-            .collect::<Vec<_>>();
+        let mut named = HashMap::<&str, Vec<FunctionKey>>::default();
+        for item in (0..self.map.len()).flat_map(functions) {
+            if let CoverageItemKind::Function { name } = &item.kind {
+                let name = name.split('.').next().unwrap_or_default();
+                named.entry(name).or_default().push(callee_key(&item.loc));
+            }
+        }
+        let expand = |references: &[Reference], pending: &mut Vec<FunctionKey>| {
+            for reference in references {
+                match reference {
+                    Reference::Function(function) => pending.push(*function),
+                    Reference::Name(name) => {
+                        pending.extend(named.get(&**name).into_iter().flatten().copied());
+                    }
+                }
+            }
+        };
+        let mut pending = named.get(name).cloned().unwrap_or_default();
+        expand(self.call_edges.get(&None).map_or(&[], Vec::as_slice), &mut pending);
         let mut seen = FxHashSet::default();
         while let Some(function) = pending.pop() {
             if function == target {
                 return true;
             }
-            if seen.insert(function)
-                && let Some(callees) = self.call_edges.get(&function)
-            {
-                pending.extend(callees);
+            if seen.insert(function) {
+                expand(
+                    self.call_edges.get(&Some(function)).map_or(&[], Vec::as_slice),
+                    &mut pending,
+                );
             }
         }
         false

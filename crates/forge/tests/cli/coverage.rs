@@ -3850,6 +3850,24 @@ contract Callers {
     function g1() external { a(); }
     function g2() external { a(); }
 }
+// A function that is only referenced, through a library call, a bound call or a function pointer,
+// still runs for every function that references it.
+struct Counter { uint256 n; }
+library Counters {
+    function inc(Counter storage c) internal { c.n += 1; }
+}
+contract LibraryCallers {
+    using Counters for Counter;
+    Counter c;
+    function g1() external { Counters.inc(c); }
+    function g2() external { c.inc(); }
+}
+contract PointerCallers {
+    uint256 public t;
+    function a() internal { t = t + 1; }
+    function g1() external { function() internal f = a; f(); }
+    function g2() external { function() internal f = a; f(); }
+}
 "#,
     );
     prj.add_test(
@@ -3866,6 +3884,12 @@ contract SharedTest {
         Callers callers = new Callers();
         callers.g1();
         callers.g2();
+        LibraryCallers libs = new LibraryCallers();
+        libs.g1();
+        libs.g2();
+        PointerCallers pointers = new PointerCallers();
+        pointers.g1();
+        pointers.g2();
         for (uint256 i = 0; i < 3; i++) {
             looped.live();
             equal.live();
@@ -3899,6 +3923,10 @@ FNDA:5,Merged.g2
 ...
 FNDA:2,Callers.a
 ...
+FNDA:2,Counters.inc
+...
+FNDA:2,PointerCallers.a
+...
 "#]],
     );
     // Via-IR and Solar anchor fewer of the live arms, but no arm that does not run may report
@@ -3919,6 +3947,8 @@ FNDA:0,Merged.g2
 ...
 FNDA:2,Callers.a
 ...
+FNDA:2,Counters.inc
+...
 "#]],
     );
     prj.update_config(|config| config.via_ir = false);
@@ -3934,6 +3964,10 @@ FNDA:0,Merged.a
 BRDA:27,3,0,-
 ...
 FNDA:2,Callers.a
+...
+FNDA:2,Counters.inc
+...
+FNDA:2,PointerCallers.a
 ...
 "#]],
     );
