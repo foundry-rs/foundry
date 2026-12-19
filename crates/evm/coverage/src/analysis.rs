@@ -63,6 +63,9 @@ struct SourceVisitor<'gcx> {
     value_refs: HashMap<(usize, u32, u32), u32>,
     /// The spans of the callees that are bare names of calls, which `callee_calls` counts.
     callee_idents: FxHashSet<Span>,
+    /// The calls by name, as the [`callee_key`] of the calling function and of the function it
+    /// calls.
+    call_edges: Vec<(FunctionKey, FunctionKey)>,
     /// Direct revert guards, resolved against HIR after collecting their source items.
     revert_guards: Vec<PendingRevertGuard>,
     current_function: Option<SourceLocation>,
@@ -203,7 +206,10 @@ fn resolve_empty_special_functions(
     resolved
 }
 
-const fn callee_key(loc: &SourceLocation) -> (usize, u32, u32) {
+/// A function's source ID and byte range.
+type FunctionKey = (usize, u32, u32);
+
+const fn callee_key(loc: &SourceLocation) -> FunctionKey {
     (loc.source_id, loc.bytes.start, loc.bytes.end)
 }
 
@@ -230,6 +236,7 @@ impl<'gcx> SourceVisitor<'gcx> {
             member_calls: Default::default(),
             value_refs: Default::default(),
             callee_idents: Default::default(),
+            call_edges: Default::default(),
             revert_guards: Default::default(),
             current_function: None,
             items: Default::default(),
@@ -475,7 +482,13 @@ impl<'gcx> SourceVisitor<'gcx> {
     /// Records the functions that a call by name can run, from the functions its callee names
     /// resolve to. An overloaded name resolves to every overload. A call of a contract that is
     /// dropped from the report, as a test's, only counts as a call to those functions.
-    fn push_callees(&mut self, call: &hir::Expr<'_>, callee: &hir::Expr<'_>, record: bool) {
+    fn push_callees(
+        &mut self,
+        call: &hir::Expr<'_>,
+        callee: &hir::Expr<'_>,
+        record: bool,
+        caller: Option<&SourceLocation>,
+    ) {
         let hir::ExprKind::Ident(res) = &callee.peel_parens().kind else { return };
         let functions = res
             .iter()
@@ -514,6 +527,9 @@ impl<'gcx> SourceVisitor<'gcx> {
             .collect::<Vec<_>>();
         for (callee, calls, name) in &callees {
             self.callee_calls.entry(callee_key(callee)).or_insert((0, Arc::from(*name))).0 += calls;
+            if let Some(caller) = caller {
+                self.call_edges.push((callee_key(caller), callee_key(callee)));
+            }
         }
         let callees = callees.into_iter().map(|(callee, ..)| callee).collect::<Vec<_>>();
         if record && !callees.is_empty() {
@@ -718,11 +734,7 @@ impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
                     expr.span,
                     PendingFunctionCall {
                         contract: self.contract_name.clone(),
-                        caller: self
-                            .unique_calls
-                            .contains_key(&expr.span)
-                            .then(|| self.current_function.clone())
-                            .flatten(),
+                        caller: self.current_function.clone(),
                     },
                 ));
 
@@ -917,6 +929,7 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
         {
             let scope = self.function_call_scopes.get(&expr.span).cloned();
             let record = scope.is_some();
+            let caller = scope.as_ref().and_then(|scope| scope.caller.clone());
             if let Some(scope) = scope {
                 // Attribute the call with the scope captured where it was collected, not the
                 // visitor's final scope (which leaks across free functions and contracts).
@@ -935,7 +948,7 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
             if matches!(lhs.peel_parens().kind, hir::ExprKind::Ident(_)) {
                 self.callee_idents.insert(lhs.peel_parens().span);
             }
-            self.push_callees(expr, lhs, record);
+            self.push_callees(expr, lhs, record, caller.as_ref());
         }
         self.walk_expr(expr)
     }
@@ -1270,6 +1283,8 @@ pub struct SourceAnalysis {
     member_calls: HashMap<Arc<str>, u32>,
     /// How many references to each function are not the callee of a call, by [`callee_key`].
     value_refs: HashMap<(usize, u32, u32), u32>,
+    /// The functions that each function calls by name, by [`callee_key`].
+    call_edges: HashMap<FunctionKey, Vec<FunctionKey>>,
     /// Source ID to `(offset, len)` into `all_items`.
     map: Vec<(u32, u32)>,
     /// Empty receive and fallback items keyed by coverage item ID.
@@ -1397,6 +1412,7 @@ impl SourceAnalysis {
                         visitor.callee_calls,
                         visitor.member_calls,
                         visitor.value_refs,
+                        visitor.call_edges,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1414,6 +1430,7 @@ impl SourceAnalysis {
         let mut callee_calls = HashMap::<_, (u32, Arc<str>)>::default();
         let mut member_calls = HashMap::<_, u32>::default();
         let mut value_refs = HashMap::<_, u32>::default();
+        let mut call_edges = HashMap::<_, Vec<_>>::default();
         let mut merge_counts = |calls: HashMap<_, (u32, Arc<str>)>,
                                 members: HashMap<_, u32>,
                                 refs: HashMap<_, u32>| {
@@ -1430,8 +1447,11 @@ impl SourceAnalysis {
         for (calls, members, refs) in excluded_counts {
             merge_counts(calls, members, refs);
         }
-        for (idx, items, hints, branches, calls, members, refs) in sourced_items {
+        for (idx, items, hints, branches, calls, members, refs, edges) in sourced_items {
             merge_counts(calls, members, refs);
+            for (caller, callee) in edges {
+                call_edges.entry(caller).or_default().push(callee);
+            }
             let base = all_items.len() as u32;
             anchor_hints.extend(hints.into_iter().map(|(id, hint)| (base + id as u32, hint)));
             branch_kinds.extend(branches.into_iter().map(|(branch, kind)| ((idx, branch), kind)));
@@ -1476,6 +1496,7 @@ impl SourceAnalysis {
             callee_calls,
             member_calls,
             value_refs,
+            call_edges,
             empty_special_functions,
             contract_empty_special_functions,
         })
@@ -1493,6 +1514,47 @@ impl SourceAnalysis {
                 + self.member_calls.get(name).copied().unwrap_or_default()
                 + self.value_refs.get(&key).copied().unwrap_or_default()
         })
+    }
+
+    /// Returns whether a function named `name` can run the function that holds `loc`, directly or
+    /// through calls by name. An overloaded name stands for every overload, and a call that is
+    /// not by name, such as a library's or a function pointer's, is not followed.
+    pub(crate) fn function_reaches(&self, name: &str, loc: &SourceLocation) -> bool {
+        let functions = |source: usize| {
+            self.items_for_source(source as u32)
+                .1
+                .iter()
+                .filter(|item| matches!(item.kind, CoverageItemKind::Function { .. }))
+        };
+        let Some(target) = functions(loc.source_id)
+            .filter(|item| {
+                item.loc.bytes.start <= loc.bytes.start && item.loc.bytes.end >= loc.bytes.end
+            })
+            .min_by_key(|item| item.loc.bytes.len())
+            .map(|item| callee_key(&item.loc))
+        else {
+            return false;
+        };
+        let mut pending = (0..self.map.len())
+            .flat_map(functions)
+            .filter(|item| {
+                matches!(&item.kind, CoverageItemKind::Function { name: function }
+                    if function.split('.').next() == Some(name))
+            })
+            .map(|item| callee_key(&item.loc))
+            .collect::<Vec<_>>();
+        let mut seen = FxHashSet::default();
+        while let Some(function) = pending.pop() {
+            if function == target {
+                return true;
+            }
+            if seen.insert(function)
+                && let Some(callees) = self.call_edges.get(&function)
+            {
+                pending.extend(callees);
+            }
+        }
+        false
     }
 
     pub(crate) fn branch_kind(&self, source_id: u32, branch_id: u32) -> Option<&BranchKind> {
@@ -1727,13 +1789,15 @@ mod tests {
         ];
         let source_map = sourcemap::parse("10:10:0;;;;50:10:0;-1:-1:-1;;;;;;;;").unwrap();
         let ic_pc_map = IcPcMap::new(&bytecode);
-        let anchors = crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis);
+        let anchors =
+            crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis, &[]);
         assert_eq!(anchors.anchors.len(), 1);
         assert_eq!(anchors.anchors[0].instruction, 7);
         assert_eq!(anchors.jumps.get(&0), Some(&4));
 
         analysis.anchor_hints.clear();
-        let anchors = crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis);
+        let anchors =
+            crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis, &[]);
         assert!(
             anchors.anchors.is_empty(),
             "an ambiguous arm without recovery evidence stays unanchored"
@@ -1765,7 +1829,8 @@ mod tests {
         ];
         let source_map = sourcemap::parse("100:1:0;110:3:0;;;-1:-1:-1;10:20:0;12:1:0").unwrap();
         let ic_pc_map = IcPcMap::new(&bytecode);
-        let anchors = crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis);
+        let anchors =
+            crate::anchors::find_anchors(&bytecode, &source_map, &ic_pc_map, &analysis, &[]);
         assert_eq!(
             anchors.anchors.iter().map(|a| (a.item_id, a.instruction)).collect::<Vec<_>>(),
             [(0, 0), (1, 6)],
