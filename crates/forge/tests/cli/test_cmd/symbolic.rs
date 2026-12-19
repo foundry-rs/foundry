@@ -16787,8 +16787,13 @@ contract SymbolicIntegerEncoding {
             .get_output()
             .stdout
             .clone();
+        let result = json_test_result(&output, "checkMulDivUp(uint128,uint128,uint128)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}"
+        );
         for signature in [
-            "checkMulDivUp(uint128,uint128,uint128)",
             "checkConstantProduct(uint112,uint112,uint112)",
             "checkTickMultiple(int24,int24)",
             "checkTickCompress(int24,int24)",
