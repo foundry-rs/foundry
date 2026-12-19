@@ -170,7 +170,9 @@ pub fn find_anchors(
                 CoverageItemKind::Function { .. } => index
                     .function(item_id, anchor_loc, &reaches)
                     .map(|anchor| (anchor, None, vec![])),
-                _ => index.simple(item_id, anchor_loc).map(|anchor| (anchor, None, vec![])),
+                _ => index
+                    .simple_unshared(item_id, anchor_loc, &reaches)
+                    .map(|anchor| (anchor, None, vec![])),
             }
             .or_else(|error| recover().ok_or(error))
             .inspect_err(|err| warn!(%item, %err, "could not find anchor"))

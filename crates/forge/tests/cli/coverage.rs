@@ -3868,6 +3868,13 @@ contract PointerCallers {
     function g1() external { function() internal f = a; f(); }
     function g2() external { function() internal f = a; f(); }
 }
+contract ModifierCallers {
+    uint256 public t;
+    modifier bump() { a(); _; }
+    function a() internal { t = 42; }
+    function g1() external bump {}
+    function g2() external bump {}
+}
 "#,
     );
     prj.add_test(
@@ -3890,6 +3897,9 @@ contract SharedTest {
         PointerCallers pointers = new PointerCallers();
         pointers.g1();
         pointers.g2();
+        ModifierCallers modifiers = new ModifierCallers();
+        modifiers.g1();
+        modifiers.g2();
         for (uint256 i = 0; i < 3; i++) {
             looped.live();
             equal.live();
@@ -3921,17 +3931,28 @@ BRDA:27,3,0,-
 ...
 FNDA:5,Merged.g2
 ...
+DA:34,2
+FN:34,Callers.a
 FNDA:2,Callers.a
 ...
+DA:42,2
+FN:42,Counters.inc
 FNDA:2,Counters.inc
 ...
+DA:52,2
+FN:52,PointerCallers.a
 FNDA:2,PointerCallers.a
+...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
 ...
 "#]],
     );
     // Via-IR and Solar anchor fewer of the live arms, but no arm that does not run may report
     // hits, also when the optimizer merges its function's code with another function's, and
-    // neither may the function: merged code counts for no function, so `g2` reports no calls.
+    // neither may its function or statements: merged code counts for no function, so `g2` reports
+    // no calls.
     prj.update_config(|config| config.via_ir = true);
     assert_lcov(
         cmd.forge_fuse().args(optimized),
@@ -3939,15 +3960,25 @@ FNDA:2,PointerCallers.a
 ...
 BRDA:20,2,0,-
 ...
+DA:26,0
+...
 FNDA:0,Merged.a
 ...
 BRDA:27,3,0,-
 ...
 FNDA:0,Merged.g2
 ...
+DA:34,2
+FN:34,Callers.a
 FNDA:2,Callers.a
 ...
+DA:42,2
+FN:42,Counters.inc
 FNDA:2,Counters.inc
+...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
 ...
 "#]],
     );
@@ -3963,11 +3994,21 @@ FNDA:0,Merged.a
 ...
 BRDA:27,3,0,-
 ...
+DA:34,2
+FN:34,Callers.a
 FNDA:2,Callers.a
 ...
+DA:42,2
+FN:42,Counters.inc
 FNDA:2,Counters.inc
 ...
+DA:52,2
+FN:52,PointerCallers.a
 FNDA:2,PointerCallers.a
+...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
 ...
 "#]],
     );
@@ -4390,6 +4431,54 @@ SF:src/AContract.sol
 ...
 FN:6,AContract.fallback
 FNDA:1,AContract.fallback
+...
+"#]],
+    );
+}
+
+// Test that two comparisons of a constant in a function, which the optimizer can merge into one
+// jump target, are not selector checks, so the statement after them keeps its hits.
+#[forgetest]
+fn constant_comparisons_are_not_selector_checks(prj: _, cmd: _) {
+    prj.insert_ds_test();
+    prj.add_source(
+        "AContract.sol",
+        r#"
+contract AContract {
+    uint256 public t = 0x12345678;
+    function f() external {
+        while (true) {
+            if (0x12345678 == t) break;
+            if (0x12131415 == t) break;
+            revert();
+        }
+        t = t + 1;
+    }
+}
+    "#,
+    );
+
+    prj.add_source(
+        "AContractTest.sol",
+        r#"
+import "./test.sol";
+import "./AContract.sol";
+
+contract AContractTest is DSTest {
+    function test_f() public {
+        new AContract().f();
+    }
+}
+    "#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/AContract.sol
+...
+DA:12,1
 ...
 "#]],
     );
