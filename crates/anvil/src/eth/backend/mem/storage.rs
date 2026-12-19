@@ -125,6 +125,11 @@ impl InMemoryBlockStates {
     ///
     /// When a state that was previously written to disk is requested, it is simply read from disk.
     pub fn insert(&mut self, hash: B256, state: StateDb) {
+        if self.contains(&hash) {
+            // Re-mining after a rewind inserts an already cached hash; replace it as the newest.
+            self.remove_block_states(&[hash]);
+        }
+
         if !self.is_memory_only() && self.present.len() >= self.in_memory_limit {
             // once we hit the max limit we gradually decrease it
             self.in_memory_limit =
@@ -1233,5 +1238,66 @@ mod tests {
                 if disk_limit == 0 { 2 } else { DEFAULT_HISTORY_LIMIT * 3 + 1 },
             );
         }
+    }
+
+    #[test]
+    fn replacing_a_state_refreshes_eviction_order_without_shrinking_history() {
+        let limit = MIN_HISTORY_LIMIT + 1;
+        let mut states = InMemoryBlockStates::new(limit, MAX_ON_DISK_HISTORY_LIMIT);
+        let db = StateRootDb::default();
+        for number in 0..limit {
+            states.insert(B256::from(U256::from(number)), db.current_state());
+        }
+        states.insert(B256::ZERO, db.current_state());
+        assert_eq!(states.in_memory_limit, limit);
+        states.insert(B256::from(U256::from(limit)), db.current_state());
+        assert!(states.get_state(&B256::ZERO).is_some());
+        assert!(states.get_on_disk_state(&B256::with_last_byte(1)).is_some());
+    }
+
+    #[test]
+    fn replacing_evicted_state_dumps_only_latest_snapshot() {
+        let address = Address::random();
+        for persistent in [true, false] {
+            let mut states = InMemoryBlockStates::new(1, MAX_ON_DISK_HISTORY_LIMIT);
+            let mut db = StateRootDb::default();
+            let old = if persistent { db.current_state() } else { StateDb::new(MemDb::default()) };
+            states.insert(B256::ZERO, old);
+            states.insert(B256::with_last_byte(1), db.current_state());
+            assert!(states.get_on_disk_state(&B256::ZERO).is_some());
+
+            db.set_balance(address, U256::ONE).unwrap();
+            states.insert(B256::ZERO, db.current_state());
+            let mut snapshots = states.serialized_states().into_iter().filter(|(h, _)| h.is_zero());
+            assert_eq!(snapshots.next().unwrap().1.accounts[&address].balance, U256::ONE);
+            assert!(snapshots.next().is_none());
+            if !persistent {
+                assert!(states.disk_cache.read(B256::ZERO).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_import_preserves_eviction_order() {
+        let db = StateRootDb::default();
+        let mut states = InMemoryBlockStates::new(3, 3);
+        let [a, b, c, d, e, f, g] = [1, 2, 3, 4, 5, 6, 7].map(B256::with_last_byte);
+        for hash in [a, b, c, d, e] {
+            states.insert(hash, db.current_state());
+        }
+
+        for hash in [d, d, a, f, g, d, f] {
+            states.insert(hash, db.current_state());
+        }
+        assert_eq!(states.present, [g, d, f]);
+        assert_eq!(states.oldest_on_disk, [c, e, a]);
+
+        // The old entries for d and f must not evict their replacements after import.
+        for hash in [b, c, e] {
+            states.insert(hash, db.current_state());
+        }
+        assert_eq!(states.oldest_on_disk, [g, d, f]);
+        assert!(states.get_on_disk_state(&d).is_some());
+        assert!(states.get_on_disk_state(&f).is_some());
     }
 }
