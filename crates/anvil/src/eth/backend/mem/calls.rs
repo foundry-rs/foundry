@@ -1064,12 +1064,13 @@ where
                             inspector.print_traces(self.call_trace_decoder());
                         }
 
-                        let tracing_inspector = inspector.tracer.expect("tracer disappeared");
-
-                        Ok(tracing_inspector
-                            .with_transaction_gas_limit(tx.tx.gas_limit())
-                            .into_geth_builder()
-                            .geth_call_traces(call_config, executed.result.ext.charged_gas)
+                        Ok(inspector
+                            .into_geth_call_traces(
+                                call_config,
+                                tx.tx.gas_limit(),
+                                executed.result.ext.charged_gas,
+                                &executed.result.logs,
+                            )
                             .into())
                     }
                     GethDebugBuiltInTracerType::PreStateTracer => {
