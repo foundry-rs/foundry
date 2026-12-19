@@ -8888,8 +8888,9 @@ fn can_compile_split_output_selection_with_unlisted_import() {
 }
 
 // solc reports error 2449 ("Definition of base has to precede definition of derived contract")
-// for an import cycle when the output selection covers the derived contract's file but not the
-// base contract's file. The split must not turn a clean whole input into a failed compile.
+// for an import cycle that it enters at another file than for the whole input, which depends on
+// the files the output selection requests. The split must not turn a clean whole input into a
+// failed compile.
 #[test]
 fn can_compile_split_output_selection_with_import_cycle() {
     // Padding makes these two the heaviest files, so the partition puts them in different parts.
@@ -8910,7 +8911,7 @@ fn can_compile_split_output_selection_with_import_cycle() {
     ]);
     for i in 0..2 * OutputSelection::MIN_FILES_PER_PART {
         let source = format!(
-            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{A}} from \"./A.sol\";\ncontract C{i} {{ A public a; }}\n"
+            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{B}} from \"./B.sol\";\ncontract C{i} {{ B public b; }}\n"
         );
         sources.insert(PathBuf::from(format!("C{i}.sol")), Source::new(source));
     }
@@ -8919,7 +8920,8 @@ fn can_compile_split_output_selection_with_import_cycle() {
         ..Default::default()
     };
     let settings = SolcSettings { settings, ..Default::default() };
-    let solc = SolcCompiler::Specific(Solc::find_or_install(&Version::new(0, 8, 28)).unwrap());
+    let compiler = Solc::find_or_install(&Version::new(0, 8, 28)).unwrap();
+    let solc = SolcCompiler::Specific(compiler.clone());
     let input = SolcVersionedInput::build(
         sources,
         settings,
@@ -8930,6 +8932,26 @@ fn can_compile_split_output_selection_with_import_cycle() {
     let whole = solc.compile(&input).unwrap();
     assert!(whole.errors.is_empty(), "{:?}", whole.errors);
     assert_eq!(whole.contracts.len(), 2 * OutputSelection::MIN_FILES_PER_PART + 2);
+    // A part can enter the cycle out of order on its own, which requesting every file of the
+    // whole input for a contract that cannot exist repairs, so the whole input is not compiled
+    // again.
+    let mut out_of_order = 0;
+    for mut part in input.input.split(2).unwrap() {
+        let output = compiler.compile(&part).unwrap();
+        if output.errors.iter().any(|error| error.error_code == Some(2449)) {
+            out_of_order += 1;
+            for file in input.input.settings.output_selection.0.keys() {
+                part.settings
+                    .output_selection
+                    .0
+                    .entry(file.clone())
+                    .or_insert_with(|| [("-".to_string(), vec![])].into());
+            }
+            let output = compiler.compile(&part).unwrap();
+            assert!(output.errors.is_empty(), "{:?}", output.errors);
+        }
+    }
+    assert_eq!(out_of_order, 1);
     let parts = solc.compile_with_jobs(&input, 2).unwrap();
     assert_eq!(parts.errors, whole.errors);
     assert_eq!(parts.sources, whole.sources);

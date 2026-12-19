@@ -88,15 +88,11 @@ impl<T> Miner<T> {
     /// Returns `true` if auto mining is enabled
     pub fn is_auto_mine(&self) -> bool {
         let mode = self.mode.read();
-        matches!(*mode, MiningMode::Auto(_))
+        matches!(*mode, MiningMode::Auto(_) | MiningMode::Mixed(..))
     }
 
     pub fn get_interval(&self) -> Option<u64> {
-        let mode = self.mode.read();
-        if let MiningMode::FixedBlockTime(ref mm) = *mode {
-            return Some(mm.period.as_secs());
-        }
-        None
+        self.block_interval().map(|interval| interval.as_secs())
     }
 
     /// Returns the configured block interval for fixed or mixed mining.
@@ -110,12 +106,21 @@ impl<T> Miner<T> {
 
     /// Sets the mining mode to operate in
     pub fn set_mining_mode(&self, mode: MiningMode) {
-        let new_mode = format!("{mode:?}");
+        self.update_mining_mode(|_| mode);
+    }
+
+    /// Replaces the mining mode with `f` applied to the current one.
+    ///
+    /// `f` runs under the mode's write lock, so it must not access the miner.
+    pub fn update_mining_mode(&self, f: impl FnOnce(MiningMode) -> MiningMode) {
         let mut current = self.mode_write();
-        let mode = std::mem::replace(&mut *current, mode);
+        let mode = std::mem::replace(&mut *current, MiningMode::None);
+        let old_mode = format!("{mode:?}");
+        *current = f(mode);
+        let new_mode = format!("{:?}", *current);
         self.generation.fetch_add(1, Ordering::Relaxed);
         drop(current);
-        trace!(target: "miner", "updated mining mode from {:?} to {}", mode, new_mode);
+        trace!(target: "miner", "updated mining mode from {} to {}", old_mode, new_mode);
         self.inner.wake();
     }
 
@@ -294,6 +299,29 @@ impl MiningMode {
             },
             FixedBlockTimeMiner::new(duration),
         )
+    }
+
+    /// Splits the mode into its automine and block time interval miners.
+    pub fn into_parts(self) -> (Option<ReadyTransactionMiner>, Option<FixedBlockTimeMiner>) {
+        match self {
+            Self::None => (None, None),
+            Self::Auto(auto) => (Some(auto), None),
+            Self::FixedBlockTime(interval) => (None, Some(interval)),
+            Self::Mixed(auto, interval) => (Some(auto), Some(interval)),
+        }
+    }
+
+    /// Joins automine and block time interval miners into a mode.
+    pub fn from_parts(
+        auto: Option<ReadyTransactionMiner>,
+        interval: Option<FixedBlockTimeMiner>,
+    ) -> Self {
+        match (auto, interval) {
+            (None, None) => Self::None,
+            (Some(auto), None) => Self::Auto(auto),
+            (None, Some(interval)) => Self::FixedBlockTime(interval),
+            (Some(auto), Some(interval)) => Self::Mixed(auto, interval),
+        }
     }
 
     /// Sets the window for grouping ready transactions in auto or mixed mining mode.

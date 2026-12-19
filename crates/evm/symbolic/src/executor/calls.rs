@@ -525,32 +525,20 @@ impl SymbolicExecutor {
         callee: Address,
         calldata: &SymBytes,
     ) -> Result<Option<Address>, SymbolicError> {
-        for idx in (0..state.function_mocks.len()).rev() {
-            if state.function_mocks[idx].calldata_len() != calldata.len() {
-                continue;
-            }
-            let Some(condition) =
-                state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
-            else {
-                continue;
-            };
-            if let Some(constraints) = self.constraints_for_condition(state, condition)? {
-                state.constraints = constraints;
-                return Ok(Some(state.function_mocks[idx].target()));
-            }
-        }
-        for idx in (0..state.function_mocks.len()).rev() {
-            if state.function_mocks[idx].calldata_len() != 4 {
-                continue;
-            }
-            let Some(condition) =
-                state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
-            else {
-                continue;
-            };
-            if let Some(constraints) = self.constraints_for_condition(state, condition)? {
-                state.constraints = constraints;
-                return Ok(Some(state.function_mocks[idx].target()));
+        for calldata_len in [calldata.len(), 4] {
+            for idx in (0..state.function_mocks.len()).rev() {
+                if state.function_mocks[idx].calldata_len() != calldata_len {
+                    continue;
+                }
+                let Some(condition) =
+                    state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
+                else {
+                    continue;
+                };
+                if let Some(constraints) = self.constraints_for_condition(state, condition)? {
+                    state.constraints = constraints;
+                    return Ok(Some(state.function_mocks[idx].target()));
+                }
             }
         }
         Ok(None)
@@ -702,6 +690,7 @@ impl SymbolicExecutor {
         let assumed_revert = status == CallStatus::Revert && assumption.is_some();
         if status == CallStatus::Revert {
             state.first_reverted_callee.get_or_insert(reverter);
+            state.reverter.get_or_insert(reverter);
         }
         if let Some(assumption) = &assumption
             && assumed_revert
@@ -1748,6 +1737,7 @@ impl SymbolicExecutor {
                 (!matches!(outcome.status, CallStatus::Success)).then_some(outcome.state.address);
             if matches!(outcome.status, CallStatus::Revert) {
                 outcome.state.first_reverted_callee.get_or_insert(outcome.state.address);
+                outcome.state.reverter.get_or_insert(outcome.state.address);
             }
             match self.join_call_outcome(
                 executor,

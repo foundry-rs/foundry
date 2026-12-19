@@ -338,6 +338,23 @@ impl SymbolicExecutor {
         Ok(outcomes.pop())
     }
 
+    /// Returns the invariant counterexample of the sequence `steps` that ends in `state`.
+    pub(super) fn invariant_counterexample(
+        &mut self,
+        kind: SymbolicInvariantCounterexampleKind,
+        steps: &[SequenceStepTemplate],
+        state: &PathState,
+        completed_paths: usize,
+    ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
+        let (sequence, storage) = self.materialize_sequence(steps, state, true)?;
+        Ok(SymbolicInvariantRunResult::Counterexample {
+            kind,
+            sequence,
+            storage,
+            stats: self.stats_with_paths(completed_paths),
+        })
+    }
+
     pub(super) fn materialize_sequence(
         &mut self,
         steps: &[SequenceStepTemplate],
