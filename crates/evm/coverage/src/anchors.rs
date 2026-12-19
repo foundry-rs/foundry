@@ -593,7 +593,7 @@ impl<'a> AnchorIndex<'a> {
                 // Code that the optimizer merged with another function's runs for both, so it
                 // counts for neither.
                 let shared = self.pcs.binary_search(&anchor.instruction).is_ok_and(|ic| {
-                    !self.block_entered_once(ic, &|push| self.is_selector_push(push))
+                    !self.block_entered_once(ic, &|push| self.is_selector_push(push, loc))
                 });
                 ensure!(!shared, "the code of {loc} is shared by several external functions");
                 Ok(anchor)
@@ -602,14 +602,21 @@ impl<'a> AnchorIndex<'a> {
     }
 
     /// Returns whether the instruction `push` pushes the target of a dispatcher's selector check,
-    /// as in `PUSH4 <selector> EQ PUSH2 <target> JUMPI`. The jumps of a fallback and of other code
-    /// that no selector selects are not selector checks.
-    fn is_selector_push(&self, push: usize) -> bool {
+    /// as in `PUSH4 <selector> EQ PUSH2 <target> JUMPI`, which the compiler maps to no source or
+    /// to the whole contract. The jumps of a fallback and of other code that no selector selects
+    /// are not selector checks, and neither are comparisons with a constant inside a function.
+    fn is_selector_push(&self, push: usize, loc: &SourceLocation) -> bool {
         let opcode_at =
             |ic: usize| self.pcs.get(ic).and_then(|&pc| self.bytecode.get(pc as usize)).copied();
         push >= 2
             && opcode_at(push - 1) == Some(opcode::EQ)
             && opcode_at(push - 2) == Some(opcode::PUSH4)
+            && self.source_map.get(push).is_some_and(|element| {
+                element.index().is_none()
+                    || (element.index() == Some(loc.source_id as u32)
+                        && element.offset() <= loc.bytes.start
+                        && element.offset() + element.length() >= loc.bytes.end)
+            })
     }
 
     /// Returns whether at most one of the jumps to the `JUMPDEST` at `pc` is one that `enters`
