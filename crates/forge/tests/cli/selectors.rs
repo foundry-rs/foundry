@@ -231,3 +231,29 @@ fn find_cache_preserves_explicit_outputs(prj: _, cmd: _) {
     assert!(prj.paths().artifacts.join("Counter.sol/Counter.json").is_file());
     assert!(fs::read_dir(prj.paths().artifacts.join("build-info")).unwrap().next().is_some());
 }
+
+#[forgetest]
+fn collision_missing_file_names_path(cmd: _) {
+    cmd.args(["selectors", "collision", "src/Missing.sol:First", "Second"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
+}
+
+#[forgetest]
+fn collision_second_missing_file_names_path(cmd: _) {
+    cmd.args(["selectors", "collision", "First", "src/Missing.sol:Second"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
+}

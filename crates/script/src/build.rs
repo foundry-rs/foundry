@@ -19,7 +19,7 @@ use alloy_primitives::{Address, B256, map::AddressHashSet};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
 use alloy_signer::Signer;
-use eyre::{ContextCompat, OptionExt, Result};
+use eyre::{ContextCompat, OptionExt, Result, WrapErr};
 use forge_script_sequence::ScriptSequence;
 use foundry_cheatcodes::Wallets;
 use foundry_cli::{json::JsonMessage, opts::TempoOpts};
@@ -265,7 +265,7 @@ impl<FEN: FoundryEvmNetwork> PreprocessedState<FEN> {
             let contract = ContractInfo::from_str(&args.path)?;
             target_name = Some(contract.name.clone());
             if let Some(path) = contract.path {
-                canonicalize_path(path)?
+                canonicalize_path(&path).wrap_err_with(|| format!("could not resolve `{path}`"))?
             } else {
                 project.find_contract_path(contract.name.as_str())?
             }
