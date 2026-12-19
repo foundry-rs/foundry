@@ -3842,6 +3842,14 @@ contract Merged {
     function g1() external { if (true) { a(); } }
     function g2() external { t += 1; }
 }
+// Two external functions that both call `a` run its body, which the optimizer can merge into one
+// block that both selectors enter.
+contract Callers {
+    uint256 public t;
+    function a() internal { t = t + 1; }
+    function g1() external { a(); }
+    function g2() external { a(); }
+}
 "#,
     );
     prj.add_test(
@@ -3855,6 +3863,9 @@ contract SharedTest {
         Equal equal = new Equal();
         Dead dead = new Dead();
         Merged merged = new Merged();
+        Callers callers = new Callers();
+        callers.g1();
+        callers.g2();
         for (uint256 i = 0; i < 3; i++) {
             looped.live();
             equal.live();
@@ -3886,6 +3897,10 @@ BRDA:27,3,0,-
 ...
 FNDA:5,Merged.g2
 ...
+DA:34,2
+FN:34,Callers.a
+FNDA:2,Callers.a
+...
 "#]],
     );
     // Via-IR and Solar anchor fewer of the live arms, but no arm that does not run may report
@@ -3907,6 +3922,10 @@ BRDA:27,3,0,-
 ...
 FNDA:0,Merged.g2
 ...
+DA:34,2
+FN:34,Callers.a
+FNDA:2,Callers.a
+...
 "#]],
     );
     prj.update_config(|config| config.via_ir = false);
@@ -3920,6 +3939,10 @@ BRDA:20,2,0,-
 FNDA:0,Merged.a
 ...
 BRDA:27,3,0,-
+...
+DA:34,2
+FN:34,Callers.a
+FNDA:2,Callers.a
 ...
 "#]],
     );
