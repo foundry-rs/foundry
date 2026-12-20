@@ -1672,7 +1672,7 @@ impl TestArgs {
                     return Some((id, abi));
                 }
                 // Build imported scripts through their roots to preserve compiler restrictions.
-                if paths.is_script(&id.source) {
+                if paths.is_script(&id.source) && !is_external_artifact(&id.build_id) {
                     let id = test_filter.resolve_id(id.with_stripped_file_prefixes(&config.root));
                     if test_matcher.matches_contract(test_filter, &id, abi)
                         && is_runnable_test_contract(&output, config, &id, artifact, abi)
@@ -1810,8 +1810,10 @@ impl TestArgs {
         }
         trace!(target: "forge::test", ?filter, "using filter");
 
+        let rerun = filter.is_rerun();
         let compiler = || {
             ProjectCompiler::new()
+                .allow_empty(rerun)
                 .allow_linked_libraries(config.allow_linked_libraries || self.list)
                 .external_compilers(&config)
                 .dynamic_test_linking(config.dynamic_test_linking)
@@ -1819,18 +1821,16 @@ impl TestArgs {
         };
         let (output, selected_sources, inline_config) = if self.list {
             let compiler = compiler().external_artifacts(false);
-            // Only the ABI is needed to list tests, so skip the full compile when possible.
-            let compiler = if filter.args().path_pattern.is_some()
-                && config.extra_output.is_empty()
-                && config.extra_output_files.is_empty()
-                && !config.build_info
+            // A rerun must honor path exclusions even when no built-in file matches.
+            let compiler = if rerun
+                || (filter.args().path_pattern.is_some()
+                    && config.extra_output.is_empty()
+                    && config.extra_output_files.is_empty()
+                    && !config.build_info)
             {
-                let files = project
-                    .paths
-                    .input_files_iter()
-                    .filter(|path| filter.matches_path(path))
-                    .collect::<Vec<_>>();
-                if files.is_empty() { compiler } else { compiler.files(files) }
+                compiler.files(
+                    project.paths.input_files_iter().filter(|path| filter.matches_path(path)),
+                )
             } else {
                 compiler
             };
@@ -1856,11 +1856,7 @@ impl TestArgs {
                             )),
                     )
                 };
-                compiler
-                    .allow_empty(filter.is_rerun())
-                    .files(files.iter().cloned())
-                    .input_versions(&versions)
-                    .compile(&project)
+                compiler.files(files.iter().cloned()).input_versions(&versions).compile(&project)
             };
             let mut output = compile(&files);
             let mut reresolved = false;
