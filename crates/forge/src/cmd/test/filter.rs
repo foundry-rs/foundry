@@ -291,6 +291,13 @@ impl ProjectPathsAwareFilter {
             && !self.paths.root.join(path).starts_with(&self.paths.sources)
     }
 
+    /// A discovery name may no longer match the final build's contract filter.
+    pub(super) fn has_filtered_scripts(&self) -> bool {
+        self.args().has_contract_filter()
+            && (self.rerun_failures.is_some()
+                || self.selected_scripts.as_ref().is_some_and(|s| !s.is_empty()))
+    }
+
     /// Keep the discovery name even if a filtered build shortens the suite.
     fn selected_name<'a>(
         &'a self,

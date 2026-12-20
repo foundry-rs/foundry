@@ -2133,7 +2133,7 @@ impl TestArgs {
                     network_passes(config, evm_opts, &override_networks);
                 let default_config = Arc::new(default_pass.config);
                 let default_verbosity = default_pass.evm_opts.verbosity;
-                let runner = self
+                let mut runner = self
                     .build_runner::<Net>(
                         default_config.clone(),
                         default_pass.evm_opts,
@@ -2146,7 +2146,12 @@ impl TestArgs {
                         ExecutorBuilder::<Net>::new(),
                     )
                     .await?;
+                filter.resolve_suites(&mut runner.contracts);
                 let libraries = runner.libraries.clone();
+                // Mutants only see final suite names. Preserve the exact baseline selection
+                // when a script lost a compiler or profile suffix after discovery.
+                let mutation_pairs = (self.mutate.is_some() && filter.has_filtered_scripts())
+                    .then(|| collect_test_pairs(runner.list_signatures(&filter)));
                 let mut outcome = self
                     .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
                     .await?;
@@ -2287,7 +2292,7 @@ impl TestArgs {
                         // `test_pattern`) and its isolation flag so every mutant exercises the
                         // exact same test set.
                         filter_args: filter.args().clone(),
-                        rerun_failures: filter.rerun_failures().map(<[RerunFailure]>::to_vec),
+                        rerun_failures: mutation_pairs.or_else(|| filter.rerun_failures().map(<[RerunFailure]>::to_vec)),
                         selected_sources_relative,
                         isolate: evm_opts_for_mutation.isolate,
                     };
@@ -2447,7 +2452,7 @@ impl TestArgs {
         let config = Arc::new(config);
         dispatch_network!(&evm_opts, |Net| {
             let backend = spawn_backend::<Net>(&config, &evm_opts)?;
-            let runner = self
+            let mut runner = self
                 .build_runner::<Net>(
                     config.clone(),
                     evm_opts,
@@ -2457,6 +2462,7 @@ impl TestArgs {
                     ExecutorBuilder::<Net>::new(),
                 )
                 .await?;
+            filter.resolve_suites(&mut runner.contracts);
             self.run_tests_inner(runner, config, verbosity, filter, output).await
         })
     }
@@ -2515,7 +2521,6 @@ impl TestArgs {
         let tracing = &config.tracing;
         let trace_verbosity = tracing.verbosity;
 
-        filter.resolve_suites(&mut runner.contracts);
         let mut num_filtered = runner.matching_test_functions(filter).count();
 
         if !self.opcodes.is_empty() && trace_verbosity < 5 {
@@ -2587,9 +2592,9 @@ impl TestArgs {
             && tui_mode().is_interactive()
             && debug_selection_term.is_term();
         let mut matching_debug_tests = if interactive_debug_selection {
-            collect_matching_debug_tests(&runner.list_signatures(filter))
+            collect_test_pairs(runner.list_signatures(filter))
         } else if self.debug && num_filtered != 1 {
-            collect_matching_debug_tests(&runner.list(filter))
+            collect_test_pairs(runner.list(filter))
         } else {
             Vec::new()
         };
@@ -3545,20 +3550,18 @@ fn merge_suite_results(
     }
 }
 
-fn collect_matching_debug_tests(
-    matching_tests: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
+fn collect_test_pairs(
+    matching_tests: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 ) -> Vec<RerunFailure> {
-    matching_tests
-        .iter()
-        .flat_map(|(source, contracts)| {
-            contracts.iter().flat_map(move |(contract, tests)| {
-                tests.iter().map(move |test| RerunFailure {
-                    contract: format!("{source}:{contract}"),
-                    test: test.clone(),
-                })
-            })
-        })
-        .collect()
+    let mut pairs = Vec::new();
+    for (source, contracts) in matching_tests {
+        for (contract, tests) in contracts {
+            for test in tests {
+                pairs.push(RerunFailure { contract: format!("{source}:{contract}"), test });
+            }
+        }
+    }
+    pairs
 }
 
 fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
@@ -3896,7 +3899,7 @@ mod tests {
             )]),
         )]);
 
-        let candidates = collect_matching_debug_tests(&matching);
+        let candidates = collect_test_pairs(matching);
 
         assert_eq!(candidates[0].contract, "test/Counter.t.sol:CounterTest");
         assert_eq!(candidates[0].test, "testFuzz_SetNumber(uint256)");
