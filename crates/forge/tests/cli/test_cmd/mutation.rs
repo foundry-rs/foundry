@@ -873,7 +873,7 @@ const ID_CONTRACT: &str = "pragma solidity ^0.8.0; contract Id { function id(uin
 const ID_MUTATIONS: &str = r#"{"summary":{"total":2,"killed":1,"survived":1,"invalid":0,"skipped":0,"timed_out":0,"mutation_score":50.0,"duration_secs":"{...}"},"survived_mutants":"{...}"}"#;
 
 #[forgetest]
-fn mutation_keeps_script_overload(prj: _) {
+fn mutation_rerun_keeps_legacy_script_overload(prj: _) {
     prj.add_source("Id.sol", ID_CONTRACT);
     let import = r#"import "../script/Deploy.s.sol";"#;
     prj.add_test("Importer.t.sol", import);
@@ -889,22 +889,18 @@ contract Deploy {
 
     // Only testId() leaves the constant-return mutant id(x) = 1 alive.
     let args = ["test", "--mutate", "src/Id.sol", "--mt", r"^testId\(\)$", "--json"];
-    let check = |extra: &[&str]| {
+    let check = |suite: &str, extra: &[&str]| {
         let mut cmd = prj.forge_command();
         cmd.args(args).args(extra).assert_json_stdout(ID_MUTATIONS);
+        super::core::legacy_script(&prj, suite, "testId");
+        cmd.arg("--rerun").assert_json_stdout(ID_MUTATIONS);
     };
-    check(&[]);
+    check("Deploy", &[]);
 
     // Filtering out the default job shortens the mutant suite name.
-    prj.create_file(
-        "foundry.toml",
-        r#"[profile.default]
-additional_compiler_profiles = [{ name = "prod", via_ir = true }]
-compilation_restrictions = [{ paths = "test/Prod*.sol", via_ir = true }]
-"#,
-    );
+    prj.create_file("foundry.toml", super::core::SCRIPT_PROFILES);
     prj.add_test("Prod.t.sol", import);
-    check(&["--mc", r"^Deploy\.prod$"]);
+    check("Deploy.prod", &["--mc", r"^Deploy\.prod$"]);
 }
 
 #[forgetest]

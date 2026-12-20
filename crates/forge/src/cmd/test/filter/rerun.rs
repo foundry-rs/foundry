@@ -1,9 +1,11 @@
 //! Recover failed script builds and bind them to the suites in each compilation.
 
 use super::{
-    ArtifactOutput, ConfigurableArtifacts, FilterArgs, ProjectCompileOutput,
+    ArtifactId, ArtifactOutput, ConfigurableArtifacts, FilterArgs, Function, ProjectCompileOutput,
     ProjectPathsAwareFilter, RerunFailure, TestFilter, input_importers, original_name, source_name,
+    suite_name,
 };
+use eyre::Result;
 use foundry_common::{fs, sh_warn};
 use foundry_compilers::{ArtifactFile, artifacts::ConfigurableContractArtifact};
 use foundry_config::Config;
@@ -39,13 +41,32 @@ pub(super) struct RerunPlan {
 
 #[derive(Clone, Debug, Default)]
 struct ScriptTarget {
+    job: Option<ScriptArtifact>,
     tests: BTreeSet<String>,
 }
 
 impl RerunPlan {
+    fn job(&self, contract: &str) -> Option<&ScriptArtifact> {
+        self.scripts.get(contract)?.job.as_ref()
+    }
+
     fn matches_signature(&self, args: &FilterArgs, signature: &str) -> bool {
         args.matches_test(signature)
             && self.script_pattern.as_ref().is_none_or(|p| p.is_match(signature))
+    }
+
+    /// Older records have bare function names. Keep all selected overloads for that job.
+    fn signatures<'a>(
+        &self,
+        filter: &FilterArgs,
+        test: &str,
+        files: impl Iterator<Item = &'a ScriptFile>,
+    ) -> impl Iterator<Item = String> {
+        files
+            .filter_map(move |file| file.artifact.abi.as_ref()?.function(test))
+            .flatten()
+            .map(Function::signature)
+            .filter(move |signature| self.matches_signature(filter, signature))
     }
 
     fn failures(&self) -> &[RerunFailure] {
@@ -64,7 +85,19 @@ impl RerunPlan {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::cmd::test) enum ScriptPhase {
+    Discovery,
+    Final,
+}
+
 type ScriptFile = ArtifactFile<ConfigurableContractArtifact>;
+
+enum ScriptBuild<'a> {
+    Bound(String, ScriptArtifact, &'a ScriptFile),
+    Missing,
+    Ambiguous,
+}
 
 /// Identifies an imported contract independently of the other jobs in the build.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -77,6 +110,26 @@ pub(super) struct ScriptArtifact {
     /// Name matched during discovery if the final build dropped a suffix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selected_as: Option<String>,
+}
+
+impl ScriptArtifact {
+    pub(super) fn job(&self) -> (&Version, &str) {
+        (&self.version, &self.profile)
+    }
+}
+
+impl ScriptTarget {
+    /// A legacy suite may identify the job by either or both filename suffixes.
+    fn matches_job(&self, suite: &str, job: (&Version, &str)) -> bool {
+        if let Some(saved) = &self.job {
+            return saved.job() == job;
+        }
+        let name = original_name(suite);
+        name == suite
+            || [(false, true), (true, false), (true, true)]
+                .into_iter()
+                .any(|(v, p)| suite_name(name, job, v, p) == suite)
+    }
 }
 
 impl Default for RerunFailures {
@@ -163,7 +216,10 @@ impl ProjectPathsAwareFilter {
                 continue;
             }
             let source = source_name(source, &self.paths.root);
-            let target = plan.scripts.entry(format!("{}:{suite}", source.display())).or_default();
+            let target = plan
+                .scripts
+                .entry(format!("{}:{suite}", source.display()))
+                .or_insert_with(|| ScriptTarget { job: saved.cloned(), ..Default::default() });
             target.tests.insert(failure.test);
         }
         self.rerun_failures = Some(plan);
@@ -174,39 +230,55 @@ impl ProjectPathsAwareFilter {
     }
 
     /// Resolve one active build, ignoring artifacts cached for other inputs.
-    fn script_build(
+    fn script_build<'a>(
         &self,
-        output: &ProjectCompileOutput,
+        output: &'a ProjectCompileOutput,
         source: &Path,
         suite: &str,
-    ) -> Option<ScriptArtifact> {
+        target: Option<&ScriptTarget>,
+        phase: ScriptPhase,
+    ) -> ScriptBuild<'a> {
         let root = &self.paths.root;
         let path = root.join(source);
+        let saved = target.and_then(|t| t.job.as_ref());
         let builds = script_files(output, &path, root, suite).filter_map(|file| {
             let job = (&file.version, file.profile.as_str());
             let alias = self.script_names.get(&file.file);
             let actual =
                 alias.cloned().or_else(|| ConfigurableArtifacts::contract_name(&file.file))?;
-            if actual != suite {
+            let by_name = saved.is_none() && actual == suite;
+            if !by_name && !target.is_some_and(|t| t.matches_job(suite, job)) {
                 return None;
             }
             let selected = self.selected_name(source, suite, job)?;
-            let inputs = input_importers(output.graph(), &path, job);
-            let (path, _) = inputs.min_by_key(|(p, depth)| (self.script_only(p), *depth, *p))?;
-            let input = Some(source_name(path, root).to_owned());
-            let selected_as = (selected != actual).then(|| selected.to_owned());
+            let mut inputs = input_importers(output.graph(), &path, job);
+            let input = if phase == ScriptPhase::Discovery {
+                // Only verify reachability here. Final root selection uses the saved hint.
+                inputs.next()?;
+                saved.and_then(|j| j.input.clone())
+            } else {
+                let (path, _) =
+                    inputs.min_by_key(|(p, depth)| (self.script_only(p), *depth, *p))?;
+                Some(source_name(path, root).to_owned())
+            };
+            let selected_as = saved
+                .and_then(|j| j.selected_as.clone())
+                .or_else(|| (selected != actual).then(|| selected.to_owned()));
             let build = ScriptArtifact {
                 version: file.version.clone(),
                 profile: file.profile.clone(),
                 input,
                 selected_as,
             };
-            Some(build)
+            Some(ScriptBuild::Bound(actual, build, file))
         });
-        builds.at_most_one().ok().flatten()
+        match builds.at_most_one() {
+            Ok(build) => build.unwrap_or(ScriptBuild::Missing),
+            Err(_) => ScriptBuild::Ambiguous,
+        }
     }
 
-    /// Persist the actual compilation job, including the import root.
+    /// Use the final binding to preserve a failed script's compiler job.
     pub(in crate::cmd::test) fn record_script(
         &self,
         output: &ProjectCompileOutput,
@@ -219,9 +291,65 @@ impl ProjectPathsAwareFilter {
             return None;
         }
         let key = contract.to_owned();
-        if let Some(job) = self.script_build(output, source, suite) {
-            record.scripts.insert(key.clone(), job);
-        }
+        let job = match self.rerun_failures.as_ref().and_then(|plan| plan.job(contract)) {
+            Some(job) => job.clone(),
+            None => match self.script_build(output, source, suite, None, ScriptPhase::Final) {
+                ScriptBuild::Bound(_, job, _) => job,
+                _ => return Some(key),
+            },
+        };
+        record.scripts.insert(key.clone(), job);
         Some(key)
+    }
+
+    /// Match failures against the current artifact names at discovery and after filtering.
+    pub(in crate::cmd::test) fn bind_script_jobs(
+        &mut self,
+        output: &ProjectCompileOutput,
+        phase: ScriptPhase,
+    ) -> Result<()> {
+        let Some(old) = self.rerun_failures.take() else { return Ok(()) };
+        // Rebuild the flat view lazily from the new suite names.
+        let mut plan = RerunPlan { scripts: BTreeMap::new(), pairs: OnceLock::new(), ..old };
+        for (contract, target) in old.scripts {
+            let Some((source, suite)) = contract.rsplit_once(':') else { continue };
+            let build = self.script_build(output, Path::new(source), suite, Some(&target), phase);
+            let mut tests = target.tests;
+            if let ScriptBuild::Bound(actual, job, file) = build {
+                for name in tests.extract_if(.., |test| !test.contains('(')).collect_vec() {
+                    tests.extend(plan.signatures(self.args(), &name, std::iter::once(file)));
+                }
+                if !tests.is_empty() {
+                    let target = plan.scripts.entry(format!("{source}:{actual}")).or_default();
+                    target.job = Some(job);
+                    target.tests.append(&mut tests);
+                }
+                continue;
+            }
+
+            if matches!(build, ScriptBuild::Ambiguous) {
+                eyre::bail!(
+                    "Ambiguous script failure {contract}. Run the original test selection again to record the compiler version and profile."
+                );
+            }
+            eyre::bail!("Cannot rerun {contract} without a matching build");
+        }
+        self.rerun_failures = Some(plan);
+        Ok(())
+    }
+
+    pub(super) fn saved_job(&self, id: &ArtifactId) -> Option<&ScriptArtifact> {
+        self.rerun_failures.as_ref()?.job(&id.identifier())
+    }
+
+    pub(super) fn rerun_test(&self, contract_id: &str, func: &Function, signature: &str) -> bool {
+        let Some(record) = &self.rerun_failures else { return true };
+        if let Some(target) = record.scripts.get(contract_id) {
+            return target.tests.contains(signature);
+        }
+        record.ordinary.iter().any(|failure| {
+            (failure.test == signature || failure.test == func.name)
+                && self.matches_rerun_contract(&failure.contract, contract_id)
+        })
     }
 }

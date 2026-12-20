@@ -739,6 +739,20 @@ fn filtered_tests_qualified_script_omits_unselected_importer(prj: _) {
         check_deploy(&prj, &args);
         assert_script_job(&prj, SOLC_VERSION, "prod");
     }
+    check_deploy(&prj, &["--rerun", "--mc", r"^Deploy\.prod$"]);
+    check_deploy(&prj, &["--rerun", "--nmc", r"^Deploy$|\.default$"]);
+    // A legacy record can only identify this job by its profile suffix.
+    prj.clear();
+    let legacy = |suite| legacy_script(&prj, suite, "testDeploy");
+    legacy("Deploy.removed");
+    let missing = "Cannot rerun script/Deploy.s.sol:Deploy.removed without a matching build";
+    rerun_error(&prj, &["test"], missing);
+    legacy("Deploy");
+    let ambiguous = "Ambiguous script failure script/Deploy.s.sol:Deploy. Run the original test selection again to record the compiler version and profile.";
+    rerun_error(&prj, &["test"], ambiguous);
+    legacy("Deploy.prod");
+    check_deploy(&prj, &["--rerun"]);
+    assert_script_job(&prj, SOLC_VERSION, "prod");
 }
 
 #[forgetest]
@@ -868,6 +882,7 @@ fn filtered_tests_match_only_the_displayed_script_name(prj: _, cmd: _) {
     prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
 
     check_deploy(&prj, &["--nmc", "default"]);
+    check_deploy(&prj, &["--rerun", "--nmc", "default"]);
     cmd.args(["test", "--mc", r"^Deploy\.default$", "--json"]).assert_json_stdout("{}");
 }
 
@@ -918,12 +933,6 @@ fn filtered_tests_separately_cached_script_profiles(prj: _, cmd: _) {
     check_deploy(&prj, &["--mc", r"^Deploy\.default$"]);
     check_deploy(&prj, &["--mc", r"^Deploy\.prod$"]);
 
-    let saved: Value =
-        foundry_common::fs::read_json_file(&prj.root().join("cache/test-failures")).unwrap();
-    let script = &saved["scripts"]["script/Deploy.s.sol:Deploy"];
-    assert_eq!(script["profile"], "prod");
-    assert_eq!(script["version"], SOLC_VERSION);
-    assert_eq!(saved["failures"][0]["test"], "testDeploy()");
     // The filtered run saved the failure as Deploy, without a profile suffix.
     prj.forge_command().args(["test", "--rerun"]).assert_code(1).stdout_eq(str![[r#"
 ...
@@ -935,6 +944,7 @@ Ran 1 test for script/Deploy.s.sol:Deploy[..]
     // Separately cached profiles share a display name, but both failures must survive.
     let both = r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
     cmd.args(["test", "--json", "--mt", "testDeploy"]).assert_json_stdout_with_status(false, both);
+    cmd.arg("--rerun").assert_json_stdout_with_status(false, both);
 
     // Both inputs are built, but only the prod script was selected.
     cmd.forge_fuse()
@@ -978,6 +988,11 @@ contract Deploy {
 
 const FAILURES: &str = "cache/test-failures";
 
+pub(super) fn legacy_script(prj: &TestProject, suite: &str, test: &str) {
+    let failure = json!({"contract": format!("script/Deploy.s.sol:{suite}"), "test": test});
+    prj.create_file(FAILURES, &json!({"version": 1, "failures": [failure]}).to_string());
+}
+
 fn failures(prj: &TestProject) -> String {
     read_string(prj.root().join(FAILURES))
 }
@@ -986,6 +1001,15 @@ fn rerun(prj: &TestProject, args: &[&str]) -> TestCommand {
     let mut cmd = prj.forge_command();
     cmd.args(["test", "--rerun", "--json"]).args(args);
     cmd
+}
+
+#[track_caller]
+fn rerun_error(prj: &TestProject, args: &[&str], message: &str) {
+    let saved = failures(prj);
+    let prefix = if args.starts_with(&["coverage"]) { "...\n" } else { "" };
+    let error = prj.forge_command().args(args).arg("--rerun").assert_failure();
+    error.stderr_eq(format!("{prefix}Error: {message}\n"));
+    assert_eq!(failures(prj), saved);
 }
 
 #[forgetest]
