@@ -8,8 +8,7 @@ use crate::{
     receipts::is_mined_receipt_for,
     recovery::{AttemptKind, DelegatedStatus},
     sequence::{
-        DelegatedResolution, ScriptSequenceKind, blocked_pending, completed_transaction_prefix,
-        operation_ordinal,
+        DelegatedResolution, ScriptSequenceKind, completed_transaction_prefix, operation_ordinal,
     },
     session::{
         SignerScope, insert_session_access_key_for_remaining_transactions,
@@ -647,10 +646,7 @@ where
             TransactionMaybeSigned::Signed { tx, .. } => Some(tx.trie_hash()),
             TransactionMaybeSigned::Unsigned(_) => None,
         });
-    hash.is_some_and(|hash| {
-        deployment.reverted.contains(&hash)
-            || deployment.receipts.iter().any(|receipt| receipt.transaction_hash() == hash)
-    })
+    hash.is_some_and(|hash| deployment.is_completed(hash))
 }
 
 /// Returns true if the operation was already submitted, or may have been: it has a recorded hash or
@@ -811,45 +807,18 @@ pub struct BundledState<FEN: FoundryEvmNetwork> {
 
 impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
     pub async fn wait_for_pending(mut self) -> Result<Self> {
-        let progress = ScriptProgress::default();
-        let progress_ref = &progress;
         let config = &self.script_config.config;
-        let submission_hashes = (0..self.sequence.sequences().len())
-            .map(|sequence| {
-                (
-                    self.sequence.submission_hashes(sequence),
-                    blocked_pending(self.sequence.sequences(), sequence),
-                )
-            })
+        let progress = &ScriptProgress::new(config.transaction_timeout, self.args.confirmations);
+        let pending = (0..self.sequence.sequences().len())
+            .map(|i| (self.sequence.rpc_url(i).to_owned(), self.sequence.pending_hashes(i)))
             .collect::<Vec<_>>();
-        let rpc_urls = (0..self.sequence.sequences().len())
-            .map(|sequence| self.sequence.rpc_url(sequence).to_owned())
-            .collect::<Vec<_>>();
-        let rpc_urls = &rpc_urls;
-        let futs = self
-            .sequence
-            .sequences_mut()
-            .iter_mut()
-            .zip(submission_hashes)
-            .enumerate()
-            .map(|(sequence_idx, (sequence, ((durable_hashes, replayable_hashes), blocked)))| async move {
-                let rpc_url = &rpc_urls[sequence_idx];
-                let provider =
-                    Arc::new(ProviderBuilder::from_config_with_url(config, rpc_url)?.build()?);
-                set_chain_poll_interval(&*provider, sequence.chain);
-                progress_ref
-                    .wait_for_pending(
-                        sequence_idx,
-                        sequence,
-                        &provider,
-                        self.script_config.config.transaction_timeout,
-                        self.args.confirmations,
-                        (&durable_hashes, &replayable_hashes),
-                        &blocked,
-                    )
-                    .await
-            })
-            .collect::<Vec<_>>();
+        let futs = self.sequence.sequences_mut().iter_mut().zip(pending).enumerate().map(
+            |(i, (sequence, (rpc, hashes)))| async move {
+                let provider = ProviderBuilder::from_config_with_url(config, &rpc)?.build()?;
+                set_chain_poll_interval(&provider, sequence.chain);
+                progress.wait_for_pending(i, sequence, &provider, hashes).await
+            },
+        );
 
         let errors = join_all(futs)
             .await
@@ -1198,7 +1167,10 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
             );
         }
 
-        let progress = ScriptProgress::default();
+        let progress = ScriptProgress::new(
+            self.script_config.config.transaction_timeout,
+            self.args.confirmations,
+        );
 
         for i in 0..self.sequence.sequences().len() {
             // In multichain runs, errors from a sequence are prefixed with its chain.
@@ -1482,7 +1454,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     let ordered = self.script_config.evm_opts.networks.is_tempo();
 
                     for (batch_number, batch) in transactions.chunks(batch_size).enumerate() {
-                        seq_progress.inner.write().set_status(&format!(
+                        seq_progress.lock().set_status(&format!(
                             "Sending transactions [{} - {}]",
                             batch_number * batch_size,
                             batch_number * batch_size + std::cmp::min(batch_size, batch.len()) - 1
@@ -1609,11 +1581,11 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             {
                                 // Try to resubmit the transaction
                                 let provider = provider.clone();
-                                let progress = seq_progress.inner.clone();
+                                let progress = seq_progress.clone();
                                 buffer.push(Box::pin(async move {
                                     debug!(err=?res, ?attempt, "retrying transaction ");
                                     let attempt = attempt + 1;
-                                    progress.write().set_status(&format!(
+                                    progress.lock().set_status(&format!(
                                         "retrying transaction {res:?} (attempt {attempt})"
                                     ));
                                     tokio::time::sleep(Duration::from_millis(1000 * attempt)).await;
@@ -1666,27 +1638,16 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             // Checkpoint save
                             self.sequence.save(true, false)?;
 
-                            seq_progress.inner.write().tx_sent(tx_hash);
+                            seq_progress.lock().tx_sent(tx_hash);
                         }
 
                         // Checkpoint save
                         self.sequence.save(true, false)?;
-                        let (durable_hashes, replayable_hashes) =
-                            self.sequence.submission_hashes(i);
-                        let blocked = blocked_pending(self.sequence.sequences(), i);
+                        let hashes = self.sequence.pending_hashes(i);
                         sequence = self.sequence.sequences_mut().get_mut(i).unwrap();
 
-                        let result = progress
-                            .wait_for_pending(
-                                i,
-                                sequence,
-                                &provider,
-                                self.script_config.config.transaction_timeout,
-                                self.args.confirmations,
-                                (&durable_hashes, &replayable_hashes),
-                                &blocked,
-                            )
-                            .await;
+                        let result =
+                            progress.wait_for_pending(i, sequence, &provider, hashes).await;
                         // Checkpoint save, including reverts recorded before a failure.
                         self.sequence.save(true, false)?;
                         result?;
@@ -1695,8 +1656,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     }
 
                     if !awaiting_owners.is_empty() {
-                        seq_progress.inner.write().set_status("Awaiting owner approvals");
-                        seq_progress.inner.write().finish();
+                        seq_progress.lock().set_status("Awaiting owner approvals");
+                        seq_progress.lock().finish();
                         owner_approvals::export(&mut self.sequence, i, &provider, awaiting_owners)
                             .await?;
                         return Ok(true);
@@ -1721,14 +1682,14 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     1 => ", excluding 1 reverted transaction".to_string(),
                     n => format!(", excluding {n} reverted transactions"),
                 };
-                seq_progress.inner.write().set_status(&format!(
+                seq_progress.lock().set_status(&format!(
                     "Total Paid: {} {} ({} gas * avg {} gwei{excluded})\n",
                     paid.trim_end_matches('0'),
                     token_symbol,
                     total_gas,
                     avg_gas_price.trim_end_matches('0').trim_end_matches('.')
                 ));
-                seq_progress.inner.write().finish();
+                seq_progress.lock().finish();
                 Ok::<_, eyre::Report>(false)
             };
             // Later operations wait for the transactions saved for their owners.
