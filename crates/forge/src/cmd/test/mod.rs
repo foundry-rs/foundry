@@ -3023,13 +3023,7 @@ impl TestArgs {
     /// Loads and applies filter from file if only last test run failures performed.
     pub fn filter(&self, config: &Config) -> Result<ProjectPathsAwareFilter> {
         let mut filter = self.filter.clone();
-        let rerun_failures = if self.rerun {
-            let failures = last_run_failures(config);
-            filter.test_pattern = failures.test_pattern;
-            failures.failures
-        } else {
-            None
-        };
+        let rerun_failures = if self.rerun { filter.load_rerun(config) } else { None };
         if filter.path_pattern.is_some() {
             if self.path.is_some() {
                 bail!("Can not supply both --match-path and |path|");
@@ -3039,7 +3033,7 @@ impl TestArgs {
         }
         let mut filter = filter.merge_with_config(config);
         if let Some(failures) = rerun_failures {
-            filter.set_rerun_failures(failures);
+            filter.set_rerun_failures(failures.failures);
         }
         Ok(filter)
     }
@@ -3576,40 +3570,6 @@ fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
     output
 }
 
-struct LastRunFailures {
-    test_pattern: Option<Regex>,
-    failures: Option<Vec<RerunFailure>>,
-}
-
-/// Load persisted filter (with last test run failures) from file.
-fn last_run_failures(config: &Config) -> LastRunFailures {
-    let Ok(filter) = fs::read_to_string(&config.test_failures_file) else {
-        return LastRunFailures { test_pattern: None, failures: None };
-    };
-
-    if let Ok(failures) = serde_json::from_str::<RerunFailures>(&filter) {
-        if failures.failures.is_empty() {
-            return LastRunFailures { test_pattern: None, failures: None };
-        }
-        let test_pattern = failures
-            .failures
-            .iter()
-            .map(|failure| regex::escape(&failure.test))
-            .collect::<Vec<_>>()
-            .join("|");
-        let test_pattern = Regex::new(&test_pattern).ok();
-        return LastRunFailures { test_pattern, failures: Some(failures.failures) };
-    }
-
-    // Legacy format: a plain regex.
-    let test_pattern = Regex::new(&filter)
-        .inspect_err(|e| {
-            _ = sh_warn!("failed to parse test filter from {:?}: {e}", config.test_failures_file)
-        })
-        .ok();
-    LastRunFailures { test_pattern, failures: None }
-}
-
 /// Replace the last run failures, clearing the record when the run succeeds.
 fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
     if outcome.failed() == 0 {
@@ -3619,20 +3579,20 @@ fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
             .results
             .iter()
             .flat_map(|(contract, suite)| {
-                // Tests blocked by a suite failure, such as a failed `setUp()`, rerun by name.
-                let blocked_tests = suite
-                    .blocked_tests
-                    .iter()
-                    .map(|test| test.split('(').next().unwrap_or(test).to_owned());
                 suite
-                    .test_results
-                    .iter()
-                    .filter(|(_, result)| result.status.is_failure())
-                    .flat_map(|(test_name, test_result)| {
-                        rerun_filter_matches(test_name, test_result)
+                    .failures()
+                    .flat_map(|(name, result)| rerun_filter_matches(name, result))
+                    .chain(suite.blocked_tests.iter().map(String::as_str))
+                    .map(move |test| {
+                        // Only rerun the failed symbolic overload.
+                        let kind = TestFunctionKind::classify(test, false, true);
+                        let test = if kind.is_symbolic_test() {
+                            test.to_owned()
+                        } else {
+                            test.split('(').next().unwrap_or(test).to_owned()
+                        };
+                        RerunFailure { contract: contract.clone(), test }
                     })
-                    .chain(blocked_tests)
-                    .map(move |test| RerunFailure { contract: contract.clone(), test })
             })
             .collect::<Vec<_>>();
 
@@ -3647,18 +3607,14 @@ fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
 fn rerun_filter_matches<'a>(
     test_name: &'a str,
     test_result: &'a TestResult,
-) -> impl Iterator<Item = String> + 'a {
-    let predicate_failures =
-        test_result.invariant_failures.iter().filter_map(|failure| failure.predicate_name());
-    let has_predicate_failures = predicate_failures.clone().next().is_some();
-    // Only selected tests have results, so `check*` and `prove*` names are symbolic tests.
-    let fallback = TestFunctionKind::classify(test_name, false, true)
-        .is_any_test()
-        .then(|| test_name.split('(').next())
-        .flatten();
-    predicate_failures
-        .chain(fallback.into_iter().filter(move |_| !has_predicate_failures))
-        .map(str::to_owned)
+) -> impl Iterator<Item = &'a str> {
+    let mut predicates =
+        test_result.invariant_failures.iter().filter_map(|f| f.predicate_name()).peekable();
+    // Only selected tests have results, so `check*` and `prove*` are symbolic here.
+    let fallback = (predicates.peek().is_none()
+        && TestFunctionKind::classify(test_name, false, true).is_any_test())
+    .then_some(test_name);
+    predicates.chain(fallback)
 }
 
 /// Generate test report in JUnit XML report format.

@@ -22,6 +22,10 @@ use std::{
     sync::Arc,
 };
 
+mod rerun;
+
+pub(super) use rerun::RerunFailures;
+
 pub(super) type InputVersions = HashMap<PathBuf, Version>;
 
 /// A failed test persisted for `forge test --rerun`.
@@ -31,13 +35,6 @@ pub struct RerunFailure {
     pub contract: String,
     /// The test signature or invariant predicate name.
     pub test: String,
-}
-
-/// Persisted `forge test --rerun` failures.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RerunFailures {
-    pub version: u8,
-    pub failures: Vec<RerunFailure>,
 }
 
 /// Display names may include compiler version and profile suffixes.
