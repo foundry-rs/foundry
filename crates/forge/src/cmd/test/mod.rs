@@ -323,6 +323,31 @@ impl TestExecutionOptions {
     }
 }
 
+/// Native inputs used for both ABI discovery and coverage cache identity.
+#[derive(Default)]
+pub(super) struct TestInputs {
+    pub(super) files: BTreeSet<PathBuf>,
+}
+
+impl TestInputs {
+    pub(super) fn collect(
+        config: &Config,
+        filter: &ProjectPathsAwareFilter,
+        extra: impl Iterator<Item = PathBuf>,
+    ) -> Self {
+        let mut inputs = Self::default();
+        let extensions = MultiCompilerLanguage::FILE_EXTENSIONS;
+        inputs.files.extend(source_files_iter(&config.src, extensions).chain(extra));
+        for path in source_files_iter(&config.test, extensions) {
+            // Keep fixtures even when the test path doesn't match.
+            if !path.is_sol_test() || filter.matches_path(&path) {
+                inputs.files.insert(path);
+            }
+        }
+        inputs
+    }
+}
+
 /// Config and EVM options for one network pass of a multi-network run.
 struct NetworkPass {
     config: Config,
@@ -1384,12 +1409,7 @@ impl TestArgs {
                 (filter.is_outside_test_roots(&id.source)
                     && filter.matches_contract(&id.name)
                     && is_runnable_test_contract(output, config, &id, artifact, abi)
-                    && matcher
-                        .test_functions(id.identifier(), abi, |contract_id, func, kind| {
-                            filter.matches_test_function_kind_in_contract(contract_id, func, kind)
-                        })
-                        .next()
-                        .is_some())
+                    && matcher.matching_test_functions(filter, &id, abi, false).next().is_some())
                 .then(|| id.identifier())
             })
             .collect::<Vec<_>>();
@@ -1578,20 +1598,14 @@ impl TestArgs {
         test_filter: &ProjectPathsAwareFilter,
     ) -> Result<(BTreeSet<PathBuf>, ProjectCompileOutput)> {
         let mut project = config.create_project(config.cache, true)?;
-        let sources = source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
-            .chain(
-                // Preserve path-filter behavior for conventional test files while still
-                // scanning non-test fixtures under the test root.
-                source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS)
-                    .filter(|path| !path.is_sol_test() || test_filter.matches_path(path)),
-            )
-            .collect::<BTreeSet<_>>();
+        let sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
         // incremental ABI compilation after edits.
         let output = compile_abi_project_cached(
             &mut project,
             ProjectCompiler::new()
                 .external_compilers(config)
+                .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
                 .source_order_fallback(
                     source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
@@ -1717,7 +1731,7 @@ impl TestArgs {
             compiled.config,
             compiled.evm_opts,
             &compiled.output,
-            &compiled.filter,
+            compiled.filter,
             TestExecutionOptions {
                 replay_symbolic_artifact: compiled.replay_symbolic_artifact,
                 selected_sources: compiled.selected_sources,
@@ -1842,7 +1856,11 @@ impl TestArgs {
                             )),
                     )
                 };
-                compiler.files(files.iter().cloned()).input_versions(&versions).compile(&project)
+                compiler
+                    .allow_empty(filter.is_rerun())
+                    .files(files.iter().cloned())
+                    .input_versions(&versions)
+                    .compile(&project)
             };
             let mut output = compile(&files);
             let mut reresolved = false;
@@ -2026,7 +2044,7 @@ impl TestArgs {
         mut config: Config,
         mut evm_opts: EvmOpts,
         output: &ProjectCompileOutput,
-        filter: &ProjectPathsAwareFilter,
+        mut resolved: ProjectPathsAwareFilter,
         mut execution: TestExecutionOptions,
     ) -> Result<TestOutcome> {
         self.ensure_mutation_mode_compatible(execution.coverage)?;
@@ -2035,18 +2053,15 @@ impl TestArgs {
             bail!("`fuzz.run` must be greater than 0");
         }
 
-        let mut resolved = filter.clone();
         resolved.resolve_script_names(output, &mut execution.inline_config)?;
+        let matcher = TestFunctionMatcher::new(
+            &config,
+            &execution.inline_config,
+            execution.replay_symbolic_artifact.as_ref(),
+        );
         let filter = &resolved;
         if self.list {
-            return list_from_output(
-                output,
-                &config,
-                &execution.inline_config,
-                filter,
-                self.fuzz_only,
-                execution.replay_symbolic_artifact.as_ref(),
-            );
+            return list_from_output(output, &config, &matcher, filter, self.fuzz_only);
         }
 
         execution.fuzz_input =
@@ -3432,19 +3447,14 @@ fn matching_test_contracts<'a>(
 fn list_from_output(
     output: &ProjectCompileOutput,
     config: &Config,
-    inline_config: &InlineConfig,
+    matcher: &TestFunctionMatcher<'_>,
     filter: &ProjectPathsAwareFilter,
     fuzz_only: bool,
-    symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
 ) -> Result<TestOutcome> {
-    let matcher = TestFunctionMatcher::new(config, inline_config, symbolic_artifact_replay);
     let mut results = BTreeMap::<String, BTreeMap<String, Vec<String>>>::new();
-    for (id, _, abi) in matching_test_contracts(output, config, &matcher, filter) {
+    for (id, _, abi) in matching_test_contracts(output, config, matcher, filter) {
         let tests = matcher
-            .test_functions(id.identifier(), abi, |contract, func, kind| {
-                (!fuzz_only || kind.is_fuzz_test() || kind.is_invariant_test())
-                    && filter.matches_test_function_kind_in_contract(contract, func, kind)
-            })
+            .matching_test_functions(filter, &id, abi, fuzz_only)
             .map(|func| func.name.clone())
             .collect::<Vec<_>>();
         if !tests.is_empty() {

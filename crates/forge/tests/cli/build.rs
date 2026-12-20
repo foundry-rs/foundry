@@ -320,11 +320,22 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]],
     );
+    let listing = r#"{"native/src/lib.fe":{"Counter":["testExternalArtifactIsDeployable"]}}"#;
     cmd.forge_fuse()
         .args(["test", "--list", "--json", "--match-path", "native/**"])
-        .assert_json_stdout(str![[r#"
-{"native/src/lib.fe":{"Counter":["testExternalArtifactIsDeployable"]}}
-"#]]);
+        .assert_json_stdout(listing);
+
+    // External tests under the script root have no native compiler job to recover.
+    prj.create_file(
+        "cache/test-failures",
+        r#"{"version":1,"failures":[
+            {"contract":"native/src/lib.fe:Counter","test":"testExternalArtifactIsDeployable"}
+        ]}"#,
+    );
+    let mut rerun = prj.forge_command();
+    rerun.env("FOUNDRY_SCRIPT", "native");
+    rerun.args(["test", "--rerun", "--list", "--json"]).assert_json_stdout(listing);
+
     cmd.forge_fuse()
         .args(["coverage", "--report", "lcov", "--match-contract", "^Counter$"])
         .assert_success()

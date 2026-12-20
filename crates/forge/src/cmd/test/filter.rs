@@ -4,6 +4,7 @@ use clap::Parser;
 use eyre::Result;
 use foundry_common::{
     TestFilter, TestFunctionKind,
+    external_compiler::is_builtin_compiler_source,
     fs::{canonicalize_path, normalize_path},
 };
 use foundry_compilers::{
@@ -250,7 +251,7 @@ pub struct ProjectPathsAwareFilter {
 impl ProjectPathsAwareFilter {
     /// Returns true if the filter is empty.
     pub const fn is_empty(&self) -> bool {
-        self.args_filter.is_empty()
+        !self.is_rerun() && self.args_filter.is_empty()
     }
 
     /// Returns the CLI arguments.
@@ -278,9 +279,14 @@ impl ProjectPathsAwareFilter {
         self.rerun_failures.as_deref()
     }
 
+    pub(in crate::cmd) const fn is_rerun(&self) -> bool {
+        self.rerun_failures.is_some()
+    }
+
     /// Script inputs outside both discovery roots are only built directly by coverage.
     fn script_only(&self, path: &Path) -> bool {
         self.paths.is_script(path)
+            && is_builtin_compiler_source(path)
             && !self.paths.is_test(path)
             && !self.paths.root.join(path).starts_with(&self.paths.sources)
     }
