@@ -351,7 +351,7 @@ pub(crate) fn count_runnable_invariant_campaign_anchors(
 
     let functions = abi
         .functions()
-        .filter(|func| filter.matches_test_function(func))
+        .filter(|func| filter.matches_test_function_in_contract(scope.contract_name, func))
         .filter(|func| {
             function_matches_network_pass(
                 scope.all_override_networks,
@@ -6880,6 +6880,7 @@ fn replay_fuzz_minimize<FEN: FoundryEvmNetwork>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::test::{FilterArgs, RerunFailure};
     use foundry_common::EmptyTestFilter;
     use foundry_config::NatSpec;
 
@@ -7144,11 +7145,11 @@ mod tests {
         assert!(!frontier_comparison_flipped(site, true, &[comparison(address, 8, 2, 1)]));
     }
 
-    fn count_anchors(abi: &JsonAbi, inline_config: &InlineConfig) -> usize {
+    fn anchor_count(abi: &JsonAbi, inline_config: &InlineConfig, filter: &dyn TestFilter) -> usize {
         let config = Config::default();
         count_runnable_invariant_campaign_anchors(
             abi,
-            &EmptyTestFilter::default(),
+            filter,
             InvariantCampaignScope {
                 config: &config,
                 inline_config,
@@ -7169,7 +7170,15 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(count_anchors(&abi, &InlineConfig::new()), 3);
+        let inline_config = InlineConfig::new();
+        assert_eq!(anchor_count(&abi, &inline_config, &EmptyTestFilter::default()), 3);
+
+        let mut filter = FilterArgs::default().merge_with_config(&Config::default());
+        filter.set_rerun_failures(vec![RerunFailure {
+            contract: CONTRACT_NAME.to_owned(),
+            test: "invariantOptimizeA()".to_owned(),
+        }]);
+        assert_eq!(anchor_count(&abi, &inline_config, &filter), 1);
     }
 
     #[test]
@@ -7189,7 +7198,7 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(count_anchors(&abi, &inline_config), 2);
+        assert_eq!(anchor_count(&abi, &inline_config, &EmptyTestFilter::default()), 2);
     }
 
     #[test]
@@ -7257,7 +7266,7 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(count_anchors(&abi, &inline_config), 2);
+        assert_eq!(anchor_count(&abi, &inline_config, &EmptyTestFilter::default()), 2);
     }
 
     #[test]

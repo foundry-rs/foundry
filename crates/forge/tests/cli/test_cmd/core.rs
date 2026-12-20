@@ -1057,9 +1057,10 @@ contract TestFails is Test {
 "#;
     prj.add_test("RerunMixed.t.sol", source);
 
-    // Rerun selection must override the configured pattern, just as the initial CLI filter does.
+    // Ordinary reruns still override an explicit test pattern.
     cmd.args(["test", "--match-test", "^test[AB]", "-j1"]).assert_failure();
-    cmd.forge_fuse().args(["test", "--rerun", "-j1"]).assert_failure().stdout_eq(str![[r#"
+    cmd.forge_fuse().args(["test", "--rerun", "--mt", "testB", "-j1"]);
+    cmd.assert_failure().stdout_eq(str![[r#"
 No files changed, compilation skipped
 
 Ran 1 test for test/RerunMixed.t.sol:SetupFails
