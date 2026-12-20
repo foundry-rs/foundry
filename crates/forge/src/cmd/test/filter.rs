@@ -24,6 +24,7 @@ use std::{
 };
 
 mod rerun;
+use rerun::RerunPlan;
 
 pub(super) use rerun::RerunFailures;
 
@@ -238,7 +239,7 @@ impl fmt::Display for FilterArgs {
 pub struct ProjectPathsAwareFilter {
     args_filter: FilterArgs,
     paths: ProjectPathsConfig,
-    rerun_failures: Option<Vec<RerunFailure>>,
+    rerun_failures: Option<RerunPlan>,
     /// Scripts selected by contract name during discovery, before suffixes can change.
     selected_scripts: Option<Vec<SelectedScript>>,
     /// Artifact paths whose file stems collide across independently cached jobs.
@@ -267,16 +268,6 @@ impl ProjectPathsAwareFilter {
     /// Returns the project paths.
     pub const fn paths(&self) -> &ProjectPathsConfig {
         &self.paths
-    }
-
-    /// Sets exact contract/test pairs persisted by `forge test --rerun`.
-    pub fn set_rerun_failures(&mut self, failures: Vec<RerunFailure>) {
-        self.rerun_failures = Some(failures);
-    }
-
-    /// Returns exact contract/test pairs persisted by `forge test --rerun`.
-    pub fn rerun_failures(&self) -> Option<&[RerunFailure]> {
-        self.rerun_failures.as_deref()
     }
 
     pub(in crate::cmd) const fn is_rerun(&self) -> bool {
@@ -557,7 +548,7 @@ impl TestFilter for ProjectPathsAwareFilter {
         if !kind.is_any_test() || !self.args_filter.matches_test(&signature) {
             return false;
         }
-        let Some(failures) = &self.rerun_failures else { return true };
+        let Some(failures) = self.rerun_failures() else { return true };
         let name = signature.split('(').next().unwrap_or(&signature);
         failures.iter().any(|failure| {
             self.matches_rerun_contract(&failure.contract, contract_id)

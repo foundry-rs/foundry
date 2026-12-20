@@ -2,7 +2,7 @@
 
 use super::{
     ArtifactOutput, ConfigurableArtifacts, FilterArgs, ProjectCompileOutput,
-    ProjectPathsAwareFilter, RerunFailure, input_importers, original_name, source_name,
+    ProjectPathsAwareFilter, RerunFailure, TestFilter, input_importers, original_name, source_name,
 };
 use foundry_common::{fs, sh_warn};
 use foundry_compilers::{ArtifactFile, artifacts::ConfigurableContractArtifact};
@@ -12,8 +12,9 @@ use regex::Regex;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 /// Persisted `forge test --rerun` failures.
@@ -24,6 +25,43 @@ pub(in crate::cmd::test) struct RerunFailures {
     /// A filtered build may omit both suffixes from a script's suite name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     scripts: BTreeMap<String, ScriptArtifact>,
+}
+
+/// Group script tests once. A filtered build can change the suite key but not
+/// which signatures failed. Keep the public flat view for mutation and debugging.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RerunPlan {
+    ordinary: Vec<RerunFailure>,
+    scripts: BTreeMap<String, ScriptTarget>,
+    script_pattern: Option<regex::Regex>,
+    pairs: OnceLock<Vec<RerunFailure>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ScriptTarget {
+    tests: BTreeSet<String>,
+}
+
+impl RerunPlan {
+    fn matches_signature(&self, args: &FilterArgs, signature: &str) -> bool {
+        args.matches_test(signature)
+            && self.script_pattern.as_ref().is_none_or(|p| p.is_match(signature))
+    }
+
+    fn failures(&self) -> &[RerunFailure] {
+        if self.scripts.is_empty() {
+            return &self.ordinary;
+        }
+        self.pairs.get_or_init(|| {
+            let mut pairs = self.ordinary.clone();
+            for (contract, target) in &self.scripts {
+                for test in &target.tests {
+                    pairs.push(RerunFailure { contract: contract.clone(), test: test.clone() });
+                }
+            }
+            pairs
+        })
+    }
 }
 
 type ScriptFile = ArtifactFile<ConfigurableContractArtifact>;
@@ -86,6 +124,55 @@ impl FilterArgs {
 }
 
 impl ProjectPathsAwareFilter {
+    /// Sets exact contract/test pairs persisted by `forge test --rerun`.
+    pub fn set_rerun_failures(&mut self, failures: Vec<RerunFailure>) {
+        self.rerun_failures = Some(RerunPlan { ordinary: failures, ..Default::default() });
+    }
+
+    /// Returns exact contract/test pairs persisted by `forge test --rerun`.
+    pub fn rerun_failures(&self) -> Option<&[RerunFailure]> {
+        self.rerun_failures.as_ref().map(RerunPlan::failures)
+    }
+
+    /// Apply contract filters to recorded names once. A filtered build can drop a
+    /// suite's version or profile suffix, but the exact failure pairs still apply.
+    pub(in crate::cmd::test) fn select_rerun_failures(
+        &mut self,
+        record: RerunFailures,
+        pattern: Option<&regex::Regex>,
+    ) {
+        let mut plan = RerunPlan { script_pattern: pattern.cloned(), ..Default::default() };
+        for failure in record.failures {
+            let Some((source, suite)) = failure.contract.rsplit_once(':') else { continue };
+            let source = Path::new(source);
+            let saved = record.scripts.get(&failure.contract);
+            let name = saved.and_then(|job| job.selected_as.as_deref()).unwrap_or(suite);
+            if !self.matches_contract(name) {
+                continue;
+            }
+            // Ordinary reruns override --mt. Only scripts need explicit signature
+            // filtering before checking for missing inputs. Bare names wait for ABI.
+            if !self.script_only(source) {
+                plan.ordinary.push(failure);
+                continue;
+            }
+            if !self.matches_path(source)
+                || (failure.test.contains('(')
+                    && !plan.matches_signature(self.args(), &failure.test))
+            {
+                continue;
+            }
+            let source = source_name(source, &self.paths.root);
+            let target = plan.scripts.entry(format!("{}:{suite}", source.display())).or_default();
+            target.tests.insert(failure.test);
+        }
+        self.rerun_failures = Some(plan);
+    }
+
+    pub(in crate::cmd) fn has_script_targets(&self) -> bool {
+        self.rerun_failures.as_ref().is_some_and(|plan| !plan.scripts.is_empty())
+    }
+
     /// Resolve one active build, ignoring artifacts cached for other inputs.
     fn script_build(
         &self,

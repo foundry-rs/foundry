@@ -1817,7 +1817,11 @@ impl TestArgs {
                 .dynamic_test_linking(config.dynamic_test_linking)
                 .quiet(shell::is_json() || self.junit)
         };
-        let (output, selected_sources, inline_config) = if self.list {
+        let (output, selected_sources, inline_config) = if self.list && filter.has_script_targets()
+        {
+            let (_, output) = self.compile_test_abis(&config, &filter)?;
+            (output, BTreeSet::new(), None)
+        } else if self.list {
             let compiler = compiler().external_artifacts(false);
             // Only the ABI is needed to list tests, so skip the full compile when possible.
             let compiler = if filter.args().path_pattern.is_some()
@@ -3052,8 +3056,8 @@ impl TestArgs {
             filter.path_pattern = self.path.clone();
         }
         let mut filter = filter.merge_with_config(config);
-        if let Some(failures) = rerun_failures {
-            filter.set_rerun_failures(failures.failures);
+        if let Some(record) = rerun_failures {
+            filter.select_rerun_failures(record, self.filter.test_pattern.as_ref());
         }
         Ok(filter)
     }

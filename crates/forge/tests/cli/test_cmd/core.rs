@@ -5,8 +5,10 @@ use foundry_compilers::{
     multi::MultiCompilerSettings,
 };
 use foundry_test_utils::{
-    TestProject, str,
-    util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION},
+    TestCommand, TestProject,
+    snapbox::cmd::OutputAssert,
+    str,
+    util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION, read_string},
 };
 use regex::Regex;
 use serde_json::{Value, json};
@@ -660,8 +662,12 @@ Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
 const IMPORT_DEPLOY: &str = r#"import "../script/Deploy.s.sol";"#;
 const FAILING_SCRIPT: &str = r#"pragma solidity ^0.8.0;
 contract Deploy { function testDeploy() public pure { revert("broken"); } }"#;
+const DEPLOY_FAILURE: &str = r#"{"script/Deploy.s.sol:Deploy": {
+    "test_results": {"testDeploy()": {"status":"Failure", "reason":"broken", "...":"{...}"}},
+    "...":"{...}"
+}}"#;
 const FAILING_TEST: &str = "contract Selected { function testOther() public pure { revert(); } }";
-const SCRIPT_PROFILES: &str = r#"[profile.default]
+pub(super) const SCRIPT_PROFILES: &str = r#"[profile.default]
 additional_compiler_profiles = [{ name = "prod", via_ir = true }]
 compilation_restrictions = [{ paths = "test/Prod*.sol", via_ir = true }]
 "#;
@@ -679,15 +685,11 @@ fn assert_script_job(prj: &TestProject, version: &str, profile: &str) {
     assert!(entry.contains(&version.parse().unwrap(), profile));
 }
 
-fn check_deploy(prj: &TestProject, args: &[&str]) {
-    let expected = r#"{"script/Deploy.s.sol:Deploy": {
-        "test_results": {"testDeploy()": {"status":"Failure", "reason":"broken", "...":"{...}"}},
-        "...":"{...}"
-    }}"#;
+fn check_deploy(prj: &TestProject, args: &[&str]) -> OutputAssert {
     prj.forge_command()
         .args(["test", "--json"])
         .args(args)
-        .assert_json_stdout_with_status(false, expected);
+        .assert_json_stdout_with_status(false, DEPLOY_FAILURE)
 }
 
 #[forgetest]
@@ -972,6 +974,29 @@ contract Deploy {
         })
         .to_string(),
     );
+}
+
+const FAILURES: &str = "cache/test-failures";
+
+fn failures(prj: &TestProject) -> String {
+    read_string(prj.root().join(FAILURES))
+}
+
+fn rerun(prj: &TestProject, args: &[&str]) -> TestCommand {
+    let mut cmd = prj.forge_command();
+    cmd.args(["test", "--rerun", "--json"]).args(args);
+    cmd
+}
+
+#[forgetest]
+fn rerun_filters_before_checking_script_jobs(prj: _, cmd: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    prj.add_test("Selected.t.sol", FAILING_TEST);
+    cmd.arg("test").assert_failure();
+    let original = failures(&prj);
+    rerun(&prj, &["--mt", "^testMissing", "--list"])
+        .assert_json_stdout(r#"{"test/Selected.t.sol":{"Selected":["testOther"]}}"#);
+    assert_eq!(failures(&prj), original);
 }
 
 #[forgetest_init]
