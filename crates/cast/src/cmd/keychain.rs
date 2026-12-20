@@ -40,6 +40,7 @@ use foundry_common::{
 };
 use foundry_config::Config;
 use foundry_wallets::{WalletOpts, WalletSigner, wallet_browser::signer::BrowserSigner};
+use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Display;
@@ -761,9 +762,7 @@ impl KeychainSubcommand {
             } => {
                 let fee_token = fee_token.or(tempo.fee_token);
                 let mut doctor = Doctor::new(root_account, key_address, fee_token);
-                doctor
-                    .run(key_address, root_account, to, selector, recipient, &mut tempo, rpc)
-                    .await;
+                doctor.run(to, selector, recipient, &mut tempo, rpc).await;
                 doctor.finish()
             }
             Self::Authorize {
@@ -875,16 +874,15 @@ impl KeychainSubcommand {
                 Ok(())
             }
             Self::UpdateLimit { key_address, token, new_limit, force, tx, send_tx } => {
-                send_keychain_call(
-                    &IAccountKeychain::updateSpendingLimitCall {
-                        keyId: key_address,
-                        token,
-                        newLimit: new_limit,
-                    },
+                KeychainPolicySubcommand::SetLimit {
+                    key_address,
+                    token,
+                    amount: new_limit,
+                    period: None,
                     tx,
-                    &send_tx,
-                    force,
-                )
+                    send_tx,
+                }
+                .run(force)
                 .await
             }
             Self::SetScope { key_address, scope, force, tx, send_tx } => {
@@ -897,13 +895,9 @@ impl KeychainSubcommand {
                 .await
             }
             Self::RemoveScope { key_address, target, force, tx, send_tx } => {
-                send_keychain_call(
-                    &IAccountKeychain::removeAllowedCallsCall { keyId: key_address, target },
-                    tx,
-                    &send_tx,
-                    force,
-                )
-                .await
+                KeychainPolicySubcommand::RemoveTarget { key_address, target, tx, send_tx }
+                    .run(force)
+                    .await
             }
             Self::Policy { force, command } => command.run(force).await,
         }
@@ -916,16 +910,17 @@ impl KeyAuthorizationSubcommand {
             Self::Encode { authorization, account } => {
                 let authorization = authorization.into_authorization(account)?;
                 let encoded = alloy_rlp::encode(&authorization);
+                let hex = hex::encode_prefixed(&encoded);
                 print_json_or(
                     json!({
-                        "key_authorization": hex::encode_prefixed(&encoded),
+                        "key_authorization": hex,
                         "signature_hash": authorization.signature_hash(),
                         "rlp_length": encoded.len(),
                         "is_admin": authorization.is_admin(),
                         "account": authorization.account,
                         "witness": authorization.witness(),
                     }),
-                    hex::encode_prefixed(&encoded),
+                    hex,
                 )
             }
             Self::Sign { authorization, configurable, rpc, account, wallet } => {
@@ -1418,21 +1413,12 @@ impl Doctor {
 
     /// Unwraps `result`, recording the failing step and stopping the diagnosis on `Err`.
     fn attempt<T>(&mut self, result: Result<T, DoctorStep>) -> Option<T> {
-        match result {
-            Ok(value) => Some(value),
-            Err(step) => {
-                self.steps.push(step);
-                None
-            }
-        }
+        result.map_err(|step| self.steps.push(step)).ok()
     }
 
     /// Diagnoses access-key signing failures, stopping at the first failing step.
-    #[allow(clippy::too_many_arguments)]
     async fn run(
         &mut self,
-        key_address: Option<Address>,
-        root_account: Option<Address>,
         to: Option<Address>,
         selector: Option<[u8; 4]>,
         recipient: Option<Address>,
@@ -1442,6 +1428,7 @@ impl Doctor {
         let resolved_expires_at = tempo.resolve_expires();
 
         // Step 1: Tempo Accounts store lookup.
+        let DoctorContext { key_address, root_account, .. } = self.context;
         let (step, candidates) =
             self.attempt(collect_local_candidates(key_address, root_account))?;
         self.steps.push(step);
@@ -2287,15 +2274,14 @@ fn match_allowed_call(
         Some(r) => AllowedCallMatch::Denied(format!(
             "recipient {r} not in allowed list for {selector_str} on {target}"
         )),
-        None => {
-            let mut recipients = Vec::new();
-            for recipient in matching_rules.iter().flat_map(|rule| &rule.recipients) {
-                if !recipients.contains(recipient) {
-                    recipients.push(*recipient);
-                }
-            }
-            AllowedCallMatch::RecipientRestricted(recipients)
-        }
+        None => AllowedCallMatch::RecipientRestricted(
+            matching_rules
+                .into_iter()
+                .flat_map(|rule| &rule.recipients)
+                .copied()
+                .unique()
+                .collect(),
+        ),
     }
 }
 
@@ -2757,9 +2743,10 @@ fn print_signed_key_authorization(
     authorized_key_type: AuthSignatureType,
 ) -> Result<()> {
     let encoded = alloy_rlp::encode(signed);
+    let hex = hex::encode_prefixed(&encoded);
     print_json_or(
         json!({
-            "signed_key_authorization": hex::encode_prefixed(&encoded),
+            "signed_key_authorization": hex,
             "signature_hash": signature_hash,
             "rlp_length": encoded.len(),
             "signer": signer_address,
@@ -2769,7 +2756,7 @@ fn print_signed_key_authorization(
             "is_admin": signed.authorization().is_admin(),
             "account": signed.authorization().account,
         }),
-        hex::encode_prefixed(&encoded),
+        hex,
     )
 }
 

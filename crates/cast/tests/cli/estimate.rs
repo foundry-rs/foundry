@@ -98,12 +98,7 @@ fn estimate_eip7702_auth_disclosure_declined(prj: _, cmd: _) {
     .stdin("n\n")
     .assert_success()
     .stdout_eq(str![""])
-    .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 }
 
 #[casttest]
@@ -157,10 +152,7 @@ async fn estimate_eip7702_auth_disclosure_accepted_and_forced(cmd: _) {
         .arg("--json")
         .stdin("y\n")
         .assert_success()
-        .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] "#]])
+        .stderr_eq(EIP7702_PROMPT)
         .get_output()
         .stdout_lossy();
     let output: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -320,12 +312,7 @@ fn estimate_access_key_eip7702_auth_disclosure_declined(prj: _, cmd: _) {
     .stdin("n\n")
     .assert_success()
     .stdout_eq(str![""])
-    .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 }
 
 // `--curl` prints the estimate request of a sponsored transaction, not a sponsor lookup.
