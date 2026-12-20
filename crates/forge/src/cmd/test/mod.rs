@@ -1630,6 +1630,7 @@ impl TestArgs {
             bail!("Compilation failed");
         }
 
+        test_filter.check_excluded_inputs(&project, &output, &inputs.excluded)?;
         Ok((inputs.files, output))
     }
 

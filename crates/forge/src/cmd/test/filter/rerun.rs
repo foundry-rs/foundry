@@ -72,6 +72,19 @@ impl RerunPlan {
             .filter(move |signature| self.matches_signature(filter, signature))
     }
 
+    /// Without an artifact, a bare name might still match an excluded build.
+    fn keep_test<'a>(
+        &self,
+        args: &FilterArgs,
+        test: &str,
+        files: impl Iterator<Item = &'a ScriptFile>,
+    ) -> bool {
+        let mut files = files.peekable();
+        test.contains('(')
+            || files.peek().is_none()
+            || self.signatures(args, test, files).next().is_some()
+    }
+
     fn failures(&self) -> &[RerunFailure] {
         if self.scripts.is_empty() {
             return &self.ordinary;
@@ -145,6 +158,29 @@ impl ScriptTarget {
             || [(false, true), (true, false), (true, true)]
                 .into_iter()
                 .any(|(v, p)| suite_name(name, job, v, p) == suite)
+    }
+
+    /// Check the job even if an importer was renamed. Isolate each candidate so an
+    /// unrelated excluded root with incompatible settings cannot affect the result.
+    fn has_excluded_importer(
+        &self,
+        project: &Project,
+        graph: &Graph<MultiCompilerParser>,
+        script: &Path,
+        suite: &str,
+    ) -> Result<bool> {
+        let Some(&script_id) = graph.files().get(script) else { return Ok(false) };
+        let version = self.version_hint(project, suite);
+        for (id, input) in graph.input_nodes().enumerate() {
+            if graph.node_ids(id).contains(&script_id)
+                && let Some((version, profile)) =
+                    input_job(project, input.unpack(), version.as_ref())?
+                && self.matches_job(suite, (&version, &profile))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -383,6 +419,56 @@ impl ProjectPathsAwareFilter {
         Ok(versions)
     }
 
+    /// Distinguish a removed import from an excluded importer without compiling excluded files.
+    pub(in crate::cmd) fn check_excluded_inputs(
+        &self,
+        project: &Project,
+        output: &ProjectCompileOutput,
+        excluded: &BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        if excluded.is_empty() {
+            return Ok(());
+        }
+        let Some(plan) = &self.rerun_failures else { return Ok(()) };
+        let root = &self.paths.root;
+        let graph = output.graph();
+        let mut omitted = None;
+        for (contract, target) in &plan.scripts {
+            let Some((script, suite)) = contract.rsplit_once(':') else { continue };
+            let path = root.join(script);
+            if project.sparse_output.as_ref().is_some_and(|skip| !skip.is_match(&path)) {
+                continue;
+            }
+            let files = script_files(output, &path, root, suite);
+            let active = |job| input_importers(graph, &path, job).next().is_some();
+            if let Some(job) = &target.job {
+                let standalone = job.input.as_deref().is_some_and(|p| self.script_only(p));
+                if (standalone && !graph.is_input_file(&path)) || active(job.job()) {
+                    continue;
+                }
+            } else if files.clone().any(|file| {
+                let job = (&file.version, file.profile.as_str());
+                target.matches_job(suite, job) && active(job)
+            }) {
+                continue;
+            }
+            if !path.is_file()
+                || !target.tests.iter().any(|test| plan.keep_test(self.args(), test, files.clone()))
+            {
+                continue;
+            }
+            let omitted = match &omitted {
+                Some(graph) => graph,
+                None => omitted.insert(input_graph(project, excluded)?),
+            };
+            if !target.has_excluded_importer(project, omitted, &path, suite)? {
+                continue;
+            }
+            eyre::bail!("Cannot rerun {} without a matching compilation input", script);
+        }
+        Ok(())
+    }
+
     /// Resolve one active build, ignoring artifacts cached for other inputs.
     fn script_build<'a>(
         &self,
@@ -481,6 +567,18 @@ impl ProjectPathsAwareFilter {
                 continue;
             }
 
+            let path = self.paths.root.join(source);
+            let mut files = script_files(output, &path, &self.paths.root, suite);
+            tests.retain(|test| plan.keep_test(self.args(), test, files.clone()));
+            if tests.is_empty() {
+                continue;
+            }
+            let standalone = target.job.as_ref().is_some_and(|job| {
+                job.input.as_deref().is_some_and(|p| self.script_only(p)) && path.is_file()
+            });
+            if !standalone && files.next().is_none() {
+                continue;
+            }
             if matches!(build, ScriptBuild::Ambiguous) {
                 eyre::bail!(
                     "Ambiguous script failure {contract}. Run the original test selection again to record the compiler version and profile."

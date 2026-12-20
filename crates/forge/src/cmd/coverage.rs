@@ -488,6 +488,7 @@ impl CoverageArgs {
                 compile(&project)?
             }
         };
+        filter.check_excluded_inputs(&project, &output, &inputs.excluded)?;
         let output = output.with_stripped_file_prefixes(project.root());
 
         Ok((project, output))

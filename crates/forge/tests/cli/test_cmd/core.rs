@@ -986,6 +986,14 @@ Ran 1 test for script/Deploy.s.sol:Deploy[..]
             false,
             r#"{"script/Deploy.s.sol:Deploy":"{...}","test/Default.t.sol:Selected":"{...}"}"#,
         );
+    rerun_error(&prj, &["test", "--nmp", "test/Prod*"], NO_INPUT);
+    // A renamed importer can still build prod.
+    let test = &prj.paths().tests;
+    let prod = test.join("ProdRenamed.t.sol");
+    std::fs::rename(test.join("Prod.t.sol"), &prod).unwrap();
+    for flag in ["--nmp", "--skip"] {
+        rerun_error(&prj, &["test", flag, "test/ProdRenamed*"], NO_INPUT);
+    }
 }
 
 #[forgetest]
@@ -1020,6 +1028,9 @@ contract Deploy {
 }
 
 const FAILURES: &str = "cache/test-failures";
+const NO_INPUT: &str = "Cannot rerun script/Deploy.s.sol without a matching compilation input";
+const PASSING_TEST: &str = "contract Selected { function testOther() public pure {} }";
+const SELECTED: &str = r#"{"test/Selected.t.sol:Selected":"{...}"}"#;
 
 pub(super) fn legacy_script(prj: &TestProject, suite: &str, test: &str) {
     let failure = json!({"contract": format!("script/Deploy.s.sol:{suite}"), "test": test});
@@ -1050,6 +1061,128 @@ fn rerun_error(prj: &TestProject, args: &[&str], message: &str) {
     let error = prj.forge_command().args(args).arg("--rerun").assert_failure();
     error.stderr_eq(format!("{prefix}Error: {message}\n"));
     assert_eq!(failures(prj), saved);
+}
+
+#[forgetest]
+fn rerun_failure_in_imported_script(prj: _, cmd: _) {
+    let script = r#"contract Deploy {
+    function testDeploy() public pure { revert("broken"); }
+    function testDeploy(uint256) public pure {}
+}"#;
+    prj.add_script("Deploy.s.sol", script);
+    prj.update_config(|c| c.skip.push("test/Helper.t.sol".parse().unwrap()));
+    prj.add_test("Helper.t.sol", IMPORT_DEPLOY);
+    let smoke =
+        r#"import "./Helper.t.sol"; contract Smoke { function testDeploy() public pure {} }"#;
+    prj.add_test("Smoke.t.sol", smoke);
+    cmd.arg("test").assert_failure();
+    for flag in ["--nmp", "--skip"] {
+        rerun_error(&prj, &["test", flag, "test/*"], NO_INPUT);
+        rerun_error(&prj, &["test", flag, "test/*", "--mt", r"^testDeploy\(\)$"], NO_INPUT);
+        rerun_error(&prj, &["test", flag, "test/*", "--nmt", "^testDeploy$"], NO_INPUT);
+    }
+
+    rerun_error(&prj, &["test", "--skip", "test/*", "--nmp", "test/Missing*"], NO_INPUT);
+
+    // Prefer the saved input through a skipped helper, then follow its replacement.
+    prj.add_test("Broken.t.sol", "contract Broken { invalid }");
+    prj.add_test("Other.t.sol", &format!("{IMPORT_DEPLOY} contract Other {{}}"));
+    prj.clear_artifacts();
+    check_deploy(&prj, &["--rerun", "--nmp", "test/Broken.t.sol"]);
+    assert!(prj.artifacts().join("Smoke.t.sol/Smoke.json").is_file());
+    assert!(!prj.artifacts().join("Other.t.sol").exists());
+    prj.add_test("Smoke.t.sol", "pragma solidity =0.8.99; contract Smoke {}");
+    check_deploy(&prj, &["--rerun", "--mp", "script/*", "--mt", r"^testDeploy\(\)$"]);
+    assert!(prj.artifacts().join("Other.t.sol/Other.json").is_file());
+
+    // A removed import is stale even when a different file is excluded.
+    let saved = failures(&prj);
+    for file in ["Smoke.t.sol", "Other.t.sol", "Helper.t.sol"] {
+        prj.add_test(file, "");
+    }
+    for flag in ["--skip", "--nmp"] {
+        let path = prj.create_file(FAILURES, &saved);
+        rerun(&prj, &[flag, "test/Broken.t.sol"]).assert_json_stdout("{}");
+        assert!(!path.exists());
+    }
+}
+
+#[forgetest]
+fn rerun_preserves_imported_script_versions_and_profiles(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    // Flexible needs its own solc even though Prod imports it with an older solc.
+    prj.add_test("Anchor.t.sol", "contract Anchor {}");
+    let flex = format!("pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION}; {IMPORT_DEPLOY}");
+    let old = format!("pragma solidity ={OTHER_SOLC_VERSION};");
+    let flexible = prj.add_test("Flexible.t.sol", &flex);
+    let prod = prj.add_test("Prod.t.sol", &format!(r#"{old} import "./Flexible.t.sol";"#));
+    let other = prj
+        .add_test("Other.t.sol", &format!(r#"{old} import "./Prod.t.sol"; contract Other {{}}"#));
+    cmd.arg("test").assert_failure();
+    prj.clear_artifacts();
+    let current = format!("script/Deploy.s.sol:Deploy.{SOLC_VERSION}.default");
+    let pinned = format!("script/Deploy.s.sol:Deploy.{OTHER_SOLC_VERSION}.prod");
+    let both = json!({current: "{...}", pinned: "{...}"}).to_string();
+    rerun(&prj, &[]).assert_json_stdout_with_status(false, &both);
+    assert!(!prj.artifacts().join("Other.t.sol").exists());
+    assert!(!prj.artifacts().join("Anchor.t.sol").exists());
+
+    // Each replacement importer must inherit only its own profile's compiler.
+    for file in [flexible, prod, other] {
+        std::fs::remove_file(file).unwrap();
+    }
+    prj.add_test("Moved.t.sol", &flex);
+    prj.add_test("ProdMoved.t.sol", &format!("{old} {IMPORT_DEPLOY}"));
+    rerun(&prj, &["--mp", "script/*"]).assert_json_stdout_with_status(false, both);
+    prj.clear();
+    let pattern = format!(r"^Deploy\.{}\.prod$", regex::escape(OTHER_SOLC_VERSION));
+    check_deploy(&prj, &["--mc", &pattern]);
+    check_deploy(&prj, &["--rerun", "--mc", &pattern]);
+}
+
+#[forgetest]
+fn rerun_filters_script_invariant_before_importer_check(prj: _, cmd: _) {
+    let script = r#"contract Target { function step() public {} }
+contract Deploy {
+    Target target = new Target();
+    function invariant_break() public pure { revert(); }
+}"#;
+    add_prod_deploy(&prj, script);
+    prj.add_test("Selected.t.sol", FAILING_TEST);
+    cmd.arg("test").assert_failure();
+    rerun_error(&prj, &["test", "--nmp", "test/Prod*"], NO_INPUT);
+    rerun(&prj, &["--mt", "^testOther", "--nmp", "test/Prod*"])
+        .assert_json_stdout_with_status(false, SELECTED);
+}
+
+#[forgetest]
+fn rerun_legacy_profile_with_excluded_input(prj: _) {
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test("Prod.t.sol", &format!("pragma solidity ^0.8.0; {IMPORT_DEPLOY}"));
+    prj.add_test("Selected.t.sol", &format!("{IMPORT_DEPLOY} {PASSING_TEST}"));
+    let legacy = |suite: &str| {
+        let record = json!({"version": 1, "failures": [
+            {"contract": format!("script/Deploy.s.sol:{suite}"), "test": "testDeploy"},
+            {"contract": "test/Selected.t.sol:Selected", "test": "testOther"}
+        ]});
+        prj.create_file(FAILURES, &record.to_string());
+    };
+
+    // A version suffix is a hint for flexible inputs, including excluded ones.
+    legacy(&format!("Deploy.{OTHER_SOLC_VERSION}.prod"));
+    rerun_error(&prj, &["test", "--nmp", "test/Prod*"], NO_INPUT);
+    check_deploy(&prj, &["--rerun", "--mp", "script/*"]);
+    assert_script_job(&prj, OTHER_SOLC_VERSION, "prod");
+
+    // Resolve bare names against the available ABI before diagnosing missing jobs.
+    legacy("Deploy.prod");
+    rerun_error(&prj, &["test", "--nmp", "test/Prod*"], NO_INPUT);
+    rerun_error(&prj, &["coverage", "--nmp", "test/Prod*"], NO_INPUT);
+    rerun(&prj, &["--skip", "test/Prod*", "--nmt", r"^testDeploy\(\)$"])
+        .assert_json_stdout_with_status(true, SELECTED)
+        .stderr_eq("");
 }
 
 #[forgetest]
