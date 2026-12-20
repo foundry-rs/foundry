@@ -762,7 +762,7 @@ fn filtered_tests_script_keeps_unrelated_compiler_version(prj: _, cmd: _) {
     let flexible =
         format!("pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION}; {IMPORT_DEPLOY}");
     let pinned = format!("pragma solidity ={OTHER_SOLC_VERSION};");
-    prj.add_test("A.t.sol", &format!("{flexible} contract A {{ {test} }}"));
+    let input = prj.add_test("A.t.sol", &format!("{flexible} contract A {{ {test} }}"));
     prj.add_test("B.t.sol", &format!("{pinned} contract B {{ {test} }}"));
     // Filtering out C allows A and B to share the older compiler.
     prj.add_test("C.t.sol", "contract C { function testOther() public pure {} }");
@@ -781,6 +781,7 @@ fn filtered_tests_script_keeps_unrelated_compiler_version(prj: _, cmd: _) {
         assert_script_job(&prj, OTHER_SOLC_VERSION, "default");
     };
     check(&["--mt", "testKeep|testDeploy"]);
+    rerun_version(&prj, &[], OTHER_SOLC_VERSION);
     check(&["--mt", "testKeep|testDeploy", "--nmc", "^Never$"]);
     check(&["--mc", "^(A|B|Deploy)$"]);
 
@@ -788,6 +789,18 @@ fn filtered_tests_script_keeps_unrelated_compiler_version(prj: _, cmd: _) {
     prj.create_file("foundry.toml", SCRIPT_PROFILES);
     prj.add_test("Prod.t.sol", IMPORT_DEPLOY);
     check(&["--mc", r"^(A|B|Deploy\.default)$"]);
+
+    rerun_version(&prj, &["--mc", r"^Deploy\.default$"], OTHER_SOLC_VERSION);
+    std::fs::rename(&input, input.with_file_name("NewA.t.sol")).unwrap();
+    prj.clear_cache();
+    rerun_version(&prj, &["--mp", "script/*"], OTHER_SOLC_VERSION);
+
+    // The old input still imports the script, but only its replacement can use the saved solc.
+    prj.add_test("NewA.t.sol", IMPORT_DEPLOY);
+    prj.add_test("Replacement.t.sol", &flexible);
+    prj.add_test("B.t.sol", "contract B {}");
+    prj.clear_cache();
+    rerun_version(&prj, &[], OTHER_SOLC_VERSION);
 }
 
 #[forgetest]
@@ -848,6 +861,25 @@ fn filtered_tests_script_versions_all_selected(prj: _, cmd: _) {
 "#]],
         );
     assert_script_job(&prj, "0.8.30", "default");
+
+    // Neither discovery version identifies the single build that actually failed.
+    rerun_version(&prj, &["--mc", "^Deploy$"], "0.8.30");
+
+    // Renamed importers must recover both original jobs even though their ranges overlap.
+    cmd.forge_fuse().arg("test").assert_failure();
+    let tests = &prj.paths().tests;
+    for name in ["Newer", "Older"] {
+        std::fs::rename(tests.join(format!("{name}.t.sol")), tests.join(format!("{name}2.t.sol")))
+            .unwrap();
+    }
+    rerun(&prj, &["--mp", "script/*"]).assert_json_stdout_with_status(
+        false,
+        json!({
+            format!("script/Deploy.s.sol:Deploy.{SOLC_VERSION}"): "{...}",
+            format!("script/Deploy.s.sol:Deploy.{OTHER_SOLC_VERSION}"): "{...}"
+        })
+        .to_string(),
+    );
 }
 
 #[forgetest]
@@ -874,6 +906,7 @@ fn filtered_tests_script_versions_explicit_on_selected_importer(prj: _, cmd: _) 
 "#]],
     );
     assert_script_job(&prj, SOLC_VERSION, "default");
+    rerun_version(&prj, &["--mc", &pattern], SOLC_VERSION);
 }
 
 #[forgetest]
@@ -1004,6 +1037,13 @@ fn rerun(prj: &TestProject, args: &[&str]) -> TestCommand {
 }
 
 #[track_caller]
+fn rerun_version(prj: &TestProject, args: &[&str], version: &str) {
+    prj.clear_artifacts();
+    rerun(prj, args).assert_json_stdout_with_status(false, DEPLOY_FAILURE);
+    assert_script_job(prj, version, "default");
+}
+
+#[track_caller]
 fn rerun_error(prj: &TestProject, args: &[&str], message: &str) {
     let saved = failures(prj);
     let prefix = if args.starts_with(&["coverage"]) { "...\n" } else { "" };
@@ -1018,6 +1058,8 @@ fn rerun_filters_before_checking_script_jobs(prj: _, cmd: _) {
     prj.add_test("Selected.t.sol", FAILING_TEST);
     cmd.arg("test").assert_failure();
     let original = failures(&prj);
+    rerun(&prj, &["--mp", "script/*", "--list"])
+        .assert_json_stdout(r#"{"script/Deploy.s.sol":{"Deploy":["testDeploy"]}}"#);
     rerun(&prj, &["--mt", "^testMissing", "--list"])
         .assert_json_stdout(r#"{"test/Selected.t.sol":{"Selected":["testOther"]}}"#);
     assert_eq!(failures(&prj), original);

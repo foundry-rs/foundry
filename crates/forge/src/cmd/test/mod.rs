@@ -47,7 +47,7 @@ use foundry_common::{
     sh_status, sh_warn, shell,
 };
 use foundry_compilers::{
-    Artifact, ArtifactId, Graph, ProjectCompileOutput,
+    Artifact, ArtifactId, Graph, Project, ProjectCompileOutput,
     artifacts::{
         BytecodeObject, ConfigurableContractArtifact, Source, ast::NodeType,
         output_selection::ContractOutputSelection,
@@ -327,24 +327,34 @@ impl TestExecutionOptions {
 #[derive(Default)]
 pub(super) struct TestInputs {
     pub(super) files: BTreeSet<PathBuf>,
+    pub(super) versions: InputVersions,
+    pub(super) excluded: BTreeSet<PathBuf>,
 }
 
 impl TestInputs {
     pub(super) fn collect(
         config: &Config,
+        project: &Project,
         filter: &ProjectPathsAwareFilter,
         extra: impl Iterator<Item = PathBuf>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut inputs = Self::default();
+        let recover = filter.has_script_targets();
         let extensions = MultiCompilerLanguage::FILE_EXTENSIONS;
         inputs.files.extend(source_files_iter(&config.src, extensions).chain(extra));
         for path in source_files_iter(&config.test, extensions) {
             // Keep fixtures even when the test path doesn't match.
             if !path.is_sol_test() || filter.matches_path(&path) {
                 inputs.files.insert(path);
+            } else if recover {
+                inputs.excluded.insert(path);
             }
         }
-        inputs
+        if recover {
+            inputs.versions =
+                filter.add_script_inputs(project, &mut inputs.files, &mut inputs.excluded)?;
+        }
+        Ok(inputs)
     }
 }
 
@@ -1598,7 +1608,7 @@ impl TestArgs {
         test_filter: &ProjectPathsAwareFilter,
     ) -> Result<(BTreeSet<PathBuf>, ProjectCompileOutput)> {
         let mut project = config.create_project(config.cache, true)?;
-        let sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
+        let inputs = TestInputs::collect(config, &project, test_filter, std::iter::empty())?;
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
         // incremental ABI compilation after edits.
         let output = compile_abi_project_cached(
@@ -1606,7 +1616,8 @@ impl TestArgs {
             ProjectCompiler::new()
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
-                .files(sources.iter().cloned())
+                .files(inputs.files.iter().cloned())
+                .input_versions(&inputs.versions)
                 .source_order_fallback(
                     source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
                         source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
@@ -1619,7 +1630,7 @@ impl TestArgs {
             bail!("Compilation failed");
         }
 
-        Ok((sources, output))
+        Ok((inputs.files, output))
     }
 
     /// Returns a list of files that need to be compiled in order to run all the tests that match

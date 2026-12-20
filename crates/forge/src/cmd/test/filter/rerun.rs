@@ -1,20 +1,23 @@
 //! Recover failed script builds and bind them to the suites in each compilation.
 
 use super::{
-    ArtifactId, ArtifactOutput, ConfigurableArtifacts, FilterArgs, Function, ProjectCompileOutput,
-    ProjectPathsAwareFilter, RerunFailure, TestFilter, input_importers, original_name, source_name,
-    suite_name,
+    ArtifactId, ArtifactOutput, ConfigurableArtifacts, FilterArgs, Function, InputVersions,
+    MultiCompilerParser, ProjectCompileOutput, ProjectPathsAwareFilter, RerunFailure, TestFilter,
+    input_importers, original_name, source_name, suite_name,
 };
 use eyre::Result;
 use foundry_common::{fs, sh_warn};
-use foundry_compilers::{ArtifactFile, artifacts::ConfigurableContractArtifact};
+use foundry_compilers::{
+    ArtifactFile, Graph, Project,
+    artifacts::{ConfigurableContractArtifact, Source},
+};
 use foundry_config::Config;
 use itertools::Itertools;
 use regex::Regex;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -119,6 +122,19 @@ impl ScriptArtifact {
 }
 
 impl ScriptTarget {
+    /// Only infer a compiler hint when the suffix is not itself a profile name.
+    /// The resolved job still has to match the recorded suite.
+    fn version_hint(&self, project: &Project, suite: &str) -> Option<Version> {
+        if let Some(job) = &self.job {
+            return Some(job.version.clone());
+        }
+        let (_, suffix) = suite.split_once('.')?;
+        if project.settings_profiles().any(|(name, _)| name == suffix) {
+            return None;
+        }
+        suffix.split('.').take(3).join(".").parse().ok()
+    }
+
     /// A legacy suite may identify the job by either or both filename suffixes.
     fn matches_job(&self, suite: &str, job: (&Version, &str)) -> bool {
         if let Some(saved) = &self.job {
@@ -136,6 +152,28 @@ impl Default for RerunFailures {
     fn default() -> Self {
         Self { version: 1, failures: Vec::new(), scripts: BTreeMap::new() }
     }
+}
+
+fn input_graph<'a>(
+    project: &Project,
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<Graph<MultiCompilerParser>> {
+    Ok(Graph::resolve_sources(&project.paths, Source::read_all(paths)?)?)
+}
+
+/// Resolve an isolated input without compiling it. Other excluded roots may
+/// have unrelated compiler or settings conflicts.
+fn input_job(
+    project: &Project,
+    (path, source): (&Path, &Source),
+    version: Option<&Version>,
+) -> Result<Option<(Version, String)>> {
+    let versions = version.into_iter().map(|v| (path.to_owned(), v.clone())).collect();
+    let graph = Graph::resolve_sources(&project.paths, [(path.to_owned(), source.clone())].into())?;
+    let Ok(resolved) = graph.into_sources_with_versions(project, &versions) else {
+        return Ok(None);
+    };
+    Ok(resolved.edges.input_job(0).map(|(v, p)| (v.clone(), p.to_owned())))
 }
 
 /// Coverage strips the project root from artifact keys before running tests.
@@ -227,6 +265,122 @@ impl ProjectPathsAwareFilter {
 
     pub(in crate::cmd) fn has_script_targets(&self) -> bool {
         self.rerun_failures.as_ref().is_some_and(|plan| !plan.scripts.is_empty())
+    }
+
+    /// Recover only the roots that can build the requested scripts. A positive path
+    /// pattern selects suites. Never restore skipped files or excluded test roots.
+    pub(in crate::cmd::test) fn add_script_inputs(
+        &self,
+        project: &Project,
+        sources: &mut BTreeSet<PathBuf>,
+        omitted: &mut BTreeSet<PathBuf>,
+    ) -> Result<InputVersions> {
+        let root = &self.paths.root;
+        let Some(plan) = &self.rerun_failures else { return Ok(InputVersions::new()) };
+        let skipped = |p: &Path| project.sparse_output.as_ref().is_some_and(|s| !s.is_match(p));
+        let inverse = self.args().path_pattern_inverse.as_ref();
+        let candidates = omitted
+            .extract_if(.., |p| {
+                self.args().path_pattern.is_some()
+                    && !skipped(p)
+                    && inverse.is_none_or(|g| !g.is_match(source_name(p, root)))
+            })
+            .collect::<BTreeSet<_>>();
+        omitted.extend(sources.extract_if(.., |p| skipped(p)));
+
+        let mut scripts = Vec::with_capacity(plan.scripts.len());
+        let mut preferred = HashMap::<_, Vec<_>>::new();
+        for (contract, target) in &plan.scripts {
+            let Some((source, suite)) = contract.rsplit_once(':') else { continue };
+            let script = root.join(source);
+            if skipped(&script) {
+                continue;
+            }
+            // Only read saved paths that are still project inputs.
+            if let Some(job) = &target.job
+                && let Some(input) = job.input.as_ref().map(|path| root.join(path))
+                && (sources.contains(&input) || candidates.contains(&input))
+            {
+                preferred.entry(input).or_default().push((script.clone(), &job.version));
+            }
+            scripts.push((script, suite, target));
+        }
+        let mut versions = InputVersions::new();
+        let mut graph = input_graph(project, preferred.keys())?;
+        // Drop former importers before resolving potentially unavailable compilers.
+        for (i, input) in graph.input_nodes().enumerate() {
+            if let Some((_, version)) = preferred[input.path()].iter().find(|(path, _)| {
+                graph.files().get(path).is_some_and(|id| graph.node_ids(i).contains(id))
+            }) {
+                versions.insert(input.path().to_owned(), (*version).clone());
+            }
+        }
+        if preferred.len() != versions.len() {
+            graph = input_graph(project, versions.keys())?;
+        }
+        let edges = graph.into_sources_with_versions(project, &versions)?.edges;
+        // A saved input can now build another profile. Recover each job from the current graph.
+        versions.clear();
+        let mut missing = HashMap::<_, Vec<_>>::new();
+        for (path, suite, target) in scripts {
+            if let Some(job) = &target.job
+                && let Some((input, _)) =
+                    input_importers(&edges, &path, job.job()).min_by_key(|(p, depth)| {
+                        (Some(source_name(p, root)) != job.input.as_deref(), *depth, *p)
+                    })
+            {
+                versions.insert(input.to_owned(), job.version.clone());
+                continue;
+            }
+            let profile = target.job.as_ref().map(|j| j.profile.as_str());
+            let hint = target.version_hint(project, suite).map(|v| (v, profile));
+            // A legacy script without a hint still needs an importer.
+            missing.entry(path).or_default().extend(hint);
+        }
+        sources.extend(versions.keys().cloned());
+        if missing.is_empty() {
+            return Ok(versions);
+        }
+        let inputs = sources.union(&candidates).filter(|p| !versions.contains_key(*p));
+        let graph = input_graph(project, inputs)?;
+        let mut alternatives = BTreeMap::<_, Vec<_>>::new();
+        for (i, node) in graph.input_nodes().enumerate() {
+            let mut jobs =
+                graph.nodes(i).filter_map(|n| missing.get_key_value(n.path())).peekable();
+            if jobs.peek().is_none() {
+                continue;
+            }
+            sources.insert(node.path().to_owned());
+            let hints = jobs
+                .flat_map(|(path, hints)| hints.iter().map(move |(v, p)| (path, v, *p)))
+                .collect_vec();
+            if let Ok(version) = hints.iter().map(|(_, v, _)| *v).all_equal_value() {
+                versions.insert(node.path().to_owned(), version.clone());
+                continue;
+            }
+            // Renamed importers may still cover different jobs in the same profile.
+            // Probe only conflicting hints, using the compiler's own compatibility checks.
+            for (path, version, profile) in hints {
+                if let Some((v, p)) = input_job(project, node.unpack(), Some(version))?
+                    && v == *version
+                    && profile.is_none_or(|name| name == p)
+                {
+                    alternatives.entry((path, version, profile)).or_default().push(node.path());
+                }
+            }
+        }
+        // Reserve constrained inputs first and reuse a compatible root when possible.
+        for ((_, version, _), inputs) in
+            alternatives.into_iter().sorted_by_key(|(_, paths)| paths.len())
+        {
+            if inputs.iter().any(|path| versions.get(*path) == Some(version)) {
+                continue;
+            }
+            if let Some(path) = inputs.into_iter().find(|path| !versions.contains_key(*path)) {
+                versions.insert(path.to_owned(), version.clone());
+            }
+        }
+        Ok(versions)
     }
 
     /// Resolve one active build, ignoring artifacts cached for other inputs.

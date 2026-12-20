@@ -364,45 +364,46 @@ impl CoverageArgs {
             }
         }
 
-        let files = (filter.args().path_pattern.is_some()
-            || filter.args().path_pattern_inverse.is_some())
-        .then(|| {
+        let inputs = if filter.args().path_pattern.is_some()
+            || filter.args().path_pattern_inverse.is_some()
+            || filter.is_rerun()
+        {
             // Coverage also builds scripts directly, independently of their importing tests.
             TestInputs::collect(
                 config,
+                &project,
                 filter,
                 source_files_iter(&config.script, MultiCompilerLanguage::FILE_EXTENSIONS),
-            )
-            .files
-        });
+            )?
+        } else {
+            TestInputs::default()
+        };
         let compile = |project: &Project| {
-            let mut compiler = ProjectCompiler::new()
+            ProjectCompiler::new()
                 .allow_linked_libraries(config.allow_linked_libraries)
                 .external_compilers(config)
                 .external_artifacts(false)
-                .dynamic_test_linking(config.dynamic_test_linking);
-            if let Some(files) = &files {
-                compiler = compiler.files(files.iter().cloned());
-            }
-            compiler.compile(project)
+                .dynamic_test_linking(config.dynamic_test_linking)
+                .allow_empty(filter.is_rerun())
+                .files(inputs.files.iter().cloned())
+                .input_versions(&inputs.versions)
+                .compile(project)
         };
         // Coverage needs complete build contexts, including sources without contract artifacts.
         // Invalidate the owned cache as a whole on edits so source IDs, artifact names, and
         // build-info files all belong to the same compilation.
         let cached_output = (|| -> Result<Option<ProjectCompileOutput>> {
             let Some((path, _)) = &cache else { return Ok(None) };
-            let mut sources = if let Some(files) = &files
-                && !files.is_empty()
-            {
-                Source::read_all(files)?
-            } else {
+            let mut sources = if inputs.files.is_empty() && !filter.is_rerun() {
                 project.paths.read_input_files()?
+            } else {
+                Source::read_all(&inputs.files)?
             };
             if let Some(filter) = &project.sparse_output {
                 sources.retain(|path, _| filter.is_match(path));
             }
             let graph = Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources)?;
-            let resolved = graph.into_sources_by_version(&project)?;
+            let resolved = graph.into_sources_with_versions(&project, &inputs.versions)?;
             let mut jobs = resolved
                 .sources
                 .iter()
