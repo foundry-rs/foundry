@@ -2173,7 +2173,7 @@ impl TestArgs {
                 }
 
                 // Record failures once after merging all network passes, including successful runs.
-                persist_run_failures(&config_for_mutation, &outcome);
+                persist_run_failures(&config_for_mutation, &outcome, output, &filter);
 
                 if let Some(replay) = &execution.replay_symbolic_artifact {
                     let target = &replay.artifact.test;
@@ -3583,36 +3583,42 @@ fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
     output
 }
 
-/// Replace the last run failures, clearing the record when the run succeeds.
-fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
-    if outcome.failed() == 0 {
+/// Store the failed signatures and the build that produced each script.
+fn persist_run_failures(
+    config: &Config,
+    outcome: &TestOutcome,
+    output: &ProjectCompileOutput,
+    filter: &ProjectPathsAwareFilter,
+) {
+    let mut record = RerunFailures::default();
+    if record.failures.is_empty() && outcome.failures().next().is_none() {
         let _ = fs::remove_file(&config.test_failures_file);
-    } else if fs::create_file(&config.test_failures_file).is_ok() {
-        let failures = outcome
-            .results
-            .iter()
-            .flat_map(|(contract, suite)| {
-                suite
-                    .failures()
-                    .flat_map(|(name, result)| rerun_filter_matches(name, result))
-                    .chain(suite.blocked_tests.iter().map(String::as_str))
-                    .map(move |test| {
-                        // Only rerun the failed symbolic overload.
-                        let kind = TestFunctionKind::classify(test, false, true);
-                        let test = if kind.is_symbolic_test() {
-                            test.to_owned()
-                        } else {
-                            test.split('(').next().unwrap_or(test).to_owned()
-                        };
-                        RerunFailure { contract: contract.clone(), test }
-                    })
-            })
-            .collect::<Vec<_>>();
-
-        if let Ok(output) = serde_json::to_string(&RerunFailures { version: 1, failures }) {
-            let _ = fs::write(&config.test_failures_file, output);
-        }
+        return;
     }
+    for (contract, suite) in &outcome.results {
+        let mut tests = suite
+            .failures()
+            .flat_map(|(name, result)| rerun_filter_matches(name, result))
+            .chain(suite.blocked_tests.iter().map(String::as_str))
+            .peekable();
+        if tests.peek().is_none() {
+            continue;
+        }
+        let script = filter.record_script(output, &mut record, contract);
+        let key = script.as_ref().unwrap_or(contract);
+        record.failures.extend(tests.map(|test| {
+            let kind = TestFunctionKind::classify(test, false, true);
+            // Scripts need signatures for filtering before ABI discovery.
+            let test = match (script.is_some(), test.split_once('(')) {
+                (false, Some((name, _))) if !kind.is_symbolic_test() => name.to_owned(),
+                // Invariant campaigns report bare names for zero-argument predicates.
+                (true, None) if kind.is_invariant_test() => format!("{test}()"),
+                _ => test.to_owned(),
+            };
+            RerunFailure { contract: key.clone(), test }
+        }));
+    }
+    let _ = fs::write_json_file(&config.test_failures_file, &record);
 }
 
 /// Returns the rerun keys of a failed test: its failed invariant predicates, or the test name when
