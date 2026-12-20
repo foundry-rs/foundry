@@ -3,7 +3,7 @@
 //! Provides [`FoundryHardfork`], a unified enum over Ethereum, Optimism, Tempo, and Monad hardforks
 //! with `FromStr`/`Serialize`/`Deserialize` support for CLI and config usage.
 
-use alloy_chains::Chain;
+use alloy_chains::{Chain, NamedChain};
 use alloy_rpc_types::BlockNumberOrTag;
 use evm2::SpecId;
 use foundry_compilers::artifacts::EvmVersion;
@@ -13,8 +13,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(all(feature = "optimism", not(feature = "base")))]
-use alloy_chains::NamedChain;
 #[cfg(feature = "optimism")]
 use op_evm2::OpSpecId;
 
@@ -181,7 +179,7 @@ impl FoundryHardfork {
     /// Tries Ethereum, then Optimism, Tempo, and Monad. Returns `None` for unknown chains.
     pub fn from_chain_and_timestamp(chain_id: u64, timestamp: u64) -> Option<Self> {
         let chain = Chain::from_id(chain_id);
-        if let Some(fork) = EthereumHardfork::from_chain_and_timestamp(chain, timestamp) {
+        if let Some(fork) = ethereum_hardfork_at(chain, timestamp) {
             return Some(Self::Ethereum(fork));
         }
         #[cfg(feature = "base")]
@@ -189,7 +187,7 @@ impl FoundryHardfork {
             return Some(Self::Base(fork));
         }
         #[cfg(feature = "optimism")]
-        if let Some(fork) = OpHardfork::from_chain_and_timestamp(chain, timestamp) {
+        if let Some(fork) = op_hardfork_at(chain, timestamp) {
             return Some(Self::Optimism(fork));
         }
         if let Some(fork) = TempoHardfork::from_chain_and_timestamp(chain_id, timestamp) {
@@ -596,8 +594,7 @@ impl ExecutionSpec for OpSpecId {
     }
 
     fn historical_hardfork(chain_id: u64, timestamp: u64) -> Option<FoundryHardfork> {
-        OpHardfork::from_chain_and_timestamp(Chain::from_id(chain_id), timestamp)
-            .map(FoundryHardfork::Optimism)
+        op_hardfork_at(Chain::from_id(chain_id), timestamp).map(FoundryHardfork::Optimism)
     }
 }
 
@@ -753,6 +750,86 @@ pub fn ethereum_hardfork_from_block_tag(block: impl Into<BlockNumberOrTag>) -> E
     };
 
     EthereumHardfork::from_mainnet_block_number(num)
+}
+
+/// Timestamp of Arbitrum One block 419260688, the first block of ArbOS 51 Dia, which brought the
+/// Osaka EVM changes.
+const ARBITRUM_ONE_OSAKA_TIMESTAMP: u64 = 1_767_891_600;
+
+/// Timestamp of Arbitrum Sepolia block 217208472, the first block of ArbOS 50 Dia, which brought
+/// the Osaka EVM changes. The block before it, still on ArbOS 40, has the same timestamp, so it
+/// resolves to Osaka too.
+const ARBITRUM_SEPOLIA_OSAKA_TIMESTAMP: u64 = 1_763_658_890;
+
+/// Returns the Ethereum hardfork active on `chain` at `timestamp`, or `None` for unknown chains.
+///
+/// Extends the Arbitrum schedules of `alloy-hardforks`, which end at Prague, with Osaka.
+pub fn ethereum_hardfork_at(chain: Chain, timestamp: u64) -> Option<EthereumHardfork> {
+    let fork = EthereumHardfork::from_chain_and_timestamp(chain, timestamp)?;
+    let osaka_timestamp = match chain.named() {
+        Some(NamedChain::Arbitrum) => ARBITRUM_ONE_OSAKA_TIMESTAMP,
+        Some(NamedChain::ArbitrumSepolia) => ARBITRUM_SEPOLIA_OSAKA_TIMESTAMP,
+        _ => return Some(fork),
+    };
+    Some(if timestamp >= osaka_timestamp { fork.max(EthereumHardfork::Osaka) } else { fork })
+}
+
+/// Returns the OP Stack hardfork active on `chain` at `timestamp`, or `None` for unknown chains.
+///
+/// Extends the schedules of `alloy-op-hardforks` with Superchain members, which activate hardforks
+/// together with OP Mainnet, or with OP Sepolia for their testnets, since Isthmus. Before Isthmus,
+/// members that activated hardforks on their own schedule use it.
+#[cfg(feature = "optimism")]
+pub fn op_hardfork_at(chain: Chain, timestamp: u64) -> Option<OpHardfork> {
+    OpHardfork::from_chain_and_timestamp(chain, timestamp).or_else(|| {
+        let named = chain.named()?;
+        let superchain = match named {
+            NamedChain::Unichain
+            | NamedChain::Ink
+            | NamedChain::Soneium
+            | NamedChain::Mode
+            | NamedChain::Zora => Chain::optimism_mainnet(),
+            NamedChain::UnichainSepolia
+            | NamedChain::InkSepolia
+            | NamedChain::SoneiumMinatoTestnet
+            | NamedChain::ModeSepolia
+            | NamedChain::ZoraSepolia => Chain::optimism_sepolia(),
+            _ => return None,
+        };
+        let fork = OpHardfork::from_chain_and_timestamp(superchain, timestamp)?;
+        if fork >= OpHardfork::Isthmus {
+            return Some(fork);
+        }
+        let own = superchain_pre_isthmus_schedule(named);
+        Some(own.iter().rev().find(|(_, at)| *at <= timestamp).map_or(fork, |(own, _)| *own))
+    })
+}
+
+/// Pre-Isthmus activation timestamps of Superchain members whose schedule differed from OP
+/// Mainnet's or OP Sepolia's, from the superchain registry; empty for members that matched it.
+#[cfg(feature = "optimism")]
+const fn superchain_pre_isthmus_schedule(chain: NamedChain) -> &'static [(OpHardfork, u64)] {
+    match chain {
+        NamedChain::Ink => &[(OpHardfork::Granite, 0), (OpHardfork::Holocene, 1_742_396_400)],
+        NamedChain::Soneium => &[(OpHardfork::Granite, 0), (OpHardfork::Holocene, 1_738_573_200)],
+        NamedChain::UnichainSepolia => {
+            &[(OpHardfork::Granite, 0), (OpHardfork::Holocene, 1_734_559_200)]
+        }
+        NamedChain::SoneiumMinatoTestnet => &[
+            (OpHardfork::Ecotone, 0),
+            (OpHardfork::Granite, 1_730_106_000),
+            (OpHardfork::Holocene, 1_734_685_200),
+        ],
+        NamedChain::ModeSepolia => &[
+            (OpHardfork::Regolith, 0),
+            (OpHardfork::Canyon, 1_703_203_200),
+            (OpHardfork::Ecotone, 1_708_534_800),
+            (OpHardfork::Fjord, 1_716_998_400),
+            (OpHardfork::Granite, 1_723_478_400),
+            (OpHardfork::Holocene, 1_732_633_200),
+        ],
+        _ => &[],
+    }
 }
 
 #[cfg(test)]
@@ -1313,6 +1390,71 @@ mod tests {
                 FoundryHardfork::from_chain_and_timestamp(base_chain_id, u64::MAX),
                 Some(FoundryHardfork::Optimism(_))
             ));
+        }
+
+        #[test]
+        fn superchain_members_follow_superchain_schedule() {
+            let unichain = Chain::from_named(NamedChain::Unichain);
+            let unichain_sepolia = Chain::from_named(NamedChain::UnichainSepolia);
+            for (chain, isthmus, karst) in [
+                (
+                    unichain,
+                    alloy_op_hardforks::OP_MAINNET_ISTHMUS_TIMESTAMP,
+                    alloy_op_hardforks::OP_MAINNET_KARST_TIMESTAMP,
+                ),
+                (
+                    unichain_sepolia,
+                    alloy_op_hardforks::OP_SEPOLIA_ISTHMUS_TIMESTAMP,
+                    alloy_op_hardforks::OP_SEPOLIA_KARST_TIMESTAMP,
+                ),
+            ] {
+                assert_eq!(
+                    op_hardfork_at(chain, isthmus - 1),
+                    Some(OpHardfork::Holocene),
+                    "{chain}"
+                );
+                assert_eq!(op_hardfork_at(chain, isthmus), Some(OpHardfork::Isthmus), "{chain}");
+                assert_eq!(op_hardfork_at(chain, karst - 1), Some(OpHardfork::Jovian), "{chain}");
+                assert_eq!(op_hardfork_at(chain, karst), Some(OpHardfork::Karst), "{chain}");
+                assert_eq!(
+                    FoundryHardfork::from_chain_and_timestamp(chain.id(), karst),
+                    Some(FoundryHardfork::Optimism(OpHardfork::Karst)),
+                    "{chain}"
+                );
+            }
+
+            // Before Isthmus, members follow their own schedule where it differed.
+            let minato = Chain::from_named(NamedChain::SoneiumMinatoTestnet);
+            assert_eq!(op_hardfork_at(minato, 1_725_000_000), Some(OpHardfork::Ecotone));
+            assert_eq!(op_hardfork_at(minato, 1_730_106_000), Some(OpHardfork::Granite));
+            let ink = Chain::from_named(NamedChain::Ink);
+            assert_eq!(op_hardfork_at(ink, 1_740_000_000), Some(OpHardfork::Granite));
+            assert_eq!(op_hardfork_at(ink, 1_742_396_400), Some(OpHardfork::Holocene));
+            assert_eq!(op_hardfork_at(unichain, 1_740_000_000), Some(OpHardfork::Holocene));
+            let mode_sepolia = Chain::from_named(NamedChain::ModeSepolia);
+            assert_eq!(op_hardfork_at(mode_sepolia, 1_703_203_199), Some(OpHardfork::Regolith));
+
+            // Other chains, including OP Stack chains on their own schedule, keep resolving to
+            // nothing.
+            assert_eq!(op_hardfork_at(Chain::from_named(NamedChain::OpBNBMainnet), u64::MAX), None);
+            assert_eq!(op_hardfork_at(Chain::mainnet(), u64::MAX), None);
+            assert_eq!(op_hardfork_at(Chain::from_id(31337), u64::MAX), None);
+        }
+    }
+
+    #[test]
+    fn arbitrum_resolves_osaka_from_dia() {
+        for (chain_id, osaka) in
+            [(42161, ARBITRUM_ONE_OSAKA_TIMESTAMP), (421614, ARBITRUM_SEPOLIA_OSAKA_TIMESTAMP)]
+        {
+            assert_eq!(
+                FoundryHardfork::from_chain_and_timestamp(chain_id, osaka - 1),
+                Some(FoundryHardfork::Ethereum(EthereumHardfork::Prague))
+            );
+            assert_eq!(
+                FoundryHardfork::from_chain_and_timestamp(chain_id, osaka),
+                Some(FoundryHardfork::Ethereum(EthereumHardfork::Osaka))
+            );
         }
     }
 }

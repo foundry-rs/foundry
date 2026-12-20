@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 #[cfg(unix)]
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
 
@@ -87,6 +87,29 @@ async fn malformed_delimiter_does_not_corrupt_ipc_connection() {
     reader.read_line(&mut response).await.unwrap();
     let valid = serde_json::from_str::<serde_json::Value>(&response).unwrap();
     assert_eq!(valid["result"], "0x7a69");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_written_before_half_close_are_answered() {
+    let (_dir, config) = ipc_config();
+    let (_api, handle) = spawn(config).await;
+    let request = r#"{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}"#;
+
+    // Like `echo $request | nc -U`: a final newline, or a partial message, then EOF.
+    for tail in ["", "\n", r#"{"id""#] {
+        let mut connection = UnixStream::connect(handle.ipc_path().unwrap()).await.unwrap();
+        connection.write_all(format!("{request}{tail}").as_bytes()).await.unwrap();
+        connection.shutdown().await.unwrap();
+
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), connection.read_to_string(&mut response))
+            .await
+            .expect("IPC connection did not answer and close")
+            .unwrap();
+        let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+        assert_eq!(response["result"], "0x7a69", "tail {tail:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

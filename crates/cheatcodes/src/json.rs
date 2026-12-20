@@ -660,6 +660,17 @@ fn _json_value_to_token(value: &Value, defs: &StructDefinitions) -> Result<DynSo
                     // We'd need to prefix this with 0x.
                     // See also <https://docs.soliditylang.org/en/latest/types.html#rational-and-integer-literals>
                     if s.contains('e') {
+                        // Parse the exact decimal value first, so mantissas with more digits than
+                        // f64 can hold are not rounded. Inputs the parser rejects, such as
+                        // negative exponents, fall back to the f64 value below.
+                        // Example: 1.2345678901234567891e30 would become 1.2345678901234568e30.
+                        if let Ok(value) = DynSolType::Uint(256)
+                            .coerce_str(&s)
+                            .or_else(|_| DynSolType::Int(256).coerce_str(&s))
+                        {
+                            return Ok(value);
+                        }
+
                         // Calling Number::to_string with powers of ten formats the number using
                         // scientific notation and causes from_dec_str to fail. Using format! with
                         // f64 keeps the full number representation.
@@ -1067,6 +1078,22 @@ mod tests {
             assert!(upsert_json_value(&mut data, "2", path).is_err(), "{path}");
             assert_eq!(data, original, "{path}");
         }
+    }
+
+    #[test]
+    fn test_json_scientific_notation_keeps_precision() {
+        let value: Value = serde_json::from_str(
+            "[1.2345678901234567891e30, -1.2345678901234567891e30, 1e20, 1.5e1, 1200e-2]",
+        )
+        .unwrap();
+        let expected = DynSolValue::Array(vec![
+            DynSolValue::Uint(U256::from(1234567890123456789100000000000u128), 256),
+            DynSolValue::Int(I256::try_from(-1234567890123456789100000000000i128).unwrap(), 256),
+            DynSolValue::Uint(U256::from(10u128.pow(20)), 256),
+            DynSolValue::Uint(U256::from(15), 256),
+            DynSolValue::Uint(U256::from(12), 256),
+        ]);
+        assert_eq!(json_value_to_token(&value, None).unwrap(), expected);
     }
 
     #[test]

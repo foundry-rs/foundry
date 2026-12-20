@@ -3,11 +3,14 @@
 use crate::utils::http_provider_with_signer;
 use alloy_chains::NamedChain;
 use alloy_consensus::Transaction;
-use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP;
+use alloy_eips::{
+    eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+    eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP,
+};
 use alloy_genesis::Genesis;
 use alloy_network::{EthereumWallet, ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{Address, B256, Bytes, U64, U256, bytes, uint};
-use alloy_provider::Provider;
+use alloy_provider::{PendingTransactionBuilder, Provider};
 use alloy_rpc_types::{
     AccessList, AccessListItem, BlockId, BlockNumberOrTag, FeeHistory, TransactionRequest,
     trace::parity::TraceType,
@@ -24,6 +27,7 @@ use anvil::{
 };
 use foundry_evm_core::constants::HARDHAT_CONSOLE_ADDRESS;
 use foundry_evm_networks::arbitrum;
+use std::time::Duration;
 
 const GAS_TRANSFER: u64 = 21_000;
 
@@ -40,6 +44,30 @@ async fn test_gas_limit_disabled_from_config() {
 
     // see https://github.com/foundry-rs/foundry/pull/8933
     assert_eq!(api.gas_limit(), U256::from(U64::MAX));
+}
+
+// Calls without a gas limit run out of gas instead of forever when the block gas limit is
+// disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_gas_limit_disabled_caps_calls_without_gas() {
+    let (api, handle) = spawn(NodeConfig::test().disable_block_gas_limit(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // JUMPDEST PUSH1 0 JUMP: loops until it runs out of gas.
+    let looping = Address::random();
+    api.anvil_set_code(looping, bytes!("5b600056")).await.unwrap();
+    // Calldata keeps the send off the plain transfer gas fallback.
+    let tx =
+        TransactionRequest::default().with_from(from).with_to(looping).with_input(bytes!("00"));
+
+    assert!(provider.call(tx.clone().into()).await.is_err());
+    assert!(provider.estimate_gas(tx.clone().into()).await.is_err());
+
+    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert!(!receipt.status());
+    assert_eq!(receipt.gas_used, 1 << 30);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -197,7 +225,12 @@ async fn cap_only_calls_pay_the_base_fee() {
     let cap_only =
         TransactionRequest::default().from(from).to(contract).max_fee_per_gas(base_fee * 10);
     let tipped = cap_only.clone().max_priority_fee_per_gas(1);
-    for (request, expected) in [(cap_only, base_fee), (tipped, base_fee + 1)] {
+    // A tip without a fee cap pays the base fee plus the tip.
+    let tip_only =
+        TransactionRequest::default().from(from).to(contract).max_priority_fee_per_gas(1);
+    for (request, expected) in
+        [(cap_only, base_fee), (tipped, base_fee + 1), (tip_only, base_fee + 1)]
+    {
         let request = WithOtherFields::new(request);
         let output = provider.call(request.clone()).block(BlockId::latest()).await.unwrap();
         assert_eq!(U256::from_be_slice(&output), U256::from(expected));
@@ -207,6 +240,48 @@ async fn cap_only_calls_pay_the_base_fee() {
             .await
             .unwrap();
         assert_eq!(U256::from_be_slice(&traced.output), U256::from(expected));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tip_only_requests_estimate_and_send() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_wallets().next().unwrap().address();
+    // The suggested tip, then one above it that a fee cap filled without it would not cover. The
+    // order matters: the mined 10 gwei tip raises the next suggestion.
+    for tip in [1_000_000_000u128, 10_000_000_000] {
+        let request = serde_json::json!({
+            "from": from,
+            "to": Address::random(),
+            "value": "0x1",
+            "maxPriorityFeePerGas": format!("{tip:#x}"),
+        });
+
+        let gas =
+            provider.raw_request::<_, U64>("eth_estimateGas".into(), (&request,)).await.unwrap();
+        assert_eq!(gas.to::<u64>(), GAS_TRANSFER);
+
+        let hash = provider
+            .raw_request::<_, B256>("eth_sendTransaction".into(), (&request,))
+            .await
+            .unwrap();
+        let receipt = PendingTransactionBuilder::new(provider.root().clone(), hash)
+            .with_timeout(Some(Duration::from_secs(10)))
+            .get_receipt()
+            .await
+            .unwrap();
+        assert!(receipt.status());
+        let block =
+            provider.get_block_by_number(receipt.block_number.unwrap().into()).await.unwrap();
+        let base_fee = block.unwrap().header.base_fee_per_gas.unwrap() as u128;
+        assert_eq!(receipt.effective_gas_price, base_fee + tip);
+        // The filled fee cap counts the tip once.
+        let tx = provider
+            .raw_request::<_, serde_json::Value>("eth_getTransactionByHash".into(), (hash,))
+            .await
+            .unwrap();
+        assert_eq!(tx["maxFeePerGas"], format!("{:#x}", base_fee + tip));
     }
 }
 
@@ -432,31 +507,20 @@ async fn test_fee_history_historical_next_block_fee() {
     assert_ne!(historical_next_blob_fee, api.backend.fees().base_fee_per_blob_gas());
 }
 
-// Cache entries from the previous chain must not survive `anvil_reset` merely because the new
-// chain reuses the same block number.
+// A reset starts from the configured base fee, even after the live base fee decayed, so fees
+// sized from the reset genesis cover the next block.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_fee_history_ignores_stale_cache_after_reset() {
+async fn test_memory_reset_restores_default_base_fee() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
-    let old_history =
-        api.fee_history(U256::ONE, BlockNumberOrTag::Number(0), vec![]).await.unwrap();
-    api.anvil_set_next_block_base_fee_per_gas(U256::from(123)).await.unwrap();
+    api.anvil_mine(Some(U256::from(100)), None).await.unwrap();
+    assert!(api.base_fee().unwrap().unwrap() < U256::from(INITIAL_BASE_FEE));
     api.anvil_reset(None).await.unwrap();
 
     let genesis = provider.get_block(BlockId::number(0)).await.unwrap().unwrap();
-    let genesis_base_fee = genesis.header.base_fee_per_gas.unwrap() as u128;
-    let new_history =
-        api.fee_history(U256::ONE, BlockNumberOrTag::Number(0), vec![]).await.unwrap();
-
-    assert_eq!(genesis_base_fee, 123);
-    assert_ne!(old_history.base_fee_per_gas[0], genesis_base_fee);
-    assert_eq!(new_history.base_fee_per_gas[0], genesis_base_fee);
+    assert_eq!(genesis.header.base_fee_per_gas, Some(INITIAL_BASE_FEE));
     assert_eq!(api.base_fee().unwrap(), Some(U256::from(INITIAL_BASE_FEE)));
-
-    api.mine_one().await.unwrap();
-    let first = provider.get_block(BlockId::number(1)).await.unwrap().unwrap();
-    assert_eq!(first.header.base_fee_per_gas, Some(INITIAL_BASE_FEE));
 }
 
 // Zero gas limits must not serialize gasUsedRatio as null.
@@ -1057,7 +1121,7 @@ async fn gas_limit_below_calldata_floor() {
     let err = provider.call(tx.clone()).await.unwrap_err();
     let err = err.as_error_resp().unwrap();
     assert_eq!(err.code, -32000);
-    assert_eq!(err.message, "intrinsic gas too high -- GasFloorMoreThanGasLimit");
+    assert_eq!(err.message, "intrinsic gas too low");
 
     let err = provider.estimate_gas(tx.clone()).await.unwrap_err();
     let err = err.as_error_resp().unwrap();
@@ -1067,13 +1131,13 @@ async fn gas_limit_below_calldata_floor() {
     let err = provider.send_transaction(tx.clone()).await.unwrap_err();
     let err = err.as_error_resp().unwrap();
     assert_eq!(err.code, -32000);
-    assert_eq!(err.message, "intrinsic gas too high -- GasFloorMoreThanGasLimit");
+    assert_eq!(err.message, "intrinsic gas too low");
 
     // Below the calldata intrinsic gas, which is lower than the floor.
     let err = provider.send_transaction(tx.with_gas_limit(30_000)).await.unwrap_err();
     let err = err.as_error_resp().unwrap();
     assert_eq!(err.code, -32000);
-    assert_eq!(err.message, "intrinsic gas too high -- CallGasCostMoreThanGasLimit");
+    assert_eq!(err.message, "intrinsic gas too low");
     assert_eq!(provider.get_block_number().await.unwrap(), 0);
 }
 
@@ -1157,4 +1221,279 @@ async fn test_fee_history_fractional_reward_percentiles() {
     let history =
         api.fee_history(U256::ONE, BlockNumberOrTag::Latest, vec![50.0, 50.1]).await.unwrap();
     assert_eq!(history.reward, Some(vec![vec![1_000_000_000, 2_000_000_000]]));
+}
+
+// A transaction sent without a gas limit is estimated on the block it will be mined in.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_on_pending_block() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let contract = Address::random();
+    let latest = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    let timestamp = latest.header.timestamp + 100;
+    // Reverts if `TIMESTAMP` is below `timestamp`.
+    let mut code = vec![0x63];
+    code.extend_from_slice(&(timestamp as u32).to_be_bytes());
+    code.extend_from_slice(&[0x42, 0x10, 0x60, 0x0b, 0x57, 0x00, 0x5b, 0x5f, 0x5f, 0xfd]);
+    api.anvil_set_code(contract, code.into()).await.unwrap();
+    api.evm_set_next_block_timestamp(timestamp).unwrap();
+
+    let tx = TransactionRequest::default().with_from(from).with_to(contract);
+    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert!(receipt.status());
+}
+
+// A replacement sent without a gas limit is not estimated on top of the transaction it replaces.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_replacement_estimates_gas_without_replaced_tx() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    let contract = Address::random();
+    // Sets slot 0 to 1.
+    api.anvil_set_code(contract, bytes!("600160005500")).await.unwrap();
+    let tx = TransactionRequest::default()
+        .with_from(from)
+        .with_to(contract)
+        .with_nonce(0)
+        .with_gas_price(INITIAL_BASE_FEE as u128 * 2);
+
+    api.send_transaction(WithOtherFields::new(tx.clone().with_gas_limit(100_000))).await.unwrap();
+    let hash = api
+        .send_transaction(WithOtherFields::new(tx.with_gas_price(INITIAL_BASE_FEE as u128 * 4)))
+        .await
+        .unwrap();
+    api.mine_one().await.unwrap();
+
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert!(receipt.status());
+}
+
+// A transaction from another sender that the pool orders after this one is not executed before
+// estimating it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_without_later_ordered_tx() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let (low, high) = (accounts.next().unwrap(), accounts.next().unwrap());
+    let contract = Address::random();
+    // Sets slot 0 to 1.
+    api.anvil_set_code(contract, bytes!("600160005500")).await.unwrap();
+    let tx = |from, gas_price| {
+        TransactionRequest::default().with_from(from).with_to(contract).with_gas_price(gas_price)
+    };
+
+    let low = api.send_transaction(WithOtherFields::new(tx(low, INITIAL_BASE_FEE as u128 * 2)));
+    let low = low.await.unwrap();
+    let high = api.send_transaction(WithOtherFields::new(tx(high, INITIAL_BASE_FEE as u128 * 4)));
+    let high = high.await.unwrap();
+    api.mine_one().await.unwrap();
+
+    for hash in [high, low] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status());
+    }
+}
+
+// A transaction is estimated before the post-block transitions of the block it is mined in, such
+// as the EIP-7002 withdrawal request queue drain.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_before_request_queue_drain() {
+    let (api, handle) = spawn(
+        NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Prague.into()))
+            .with_no_mining(true),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // A 48-byte validator public key followed by an 8-byte amount.
+    let request = TransactionRequest::default()
+        .with_from(from)
+        .with_to(WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS)
+        .with_input(Bytes::from(vec![1; 56]))
+        .with_value(U256::ONE);
+
+    let first = api.send_transaction(WithOtherFields::new(request.clone())).await.unwrap();
+    let second = api.send_transaction(WithOtherFields::new(request)).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    for hash in [first, second] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status());
+    }
+}
+
+// A transaction is estimated after the sender's pending transactions with lower nonces, such as
+// the deployment of the contract it calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_estimates_gas_after_sender_pending_txs() {
+    let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+    // Deploys code that sets slot 0 to 1.
+    let deploy = TransactionRequest::default()
+        .with_from(from)
+        .with_nonce(0)
+        .with_deploy_code(bytes!("6006600c60003960066000f3600160005500"));
+    let call = TransactionRequest::default().with_from(from).with_to(from.create(0));
+
+    let deploy = api.send_transaction(WithOtherFields::new(deploy)).await.unwrap();
+    let call = api.send_transaction(WithOtherFields::new(call)).await.unwrap();
+    api.mine_one().await.unwrap();
+
+    for hash in [deploy, call] {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert!(receipt.status());
+    }
+}
+
+// A transaction sent without fees is filled with a zero tip when the minimum tip is disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_send_transaction_without_fees_on_zero_fee_chain() {
+    let (api, handle) =
+        spawn(NodeConfig::test().with_base_fee(Some(0)).disable_min_priority_fee(true)).await;
+    let provider = handle.http_provider();
+    let mut accounts = handle.dev_accounts();
+    let (from, to) = (accounts.next().unwrap(), accounts.next().unwrap());
+
+    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(1));
+    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    assert!(receipt.status());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_arbitrum_osaka_lifts_tx_gas_limit_cap() {
+    let (api, handle) = spawn(
+        NodeConfig::test()
+            .with_chain_id(Some(NamedChain::Arbitrum as u64))
+            .with_hardfork(Some(EthereumHardfork::Osaka.into()))
+            .enable_tx_gas_limit(true)
+            .with_gas_limit(Some(40_000_000)),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let accounts = provider.get_accounts().await.unwrap();
+    // Arbitrum caps L2 execution gas, while the gas limit also covers L1 gas, so a limit above
+    // both Ethereum's and Arbitrum's caps is accepted, at startup and after a reset.
+    let tx = TransactionRequest::default()
+        .with_from(accounts[0])
+        .with_to(accounts[1])
+        .with_gas_limit(33_000_000);
+    for reset in [false, true] {
+        if reset {
+            api.anvil_reset(None).await.unwrap();
+        }
+        let receipt = provider
+            .send_transaction(WithOtherFields::new(tx.clone()))
+            .await
+            .unwrap()
+            .get_receipt()
+            .await
+            .unwrap();
+        assert!(receipt.status());
+    }
+}
+
+// EIP-8037 headers report the larger of the block's regular and state gas, so a block holds
+// transactions whose receipt gas adds up to more than its gas limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn amsterdam_header_gas_is_larger_of_regular_and_state_gas() {
+    let (api, handle) = spawn(
+        NodeConfig::test()
+            .with_hardfork(Some(EthereumHardfork::Amsterdam.into()))
+            .with_gas_limit(Some(400_000)),
+    )
+    .await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+
+    // Each transfer creates an account: 21,000 regular gas and 183,600 state gas, so the third
+    // doesn't fit the 400,000 state gas left after two.
+    let transfers = handle
+        .dev_accounts()
+        .take(3)
+        .map(|from| {
+            TransactionRequest::default()
+                .from(from)
+                .to(Address::random())
+                .value(U256::ONE)
+                .gas_limit(204_600)
+        })
+        .collect::<Vec<_>>();
+    let simulated = provider
+        .raw_request::<_, serde_json::Value>(
+            "eth_simulateV1".into(),
+            (serde_json::json!({ "blockStateCalls": [{ "calls": transfers[..2] }] }),),
+        )
+        .await
+        .unwrap();
+    let mut hashes = Vec::new();
+    for transfer in transfers {
+        hashes.push(
+            *provider.send_transaction(WithOtherFields::new(transfer)).await.unwrap().tx_hash(),
+        );
+    }
+    api.mine_one().await.unwrap();
+
+    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    assert_eq!(block.transactions.len(), 2);
+    assert_eq!(block.header.gas_used, 367_200);
+    api.mine_one().await.unwrap();
+    let mut blocks = Vec::new();
+    for hash in hashes {
+        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+        assert_eq!(receipt.gas_used(), 204_600);
+        blocks.push(receipt.block_number.unwrap());
+    }
+    blocks.sort_unstable();
+    assert_eq!(blocks, [block.header.number, block.header.number, block.header.number + 1]);
+    assert_eq!(simulated[0]["gasUsed"], serde_json::json!(U64::from(367_200)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn amsterdam_fee_history_rewards_cover_header_gas_above_receipts() {
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+    let provider = handle.http_provider();
+    let from = handle.dev_accounts().next().unwrap();
+
+    // Sets slot 0 to 1 on deployment; the runtime clears it, which earns a refund.
+    let deploy = TransactionRequest::default()
+        .from(from)
+        .with_deploy_code(bytes!("60016000556004601160003960046000f35f5f5500"));
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(deploy))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let clear = TransactionRequest::default()
+        .from(from)
+        .to(receipt.contract_address.unwrap())
+        .gas_limit(100_000)
+        .max_priority_fee_per_gas(1_000_000_000);
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(clear))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+
+    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
+    assert!(receipt.status());
+    assert!(block.header.gas_used > receipt.gas_used(), "the refund leaves header gas above it");
+    let fee_history =
+        provider.get_fee_history(1, BlockNumberOrTag::Latest, &[50.0, 100.0]).await.unwrap();
+    assert_eq!(fee_history.reward, Some(vec![vec![1_000_000_000, 1_000_000_000]]));
 }

@@ -85,10 +85,10 @@ fn apply_capped_gas_estimate_multiplier(
 /// Queries the node only when the multiplier changes the estimate and this build knows no
 /// hardfork schedule for the chain, such as a local or development Tempo node. Only Tempo nodes
 /// report their hardfork, so this returns `None` for other chains. `resolved` is a hardfork the
-/// caller already read from the node, such as [`mark_sponsored_gas_estimation`]'s, which is used
+/// caller already read from the node, such as [`estimate_sponsored_gas`]'s, which is used
 /// without querying again.
 ///
-/// [`mark_sponsored_gas_estimation`]: foundry_common::tempo::mark_sponsored_gas_estimation
+/// [`estimate_sponsored_gas`]: foundry_common::tempo::estimate_sponsored_gas
 pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
     provider: &P,
     chain_id: Option<u64>,
@@ -225,16 +225,6 @@ pub fn parse_ether_value(value: &str) -> Result<U256> {
     })
 }
 
-/// Returns whether `s` is a number without digits, such as `""`, `0x` or `_`, which `ruint`'s
-/// `FromStr` reads as zero (<https://github.com/alloy-rs/ruint/issues/348>).
-pub fn is_empty_number(s: &str) -> bool {
-    let digits = ["0x", "0X", "0o", "0O", "0b", "0B"]
-        .iter()
-        .find_map(|prefix| s.strip_prefix(prefix))
-        .unwrap_or(s);
-    digits.bytes().all(|b| b == b'_')
-}
-
 /// Parses a `ruint` integer such as [`U256`], rejecting input without digits instead of reading it
 /// as zero.
 pub fn parse_uint<T>(s: &str) -> Result<T>
@@ -274,21 +264,28 @@ pub fn now() -> Duration {
 }
 
 /// Common setup for all CLI tools. Does not include [tracing subscriber](subscriber).
-pub fn common_setup() -> Vec<String> {
+pub fn common_setup() -> Result<Vec<String>> {
     install_crypto_provider();
     crate::handler::install();
-    let warnings = load_dotenv();
+    let warnings = load_dotenv()?;
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        unsafe {
+            std::env::set_var("RUST_MIN_STACK", "8388608");
+        }
+    }
     enable_paint();
-    warnings
+    Ok(warnings)
 }
 
-/// Loads dotenv files from the cwd and project root, deferring diagnostics until shell setup.
-pub fn load_dotenv() -> Vec<String> {
-    // we only want the .env file of the cwd and project root
-    // `find_project_root` calls `current_dir` internally so both paths are either both `Ok` or
-    // both `Err`
+/// Loads the file selected by `FOUNDRY_ENV_FILE`, or the project and working directory
+/// `.env` files. Relative paths resolve from the working directory. Errors are fatal for
+/// explicitly selected files and returned as warnings for discovered files.
+pub fn load_dotenv() -> Result<Vec<String>> {
     let mut paths = Vec::new();
-    if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
+    let selected = std::env::var_os("FOUNDRY_ENV_FILE").filter(|path| !path.is_empty());
+    if let Some(path) = &selected {
+        paths.push(PathBuf::from(path));
+    } else if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
         let project_env = project_root.join(".env");
         if project_env.is_file() {
             paths.push(project_env);
@@ -312,10 +309,13 @@ pub fn load_dotenv() -> Vec<String> {
                 }
                 _ => err.to_string(),
             };
+            if selected.is_some() {
+                eyre::bail!("Failed to load FOUNDRY_ENV_FILE {}: {reason}", path.display());
+            }
             warnings.push(format!("Failed to load {}: {}", path.display(), reason));
         }
     }
-    warnings
+    Ok(warnings)
 }
 
 /// Sets the default [`yansi`] color output condition.
@@ -324,19 +324,11 @@ pub fn enable_paint() {
     yansi::whenever(yansi::Condition::cached(enable));
 }
 
-/// This force installs the default crypto provider.
-///
-/// This is necessary in case there are more than one available backends enabled in rustls (ring,
-/// aws-lc-rs).
+/// Installs aws-lc-rs as the process-wide rustls crypto provider.
 ///
 /// This should be called high in the main fn.
-///
-/// See also:
-///   <https://github.com/snapview/tokio-tungstenite/issues/353#issuecomment-2455100010>
-///   <https://github.com/awslabs/aws-sdk-rust/discussions/1257>
 pub fn install_crypto_provider() {
-    // https://github.com/snapview/tokio-tungstenite/issues/353
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install default rustls crypto provider");
 }
@@ -1173,6 +1165,12 @@ ignore them in the `.gitignore` file."
         self.cmd().args(["rev-parse", "--absolute-git-dir"]).get_stdout_lossy().map(PathBuf::from)
     }
 
+    /// Returns the absolute path to a file or directory in Git's metadata.
+    pub fn git_path(self, path: &Path) -> Result<PathBuf> {
+        let git_path = self.cmd().args(["rev-parse", "--git-path"]).arg(path).get_stdout_lossy()?;
+        Ok(self.root.join(git_path))
+    }
+
     /// Returns the fetch URL of the given remote, or `None` if it doesn't exist.
     pub fn remote_url(self, name: &str) -> Option<String> {
         self.cmd().args(["remote", "get-url", name]).get_stdout_lossy().ok()
@@ -1425,6 +1423,11 @@ mod tests {
             apply_gas_estimate_multiplier(15_000_000, Some(130), Some(1), None).unwrap(),
             1 << 24
         );
+        // Arbitrum keeps the whole margin, since its own cap does not count L1 data gas.
+        assert_eq!(
+            apply_gas_estimate_multiplier(15_000_000, Some(130), Some(42161), None).unwrap(),
+            19_500_000
+        );
         // Chains without a known cap keep the whole margin.
         assert_eq!(
             apply_gas_estimate_multiplier(25_000_000, Some(130), Some(31337), None).unwrap(),
@@ -1641,14 +1644,21 @@ mod tests {
         prj_file.sync_all().unwrap();
 
         let browser = env::var_os("BROWSER");
-        unsafe { env::remove_var("BROWSER") };
+        let selected = env::var_os("FOUNDRY_ENV_FILE");
+        unsafe {
+            env::remove_var("BROWSER");
+            env::remove_var("FOUNDRY_ENV_FILE");
+        }
         let cwd = env::current_dir().unwrap();
         env::set_current_dir(&nested).unwrap();
-        load_dotenv();
+        let result = load_dotenv();
         env::set_current_dir(cwd).unwrap();
 
         let loaded_browser = env::var_os("BROWSER");
         unsafe {
+            if let Some(selected) = selected {
+                env::set_var("FOUNDRY_ENV_FILE", selected);
+            }
             if let Some(browser) = browser {
                 env::set_var("BROWSER", browser);
             } else {
@@ -1656,6 +1666,7 @@ mod tests {
             }
         }
 
+        assert!(result.unwrap().is_empty());
         assert_eq!(env::var("TESTCWDKEY").unwrap(), "cwd_val");
         assert_eq!(env::var("TESTPRJKEY").unwrap(), "prj_val");
         assert_eq!(loaded_browser.as_deref(), Some(OsStr::new("./project-browser")));

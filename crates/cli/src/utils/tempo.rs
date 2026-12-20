@@ -44,21 +44,17 @@ pub struct ResolvedLane {
 
 /// Parses a fee token address, numeric TIP-20 token id, or known Tempo fee-token symbol.
 pub fn parse_fee_token_address(symbol_or_address: &str) -> eyre::Result<Address> {
-    parse_fee_token_symbol(symbol_or_address).map_or_else(
-        || {
-            if let Ok(address) = Address::from_str(symbol_or_address) {
-                return Ok(address);
-            }
-
-            symbol_or_address.parse::<u64>().map(token_id_to_address).map_err(|e| {
-                eyre!(
-                    "invalid fee token '{symbol_or_address}': expected address, numeric TIP-20 token \
-                     id, or one of PathUSD, AlphaUSD, BetaUSD, ThetaUSD, OUSD: {e}"
-                )
-            })
-        },
-        Ok,
-    )
+    if let Some(address) = parse_fee_token_symbol(symbol_or_address)
+        .or_else(|| Address::from_str(symbol_or_address).ok())
+    {
+        return Ok(address);
+    }
+    symbol_or_address.parse::<u64>().map(Address::new_tip20).map_err(|e| {
+        eyre!(
+            "invalid fee token '{symbol_or_address}': expected address, numeric TIP-20 token \
+             id, or one of PathUSD, AlphaUSD, BetaUSD, ThetaUSD, OUSD: {e}"
+        )
+    })
 }
 
 fn parse_fee_token_symbol(symbol: &str) -> Option<Address> {
@@ -70,13 +66,6 @@ fn parse_fee_token_symbol(symbol: &str) -> Option<Address> {
         "ousd" => Some(OUSD_ADDRESS),
         _ => None,
     }
-}
-
-fn token_id_to_address(token_id: u64) -> Address {
-    let mut address_bytes = [0u8; 20];
-    address_bytes[..12].copy_from_slice(&Address::TIP20_PREFIX);
-    address_bytes[12..20].copy_from_slice(&token_id.to_be_bytes());
-    Address::from(address_bytes)
 }
 
 /// Loads a TOML lanes file from `path`.
@@ -101,7 +90,7 @@ fn parse_lanes(contents: &str) -> Result<BTreeMap<String, U256>> {
                 }
                 U256::from(n as u64)
             }
-            toml::Value::String(s) => U256::from_str(s.trim())
+            toml::Value::String(s) => super::parse_uint::<U256>(s.trim())
                 .map_err(|e| eyre!("invalid nonce_key for lane '{name}': {e}"))?,
             other => {
                 return Err(eyre!(
@@ -186,6 +175,17 @@ big      = "11579208923731619542357098500868790785326998466564056403945758400791
         let toml = "broken = \"not-a-number\"";
         let err = parse_lanes(toml).unwrap_err();
         assert!(err.to_string().contains("invalid nonce_key for lane 'broken'"));
+    }
+
+    #[test]
+    fn parse_lanes_rejects_string_without_digits() {
+        for value in ["", "0x", "_", " "] {
+            let toml = format!("empty = \"{value}\"");
+            let err = parse_lanes(&toml).unwrap_err();
+            let err = err.to_string();
+            assert!(err.contains("invalid nonce_key for lane 'empty'"), "{value:?}: {err}");
+            assert!(err.contains("cannot parse integer from empty string"), "{value:?}: {err}");
+        }
     }
 
     #[test]

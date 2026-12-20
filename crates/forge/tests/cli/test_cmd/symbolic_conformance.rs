@@ -1,14 +1,10 @@
 use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness};
 use foundry_common::sh_eprintln;
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
-use std::{env, process::Command};
+use std::env;
 
 fn symbolic_conformance_enabled() -> bool {
     env::var_os("SYMBOLIC_CONFORMANCE").is_some()
-}
-
-fn z3_available() -> bool {
-    Command::new("z3").arg("--version").output().is_ok_and(|output| output.status.success())
 }
 
 fn should_skip() -> bool {
@@ -16,10 +12,6 @@ fn should_skip() -> bool {
         let _ = sh_eprintln!(
             "skipping symbolic conformance test because SYMBOLIC_CONFORMANCE is not set"
         );
-        return true;
-    }
-    if !z3_available() {
-        let _ = sh_eprintln!("skipping symbolic conformance test because z3 is not available");
         return true;
     }
     false
@@ -226,7 +218,7 @@ Ran 6 tests for test/SymbolicConformanceHalmosFeatureMatrix.t.sol:SymbolicConfor
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMatrixCreateCalldataDispatch() ([METRICS])
 [PASS] checkMatrixDynamicAbi(bytes,string,(bytes,string,uint256[])) ([METRICS])
 [PASS] checkMatrixEmptyUnknownTarget(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkMatrixErc20SupplyAccounting(uint256,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMatrixErc20SupplyAccounting(uint256,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMatrixErc721ClearsApproval(address,address) ([METRICS])
 [FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkMatrixRevertAll(uint256) ([METRICS])
 Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]

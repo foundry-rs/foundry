@@ -1,12 +1,16 @@
 //! Tempo transaction helpers used by Cast-facing commands.
 
-use crate::tx::fill_transaction_gas_fees;
+use crate::tx::{SenderKind, fill_transaction_gas_fees};
+use alloy_eips::Decodable2718;
+use alloy_json_rpc::{RequestPacket, ResponsePacket, SerializedRequest};
 use alloy_network::{Ethereum, Network, TransactionBuilder};
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, hex};
 use alloy_provider::Provider;
 use alloy_rpc_client::BuiltInConnectionString;
 use alloy_rpc_types::BlockId;
-use alloy_transport::{BoxTransport, TransportConnect, TransportError};
+use alloy_transport::{
+    BoxTransport, TransportConnect, TransportError, TransportErrorKind, TransportFut,
+};
 use eyre::Result;
 use foundry_cli::{
     json::print_json_success,
@@ -25,8 +29,13 @@ use foundry_common::{
 use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
 use foundry_evm_networks::NetworkVariant;
 use foundry_wallets::{WalletOpts, WalletSigner};
+use serde::Deserialize;
 use serde_json::Value;
-use std::{str::FromStr, sync::Arc};
+use std::{
+    str::FromStr,
+    sync::{Arc, Mutex, PoisonError},
+    task::{Context, Poll},
+};
 use tempo_alloy::{
     TempoNetwork,
     accounts::TempoAccountsWallet,
@@ -34,6 +43,7 @@ use tempo_alloy::{
     rpc::{ConfigurableAccountSimulationSpec, TempoTransactionRequest},
     transport::{RelayConnector, SponsorshipMode},
 };
+use tempo_primitives::TempoTxEnvelope;
 
 pub use foundry_common::tempo::TempoSponsor;
 
@@ -238,16 +248,109 @@ impl TransportConnect for ExistingTransportConnector {
     }
 }
 
+/// Connector routing sponsored transaction submissions through a sponsor relay.
+pub(crate) type SponsorRelayConnector =
+    RelayConnector<ExistingTransportConnector, BuiltInConnectionString>;
+
+/// Connects to the sponsor relay at `sponsor_url`, which signs transactions submitted through it
+/// as their fee payer before they are broadcast through `provider`'s transport.
+///
+/// With `fee_token_guard`, a transaction the relay signed with another fee token than the guard
+/// expects is not broadcast: the submission fails and the guard records the relay's fee token.
 pub(crate) fn sponsor_relay_connector<N: Network>(
     provider: &impl Provider<N>,
     sponsor_url: &str,
-) -> Result<RelayConnector<ExistingTransportConnector, BuiltInConnectionString>> {
-    let default = ExistingTransportConnector {
-        transport: provider.client().transport().clone(),
-        is_local: provider.client().is_local(),
-    };
+    fee_token_guard: Option<RelayFeeTokenGuard>,
+) -> Result<SponsorRelayConnector> {
+    let mut transport = provider.client().transport().clone();
+    if let Some(guard) = fee_token_guard {
+        transport = BoxTransport::new(RelayFeeTokenCheck { inner: transport, guard });
+    }
+    let default = ExistingTransportConnector { transport, is_local: provider.client().is_local() };
     let relay = BuiltInConnectionString::from_str(sponsor_url)?;
     Ok(RelayConnector::with_config(default, relay, SponsorshipMode::SignOnly, false))
+}
+
+/// Requires a sponsor relay to sign a transaction with the fee token its gas was estimated for.
+///
+/// The fee token is part of the estimated execution: the node resolves and reads it before the
+/// calls run, which warms storage the calls may touch too, so a transaction the relay pays for
+/// with another token can run out of gas.
+#[derive(Clone, Debug)]
+pub(crate) struct RelayFeeTokenGuard {
+    estimated: Address,
+    refused: Arc<Mutex<Option<Option<Address>>>>,
+}
+
+impl RelayFeeTokenGuard {
+    /// Expects the relay to sign with `estimated`, the fee token the gas was estimated for.
+    pub(crate) fn new(estimated: Address) -> Self {
+        Self { estimated, refused: Default::default() }
+    }
+
+    /// Returns the fee token the gas was estimated for.
+    pub(crate) const fn estimated(&self) -> Address {
+        self.estimated
+    }
+
+    /// Returns the fee token of a relay-signed transaction that was not broadcast, if any.
+    pub(crate) fn refused_fee_token(&self) -> Option<Option<Address>> {
+        *self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Transport below a sponsor relay that broadcasts only the transactions a
+/// [`RelayFeeTokenGuard`] accepts.
+#[derive(Clone, Debug)]
+struct RelayFeeTokenCheck {
+    inner: BoxTransport,
+    guard: RelayFeeTokenGuard,
+}
+
+impl tower::Service<RequestPacket> for RelayFeeTokenCheck {
+    type Response = ResponsePacket;
+    type Error = TransportError;
+    type Future = TransportFut<'static>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: RequestPacket) -> Self::Future {
+        if let RequestPacket::Single(request) = &request
+            && let Some(fee_token) = submitted_tempo_fee_token(request)
+            && fee_token != Some(self.guard.estimated)
+        {
+            *self.guard.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(fee_token);
+            return Box::pin(async {
+                Err(TransportErrorKind::custom_str(
+                    "the sponsor relay signed with another fee token than the gas was estimated for",
+                ))
+            });
+        }
+        self.inner.call(request)
+    }
+}
+
+/// Returns the fee token of the Tempo AA transaction `request` submits, or `None` when it submits
+/// none.
+fn submitted_tempo_fee_token(request: &SerializedRequest) -> Option<Option<Address>> {
+    #[derive(Deserialize)]
+    struct SendRawTransaction<'a> {
+        #[serde(borrow)]
+        params: [&'a str; 1],
+    }
+
+    if !matches!(request.method(), "eth_sendRawTransaction" | "eth_sendRawTransactionSync") {
+        return None;
+    }
+    let SendRawTransaction { params: [raw_tx] } =
+        serde_json::from_str(request.serialized().get()).ok()?;
+    let raw_tx = hex::decode(raw_tx).ok()?;
+    match TempoTxEnvelope::decode_2718(&mut raw_tx.as_slice()).ok()? {
+        TempoTxEnvelope::AA(tx) => Some(tx.tx().fee_token),
+        _ => None,
+    }
 }
 
 /// Resolves the transaction network and any configured signer without letting an unrelated Tempo
@@ -332,6 +435,43 @@ const CAST_OWNERS_HINT: &str = "Pass the other owner keys with --tempo.owner, or
 pub(crate) const CAST_LOCAL_OWNERS_HINT: &str =
     "Pass the other owner keys with --tempo.owner, or keep them in the Tempo Accounts store.";
 
+/// Fails when Tempo configurable account options are given to a transaction signed by `signer`,
+/// such as `--unlocked`, which cannot sign for the account.
+pub(crate) fn ensure_no_configurable_account(tempo: &TempoOpts, signer: &str) -> Result<()> {
+    eyre::ensure!(
+        !tempo.has_configurable_account_options(),
+        "Tempo configurable accounts cannot be combined with {signer}"
+    );
+    Ok(())
+}
+
+/// Fails when `--tempo.configurable-account` names another sender than `--from`, as `cast send`
+/// does.
+pub(crate) fn ensure_configurable_account_is_from(
+    tempo: &TempoOpts,
+    from: Option<Address>,
+) -> Result<()> {
+    if let (Some(account), Some(from)) = (tempo.configurable.account, from) {
+        eyre::ensure!(
+            account == from,
+            "--tempo.configurable-account {account} does not match the sender {from}"
+        );
+    }
+    Ok(())
+}
+
+/// Returns whether Tempo configurable account senders can be detected: on a Tempo network, and
+/// not in `--curl` mode, whose transport answers with placeholders. Fails when configurable
+/// account options are given where they cannot be.
+fn configurable_accounts_supported<N: Network>(tempo: &TempoOpts, config: &Config) -> Result<bool>
+where
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    // Only Tempo requests carry a fee token.
+    let is_tempo = N::TransactionRequest::default().supports_fee_token();
+    tempo.configurable_accounts_supported(is_tempo, config.eth_rpc_curl)
+}
+
 /// Detects a Tempo configurable account sender and selects its local owners, taking `signer` when
 /// it is one of them.
 ///
@@ -347,13 +487,7 @@ pub(crate) async fn resolve_configurable_account<N: Network>(
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
-    // Only Tempo requests carry a fee token.
-    let is_tempo = N::TransactionRequest::default().supports_fee_token();
-    if !is_tempo || (config.eth_rpc_curl && !tempo.has_configurable_account_options()) {
-        eyre::ensure!(
-            !tempo.has_configurable_account_options(),
-            "Tempo configurable accounts require a Tempo network and an RPC"
-        );
+    if !configurable_accounts_supported::<N>(tempo, config)? {
         return Ok(None);
     }
     let hint = if tempo.configurable_access_key.is_some() {
@@ -392,12 +526,7 @@ pub(crate) async fn configurable_account_simulation<N: Network>(
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
-    let is_tempo = N::TransactionRequest::default().supports_fee_token();
-    if !is_tempo || (config.eth_rpc_curl && !tempo.has_configurable_account_options()) {
-        eyre::ensure!(
-            !tempo.has_configurable_account_options(),
-            "Tempo configurable accounts require a Tempo network and an RPC"
-        );
+    if !configurable_accounts_supported::<N>(tempo, config)? {
         return Ok(None);
     }
     let provider = ProviderBuilder::<TempoNetwork>::from_config(config)?.build()?;
@@ -414,7 +543,7 @@ where
     };
     let signers = signer.into_iter().collect::<Vec<_>>();
     // A sender that is the linked keystore's own key was not named with `--from`.
-    let linked = tempo.linked_account(wallet)?;
+    let linked = tempo.configurable.linked_account(wallet)?;
     let from = if tempo.configurable_access_key.is_some() {
         // A configurable access key signs for the account `--from` names, never for its owner.
         wallet.from
@@ -431,6 +560,61 @@ where
         Err(_) => simulation_spec(account, &config, &[]),
     };
     Ok(Some((account, spec)))
+}
+
+/// Returns the sender of a read-only request (`cast call`, `cast access-list`) from `sender`, as
+/// `cast send` sends it: the configurable account `--tempo.configurable-account` names, or the one
+/// linked to the keystore of the sender's key once T14 is active. With
+/// `--tempo.configurable-access-key`, `sender` is the account it signs for and stays.
+pub(crate) async fn read_only_configurable_account_sender<N: Network>(
+    tempo: &TempoOpts,
+    config: &Config,
+    wallet: &WalletOpts,
+    sender: SenderKind<'static>,
+    is_browser: bool,
+    block: BlockId,
+) -> Result<SenderKind<'static>>
+where
+    N::TransactionRequest: FoundryTransactionBuilder<N>,
+{
+    // `--curl` stops at the lookup's first request, and these senders are not the account.
+    if is_browser || config.eth_rpc_curl || wallet.tempo_access_key.is_some() {
+        ensure_no_configurable_account(tempo, "--browser, --curl or a Tempo access key")?;
+        return Ok(sender);
+    }
+    ensure_configurable_account_is_from(tempo, wallet.from)?;
+    // Other networks have no configurable accounts, so they never read the keystore's link.
+    if !configurable_accounts_supported::<N>(tempo, config)? {
+        return Ok(sender);
+    }
+    // Only these change the sender, so other senders cost no lookup.
+    let linked = tempo
+        .configurable
+        .linked_account(wallet)?
+        .is_some_and(|(_, owner)| owner == sender.address());
+    if !linked && !tempo.has_configurable_account_options() {
+        return Ok(sender);
+    }
+    let address = tempo.configurable.account.unwrap_or_else(|| sender.address());
+    // Share the resolved signer with the lookup, so that a keystore is unlocked once.
+    let (sender, signer) = match sender {
+        SenderKind::OwnedSigner(signer) => (None, Some(Arc::new(*signer))),
+        sender => (Some(sender), None),
+    };
+    let simulation =
+        configurable_account_simulation::<N>(tempo, config, wallet, address, signer.clone(), block)
+            .await?;
+    if let Some((account, _)) = simulation
+        && tempo.configurable_access_key.is_none()
+    {
+        return Ok(account.into());
+    }
+    Ok(match sender {
+        Some(sender) => sender,
+        None => Arc::into_inner(signer.expect("an owned signer"))
+            .expect("the lookup releases the signer")
+            .into(),
+    })
 }
 
 /// Fills a Tempo transaction request that was built outside [`crate::tx::CastTxBuilder`] before
@@ -490,7 +674,7 @@ mod tests {
         asserter.push_success(&alloy_primitives::U64::from(42));
         let provider = AlloyProviderBuilder::new().connect_mocked_client(asserter);
         let connector =
-            sponsor_relay_connector(&provider, "http://127.0.0.1:1").expect("valid relay");
+            sponsor_relay_connector(&provider, "http://127.0.0.1:1", None).expect("valid relay");
         let transport = connector.get_transport().await.expect("relay transport");
         let client = RpcClient::builder().transport(transport, true);
         let relayed = AlloyProviderBuilder::new().connect_client(client);

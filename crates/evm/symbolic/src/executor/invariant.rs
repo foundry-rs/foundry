@@ -248,7 +248,8 @@ impl SymbolicExecutor {
                     }
 
                     for state in candidate_states {
-                        match self.materialize_sequence(std::slice::from_ref(&step), &state) {
+                        match self.materialize_sequence(std::slice::from_ref(&step), &state, false)
+                        {
                             Ok((mut sequence, storage)) => {
                                 let step =
                                     sequence.pop().expect("one handler template produces one step");
@@ -293,8 +294,9 @@ impl SymbolicExecutor {
         state.call_depth = 0;
         state.call_depth_base = 0;
         state.assertion_failed = false;
-        // Like Forge, expectations end with the root call; only a met count 0 one can remain.
-        state.expected_emit = None;
+        state.state_snapshot_failure = false;
+        // Like Forge, expectations end with the root call; only met ones can remain.
+        state.expected_emits.clear();
         // Each sequence call runs with a fresh block hash overlay.
         state.block.block_hashes.clear();
         state.origin = sender;
@@ -336,16 +338,34 @@ impl SymbolicExecutor {
         Ok(outcomes.pop())
     }
 
+    /// Returns the invariant counterexample of the sequence `steps` that ends in `state`.
+    pub(super) fn invariant_counterexample(
+        &mut self,
+        kind: SymbolicInvariantCounterexampleKind,
+        steps: &[SequenceStepTemplate],
+        state: &PathState,
+        completed_paths: usize,
+    ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
+        let (sequence, storage) = self.materialize_sequence(steps, state, true)?;
+        Ok(SymbolicInvariantRunResult::Counterexample {
+            kind,
+            sequence,
+            storage,
+            stats: self.stats_with_paths(completed_paths),
+        })
+    }
+
     pub(super) fn materialize_sequence(
         &mut self,
         steps: &[SequenceStepTemplate],
         state: &PathState,
+        counterexample: bool,
     ) -> Result<(Vec<SymbolicInvariantStep>, Vec<SymbolicStorageAssignment>), SymbolicError> {
         // Invariant replay does not answer `svm.*` calls, so it cannot reproduce such a sequence.
         if !state.svm_returns.is_empty() {
             return Err(SymbolicError::Unsupported("symbolic invariant replay of svm values"));
         }
-        let model = self.witness_model(state)?;
+        let model = self.witness_model(state, counterexample)?;
         let sequence = steps
             .iter()
             .map(|step| {
@@ -362,7 +382,7 @@ impl SymbolicExecutor {
                 })
             })
             .collect::<Result<Vec<_>, SymbolicError>>()?;
-        let storage = state.world.replay_storage_assignments(&model, false)?;
+        let storage = state.world.replay_storage_assignments(&self.cx, &model, false)?;
         Ok((sequence, storage))
     }
 }

@@ -175,10 +175,7 @@ async fn can_set_storage() {
     let (api, _handle) = spawn(NodeConfig::test()).await;
     let s = r#"{"jsonrpc": "2.0", "method": "hardhat_setStorageAt", "id": 1, "params": ["0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56", "0xa6eef7e35abe7026729641147f7915573c7e97b47efa546f5f6e3230263bcb49", "0x0000000000000000000000000000000000000000000000000000000000003039"]}"#;
     let req = serde_json::from_str::<EthRequest>(s).unwrap();
-    let (addr, slot, val) = match req.clone() {
-        EthRequest::SetStorageAt(addr, slot, val) => (addr, slot, val),
-        _ => unreachable!(),
-    };
+    let EthRequest::SetStorageAt(addr, slot, val) = req.clone() else { unreachable!() };
 
     api.execute(req).await;
 
@@ -959,6 +956,39 @@ async fn test_set_next_block_prevrandao_cleared_on_reset() {
 
     let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
     assert_ne!(block.header.mix_hash, Some(prevrandao));
+}
+
+// Tests that `anvil_reset` without an explicit genesis timestamp resumes at the wall clock instead
+// of lagging behind it by the uptime before the reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reset_with_implicit_genesis_follows_wall_clock() {
+    let (api, _handle) = spawn(NodeConfig::test()).await;
+    let genesis = api.block_by_number(BlockNumberOrTag::Earliest).await.unwrap().unwrap();
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    api.anvil_reset(None).await.unwrap();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    api.mine_one().await.unwrap();
+
+    let reset_genesis = api.block_by_number(BlockNumberOrTag::Earliest).await.unwrap().unwrap();
+    assert_eq!(reset_genesis.header.hash, genesis.header.hash);
+    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    assert!(
+        block.header.timestamp >= now,
+        "block {} behind wall clock {now}",
+        block.header.timestamp
+    );
+
+    // An explicit genesis timestamp keeps restarting there.
+    let (api, _handle) = spawn(NodeConfig::test().with_genesis_timestamp(Some(now - 3600))).await;
+    api.anvil_reset(None).await.unwrap();
+    api.mine_one().await.unwrap();
+    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    assert!(
+        block.header.timestamp < now - 3000,
+        "block {} jumped to wall clock",
+        block.header.timestamp
+    );
 }
 
 // Tests that a `prevrandao` override set via `anvil_setNextBlockPrevRandao` but not yet mined is
@@ -1973,6 +2003,109 @@ async fn test_reorg_estimates_json_tx_gas_against_common_block() {
     assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), U256::from(3));
 }
 
+// A missing gas limit is estimated after the transactions before it in the reorged chain, so a call
+// to a contract deployed earlier in the reorg gets enough gas.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reorg_estimates_json_tx_gas_after_earlier_reorg_txs() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    for _ in 0..2 {
+        api.mine_one().await.unwrap();
+    }
+
+    // Installs a runtime that increments slot zero on every call.
+    let init_code = alloy_primitives::bytes!("600a600c600039600a6000f360005460010160005500");
+    let contract = sender.create(0);
+    let deploy = TransactionRequest::default().from(sender).with_deploy_code(init_code);
+    let call = TransactionRequest::default().from(sender).to(contract);
+    api.anvil_reorg(ReorgOptions {
+        depth: 2,
+        tx_block_pairs: vec![
+            (TransactionData::JSON(deploy.into()), 0),
+            (TransactionData::JSON(call.clone().into()), 0),
+            (TransactionData::JSON(call.clone().into()), 0),
+            (TransactionData::JSON(call.into()), 1),
+        ],
+    })
+    .await
+    .unwrap();
+
+    for number in [1, 2] {
+        let block = provider.get_block(number.into()).await.unwrap().unwrap();
+        for hash in block.transactions.hashes() {
+            let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+            assert!(receipt.status(), "reorged tx {hash} reverted: {receipt:?}");
+        }
+    }
+    assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), U256::from(3));
+}
+
+// A missing gas limit is estimated at the number of the block that runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reorg_estimates_json_tx_gas_at_reorg_block_number() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    // Stores to slot zero only above block 1, the common block of the reorg below.
+    let contract = Address::repeat_byte(0x42);
+    api.anvil_set_code(contract, alloy_primitives::bytes!("43600110600857005b600160005500"))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        api.mine_one().await.unwrap();
+    }
+
+    let call = TransactionRequest::default().from(sender).to(contract);
+    api.anvil_reorg(ReorgOptions {
+        depth: 2,
+        tx_block_pairs: vec![(TransactionData::JSON(call.into()), 1)],
+    })
+    .await
+    .unwrap();
+
+    let block = provider.get_block(3.into()).await.unwrap().unwrap();
+    let hash = block.transactions.hashes().next().unwrap();
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert!(receipt.status(), "reorged call reverted: {receipt:?}");
+    assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), U256::from(1));
+}
+
+// A missing gas limit is estimated with the `prevrandao` of the block that runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reorg_estimates_json_tx_gas_with_reorg_block_prevrandao() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    // Stores to slot zero unless `prevrandao` equals the calldata.
+    let contract = Address::repeat_byte(0x42);
+    api.anvil_set_code(contract, alloy_primitives::bytes!("4460003514600e576001600055005b00"))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        api.mine_one().await.unwrap();
+    }
+
+    // The common block's `prevrandao` is not the one of the block mined on top of it.
+    let common = provider.get_block(1.into()).await.unwrap().unwrap();
+    let call = TransactionRequest::default()
+        .from(sender)
+        .to(contract)
+        .input(common.header.mix_hash.unwrap().0.to_vec().into());
+    api.anvil_reorg(ReorgOptions {
+        depth: 2,
+        tx_block_pairs: vec![(TransactionData::JSON(call.into()), 0)],
+    })
+    .await
+    .unwrap();
+
+    let block = provider.get_block(2.into()).await.unwrap().unwrap();
+    let hash = block.transactions.hashes().next().unwrap();
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert!(receipt.status(), "reorged call reverted: {receipt:?}");
+    assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), U256::from(1));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rollback_to_genesis_restores_initial_fees() {
     // The genesis header records 1 gwei, but the explicit zero base fee applies to block 1.
@@ -1988,11 +2121,6 @@ async fn test_rollback_to_genesis_restores_initial_fees() {
     )
     .await;
     zero_api.mine_one().await.unwrap();
-    // The reset genesis header keeps the live 123 wei, but block 1 starts at the default fee.
-    let (reset_api, reset_handle) = spawn(NodeConfig::test()).await;
-    reset_api.anvil_set_next_block_base_fee_per_gas(U256::from(123)).await.unwrap();
-    reset_api.anvil_reset(None).await.unwrap();
-    reset_api.mine_one().await.unwrap();
     // The loaded chain was seeded with a zero base fee, unlike the default destination node.
     let (source_api, _source_handle) = spawn(NodeConfig::test().with_base_fee(Some(0))).await;
     source_api.mine_one().await.unwrap();
@@ -2000,11 +2128,7 @@ async fn test_rollback_to_genesis_restores_initial_fees() {
     let (load_api, load_handle) = spawn(NodeConfig::test()).await;
     load_api.anvil_load_state(dump).await.unwrap();
 
-    for (api, handle, expected) in [
-        (zero_api, zero_handle, 0),
-        (reset_api, reset_handle, INITIAL_BASE_FEE),
-        (load_api, load_handle, 0),
-    ] {
+    for (api, handle, expected) in [(zero_api, zero_handle, 0), (load_api, load_handle, 0)] {
         api.anvil_rollback(Some(1)).await.unwrap();
         api.mine_one().await.unwrap();
         let block1 = handle.http_provider().get_block(1.into()).await.unwrap().unwrap();

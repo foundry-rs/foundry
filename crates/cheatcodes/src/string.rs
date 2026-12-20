@@ -154,16 +154,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut values = values.into_iter();
-    match values.next() {
-        Some(first) if !first.as_ref().is_empty() => std::iter::once(first)
-            .chain(values)
-            .map(|s| parse_value(s.as_ref(), ty))
-            .collect::<Result<Vec<_>, _>>()
-            .map(|vec| DynSolValue::Array(vec).abi_encode()),
-        // return the empty encoded Bytes when values is empty or the first element is empty
-        _ => Ok("".abi_encode()),
-    }
+    values
+        .into_iter()
+        .map(|s| parse_value(s.as_ref(), ty))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|vec| DynSolValue::Array(vec).abi_encode())
 }
 
 /// Parses `s` as `ty` like the `vm.parse*` cheatcodes, with Forge's lenient fallbacks and error
@@ -192,10 +187,16 @@ fn parse_value_fallback(s: &str, ty: &DynSolType) -> Option<Result<DynSolValue, 
             };
             return Some(Ok(DynSolValue::Bool(b)));
         }
-        DynSolType::Int(_)
-        | DynSolType::Uint(_)
-        | DynSolType::FixedBytes(_)
-        | DynSolType::Bytes
+        // Only a hex letter makes a number look like hex: digit-only input that failed is a
+        // decimal number, and the parser's own error (e.g. too large) says why.
+        DynSolType::Int(_) | DynSolType::Uint(_)
+            if !s.starts_with("0x")
+                && hex::check_raw(s)
+                && s.bytes().any(|b| b.is_ascii_alphabetic()) =>
+        {
+            return Some(Err("missing hex prefix (\"0x\") for hex string"));
+        }
+        DynSolType::FixedBytes(_) | DynSolType::Bytes
             if !s.starts_with("0x") && hex::check_raw(s) =>
         {
             return Some(Err("missing hex prefix (\"0x\") for hex string"));

@@ -34,8 +34,9 @@ use foundry_evm_core::opts::EvmOpts;
 use foundry_evm_hardforks::BaseUpgrade;
 use foundry_evm_networks::NetworkConfigs;
 use foundry_primitives::FoundryTxEnvelope;
+use foundry_test_utils::rpc::spawn_rpc_proxy_unreachable_account;
 use op_alloy_consensus::TxDeposit;
-use std::time::Duration;
+use std::{sync::atomic::Ordering, time::Duration};
 
 const ACTIVATION_REGISTRY: Address = address!("8453000000000000000000000000000000000001");
 const MAINNET_BERYL_ACTIVATION_ADMIN: Address =
@@ -390,7 +391,9 @@ async fn base_standalone_mines_ordinary_transaction() {
     assert_eq!(receipt.from(), from);
     assert_eq!(receipt.to(), Some(to));
     assert_eq!(provider.get_balance(to).await.unwrap(), before + value);
-    assert!(provider.get_balance(Predeploys::L1_FEE_VAULT).await.unwrap() > U256::ZERO);
+    let l1_fee_vault = provider.get_balance(Predeploys::L1_FEE_VAULT).await.unwrap();
+    assert!(l1_fee_vault > U256::ZERO);
+    assert_eq!(receipt.other.get_deserialized::<U256>("l1Fee").unwrap().unwrap(), l1_fee_vault);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1048,6 +1051,45 @@ async fn base_eip8130_txpool_promotes_filled_channel_gap() {
     assert_eq!(nonce, U256::from(2));
 }
 
+// Setting the nonce invalidates pooled EIP-8130 transactions before it promotes queued ones, so
+// an ordinary transaction queued behind one is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn base_eip8130_set_nonce_keeps_queued_successor() {
+    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
+    let (api, handle) = spawn(config).await;
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let signer = accounts[0].clone();
+    let (sender, to) = (signer.address(), accounts[1].address());
+    let transfer = |nonce| {
+        WithOtherFields::new(
+            TransactionRequest::default()
+                .with_from(sender)
+                .with_to(to)
+                .with_nonce(nonce)
+                .with_gas_limit(21_000),
+        )
+    };
+
+    provider
+        .send_raw_transaction(
+            &eip8130_envelope_with_nonce(&signer, U256::ZERO, 5, 0).encoded_2718(),
+        )
+        .await
+        .unwrap()
+        .tx_hash();
+    let successor = provider.send_transaction(transfer(6)).await.unwrap();
+    api.anvil_set_nonce(sender, U256::from(5)).await.unwrap();
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (0, 1));
+
+    let replacement = provider.send_transaction(transfer(5)).await.unwrap();
+    api.mine_one().await.unwrap();
+    assert!(replacement.get_receipt().await.unwrap().status());
+    assert!(successor.get_receipt().await.unwrap().status());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_txpool_enforces_lane_replacement_price() {
     let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
@@ -1489,6 +1531,63 @@ async fn base_eip8130_txpool_reserves_pending_payer_balance() {
 
     assert!(error.to_string().contains("pending reservation"), "{error}");
     assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
+}
+
+// An expired transaction waiting for a lower base fee leaves the pool with the next block, freeing
+// its lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn base_eip8130_expired_waiting_transaction_leaves_the_pool() {
+    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
+    let (api, handle) = spawn(config).await;
+    let provider = handle.http_provider();
+    let mut wallets = handle.dev_wallets();
+    let signer = wallets.next().unwrap();
+    let other = wallets.next().unwrap().address();
+    api.anvil_set_mining_paused(true).await.unwrap();
+    let now = api.anvil_node_info().await.unwrap().current_block_timestamp;
+    let _expired = provider
+        .send_raw_transaction(
+            &eip8130_envelope_with_nonce_and_fees(
+                &signer,
+                U256::from(30),
+                0,
+                (now + 1) * 1_000,
+                1_000_000_000,
+                1_000_000_000,
+            )
+            .encoded_2718(),
+        )
+        .await
+        .unwrap();
+    api.anvil_set_next_block_base_fee_per_gas(U256::from(40_000_000_000u64)).await.unwrap();
+    api.anvil_set_mining_paused(false).await.unwrap();
+
+    // The first block past its expiry drops the underpriced transaction.
+    api.evm_increase_time(U256::from(2)).await.unwrap();
+    let tx = TransactionRequest::default()
+        .from(other)
+        .to(other)
+        .max_fee_per_gas(100_000_000_000)
+        .max_priority_fee_per_gas(1_000_000_000);
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 0);
+
+    // Its lane takes a new transaction with the same tip instead of rejecting it as an underpriced
+    // replacement.
+    let _fresh = provider
+        .send_raw_transaction(
+            &eip8130_envelope_with_nonce_and_fees(
+                &signer,
+                U256::from(30),
+                0,
+                0,
+                40_000_000_000,
+                1_000_000_000,
+            )
+            .encoded_2718(),
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1943,6 +2042,40 @@ async fn base_fork_denim_rejects_pre_jovian_l1_block() {
     assert_eq!(api.block_number().unwrap(), U256::from(2));
 }
 
+/// A reset whose system deposits fail on an upstream request reports its HTTP status but not the
+/// response, which may echo the fork URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn base_denim_fork_reset_omits_upstream_response() {
+    let (source, source_handle) =
+        spawn(NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()))).await;
+    source.mine_one().await.unwrap();
+    let (fork_url, fail_account) = spawn_rpc_proxy_unreachable_account(
+        source_handle.http_endpoint(),
+        SystemAddresses::DEPOSITOR_ACCOUNT,
+    )
+    .await;
+    let (api, _handle) = spawn(
+        NodeConfig::test_base()
+            .with_hardfork(Some(BaseUpgrade::Denim.into()))
+            .with_eth_rpc_url(Some(fork_url))
+            .with_fork_block_number(Some(1u64))
+            .with_no_storage_caching(true),
+    )
+    .await;
+
+    fail_account.store(true, Ordering::SeqCst);
+    let error = api
+        .anvil_reset(Some(Forking { json_rpc_url: None, block_number: Some(1) }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "failed to process AnyRequest: Denim system deposits fail on this fork; its L1Block \
+         likely predates Jovian (fork at or after the Jovian upgrade, or use an earlier \
+         --hardfork): fork request failed with HTTP 502"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn base_standalone_denim_pending_receipts_include_system_transactions() {
     let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()));
@@ -1993,4 +2126,126 @@ async fn base_reset_restores_genesis_state() {
     api.anvil_reset(None).await.unwrap();
 
     assert_eq!(read_state().await, genesis);
+}
+
+/// A fork error that defers one transaction doesn't keep an expired EIP-8130 transaction in the
+/// pool, since running the deferred one can't reopen its validity window.
+#[tokio::test(flavor = "multi_thread")]
+async fn base_eip8130_fork_drops_expired_tx_after_deferred_fork_error() {
+    // Base's own chains don't enable EIP-8130 yet, so the fork runs as a development chain.
+    let chain_id = 31337;
+    let config = NodeConfig::test_base()
+        .with_hardfork(Some(BaseUpgrade::Zenith.into()))
+        .with_chain_id(Some(chain_id));
+    let (_source_api, source_handle) = spawn(config.clone()).await;
+    let target = Address::random();
+    let (fork_url, fail_account) =
+        spawn_rpc_proxy_unreachable_account(source_handle.http_endpoint(), target).await;
+    let (api, handle) = spawn(config.with_eth_rpc_url(Some(fork_url))).await;
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let provider = handle.http_provider();
+    let now = api.anvil_node_info().await.unwrap().current_block_timestamp;
+    let tx = TxBase {
+        chain_id,
+        sender: None,
+        nonce_key: TxBaseConstants::NONCE_KEY_MAX,
+        nonce_sequence: 0,
+        valid_after: 0,
+        valid_before: (now + 10) * 1_000,
+        max_priority_fee_per_gas: 0,
+        max_fee_per_gas: 1_000_000_000,
+        gas_limit: 200_000,
+        account_changes: Vec::new(),
+        calls: Vec::new(),
+        metadata: Bytes::new(),
+        payer: None,
+    };
+    let signature =
+        handle.dev_wallets().nth(1).unwrap().sign_hash_sync(&tx.sender_signature_hash()).unwrap();
+    let expiring = FoundryTxEnvelope::Eip8130(TxBaseSigned::new(
+        tx,
+        signature.as_bytes().into(),
+        Bytes::new(),
+    ));
+    let expiring =
+        *provider.send_raw_transaction(&expiring.encoded_2718()).await.unwrap().tx_hash();
+
+    // The transfer's recipient read fails upstream, and it pays more, so it runs first.
+    fail_account.store(true, Ordering::SeqCst);
+    let transfer = TransactionRequest::default()
+        .from(handle.dev_accounts().next().unwrap())
+        .to(target)
+        .value(U256::ONE)
+        .gas_limit(21_000)
+        .max_fee_per_gas(100_000_000_000)
+        .max_priority_fee_per_gas(10_000_000_000);
+    let _transfer = provider.send_transaction(WithOtherFields::new(transfer)).await.unwrap();
+    api.evm_set_next_block_timestamp(now + 10).unwrap();
+    api.mine_one().await.unwrap();
+
+    let status = provider.txpool_status().await.unwrap();
+    assert_eq!((status.pending, status.queued), (1, 0));
+    assert!(provider.get_transaction_by_hash(expiring).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn base_transaction_status_reports_pool_and_mined_transactions() {
+    let (api, handle) = spawn(NodeConfig::test_base().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let status = |hash: B256| {
+        provider.raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+    };
+    // Forked before the transaction exists, so only its remote ever sees it.
+    let (_fork_api, fork_handle) =
+        spawn(NodeConfig::test_base().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
+    let fork_provider = fork_handle.http_provider();
+    let fork_status = |hash: B256| {
+        fork_provider.raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+    };
+
+    let pending = provider
+        .send_transaction(
+            TransactionRequest::default()
+                .with_from(accounts[0].address())
+                .with_to(accounts[1].address())
+                .with_value(U256::ONE)
+                .into(),
+        )
+        .await
+        .unwrap();
+    let hash = *pending.tx_hash();
+    let known = serde_json::json!({ "status": "Known" });
+    assert_eq!(status(hash).await.unwrap(), known);
+
+    api.mine_one().await.unwrap();
+    assert!(pending.get_receipt().await.unwrap().status());
+    assert_eq!(status(hash).await.unwrap(), known);
+
+    let unknown = serde_json::json!({ "status": "Unknown" });
+    assert_eq!(status(B256::repeat_byte(0x42)).await.unwrap(), unknown);
+    assert_eq!(fork_status(hash).await.unwrap(), unknown);
+
+    // Forked after the transaction was mined, so it is part of this chain's history.
+    let (_fork_api, fork_handle) =
+        spawn(NodeConfig::test_base().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
+    assert_eq!(
+        fork_handle
+            .http_provider()
+            .raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+            .await
+            .unwrap(),
+        known
+    );
+
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let error = handle
+        .http_provider()
+        .raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "server returned an error response: error code -32602: base_transactionStatus is only supported on Base networks"
+    );
 }

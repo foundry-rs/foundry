@@ -104,6 +104,8 @@ pub struct ArtifactData {
     pub pc_ic_map_runtime: Option<PcIcMap>,
     pub build_id: String,
     pub file_id: u32,
+    /// Source path of the artifact id, as the compiler output gives it.
+    pub source: PathBuf,
     /// Whether the contract was compiled through the via-IR pipeline, if the metadata says.
     pub via_ir: Option<bool>,
     /// The functions of the creation code.
@@ -120,6 +122,7 @@ impl ArtifactData {
         artifact: &ConfigurableContractArtifact,
         build_id: String,
         file_id: u32,
+        source: PathBuf,
     ) -> Result<Self> {
         let parse = |b: &Bytecode, name: &str| {
             // Only parse source map if it's not empty.
@@ -152,6 +155,7 @@ impl ArtifactData {
             pc_ic_map_runtime,
             build_id,
             file_id,
+            source,
             // Solc records `viaIR` in the metadata settings only when it is enabled.
             via_ir: artifact
                 .metadata
@@ -235,6 +239,36 @@ pub fn lower_sources(output: &mut ProjectCompileOutput) {
     });
 }
 
+/// Warns about the build sources of `output` that no longer exist on disk, whose artifacts are
+/// stale until the next `forge clean`.
+pub fn warn_removed_sources(output: &ProjectCompileOutput) -> Result<()> {
+    warn_missing_sources(
+        output
+            .builds()
+            .flat_map(|(_, build)| build.source_id_to_path.values())
+            .filter(|path| !path.exists()),
+    )
+}
+
+/// Warns about the given build sources that do not exist on disk.
+fn warn_missing_sources<'a>(missing: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
+    let removed_files = missing
+        .into_iter()
+        // Preprocessor deploy helpers are compiled from memory and never exist on disk.
+        .filter(|path| !is_deploy_helper_path(path))
+        .collect::<HashSet<_>>();
+    if !removed_files.is_empty() {
+        let mut warning = "Detected artifacts built from source files that no longer exist. \
+            Run `forge clean` to make sure builds are in sync with project files."
+            .to_string();
+        for file in removed_files {
+            write!(warning, "\n - {}", file.display())?;
+        }
+        let _ = sh_warn!("{}", warning);
+    }
+    Ok(())
+}
+
 /// A function of the sources that has a body, for finding the functions that have the same code.
 #[derive(Clone, Debug)]
 pub struct BodyFunction {
@@ -300,7 +334,13 @@ impl ContractSources {
 
                     new_artifact = Some((
                         id.name.clone(),
-                        ArtifactData::new(bytecode, artifact, id.build_id.clone(), file_id)?,
+                        ArtifactData::new(
+                            bytecode,
+                            artifact,
+                            id.build_id.clone(),
+                            file_id,
+                            id.source.clone(),
+                        )?,
                     ));
                 } else {
                     warn!(id = id.identifier(), "source not found");
@@ -317,14 +357,11 @@ impl ContractSources {
         // Not all source files produce artifacts, so we are populating sources by using build
         // infos.
         let mut files: BTreeMap<PathBuf, Vec<Arc<SourceData>>> = BTreeMap::new();
-        let mut removed_files = HashSet::new();
+        let mut missing = Vec::new();
         for (build_id, build) in output.builds() {
             for (source_id, path) in &build.source_id_to_path {
                 if !path.exists() {
-                    // Preprocessor deploy helpers are compiled from memory and never exist on disk.
-                    if !is_deploy_helper_path(path) {
-                        removed_files.insert(path);
-                    }
+                    missing.push(path);
                     continue;
                 }
 
@@ -381,17 +418,7 @@ impl ContractSources {
             }
         }
 
-        if !removed_files.is_empty() {
-            let mut warning = "Detected artifacts built from source files that no longer exist. \
-                Run `forge clean` to make sure builds are in sync with project files."
-                .to_string();
-            for file in removed_files {
-                write!(warning, "\n - {}", file.display())?;
-            }
-            let _ = sh_warn!("{}", warning);
-        }
-
-        Ok(())
+        warn_missing_sources(missing)
     }
 
     /// Replaces each source that the compiler saw with different text than the file on disk, such

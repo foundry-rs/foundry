@@ -1,24 +1,39 @@
-use crate::skip_unless_z3;
 use alloy_primitives::{U256, hex, keccak256};
-use foundry_common::sh_eprintln;
+use foundry_config::SymbolicIntegerEncoding;
 use foundry_test_utils::{
-    forgetest_init,
+    TestProject, forgetest_init,
     snapbox::IntoData,
     str,
     util::{OutputExt, SOLC_VERSION},
 };
 use serde_json::Value;
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::{Path, PathBuf};
 
 use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref,
 };
 
-fn z3_available() -> bool {
-    Command::new("z3").arg("--version").output().is_ok_and(|output| output.status.success())
+#[track_caller]
+fn assert_pass_without_smt(output: &[u8], signature: &str, optimized: bool) {
+    let result = json_test_result(output, signature);
+    assert_eq!(result["symbolic"]["status"], "pass", "{signature} optimized={optimized}: {result}");
+    assert_eq!(
+        result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+        "{signature} optimized={optimized}: {result}"
+    );
+}
+
+#[track_caller]
+fn assert_confirmed_counterexample(output: &[u8], signature: &str, optimized: bool) {
+    let result = json_test_result(output, signature);
+    assert_eq!(
+        result["symbolic"]["status"], "fail_counterexample",
+        "{signature} optimized={optimized}: {result}"
+    );
+    assert_eq!(
+        result["symbolic"]["replay"]["status"], "confirmed",
+        "{signature} optimized={optimized}: {result}"
+    );
 }
 
 fn read_artifact(symbolic: &Value) -> Value {
@@ -124,34 +139,7 @@ fn single_uint_corpus_values(
 }
 
 #[forgetest_init]
-fn symbolic_tests_are_ignored_without_flag(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicIgnored.t.sol",
-        r#"
-contract SymbolicIgnored {
-    function checkWouldFail(uint256 x) public pure {
-        assert(x != 42);
-    }
-}
-"#,
-    );
-
-    cmd.args(["test", "--match-test", "checkWouldFail"]).assert_success().stderr_eq(str![[r#"
-...
-Warning: No tests found in project! Forge looks for functions that start with `test`
-...
-"#]]);
-}
-
-#[forgetest_init]
 fn symbolic_contract_inline_config_enables_check_entrypoints(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_contract_inline_config_enables_check_entrypoints because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicContractInlineConfig.t.sol",
         r#"
@@ -179,132 +167,85 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 }
 
 #[forgetest_init]
-fn symbolic_single_call_artifact_replay_honors_env_fields(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicSingleCallArtifactEnv.t.sol",
+fn symbolic_check_entrypoints_only_run_in_test_dir(prj: _, cmd: _) {
+    prj.add_source(
+        "Vault.sol",
         r#"
-import "forge-std/Test.sol";
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.13;
 
-contract SymbolicSingleCallArtifactEnv is Test {
-    address constant BOB = address(0xB0B);
-
-    function setUp() public {
-        vm.warp(1000);
-        vm.roll(2000);
-        vm.deal(BOB, 2 ether);
+contract Vault {
+    function checkSolvency(uint256 assets) public pure {
+        assert(assets != 42);
     }
+}
 
-    function checkEnv() public payable {
-        if (
-            msg.sender == BOB
-                && msg.value == 2 ether
-                && block.timestamp == 1007
-                && block.number == 2011
-        ) {
-            revert("artifact env replayed");
-        }
+/// forge-config: default.symbolic.enabled = true
+contract OptedIn {
+    function checkOptedIn(uint256 x) public pure {
+        assert(x != 7);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "utils/Checks.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.13;
+
+contract Checks {
+    function checkInTestDir(uint256 x) public pure {
+        assert(x != 9);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "VaultCheck.t.sol",
+        r#"
+// SPDX-License-Identifier: UNLICENSED
+pragma solidity ^0.8.13;
+
+import {Vault} from "../src/Vault.sol";
+
+contract VaultCheck {
+    Vault vault = new Vault();
+
+    function checkSolvent(uint256 assets) public view {
+        if (assets != 42) vault.checkSolvency(assets);
     }
 }
 "#,
     );
 
-    let artifact_path = prj.root().join("single-call-env-artifact.json");
-    let selector = keccak256(b"checkEnv()");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "single_call",
-        "test": {
-            "contract": "test/SymbolicSingleCallArtifactEnv.t.sol:SymbolicSingleCallArtifactEnv",
-            "test": "checkEnv()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": null
-        },
-        "replay_semantics": {
-            "fail_on_revert": false
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 0,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [{
-            "warp": "0x7",
-            "roll": "0xb",
-            "sender": "0x0000000000000000000000000000000000000b0b",
-            "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-            "calldata": hex::encode_prefixed(&selector[..4]),
-            "value": format!("{:#x}", 3_000_000_000_000_000_000u128),
-            "contract_name": "SymbolicSingleCallArtifactEnv",
-            "function_name": "checkEnv",
-            "signature": "checkEnv()",
-            "args": "",
-            "raw_args": ""
-        }]
-    });
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkSolv"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/VaultCheck.t.sol:VaultCheck
+[PASS] checkSolvent(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
+Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
-    assert!(stdout.contains("artifact env replayed"), "{stdout}");
+"#]]);
+
+    // A source contract that opts in and a non-`.t.sol` file under the test directory run.
+    for (path, test) in [
+        ("src/Vault.sol:OptedIn", "checkOptedIn"),
+        ("test/utils/Checks.sol:Checks", "checkInTestDir"),
+    ] {
+        assert_symbolic_witness(cmd.forge_fuse().args(["test", "--symbolic", "--match-test", test]))
+            .failure()
+            .stdout_eq(format!(
+                "...\nRan 1 test for {path}\n[FAIL: panic: assertion failed (0x01); counterexample: \t\t[SENDER] [SENDER] [CALLDATA] [ARGS]] {test}(uint256) ([METRICS])\n..."
+            ));
+    }
 }
 
 #[forgetest_init]
 fn symbolic_emits_stateless_solidity_regression(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_stateless_solidity_regression because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionSingle.t.sol",
         r#"
@@ -341,13 +282,6 @@ contract SymbolicRegressionSingle {
 
 #[forgetest_init]
 fn symbolic_emits_regression_for_contract_with_receive(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_regression_for_contract_with_receive because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionReceive.t.sol",
         r#"
@@ -384,13 +318,6 @@ contract SymbolicRegressionReceive {
 
 #[forgetest_init]
 fn symbolic_emit_regression_rerun_reuses_existing_file(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emit_regression_rerun_reuses_existing_file because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionRerun.t.sol",
         r#"
@@ -433,13 +360,6 @@ contract SymbolicRegressionRerun {
 
 #[forgetest_init]
 fn symbolic_emits_regression_under_custom_test_dir(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_regression_under_custom_test_dir because z3 is not available"
-        );
-        return;
-    }
-
     prj.update_config(|config| config.test = "tests".into());
     let tests_dir = prj.root().join("tests");
     std::fs::create_dir_all(&tests_dir).unwrap();
@@ -479,13 +399,6 @@ contract SymbolicRegressionCustomDir {{
 
 #[forgetest_init]
 fn symbolic_json_reports_solidity_regression(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_reports_solidity_regression because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionJson.t.sol",
         r#"
@@ -525,8 +438,6 @@ contract SymbolicRegressionJson {
 // STOP succeeds.
 #[forgetest_init]
 fn symbolic_basic_path_outcomes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_basic_path_outcomes");
-
     prj.add_test(
         "SymbolicPass.t.sol",
         r#"
@@ -610,13 +521,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_cli_accepts_zero_init_storage_layout(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_cli_accepts_zero_init_storage_layout because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicZeroInit.t.sol",
         r#"
@@ -700,13 +604,6 @@ contract SymbolicZeroInit {
 
 #[forgetest_init]
 fn symbolic_proves_bounded_carry_after_shift(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_proves_bounded_carry_after_shift because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicBoundedCarry.t.sol",
         r#"
@@ -813,13 +710,6 @@ contract SymbolicBoundedCarry {
 
 #[forgetest_init]
 fn symbolic_proves_fixed_point_fee_bounds(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_proves_fixed_point_fee_bounds because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFixedPointFee.t.sol",
         r#"
@@ -915,13 +805,6 @@ contract SymbolicFixedPointFee {
 
 #[forgetest_init]
 fn symbolic_proves_quadratic_quote_domain(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_proves_quadratic_quote_domain because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicQuadraticQuote.t.sol",
         r#"
@@ -962,13 +845,6 @@ contract SymbolicQuadraticQuote {
 
 #[forgetest_init]
 fn symbolic_retries_deferred_nested_arithmetic(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_retries_deferred_nested_arithmetic because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicDeferredExternalCall.t.sol",
         r#"
@@ -1027,7 +903,7 @@ contract SymbolicDeferredExternalCall {
         assert(target.convert(base, coefficient) > 0);
     }
 
-    /// forge-config: default.symbolic.max_solver_queries = 10
+    /// forge-config: default.symbolic.max_solver_queries = 8
     function checkQueryLimitedExternalConversion(uint256 base, uint256 coefficient) external view {
         vm.assume(base > 0 && base < 1_000);
         vm.assume(coefficient >= 10 && coefficient <= 100);
@@ -1097,22 +973,15 @@ contract SymbolicDeferredExternalCall {
         result["symbolic"]["incomplete"]["reason"]
             .as_str()
             .unwrap()
-            .contains("solver query limit exceeded (10)")
+            .contains("solver query limit exceeded (8)")
     );
-    assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 10);
+    assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 8);
     // Preserve completed top-level paths from the first pass when the retry hits the query limit.
     assert!(result["symbolic"]["solver"]["stats"]["paths"].as_u64().unwrap() >= 1);
 }
 
 #[forgetest_init]
 fn symbolic_preserves_completed_external_call_counterexamples(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_preserves_completed_external_call_counterexamples because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicDeferredExternalPriority.t.sol",
         r#"
@@ -1202,13 +1071,6 @@ contract SymbolicDeferredExternalPriority {
 
 #[forgetest_init]
 fn symbolic_proves_saturating_mul_equivalence(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_proves_saturating_mul_equivalence because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSaturatingMul.t.sol",
         r#"
@@ -1294,8 +1156,6 @@ contract SymbolicSaturatingMul {
 
 #[forgetest_init]
 fn symbolic_shares_nested_narrow_divisors(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_shares_nested_narrow_divisors");
-
     let steps = "q := add(1, div(x, q))\n".repeat(12);
     let source = format!(
         r#"
@@ -1332,12 +1192,6 @@ contract SymbolicNestedDivisors {{
 
 #[forgetest_init]
 fn symbolic_proves_p256_normalization(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_proves_p256_normalization because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicP256.t.sol",
         r#"
@@ -1375,13 +1229,6 @@ contract SymbolicP256 {
 
 #[forgetest_init]
 fn symbolic_proves_branchless_operation_state(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_proves_branchless_operation_state because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicOperationState.t.sol",
         r#"
@@ -1432,13 +1279,162 @@ contract SymbolicOperationState {
 }
 
 #[forgetest_init]
-fn symbolic_json_schema_reports_pass(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_json_schema_reports_pass because z3 is not available");
-        return;
+fn symbolic_proves_branchless_select_over_scaled_value(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicBranchlessSelect.t.sol",
+        r#"
+contract SymbolicBranchlessSelect {
+    // OpenZeppelin's branchless `Math.ternary`.
+    function ternary(bool condition, uint256 a, uint256 b) internal pure returns (uint256) {
+        unchecked {
+            uint256 c;
+            assembly {
+                c := iszero(iszero(condition))
+            }
+            return b ^ ((a ^ b) * c);
+        }
     }
 
+    // A symbolic exponent turns the unit into one ITE arm per possible exponent, larger than the
+    // budget for rewrites that place an operand in both arms.
+    function scaled(uint256 amount, uint256 price, uint8 decimals) internal pure returns (uint256) {
+        uint256 unit;
+        assembly {
+            unit := exp(10, decimals)
+        }
+        return amount * price / unit;
+    }
+
+    function checkMaxCoversValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v > 2, v, 2) >= v);
+    }
+
+    function checkMinIsBounded(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v < 2, v, 2) <= 2);
+    }
+
+    function checkMaxOfScaledPair(uint256 amount, uint256 other, uint256 price, uint8 decimals)
+        public
+        pure
+    {
+        uint256 v = scaled(amount, price, decimals);
+        uint256 w = scaled(other, price, decimals);
+        assert(ternary(v > w, v, w) >= v);
+    }
+
+    function checkMaxExceedsValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v > 2, v, 2) > v);
+    }
+
+    function checkMinCoversValue(uint256 amount, uint256 price, uint8 decimals) public pure {
+        uint256 v = scaled(amount, price, decimals);
+        assert(ternary(v < 2, v, 2) >= v);
+    }
+
+    // A conditional swap applies one mask to both sides, so XOR cancels it.
+    function checkSortedPair(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        uint256 b = 2;
+        bool swap = a > b;
+        uint256 mask;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+        }
+        uint256 lo = a ^ mask;
+        uint256 hi = b ^ mask;
+        assert((lo ^ hi) == (a ^ b));
+    }
+
+    function sortPair(uint256 a, uint256 b) internal pure returns (uint256, uint256) {
+        bool swap = a > b;
+        uint256 mask;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+        }
+        return (a ^ mask, b ^ mask);
+    }
+
+    // A sorting network compares a swapped value again, so its masks have different conditions.
+    function checkSortedTriple(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        (uint256 low, uint256 mid) = sortPair(a, 2);
+        (uint256 rest, uint256 high) = sortPair(mid, 5);
+        (low, mid) = sortPair(low, rest);
+        assert((low ^ mid ^ high) == (a ^ 2 ^ 5));
+    }
+
+    // Masks with different conditions do not cancel: `a == 3` sets only the first.
+    function checkSwapWithMismatchedMasks(uint256 x, uint256 p, uint8 d) public pure {
+        uint256 a = scaled(x, p, d);
+        uint256 b = 2;
+        bool swap = a > b;
+        bool late = a > 3;
+        uint256 mask;
+        uint256 other;
+        assembly {
+            mask := mul(xor(a, b), iszero(iszero(swap)))
+            other := mul(xor(a, b), iszero(iszero(late)))
+        }
+        uint256 lo = a ^ mask;
+        uint256 hi = b ^ other;
+        assert((lo ^ hi) == (a ^ b));
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-test",
+            "checkMaxCoversValue|checkMinIsBounded|checkMaxOfScaledPair|checkSorted",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+
+    // An order comparison with an arm folds `b ^ ite(c, a ^ b, 0)` to `ite(c, a, b)` whatever the
+    // operand size, while XOR keeps the shared masks, so these are decided without an SMT query.
+    for signature in [
+        "checkMaxCoversValue(uint256,uint256,uint8)",
+        "checkMinIsBounded(uint256,uint256,uint8)",
+        "checkMaxOfScaledPair(uint256,uint256,uint256,uint8)",
+        "checkSortedPair(uint256,uint256,uint8)",
+        "checkSortedTriple(uint256,uint256,uint8)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{signature}");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0, "{signature}");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["heuristic_witnesses"], 0, "{signature}");
+    }
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-test",
+        "checkMaxExceedsValue|checkMinCoversValue|checkSwapWithMismatchedMasks",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicBranchlessSelect.t.sol:SymbolicBranchlessSelect
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMaxExceedsValue(uint256,uint256,uint8) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMinCoversValue(uint256,uint256,uint8) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSwapWithMismatchedMasks(uint256,uint256,uint8) ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_json_schema_reports_pass(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicJsonPass.t.sol",
         r#"
@@ -1471,13 +1467,6 @@ contract SymbolicJsonPass {
 
 #[forgetest_init]
 fn symbolic_loop_bound_limits_symbolic_unrolling(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_loop_bound_limits_symbolic_unrolling because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicLoopBound.t.sol",
         r#"
@@ -1541,13 +1530,6 @@ Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_finds_assert_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_finds_assert_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicAssert.t.sol",
         r#"
@@ -1576,6 +1558,60 @@ contract SymbolicAssert {
         if (x == 255) revert(string(abi.encodePacked("assertion failed: ", bytes1(uint8(x)))));
     }
 
+    // A symbolic byte can complete the assertion prefix.
+    function checkRejectsSymbolicBytePrefix(bytes1 c) public pure {
+        if (c == "f") revert(string(abi.encodePacked("assertion ", c, "ailed")));
+    }
+
+    // A symbolic message length can include the prefix, but a shorter message cuts it off.
+    function checkRejectsSymbolicLengthAssertionMessage(uint8 n) public pure {
+        if (n < 16 || n > 26) return;
+        bytes memory message = bytes("assertion failed: xxxxxxxx");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
+    // Only the bytes within a symbolic message length must be valid UTF-8.
+    function checkRejectsSymbolicLengthBeforeInvalidUtf8(uint8 n) public pure {
+        if (n < 16 || n > 17) return;
+        bytes memory message = bytes("assertion failed\xff");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
+    // A symbolic length that always includes an invalid byte is not an assertion message.
+    function checkIgnoresSymbolicLengthInvalidUtf8(uint8 n) public pure {
+        if (n < 17 || n > 18) return;
+        bytes memory message = bytes("assertion failed\xff\xff");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
+    // A symbolic message length can cut a multi-byte character in half.
+    function checkIgnoresSymbolicLengthTruncatedUtf8(uint8 n) public pure {
+        if (n != 17) return;
+        bytes memory message = bytes("assertion failed\xc3\xa9");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
+    function checkIgnoresShortSymbolicLengthAssertionMessage(uint8 n) public pure {
+        if (n >= 16) return;
+        bytes memory message = bytes("assertion failed: xxxxxxxx");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
     function checkIgnoresTrailingAssertionMessage(uint256 x) public pure {
         assembly {
             if eq(x, 1) {
@@ -1596,13 +1632,19 @@ contract SymbolicAssert {
             .failure()
             .stdout_eq(str![[r#"
 ...
-Ran 5 tests for test/SymbolicAssert.t.sol:SymbolicAssert
+Ran 11 tests for test/SymbolicAssert.t.sol:SymbolicAssert
 [PASS] checkIgnoresInvalidUtf8AssertionMessage(uint256) ([METRICS])
+[PASS] checkIgnoresShortSymbolicLengthAssertionMessage(uint8) ([METRICS])
+[PASS] checkIgnoresSymbolicLengthInvalidUtf8(uint8) ([METRICS])
+[PASS] checkIgnoresSymbolicLengthTruncatedUtf8(uint8) ([METRICS])
 [PASS] checkIgnoresTrailingAssertionMessage(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xf24fa427000000000000000000000000000000000000000000000000000000000000002a args=[42]] checkRejectsFortyTwo(uint256) ([METRICS])
 [FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[42]] checkRejectsSymbolicAssertionMessage(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x66]] checkRejectsSymbolicBytePrefix(bytes1) ([METRICS])
+[FAIL: assertion failed[..]; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkRejectsSymbolicLengthAssertionMessage(uint8) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[16]] checkRejectsSymbolicLengthBeforeInvalidUtf8(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkRejectsSymbolicPanicCode(uint256) ([METRICS])
-Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 5 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
             .get_output()
@@ -1614,13 +1656,6 @@ Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_json_schema_reports_replayed_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_schema_reports_replayed_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicJsonCounterexample.t.sol",
         r#"
@@ -1740,13 +1775,6 @@ contract SymbolicJsonCounterexample {
 
 #[forgetest_init]
 fn symbolic_minimizes_replayed_counterexample_artifact(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_minimizes_replayed_counterexample_artifact because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMinimizeCounterexample.t.sol",
         r#"
@@ -1807,13 +1835,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_minimizer_skips_reasonless_failure_flag(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_minimizer_skips_reasonless_failure_flag because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMinimizeFailureFlag.t.sol",
         r#"
@@ -1864,8 +1885,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_minimizer_keeps_non_reverting_assertion_failure(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_minimizer_keeps_non_reverting_assertion_failure");
-
     // The failed soft assertion is followed by a revert that `x == 0` also hits, so the zero
     // candidate fails with the same reason without failing the assertion.
     prj.add_test(
@@ -1895,13 +1914,6 @@ Ran 1 test for test/SymbolicMinimizeSoftAssert.t.sol:SymbolicMinimizeSoftAssert
 
 #[forgetest_init]
 fn symbolic_minimizes_echidna_address_array_duplicate_fixture(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_minimizes_echidna_address_array_duplicate_fixture because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMinimizeAddressArrayDuplicate.t.sol",
         r#"
@@ -1967,13 +1979,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_json_schema_reports_replay_skip(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_schema_reports_replay_skip because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicJsonReplaySkip.t.sol",
         r#"
@@ -2016,13 +2021,6 @@ contract SymbolicJsonReplaySkip is Test {
 
 #[forgetest_init]
 fn symbolic_json_schema_reports_incomplete(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_schema_reports_incomplete because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicJsonIncomplete.t.sol",
         r#"
@@ -2064,13 +2062,6 @@ contract SymbolicJsonIncomplete {
 
 #[forgetest_init]
 fn symbolic_finds_wrapping_arithmetic_riddle_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_finds_wrapping_arithmetic_riddle_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRiddle.t.sol",
         r#"
@@ -2122,8 +2113,6 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_requires_successful_path(prj: _, cmd: _) {
-    crate::skip_unless_z3!("symbolic_requires_successful_path");
-
     prj.add_test(
         "SymbolicEmptyDomain.t.sol",
         r#"
@@ -2165,6 +2154,55 @@ contract SymbolicEmptyDomain is Test {
 
     function checkSkipped() public {
         vm.skip(true);
+    }
+
+    function checkSkippedWithReason() public {
+        vm.skip(true, "not today");
+    }
+
+    // A failing path is reported even when every other path skips.
+    function checkSkippedUnlessFails(uint256 x) public {
+        if (x == 5) assert(false);
+        vm.skip(true);
+    }
+
+    // Revert data that only looks like a skip is a revert, as in Forge, even when another path
+    // skips.
+    function checkFakeSkip(bool b) public {
+        vm.skip(b);
+        bytes memory data = "FOUNDRY::SKIP";
+        assembly {
+            revert(add(data, 32), mload(data))
+        }
+    }
+
+    // A caught skip that the test rethrows skips the test.
+    function checkRethrownSkip() public {
+        try vm.skip(true) {}
+        catch (bytes memory data) {
+            assembly {
+                revert(add(data, 32), mload(data))
+            }
+        }
+    }
+
+    function checkSkipOrRevert(bool b) public {
+        require(b);
+        vm.skip(true);
+    }
+
+    // A skip checked once no path succeeds skips the test, after an infeasible one.
+    function checkSkipAfterInfeasibleSkip(uint256 x) public {
+        vm.assume(x < 10);
+        vm.skip(x >= 10);
+        vm.skip(x < 10);
+    }
+
+    // A skip on an infeasible branch does not skip the test.
+    function checkInfeasibleSkip(uint256 x) public {
+        vm.assume(x < 5);
+        vm.skip(x >= 5);
+        vm.assume(false);
     }
 
     // A rejected `vm.assume` reverts only the callee, which the caller catches.
@@ -2223,18 +2261,25 @@ contract SymbolicEmptyDomain is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 12 tests for test/SymbolicEmptyDomain.t.sol:SymbolicEmptyDomain
+Ran 19 tests for test/SymbolicEmptyDomain.t.sol:SymbolicEmptyDomain
 [PASS] checkAssumeAfterSymbolicAlloc(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeCaught(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkCaughtRepeatedAssumption(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkConstantAssumption() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkContradictoryAssumptions(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkFakeSkip(bool) ([METRICS])
 [PASS] checkInfeasibleCaughtRejection(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkInfeasibleSkip(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkRejectedAndReverted(bool) ([METRICS])
+[SKIP] checkRethrownSkip() ([METRICS])
+[SKIP] checkSkipAfterInfeasibleSkip(uint256) ([METRICS])
 [PASS] checkSkipAfterSymbolicAlloc(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSkipCaught(uint256) ([METRICS])
 [FAIL: vm.skip: `skip` can only be used at test level; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSkipNested(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): no successful symbolic paths] checkSkipped() ([METRICS])
+[FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkSkipOrRevert(bool) ([METRICS])
+[SKIP] checkSkipped() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSkippedUnlessFails(uint256) ([METRICS])
+[SKIP: not today] checkSkippedWithReason() ([METRICS])
 [PASS] checkSomeAccepted(bool) ([METRICS])
 ...
 "#]]);
@@ -2242,13 +2287,6 @@ Ran 12 tests for test/SymbolicEmptyDomain.t.sol:SymbolicEmptyDomain
 
 #[forgetest_init]
 fn symbolic_finds_bytes_counterexample_with_native_inline_config(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_finds_bytes_counterexample_with_native_inline_config because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicBytes.t.sol",
         r#"
@@ -2276,13 +2314,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_replays_string_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_replays_string_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicString.t.sol",
         r#"
@@ -2311,12 +2342,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_uses_native_array_lengths(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_uses_native_array_lengths because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicNativeArrayLengths.t.sol",
         r#"
@@ -2342,13 +2367,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_handles_array_assertions_from_symbolic_memory(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_handles_array_assertions_from_symbolic_memory because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicArrayAssertions.t.sol",
         r#"
@@ -2366,6 +2384,49 @@ contract SymbolicArrayAssertions is Test {
         for (uint256 i; i < values.length; ++i) copy[i] = values[i];
         if (copy.length != 0) copy[0] ^= 1;
         assertEq(values, copy);
+    }
+
+    function checkBoolAndAddressArrays(bool flag, address account) public pure {
+        bool[] memory flags = new bool[](1);
+        flags[0] = flag;
+        bool[] memory flipped = new bool[](1);
+        flipped[0] = !flag;
+        assertEq(flags, flags);
+        assertEq(flags, flags, "flags");
+        assertNotEq(flags, flipped);
+        assertNotEq(flags, flipped, "flags");
+
+        address[] memory accounts = new address[](1);
+        accounts[0] = account;
+        assertEq(accounts, accounts);
+        assertEq(accounts, accounts, "accounts");
+
+        uint256[] memory values = new uint256[](1);
+        values[0] = uint160(account);
+        assertEq(values, values, "values");
+    }
+
+    function checkAddressArrayWitness(address account) public pure {
+        address[] memory accounts = new address[](1);
+        accounts[0] = account;
+        address[] memory other = new address[](1);
+        other[0] = address(7);
+        assertNotEq(accounts, other, "accounts");
+    }
+
+    function checkMalformedMessageOffset(uint256 value) public view {
+        bytes4 selector = bytes4(keccak256("assertEq(uint256[],uint256[],string)"));
+        bool success;
+        assembly {
+            mstore(0x80, selector)
+            mstore(0x84, 0x60)
+            mstore(0xa4, 0x60)
+            mstore(0xc4, 0xffffffffffffff6c)
+            mstore(0xe4, 1)
+            mstore(0x104, value)
+            success := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, 0x80, 0xa4, 0, 0)
+        }
+        assertTrue(success);
     }
 
     function checkConcretePointerWithSymbolicSize(bool padded) public view {
@@ -2469,6 +2530,29 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     assert_symbolic(
+        cmd.forge_fuse().args(args).args(["--match-test", "^check(BoolAndAddressArrays|AddressArrayWitness)\\("]),
+    )
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicArrayAssertions.t.sol:SymbolicArrayAssertions
+[FAIL: accounts: [0x0000000000000000000000000000000000000007] == [0x0000000000000000000000000000000000000007]; counterexample: 		[SENDER] [SENDER] calldata=0x865adbee0000000000000000000000000000000000000000000000000000000000000007 args=[0x0000000000000000000000000000000000000007]] checkAddressArrayWitness(address) ([METRICS])
+[PASS] checkBoolAndAddressArrays(bool,address) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic(cmd.forge_fuse().args(args).args(["--match-test", "^checkMalformedMessageOffset\\("]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicArrayAssertions.t.sol:SymbolicArrayAssertions
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: short symbolic array assertion CALL] checkMalformedMessageOffset(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic(
         cmd.forge_fuse()
             .args(args)
             .args(["--match-test", "^checkConcretePointerWithSymbolicSize\\("]),
@@ -2519,15 +2603,154 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     assert_eq!(result["symbolic"]["status"], "pass");
 }
 
+// `vm.assertEq` and `assertNotEq` compare `bytes` with symbolic contents byte by byte, and strings
+// for equality only: Forge decodes strings lossily, so different bytes can be equal strings.
 #[forgetest_init]
-fn symbolic_uses_legacy_halmos_array_lengths(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_uses_legacy_halmos_array_lengths because z3 is not available"
-        );
-        return;
+fn symbolic_handles_bytes_assertions_from_symbolic_memory(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicBytesAssertions.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicBytesAssertions is Test {
+    function checkBytesMismatch(uint256 x) public pure {
+        vm.assertEq(abi.encode(x), abi.encode(uint256(7)));
     }
 
+    function checkBytesSame(uint256 x) public pure {
+        vm.assertEq(abi.encode(x), abi.encode(x));
+    }
+
+    function checkBytesNotEq(uint256 x) public pure {
+        unchecked {
+            vm.assertNotEq(abi.encode(x), abi.encode(x + 1));
+        }
+    }
+
+    function checkPackedNotEq(bytes1 b) public pure {
+        vm.assertNotEq(abi.encodePacked(b), hex"07");
+    }
+
+    function checkStdBytesEq(uint256 x) public pure {
+        assertEq(abi.encode(x), abi.encode(uint256(7)), "words");
+    }
+
+    function checkStringEq(bytes1 b) public pure {
+        vm.assertEq(string(abi.encodePacked(b)), "a");
+    }
+
+    function checkStringNotEq(bytes1 b) public pure {
+        vm.assertNotEq(string(abi.encodePacked(b)), "a");
+    }
+
+    // A length that is not fixed on the path cannot be compared byte by byte.
+    function checkSymbolicLength(uint8 n) public view {
+        bytes4 selector = bytes4(keccak256("assertEq(bytes,bytes)"));
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), 0x40)
+            mstore(add(p, 0x24), 0x60)
+            mstore(add(p, 0x44), and(n, 1))
+            mstore(add(p, 0x64), 0)
+            mstore(add(p, 0x84), 0)
+            if iszero(staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)) {
+                revert(0, 0)
+            }
+        }
+    }
+
+    // An offset that puts a length word past the end of the address space is rejected before the
+    // length is read.
+    function checkOverflowingOffset(bytes1 b) public view {
+        bytes4 selector = bytes4(keccak256("assertEq(bytes,bytes)"));
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), sub(0xffffffffffffffff, add(p, 4)))
+            mstore(add(p, 0x24), 0x40)
+            mstore(add(p, 0x44), 1)
+            mstore(add(p, 0x64), b)
+            if iszero(staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0x84, 0, 0)) {
+                revert(0, 0)
+            }
+        }
+    }
+
+    // Different bytes that decode to the same lossy string are equal to Forge, so the symbolic
+    // failure does not replay.
+    function checkLossyStringEq(bytes1 b) public pure {
+        bytes memory left = hex"ff";
+        bytes memory right = hex"fe";
+        vm.assertEq(string(left), string(right), string(abi.encodePacked(b)));
+    }
+
+    // With soft assertions a symbolic string comparison would set the fail slot where Forge does
+    // not, so it stays unsupported.
+    /// forge-config: default.assertions_revert = false
+    function checkSoftStringEq(bytes1 b) public view {
+        bytes memory right = hex"ff";
+        vm.assertEq(string(abi.encodePacked(b)), string(right));
+        vm.assume(vm.load(address(vm), bytes32("failed")) == 0);
+        assert(b == 0xff);
+    }
+
+    // An argument that ends past the call input is rejected, as Forge's decoder rejects it.
+    function checkTruncatedInput(bytes1 b) public view {
+        bytes4 selector = bytes4(keccak256("assertEq(bytes,bytes)"));
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), 0x40)
+            mstore(add(p, 0x24), 0x80)
+            mstore(add(p, 0x44), 1)
+            mstore(add(p, 0x64), b)
+            mstore(add(p, 0x84), 0x20)
+            if iszero(staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)) {
+                revert(0, 0)
+            }
+        }
+    }
+
+    function checkInvalidUtf8() public pure {
+        bytes memory left = hex"ff";
+        bytes memory right = hex"fe";
+        vm.assertEq(string(left), string(right));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicBytesAssertions",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 13 tests for test/SymbolicBytesAssertions.t.sol:SymbolicBytesAssertions
+[FAIL: assertion failed: 0x0000000000000000000000000000000000000000000000000000000000000000 != 0x0000000000000000000000000000000000000000000000000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBytesMismatch(uint256) ([METRICS])
+[PASS] checkBytesNotEq(uint256) ([METRICS])
+[PASS] checkBytesSame(uint256) ([METRICS])
+[PASS] checkInvalidUtf8() ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkLossyStringEq(bytes1) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.assertEq/assertNotEq bytes arguments] checkOverflowingOffset(bytes1) ([METRICS])
+[FAIL: assertion failed: 0x07 == 0x07; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPackedNotEq(bytes1) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic memory read] checkSoftStringEq(bytes1) ([METRICS])
+[FAIL: words: 0x0000000000000000000000000000000000000000000000000000000000000000 != 0x0000000000000000000000000000000000000000000000000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStdBytesEq(uint256) ([METRICS])
+[FAIL: assertion failed:  != a; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStringEq(bytes1) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic memory read] checkStringNotEq(bytes1) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.assertEq/assertNotEq bytes arguments] checkSymbolicLength(uint8) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.assertEq/assertNotEq bytes arguments] checkTruncatedInput(bytes1) ([METRICS])
+Suite result: FAILED. 3 passed; 10 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_uses_legacy_halmos_array_lengths(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicHalmosLengths.t.sol",
         r#"
@@ -2536,17 +2759,34 @@ contract SymbolicHalmosLengths {
     function checkArray(uint256[] memory values) public pure {
         assert(values.length == 3);
     }
+
+    /// @custom:halmos --array-lengths items=2,items[1]=3
+    function checkNamedElement(bytes[] memory items) public pure {
+        assert(items.length == 2 && items[1].length == 3);
+    }
+
+    /// @custom:halmos --array-lengths p=1,p[0]=1,p_0=1,p_0[0]=3
+    function checkUnderscoreName(bytes[][] memory p, bytes[] memory p_0) public pure {
+        assert(p[0][0].length != 3 && p_0[0].length == 3);
+    }
 }
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkArray"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicHalmosLengths",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
 ...
-Ran 1 test for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
+Ran 3 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
 [PASS] checkArray(uint256[]) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkNamedElement(bytes[]) ([METRICS])
+[PASS] checkUnderscoreName(bytes[][],bytes[]) ([METRICS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -2554,8 +2794,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // Dynamic calldata shapes: nested structs and shorter variants with positional inner lengths.
 #[forgetest_init]
 fn symbolic_dynamic_input_shapes(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_dynamic_input_shapes");
-
     prj.add_test(
         "SymbolicNestedStruct.t.sol",
         r#"
@@ -2615,13 +2853,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_reports_calldata_variant_width_exhaustion(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_reports_calldata_variant_width_exhaustion because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicVariantLimit.t.sol",
         r#"
@@ -2647,38 +2878,7 @@ Ran 1 test for test/SymbolicVariantLimit.t.sol:SymbolicVariantLimit
 }
 
 #[forgetest_init]
-fn symbolic_rejects_malformed_halmos_array_lengths(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicMalformedHalmos.t.sol",
-        r#"
-contract SymbolicMalformedHalmos {
-    /// forge-config: default.symbolic.default_dynamic_length = 2
-    /// @custom:halmos --array-lengths nope
-    function checkBytes(bytes memory data) public pure {
-        data;
-    }
-}
-"#,
-    );
-
-    cmd.args(["test", "--symbolic", "--match-test", "checkBytes"]).assert_failure().stderr_eq(
-        str![[r#"
-...
-Error: Inline config error at test/SymbolicMalformedHalmos.t.sol:5:5: invalid @custom:halmos annotation: invalid length `nope` in --array-lengths `nope`
-...
-"#]],
-    );
-}
-
-#[forgetest_init]
 fn symbolic_selfdestruct_cancun_self_beneficiary_halts(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_selfdestruct_cancun_self_beneficiary_halts because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSelfdestructCancun.t.sol",
         r#"
@@ -2734,13 +2934,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 }
 #[forgetest_init]
 fn symbolic_invariant_finds_single_step_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_finds_single_step_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantSingle.t.sol",
         r#"
@@ -2800,13 +2993,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_json_reports_sequence_counterexample_artifact(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_reports_sequence_counterexample_artifact because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantSequenceArtifact.t.sol",
         r#"
@@ -2889,13 +3075,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_emits_stateful_solidity_regression(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_stateful_solidity_regression because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionSequence.t.sol",
         r#"
@@ -2969,13 +3148,6 @@ contract SymbolicRegressionSequence is Test {
 
 #[forgetest_init]
 fn symbolic_emits_stateful_regression_with_after_invariant(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_stateful_regression_with_after_invariant because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionAfterInvariant.t.sol",
         r#"
@@ -3058,12 +3230,6 @@ contract SymbolicRegressionAfterInvariant is Test {
 
 #[forgetest_init]
 fn symbolic_emits_regression_with_setup_storage(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_regression_with_setup_storage because z3 is not available"
-        );
-        return;
-    }
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -3199,13 +3365,6 @@ contract OverwriteStorageRegression is StorageRegressionBase {
 
 #[forgetest_init]
 fn symbolic_emits_handler_assertion_regression(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_handler_assertion_regression because z3 is not available"
-        );
-        return;
-    }
-
     prj.update_config(|config| {
         config.invariant.fail_on_revert = false;
     });
@@ -3276,13 +3435,6 @@ contract SymbolicRegressionHandler is Test {
 
 #[forgetest_init]
 fn symbolic_emits_multiple_handler_assertion_regressions(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emits_multiple_handler_assertion_regressions because z3 is not available"
-        );
-        return;
-    }
-
     prj.update_config(|config| {
         config.invariant.fail_on_revert = false;
     });
@@ -3366,13 +3518,6 @@ contract SymbolicRegressionMultipleHandlers is Test {
 
 #[forgetest_init]
 fn symbolic_emit_regression_stale_file_preserves_json_output(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emit_regression_stale_file_preserves_json_output because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionStaleJson.t.sol",
         r#"
@@ -3419,13 +3564,6 @@ contract SymbolicRegressionStaleJson {
 
 #[forgetest_init]
 fn symbolic_regression_contract_runs_only_generated_tests(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_regression_contract_runs_only_generated_tests because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionCollection.t.sol",
         r#"
@@ -3483,38 +3621,7 @@ contract SymbolicRegressionCollection is Test {
 }
 
 #[forgetest_init]
-fn symbolic_regression_suffix_user_contract_runs_tests(prj: _, cmd: _) {
-    prj.add_test(
-        "RealSymbolicRegression.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract Real_SymbolicRegression is Test {
-    function test_fails() public pure {
-        assert(false);
-    }
-}
-"#,
-    );
-
-    let stdout = cmd
-        .args(["test", "--match-contract", "Real_SymbolicRegression"])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert!(stdout.contains("test_fails()"), "{stdout}");
-    assert!(stdout.contains("assertion failed"), "{stdout}");
-}
-
-#[forgetest_init]
 fn symbolic_emit_regression_rejects_explicit_output_collision(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emit_regression_rejects_explicit_output_collision because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicRegressionCollisionFile.t.sol",
         r#"
@@ -3555,13 +3662,6 @@ contract SymbolicRegressionCollisionFileSecond {
 
 #[forgetest_init]
 fn symbolic_emit_regression_rejects_default_path_collision(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_emit_regression_rejects_default_path_collision because z3 is not available"
-        );
-        return;
-    }
-
     let test_dir = prj.root().join("test");
     std::fs::create_dir_all(test_dir.join("a")).unwrap();
     std::fs::create_dir_all(test_dir.join("b")).unwrap();
@@ -3603,13 +3703,6 @@ contract SameName {
 
 #[forgetest_init]
 fn symbolic_json_reports_minimized_sequence_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_json_reports_minimized_sequence_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     // `check_interval = 0` makes the symbolic engine check the invariant only at the terminal
     // depth, so the symbolic sequence budget is kept at two calls to stay within `max_paths`.
     prj.add_test(
@@ -3730,13 +3823,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_seed_corpus_persists_non_failing_fuzz_input(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_seed_corpus_persists_non_failing_fuzz_input because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzCorpusSeed.t.sol",
         r#"
@@ -3873,13 +3959,6 @@ Ran 1 test for test/SymbolicFuzzCorpusSeed.t.sol:SymbolicFuzzCorpusSeed
 
 #[forgetest_init]
 fn symbolic_seed_corpus_is_best_effort_for_symbolic_incomplete(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_seed_corpus_is_best_effort_for_symbolic_incomplete because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzCorpusBestEffort.t.sol",
         r#"
@@ -3912,13 +3991,6 @@ contract SymbolicFuzzCorpusBestEffort {
 
 #[forgetest_init]
 fn symbolic_fuzz_frontier_seeding_persists_branch_flipping_input(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_fuzz_frontier_seeding_persists_branch_flipping_input because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzFrontierSeed.t.sol",
         r#"
@@ -4052,13 +4124,6 @@ contract SymbolicFuzzFrontierSeed {
 
 #[forgetest_init]
 fn symbolic_fuzz_frontier_seeding_ignores_pre_target_counterexamples(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_fuzz_frontier_seeding_ignores_pre_target_counterexamples because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzFrontierTargetGate.t.sol",
         r#"
@@ -4141,15 +4206,90 @@ contract SymbolicFuzzFrontierTargetGate {
     assert!(!values.iter().any(|value| *value == U256::from(13)));
 }
 
+// The engine prefers the `ecrecover` failure, which does not replay, to the earlier failure that
+// reads a slot `setUp` wrote at a raw keccak, so seeding falls back to the earlier one.
 #[forgetest_init]
-fn symbolic_fuzz_frontier_seeding_keeps_deploy_code_target_progress(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_fuzz_frontier_seeding_keeps_deploy_code_target_progress because z3 is not available"
-        );
-        return;
+fn symbolic_fuzz_frontier_seeding_falls_back_to_unwritten_storage_failure(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFuzzFrontierFallback.t.sol",
+        r#"
+/// forge-config: default.symbolic.exploration_order = "dfs"
+contract SymbolicFuzzFrontierFallback {
+    function setUp() public {
+        bytes32 slot = keccak256(abi.encode(uint256(7), uint256(12345)));
+        assembly {
+            sstore(slot, 5)
+        }
     }
 
+    function testFuzz_fallback(uint256 key, bool flag, bytes32 h, bytes32 r, bytes32 s)
+        public
+        view
+    {
+        if (key < 100) {
+            if (flag) {
+                bytes32 slot = keccak256(abi.encode(key, uint256(12345)));
+                uint256 value;
+                assembly {
+                    value := sload(slot)
+                }
+                assert(key != 7 || value != 5);
+            } else {
+                assert(ecrecover(h, 27, r, s) != address(0x1234));
+            }
+        }
+    }
+}
+"#,
+    );
+
+    let args = [
+        "test",
+        "--match-test",
+        "testFuzz_fallback",
+        "--fuzz-seed",
+        "0x1234",
+        "--threads",
+        "1",
+        "--fuzz-frontier-dir",
+        "fuzz_frontiers",
+    ];
+    cmd.forge_fuse().args(args).args(["--fuzz-runs", "8"]).assert_success();
+
+    keep_only_matching_frontier(
+        &frontier_artifact_path(prj.root(), "SymbolicFuzzFrontierFallback", "testFuzz_fallback"),
+        "key < 100",
+        |frontier| {
+            frontier["site"]["opcode_name"] == "LT"
+                && frontier["operands"]["result"] == false
+                && (frontier["operands"]["lhs"] == "0x64" || frontier["operands"]["rhs"] == "0x64")
+        },
+    );
+
+    cmd.forge_fuse()
+        .args(args)
+        .args([
+            "--fuzz-runs",
+            "1",
+            "--fuzz-corpus-dir",
+            "fuzz_corpus",
+            "--symbolic-use-fuzz-frontiers",
+            "--symbolic-frontier-limit",
+            "1",
+        ])
+        .assert_success();
+
+    let values = single_uint_corpus_values(
+        prj.root(),
+        "SymbolicFuzzFrontierFallback",
+        "testFuzz_fallback",
+        "testFuzz_fallback(uint256,bool,bytes32,bytes32,bytes32)",
+    );
+    assert!(values.contains(&U256::from(7)), "{values:?}");
+}
+
+#[forgetest_init]
+fn symbolic_fuzz_frontier_seeding_keeps_deploy_code_target_progress(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicFuzzDeployCodeFrontier.t.sol",
         r#"
@@ -4249,13 +4389,6 @@ contract SymbolicFuzzDeployCodeFrontier is Test {
 
 #[forgetest_init]
 fn symbolic_fuzz_frontier_seeding_keeps_callee_target_progress(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_fuzz_frontier_seeding_keeps_callee_target_progress because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicFuzzCalleeFrontierSeed.t.sol",
         r#"
@@ -4342,13 +4475,6 @@ contract SymbolicFuzzCalleeFrontierSeed {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_solves_stalled_handler_call(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_solves_stalled_handler_call because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantFrontierSeed.t.sol",
         r#"
@@ -4710,13 +4836,6 @@ contract SymbolicInvariantFrontierSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_replays_reverted_prefix(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_replays_reverted_prefix because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantRevertedPrefix.t.sol",
         r#"
@@ -4814,13 +4933,6 @@ contract SymbolicInvariantRevertedPrefixTest is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_keeps_fail_on_revert_branch(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_keeps_fail_on_revert_branch because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantRevertSeed.t.sol",
         r#"
@@ -4956,13 +5068,6 @@ contract SymbolicInvariantRevertSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_prefers_assertion_candidate(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_prefers_assertion_candidate because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantAssertionSeed.t.sol",
         r#"
@@ -5069,13 +5174,6 @@ contract SymbolicInvariantAssertionSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_retains_property_breaking_candidate(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_retains_property_breaking_candidate because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantCandidateSeed.t.sol",
         r#"
@@ -5368,13 +5466,6 @@ contract SymbolicInvariantCandidateSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_checks_hook_after_objective_revert(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_checks_hook_after_objective_revert because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantOptimizationSeed.t.sol",
         r#"
@@ -5480,13 +5571,6 @@ contract SymbolicInvariantOptimizationSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_checks_property_from_prefix(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_checks_property_from_prefix because z3 is not available"
-        );
-        return;
-    }
-
     prj.update_config(|config| config.assertions_revert = false);
     prj.add_test(
         "SymbolicInvariantPropertySeed.t.sol",
@@ -5730,13 +5814,6 @@ contract SymbolicInvariantPropertySeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_defers_hook(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_defers_hook because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantHookSeed.t.sol",
         r#"
@@ -5866,13 +5943,6 @@ contract SymbolicInvariantHookSeed is Test {
 
 #[forgetest_init]
 fn symbolic_invariant_frontier_seeding_tracks_checkpoint_failures(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_frontier_seeding_tracks_checkpoint_failures because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantCheckpointSeed.t.sol",
         r#"
@@ -5988,13 +6058,6 @@ contract SymbolicInvariantCheckpointSeed is Test {
 
 #[forgetest_init]
 fn symbolic_import_fuzz_corpus_guides_bounded_symbolic_path(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_import_fuzz_corpus_guides_bounded_symbolic_path because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicImportFuzzCorpus.t.sol",
         r#"
@@ -6080,13 +6143,6 @@ contract SymbolicImportFuzzCorpus {
 
 #[forgetest_init]
 fn symbolic_import_fuzz_corpus_prioritizes_seeded_calldata_variant(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_import_fuzz_corpus_prioritizes_seeded_calldata_variant because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicImportFuzzCorpusVariants.t.sol",
         r#"
@@ -6172,13 +6228,6 @@ contract SymbolicImportFuzzCorpusVariants {
 
 #[forgetest_init]
 fn symbolic_import_fuzz_corpus_honors_function_inline_config(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_import_fuzz_corpus_honors_function_inline_config because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInlineImportFuzzCorpus.t.sol",
         r#"
@@ -6239,853 +6288,137 @@ contract SymbolicInlineImportFuzzCorpus {
 }
 
 #[forgetest_init]
-fn symbolic_seed_corpus_warns_without_corpus_dir(prj: _, cmd: _) {
+fn symbolic_import_fuzz_corpus_fails_on_revert(prj: _, cmd: _) {
     prj.add_test(
-        "SymbolicFuzzCorpusNoDir.t.sol",
-        r#"
-contract SymbolicFuzzCorpusNoDir {
-    function testFuzz_noop(uint256) public pure {}
-}
-"#,
-    );
-
-    let output = cmd
-        .forge_fuse()
-        .args([
-            "test",
-            "--match-test",
-            "testFuzz_noop",
-            "--symbolic-seed-corpus",
-            "--fuzz-runs",
-            "1",
-        ])
-        .assert_success()
-        .get_output()
-        .clone();
-    let stderr = output.stderr_lossy();
-
-    assert!(
-        stderr
-            .contains("`--symbolic-seed-corpus` requires `--fuzz-corpus-dir` or `fuzz.corpus_dir`"),
-        "{stderr}"
-    );
-}
-
-#[forgetest_init]
-fn symbolic_artifact_replay_uses_stored_fail_on_revert(prj: _, cmd: _) {
-    prj.update_config(|config| {
-        config.invariant.fail_on_revert = false;
-    });
-    prj.add_test(
-        "SymbolicArtifactFailOnRevert.t.sol",
+        "SymbolicFuzzCorpusReverts.t.sol",
         r#"
 import "forge-std/Test.sol";
+import {VmSafe} from "forge-std/Vm.sol";
 
-contract SymbolicArtifactFailOnRevert is Test {
-    uint256 ignored;
+contract Reverter {
+    function f(uint256 a) external pure {
+        require(a != 9);
+    }
+}
+
+contract Counter {
+    uint256 public number;
+
+    function set(uint256 v) external {
+        number = v;
+    }
+}
+
+contract SymbolicFuzzCorpusReverts is Test {
+    Reverter reverter;
+    Counter counter;
 
     function setUp() public {
-        targetContract(address(this));
+        reverter = new Reverter();
+        counter = new Counter();
     }
 
-    function step() external {
-        ignored = 1;
-        revert("boom");
+    function onStore(address, bytes32, bytes32, bytes32 newValue) external pure {
+        require(uint256(newValue) != 42);
     }
 
-    function skip() external {
-        vm.assume(false);
-    }
-
-    function invariant_noop() public pure {}
-}
-"#,
-    );
-
-    let artifact_path = prj.root().join("fail-on-revert-artifact.json");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifactFailOnRevert.t.sol:SymbolicArtifactFailOnRevert",
-            "test": "invariant_noop()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": "boom"
-        },
-        "replay_semantics": {
-            "fail_on_revert": true
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 1,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
+    function onStoreHalt(address, bytes32, bytes32, bytes32 newValue) external pure {
+        if (uint256(newValue) == 42) {
+            assembly {
+                invalid()
             }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [
-            {
-                "warp": null,
-                "roll": null,
-                "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
-                "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-                "calldata": "0x1d2aa5b3",
-                "value": null,
-                "contract_name": "SymbolicArtifactFailOnRevert",
-                "function_name": "skip",
-                "signature": "skip()",
-                "args": "",
-                "raw_args": ""
-            },
-            {
-                "warp": null,
-                "roll": null,
-                "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
-                "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-                "calldata": "0xe25fe175",
-                "value": null,
-                "contract_name": "SymbolicArtifactFailOnRevert",
-                "function_name": "step",
-                "signature": "step()",
-                "args": "",
-                "raw_args": ""
-            }
-        ]
-    });
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
-
-    let mut bare_contract_artifact = artifact.clone();
-    bare_contract_artifact["test"]["contract"] = serde_json::json!("SymbolicArtifactFailOnRevert");
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&bare_contract_artifact).unwrap())
-        .unwrap();
-    let stderr = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stderr_lossy();
-    assert!(stderr.contains("test.contract must be `path:Contract`"), "{stderr}");
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
-
-    let output = cmd
-        .forge_fuse()
-        .args(["test", "--json", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_noop()");
-    assert_eq!(result["status"], "Failure");
-    assert!(result["kind"].get("Invariant").is_some(), "{result}");
-    assert_eq!(result["kind"]["Invariant"]["runs"], 1);
-    assert_eq!(result["kind"]["Invariant"]["calls"], 2);
-    assert_eq!(result["kind"]["Invariant"]["reverts"], 1);
-    assert!(result["kind"].get("Unit").is_none(), "{result}");
-
-    let fixed_artifact_path = prj.root().join("fixed-artifact.json");
-    let mut fixed_artifact = artifact;
-    fixed_artifact["replay_semantics"]["fail_on_revert"] = serde_json::json!(false);
-    std::fs::write(&fixed_artifact_path, serde_json::to_vec_pretty(&fixed_artifact).unwrap())
-        .unwrap();
-
-    let output = cmd
-        .forge_fuse()
-        .args([
-            "test",
-            "--json",
-            "--replay-symbolic-artifact",
-            fixed_artifact_path.to_str().unwrap(),
-        ])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_noop()");
-    assert_eq!(result["status"], "Success");
-    assert!(result["kind"].get("Invariant").is_some(), "{result}");
-    assert_eq!(result["kind"]["Invariant"]["runs"], 1);
-    assert_eq!(result["kind"]["Invariant"]["calls"], 2);
-    assert_eq!(result["kind"]["Invariant"]["reverts"], 1);
-    assert!(result["kind"].get("Unit").is_none(), "{result}");
-}
-
-#[forgetest_init]
-fn symbolic_artifact_replay_matches_bracketed_path(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicArtifact[Replay].t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract SymbolicArtifactBracketPath is Test {
-    function setUp() public {
-        targetContract(address(this));
-    }
-
-    function step() external {
-        revert("boom");
-    }
-
-    function invariant_noop() public pure {}
-}
-"#,
-    );
-
-    let artifact_path = prj.root().join("bracketed-path-artifact.json");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifact[Replay].t.sol:SymbolicArtifactBracketPath",
-            "test": "invariant_noop()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": "boom"
-        },
-        "replay_semantics": {
-            "fail_on_revert": true
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 1,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [
-            {
-                "warp": null,
-                "roll": null,
-                "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
-                "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-                "calldata": "0xe25fe175",
-                "value": null,
-                "contract_name": "SymbolicArtifactBracketPath",
-                "function_name": "step",
-                "signature": "step()",
-                "args": "",
-                "raw_args": ""
-            }
-        ]
-    });
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
-
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert!(stdout.contains("invariant_noop()"), "{stdout}");
-    assert!(stdout.contains("boom"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_artifact_replay_rejects_stale_sequence_target(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicArtifactStaleTarget.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract SymbolicArtifactStaleTarget is Test {
-    function setUp() public {
-        targetContract(address(this));
-    }
-
-    function step() external {}
-
-    function invariant_noop() public pure {}
-}
-"#,
-    );
-
-    let artifact_path = prj.root().join("stale-sequence-selector-artifact.json");
-    let mut artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifactStaleTarget.t.sol:SymbolicArtifactStaleTarget",
-            "test": "invariant_noop()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": null
-        },
-        "replay_semantics": {
-            "fail_on_revert": false
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 1,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [{
-            "warp": null,
-            "roll": null,
-            "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
-            "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-            "calldata": "0xffffffff",
-            "value": null,
-            "contract_name": "SymbolicArtifactStaleTarget",
-            "function_name": "step",
-            "signature": "step()",
-            "args": "",
-            "raw_args": ""
-        }]
-    });
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
-
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-
-    assert!(stdout.contains("targets unknown function"), "{stdout}");
-
-    let stale_target_artifact_path = prj.root().join("stale-sequence-target-artifact.json");
-    artifact["calls"][0]["target"] =
-        serde_json::json!("0x0000000000000000000000000000000000000000");
-    artifact["calls"][0]["calldata"] = serde_json::json!("0xe25fe175");
-    std::fs::write(&stale_target_artifact_path, serde_json::to_vec_pretty(&artifact).unwrap())
-        .unwrap();
-
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", stale_target_artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-
-    assert!(stdout.contains("targets unknown function"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_artifact_replay_rejects_forbidden_sequence_sender(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicArtifactForbiddenSender.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract SymbolicArtifactForbiddenSender is Test {
-    bool drained;
-    address constant BOB = address(0xB0B);
-
-    function setUp() public {
-        targetContract(address(this));
-        excludeSender(BOB);
-    }
-
-    function step() external {
-        if (msg.sender == BOB) {
-            drained = true;
         }
     }
 
-    function invariant_notDrained() public view {
-        assert(!drained);
+    function testFuzz_require(uint256 a) public pure {
+        require(a != 42);
+    }
+
+    function testFuzz_overflow(uint256 a, uint256 b) public pure {
+        uint256 c = a + b;
+        c;
+    }
+
+    function testFuzz_assume(uint256 a) public pure {
+        vm.assume(a != 42);
+    }
+
+    function checkRequire(uint256 a) public pure {
+        require(a != 42);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_externalRevert(uint256 a) public view {
+        reverter.f(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_ownRevert(uint256 a) public pure {
+        require(a != 42);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_caughtExternalRevert(uint256 a) public view {
+        try reverter.f(a) {} catch {}
+        assertTrue(a != 9);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_storageHookRevert(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStore.selector);
+        counter.set(a);
+    }
+
+    // Forge names the reverting frame, not a halting callback, so the revert is ignored.
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_storageHookHalt(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStoreHalt.selector);
+        counter.set(a);
+    }
+
+    // The hooked contract, not the callback, is the `vm.assumeNoRevert` reverter.
+    function testFuzz_storageHookAssumedRevert(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStore.selector);
+        vm.assumeNoRevert(VmSafe.PotentialRevert({reverter: address(counter), partialMatch: true, revertData: ""}));
+        counter.set(a);
     }
 }
 "#,
     );
 
-    let artifact_path = prj.root().join("forbidden-sequence-sender-artifact.json");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifactForbiddenSender.t.sol:SymbolicArtifactForbiddenSender",
-            "test": "invariant_notDrained()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": null
-        },
-        "replay_semantics": {
-            "fail_on_revert": false
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 1,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [{
-            "warp": null,
-            "roll": null,
-            "sender": "0x0000000000000000000000000000000000000b0b",
-            "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-            "calldata": "0xe25fe175",
-            "value": null,
-            "contract_name": "SymbolicArtifactForbiddenSender",
-            "function_name": "step",
-            "signature": "step()",
-            "args": "",
-            "raw_args": ""
-        }]
-    });
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
-
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-use-fuzz-corpus",
+            "--fuzz-corpus-dir",
+            "fuzz_corpus",
+            "--json",
+        ])
         .assert_failure()
         .get_output()
-        .stdout_lossy();
-
-    assert!(stdout.contains("uses forbidden sender"), "{stdout}");
-
-    let zero_sender_artifact_path = prj.root().join("zero-sequence-sender-artifact.json");
-    let mut zero_sender_artifact = artifact;
-    zero_sender_artifact["calls"][0]["sender"] =
-        serde_json::json!("0x0000000000000000000000000000000000000000");
-    std::fs::write(
-        &zero_sender_artifact_path,
-        serde_json::to_vec_pretty(&zero_sender_artifact).unwrap(),
-    )
-    .unwrap();
-
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", zero_sender_artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-
-    assert!(stdout.contains("uses forbidden sender"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_artifact_replay_accepts_created_sequence_target(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicArtifactCreatedTarget.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract CreatedTarget {
-    SymbolicArtifactCreatedTarget invariantTest;
-
-    constructor(SymbolicArtifactCreatedTarget _invariantTest) {
-        invariantTest = _invariantTest;
-    }
-
-    function step() external {
-        invariantTest.trip();
-    }
-}
-
-contract Spawner {
-    SymbolicArtifactCreatedTarget invariantTest;
-
-    constructor(SymbolicArtifactCreatedTarget _invariantTest) {
-        invariantTest = _invariantTest;
-    }
-
-    function step() external {
-        new CreatedTarget(invariantTest);
-    }
-}
-
-contract SymbolicArtifactCreatedTarget is Test {
-    bool tripped;
-
-    function setUp() public {
-        new Spawner(this);
-    }
-
-    function trip() external {
-        tripped = true;
-    }
-
-    function invariant_notTripped() public view {
-        assert(!tripped);
-    }
-}
-"#,
-    );
-
-    let artifact_path = prj.root().join("created-sequence-target-artifact.json");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifactCreatedTarget.t.sol:SymbolicArtifactCreatedTarget",
-            "test": "invariant_notTripped()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": null
-        },
-        "replay_semantics": {
-            "fail_on_revert": false
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 2,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [
-            {
-                "warp": null,
-                "roll": null,
-                "sender": "0x0000000000000000000000000000000000000b0b",
-                "target": "0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f",
-                "calldata": "0xe25fe175",
-                "value": null,
-                "contract_name": "Spawner",
-                "function_name": "step",
-                "signature": "step()",
-                "args": "",
-                "raw_args": ""
-            },
-            {
-                "warp": null,
-                "roll": null,
-                "sender": "0x0000000000000000000000000000000000000b0b",
-                "target": "0x104fBc016F4bb334D775a19E8A6510109AC63E00",
-                "calldata": "0xe25fe175",
-                "value": null,
-                "contract_name": "CreatedTarget",
-                "function_name": "step",
-                "signature": "step()",
-                "args": "",
-                "raw_args": ""
-            }
-        ]
-    });
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
-
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-
-    assert!(stdout.contains("panic: assertion failed"), "{stdout}");
-    assert!(!stdout.contains("targets unknown function"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_artifact_replay_ignores_non_target_network_passes(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicArtifactNetworkReplay.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract SymbolicArtifactNetworkReplay is Test {
-    function setUp() public {
-        targetContract(address(this));
-    }
-
-    function step() external {}
-
-    function invariant_noop() public pure {}
-
-    /// forge-config: default.networks.network = "tempo"
-    function test_tempo_marker() public pure {}
-}
-"#,
-    );
-
-    let artifact_path = prj.root().join("network-replay-artifact.json");
-    let artifact = serde_json::json!({
-        "schema_version": 1,
-        "schema": "foundry:symbolic.counterexample@v1",
-        "kind": "sequence",
-        "test": {
-            "contract": "test/SymbolicArtifactNetworkReplay.t.sol:SymbolicArtifactNetworkReplay",
-            "test": "invariant_noop()"
-        },
-        "replay": {
-            "required": true,
-            "status": "confirmed",
-            "reason": null
-        },
-        "replay_semantics": {
-            "fail_on_revert": false
-        },
-        "bounds": {
-            "timeout_seconds": null,
-            "loop_bound": null,
-            "max_depth": 0,
-            "max_paths": 0,
-            "invariant_depth": 1,
-            "exploration_order": "bfs",
-            "max_solver_queries": 0,
-            "default_dynamic_length": 0,
-            "max_dynamic_length": 0,
-            "array_lengths": [],
-            "dynamic_lengths": {},
-            "default_array_lengths": [],
-            "default_bytes_lengths": [],
-            "max_calldata_bytes": 0,
-            "symbolic_call_targets": false,
-            "storage_layout": "solidity"
-        },
-        "solver": {
-            "name": "manual",
-            "command": null,
-            "portfolio": [],
-            "stats": {
-                "paths": 0,
-                "solver_queries": 0,
-                "smt_queries": 0,
-                "sat_queries": 0,
-                "model_queries": 0,
-                "sat_cache_hits": 0,
-                "model_cache_hits": 0,
-                "heuristic_witnesses": 0,
-                "solver_time_ms": 0,
-                "smt_input_bytes": 0,
-                "smt_max_query_bytes": 0,
-                "smt_build_time_ms": 0,
-                "smt_max_query_time_ms": 0
-            }
-        },
-        "assumptions": [],
-        "call_trace": {
-            "available": false,
-            "source": null,
-            "format": null
-        },
-        "calls": [{
-            "warp": null,
-            "roll": null,
-            "sender": "0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38",
-            "target": "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496",
-            "calldata": "0xe25fe175",
-            "value": null,
-            "contract_name": "SymbolicArtifactNetworkReplay",
-            "function_name": "step",
-            "signature": "step()",
-            "args": "",
-            "raw_args": ""
-        }]
-    });
-    std::fs::write(&artifact_path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
-
-    let stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", artifact_path.to_str().unwrap()])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    assert!(stdout.contains("[PASS] invariant_noop()"), "{stdout}");
-    assert!(!stdout.contains("was not found"), "{stdout}");
+        .stdout
+        .clone();
+    let status = |test| json_test_result(&output, test)["symbolic"]["status"].clone();
+    let raw_args =
+        |test| json_test_result(&output, test)["symbolic"]["counterexample"]["raw_args"].clone();
+    assert_eq!(status("testFuzz_require(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_require(uint256)"), "42");
+    assert_eq!(status("testFuzz_overflow(uint256,uint256)"), "fail_counterexample");
+    assert_eq!(status("testFuzz_ownRevert(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_ownRevert(uint256)"), "42");
+    assert_eq!(status("testFuzz_assume(uint256)"), "pass");
+    assert_eq!(status("checkRequire(uint256)"), "pass");
+    assert_eq!(status("testFuzz_externalRevert(uint256)"), "pass");
+    assert_eq!(status("testFuzz_caughtExternalRevert(uint256)"), "pass");
+    assert_eq!(status("testFuzz_storageHookRevert(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_storageHookRevert(uint256)"), "42");
+    assert_eq!(status("testFuzz_storageHookHalt(uint256)"), "pass");
+    assert_eq!(status("testFuzz_storageHookAssumedRevert(uint256)"), "pass");
 }
 
 #[forgetest_init]
 fn symbolic_invariant_respects_sequence_depth(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_respects_sequence_depth because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantDepth.t.sol",
         r#"
@@ -7140,13 +6473,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_invariant_uses_target_sender(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invariant_uses_target_sender because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvariantSender.t.sol",
         r#"
@@ -7206,13 +6532,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 }
 #[forgetest_init]
 fn symbolic_soundness_hardening_regressions(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_soundness_hardening_regressions because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSoundnessHardening.t.sol",
         r#"
@@ -7286,13 +6605,6 @@ Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_invalid_jumps_revert_current_frame(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_invalid_jumps_revert_current_frame because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvalidJump.t.sol",
         r#"
@@ -7367,12 +6679,6 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_bounded_fixed_point_round_trip(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_bounded_fixed_point_round_trip because z3 is not available"
-        );
-        return;
-    }
     prj.add_test(
         "FixedPointRoundTrip.t.sol",
         r#"
@@ -7617,12 +6923,6 @@ contract FixedPointRoundTripTest {
 
 #[forgetest_init]
 fn symbolic_independently_bounded_fixed_point_round_trip(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_independently_bounded_fixed_point_round_trip because z3 is not available"
-        );
-        return;
-    }
     prj.add_test(
         "FixedPointRoundTrip.t.sol",
         r#"
@@ -7645,11 +6945,6 @@ contract FixedPointRoundTripTest {
 
 #[forgetest_init]
 fn symbolic_rounded_product_relations(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_rounded_product_relations because z3 is not available");
-        return;
-    }
     prj.add_test(
         "RoundedProduct.t.sol",
         r#"
@@ -8028,15 +7323,7 @@ contract RoundedProductTest {
             "checkExactMismatchedZeroCheck(uint256,uint256)",
             "checkExactBoundedConverse(uint256,uint256)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "{signature}, optimized={optimized}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature}, optimized={optimized}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -8046,12 +7333,6 @@ contract RoundedProductTest {
 // into a false PASS.
 #[forgetest_init]
 fn symbolic_normalizer_keeps_boundary_counterexamples(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_normalizer_keeps_boundary_counterexamples because z3 is not available"
-        );
-        return;
-    }
     prj.add_test(
         "NormalizerBoundaries.t.sol",
         r#"
@@ -8175,7 +7456,6 @@ contract NormalizerBoundariesTest {
 
 #[forgetest_init]
 fn symbolic_checked_xor_specialist(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_checked_xor_specialist");
     prj.add_test(
         "CheckedXor.t.sol",
         r#"
@@ -8301,7 +7581,6 @@ contract CheckedXorTest {
 // solver, for systems mixing equalities, disequalities, repeated terms, and two-bit constants.
 #[forgetest_init]
 fn symbolic_xor_matches_exhaustive_models(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_xor_matches_exhaustive_models");
     let mut source = String::from("contract XorOracleTest {\n");
     let mut expected = Vec::new();
     for case in 0..48usize {
@@ -8369,7 +7648,6 @@ fn symbolic_xor_matches_exhaustive_models(prj: _, cmd: _) {
 
 #[forgetest_init]
 fn symbolic_xor_specialist_limits_fall_back(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_xor_specialist_limits_fall_back");
     let mut source = String::from("contract XorLimitsTest {\n");
     source.push_str("function checkRows(uint256 a, uint256 b) external pure {\n");
     for index in 0..260 {
@@ -8407,7 +7685,6 @@ fn symbolic_xor_specialist_limits_fall_back(prj: _, cmd: _) {
 // `ite` condition. Normalizing those words must stay polynomial in the loop depth.
 #[forgetest_init]
 fn symbolic_normalizes_nested_division_loop(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_normalizes_nested_division_loop");
     prj.add_test(
         "SymbolicSqrt.t.sol",
         r#"
@@ -8450,15 +7727,22 @@ contract SymbolicSqrt {
 
 // Lending checks cross-multiply `debt * BPS <= collateral * ltv`, and an `ltv` of at most `BPS`
 // then bounds the debt by the collateral. A rate limit `x <= m * d` bounds the quotient `x / d` by
-// `m` for a nonzero `d`, even when the product wraps. Conversely, Synthetix's `notifyRewardAmount`
-// checks `rewardRate <= balance / duration`, which bounds `rewardRate * duration` by the balance,
-// but not with a larger numerator, a smaller divisor, or another rate in the guard.
+// `m` for a nonzero `d`, even when the product wraps, and also `x` rounded up: OpenZeppelin's
+// `ceilDiv` in v4 and v5, Solmate's and Solady's `x / d + (x % d != 0)`, `(x + d - 1) / d`, and
+// `(x + (d - 1)) / d`, which the optimizer folds for a constant `d`. With guards in both
+// directions, a ceiling and a floor bound each other either way. So an Aave-style vault that burns
+// `ceilDiv(assets * RAY, index)` scaled tokens lets an owner withdraw what the balance is worth. A
+// revert only prunes the path, so the vault checks call it at a low level and assert
+// success. Conversely, Synthetix's `notifyRewardAmount` checks `rewardRate <= balance / duration`,
+// which bounds `rewardRate * duration` by the balance, but not with a larger numerator, a smaller
+// divisor, or another rate in the guard.
 #[forgetest_init]
 fn symbolic_proves_scaled_order(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_scaled_order");
     prj.add_test(
         "SymbolicScaledOrder.t.sol",
         r#"
+import "forge-std/Test.sol";
+
 contract SymbolicScaledOrder {
     uint256 internal constant BPS = 10_000;
 
@@ -8611,6 +7895,251 @@ contract SymbolicScaledOrder {
         require(rewardRate <= balance / (duration - 1));
         assert(rewardRate * duration <= balance);
     }
+
+    function checkCeilWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    function checkCeilV5WithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(CeilMath.ceilDivV5(x, d) <= m);
+    }
+
+    function checkModCeilWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(CeilMath.divUp(x, d) <= m);
+    }
+
+    function checkCeilSumWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + d - 1) / d <= m);
+        }
+    }
+
+    function checkBiasedCeilWithinWrappingBound(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + (d - 1)) / d <= m);
+        }
+    }
+
+    function checkCeilSumWithinWadBound(uint256 x, uint256 m) public pure {
+        unchecked {
+            require(x <= m * 1e18);
+            assert((x + 1e18 - 1) / 1e18 <= m);
+        }
+    }
+
+    function checkQuoteOrder(uint256 x, uint256 y, uint256 d, uint256 e) public pure {
+        require(e != 0 && d != 0 && x != 0);
+        unchecked {
+            uint256 up = (x - 1) / d + 1;
+            uint256 down = y / e;
+            require(x <= down * d);
+            require(y <= up * e);
+            assert(down <= up);
+        }
+    }
+
+    function checkQuoteOrderReversed(uint256 x, uint256 y, uint256 d, uint256 e) public pure {
+        require(e != 0 && d != 0 && x != 0);
+        unchecked {
+            uint256 up = (x - 1) / d + 1;
+            uint256 down = y / e;
+            require(x <= down * d);
+            require(y <= up * e);
+            assert(up <= down);
+        }
+    }
+
+    function checkCeilStrictlyBelowScaledBound(uint256 x, uint256 m, uint256 d) public pure {
+        unchecked {
+            require(x <= m * d);
+        }
+        assert(CeilMath.ceilDivV5(x, d) < m);
+    }
+
+    // The ceiling guard alone bounds `up` by `down`, not `down` by `up`.
+    function checkQuoteOrderWithoutFloorBound(uint256 x, uint256 y, uint256 d, uint256 e)
+        public
+        pure
+    {
+        require(e != 0 && d != 0 && x != 0);
+        unchecked {
+            uint256 up = (x - 1) / d + 1;
+            uint256 down = y / e;
+            require(x <= down * d);
+            assert(down <= up);
+        }
+    }
+
+    // The remainder of another value does not round `x` up.
+    function checkModCeilOfOtherRemainder(uint256 x, uint256 y, uint256 m, uint256 d)
+        public
+        pure
+    {
+        require(d != 0);
+        uint256 up;
+        unchecked {
+            require(x <= m * d);
+            up = x / d + CeilSafeCast.toUint(y % d != 0);
+        }
+        assert(up <= m);
+    }
+
+    function checkCeilBoundByOtherDivisor(uint256 x, uint128 m, uint128 d, uint128 e)
+        public
+        pure
+    {
+        require(d != 0);
+        require(x <= uint256(m) * e);
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    function checkCeilWithinLargerMultiple(uint256 x, uint128 m, uint128 d) public pure {
+        require(d != 0);
+        require(x <= (uint256(m) + 1) * d);
+        assert(CeilMath.ceilDiv(x, d) <= m);
+    }
+
+    // Without the zero selector, `(0 - 1) / d + 1` is large.
+    function checkUnselectedCeilOfZero(uint256 x, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x - 1) / d + 1 <= m);
+        }
+    }
+
+    function checkCeilSelectedByOtherValue(uint256 x, uint256 c, uint256 m, uint256 d)
+        public
+        pure
+    {
+        require(d != 0);
+        uint256 up;
+        unchecked {
+            require(x <= m * d);
+            up = CeilSafeCast.toUint(c > 0) * ((x - 1) / d + 1);
+        }
+        assert(up <= m);
+    }
+
+    function checkNextQuotientWithinWadBound(uint256 x, uint256 m) public pure {
+        unchecked {
+            require(x <= m * 1e18);
+            assert((x + 1e18) / 1e18 <= m);
+        }
+    }
+
+    function checkBiasOfOtherDivisor(uint256 x, uint256 m, uint128 d, uint128 e) public pure {
+        require(d != 0 && e != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + (uint256(e) - 1)) / d <= m);
+        }
+    }
+
+    // A zero `k` makes the bias a whole divisor.
+    function checkBiasOfDivisorMinusOther(uint256 x, uint256 k, uint256 m, uint256 d) public pure {
+        require(d != 0);
+        unchecked {
+            require(x <= m * d);
+            assert((x + (d - k)) / d <= m);
+        }
+    }
+}
+
+library CeilSafeCast {
+    function toUint(bool b) internal pure returns (uint256 u) {
+        assembly ("memory-safe") {
+            u := iszero(iszero(b))
+        }
+    }
+}
+
+library CeilMath {
+    function ceilDiv(uint256 a, uint256 b) internal pure returns (uint256) {
+        return a == 0 ? 0 : (a - 1) / b + 1;
+    }
+
+    function ceilDivV5(uint256 a, uint256 b) internal pure returns (uint256) {
+        if (b == 0) revert();
+        unchecked {
+            return CeilSafeCast.toUint(a > 0) * ((a - 1) / b + 1);
+        }
+    }
+
+    function divUp(uint256 a, uint256 b) internal pure returns (uint256 c) {
+        assembly ("memory-safe") {
+            if iszero(b) { revert(0, 0) }
+            c := add(gt(mod(a, b), 0), div(a, b))
+        }
+    }
+}
+
+contract ScaledVault {
+    error InsufficientBalance(uint256 balance, uint256 needed);
+
+    uint256 public liquidityIndex;
+    mapping(address => uint256) public scaledBalanceOf;
+
+    function withdraw(uint256 assets) external returns (uint256 scaled) {
+        scaled = CeilMath.ceilDiv(assets * 1e27, liquidityIndex);
+        uint256 balance = scaledBalanceOf[msg.sender];
+        if (scaled > balance) revert InsufficientBalance(balance, scaled);
+        scaledBalanceOf[msg.sender] = balance - scaled;
+    }
+}
+
+contract SymbolicScaledOrderVault is Test {
+    ScaledVault vault;
+
+    function setUp() public {
+        vault = new ScaledVault();
+        vm.setArbitraryStorage(address(vault));
+    }
+
+    function tryMul(uint256 a, uint256 b) internal pure returns (bool, uint256) {
+        unchecked {
+            if (a == 0) return (true, 0);
+            uint256 c = a * b;
+            if (c / a != b) return (false, 0);
+            return (true, c);
+        }
+    }
+
+    function affordable(address owner, uint256 assets) internal view {
+        uint256 index = vault.liquidityIndex();
+        vm.assume(index != 0);
+        vm.assume(assets <= type(uint256).max / 1e27);
+        (bool fits, uint256 worth) = tryMul(vault.scaledBalanceOf(owner), index);
+        vm.assume(fits && worth >= assets * 1e27);
+    }
+
+    function checkWithdrawAffordable(address owner, uint256 assets) external {
+        affordable(owner, assets);
+        vm.prank(owner);
+        (bool ok,) = address(vault).call(abi.encodeCall(vault.withdraw, (assets)));
+        assert(ok);
+    }
+
+    function checkWithdrawByOtherAccount(address owner, address other, uint256 assets) external {
+        affordable(owner, assets);
+        vm.prank(other);
+        (bool ok,) = address(vault).call(abi.encodeCall(vault.withdraw, (assets)));
+        assert(ok);
+    }
 }
 "#,
     );
@@ -8635,6 +8164,15 @@ contract SymbolicScaledOrder {
             "checkProductStrictlyBelowWithCrossBound(uint256,uint256,uint256,uint128,uint256)",
             "checkRewardRateWithinBalance(uint256,uint256,uint256)",
             "checkRewardRateWithLeftover(uint256,uint256,uint64,uint256,uint64)",
+            "checkCeilWithinWrappingBound(uint256,uint256,uint256)",
+            "checkCeilV5WithinWrappingBound(uint256,uint256,uint256)",
+            "checkModCeilWithinWrappingBound(uint256,uint256,uint256)",
+            "checkCeilSumWithinWrappingBound(uint256,uint256,uint256)",
+            "checkBiasedCeilWithinWrappingBound(uint256,uint256,uint256)",
+            "checkCeilSumWithinWadBound(uint256,uint256)",
+            "checkQuoteOrder(uint256,uint256,uint256,uint256)",
+            "checkQuoteOrderReversed(uint256,uint256,uint256,uint256)",
+            "checkWithdrawAffordable(address,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -8650,6 +8188,17 @@ contract SymbolicScaledOrder {
             "checkRewardRateWithLargerNumerator(uint256,uint256,uint256)",
             "checkRewardRateWithSmallerDivisor(uint256,uint256,uint256)",
             "checkOtherRateWithinBalance(uint256,uint256,uint256,uint256)",
+            "checkCeilStrictlyBelowScaledBound(uint256,uint256,uint256)",
+            "checkQuoteOrderWithoutFloorBound(uint256,uint256,uint256,uint256)",
+            "checkModCeilOfOtherRemainder(uint256,uint256,uint256,uint256)",
+            "checkCeilBoundByOtherDivisor(uint256,uint128,uint128,uint128)",
+            "checkCeilWithinLargerMultiple(uint256,uint128,uint128)",
+            "checkUnselectedCeilOfZero(uint256,uint256,uint256)",
+            "checkCeilSelectedByOtherValue(uint256,uint256,uint256,uint256)",
+            "checkNextQuotientWithinWadBound(uint256,uint256)",
+            "checkBiasOfOtherDivisor(uint256,uint256,uint128,uint128)",
+            "checkBiasOfDivisorMinusOther(uint256,uint256,uint256,uint256)",
+            "checkWithdrawByOtherAccount(address,address,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}");
@@ -8662,8 +8211,6 @@ contract SymbolicScaledOrder {
 // in v4 and a selector multiply in v5.
 #[forgetest_init]
 fn symbolic_proves_ceil_div_bounds(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_ceil_div_bounds");
-
     prj.add_test(
         "SymbolicCeilDiv.t.sol",
         r#"
@@ -8749,12 +8296,15 @@ contract SymbolicCeilDivTest {
 
 // Rounding a quotient up covers its dividend: `ceil(n / d) * d >= n`, so shares previewed with
 // rounding up always pay for the requested assets. OpenZeppelin's `Math.ceilDiv` (MIT) rounds up as
-// `(a - 1) / b + 1` for a nonzero `a`; v4 branches on `a == 0` and v5 multiplies by `a > 0`. The
-// next multiple `(a / b + 1) * b` is strictly above `a`.
+// `(a - 1) / b + 1` for a nonzero `a`; v4 branches on `a == 0` and v5 multiplies by `a > 0`.
+// Solmate's and Solady's mod-based `divUp`, `n / d + (n % d != 0)`, covers it too. The next
+// multiple `(a / b + 1) * b` is strictly above `a`, and at most `b` above it: Liquity's
+// `StabilityPool._computeRewardsPerUnitStaked` rounds the loss per unit staked up as
+// `numerator / totalDeposits + 1` and carries `perUnit * totalDeposits - numerator` as the error,
+// which holds without the solver. The error against a different divisor can wrap, and its checked
+// multiple can overflow.
 #[forgetest_init]
 fn symbolic_proves_ceil_multiple_covers_dividend(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_ceil_multiple_covers_dividend");
-
     prj.add_test(
         "SymbolicCeilMultiple.t.sol",
         r#"
@@ -8795,6 +8345,15 @@ contract SymbolicCeilMultipleTest {
         unchecked {
             assert(Math.ceilDivV5(a, b) * b >= a);
         }
+    }
+
+    function checkModCeilMultipleCoversDividend(uint128 n, uint128 d) public pure {
+        if (d == 0) return;
+        uint256 ceiling;
+        assembly {
+            ceiling := add(gt(mod(n, d), 0), div(n, d))
+        }
+        assert(ceiling * d >= n);
     }
 
     function checkSharesCoverAssets(uint128 assets, uint128 supply, uint128 total) public pure {
@@ -8888,6 +8447,44 @@ contract SymbolicCeilMultipleTest {
         assert(uint256(t) / 1 weeks * 1 days + 1 weeks > t);
     }
 
+    function checkDebtError(uint128 debt, uint128 lastErr, uint128 totalDeposits) public pure {
+        require(totalDeposits != 0 && lastErr < totalDeposits && uint256(debt) * 1e18 > lastErr);
+        uint256 numerator = uint256(debt) * 1e18 - lastErr;
+        uint256 perUnit = numerator / totalDeposits + 1;
+        assert(perUnit * totalDeposits - numerator <= totalDeposits);
+    }
+
+    function checkOtherDivisor(uint128 numerator, uint128 totalDeposits, uint128 other)
+        public
+        pure
+    {
+        require(totalDeposits != 0 && other != 0);
+        uint256 error;
+        unchecked {
+            error = (uint256(numerator) / other + 1) * totalDeposits - numerator;
+        }
+        assert(error <= totalDeposits);
+    }
+
+    function nextMultiple(uint128 numerator, uint256 totalDeposits, uint256 other)
+        external
+        pure
+        returns (uint256)
+    {
+        return (uint256(numerator) / other + 1) * totalDeposits;
+    }
+
+    function checkOtherDivisorOverflow(uint128 numerator, uint256 totalDeposits, uint256 other)
+        public
+        view
+    {
+        require(totalDeposits <= 2**200 && other != 0);
+        try this.nextMultiple(numerator, totalDeposits, other) returns (uint256) {}
+        catch {
+            assert(false);
+        }
+    }
+
     // A zero period makes the next multiple zero.
     function checkNextMultipleOfZeroPeriod(uint64 t, uint32 period) public pure {
         uint256 next;
@@ -8895,6 +8492,28 @@ contract SymbolicCeilMultipleTest {
             next := mul(add(div(t, period), 1), period)
         }
         assert(next > t);
+    }
+
+    // The error is at most `totalDeposits`, not at most any nonzero bound.
+    function checkDebtErrorWithinOtherBound(
+        uint128 debt,
+        uint128 lastErr,
+        uint128 totalDeposits,
+        uint128 other
+    ) public pure {
+        require(totalDeposits != 0 && lastErr < totalDeposits && uint256(debt) * 1e18 > lastErr);
+        require(other != 0);
+        uint256 numerator = uint256(debt) * 1e18 - lastErr;
+        uint256 perUnit = numerator / totalDeposits + 1;
+        assert(perUnit * totalDeposits - numerator <= other);
+    }
+
+    // A wrapped next multiple need not be a multiple: `n = MAX` and `d = 3` wrap it to 2.
+    function checkWrappedNextMultipleRemainder(uint256 n, uint8 d) public pure {
+        require(d != 0);
+        unchecked {
+            assert(((n / d + 1) * d) % d == 0);
+        }
     }
 }
 "#,
@@ -8928,9 +8547,11 @@ contract SymbolicCeilMultipleTest {
 
         for signature in [
             "checkCeilDivV5MultipleCoversDividend(uint128,uint128)",
+            "checkModCeilMultipleCoversDividend(uint128,uint128)",
             "checkSharesCoverAssets(uint128,uint128,uint128)",
             "checkNextEpochAfter(uint64)",
             "checkNextMultipleAfter(uint64,uint32)",
+            "checkDebtError(uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "{signature} optimized={optimized}");
@@ -8954,16 +8575,12 @@ contract SymbolicCeilMultipleTest {
             "checkNextEpochOverOtherPeriod(uint64)",
             "checkNextEpochInOtherUnits(uint64)",
             "checkNextMultipleOfZeroPeriod(uint64,uint32)",
+            "checkOtherDivisor(uint128,uint128,uint128)",
+            "checkOtherDivisorOverflow(uint128,uint256,uint256)",
+            "checkDebtErrorWithinOtherBound(uint128,uint128,uint128,uint128)",
+            "checkWrappedNextMultipleRemainder(uint256,uint8)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "{signature} optimized={optimized}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature} optimized={optimized}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -8974,7 +8591,6 @@ contract SymbolicCeilMultipleTest {
 // is not bounded by half the reserve, and an unchecked sum may still wrap below its summands.
 #[forgetest_init]
 fn symbolic_proves_uniswap_v2_amount_out_below_reserve(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_uniswap_v2_amount_out_below_reserve");
     prj.add_test(
         "SymbolicUniswapV2.t.sol",
         r#"
@@ -9094,7 +8710,6 @@ contract SymbolicUniswapV2 {
 // update and outlives the symbolic timeout.
 #[forgetest_init]
 fn symbolic_bounds_chained_sum_divisor_updates(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_bounds_chained_sum_divisor_updates");
     let updates = "        x -= x * y / (uint256(y) + z);\n".repeat(24);
     let rounded_up_updates = "        x -= (x * bps + 9_999) / 10_000;\n".repeat(24);
     prj.add_test(
@@ -9135,15 +8750,148 @@ ROUNDED_UP_UPDATES        assert(x < 2 ** 128);
     }
 }
 
+// Balancer's `divUp(b, b + a)` stays at most ONE while the sum cannot wrap, but not over a wrapping
+// sum or with a larger dividend.
+//
 // A fee rounded up adds less than one divisor, so it stays at most the amount once the rate is at
-// most the divisor: `(x * y + d - 1) / d <= x`.
+// most the divisor: `(x * y + d - 1) / d <= x`. Balancer's `mulUp` rounds up as
+// `(x * y - 1) / d + 1` for a nonzero product, branching on zero or selecting it away, and stays at
+// most the amount for a fee of at most 100%; a larger fee, another bound, and a zero product
+// without the branch fail. Solmate's `mulDivUp` and Solady's `mulWadUp` round up as
+// `x * y / d + (x * y % d != 0)`, which is also at most `x` for `y <= d`; a `y` above `d` fails,
+// as do a remainder of another dividend or by another divisor, which are not ceilings.
 #[forgetest_init]
 fn symbolic_proves_rounded_up_fee_bound(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_rounded_up_fee_bound");
     prj.add_test(
         "SymbolicRoundedUpFee.t.sol",
         r#"
+library FixedPoint {
+    uint256 internal constant ONE = 1e18;
+
+    function mulUp(uint256 a, uint256 b) internal pure returns (uint256) {
+        uint256 product = a * b;
+        if (product == 0) return 0;
+        return ((product - 1) / ONE) + 1;
+    }
+
+    function mulUpBranchless(uint256 a, uint256 b) internal pure returns (uint256 result) {
+        uint256 product;
+        unchecked {
+            product = a * b;
+        }
+        require(a == 0 || product / a == b);
+        assembly {
+            result := mul(iszero(iszero(product)), add(div(sub(product, 1), ONE), 1))
+        }
+    }
+
+    function divUp(uint256 a, uint256 b) internal pure returns (uint256) {
+        require(b != 0);
+        if (a == 0) return 0;
+        uint256 aInflated = a * ONE;
+        require(aInflated / a == ONE);
+        return ((aInflated - 1) / b) + 1;
+    }
+}
+
 contract SymbolicRoundedUpFee {
+    function mulDivUp(uint256 x, uint256 y, uint256 d) internal pure returns (uint256 z) {
+        assembly {
+            if iszero(mul(d, iszero(mul(y, gt(x, div(not(0), y)))))) { revert(0, 0) }
+            z := add(gt(mod(mul(x, y), d), 0), div(mul(x, y), d))
+        }
+    }
+
+    function mulWadUp(uint256 x, uint256 y) internal pure returns (uint256 z) {
+        assembly {
+            z := mul(x, y)
+            if iszero(eq(div(z, y), x)) {
+                if y { revert(0, 0) }
+            }
+            z := add(iszero(iszero(mod(z, 1000000000000000000))), div(z, 1000000000000000000))
+        }
+    }
+
+    function checkMulDivUp(uint256 x, uint256 y, uint256 d) public pure {
+        require(y <= d);
+        assert(mulDivUp(x, y, d) <= x);
+    }
+
+    function checkMulWadUp(uint256 x, uint256 y) public pure {
+        require(y <= 1e18);
+        assert(mulWadUp(x, y) <= x);
+    }
+
+    function checkAboveDivisor(uint256 x, uint256 y, uint256 d) public pure {
+        require(y <= d + 1);
+        assert(mulDivUp(x, y, d) <= x);
+    }
+
+    function checkOtherRemainder(uint128 x, uint128 y, uint128 d) public pure {
+        require(d != 0 && y <= d);
+        uint256 z;
+        assembly {
+            z := add(gt(mod(x, d), 0), div(mul(x, y), d))
+        }
+        assert(z <= x);
+    }
+
+    function checkOtherDivisor(uint128 x, uint128 y, uint128 d) public pure {
+        require(d != 0 && y <= d);
+        uint256 z;
+        assembly {
+            z := add(gt(mod(mul(x, y), 7), 0), div(mul(x, y), d))
+        }
+        assert(z <= x);
+    }
+
+    function checkMulUpBelowAmount(uint256 amount, uint256 fee) public pure {
+        require(fee <= 1e18);
+        assert(FixedPoint.mulUp(amount, fee) <= amount);
+    }
+
+    function checkBranchlessMulUpBelowAmount(uint256 amount, uint256 fee) public pure {
+        require(fee <= 1e18);
+        assert(FixedPoint.mulUpBranchless(amount, fee) <= amount);
+    }
+
+    function checkDivUpBaseBelowOne(uint256 balanceIn, uint256 amountIn) public pure {
+        assert(FixedPoint.divUp(balanceIn, balanceIn + amountIn) <= 1e18);
+    }
+
+    function checkNarrowDivUpBaseBelowOne(uint128 balanceIn, uint128 amountIn) public pure {
+        assert(FixedPoint.divUp(balanceIn, uint256(amountIn) + balanceIn) <= 1e18);
+    }
+
+    function checkDivUpWrappingSum(uint256 balanceIn, uint256 amountIn) public pure {
+        uint256 total;
+        unchecked {
+            total = balanceIn + amountIn;
+        }
+        assert(FixedPoint.divUp(balanceIn, total) <= 1e18);
+    }
+
+    function checkDivUpOtherDividend(uint256 balanceIn, uint256 amountIn) public pure {
+        assert(FixedPoint.divUp(balanceIn + 1, balanceIn + amountIn) <= 1e18);
+    }
+
+    function checkMulUpFeeTooLarge(uint256 amount, uint256 fee) public pure {
+        require(fee <= 1e18 + 1);
+        assert(FixedPoint.mulUpBranchless(amount, fee) <= amount);
+    }
+
+    function checkMulUpOtherBound(uint256 amount, uint256 fee, uint256 other) public pure {
+        require(fee <= 1e18);
+        assert(FixedPoint.mulUp(amount, fee) <= other);
+    }
+
+    function checkMulUpZeroProduct(uint128 amount, uint256 fee) public pure {
+        require(fee <= 1e18);
+        unchecked {
+            assert((uint256(amount) * fee - 1) / 1e18 + 1 <= amount);
+        }
+    }
+
     function checkFeeBelowAmount(uint128 amount, uint16 bps) public pure {
         require(bps <= 10_000);
         assert((uint256(amount) * bps + 9_999) / 10_000 <= amount);
@@ -9199,9 +8947,15 @@ contract SymbolicRoundedUpFee {
             .clone();
 
         for signature in [
+            "checkDivUpBaseBelowOne(uint256,uint256)",
+            "checkNarrowDivUpBaseBelowOne(uint128,uint128)",
             "checkFeeBelowAmount(uint128,uint16)",
             "checkMulDivUpBelowAmount(uint128,uint128,uint128)",
             "checkParenthesizedAddend(uint128,uint128,uint128)",
+            "checkMulUpBelowAmount(uint256,uint256)",
+            "checkBranchlessMulUpBelowAmount(uint256,uint256)",
+            "checkMulDivUp(uint256,uint256,uint256)",
+            "checkMulWadUp(uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -9209,10 +8963,18 @@ contract SymbolicRoundedUpFee {
         }
 
         for signature in [
+            "checkDivUpWrappingSum(uint256,uint256)",
+            "checkDivUpOtherDividend(uint256,uint256)",
             "checkAddendTooLarge(uint128,uint16)",
             "checkRateTooLarge(uint128,uint16)",
             "checkOtherAddend(uint128,uint128,uint128,uint128)",
             "checkUnderflowingSubtrahend(uint128,uint128,uint128,uint256)",
+            "checkMulUpFeeTooLarge(uint256,uint256)",
+            "checkMulUpOtherBound(uint256,uint256,uint256)",
+            "checkMulUpZeroProduct(uint128,uint256)",
+            "checkAboveDivisor(uint256,uint256,uint256)",
+            "checkOtherRemainder(uint128,uint128,uint128)",
+            "checkOtherDivisor(uint128,uint128,uint128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}");
@@ -9230,7 +8992,6 @@ contract SymbolicRoundedUpFee {
 // and defers a miss behind paths that already have witnesses.
 #[forgetest_init]
 fn symbolic_finds_both_branches_of_min_ratio(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_finds_both_branches_of_min_ratio");
     prj.add_test(
         "SymbolicMinRatio.t.sol",
         r#"
@@ -9404,7 +9165,6 @@ contract SymbolicMinRatioNested {
 // Without the guard the average exceeds `m`.
 #[forgetest_init]
 fn symbolic_finds_twap_ceiling_guard_witness(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_finds_twap_ceiling_guard_witness");
     prj.add_test(
         "SymbolicTwapCeiling.t.sol",
         r#"
@@ -9458,6 +9218,56 @@ contract SymbolicTwapCeiling {
     }
 }
 
+// The local witness search finds no factor pair for the nested product branch, which repeats on
+// every caller path. Remembering that miss only skips the search: the branch still reaches the
+// solver, which finds the pair, so the remembered miss never turns into a pass.
+#[forgetest_init]
+fn symbolic_repeated_hard_arith_miss_reaches_solver(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRepeatedMiss.t.sol",
+        r#"
+contract FactorOracle {
+    function isFactorPair(uint256 x, uint256 y) external pure returns (bool) {
+        if (x <= 1000 || y <= 1000 || x >= 65536 || y >= 65536) {
+            return false;
+        }
+        return x * y == 1009 * 1013;
+    }
+}
+
+contract SymbolicRepeatedMiss {
+    FactorOracle oracle;
+
+    function setUp() public {
+        oracle = new FactorOracle();
+    }
+
+    function checkNoFactorPair(uint256 x, uint256 y, bool f0, bool f1) public view {
+        uint256 fee = 1;
+        if (f0) fee += 1;
+        if (f1) fee += 2;
+        assert(!oracle.isFactorPair(x, y) && fee != 0);
+    }
+}
+"#,
+    );
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicRepeatedMiss"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkNoFactorPair(uint256,uint256,bool,bool)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
+// A weighted sum with complementary weights `u` and `k - u` divided by `k` stays at least a lower
+// bound on both values, as Seaport's `AmountDeriver` rounds an offer amount down between its start
+// and end amounts, but not strictly, not below one endpoint only, not with a complement of another
+// total or part or one short, and not once a product or the sum wraps. A guard comparing the two
+// must not prove itself.
+//
 // An EMA or weighted average `(p * u + q * v) / k` with `u + v <= k` stays at most a bound on
 // `p` and `q`. A lerp or a two-step fee written as `a + (b - a) * t / k` stays at most `b` once
 // `a <= b` and `t <= k`, but not strictly, not at most `a`, not without either guard, and not
@@ -9468,10 +9278,19 @@ contract SymbolicTwapCeiling {
 // one stays at least its end, but not strictly, not past `t1` or another deadline, not before `t0`,
 // and not over a span from another start. A remainder `x % (s + 1)` stays at most `s`, but not
 // strictly, so a value folded into a range, `a + x % (b - a + 1)`, stays at most `b` once `a <= b`,
-// but not strictly, not without the guard, and not modulo a wider span.
+// but not strictly, not without the guard, and not modulo a wider span. Seaport 1.0's reference
+// `AmountDeriver` rounds an ascending consideration amount up as
+// `(s * remaining + e * elapsed + (duration - 1)) / duration`, which stays at most the end amount,
+// written with checked arithmetic throughout, and also when a rounding term `x` with
+// `duration = x + 1` sorts to the left operand. An unchecked `duration - 1` is `sub` without the
+// optimizer and `add(duration, not(0))` with it, and the final addition is then unchecked because
+// intervals do not yet bound the optimized overflow guard on `duration + MAX`. A descending range
+// fails, and so do rounding with the whole duration added, which reaches `e + 1` once both amounts
+// are equal, adding one less than another value, and subtracting two from a duration of one, which
+// wraps. An unrounded weighted sum whose first product is one less than the whole still stays at
+// most the bound.
 #[forgetest_init]
 fn symbolic_proves_weighted_average_bound(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_weighted_average_bound");
     prj.add_test(
         "SymbolicWeightedAverage.t.sol",
         r#"
@@ -9505,6 +9324,115 @@ contract SymbolicWeightedAverage {
     function checkWeightedAverageBelowMaxReordered(uint64 w, uint128 b, uint128 a) public pure {
         require(w <= WAD && a <= b);
         assert((uint256(a) * w + uint256(b) * (WAD - w)) / WAD <= b);
+    }
+
+    function checkEmaAboveFloor(uint128 price, uint128 ema, uint64 alpha, uint128 floor)
+        public
+        pure
+    {
+        require(alpha <= WAD && floor <= price && floor <= ema);
+        assert((uint256(price) * alpha + uint256(ema) * (WAD - alpha)) / WAD >= floor);
+    }
+
+    function offerAmount(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 duration = uint256(end) - start;
+        uint256 elapsed = uint256(nowTs) - start;
+        uint256 remaining = duration - elapsed;
+        return (uint256(s) * remaining + uint256(e) * elapsed) / duration;
+    }
+
+    function checkOfferAboveStart(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end && s <= e);
+        assert(offerAmount(s, e, start, end, nowTs) >= s);
+    }
+
+    function checkOfferStrictlyAboveStart(
+        uint128 s,
+        uint128 e,
+        uint64 start,
+        uint64 end,
+        uint64 nowTs
+    ) public pure {
+        require(start <= nowTs && nowTs < end && s <= e);
+        assert(offerAmount(s, e, start, end, nowTs) > s);
+    }
+
+    function checkOfferDescending(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end);
+        assert(offerAmount(s, e, start, end, nowTs) >= s);
+    }
+
+    function checkFloorOtherTotal(uint8 p, uint8 q, uint8 u, uint8 k, uint8 other) public pure {
+        require(u <= k && u <= other && q <= p);
+        assert((uint256(p) * u + uint256(q) * (other - u)) / k >= q);
+    }
+
+    function checkFloorShortComplement(uint8 p, uint8 q, uint8 u, uint8 k, uint8 b) public pure {
+        require(u < k && b <= p && b <= q);
+        assert((uint256(p) * u + uint256(q) * (k - u - 1)) / k >= b);
+    }
+
+    function checkFloorOtherPart(uint8 p, uint8 q, uint8 u, uint8 k, uint8 w) public pure {
+        require(u <= k && w <= k && q <= p);
+        assert((uint256(p) * u + uint256(q) * (k - w)) / k >= q);
+    }
+
+    // Values above `2**254` wrap with small factors, so the witness search finds the wrap. The
+    // sum is checked, so only the products may wrap.
+    function checkFloorWrappingProduct(uint8 x, uint8 y, uint8 u, uint8 k, uint8 b) public pure {
+        uint256 p = uint256(x) * (2 ** 254 + 1);
+        uint256 q = uint256(y) * (2 ** 254 + 1);
+        require(k != 0 && u <= k && b <= p && b <= q);
+        uint256 first;
+        uint256 second;
+        unchecked {
+            first = p * u;
+            second = q * (k - u);
+        }
+        assert((first + second) / k >= b);
+    }
+
+    // The products are checked, so only the sum may wrap.
+    function checkFloorWrappingSum(uint8 x, uint8 y, uint8 u, uint8 k, uint8 b) public pure {
+        uint256 p = uint256(x) * (2 ** 254 + 1);
+        uint256 q = uint256(y) * (2 ** 254 + 1);
+        require(k != 0 && u <= k && b <= p && b <= q);
+        uint256 first = p * u;
+        uint256 second = q * (k - u);
+        uint256 total;
+        unchecked {
+            total = first + second;
+        }
+        assert(total / k >= b);
+    }
+
+    function checkFloorBelowOneEndpoint(uint128 p, uint128 q, uint8 u, uint8 k, uint128 b)
+        public
+        pure
+    {
+        require(k != 0 && u <= k && b <= p && q < b);
+        assert((uint256(p) * u + uint256(q) * (k - u)) / k >= b);
+    }
+
+    // Only the guard bounds `p` and `q`, so it must not supply the ranges that decide it.
+    function checkFloorGuard(uint256 p, uint256 q, uint8 u, uint256 b) public pure {
+        unchecked {
+            uint256 floor = b * 3;
+            uint256 sum = p * u + q * (3 - u);
+            require(u <= 3 && b <= p && b <= q && p <= floor && q <= floor && sum <= 1000);
+            require(floor <= sum);
+            assert(p <= 1000);
+        }
     }
 
     function checkEmaAssertedWeights(uint128 price, uint128 ema, uint64 u, uint64 v, uint128 cap)
@@ -9852,6 +9780,100 @@ contract SymbolicWeightedAverage {
         require(lo <= hi);
         assert(uint256(lo) + x % (uint256(hi) - lo + 2) <= hi);
     }
+
+    function locate(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs, uint256 extra)
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 duration = uint256(end) - start;
+        uint256 elapsed = uint256(nowTs) - start;
+        uint256 remaining = duration - elapsed;
+        uint256 totalBeforeDivision = uint256(s) * remaining + uint256(e) * elapsed;
+        unchecked {
+            return (totalBeforeDivision + extra) / duration;
+        }
+    }
+
+    function checkRoundUp(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs) public pure {
+        require(start <= nowTs && nowTs < end && s <= e);
+        uint256 extra;
+        unchecked {
+            extra = uint256(end) - start - 1;
+        }
+        assert(locate(s, e, start, end, nowTs, extra) <= e);
+    }
+
+    function checkRoundUpChecked(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end && s <= e);
+        uint256 duration = uint256(end) - start;
+        uint256 elapsed = uint256(nowTs) - start;
+        uint256 remaining = duration - elapsed;
+        uint256 total = uint256(s) * remaining + uint256(e) * elapsed + (duration - 1);
+        assert(total / duration <= e);
+    }
+
+    function checkRoundUpLeft(uint128 s, uint128 e, uint64 remaining, uint64 elapsed, uint64 extra)
+        public
+        pure
+    {
+        uint256 duration = uint256(extra) + 1;
+        require(uint256(remaining) + elapsed <= duration && s <= e);
+        unchecked {
+            assert((uint256(s) * remaining + uint256(e) * elapsed + extra) / duration <= e);
+        }
+    }
+
+    function checkDescending(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end);
+        assert(locate(s, e, start, end, nowTs, uint256(end) - start - 1) <= e);
+    }
+
+    function checkOtherDecrement(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end && s <= e);
+        assert(locate(s, e, start, end, nowTs, uint256(end) - 1) <= e);
+    }
+
+    function checkLargerDecrement(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end && s <= e);
+        uint256 extra;
+        unchecked {
+            extra = uint256(end) - start - 2;
+        }
+        assert(locate(s, e, start, end, nowTs, extra) <= e);
+    }
+
+    function checkWholeDuration(uint128 s, uint128 e, uint64 start, uint64 end, uint64 nowTs)
+        public
+        pure
+    {
+        require(start <= nowTs && nowTs < end && s <= e);
+        assert(locate(s, e, start, end, nowTs, uint256(end) - start) <= e);
+    }
+
+    function checkWeightedProductBelowWhole(uint64 p, uint64 u, uint64 v, uint256 q, uint256 cap)
+        public
+        pure
+    {
+        uint256 product = uint256(p) * u;
+        uint256 k = product + 1;
+        require(uint256(u) + v <= k && p <= cap && q <= cap);
+        unchecked {
+            assert((product + q * v) / k <= cap);
+        }
+    }
 }
 "#,
     );
@@ -9872,6 +9894,8 @@ contract SymbolicWeightedAverage {
             "checkWeightedAverageBelowMaxReordered(uint64,uint128,uint128)",
             "checkEmaAssertedWeights(uint128,uint128,uint64,uint64,uint128)",
             "checkWeightedMean(uint128,uint128,uint64,uint64,uint128)",
+            "checkEmaAboveFloor(uint128,uint128,uint64,uint128)",
+            "checkOfferAboveStart(uint128,uint128,uint64,uint64,uint64)",
             "checkEmaWideCap(uint256,uint256,uint64,uint256)",
             "checkWeightedScaled(uint128,uint128,uint64,uint128)",
             "checkMaskedComplement(uint128,uint128,uint256,uint256,uint128)",
@@ -9883,6 +9907,10 @@ contract SymbolicWeightedAverage {
             "checkRampDownAboveEnd(uint128,uint128,uint64,uint64,uint64)",
             "checkBoundIntoRange(uint256,uint128,uint128)",
             "checkRemainderWithinSpan(uint256,uint128)",
+            "checkRoundUp(uint128,uint128,uint64,uint64,uint64)",
+            "checkRoundUpChecked(uint128,uint128,uint64,uint64,uint64)",
+            "checkRoundUpLeft(uint128,uint128,uint64,uint64,uint64)",
+            "checkWeightedProductBelowWhole(uint64,uint64,uint64,uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -9892,10 +9920,21 @@ contract SymbolicWeightedAverage {
             );
         }
 
+        let result = json_test_result(&output, "checkFloorGuard(uint256,uint256,uint8,uint256)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+
         for signature in [
             "checkEmaWeightsOverBudget(uint128,uint128,uint64,uint64,uint128)",
             "checkEmaPriceAboveCap(uint128,uint128,uint64,uint128)",
             "checkEmaAverageAboveCap(uint128,uint128,uint64,uint128)",
+            "checkOfferStrictlyAboveStart(uint128,uint128,uint64,uint64,uint64)",
+            "checkOfferDescending(uint128,uint128,uint64,uint64,uint64)",
+            "checkFloorOtherTotal(uint8,uint8,uint8,uint8,uint8)",
+            "checkFloorShortComplement(uint8,uint8,uint8,uint8,uint8)",
+            "checkFloorOtherPart(uint8,uint8,uint8,uint8,uint8)",
+            "checkFloorWrappingProduct(uint8,uint8,uint8,uint8,uint8)",
+            "checkFloorWrappingSum(uint8,uint8,uint8,uint8,uint8)",
+            "checkFloorBelowOneEndpoint(uint128,uint128,uint8,uint8,uint128)",
             "checkWeightedScaledWraps(uint128,uint128,uint64,uint256)",
             "checkWeightedZeroWhole(uint128,uint128,uint64,uint64,uint128)",
             "checkEmaOtherComplement(uint128,uint128,uint64,uint64,uint128)",
@@ -9920,6 +9959,10 @@ contract SymbolicWeightedAverage {
             "checkBoundStrictlyBelowEnd(uint256,uint128,uint128)",
             "checkBoundIntoUnorderedRange(uint256,uint128,uint128)",
             "checkBoundIntoWiderRange(uint256,uint128,uint128)",
+            "checkDescending(uint128,uint128,uint64,uint64,uint64)",
+            "checkOtherDecrement(uint128,uint128,uint64,uint64,uint64)",
+            "checkLargerDecrement(uint128,uint128,uint64,uint64,uint64)",
+            "checkWholeDuration(uint128,uint128,uint64,uint64,uint64)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -9934,13 +9977,147 @@ contract SymbolicWeightedAverage {
     }
 }
 
+// Aave's WadRayMath and PercentageMath round half up, as `(a * b + half) / unit`, so multiplying
+// or dividing by the unit returns the input, and multiplying by two units doubles it: the offset
+// stays below one unit and the guards rule out wrapping. A multiplier one below the unit, an
+// offset of a whole unit, and an unchecked product or offset that wraps all fail.
+#[forgetest_init]
+fn symbolic_proves_half_up_unit_identity(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicHalfUpIdentity.t.sol",
+        r#"
+library WadRayMath {
+    uint256 internal constant WAD = 1e18;
+    uint256 internal constant HALF_WAD = 0.5e18;
+    uint256 internal constant RAY = 1e27;
+    uint256 internal constant HALF_RAY = 0.5e27;
+
+    function wadMul(uint256 a, uint256 b) internal pure returns (uint256 c) {
+        assembly {
+            if iszero(or(iszero(b), iszero(gt(a, div(sub(not(0), HALF_WAD), b))))) {
+                revert(0, 0)
+            }
+            c := div(add(mul(a, b), HALF_WAD), WAD)
+        }
+    }
+
+    function rayMul(uint256 a, uint256 b) internal pure returns (uint256 c) {
+        assembly {
+            if iszero(or(iszero(b), iszero(gt(a, div(sub(not(0), HALF_RAY), b))))) {
+                revert(0, 0)
+            }
+            c := div(add(mul(a, b), HALF_RAY), RAY)
+        }
+    }
+
+    function rayDiv(uint256 a, uint256 b) internal pure returns (uint256 c) {
+        assembly {
+            if or(iszero(b), iszero(iszero(gt(a, div(sub(not(0), div(b, 2)), RAY))))) {
+                revert(0, 0)
+            }
+            c := div(add(mul(a, RAY), div(b, 2)), b)
+        }
+    }
+}
+
+library PercentageMath {
+    uint256 internal constant PERCENTAGE_FACTOR = 1e4;
+    uint256 internal constant HALF_PERCENTAGE_FACTOR = 0.5e4;
+
+    function percentMul(uint256 value, uint256 percentage) internal pure returns (uint256 result) {
+        assembly {
+            if iszero(
+                or(
+                    iszero(percentage),
+                    iszero(gt(value, div(sub(not(0), HALF_PERCENTAGE_FACTOR), percentage)))
+                )
+            ) {
+                revert(0, 0)
+            }
+            result := div(add(mul(value, percentage), HALF_PERCENTAGE_FACTOR), PERCENTAGE_FACTOR)
+        }
+    }
+}
+
+contract SymbolicHalfUpIdentity {
+    function checkRayMulOne(uint256 a) public pure {
+        assert(WadRayMath.rayMul(a, WadRayMath.RAY) == a);
+    }
+
+    function checkWadMulOne(uint256 a) public pure {
+        assert(WadRayMath.wadMul(a, WadRayMath.WAD) == a);
+    }
+
+    function checkRayDivOne(uint256 a) public pure {
+        assert(WadRayMath.rayDiv(a, WadRayMath.RAY) == a);
+    }
+
+    function checkPercentMulFull(uint256 value) public pure {
+        assert(PercentageMath.percentMul(value, PercentageMath.PERCENTAGE_FACTOR) == value);
+    }
+
+    function checkRayMulTwo(uint256 a) public pure {
+        assert(WadRayMath.rayMul(a, 2 * WadRayMath.RAY) == 2 * a);
+    }
+
+    function checkRayMulBelowOne(uint256 a) public pure {
+        assert(WadRayMath.rayMul(a, WadRayMath.RAY - 1) == a);
+    }
+
+    function checkWholeUnitOffset(uint128 x) public pure {
+        assert((uint256(x) * 1e4 + 1e4) / 1e4 == x);
+    }
+
+    function checkWrappingProduct(uint256 x) public pure {
+        unchecked {
+            assert((x * 1e4 + 5000) / 1e4 == x);
+        }
+    }
+
+    function checkWrappingOffset(uint256 x) public pure {
+        require(x <= type(uint256).max / 1e4);
+        unchecked {
+            assert((x * 1e4 + 9999) / 1e4 == x);
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicHalfUpIdentity"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkRayMulOne(uint256)",
+            "checkWadMulOne(uint256)",
+            "checkRayDivOne(uint256)",
+            "checkPercentMulFull(uint256)",
+            "checkRayMulTwo(uint256)",
+        ] {
+            assert_pass_without_smt(&output, signature, optimized);
+        }
+        for signature in [
+            "checkRayMulBelowOne(uint256)",
+            "checkWholeUnitOffset(uint128)",
+            "checkWrappingProduct(uint256)",
+            "checkWrappingOffset(uint256)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
 // OpenZeppelin's `VestingWallet` (MIT) vests `total * (t - start) / duration` once
 // `start <= t < start + duration`, so the elapsed time stays at most the duration. A stream with an
 // end time bounds `t - start` by `end - start` the same way. Order guards chain, so
 // `start <= t1 <= t2` also orders `start` before `t2`.
 #[forgetest_init]
 fn symbolic_proves_vesting_schedule_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_vesting_schedule_bounded");
     prj.add_test(
         "SymbolicVestingSchedule.t.sol",
         r#"
@@ -10197,15 +10374,7 @@ contract SymbolicVestingSchedule {
             "checkVestedAtReversedTimes(uint128,uint64,uint64,uint64,uint64)",
             "checkStreamThroughWeakChain(uint128,uint40,uint40,uint40)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -10218,7 +10387,6 @@ contract SymbolicVestingSchedule {
 // unchecked product wraps. A larger factor or a rounding addend of a whole unit can exceed it.
 #[forgetest_init]
 fn symbolic_proves_repayment_below_strict_cap(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_repayment_below_strict_cap");
     prj.add_test(
         "SymbolicStrictCap.t.sol",
         r#"
@@ -10330,15 +10498,7 @@ contract SymbolicStrictCap {
             "checkOtherDebt(uint128,uint128,uint128,uint16)",
             "checkWholeUnitAddend(uint128,uint256,uint16)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "{signature}, optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature}, optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -10348,7 +10508,6 @@ contract SymbolicStrictCap {
 // mask keeps it.
 #[forgetest_init]
 fn symbolic_proves_downcast_share_fits(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_downcast_share_fits");
     prj.add_test(
         "SymbolicDowncastShare.t.sol",
         r#"
@@ -10395,7 +10554,6 @@ contract SymbolicDowncastShare {
 // walk them as a tree.
 #[forgetest_init]
 fn symbolic_proves_chained_share_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_chained_share_bounded");
     prj.add_test(
         "SymbolicChainedShare.t.sol",
         r#"
@@ -10508,15 +10666,7 @@ contract SymbolicChainedShare {
             "checkFeeAboveAmount(uint128,uint16,uint16)",
             "checkProtocolCutRoundedPastWhole(uint128,uint16,uint16)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -10526,7 +10676,6 @@ contract SymbolicChainedShare {
 // factor one above `2**k`, a strict comparison, or a bound on the other factor proves nothing.
 #[forgetest_init]
 fn symbolic_proves_shifted_product_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_shifted_product_bounded");
     prj.add_test(
         "SymbolicShiftedProduct.t.sol",
         r#"
@@ -10595,15 +10744,7 @@ contract SymbolicShiftedProduct {
             "checkQ96ScaleStrict(uint128,uint160)",
             "checkQ96ScaleAgainstPrice(uint128,uint160)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -10613,7 +10754,6 @@ contract SymbolicShiftedProduct {
 // is a delta of an earlier index. A delta of an unrelated index, or one that wraps, is not.
 #[forgetest_init]
 fn symbolic_proves_accrued_delta_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_accrued_delta_bounded");
     prj.add_test(
         "SymbolicAccruedDelta.t.sol",
         r#"
@@ -10681,15 +10821,7 @@ contract SymbolicAccruedDelta {
             "checkOtherIndex(uint128,uint128,uint128,uint128)",
             "checkWrappedDelta(uint128,uint128)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -10698,10 +10830,14 @@ contract SymbolicAccruedDelta {
 // assets once `balance <= totalSupply`, and may also check the result against its idle liquidity.
 // That check implies the total's type bound, which is then dropped, so the bound must not rely on
 // it, nor on the product fitting: a wrapped product only shrinks the quotient. A balance above
-// the supply can exceed the total, and so can rounding up by a full divisor.
+// the supply can exceed the total, and so can rounding up by a full divisor. A virtual-share
+// conversion `balance * (totalAssets + 1) / (totalSupply + virtualShares)`, as in Morpho Blue's
+// `toAssetsDown`, is also at most the total, even unchecked, but not strictly below it. A balance
+// above the supply, a wrapped offset divisor, a larger virtual asset count, a zero symbolic
+// virtual share count, and an unrelated bound all exceed it. The zero virtual share control lists
+// that count first, which orders it as the divisor's addend opposite the supply.
 #[forgetest_init]
 fn symbolic_proves_converted_shares_below_total(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_converted_shares_below_total");
     prj.add_test(
         "SymbolicConvertedShares.t.sol",
         r#"
@@ -10741,6 +10877,100 @@ contract SymbolicConvertedShares {
             assert((x * y + d) / d <= x);
         }
     }
+
+    function checkVirtualShares(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1)
+                <= totalAssets
+        );
+    }
+
+    function checkVirtualSharesOffset(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1e6)
+                <= totalAssets
+        );
+    }
+
+    function checkWrappingVirtualShares(uint256 x, uint256 a, uint256 b) public pure {
+        require(x <= b && b < type(uint256).max);
+        unchecked {
+            assert(x * (a + 1) / (b + 1) <= a);
+        }
+    }
+
+    function checkWrappingVirtualOffset(uint256 x, uint256 a, uint256 b) public pure {
+        require(x <= b);
+        unchecked {
+            assert(x * (a + 1) / (b + 3) <= a);
+        }
+    }
+
+    function checkVirtualSharesStrict(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1)
+                < totalAssets
+        );
+    }
+
+    function checkTwoVirtualAssets(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 2) / (uint256(totalSupply) + 1)
+                <= totalAssets
+        );
+    }
+
+    function checkVirtualSharesAboveSupply(uint128 balance, uint128 totalAssets, uint128 totalSupply)
+        public
+        pure
+    {
+        require(balance <= uint256(totalSupply) + 1);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1)
+                <= totalAssets
+        );
+    }
+
+    function checkZeroVirtualShares(
+        uint128 virtualShares,
+        uint128 balance,
+        uint128 totalAssets,
+        uint128 totalSupply
+    ) public pure {
+        require(totalSupply != 0 && balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1)
+                / (uint256(totalSupply) + virtualShares) <= totalAssets
+        );
+    }
+
+    function checkVirtualSharesOtherBound(
+        uint128 balance,
+        uint128 totalAssets,
+        uint128 totalSupply,
+        uint128 bound
+    ) public pure {
+        require(balance <= totalSupply);
+        assert(
+            uint256(balance) * (uint256(totalAssets) + 1) / (uint256(totalSupply) + 1) <= bound
+        );
+    }
 }
 "#,
     );
@@ -10756,6 +10986,9 @@ contract SymbolicConvertedShares {
         for signature in [
             "checkWithinIdle(uint128,uint128,uint128,uint128)",
             "checkWrappingRoundUp(uint256,uint256,uint256)",
+            "checkVirtualShares(uint128,uint128,uint128)",
+            "checkVirtualSharesOffset(uint128,uint128,uint128)",
+            "checkWrappingVirtualShares(uint256,uint256,uint256)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
@@ -10763,16 +10996,14 @@ contract SymbolicConvertedShares {
         for signature in [
             "checkBalanceAboveSupply(uint128,uint128,uint128,uint128)",
             "checkRoundUpPastDivisor(uint256,uint256,uint256)",
+            "checkVirtualSharesAboveSupply(uint128,uint128,uint128)",
+            "checkWrappingVirtualOffset(uint256,uint256,uint256)",
+            "checkVirtualSharesStrict(uint128,uint128,uint128)",
+            "checkTwoVirtualAssets(uint128,uint128,uint128)",
+            "checkZeroVirtualShares(uint128,uint128,uint128,uint128)",
+            "checkVirtualSharesOtherBound(uint128,uint128,uint128,uint128)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -10786,7 +11017,6 @@ contract SymbolicConvertedShares {
 // too.
 #[forgetest_init]
 fn symbolic_decides_unoptimized_constant_multiply_guard(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_decides_unoptimized_constant_multiply_guard");
     prj.add_test(
         "SymbolicConstantMultiplyGuard.t.sol",
         r#"
@@ -10846,26 +11076,10 @@ contract SymbolicConstantMultiplyGuard {
             "checkScaledQuotient(uint112,uint112,uint112)",
             "checkPossiblyZeroFactors(uint32,uint160)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "pass",
-                "{signature} optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-                "{signature} optimized={optimized}: {result}"
-            );
+            assert_pass_without_smt(&output, signature, optimized);
         }
         for signature in ["checkLargeFactor(uint256)", "checkOverflowingFactor(uint256)"] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "{signature} optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature} optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -10877,7 +11091,6 @@ contract SymbolicConstantMultiplyGuard {
 // shifted round trip all fail.
 #[forgetest_init]
 fn symbolic_proves_scaled_remainder_zero(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_scaled_remainder_zero");
     prj.add_test(
         "SymbolicScaledRemainder.t.sol",
         r#"
@@ -10952,30 +11165,14 @@ contract SymbolicScaledRemainder {
             "checkSymbolicFactor(uint128,uint128)",
             "checkPossiblyZeroModulus(uint128,uint128)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "pass",
-                "{signature} optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-                "{signature} optimized={optimized}: {result}"
-            );
+            assert_pass_without_smt(&output, signature, optimized);
         }
         for signature in [
             "checkShiftedRoundTrip(uint256)",
             "checkWrappingRemainder(uint256)",
             "checkOtherModulus(uint128)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "{signature} optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature} optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -10987,7 +11184,6 @@ contract SymbolicScaledRemainder {
 // wraps all fail.
 #[forgetest_init]
 fn symbolic_proves_preview_mint_round_trip(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_preview_mint_round_trip");
     prj.add_test(
         "SymbolicPreviewMint.t.sol",
         r#"
@@ -11086,15 +11282,7 @@ contract SymbolicPreviewMint {
             "checkQuotientFloor(uint256,uint128,uint128)",
             "checkWrappedThreshold(uint256,uint256,uint256)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "{signature}, optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature}, optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -11112,7 +11300,6 @@ contract SymbolicPreviewMint {
 // `MAX / y <= x` still holds at `x == MAX / y`.
 #[forgetest_init]
 fn symbolic_proves_remaining_ratio_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_remaining_ratio_bounded");
     prj.add_test(
         "SymbolicRemainingRatio.t.sol",
         r#"
@@ -11321,7 +11508,6 @@ contract SymbolicRemainingRatio {
 // bounds the payout.
 #[forgetest_init]
 fn symbolic_proves_payout_share_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_payout_share_bounded");
     prj.add_test(
         "SymbolicPayoutShare.t.sol",
         r#"
@@ -11417,27 +11603,27 @@ contract SymbolicPayoutShare {
             "checkUnorderedNarrowShares(uint256,uint128,uint128)",
             "checkUnorderedNarrowBalance(uint128,uint256,uint128)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
 
 // A perpetuals position's profit and loss, `size * (price - lastPrice) / UNIT` in checked `int256`
 // as in Synthetix v3's `Position.getPnl`, stays non-negative for a long when the price rises and
-// non-positive when it falls: signed ranges show the checked multiplication cannot overflow and fix
-// the sign of the price move from the asserted order. A gain or a loss may round to zero, a long
-// loses on a fall and a short on a rise, and a wider size can overflow, checked or not.
+// non-positive when it falls, and the reverse for a short: signed ranges show the checked
+// multiplication cannot overflow and fix the sign of the price move from the asserted order. Adding
+// it to the margin, `margin + pnl` compares with `margin` as `pnl` compares with zero once the
+// signed sum cannot overflow. A long's funding `size * fundingDelta / UNIT` at a non-positive rate
+// is non-positive, but not a short's. A gain or a loss may round to zero, a long loses on a fall
+// and a short on a rise, a non-negative margin plus a non-negative gain can overflow unchecked, and
+// a wider size can overflow, checked or not. Unsigned order fixes the sign of a difference only
+// between non-negative words, not mixed-sign ones. A size at most zero, or below one, may still be
+// zero. A checked difference compares with its minuend as its decrement compares with zero once it
+// cannot overflow, so MasterChefV2's pending reward is non-negative after the accumulator grows,
+// but not after it drops, not for a wide base or one near `int256.min` or `int256.max`, and not for
+// an operand past `int256.max`.
 #[forgetest_init]
 fn symbolic_proves_signed_position_pnl(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_signed_position_pnl");
     prj.add_test(
         "SymbolicSignedPnl.t.sol",
         r#"
@@ -11475,6 +11661,53 @@ contract SymbolicSignedPnl {
         assert(pnl(size, lastPrice, price) > 0);
     }
 
+    function checkMarginGrowsOnRise(uint128 margin, int128 size, uint128 lastPrice, uint128 price)
+        public
+        pure
+    {
+        require(size > 0 && price >= lastPrice);
+        int256 remaining = int256(uint256(margin)) + pnl(size, lastPrice, price);
+        assert(remaining >= int256(uint256(margin)));
+    }
+
+    function checkMarginShrinksOnFall(uint128 margin, uint64 size, uint128 lastPrice, uint128 price)
+        public
+        pure
+    {
+        require(price < lastPrice);
+        int256 remaining = int256(uint256(margin)) + pnl(int128(uint128(size)), lastPrice, price);
+        assert(remaining <= int256(uint256(margin)));
+    }
+
+    function checkMarginStrictlyGrowsOnRise(
+        uint128 margin,
+        int128 size,
+        uint128 lastPrice,
+        uint128 price
+    ) public pure {
+        require(size > 0 && price >= lastPrice);
+        int256 remaining = int256(uint256(margin)) + pnl(size, lastPrice, price);
+        assert(remaining > int256(uint256(margin)));
+    }
+
+    function checkMarginGrowsOnFall(uint128 margin, int128 size, uint128 lastPrice, uint128 price)
+        public
+        pure
+    {
+        require(size > 0 && price < lastPrice);
+        int256 remaining = int256(uint256(margin)) + pnl(size, lastPrice, price);
+        assert(remaining >= int256(uint256(margin)));
+    }
+
+    function checkUncheckedMarginOverflows(int256 margin, int256 gain) public pure {
+        require(margin >= 0 && gain >= 0);
+        int256 remaining;
+        unchecked {
+            remaining = margin + gain;
+        }
+        assert(remaining >= margin);
+    }
+
     function checkLongGainsOnFall(int128 size, uint128 lastPrice, uint128 price) public pure {
         require(size > 0 && price < lastPrice);
         assert(pnl(size, lastPrice, price) >= 0);
@@ -11483,6 +11716,105 @@ contract SymbolicSignedPnl {
     function checkShortGainsOnRise(int128 size, uint128 lastPrice, uint128 price) public pure {
         require(size < 0 && price > lastPrice);
         assert(pnl(size, lastPrice, price) >= 0);
+    }
+
+    function checkShortGainsOnFall(int128 size, uint128 lastPrice, uint128 price) public pure {
+        require(size < 0 && price <= lastPrice);
+        assert(pnl(size, lastPrice, price) >= 0);
+    }
+
+    function checkShortLosesOnRise(int128 size, uint128 lastPrice, uint128 price) public pure {
+        require(size < 0 && price >= lastPrice);
+        assert(pnl(size, lastPrice, price) <= 0);
+    }
+
+    function pending(uint128 amount, uint128 accOld, uint128 accNew) internal pure returns (int256) {
+        int256 rewardDebt = int256(uint256(amount) * accOld / 1e12);
+        int256 accumulated = int256(uint256(amount) * accNew / 1e12);
+        return accumulated - rewardDebt;
+    }
+
+    function checkPendingReward(uint128 amount, uint128 accOld, uint128 accNew) public pure {
+        require(accNew >= accOld);
+        assert(pending(amount, accOld, accNew) >= 0);
+    }
+
+    function checkPendingRewardAfterDrop(uint128 amount, uint128 accOld, uint128 accNew)
+        public
+        pure
+    {
+        require(uint256(accNew) + 1 >= accOld);
+        assert(pending(amount, accOld, accNew) >= 0);
+    }
+
+    function checkDecayAtMostBase(int128 bias, int128 slope) public pure {
+        require(slope >= 0);
+        assert(int256(bias) - slope < bias);
+    }
+
+    function checkWideDecayBelowBase(int256 bias, int256 slope) public pure {
+        require(slope > 0);
+        unchecked {
+            assert(bias - slope < bias);
+        }
+    }
+
+    function checkWideDecayAtMostBase(int128 bias, int128 slope) public pure {
+        require(slope >= 0);
+        unchecked {
+            int256 base = int256(bias) * 2 ** 128;
+            assert(base - slope <= base);
+        }
+    }
+
+    function checkHighGrowthAtLeastBase(uint128 offset, int128 slope) public pure {
+        require(slope <= 0);
+        unchecked {
+            int256 base = type(int256).max - int256(uint256(offset));
+            assert(base - slope >= base);
+        }
+    }
+
+    function checkLowDecayAtMostBase(uint128 offset, int128 slope) public pure {
+        require(slope >= 0);
+        unchecked {
+            int256 base = type(int256).min + int256(uint256(offset));
+            assert(base - slope <= base);
+        }
+    }
+
+    function checkWideDifferenceSign(uint256 a, uint128 b) public pure {
+        require(a >= b);
+        unchecked {
+            assert(int256(a - b) >= 0);
+        }
+    }
+
+    function checkWideSubtrahendSign(uint128 a, uint256 b) public pure {
+        require(a < b);
+        unchecked {
+            assert(int256(uint256(a) - b) < 0);
+        }
+    }
+
+    function checkFundingNonPositive(int128 size, int128 fundingDelta) public pure {
+        require(size > 0 && fundingDelta <= 0);
+        assert(int256(size) * fundingDelta / UNIT <= 0);
+    }
+
+    function checkShortFundingNonPositive(int128 size, int128 fundingDelta) public pure {
+        require(size < 0 && fundingDelta <= 0);
+        assert(int256(size) * fundingDelta / UNIT <= 0);
+    }
+
+    function checkAtMostZeroIsNegative(int128 size) public pure {
+        require(size <= 0);
+        assert(size < 0);
+    }
+
+    function checkBelowOneIsNegative(int128 size) public pure {
+        require(size < 1);
+        assert(size < 0);
     }
 
     function scale(int136 size, int128 priceShift) external pure returns (int256) {
@@ -11502,6 +11834,20 @@ contract SymbolicSignedPnl {
             assert(size * (int256(uint256(price)) - int256(uint256(lastPrice))) >= 0);
         }
     }
+
+    function checkMixedSignShiftAtMostZero(uint128 a, int128 b) public pure {
+        require(uint256(a) <= uint256(int256(b)));
+        unchecked {
+            assert(int256(uint256(a)) - int256(b) <= 0);
+        }
+    }
+
+    function checkMixedSignShiftAtLeastZero(int128 a, uint128 b) public pure {
+        require(uint256(b) <= uint256(int256(a)));
+        unchecked {
+            assert(int256(a) - int256(uint256(b)) >= 0);
+        }
+    }
 }
 "#,
     );
@@ -11517,6 +11863,12 @@ contract SymbolicSignedPnl {
         for signature in [
             "checkLongGainsOnRise(int128,uint128,uint128)",
             "checkLongLosesOnFall(int128,uint128,uint128)",
+            "checkMarginGrowsOnRise(uint128,int128,uint128,uint128)",
+            "checkMarginShrinksOnFall(uint128,uint64,uint128,uint128)",
+            "checkShortGainsOnFall(int128,uint128,uint128)",
+            "checkShortLosesOnRise(int128,uint128,uint128)",
+            "checkPendingReward(uint128,uint128,uint128)",
+            "checkFundingNonPositive(int128,int128)",
         ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
@@ -11528,19 +11880,109 @@ contract SymbolicSignedPnl {
             "checkLongStrictlyGainsOnRise(int128,uint128,uint128)",
             "checkLongStrictlyLosesOnFall(int128,uint128,uint128)",
             "checkLongGainsOnFall(int128,uint128,uint128)",
+            "checkMarginStrictlyGrowsOnRise(uint128,int128,uint128,uint128)",
+            "checkMarginGrowsOnFall(uint128,int128,uint128,uint128)",
+            "checkUncheckedMarginOverflows(int256,int256)",
             "checkShortGainsOnRise(int128,uint128,uint128)",
+            "checkPendingRewardAfterDrop(uint128,uint128,uint128)",
+            "checkDecayAtMostBase(int128,int128)",
+            "checkWideDecayBelowBase(int256,int256)",
+            "checkWideDecayAtMostBase(int128,int128)",
+            "checkLowDecayAtMostBase(uint128,int128)",
+            "checkHighGrowthAtLeastBase(uint128,int128)",
+            "checkWideDifferenceSign(uint256,uint128)",
+            "checkWideSubtrahendSign(uint128,uint256)",
+            "checkShortFundingNonPositive(int128,int128)",
+            "checkAtMostZeroIsNegative(int128)",
+            "checkBelowOneIsNegative(int128)",
             "checkUncheckedFullSize(int256,uint128,uint128)",
             "checkCheckedWideSizeOverflows(int136,int128)",
+            "checkMixedSignShiftAtMostZero(uint128,int128)",
+            "checkMixedSignShiftAtLeastZero(int128,uint128)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "{signature} optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature} optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// Curve's VotingEscrow takes a lock's bias as the checked `int128` product `slope * (end - now)`.
+// A sign extension of a value that already fits `int128` is that value, so the bias of a positive
+// lock is non-negative, but not for any amount. Narrowing a value above `int128.max`, at
+// `2**127`, one below `int128.min`, or far below it still changes it.
+#[forgetest_init]
+fn symbolic_proves_sign_extension_of_fitting_value(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSignExtension.t.sol",
+        r#"
+contract SymbolicSignExtension {
+    int128 constant MAXTIME = 4 * 365 * 86400;
+
+    function bias(int128 amount, uint64 end, uint64 nowTs) internal pure returns (int128) {
+        int128 slope = amount / MAXTIME;
+        return slope * int128(int256(uint256(end - nowTs)));
+    }
+
+    function checkLockBiasNonNegative(int128 amount, uint64 end, uint64 nowTs) public pure {
+        require(amount > 0 && end > nowTs && end - nowTs <= uint128(MAXTIME));
+        assert(bias(amount, end, nowTs) >= 0);
+    }
+
+    function checkLockBiasOfAnyAmount(int128 amount, uint64 end, uint64 nowTs) public pure {
+        require(end > nowTs && end - nowTs <= uint128(MAXTIME));
+        assert(bias(amount, end, nowTs) >= 0);
+    }
+
+    function checkNarrowedAboveInt128(uint256 value) public pure {
+        require(value > 2 ** 127 && value < 2 ** 128);
+        assert(int128(int256(value)) > 0);
+    }
+
+    function checkNarrowedAtBoundary(uint256 value) public pure {
+        require(value != 0 && value <= 2 ** 127);
+        assert(int128(int256(value)) > 0);
+    }
+
+    function checkNarrowedBelowMin(uint8 offset) public pure {
+        int256 value;
+        unchecked {
+            value = int256(uint256(offset)) - 2 ** 127 - 1;
+        }
+        assert(int128(value) < 0);
+    }
+
+    function checkNarrowedFarNegative(uint8 offset) public pure {
+        int256 value;
+        unchecked {
+            value = int256(uint256(offset)) - 2 ** 200;
+        }
+        assert(int128(value) < 0);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSignExtension"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "checkLockBiasNonNegative(int128,uint64,uint64)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        for signature in [
+            "checkLockBiasOfAnyAmount(int128,uint64,uint64)",
+            "checkNarrowedAboveInt128(uint256)",
+            "checkNarrowedAtBoundary(uint256)",
+            "checkNarrowedBelowMin(uint8)",
+            "checkNarrowedFarNegative(uint8)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -11551,7 +11993,6 @@ contract SymbolicSignedPnl {
 // admits negative answers, which are huge unsigned values.
 #[forgetest_init]
 fn symbolic_proves_signed_price_scales(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_signed_price_scales");
     prj.add_test(
         "SymbolicSignedPrice.t.sol",
         r#"
@@ -11638,15 +12079,112 @@ contract SymbolicSignedPrice {
             "checkSmallestAnswer(int256)",
             "checkNegativeFloorCap(int256,uint256)",
         ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// Morpho's AdaptiveCurveIrm scales its utilization error by a constant, `ADJUSTMENT_SPEED *
+// err`, so solc's checked signed product guard `sdiv(c * err, c) == err` has no `c == 0` case.
+// The error's signed range keeps the product from overflowing, so the speed stays within the
+// constant. Utilization above full breaks the bound, and a factor past `int256.max / c`
+// overflows. The quotient equals that factor, not another value, and not for a zero factor.
+#[forgetest_init]
+fn symbolic_proves_signed_constant_product(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSignedConstantProduct.t.sol",
+        r#"
+contract SymbolicSignedConstantProduct {
+    int256 constant WAD = 1e18;
+    int256 constant ADJUSTMENT_SPEED = 50 ether / int256(365 days);
+
+    function wMulToZero(int256 x, int256 y) internal pure returns (int256) {
+        return (x * y) / WAD;
+    }
+
+    function wDivToZero(int256 x, int256 y) internal pure returns (int256) {
+        return (x * WAD) / y;
+    }
+
+    function err(uint256 utilization) internal pure returns (int256) {
+        int256 target = 0.9 ether;
+        int256 errNormFactor = int256(utilization) > target ? WAD - target : target;
+        return wDivToZero(int256(utilization) - target, errNormFactor);
+    }
+
+    function checkSpeedWithinAdjustment(uint64 utilization) public pure {
+        require(utilization <= uint256(WAD));
+        int256 speed = wMulToZero(ADJUSTMENT_SPEED, err(utilization));
+        assert(speed >= -ADJUSTMENT_SPEED && speed <= ADJUSTMENT_SPEED);
+    }
+
+    function checkSpeedAboveFullUtilization(uint64 utilization) public pure {
+        require(utilization <= 2 * uint256(WAD));
+        int256 speed = wMulToZero(ADJUSTMENT_SPEED, err(utilization));
+        assert(speed >= -ADJUSTMENT_SPEED && speed <= ADJUSTMENT_SPEED);
+    }
+
+    function scaleDown(int256 y) external pure returns (int256) {
+        return -3e18 * y;
+    }
+
+    function checkNegativeScaleFits(int128 y) public view {
+        try this.scaleDown(y) {} catch { assert(false); }
+    }
+
+    function checkNegativeScaleOverflows(int256 y) public view {
+        require(y >= type(int256).max / 3e18);
+        try this.scaleDown(y) {} catch { assert(false); }
+    }
+
+    function checkScaledValueKeepsIdentity(int128 y) public pure {
+        assert((3 * int256(y)) / 3 != int256(y) + 1);
+    }
+
+    function checkZeroFactorBreaksIdentity(int8 x, int8 y) public pure {
+        bool exact;
+        assembly {
+            exact := eq(sdiv(mul(x, y), x), y)
+        }
+        assert(exact);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicSignedConstantProduct",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkSpeedWithinAdjustment(uint64)",
+            "checkNegativeScaleFits(int128)",
+            "checkScaledValueKeepsIdentity(int128)",
+        ] {
             let result = json_test_result(&output, signature);
             assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
+                result["symbolic"]["status"], "pass",
                 "{signature}, optimized={optimized}: {result}"
             );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature}, optimized={optimized}: {result}"
-            );
+        }
+        let result = json_test_result(&output, "checkSpeedWithinAdjustment(uint64)");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0, "{result}");
+        for signature in [
+            "checkSpeedAboveFullUtilization(uint64)",
+            "checkNegativeScaleOverflows(int256)",
+            "checkZeroFactorBreaksIdentity(int8,int8)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -11660,7 +12198,6 @@ contract SymbolicSignedPrice {
 // scale that can be zero breaks the strict bound.
 #[forgetest_init]
 fn symbolic_proves_balance_times_per_token_rate(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_balance_times_per_token_rate");
     prj.add_test(
         "SymbolicRewardAccrual.t.sol",
         r#"
@@ -11782,15 +12319,7 @@ contract SymbolicRewardAccrual {
             "checkEarnedOtherReward(uint128,uint128,uint128,uint128)",
             "checkEarnedZeroScale(uint128,uint128,uint128,uint128)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "{signature}, optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature}, optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -11801,7 +12330,6 @@ contract SymbolicRewardAccrual {
 // collateral equal to the debt reaches a ratio of exactly `WAD`.
 #[forgetest_init]
 fn symbolic_proves_collateral_ratio_covers_debt(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_collateral_ratio_covers_debt");
     prj.add_test(
         "SymbolicCollateralRatio.t.sol",
         r#"
@@ -11902,15 +12430,7 @@ contract SymbolicCollateralRatio {
             "checkMinimumBelowOne(uint128,uint128,uint128)",
             "checkCollateralEqualsDebt(uint128,uint128)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "{signature}, optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature}, optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -11922,7 +12442,6 @@ contract SymbolicCollateralRatio {
 // floor, as is any addend up to the divisor once `n / d + 1` cannot wrap.
 #[forgetest_init]
 fn symbolic_proves_additive_ceiling_bounds(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_additive_ceiling_bounds");
     prj.add_test(
         "SymbolicCeilingBounds.t.sol",
         r#"
@@ -12087,15 +12606,7 @@ contract SymbolicCeilingBounds {
         .into_iter()
         .chain(without_queries.iter().copied())
         {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "pass",
-                "{signature}, optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-                "{signature}, optimized={optimized}: {result}"
-            );
+            assert_pass_without_smt(&output, signature, optimized);
         }
         // A checked `n + d` leaves its `d <= ~n` guard instead of a bounded range.
         for signature in ["checkCheckedCeilingAboveFloor(uint256,uint256)"]
@@ -12122,15 +12633,7 @@ contract SymbolicCeilingBounds {
             "checkHalfUpOtherNumerator(uint128,uint128,uint128)",
             "checkHalfOfOtherValue(uint128,uint128,uint128)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "{signature}, optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature}, optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -12142,7 +12645,6 @@ contract SymbolicCeilingBounds {
 // deduction wraps past the balance.
 #[forgetest_init]
 fn symbolic_proves_payout_minus_fee_bounded(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_payout_minus_fee_bounded");
     prj.add_test(
         "SymbolicPayoutMinusFee.t.sol",
         r#"
@@ -12276,15 +12778,7 @@ contract SymbolicPayoutMinusFee {
             "checkFeeAboveWhole(uint128,uint128,uint128,uint16)",
             "checkUnrelatedDeduction(uint128,uint128,uint128,uint256)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "optimized={optimized}: {result}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "optimized={optimized}: {result}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
@@ -12295,7 +12789,6 @@ contract SymbolicPayoutMinusFee {
 // wrap.
 #[forgetest_init]
 fn symbolic_proves_shares_within_whole(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_shares_within_whole");
     prj.add_test(
         "SymbolicShares.t.sol",
         r#"
@@ -12455,7 +12948,6 @@ contract SymbolicShares {
 // quote: `x * y / (r + x) <= x * y / r`.
 #[forgetest_init]
 fn symbolic_orders_quotients_by_divisor(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_orders_quotients_by_divisor");
     prj.add_test(
         "SymbolicDivisorOrder.t.sol",
         r#"
@@ -12537,7 +13029,6 @@ contract SymbolicDivisorOrder {
 // wraps.
 #[forgetest_init]
 fn symbolic_orders_earned_rewards_by_index(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_orders_earned_rewards_by_index");
     prj.add_test(
         "SymbolicEarnedOrder.t.sol",
         r#"
@@ -12696,7 +13187,6 @@ contract SymbolicEarnedOrder {
 // cannot wrap the sum.
 #[forgetest_init]
 fn symbolic_proves_indexed_balance_growth(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_indexed_balance_growth");
     prj.add_test(
         "SymbolicIndexedBalance.t.sol",
         r#"
@@ -12850,7 +13340,6 @@ contract SymbolicIndexedBalance {
 // product keeps the EVM `DIV` zero-divisor guard until the path facts resolve it.
 #[forgetest_init]
 fn symbolic_proves_price_round_trip(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_price_round_trip");
     prj.add_test(
         "SymbolicPriceRoundTrip.t.sol",
         r#"
@@ -12904,7 +13393,6 @@ contract SymbolicPriceRoundTrip {
 // on the complement of a rate.
 #[forgetest_init]
 fn symbolic_bounds_fee_on_remainder(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_bounds_fee_on_remainder");
     prj.add_test(
         "SymbolicFeeOnRemainder.t.sol",
         r#"
@@ -12979,35 +13467,14 @@ contract SymbolicFeeOnRemainder {
             "checkRateTooLarge(uint128,uint16,uint16)",
             "checkOverflowStillReverts(uint128,uint16,uint256)",
         ] {
-            let result = json_test_result(&output, signature);
-            assert_eq!(
-                result["symbolic"]["status"], "fail_counterexample",
-                "{signature} optimized={optimized}"
-            );
-            assert_eq!(
-                result["symbolic"]["replay"]["status"], "confirmed",
-                "{signature} optimized={optimized}"
-            );
+            assert_confirmed_counterexample(&output, signature, optimized);
         }
     }
 }
 
-// Uniswap v4 `FullMath`, OpenZeppelin `Math` and solady `FixedPointMathLib` (MIT) compute the
-// 512-bit `mulDiv` with a Newton inverse that SMT cannot decide. The normalizer replaces it with
-// its exact quotient, and a false rounding claim must still reach a replayed counterexample. A
-// five-step inverse is wrong for large odd denominators, and without the high-word guard the
-// quotient wraps; neither may be rewritten into a false proof. Rounding up is monotone, bounds the
-// product from above, and exceeds the floor by at most one. Claims that it is at most the floor
-// of a larger product, at least the floor plus one, strictly above the product, or above it in
-// low words alone must still reach counterexamples. An optimizer may lower `iszero(sub(x, y))` to
-// `eq(x, y)`, so the high word's zero check can reach the solver as `mm - lo == lt(mm, lo)` or
-// `mm == lo + lt(mm, lo)`; both must prove like the high word compared with zero. An operand
-// written `(x << 128) >> 128`, `x & (2**128 - 1)` or, below `2**128`, `x` names one value, the
-// reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
-// Products by a power of two, built as shifts, order as products.
-#[forgetest_init]
-fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_full_precision_mul_div");
+/// Adds Uniswap v4 `FullMath` with its five-step and unguarded variants, OpenZeppelin `Math` and
+/// solady `FixedPointMathLib` (MIT), which compute the 512-bit `mulDiv` with a Newton inverse.
+fn add_full_precision_mul_div_sources(prj: &TestProject) {
     let full_math = r#"
 library FullMath {
     function mulDiv(uint256 a, uint256 b, uint256 denominator) internal pure returns (uint256 result) {
@@ -13193,9 +13660,68 @@ library FixedPointMathLib {
             }
         }
     }
+
+    function mulDiv(uint256 x, uint256 y, uint256 d) internal pure returns (uint256 z) {
+        assembly {
+            z := mul(x, y)
+            if iszero(mul(or(iszero(x), eq(div(z, x), y)), d)) {
+                mstore(0x00, 0xad251c27)
+                revert(0x1c, 0x04)
+            }
+            z := div(z, d)
+        }
+    }
+
+    function fullMulDivUnchecked(uint256 x, uint256 y, uint256 d) internal pure returns (uint256 z) {
+        assembly {
+            z := mul(x, y)
+            let mm := mulmod(x, y, not(0))
+            let p1 := sub(mm, add(z, lt(mm, z)))
+            let t := and(d, sub(0, d))
+            let r := mulmod(x, y, d)
+            d := div(d, t)
+            let inv := xor(2, mul(3, d))
+            inv := mul(inv, sub(2, mul(d, inv)))
+            inv := mul(inv, sub(2, mul(d, inv)))
+            inv := mul(inv, sub(2, mul(d, inv)))
+            inv := mul(inv, sub(2, mul(d, inv)))
+            inv := mul(inv, sub(2, mul(d, inv)))
+            z := mul(
+                or(mul(sub(p1, gt(r, z)), add(div(sub(0, t), t), 1)), div(sub(z, r), t)),
+                mul(sub(2, mul(d, inv)), inv)
+            )
+        }
+    }
 }
 "#,
     );
+}
+
+// Uniswap v4 `FullMath`, OpenZeppelin `Math` and solady `FixedPointMathLib` (MIT) compute the
+// 512-bit `mulDiv` with a Newton inverse that SMT cannot decide. The normalizer replaces it with
+// its exact quotient, and a false rounding claim must still reach a replayed counterexample. A
+// five-step inverse is wrong for large odd denominators, and without the high-word guard the
+// quotient wraps; neither may be rewritten into a false proof. Rounding up is monotone, bounds the
+// product from above, and exceeds the floor by at most one. Claims that it is at most the floor
+// of a larger product, at least the floor plus one, strictly above the product, or above it in
+// low words alone must still reach counterexamples. An optimizer may lower `iszero(sub(x, y))` to
+// `eq(x, y)`, so the high word's zero check can reach the solver as `mm - lo == lt(mm, lo)` or
+// `mm == lo + lt(mm, lo)`; both must prove like the high word compared with zero. An operand
+// written `(x << 128) >> 128`, `x & (2**128 - 1)` or, below `2**128`, `x` names one value, the
+// reversed pair `(x >> 128) << 128` does not, and `x << 8` still rebuilds from its bytes.
+// The guard of solady's `mulDiv` on a power-of-two denominator, and Solmate's, state that the
+// product fits; Solmate's says nothing of another product sharing one factor.
+// Products by a power of two, built as shifts, order as products, and so do guarded quotients by a
+// power of two, built as right shifts, but not right shifts of a product that wraps or by
+// different amounts.
+// Constant denominators, odd, even, a power of two or a factor, prove too, and without the guard
+// their quotient still wraps.
+// A quotient of a product that does not wrap, by its factors' ranges, solc's checked
+// multiplication or `x <= MAX / y`, is its floor and orders as a quotient; a guard on another
+// product sharing one factor says nothing.
+#[forgetest_init]
+fn symbolic_proves_full_precision_mul_div(prj: _, cmd: _) {
+    add_full_precision_mul_div_sources(&prj);
     prj.add_test(
         "FullPrecisionMulDiv.t.sol",
         r#"
@@ -13439,6 +13965,31 @@ contract FullPrecisionMulDivTest {
         }
     }
 
+    function proveSoladyMulDivPow2DenominatorFits(uint256 x, uint256 y) external pure {
+        FixedPointMathLib.mulDiv(x, y, 2 ** 96);
+        assert(high(x, y) < 2 ** 96);
+    }
+
+    function proveSoladyMulDivPow2DenominatorFitsAsZero(uint256 x, uint256 y) external pure {
+        uint256 q = FixedPointMathLib.mulDiv(x, y, 2 ** 96);
+        assert(high(x, y) < 2 ** 96 && q == 0);
+    }
+
+    function proveSolmateGuardedHighWordIsZero(uint256 x, uint256 y) external pure {
+        if (y != 0 && x > type(uint256).max / y) return;
+        assert(high(x, y) == 0);
+    }
+
+    function proveSolmateGuardedHighWordIsZeroOnlyAtZero(uint256 x, uint256 y) external pure {
+        if (y != 0 && x > type(uint256).max / y) return;
+        assert(high(x, y) == 0 && x == 0);
+    }
+
+    function proveSolmateGuardKeepsOtherHighWord(uint256 x, uint256 y, uint256 z) external pure {
+        if (y == 0 || x > type(uint256).max / y) return;
+        assert(high(x, z) == 0);
+    }
+
     function proveShiftedFactorQuotientMonotone(uint256 x1, uint256 x2, uint256 d) external pure {
         if (x1 > x2 || x2 > type(uint160).max || d == 0) return;
         assert((x1 << 96) / d <= (x2 << 96) / d);
@@ -13447,6 +13998,182 @@ contract FullPrecisionMulDivTest {
     function proveShiftedFactorQuotientAntitone(uint256 x1, uint256 x2, uint256 d) external pure {
         if (x1 > x2 || x2 > type(uint160).max || d == 0) return;
         assert((x1 << 96) / d >= (x2 << 96) / d);
+    }
+
+    function proveOzConstantIdentityFloor(uint256 x) external pure {
+        assertFloor(Math.mulDiv(x, 1e18, 1e18), x, 1e18, 1e18);
+    }
+
+    function proveSoladyUncheckedBpsFloor(uint256 x, uint256 y) external pure {
+        assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 10_000), x, y, 10_000);
+    }
+
+    function proveSoladyUncheckedOddFloor(uint256 x, uint256 y) external pure {
+        assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 3), x, y, 3);
+    }
+
+    function proveSoladyUncheckedOddMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(
+            FixedPointMathLib.fullMulDivUnchecked(x1, y, 3) <= FixedPointMathLib.fullMulDivUnchecked(x2, y, 3)
+        );
+    }
+
+    function proveSoladyUncheckedNarrowProductQuotient(uint128 x, uint128 y, uint256 d) external pure {
+        if (d == 0) return;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x, y, d) == uint256(x) * y / d);
+    }
+
+    function proveSoladyUncheckedNarrowProductAntitone(uint128 x1, uint128 x2, uint128 y, uint256 d)
+        external
+        pure
+    {
+        if (x1 > x2 || d == 0) return;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x1, y, d) >= FixedPointMathLib.fullMulDivUnchecked(x2, y, d));
+    }
+
+    function proveSoladyUncheckedCheckedProductQuotient(uint256 x, uint256 y, uint256 d) external pure {
+        if (d == 0) return;
+        uint256 p = x * y;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x, y, d) == p / d);
+    }
+
+    function proveSoladyUncheckedDivisionGuardedProductQuotient(uint256 x, uint256 y, uint256 d) external pure {
+        if (d == 0 || y == 0) return;
+        if (x > type(uint256).max / y) return;
+        uint256 p;
+        unchecked {
+            p = x * y;
+        }
+        assert(FixedPointMathLib.fullMulDivUnchecked(x, y, d) == p / d);
+    }
+
+    function proveOtherGuardedProductMonotone(
+        uint256 x1,
+        uint256 x2,
+        uint256 y,
+        uint256 z,
+        uint256 d
+    ) external pure {
+        if (x1 > x2 || d == 0) return;
+        if (y != 0 && x2 > type(uint256).max / y) return;
+        assert(FixedPointMathLib.fullMulDivUnchecked(x1, z, d) <= FixedPointMathLib.fullMulDivUnchecked(x2, z, d));
+    }
+
+    function proveSoladyUncheckedPow2Floor(uint256 x, uint256 y) external pure {
+        if (high(x, y) >= 2 ** 96) return;
+        assertFloor(FixedPointMathLib.fullMulDivUnchecked(x, y, 2 ** 96), x, y, 2 ** 96);
+    }
+
+    function proveSoladyUncheckedPow2Monotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2 || high(x2, y) >= 2 ** 96) return;
+        assert(
+            FixedPointMathLib.fullMulDivUnchecked(x1, y, 2 ** 96)
+                <= FixedPointMathLib.fullMulDivUnchecked(x2, y, 2 ** 96)
+        );
+    }
+
+    function proveSoladyUncheckedPow2UnguardedMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(
+            FixedPointMathLib.fullMulDivUnchecked(x1, y, 2 ** 96)
+                <= FixedPointMathLib.fullMulDivUnchecked(x2, y, 2 ** 96)
+        );
+    }
+
+    function proveOtherShiftedFactorHighWord(uint256 x, uint256 y) external pure {
+        uint256 hi;
+        assembly ("memory-safe") {
+            let mm := mulmod(x, shl(96, 1), not(0))
+            let lo := shl(96, y)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+        assert(hi == high(x, 2 ** 96));
+    }
+
+    function proveOtherShiftedPowerHighWord(uint256 x) external pure {
+        uint256 hi;
+        assembly ("memory-safe") {
+            let mm := mulmod(x, shl(96, 1), not(0))
+            let lo := shl(95, x)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+        assert(hi == high(x, 2 ** 96));
+    }
+
+    function proveUnevenWideShiftIsTheQuotient(uint256 x, uint256 y) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, y);
+        uint256 uneven;
+        uint256 quotient;
+        assembly ("memory-safe") {
+            uneven := or(shl(161, hi), shr(96, lo))
+            quotient := or(shl(160, hi), shr(96, lo))
+        }
+        assert(uneven == quotient);
+    }
+
+    function proveOtherProductWideShiftIsTheQuotient(uint256 x, uint256 y, uint256 z) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, y);
+        uint256 other;
+        uint256 quotient;
+        assembly ("memory-safe") {
+            other := or(shl(160, hi), shr(96, mul(x, z)))
+            quotient := or(shl(160, hi), shr(96, lo))
+        }
+        assert(other == quotient);
+    }
+
+    function proveFactorWideShiftByOtherInverseIsTheFactor(uint256 x) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, 1e18);
+        uint256 z;
+        assembly ("memory-safe") {
+            z := mul(or(shr(18, lo), shl(238, hi)), 3)
+        }
+        assert(z == x);
+    }
+
+    function proveFactorWideShiftByOtherTrailingZerosIsTheFactor(uint256 x) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, 28);
+        uint256 z;
+        assembly ("memory-safe") {
+            z := mul(
+                or(shr(3, lo), shl(253, hi)),
+                0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab
+            )
+        }
+        assert(z == x);
+    }
+
+    function proveSoladyUncheckedPow2Ceiling(uint256 x, uint256 y) external pure {
+        if (high(x, y) >= 2 ** 96) return;
+        assertCeiling(FixedPointMathLib.fullMulDivUnchecked(x, y, 2 ** 96), x, y, 2 ** 96);
+    }
+
+    function proveOzConstantIdentityAntitone(uint256 x1, uint256 x2) external pure {
+        if (x1 > x2) return;
+        assert(Math.mulDiv(x1, 1e18, 1e18) >= Math.mulDiv(x2, 1e18, 1e18));
+    }
+
+    function proveSoladyMulDivPow2DenominatorMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(FixedPointMathLib.mulDiv(x1, y, 2 ** 96) <= FixedPointMathLib.mulDiv(x2, y, 2 ** 96));
+    }
+
+    function proveSoladyMulDivPow2DenominatorAntitone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(FixedPointMathLib.mulDiv(x1, y, 2 ** 96) >= FixedPointMathLib.mulDiv(x2, y, 2 ** 96));
+    }
+
+    function proveWrappingProductShiftMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        unchecked {
+            assert((x1 * y) >> 96 <= (x2 * y) >> 96);
+        }
+    }
+
+    function proveSoladyMulDivUnevenPow2DenominatorMonotone(uint256 x1, uint256 x2, uint256 y) external pure {
+        if (x1 > x2) return;
+        assert(FixedPointMathLib.mulDiv(x1, y, 2 ** 95) <= FixedPointMathLib.mulDiv(x2, y, 2 ** 96));
     }
 
     function assertFloor(uint256 z, uint256 x, uint256 y, uint256 d) internal pure {
@@ -13524,7 +14251,18 @@ contract FullPrecisionMulDivTest {
             ("proveLoweredSubZeroCheck", "uint256,uint256"),
             ("proveLoweredAddZeroCheck", "uint256,uint256"),
             ("proveV4FloorUnderLoweredZeroCheck", "uint256,uint256,uint256"),
+            ("proveSoladyMulDivPow2DenominatorFits", "uint256,uint256"),
+            ("proveSolmateGuardedHighWordIsZero", "uint256,uint256"),
             ("proveShiftedFactorQuotientMonotone", "uint256,uint256,uint256"),
+            ("proveOzConstantIdentityFloor", "uint256"),
+            ("proveSoladyUncheckedBpsFloor", "uint256,uint256"),
+            ("proveSoladyUncheckedOddFloor", "uint256,uint256"),
+            ("proveSoladyUncheckedNarrowProductQuotient", "uint128,uint128,uint256"),
+            ("proveSoladyUncheckedCheckedProductQuotient", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedDivisionGuardedProductQuotient", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedPow2Floor", "uint256,uint256"),
+            ("proveSoladyUncheckedPow2Monotone", "uint256,uint256,uint256"),
+            ("proveSoladyMulDivPow2DenominatorMonotone", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
@@ -13556,7 +14294,261 @@ contract FullPrecisionMulDivTest {
             ("proveLoweredZeroCheckWithSwappedBorrow", "uint256,uint256"),
             ("proveNarrowedOperandIsTheOperand", "uint256"),
             ("proveReversedShiftPairIsTheLowMask", "uint256"),
+            ("proveSoladyMulDivPow2DenominatorFitsAsZero", "uint256,uint256"),
+            ("proveSolmateGuardedHighWordIsZeroOnlyAtZero", "uint256,uint256"),
+            ("proveSolmateGuardKeepsOtherHighWord", "uint256,uint256,uint256"),
             ("proveShiftedFactorQuotientAntitone", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedOddMonotone", "uint256,uint256,uint256"),
+            ("proveSoladyUncheckedNarrowProductAntitone", "uint128,uint128,uint128,uint256"),
+            ("proveOtherGuardedProductMonotone", "uint256,uint256,uint256,uint256,uint256"),
+            ("proveSoladyUncheckedPow2UnguardedMonotone", "uint256,uint256,uint256"),
+            ("proveOtherShiftedFactorHighWord", "uint256,uint256"),
+            ("proveOtherShiftedPowerHighWord", "uint256"),
+            ("proveUnevenWideShiftIsTheQuotient", "uint256,uint256"),
+            ("proveOtherProductWideShiftIsTheQuotient", "uint256,uint256,uint256"),
+            ("proveFactorWideShiftByOtherInverseIsTheFactor", "uint256"),
+            ("proveFactorWideShiftByOtherTrailingZerosIsTheFactor", "uint256"),
+            ("proveSoladyUncheckedPow2Ceiling", "uint256,uint256"),
+            ("proveOzConstantIdentityAntitone", "uint256,uint256"),
+            ("proveSoladyMulDivPow2DenominatorAntitone", "uint256,uint256,uint256"),
+            ("proveWrappingProductShiftMonotone", "uint256,uint256,uint256"),
+            ("proveSoladyMulDivUnevenPow2DenominatorMonotone", "uint256,uint256,uint256"),
+        ] {
+            let result = json_test_result(&output, &format!("{name}({args})"));
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{name}, optimized={optimized}"
+            );
+            assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{name}");
+        }
+    }
+}
+
+// A full-precision `mulDiv` whose high-word guard `mul_high(x, y) < d` holds does not wrap, so it
+// is zero exactly when the 512-bit product is below `d`. A share conversion that branches on a zero
+// quotient proves, as do a collateral release that values the shares and the claims that a wide
+// product has a nonzero quotient and that a zero quotient needs a small product. False zero claims,
+// and claims on a quotient that wraps without the guard, must still reach replayed
+// counterexamples.
+#[forgetest_init]
+fn symbolic_decides_full_precision_mul_div_zero_checks(prj: _, cmd: _) {
+    add_full_precision_mul_div_sources(&prj);
+    prj.add_test(
+        "FullPrecisionMulDivZeroCheck.t.sol",
+        r#"
+import {FullMath, UnguardedMath} from "../src/FullMath.sol";
+import {Math} from "../src/Math.sol";
+import {FixedPointMathLib} from "../src/FixedPointMathLib.sol";
+
+interface Vm {
+    function assume(bool condition) external pure;
+    function prank(address sender) external;
+    function setArbitraryStorage(address target) external;
+}
+
+contract Vault {
+    uint256 public totalAssets;
+    uint256 public totalSupply;
+
+    function convertToAssets(uint256 shares) public view returns (uint256) {
+        return Math.mulDiv(shares, totalAssets + 1, totalSupply + 1);
+    }
+}
+
+contract PriceOracle {
+    uint256 public price;
+}
+
+contract CollateralPool {
+    error BelowMinimum(uint256 minimum, uint256 value);
+
+    Vault public immutable vault;
+    PriceOracle public immutable oracle;
+    uint256 public minValue;
+    mapping(address => uint256) public locked;
+
+    constructor(Vault vault_, PriceOracle oracle_) {
+        vault = vault_;
+        oracle = oracle_;
+    }
+
+    function valueOf(uint256 shares) public view returns (uint256) {
+        return vault.convertToAssets(shares) * oracle.price() / 1e18;
+    }
+
+    function release(uint256 shares) external {
+        uint256 remaining = locked[msg.sender] - shares;
+        uint256 value = valueOf(remaining);
+        if (remaining != 0 && value < minValue) revert BelowMinimum(minValue, value);
+        locked[msg.sender] = remaining;
+    }
+}
+
+contract CollateralPoolTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    Vault vault;
+    PriceOracle oracle;
+    CollateralPool pool;
+
+    function setUp() public {
+        vault = new Vault();
+        oracle = new PriceOracle();
+        pool = new CollateralPool(vault, oracle);
+        vm.setArbitraryStorage(address(vault));
+        vm.setArbitraryStorage(address(oracle));
+        vm.setArbitraryStorage(address(pool));
+    }
+
+    function proveReleaseAboveMinimum(address owner, uint256 shares) external {
+        uint256 lockedShares = pool.locked(owner);
+        vm.assume(shares < lockedShares);
+        uint256 assets = vault.convertToAssets(lockedShares - shares);
+        uint256 price = oracle.price();
+        vm.assume(price != 0);
+        (bool fits, uint256 product) = tryMul(assets, price);
+        vm.assume(fits && product / 1e18 >= pool.minValue());
+
+        vm.prank(owner);
+        pool.release(shares);
+        assert(pool.locked(owner) == lockedShares - shares);
+    }
+
+    function tryMul(uint256 a, uint256 b) internal pure returns (bool, uint256) {
+        unchecked {
+            if (a == 0) return (true, 0);
+            uint256 c = a * b;
+            if (c / a != b) return (false, 0);
+            return (true, c);
+        }
+    }
+}
+
+contract FullPrecisionMulDivZeroCheckTest {
+    function proveV4ZeroBranch(uint256 shares, uint256 assets, uint256 supply) external pure {
+        uint256 quotient = FullMath.mulDiv(shares, assets + 1, supply + 1);
+        uint256 marker;
+        if (quotient == 0) marker = 1;
+        assert(marker <= 1);
+    }
+
+    function proveOzZeroBranch(uint256 shares, uint256 assets, uint256 supply) external pure {
+        uint256 quotient = Math.mulDiv(shares, assets + 1, supply + 1);
+        uint256 marker;
+        if (quotient == 0) marker = 1;
+        assert(marker <= 1);
+    }
+
+    function proveConstantDenominatorZeroBranch(uint256 x, uint256 y) external pure {
+        uint256 quotient = FullMath.mulDiv(x, y, 1e18);
+        uint256 marker;
+        if (quotient == 0) marker = 1;
+        assert(marker <= 1);
+    }
+
+    function proveV4WideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(FullMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveOzWideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(Math.mulDiv(x, y, d) != 0);
+    }
+
+    function proveSoladyWideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(FixedPointMathLib.fullMulDiv(x, y, d) != 0);
+    }
+
+    function proveZeroQuotientMeansSmallProduct(uint256 x, uint256 y, uint256 d) external pure {
+        if (FullMath.mulDiv(x, y, d) == 0) {
+            (uint256 hi, uint256 lo) = mul512(x, y);
+            assert(hi == 0 && lo < d);
+        }
+    }
+
+    function proveQuotientNeverZero(uint256 x, uint256 y, uint256 d) external pure {
+        assert(FullMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveZeroQuotientMeansZeroFactor(uint256 x, uint256 y, uint256 d) external pure {
+        if (FullMath.mulDiv(x, y, d) == 0) assert(x == 0 || y == 0);
+    }
+
+    function proveWideProductIsAtLeastTwo(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(FullMath.mulDiv(x, y, d) >= 2);
+    }
+
+    function proveSmallProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        (uint256 hi, uint256 lo) = mul512(x, y);
+        if (hi == 0 && lo < d) assert(FullMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveUnguardedWideProductIsNonzero(uint256 x, uint256 y, uint256 d) external pure {
+        if (high(x, y) != 0) assert(UnguardedMath.mulDiv(x, y, d) != 0);
+    }
+
+    function proveUnguardedZeroQuotientMeansSmallProduct(uint256 x, uint256 y, uint256 d)
+        external
+        pure
+    {
+        if (UnguardedMath.mulDiv(x, y, d) == 0) {
+            (uint256 hi, uint256 lo) = mul512(x, y);
+            assert(hi == 0 && lo < d);
+        }
+    }
+
+    function high(uint256 a, uint256 b) internal pure returns (uint256 hi) {
+        (hi,) = mul512(a, b);
+    }
+
+    function mul512(uint256 a, uint256 b) internal pure returns (uint256 hi, uint256 lo) {
+        assembly ("memory-safe") {
+            let mm := mulmod(a, b, not(0))
+            lo := mul(a, b)
+            hi := sub(sub(mm, lo), lt(mm, lo))
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--symbolic-timeout", "20"])
+            .args(["--match-path", "test/FullPrecisionMulDivZeroCheck.t.sol"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for (name, args) in [
+            ("proveReleaseAboveMinimum", "address,uint256"),
+            ("proveV4WideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveOzWideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveSoladyWideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveZeroQuotientMeansSmallProduct", "uint256,uint256,uint256"),
+        ] {
+            let result = json_test_result(&output, &format!("{name}({args})"));
+            assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
+        }
+        for (name, args) in [
+            ("proveV4ZeroBranch", "uint256,uint256,uint256"),
+            ("proveOzZeroBranch", "uint256,uint256,uint256"),
+            ("proveConstantDenominatorZeroBranch", "uint256,uint256"),
+        ] {
+            let result = json_test_result(&output, &format!("{name}({args})"));
+            assert_eq!(result["symbolic"]["status"], "pass", "{name}, optimized={optimized}");
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{name}, optimized={optimized}"
+            );
+        }
+        for (name, args) in [
+            ("proveQuotientNeverZero", "uint256,uint256,uint256"),
+            ("proveZeroQuotientMeansZeroFactor", "uint256,uint256,uint256"),
+            ("proveWideProductIsAtLeastTwo", "uint256,uint256,uint256"),
+            ("proveSmallProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveUnguardedWideProductIsNonzero", "uint256,uint256,uint256"),
+            ("proveUnguardedZeroQuotientMeansSmallProduct", "uint256,uint256,uint256"),
         ] {
             let result = json_test_result(&output, &format!("{name}({args})"));
             assert_eq!(
@@ -13569,11 +14561,12 @@ contract FullPrecisionMulDivTest {
 }
 
 // Solmate's `mulDivUp` adds `r != 0` to the floor quotient, so the engine compares
-// `ite(r != 0, q + 1, q)` against `q`.
+// `ite(r != 0, q + 1, q)` against `q`. Solady's `divWadUp(x, y)` rounds `x * WAD / y` up the same
+// way, so it is at least `x` for `y <= WAD`, as for shares rounded up from assets, once `x` is at
+// most both selected values, without the solver. A `y` above `WAD` fails, and so do a selection
+// whose lower branch is below `x` and one whose upper branch wraps to zero.
 #[forgetest_init]
 fn symbolic_proves_rounded_up_quotient_bounds(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_rounded_up_quotient_bounds");
-
     prj.add_test(
         "SymbolicRoundedUp.t.sol",
         r#"
@@ -13602,6 +14595,45 @@ contract SymbolicRoundedUpTest {
         if (d == 0) return;
         assert(mulDivUp(x, y, d) > mulDivDown(x, y, d));
     }
+
+    function divWadUp(uint256 x, uint256 y) internal pure returns (uint256 z) {
+        assembly {
+            if iszero(mul(y, lt(x, add(1, div(not(0), 1000000000000000000))))) { revert(0, 0) }
+            z := add(
+                iszero(iszero(mod(mul(x, 1000000000000000000), y))),
+                div(mul(x, 1000000000000000000), y)
+            )
+        }
+    }
+
+    function checkDivWadUp(uint256 x, uint256 y) public pure {
+        require(y <= 1e18);
+        assert(divWadUp(x, y) >= x);
+    }
+
+    function checkAboveWad(uint256 x, uint256 y) public pure {
+        require(y <= 1e18 + 1);
+        assert(divWadUp(x, y) >= x);
+    }
+
+    function checkLowerBranchBelow(uint128 x, uint128 y, bool flag) public pure {
+        require(x != 0 && y != 0 && y <= 1e18);
+        uint256 z;
+        assembly {
+            z := add(iszero(iszero(flag)), sub(div(mul(x, 1000000000000000000), y), 1))
+        }
+        assert(z >= x);
+    }
+
+    function checkUpperBranchWraps(uint256 x, uint256 y, bool flag) public pure {
+        require(y != 0 && y < type(uint256).max);
+        uint256 q = x / y;
+        uint256 z;
+        assembly {
+            z := add(iszero(iszero(flag)), q)
+        }
+        assert(z >= x / (y + 1));
+    }
 }
 "#,
     );
@@ -13618,16 +14650,102 @@ contract SymbolicRoundedUpTest {
         let result = json_test_result(&output, "checkRoundsUp(uint128,uint128,uint128)");
         assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}");
 
-        let result = json_test_result(&output, "checkAlwaysRoundsUp(uint128,uint128,uint128)");
-        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "optimized={optimized}");
-        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "optimized={optimized}");
+        let result = json_test_result(&output, "checkDivWadUp(uint256,uint256)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+
+        for signature in [
+            "checkAlwaysRoundsUp(uint128,uint128,uint128)",
+            "checkAboveWad(uint256,uint256)",
+            "checkLowerBranchBelow(uint128,uint128,bool)",
+            "checkUpperBranchWraps(uint256,uint256,bool)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// A positive multiplier does not shrink an amount: `x <= x * y` for `y >= 1` once the factor
+// ranges rule out wrapping, as for Ampleforth's gons, Uniswap V2's `kLast` over `uint112` reserves,
+// and Compound III's principal times its index. A Q96 shift is the product with `2**96`. A
+// possibly zero multiplier and a full-width product or shift that wraps all fail.
+#[forgetest_init]
+fn symbolic_proves_product_at_least_factor(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicProductLowerBound.t.sol",
+        r#"
+contract SymbolicProductLowerBound {
+    function checkGons(uint128 value, uint128 gonsPerFragment) public pure {
+        require(gonsPerFragment > 0);
+        uint256 gonValue = uint256(value) * gonsPerFragment;
+        assert(gonValue >= value);
+    }
+
+    function checkKAboveReserve(uint112 reserve0, uint112 reserve1) public pure {
+        require(reserve1 > 0);
+        uint256 k = uint256(reserve0) * reserve1;
+        assert(k >= reserve0);
+    }
+
+    function checkPrincipalTimesIndex(uint104 principal, uint64 index) public pure {
+        require(index >= 1);
+        assert(uint256(principal) * index >= principal);
+    }
+
+    function checkQ96Shift(uint160 value) public pure {
+        assert(uint256(value) << 96 >= value);
+    }
+
+    function checkWrappingShift(uint256 value) public pure {
+        assert(value << 96 >= value);
+    }
+
+    function checkZeroMultiplier(uint112 reserve0, uint112 reserve1) public pure {
+        uint256 k = uint256(reserve0) * reserve1;
+        assert(k >= reserve0);
+    }
+
+    function checkWrappingProduct(uint256 value, uint256 multiplier) public pure {
+        require(multiplier > 0);
+        unchecked {
+            assert(value * multiplier >= value);
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicProductLowerBound"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkGons(uint128,uint128)",
+            "checkKAboveReserve(uint112,uint112)",
+            "checkPrincipalTimesIndex(uint104,uint64)",
+            "checkQ96Shift(uint160)",
+        ] {
+            assert_pass_without_smt(&output, signature, optimized);
+        }
+        for signature in [
+            "checkZeroMultiplier(uint112,uint112)",
+            "checkWrappingProduct(uint256,uint256)",
+            "checkWrappingShift(uint256)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
     }
 }
 
 #[forgetest_init]
 fn symbolic_proves_checked_mul_of_symbolic_quotient(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_checked_mul_of_symbolic_quotient");
-
     prj.add_test(
         "SymbolicQuotientMul.t.sol",
         r#"
@@ -13711,9 +14829,210 @@ contract SymbolicQuotientMulTest {
 }
 
 #[forgetest_init]
-fn symbolic_proves_bounded_complement_comparisons(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_proves_bounded_complement_comparisons");
+fn symbolic_proves_checked_mul_monotone(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCheckedMulMonotone.t.sol",
+        r#"
+import "forge-std/Test.sol";
 
+contract SymbolicCheckedMulMonotoneTest is Test {
+    function mul(uint256 a, uint256 b) external pure returns (uint256) {
+        return a * b;
+    }
+
+    function fits(uint256 a, uint256 b) internal view returns (bool ok) {
+        (ok,) = address(this).staticcall(abi.encodeCall(this.mul, (a, b)));
+    }
+
+    // Both checked products succeeded, so they are the integer products.
+    function checkCheckedProducts(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 a = x * p;
+        uint256 b = y * p;
+        assert(a <= b);
+    }
+
+    // `x * p <= y * p` over the integers, and the larger product fits.
+    function checkLargerChecked(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        uint256 a;
+        unchecked {
+            a = x * p;
+        }
+        assert(a <= b);
+    }
+
+    // Solmate's guard on the larger product.
+    function checkLargerGuarded(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        require(p == 0 || y <= type(uint256).max / p);
+        uint256 a;
+        uint256 b;
+        unchecked {
+            a = x * p;
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    function checkCheckedFactors(uint256 x, uint256 y, uint256 p, uint256 q) public pure {
+        vm.assume(x <= y && p <= q);
+        uint256 a = x * p;
+        uint256 b = y * q;
+        assert(a <= b);
+    }
+
+    function checkScaledValue(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        assert(x * p / 1e18 <= y * p / 1e18);
+    }
+
+    // The smaller product cannot overflow once the larger one fits.
+    function checkSmallerFits(uint256 x, uint256 y, uint256 p, uint256 q) public view {
+        vm.assume(x <= y && p <= q);
+        vm.assume(fits(q, y));
+        assert(fits(x, p));
+    }
+
+    // With a positive `p` the overflow check drops its zero test.
+    function checkSmallerFitsPositive(uint256 x, uint256 y, uint256 p) public view {
+        vm.assume(x <= y && p > 0);
+        vm.assume(fits(y, p));
+        assert(fits(x, p));
+    }
+
+    function checkSmallerChecked(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 a = x * p;
+        uint256 b;
+        unchecked {
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    // The third alternative lets the guard hold while `y * p` wraps.
+    function checkGuardWithThirdAlternative(uint256 x, uint256 y, uint256 p, uint256 z)
+        public
+        pure
+    {
+        vm.assume(x <= y);
+        require(p == 0 || y <= type(uint256).max / p || z == 1);
+        uint256 a;
+        uint256 b;
+        unchecked {
+            a = x * p;
+            b = y * p;
+        }
+        assert(a <= b);
+    }
+
+    function checkLargerFits(uint256 x, uint256 y, uint256 p) public view {
+        vm.assume(x <= y);
+        vm.assume(fits(x, p));
+        assert(fits(y, p));
+    }
+
+    // Only one factor of the fitting product is the larger one.
+    function checkCrossedFactorFits(uint256 x, uint256 y, uint256 p, uint256 q) public view {
+        vm.assume(x <= y && q <= p);
+        vm.assume(fits(y, q));
+        assert(fits(x, p));
+    }
+
+    // EVM division by zero yields zero, so the quotient differs from a nonzero `x`.
+    function checkUncheckedQuotient(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        b;
+        uint256 q;
+        assembly {
+            q := div(mul(x, p), p)
+        }
+        assert(q == x);
+    }
+
+    // The zero check tests `x`, but the quotient divides by `p`.
+    function checkMismatchedZeroCheck(uint256 x, uint256 y, uint256 p) public pure {
+        vm.assume(x <= y);
+        uint256 b = y * p;
+        b;
+        bool ok;
+        assembly {
+            ok := or(iszero(x), eq(div(mul(x, p), p), x))
+        }
+        assert(ok);
+    }
+
+    // Only the exact quotient check forces a wrap when denied; `y * p` may still fit here.
+    function checkDeniedDivisionGuard(uint256 y, uint256 p, uint256 n) public pure {
+        vm.assume(p != 0);
+        vm.assume(!(y <= n / p));
+        uint256 c = y * p;
+        c;
+        assert(false);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicCheckedMulMonotone",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+
+        for test in [
+            "checkCheckedProducts(uint256,uint256,uint256)",
+            "checkLargerChecked(uint256,uint256,uint256)",
+            "checkLargerGuarded(uint256,uint256,uint256)",
+            "checkCheckedFactors(uint256,uint256,uint256,uint256)",
+            "checkScaledValue(uint256,uint256,uint256)",
+            "checkSmallerFits(uint256,uint256,uint256,uint256)",
+            "checkSmallerFitsPositive(uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, test);
+            assert_eq!(result["symbolic"]["status"], "pass", "{test} optimized={optimized}");
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{test} optimized={optimized}"
+            );
+        }
+
+        for test in [
+            "checkSmallerChecked(uint256,uint256,uint256)",
+            "checkGuardWithThirdAlternative(uint256,uint256,uint256,uint256)",
+            "checkLargerFits(uint256,uint256,uint256)",
+            "checkCrossedFactorFits(uint256,uint256,uint256,uint256)",
+            "checkUncheckedQuotient(uint256,uint256,uint256)",
+            "checkMismatchedZeroCheck(uint256,uint256,uint256)",
+            "checkDeniedDivisionGuard(uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, test);
+            assert_eq!(
+                result["symbolic"]["status"], "fail_counterexample",
+                "{test} optimized={optimized}"
+            );
+            assert_eq!(
+                result["symbolic"]["replay"]["status"], "confirmed",
+                "{test} optimized={optimized}"
+            );
+        }
+    }
+}
+
+#[forgetest_init]
+fn symbolic_proves_bounded_complement_comparisons(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicBoundedComplement.t.sol",
         r#"
@@ -13953,8 +15272,6 @@ contract SymbolicBoundedComplementTest {
 
 #[forgetest_init]
 fn symbolic_shares_negated_complement_comparisons(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_shares_negated_complement_comparisons");
-
     prj.add_test(
         "SymbolicNegatedComplement.t.sol",
         r#"
@@ -14024,8 +15341,6 @@ contract SymbolicNegatedComplementTest {
 // rules out for every candidate.
 #[forgetest_init]
 fn symbolic_fallback_backjumps_past_unrelated_vars(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_fallback_backjumps_past_unrelated_vars");
-
     prj.add_test(
         "SymbolicFallbackBackjump.t.sol",
         r#"
@@ -14051,11 +15366,98 @@ contract SymbolicFallbackBackjump {
     assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
 }
 
+// Once both subtrahends are at most the minuend, `a - b >= c` and `a - c < b` contradict each
+// other, so the proof needs no solver, while the strict mirror still fails at `a - b == c`. The
+// mirror must keep the difference on the side it was on, and needs both subtrahends bounded.
+#[forgetest_init]
+fn symbolic_orders_guarded_difference_comparisons(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicGuardedDifference.t.sol",
+        r#"
+contract SymbolicGuardedDifference {
+    function checkMirroredDifference(uint256 a, uint256 b, uint256 c) public pure {
+        uint256 left = a - b;
+        uint256 right = a - c;
+        if (left >= c) assert(right >= b);
+    }
+
+    function checkStrictMirroredDifference(uint256 a, uint256 b, uint256 c) public pure {
+        uint256 left = a - b;
+        uint256 right = a - c;
+        if (left >= c) assert(right > b);
+    }
+
+    // Only `b <= a` holds, so `a - c` may wrap and `a - b < c` does not give `a - c < b`.
+    function checkUnguardedOtherDifference(uint256 a, uint256 b, uint256 c) public pure {
+        require(b <= a);
+        unchecked {
+            if (a - b < c) assert(a - c < b);
+        }
+    }
+
+    // The same with `b` and `c` swapped, so the case does not depend on their operand order.
+    function checkUnguardedOtherDifferenceSwapped(uint256 a, uint256 b, uint256 c) public pure {
+        require(c <= a);
+        unchecked {
+            if (a - c < b) assert(a - b < c);
+        }
+    }
+
+    // `c < a - b` states `b + c < a`, which is `b < a - c`, not `a - c < b`.
+    function checkDifferenceOnRight(uint256 a, uint256 b, uint256 c) public pure {
+        if (a - b > c) assert(a - c < b);
+    }
+
+    // The same with `b` and `c` swapped.
+    function checkDifferenceOnRightSwapped(uint256 a, uint256 b, uint256 c) public pure {
+        if (a - c > b) assert(a - b < c);
+    }
+
+    // `c < a - b` mirrors to `b < a - c`.
+    function checkMirroredDifferenceOnRight(uint256 a, uint256 b, uint256 c) public pure {
+        if (a - b > c) assert(a - c > b);
+    }
+}
+"#,
+    );
+
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicGuardedDifference"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+
+        for signature in [
+            "checkMirroredDifference(uint256,uint256,uint256)",
+            "checkMirroredDifferenceOnRight(uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(result["symbolic"]["status"], "pass", "{signature} optimized={optimized}");
+            assert_eq!(
+                result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+                "{signature} optimized={optimized}"
+            );
+        }
+
+        for signature in [
+            "checkStrictMirroredDifference(uint256,uint256,uint256)",
+            "checkUnguardedOtherDifference(uint256,uint256,uint256)",
+            "checkUnguardedOtherDifferenceSwapped(uint256,uint256,uint256)",
+            "checkDifferenceOnRight(uint256,uint256,uint256)",
+            "checkDifferenceOnRightSwapped(uint256,uint256,uint256)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
 // Wrapping addition and subtraction cancel, so these identities need no solver.
 #[forgetest_init]
 fn symbolic_cancels_wrapping_add_and_sub(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_cancels_wrapping_add_and_sub");
-
     prj.add_test(
         "SymbolicAddSubCancel.t.sol",
         r#"
@@ -14109,8 +15511,6 @@ contract SymbolicAddSubCancel {
 // words separately finds the overflow without the solver.
 #[forgetest_init]
 fn symbolic_decides_independent_constraint_groups_separately(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_decides_independent_constraint_groups_separately");
-
     prj.add_test(
         "SymbolicIndependentGroups.t.sol",
         r#"
@@ -14160,10 +15560,105 @@ contract SymbolicIndependentGroups is Test {
     assert_eq!(result["symbolic"]["solver"]["stats"]["smt_queries"], 0);
 }
 
+// Each config word packs a pinned address beside a field the quote reads. A local witness for a
+// checked product's branch must keep the pinned address while it varies the rest of the word, or
+// the branch goes to a solver that times out on 256-bit products. A zero
+// amount quotes `0 / 10 ** decimals * factorBps / 10_000`, which must fold to zero without a
+// query: the power of ten is never zero and `0 / x` is zero.
+#[forgetest_init]
+fn symbolic_finds_witnesses_beside_pinned_packed_fields(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPinnedPackedFields.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PackedQuoter {
+    struct Asset {
+        address token;
+        uint8 decimals;
+    }
+
+    struct Terms {
+        address feed;
+        bool active;
+    }
+
+    Asset public asset;
+    Terms public terms;
+    uint256 public price;
+    uint256 public factorBps;
+    bool public stale;
+
+    function quote(uint256 amount) external view returns (uint256 value, bool isStale) {
+        require(terms.active, "inactive");
+        uint256 decimals = asset.decimals;
+        require(decimals <= 77, "decimals");
+        uint256 unit;
+        unchecked {
+            unit = 10 ** decimals;
+        }
+        value = amount * price / unit;
+        value = value * factorBps / 10_000;
+        isStale = stale;
+    }
+}
+
+contract SymbolicPinnedPackedFields is Test {
+    PackedQuoter internal quoter;
+
+    function setUp() public {
+        quoter = new PackedQuoter();
+        vm.setArbitraryStorage(address(quoter));
+    }
+
+    function _quote(uint256 amount) internal view returns (uint256 value, bool isStale) {
+        (address token,) = quoter.asset();
+        (address feed,) = quoter.terms();
+        vm.assume(token == address(0x1111) && feed == address(0x2222));
+        (bool ok, bytes memory data) =
+            address(quoter).staticcall(abi.encodeCall(quoter.quote, (amount)));
+        vm.assume(ok);
+        (value, isStale) = abi.decode(data, (uint256, bool));
+    }
+
+    function checkReportsStaleness(uint256 amount) external view {
+        (, bool isStale) = _quote(amount);
+        assert(isStale == quoter.stale());
+    }
+
+    function checkNeverStale(uint256 amount) external view {
+        (, bool isStale) = _quote(amount);
+        assert(!isStale);
+    }
+
+    function checkZeroAmountQuotesZero() external view {
+        (uint256 value,) = _quote(0);
+        assert(value == 0);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicPinnedPackedFields"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let staleness = json_test_result(&output, "checkReportsStaleness(uint256)");
+    assert_eq!(staleness["symbolic"]["status"], "pass");
+
+    let never_stale = json_test_result(&output, "checkNeverStale(uint256)");
+    assert_eq!(never_stale["symbolic"]["status"], "fail_counterexample");
+    assert_eq!(never_stale["symbolic"]["replay"]["status"], "confirmed");
+
+    let zero = json_test_result(&output, "checkZeroAmountQuotesZero()");
+    assert_eq!(zero["symbolic"]["status"], "pass");
+    assert_eq!(zero["symbolic"]["solver"]["stats"]["smt_queries"], 0);
+}
+
 #[forgetest_init]
 fn symbolic_preserves_whole_query_witnesses(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_preserves_whole_query_witnesses");
-
     prj.add_test(
         "WholeQueryWitnesses.t.sol",
         r#"
@@ -14195,4 +15690,1253 @@ contract WholeQueryWitnesses {
     let hash = json_test_result(&output, "checkHash(uint256,uint256)");
     assert_eq!(hash["symbolic"]["status"], "fail_counterexample");
     assert_eq!(hash["symbolic"]["replay"]["status"], "confirmed");
+}
+
+// An asserted `start < end` bounds the span `end - start` of two full-width words to at least one,
+// so dividing by it neither reverts nor rounds the wrong way. Uniswap's TreasuryVester first claim
+// stays within the vesting amount, a cumulative-price TWAP stays above its floor, and a per-second
+// rate stays under its cap. A non-strict order, an order on another minuend or subtrahend, and one
+// span of slack in the floor all fail.
+#[forgetest_init]
+fn symbolic_proves_ordered_word_span(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicOrderedSpan.t.sol",
+        r#"
+contract SymbolicOrderedSpan {
+    function checkVestedBelowTotal(uint256 total, uint256 start, uint256 end, uint256 t)
+        public
+        pure
+    {
+        require(start < end && start <= t && t < end);
+        uint256 vested = total * (t - start) / (end - start);
+        assert(vested <= total);
+    }
+
+    function checkTwapFloor(uint256 t1, uint256 t2, uint256 c1, uint256 c2, uint256 m)
+        public
+        pure
+    {
+        require(t2 > t1 && c2 >= c1);
+        require(m * (t2 - t1) <= c2 - c1);
+        assert((c2 - c1) / (t2 - t1) >= m);
+    }
+
+    function checkRateCap(uint256 amount, uint256 cap, uint256 start, uint256 end) public pure {
+        require(start < end);
+        require(amount <= cap * (end - start));
+        assert(amount / (end - start) <= cap);
+    }
+
+    function checkNonStrictSpan(uint256 start, uint256 end) public pure {
+        require(start <= end);
+        assert(end - start >= 1);
+    }
+
+    function checkOtherMinuend(uint256 start, uint256 end, uint256 other) public pure {
+        require(start < end);
+        assert(other - start >= 1);
+    }
+
+    function checkOtherSubtrahend(uint256 start, uint256 end, uint256 other) public pure {
+        require(start < end);
+        assert(end - other >= 1);
+    }
+
+    function checkTwapFloorSlack(uint256 t1, uint256 t2, uint256 c1, uint256 c2, uint256 m)
+        public
+        pure
+    {
+        require(t2 > t1 && c2 >= c1);
+        require(m * (t2 - t1) <= c2 - c1 + (t2 - t1));
+        assert((c2 - c1) / (t2 - t1) >= m);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicOrderedSpan"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkVestedBelowTotal(uint256,uint256,uint256,uint256)",
+            "checkTwapFloor(uint256,uint256,uint256,uint256,uint256)",
+            "checkRateCap(uint256,uint256,uint256,uint256)",
+        ] {
+            assert_pass_without_smt(&output, signature, optimized);
+        }
+        for signature in [
+            "checkNonStrictSpan(uint256,uint256)",
+            "checkOtherMinuend(uint256,uint256,uint256)",
+            "checkOtherSubtrahend(uint256,uint256,uint256)",
+            "checkTwapFloorSlack(uint256,uint256,uint256,uint256,uint256)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// Uniswap's `TreasuryVester` pays later claims as `amount * (t - last) / (end - begin)` with
+// `begin <= last <= t < end`. The elapsed time since the last claim fits in the vesting span, so
+// the claim is at most `amount` without the solver. Dropping `begin <= last` or `t < end` yields a
+// counterexample.
+#[forgetest_init]
+fn symbolic_proves_later_vesting_claim(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLaterVestingClaim.t.sol",
+        r#"
+contract SymbolicLaterVestingClaim {
+    function checkLaterClaim(uint128 amount, uint64 begin, uint64 end, uint64 last, uint64 t)
+        public
+        pure
+    {
+        require(begin < end && begin <= last && last <= t && t < end);
+        assert(uint256(amount) * (t - last) / (end - begin) <= amount);
+    }
+
+    function checkClaimBeforeBegin(uint128 amount, uint64 begin, uint64 end, uint64 last, uint64 t)
+        public
+        pure
+    {
+        require(begin < end && last <= t && t < end);
+        assert(uint256(amount) * (t - last) / (end - begin) <= amount);
+    }
+
+    function checkClaimAfterEnd(uint128 amount, uint64 begin, uint64 end, uint64 last, uint64 t)
+        public
+        pure
+    {
+        require(begin < end && begin <= last && last <= t);
+        assert(uint256(amount) * (t - last) / (end - begin) <= amount);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicLaterVestingClaim"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result =
+            json_test_result(&output, "checkLaterClaim(uint128,uint64,uint64,uint64,uint64)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        for signature in [
+            "checkClaimBeforeBegin(uint128,uint64,uint64,uint64,uint64)",
+            "checkClaimAfterEnd(uint128,uint64,uint64,uint64,uint64)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// Synthetix's `StakingRewards.notifyRewardAmount` carries `(periodFinish - now) * rewardRate` into
+// the next period. A period that ends at most `duration` after now leaves at most
+// `duration * rewardRate`, without timing out. A period one second longer, a period measured from
+// another start, a bound on another finish, and a wrapped remaining time all fail, with or without
+// the rate. An EIP-1559 base fee with elasticity 2 grows by
+// `baseFee * (gasUsed - target) / target / 8` before the 1 wei minimum `max(delta, 1)` applies, and
+// that raw delta is at most `baseFee / 8` once `gasUsed <= 2 * target`: the excess is at most the
+// target, and shifting both sides right by three keeps their order, also without the solver. Gas
+// above twice the target fails, and so do an excess over another floor, a doubled other value, a
+// quadrupled target, and quotients shifted by different amounts.
+#[forgetest_init]
+fn symbolic_proves_reward_period_leftover(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRewardPeriodLeftover.t.sol",
+        r#"
+contract SymbolicRewardPeriodLeftover {
+    function checkLeftover(uint64 periodFinish, uint64 time, uint128 rate, uint64 duration)
+        public
+        pure
+    {
+        require(time < periodFinish && uint256(periodFinish) <= uint256(time) + duration);
+        assert((uint256(periodFinish) - time) * rate <= uint256(duration) * rate);
+    }
+
+    function checkLongerPeriod(uint64 periodFinish, uint64 time, uint128 rate, uint64 duration)
+        public
+        pure
+    {
+        require(
+            time < periodFinish
+                && uint256(periodFinish) <= uint256(time) + (uint256(duration) + 1)
+        );
+        assert((uint256(periodFinish) - time) * rate <= uint256(duration) * rate);
+    }
+
+    function checkOtherStart(
+        uint64 periodFinish,
+        uint64 time,
+        uint64 start,
+        uint128 rate,
+        uint64 duration
+    ) public pure {
+        require(time < periodFinish && uint256(periodFinish) <= uint256(start) + duration);
+        assert((uint256(periodFinish) - time) * rate <= uint256(duration) * rate);
+    }
+
+    function checkOtherFinish(
+        uint64 periodFinish,
+        uint64 time,
+        uint64 other,
+        uint128 rate,
+        uint64 duration
+    ) public pure {
+        require(time < periodFinish && uint256(other) <= uint256(time) + duration);
+        assert((uint256(periodFinish) - time) * rate <= uint256(duration) * rate);
+    }
+
+    function checkWrappedTime(uint64 periodFinish, uint64 time, uint64 duration) public pure {
+        require(uint256(periodFinish) <= uint256(time) + duration);
+        uint256 remaining;
+        unchecked {
+            remaining = uint256(periodFinish) - time;
+        }
+        assert(remaining <= duration);
+    }
+
+    function checkWrappedRemaining(uint64 periodFinish, uint64 time, uint128 rate, uint64 duration)
+        public
+        pure
+    {
+        require(uint256(periodFinish) <= uint256(time) + duration);
+        uint256 remaining;
+        unchecked {
+            remaining = uint256(periodFinish) - time;
+        }
+        assert(remaining * rate <= uint256(duration) * rate);
+    }
+
+    function checkBaseFeeStep(uint128 baseFee, uint64 gasUsed, uint64 target) public pure {
+        require(target != 0 && gasUsed > target && gasUsed <= 2 * uint256(target));
+        uint256 delta = uint256(baseFee) * (gasUsed - target) / target / 8;
+        assert(baseFee + delta <= uint256(baseFee) + baseFee / 8);
+    }
+
+    function checkAboveElasticity(uint128 baseFee, uint64 gasUsed, uint64 target) public pure {
+        require(target != 0 && gasUsed > target && gasUsed <= 2 * uint256(target) + 1);
+        uint256 delta = uint256(baseFee) * (gasUsed - target) / target / 8;
+        assert(baseFee + delta <= uint256(baseFee) + baseFee / 8);
+    }
+
+    function checkOtherFloor(uint64 gasUsed, uint64 target, uint64 floor) public pure {
+        require(gasUsed <= 2 * uint256(target) && floor <= gasUsed);
+        assert(gasUsed - floor <= target);
+    }
+
+    function checkOtherDoubled(uint64 gasUsed, uint64 target, uint64 other) public pure {
+        require(gasUsed <= 2 * uint256(other) && target <= gasUsed);
+        assert(gasUsed - target <= target);
+    }
+
+    function checkQuadrupledTarget(uint64 gasUsed, uint64 target) public pure {
+        require(gasUsed <= 4 * uint256(target) && target <= gasUsed);
+        assert(gasUsed - target <= target);
+    }
+
+    function checkMixedShifts(uint64 x, uint64 y) public pure {
+        require(x <= y);
+        assert(x / 2 <= y / 8);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicRewardPeriodLeftover",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "checkLeftover(uint64,uint64,uint128,uint64)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        let result = json_test_result(&output, "checkBaseFeeStep(uint128,uint64,uint64)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        for signature in [
+            "checkLongerPeriod(uint64,uint64,uint128,uint64)",
+            "checkOtherStart(uint64,uint64,uint64,uint128,uint64)",
+            "checkOtherFinish(uint64,uint64,uint64,uint128,uint64)",
+            "checkWrappedRemaining(uint64,uint64,uint128,uint64)",
+            "checkWrappedTime(uint64,uint64,uint64)",
+            "checkAboveElasticity(uint128,uint64,uint64)",
+            "checkOtherFloor(uint64,uint64,uint64)",
+            "checkOtherDoubled(uint64,uint64,uint64)",
+            "checkQuadrupledTarget(uint64,uint64)",
+            "checkMixedShifts(uint64,uint64)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// Uniswap V2's `UniswapV2Router02._addLiquidity` quotes `amountBOptimal = a * rB / rA` and, when
+// that exceeds the desired B, quotes `amountAOptimal = b * rA / rB` and asserts it fits the desired
+// A. The two strict quotient facts contradict for nonzero reserves, even if the products wrap, so
+// the router's assert holds without the solver. Asserting the second quote without the first fails,
+// and so do quoting with a mismatched reserve and bounding the quote by an unrelated value.
+#[forgetest_init]
+fn symbolic_proves_crossed_liquidity_quotes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCrossedLiquidityQuotes.t.sol",
+        r#"
+contract SymbolicCrossedLiquidityQuotes {
+    function checkAddLiquidity(uint112 aDesired, uint112 bDesired, uint112 rA, uint112 rB)
+        public
+        pure
+    {
+        require(rA != 0 && rB != 0);
+        uint256 bOptimal = uint256(aDesired) * rB / rA;
+        if (bOptimal > bDesired) {
+            uint256 aOptimal = uint256(bDesired) * rA / rB;
+            assert(aOptimal <= aDesired);
+        }
+    }
+
+    function checkWrappingQuotes(uint256 aDesired, uint256 bDesired, uint256 rA, uint256 rB)
+        public
+        pure
+    {
+        require(rA != 0 && rB != 0);
+        unchecked {
+            if (aDesired * rB / rA > bDesired) {
+                assert(bDesired * rA / rB <= aDesired);
+            }
+        }
+    }
+
+    function checkWithoutFirstQuote(uint112 aDesired, uint112 bDesired, uint112 rA, uint112 rB)
+        public
+        pure
+    {
+        require(rA != 0 && rB != 0);
+        assert(uint256(bDesired) * rA / rB <= aDesired);
+    }
+
+    function checkMismatchedReserve(
+        uint112 aDesired,
+        uint112 bDesired,
+        uint112 rA,
+        uint112 rB,
+        uint112 rC
+    ) public pure {
+        require(rA != 0 && rB != 0 && rC != 0);
+        uint256 bOptimal = uint256(aDesired) * rB / rA;
+        if (bOptimal > bDesired) {
+            uint256 aOptimal = uint256(bDesired) * rC / rB;
+            assert(aOptimal <= aDesired);
+        }
+    }
+
+    function checkUnrelatedBound(
+        uint112 aDesired,
+        uint112 bDesired,
+        uint112 rA,
+        uint112 rB,
+        uint112 limit
+    ) public pure {
+        require(rA != 0 && rB != 0);
+        uint256 bOptimal = uint256(aDesired) * rB / rA;
+        if (bOptimal > bDesired) {
+            uint256 aOptimal = uint256(bDesired) * rA / rB;
+            assert(aOptimal <= limit);
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicCrossedLiquidityQuotes",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkAddLiquidity(uint112,uint112,uint112,uint112)",
+            "checkWrappingQuotes(uint256,uint256,uint256,uint256)",
+        ] {
+            assert_pass_without_smt(&output, signature, optimized);
+        }
+        for signature in [
+            "checkWithoutFirstQuote(uint112,uint112,uint112,uint112)",
+            "checkMismatchedReserve(uint112,uint112,uint112,uint112,uint112)",
+            "checkUnrelatedBound(uint112,uint112,uint112,uint112,uint112)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// Morpho Blue's `_accrueInterest` adds the interest to the total supply and then converts the fee
+// `interest * fee / WAD` against `totalSupplyAssets - feeAmount`. With `fee <= MAX_FEE` the fee is
+// at most the interest, so that base is at least the old total without the solver. A fee above
+// `WAD` fails, and so do a fee taken from other interest than was added, a wrapped total, a strict
+// bound that zero interest breaks, and the same bound against the interest instead of the old
+// total. A comparison of an addend with such a difference must not supply the bound that decides
+// it. Morpho also packs `totalSupplyAssets` with `totalSupplyShares` in one slot, so reading the
+// accrued total back masks a word that already holds masked halves. Nested disjoint constant masks
+// fold to zero and a mask that keeps every bit of an inner one drops away, so the packed bound is
+// decided without the solver too, while partially overlapping masks, which neither fold to zero nor
+// drop the outer mask, and a wrapping increase of the packed field fail.
+#[forgetest_init]
+fn symbolic_proves_fee_from_accrued_interest(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFeeFromAccruedInterest.t.sol",
+        r#"
+contract SymbolicFeeFromAccruedInterest {
+    struct Market {
+        uint128 totalSupplyAssets;
+        uint128 totalSupplyShares;
+    }
+
+    Market internal market;
+
+    function checkPackedFeeBase(uint128 assets, uint128 shares, uint128 interest, uint64 fee) public {
+        require(fee <= 0.25e18);
+        market.totalSupplyAssets = assets;
+        market.totalSupplyShares = shares;
+        market.totalSupplyAssets += interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(market.totalSupplyAssets - feeAmount >= assets);
+    }
+
+    function checkNestedMasks(uint256 value) public pure {
+        uint256 disjoint;
+        uint256 wider;
+        uint256 inner;
+        assembly {
+            disjoint := and(and(value, 0xff00), 0x00ff)
+            wider := and(and(value, 0x0f00), 0xff00)
+            inner := and(value, 0x0f00)
+        }
+        assert(disjoint == 0 && wider == inner);
+    }
+
+    function checkOverlappingMasks(uint256 value) public pure {
+        uint256 overlap;
+        assembly {
+            overlap := and(and(value, 0xff00), 0x0ff0)
+        }
+        assert(overlap == 0 || overlap == value & 0xff00);
+    }
+
+    function checkWrappingPackedAccrue(uint128 assets, uint128 shares, uint128 interest) public {
+        market.totalSupplyAssets = assets;
+        market.totalSupplyShares = shares;
+        unchecked {
+            market.totalSupplyAssets += interest;
+        }
+        assert(market.totalSupplyAssets >= assets);
+    }
+
+    function checkFeeBase(uint128 totalSupplyAssets, uint128 interest, uint64 fee) public pure {
+        require(fee <= 0.25e18);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(total - feeAmount >= totalSupplyAssets);
+    }
+
+    function checkFeeAboveWad(uint128 totalSupplyAssets, uint128 interest, uint64 fee) public pure {
+        require(fee <= 1e18 + 1);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(total - feeAmount >= totalSupplyAssets);
+    }
+
+    function checkSelfBoundedAddend(uint256 c, uint256 y, uint256 p) public pure {
+        require(c <= 100 && p <= c);
+        uint256 d;
+        unchecked {
+            d = (c + y) - p;
+        }
+        require(d <= 100);
+        require(y <= d);
+        assert(y <= 100);
+    }
+
+    function checkWrappedTotal(uint256 totalSupplyAssets, uint128 interest, uint64 fee) public pure {
+        require(fee <= 0.25e18);
+        uint256 total;
+        unchecked {
+            total = totalSupplyAssets + interest;
+        }
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        require(feeAmount <= total);
+        assert(total - feeAmount >= totalSupplyAssets);
+    }
+
+    function checkFeeFromOtherInterest(
+        uint128 totalSupplyAssets,
+        uint128 interest,
+        uint128 other,
+        uint64 fee
+    ) public pure {
+        require(fee <= 0.25e18);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(other) * fee / 1e18;
+        require(feeAmount <= total);
+        assert(total - feeAmount >= totalSupplyAssets);
+    }
+
+    function checkFeeBaseStrict(uint128 totalSupplyAssets, uint128 interest, uint64 fee) public pure {
+        require(fee <= 0.25e18);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(total - feeAmount > totalSupplyAssets);
+    }
+
+    function checkFeeBaseAgainstInterest(uint128 totalSupplyAssets, uint128 interest, uint64 fee)
+        public
+        pure
+    {
+        require(fee <= 0.25e18);
+        uint256 total = uint256(totalSupplyAssets) + interest;
+        uint256 feeAmount = uint256(interest) * fee / 1e18;
+        assert(total - feeAmount >= interest);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicFeeFromAccruedInterest",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkFeeBase(uint128,uint128,uint64)",
+            "checkNestedMasks(uint256)",
+            "checkPackedFeeBase(uint128,uint128,uint128,uint64)",
+        ] {
+            assert_pass_without_smt(&output, signature, optimized);
+        }
+        let result = json_test_result(&output, "checkSelfBoundedAddend(uint256,uint256,uint256)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        for signature in [
+            "checkFeeAboveWad(uint128,uint128,uint64)",
+            "checkFeeBaseAgainstInterest(uint128,uint128,uint64)",
+            "checkFeeBaseStrict(uint128,uint128,uint64)",
+            "checkFeeFromOtherInterest(uint128,uint128,uint128,uint64)",
+            "checkOverlappingMasks(uint256)",
+            "checkWrappedTotal(uint256,uint128,uint64)",
+            "checkWrappingPackedAccrue(uint128,uint128,uint128)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// A loop that strips trailing decimal zeros branches on `x / 10^k`, and the witnesses of a later
+// iteration are multiples of `10^k` next to the bound scaled by `10^k`. The single-variable
+// fallback finds them without SMT queries. Both loop forms prove that the exponent stays bounded,
+// and a bound that is one too tight fails at the deepest iteration, also when the bound scaled by
+// `10^k` overflows, and so does an exponent in the middle.
+#[forgetest_init]
+fn symbolic_solves_trailing_zeros_loop(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicTrailingZeros.t.sol",
+        r#"
+contract SymbolicTrailingZeros {
+    function stripZeros(uint256 value, uint256 bits) internal pure returns (uint256 significand, uint256 exponent) {
+        significand = value;
+        while (significand > (1 << bits) - 1) {
+            require(significand % 10 == 0, "inexact");
+            significand /= 10;
+            exponent++;
+        }
+    }
+
+    function stripZerosShift(uint256 value) internal pure returns (uint256 significand, uint256 exponent) {
+        significand = value;
+        while (significand >> 16 != 0) {
+            require(significand % 10 == 0, "inexact");
+            significand /= 10;
+            exponent++;
+        }
+    }
+
+    // 2**128 < 65536 * 10**34, so at most 34 iterations run.
+    function checkExponentBound(uint128 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 16);
+        assert(exponent <= 34);
+    }
+
+    function checkExponentBoundShift(uint128 value) public pure {
+        (, uint256 exponent) = stripZerosShift(value);
+        assert(exponent <= 34);
+    }
+
+    // 2**256 < 2**128 * 10**39, so at most 39 iterations run.
+    function checkWideExponentBound(uint256 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 128);
+        assert(exponent <= 39);
+    }
+
+    // 6554 * 10**34 < 2**128 takes 34 iterations.
+    function checkExponentTooTight(uint128 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 16);
+        assert(exponent < 34);
+    }
+
+    function checkExponentSkipsMiddle(uint128 value) public pure {
+        (, uint256 exponent) = stripZerosShift(value);
+        assert(exponent != 20);
+    }
+
+    // (2**128 / 10 + 1) * 10**39 < 2**256 takes 39 iterations.
+    function checkWideExponentTooTight(uint256 value) public pure {
+        (, uint256 exponent) = stripZeros(value, 128);
+        assert(exponent < 39);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicTrailingZeros"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkExponentBound(uint128)",
+            "checkExponentBoundShift(uint128)",
+            "checkWideExponentBound(uint256)",
+        ] {
+            assert_pass_without_smt(&output, signature, optimized);
+        }
+        for signature in [
+            "checkExponentSkipsMiddle(uint128)",
+            "checkExponentTooTight(uint128)",
+            "checkWideExponentTooTight(uint256)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// Liquity's `StabilityPool._computeRewardsPerUnitStaked` carries the rounding error
+// `numerator - perUnit * totalDeposits` with `perUnit = numerator / totalDeposits`. That error is
+// the remainder `numerator % totalDeposits`, so it stays below the deposits without the solver. A
+// bound one lower fails, and so does the error against a different divisor or dividend.
+#[forgetest_init]
+fn symbolic_proves_division_remainder_error(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicDivisionRemainderError.t.sol",
+        r#"
+contract SymbolicDivisionRemainderError {
+    function checkCollError(uint128 coll, uint128 lastErr, uint128 totalDeposits) public pure {
+        require(totalDeposits != 0 && lastErr < totalDeposits);
+        uint256 numerator = uint256(coll) * 1e18 + lastErr;
+        uint256 perUnit = numerator / totalDeposits;
+        assert(numerator - perUnit * totalDeposits < totalDeposits);
+    }
+
+    function checkCollErrorStrict(uint128 coll, uint128 lastErr, uint128 totalDeposits)
+        public
+        pure
+    {
+        require(totalDeposits != 0 && lastErr < totalDeposits);
+        uint256 numerator = uint256(coll) * 1e18 + lastErr;
+        uint256 perUnit = numerator / totalDeposits;
+        assert(numerator - perUnit * totalDeposits + 1 < totalDeposits);
+    }
+
+    function checkOtherDivisor(uint128 coll, uint128 totalDeposits, uint128 other) public pure {
+        require(totalDeposits != 0 && other != 0);
+        uint256 numerator = uint256(coll) * 1e18;
+        uint256 perUnit = numerator / other;
+        assert(numerator - perUnit * totalDeposits < totalDeposits);
+    }
+
+    function checkOtherDividend(uint128 x, uint128 y, uint128 totalDeposits) public pure {
+        require(totalDeposits != 0);
+        uint256 error;
+        unchecked {
+            error = uint256(x) - uint256(y) / totalDeposits * totalDeposits;
+        }
+        assert(error < totalDeposits);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--json",
+                "--match-contract",
+                "SymbolicDivisionRemainderError",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let result = json_test_result(&output, "checkCollError(uint128,uint128,uint128)");
+        assert_eq!(result["symbolic"]["status"], "pass", "optimized={optimized}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+            "optimized={optimized}: {result}"
+        );
+        for signature in [
+            "checkCollErrorStrict(uint128,uint128,uint128)",
+            "checkOtherDividend(uint128,uint128,uint128)",
+            "checkOtherDivisor(uint128,uint128,uint128)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// SushiSwap's `MasterChef.getMultiplier`, forked by PancakeSwap and others, pays `bonus` units per
+// block before `bonusEndBlock` and one after, so with a constant bonus such as 10 it never pays
+// less than one unit per block, without the solver: a span split at the bonus end is the whole
+// span, also without a bonus. A bonus below one fails, and so do parts that start, meet, or end
+// elsewhere and a split sum that wraps.
+#[forgetest_init]
+fn symbolic_proves_split_span(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSplitSpan.t.sol",
+        r#"
+contract SymbolicSplitSpan {
+    function getMultiplier(uint64 from, uint64 to, uint64 bonusEnd, uint256 bonus)
+        internal
+        pure
+        returns (uint256)
+    {
+        if (to <= bonusEnd) return (uint256(to) - from) * bonus;
+        else if (from >= bonusEnd) return uint256(to) - from;
+        else return (uint256(bonusEnd) - from) * bonus + (uint256(to) - bonusEnd);
+    }
+
+    function checkMultiplier(uint64 from, uint64 to, uint64 bonusEnd) public pure {
+        require(from <= to);
+        assert(getMultiplier(from, to, bonusEnd, 10) >= uint256(to) - from);
+    }
+
+    function checkCheckedSplit(uint64 from, uint256 to, uint64 bonusEnd) public pure {
+        require(from < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - from) * 10 + (to - bonusEnd) >= to - from);
+    }
+
+    function checkWholeSpan(uint64 from, uint64 to, uint64 bonusEnd) public pure {
+        require(from < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - from) + (uint256(to) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkSymbolicBonus(uint64 from, uint64 to, uint64 bonusEnd, uint8 bonus) public pure {
+        require(from <= to);
+        assert(getMultiplier(from, to, bonusEnd, bonus) >= uint256(to) - from);
+    }
+
+    function checkSplitBonus(uint64 from, uint64 to, uint64 bonusEnd, uint8 bonus) public pure {
+        require(from < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - from) * bonus + (uint256(to) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkOtherStart(uint64 from, uint64 to, uint64 bonusEnd, uint64 start) public pure {
+        require(from <= start && start < bonusEnd && bonusEnd < to);
+        assert((uint256(bonusEnd) - start) * 10 + (uint256(to) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkOtherMiddle(uint64 from, uint64 to, uint64 bonusEnd, uint64 mid) public pure {
+        require(from < mid && mid < bonusEnd && bonusEnd < to);
+        assert((uint256(mid) - from) * 10 + (uint256(to) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkOtherEnd(uint64 from, uint64 to, uint64 bonusEnd, uint64 end) public pure {
+        require(from < bonusEnd && bonusEnd < end && end < to);
+        assert((uint256(bonusEnd) - from) * 10 + (uint256(end) - bonusEnd) >= uint256(to) - from);
+    }
+
+    function checkWrappedSplit(uint64 from, uint256 to, uint64 bonusEnd) public pure {
+        require(from < bonusEnd && to > type(uint256).max - type(uint64).max);
+        uint256 total;
+        unchecked {
+            total = (uint256(bonusEnd) - from) * 3 + (to - bonusEnd);
+        }
+        assert(total >= to - from);
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSplitSpan"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkMultiplier(uint64,uint64,uint64)",
+            "checkCheckedSplit(uint64,uint256,uint64)",
+            "checkWholeSpan(uint64,uint64,uint64)",
+        ] {
+            assert_pass_without_smt(&output, signature, optimized);
+        }
+        for signature in [
+            "checkSymbolicBonus(uint64,uint64,uint64,uint8)",
+            "checkSplitBonus(uint64,uint64,uint64,uint8)",
+            "checkOtherStart(uint64,uint64,uint64,uint64)",
+            "checkOtherMiddle(uint64,uint64,uint64,uint64)",
+            "checkOtherEnd(uint64,uint64,uint64,uint64)",
+            "checkWrappedSplit(uint64,uint256,uint64)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// Frax's `FraxUnifiedFarm` weighs locked liquidity as `liquidity * lockMultiplier / 1e18` with the
+// multiplier capped at `lock_max_multiplier`, so the weight is at most `liquidity * 3`, also with
+// the multiplier from its linear lock-time formula and with the default cap of `2e18`, whose
+// `liquidity * 2` is a shift, without the solver. A multiplier above the cap fails, and so do a
+// strict bound, which zero liquidity breaks, a weight of other liquidity, and a cap `x * c` that
+// wraps, also for an `x` whose range lets it wrap. A shift that drops set bits does not keep the
+// range of its operand. The guard comparing the two must not prove itself, also with a shifted cap.
+#[forgetest_init]
+fn symbolic_proves_capped_multiple(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCappedMultiple.t.sol",
+        r#"
+contract SymbolicCappedMultiple {
+    uint256 internal constant MAX_LOCK_TIME = 3 * 365 days;
+
+    function checkLockWeight(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkLockFormula(uint128 liquidity, uint32 secs) public pure {
+        require(secs <= MAX_LOCK_TIME);
+        uint256 lockMultiplier = 1e18 + uint256(secs) * (3e18 - 1e18) / MAX_LOCK_TIME;
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkDefaultCap(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 2e18);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 2);
+    }
+
+    function checkAboveCap(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18 + 1);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkLockWeightStrict(uint128 liquidity, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        assert(uint256(liquidity) * lockMultiplier / 1e18 < uint256(liquidity) * 3);
+    }
+
+    function checkOtherLiquidity(uint128 liquidity, uint128 other, uint64 lockMultiplier)
+        public
+        pure
+    {
+        require(lockMultiplier <= 3e18);
+        assert(uint256(other) * lockMultiplier / 1e18 <= uint256(liquidity) * 3);
+    }
+
+    function checkWrappedCap(uint256 x, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        uint256 cap;
+        uint256 weight;
+        unchecked {
+            cap = x * (2**195 + 1);
+            weight = x * lockMultiplier;
+        }
+        require(cap <= 2**62);
+        assert(weight / 1e18 <= cap);
+    }
+
+    function checkWrappedShiftCap(uint256 x, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        uint256 cap;
+        uint256 weight;
+        unchecked {
+            cap = x * 2**195;
+            weight = x * lockMultiplier;
+        }
+        require(cap <= 2**62);
+        assert(weight / 1e18 <= cap);
+    }
+
+    function checkWrappedBoundedCap(uint200 x, uint64 lockMultiplier) public pure {
+        require(lockMultiplier <= 3e18);
+        uint256 cap;
+        uint256 weight;
+        unchecked {
+            cap = uint256(x) * (2**195 + 1);
+            weight = uint256(x) * lockMultiplier;
+        }
+        require(cap <= 2**62);
+        assert(weight / 1e18 <= cap);
+    }
+
+    function checkShiftedOutBits(uint256 x) public pure {
+        require(x <= 2**255 + 2**10);
+        unchecked {
+            assert(x * 2 <= 2**11);
+        }
+    }
+
+    function checkGuard(uint256 x, uint8 w) public pure {
+        unchecked {
+            uint256 a = x * w;
+            uint256 b = (x * 3 + 1) * 3;
+            require(w <= 9);
+            require(x <= a);
+            require(b <= 10);
+            require(a < b);
+            assert(x != type(uint256).max / 3);
+        }
+    }
+
+    function checkShiftGuard(uint256 x, uint8 w) public pure {
+        unchecked {
+            uint256 a = x * w;
+            uint256 b = (x * 2 + 1) * 3;
+            require(w <= 6);
+            require(x <= a);
+            require(b <= 10);
+            require(a < b);
+            assert(x != type(uint256).max / 3);
+        }
+    }
+
+    function checkInclusiveGuard(uint256 x, uint8 w) public pure {
+        unchecked {
+            uint256 a = x * w;
+            uint256 b = (x * 3 + 1) * 3;
+            require(w <= 9);
+            require(x <= a);
+            require(b <= 10);
+            require(a <= b);
+            assert(x != type(uint256).max / 3);
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicCappedMultiple"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkLockWeight(uint128,uint64)",
+            "checkLockFormula(uint128,uint32)",
+            "checkDefaultCap(uint128,uint64)",
+        ] {
+            assert_pass_without_smt(&output, signature, optimized);
+        }
+        for signature in [
+            "checkGuard(uint256,uint8)",
+            "checkShiftGuard(uint256,uint8)",
+            "checkInclusiveGuard(uint256,uint8)",
+        ] {
+            let result = json_test_result(&output, signature);
+            assert_eq!(
+                result["symbolic"]["status"], "pass",
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkAboveCap(uint128,uint64)",
+            "checkLockWeightStrict(uint128,uint64)",
+            "checkOtherLiquidity(uint128,uint128,uint64)",
+            "checkWrappedCap(uint256,uint64)",
+            "checkWrappedShiftCap(uint256,uint64)",
+            "checkWrappedBoundedCap(uint200,uint64)",
+            "checkShiftedOutBits(uint256)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// Products and quotients of symbolic words, including signed division of `int24` ticks, time out as
+// bit-vector queries, which bit-blast them. By default the integer encoding races them: the proofs
+// pass, and the false properties fail with counterexamples confirmed by replay.
+#[forgetest_init]
+fn symbolic_integer_encoding_decides_products_and_quotients(prj: _, cmd: _) {
+    // Plain z3 times out on these products, so a race that never starts fails fast.
+    prj.update_config(|config| config.symbolic.timeout = Some(10));
+    prj.add_test(
+        "SymbolicIntegerEncoding.t.sol",
+        r#"
+contract SymbolicIntegerEncoding {
+    // Solmate's assembly `mulDivUp` rounds up by at most one.
+    function checkMulDivUp(uint128 x, uint128 y, uint128 d) public pure {
+        if (d == 0) return;
+        uint256 r;
+        uint256 q;
+        assembly {
+            r := add(div(mul(x, y), d), gt(mod(mul(x, y), d), 0))
+            q := div(mul(x, y), d)
+        }
+        unchecked {
+            assert(r >= q && r - q <= 1);
+        }
+    }
+
+    // A Uniswap V2 swap with its fee never decreases the product of the reserves.
+    function checkConstantProduct(uint112 r0, uint112 r1, uint112 amountIn) public pure {
+        require(r0 != 0 && r1 != 0 && amountIn != 0);
+        uint256 inFee = uint256(amountIn) * 997;
+        uint256 out = inFee * r1 / (uint256(r0) * 1000 + inFee);
+        assert((uint256(r0) + amountIn) * (uint256(r1) - out) >= uint256(r0) * r1);
+    }
+
+    // Written as the remainder: z3 5.3.2 on aarch64 Linux returns unknown for the integer query of
+    // the equivalent `p / d * d + 12345 != p`, while it finds this model at once.
+    function checkRoundedDownProduct(uint128 a, uint128 b, uint128 d) public pure {
+        require(d > 1e6 && a > 1e9 && b > 1e9);
+        uint256 p = uint256(a) * b;
+        assert(p - p / d * d != 12345);
+    }
+
+    // Uniswap V3 tick spacing: an `int24` multiple of the spacing survives division.
+    function checkTickMultiple(int24 tick, int24 spacing) public pure {
+        require(spacing > 0);
+        require(tick % spacing == 0);
+        assert(tick / spacing * spacing == tick);
+    }
+
+    // Uniswap V3 `compress` rounds toward negative infinity.
+    function checkTickCompress(int24 tick, int24 tickSpacing) public pure {
+        require(tickSpacing > 0);
+        int24 compressed = tick / tickSpacing;
+        if (tick < 0 && tick % tickSpacing != 0) compressed--;
+        assert(int256(compressed) * tickSpacing <= tick);
+    }
+
+    function checkTickNotMultiple(int24 tick, int24 spacing) public pure {
+        require(spacing > 0);
+        assert(tick / spacing * spacing == tick);
+    }
+
+    // Linear, but plain z3 takes seconds to refute `c < a - b` with `a - c < b` over 256 bits.
+    function checkGuardedDifferences(uint256 a, uint256 b, uint256 c) public pure {
+        require(a >= b && a >= c);
+        unchecked {
+            require(c < a - b);
+            assert(a - c >= b);
+        }
+    }
+}
+"#,
+    );
+    for optimized in [false, true] {
+        prj.update_config(|config| config.optimizer = Some(optimized));
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicIntegerEncoding"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        for signature in [
+            "checkMulDivUp(uint128,uint128,uint128)",
+            "checkConstantProduct(uint112,uint112,uint112)",
+            "checkTickMultiple(int24,int24)",
+            "checkTickCompress(int24,int24)",
+            "checkGuardedDifferences(uint256,uint256,uint256)",
+        ] {
+            let result = json_test_result(&output, signature);
+            let stats = &result["symbolic"]["solver"]["stats"];
+            assert!(
+                result["symbolic"]["status"] == "pass"
+                    && stats["int_encoding_races"].as_u64() > Some(0)
+                    && stats["int_encoding_unsat"].as_u64() > Some(0),
+                "{signature} optimized={optimized}: {result}"
+            );
+        }
+        for signature in [
+            "checkRoundedDownProduct(uint128,uint128,uint128)",
+            "checkTickNotMultiple(int24,int24)",
+        ] {
+            assert_confirmed_counterexample(&output, signature, optimized);
+        }
+    }
+}
+
+// The race skips queries the integer encoding cannot express, such as a product masked by a
+// symbolic word, a linear query z3 decides quickly on bit-vectors, a configured portfolio, which
+// keeps its own policy, and `integer_encoding = "off"`.
+#[forgetest_init]
+fn symbolic_integer_encoding_skips_unencodable_queries_and_portfolios(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicIntegerSkips.t.sol",
+        r#"
+contract SymbolicIntegerSkips {
+    function checkMaskedProduct(uint64 x, uint64 y, uint256 m) public pure {
+        uint256 p = uint256(x) * y;
+        assert((p & m) <= p);
+    }
+
+    function checkScaledResidue(uint64 x, uint64 y) public pure {
+        require(x > 1e6 && y > 1e6);
+        assert(uint256(x) * y % 1000003 != 999999);
+    }
+
+    function checkCheapLinear(uint256 x, uint256 y, uint256 z) public pure {
+        unchecked {
+            if (x + y == z + 7) assert(z + 7 - y == x);
+        }
+    }
+}
+"#,
+    );
+    for (encoding, portfolio) in [
+        (SymbolicIntegerEncoding::Auto, vec![]),
+        (SymbolicIntegerEncoding::Auto, vec!["z3".to_string()]),
+        (SymbolicIntegerEncoding::Off, vec![]),
+    ] {
+        let raced = portfolio.is_empty() && encoding == SymbolicIntegerEncoding::Auto;
+        prj.update_config(|config| {
+            config.symbolic.integer_encoding = encoding;
+            config.symbolic.solver_portfolio = portfolio.clone();
+            // Plain z3 times out on the residue, so runs without the race end quickly.
+            config.symbolic.timeout = Some(5);
+        });
+        let output = cmd
+            .forge_fuse()
+            .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicIntegerSkips"])
+            .assert_failure()
+            .get_output()
+            .stdout
+            .clone();
+        let masked = json_test_result(&output, "checkMaskedProduct(uint64,uint64,uint256)");
+        let stats = &masked["symbolic"]["solver"]["stats"];
+        assert_eq!(masked["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {masked}");
+        assert!(stats["smt_queries"].as_u64() > Some(0), "{encoding:?} {portfolio:?}: {masked}");
+        assert_eq!(stats["int_encoding_races"], Value::Null, "{encoding:?} {portfolio:?}");
+        let linear = json_test_result(&output, "checkCheapLinear(uint256,uint256,uint256)");
+        let stats = &linear["symbolic"]["solver"]["stats"];
+        assert_eq!(linear["symbolic"]["status"], "pass", "{encoding:?} {portfolio:?}: {linear}");
+        assert!(stats["smt_queries"].as_u64() > Some(0), "{encoding:?} {portfolio:?}: {linear}");
+        assert_eq!(stats["int_encoding_races"], Value::Null, "{encoding:?} {portfolio:?}");
+        let residue = json_test_result(&output, "checkScaledResidue(uint64,uint64)");
+        let stats = &residue["symbolic"]["solver"]["stats"];
+        assert_eq!(
+            stats["int_encoding_races"].as_u64() > Some(0),
+            raced,
+            "{encoding:?} {portfolio:?}: {residue}"
+        );
+        if raced {
+            assert_eq!(residue["symbolic"]["status"], "fail_counterexample", "{residue}");
+            assert_eq!(residue["symbolic"]["replay"]["status"], "confirmed", "{residue}");
+        }
+    }
+}
+
+// The solver's model of a satisfiable branch serves the counterexample on that branch, so the
+// path is not solved a second time.
+#[forgetest_init]
+fn symbolic_reuses_branch_model_for_counterexample(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicBranchModel.t.sol",
+        r#"
+contract SymbolicBranchModel {
+    function checkFactor(uint256 x, uint256 y) public pure {
+        unchecked {
+            if (x > 1 && y > 1 && x * y == 62615533) assert(false);
+        }
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-test", "checkFactor"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkFactor(uint256,uint256)");
+    let stats = &result["symbolic"]["solver"]["stats"];
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+    assert_eq!(stats["smt_queries"], 1, "{result}");
+    assert_eq!(stats["model_cache_hits"], 1, "{result}");
+}
+
+#[forgetest_init]
+fn symbolic_rerun_runs_failed_checks(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRerun.t.sol",
+        r#"
+contract SymbolicRerun {
+    function checkFails(uint256 x) public pure {
+        assert(x != 42);
+    }
+
+    function checkPasses(uint256 x) public pure {
+        assert(x + 0 == x);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--symbolic"]).assert_failure();
+    assert_symbolic_witness(cmd.forge_fuse().args(["test", "--symbolic", "--rerun"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicRerun.t.sol:SymbolicRerun
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFails(uint256) ([METRICS])
+...
+"#]]);
 }

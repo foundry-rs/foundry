@@ -61,6 +61,24 @@ No files changed, compilation skipped
 "#]]);
 }
 
+#[forgetest]
+fn skips_missing_deps_offline(prj: _, cmd: _) {
+    cmd.git_init();
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    add_local_submodule(prj.root(), source.path());
+    fs::remove_dir_all(prj.root().join("lib/dep")).unwrap();
+    fs::remove_dir_all(prj.root().join(".git/modules/lib/dep")).unwrap();
+
+    cmd.env("GIT_ALLOW_PROTOCOL", "file");
+    cmd.args(["build", "--offline"]).assert_success().stderr_eq(str![[r#"
+Warning: Missing dependencies were not installed in offline mode. Run `forge install` if needed.
+
+"#]]);
+    assert!(!prj.root().join("lib/dep").exists());
+    assert!(!prj.root().join(FOUNDRY_LOCK).exists());
+}
+
 // checks missing dependencies are auto installed
 #[forgetest_init]
 fn can_install_missing_deps_test(prj: _, cmd: _) {
@@ -175,6 +193,49 @@ Removing 'forge-std' in [..], (url: https://github.com/foundry-rs/forge-std, tag
     // install again and remove via relative path
     install(&mut cmd);
     remove(&mut cmd, "lib/forge-std");
+}
+
+#[forgetest]
+fn can_remove_submodule_from_worktree(prj: _, cmd: _) {
+    cmd.git_init();
+    fs::write(prj.root().join("README.md"), "worktree fixture\n").unwrap();
+    cmd.git_add();
+    cmd.git_commit("initial");
+
+    let worktrees = tempfile::tempdir().unwrap();
+    let worktree = worktrees.path().join("branch");
+    let output = Command::new("git")
+        .current_dir(prj.root())
+        .args(["worktree", "add", "--detach"])
+        .arg(&worktree)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    let output = Command::new("git")
+        .current_dir(&worktree)
+        .args(["-c", "protocol.file.allow=always", "submodule", "add", "--"])
+        .arg(source.path())
+        .arg("lib/dep")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let metadata = Git::new(&worktree).git_path(Path::new("modules/lib/dep")).unwrap();
+    assert!(worktree.join(".git").is_file());
+    assert!(metadata.is_dir());
+
+    cmd.forge_fuse()
+        .current_dir(&worktree)
+        .args(["remove", "--force", "lib/dep"])
+        .assert_success()
+        .stdout_eq(str![""]);
+
+    assert!(!worktree.join("lib/dep").exists());
+    assert!(!metadata.exists());
+    assert!(!read_string(worktree.join(".gitmodules")).contains("lib/dep"));
 }
 
 // https://github.com/foundry-rs/foundry/issues/6790
@@ -1486,8 +1547,9 @@ fn sync_on_forge_update(prj: _, cmd: _) {
     git.checkout(false, forge_std.name()).unwrap();
     assert_eq!(git.head().unwrap(), forge_std.rev(), "Forge std should be at the release tag");
 
-    // Make sure origin/master is up to date, then resolve its commit hash deterministically.
-    git.fetch(false, "origin", Some("master")).unwrap();
+    // Fetch every origin branch so `forge update` does not report branches pushed after the
+    // template was created, then resolve the origin/master commit hash deterministically.
+    git.fetch(false, "origin", None::<&str>).unwrap();
     let origin_master_head = git.get_rev("refs/remotes/origin/master", &forge_std_path).unwrap();
 
     // Run update and assert the output matches the dynamically resolved hash.

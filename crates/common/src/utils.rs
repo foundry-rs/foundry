@@ -8,10 +8,12 @@ use foundry_compilers::{
     flatten::{Flattener, FlattenerError},
 };
 use regex::Regex;
-use std::{path::Path, sync::LazyLock};
+use std::{ops::Range, path::Path, sync::LazyLock};
 
+/// Library placeholders: `__$<hash>$__`, or before solc 0.5 `__<path>:<library>__` with the name
+/// cut or padded with `_` to 36 characters. Both are 40 characters, and hex has no `_`.
 static BYTECODE_PLACEHOLDER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"__\$.{34}\$__").expect("invalid regex"));
+    LazyLock::new(|| Regex::new(r"__.{36}__").expect("invalid regex"));
 
 /// Block on a future using the current tokio runtime on the current thread.
 pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -50,18 +52,21 @@ pub fn erc7201(id: &str) -> B256 {
     keccak256(B256::from(x)) & B256::from(!U256::from(0xff))
 }
 
+/// Returns the range of the CBOR metadata that ends `bytecode`, without its length.
+/// Solidity appends the CBOR encoding, then its length as two big-endian bytes, which this reads.
+/// See <https://docs.soliditylang.org/en/latest/metadata.html#encoding-of-the-metadata-hash-in-the-bytecode>
+pub fn find_metadata(bytecode: &[u8]) -> Option<Range<usize>> {
+    let (cbor_end, len) = bytecode.split_last_chunk::<2>()?;
+    let start = cbor_end.len().checked_sub(u16::from_be_bytes(*len) as usize)?;
+    ciborium::from_reader::<ciborium::Value, _>(&cbor_end[start..])
+        .is_ok()
+        .then_some(start..cbor_end.len())
+}
+
 /// Utility function to find the start of the metadata in the bytecode.
 /// This assumes that the metadata is at the end of the bytecode.
 pub fn find_metadata_start(bytecode: &[u8]) -> Option<usize> {
-    // Get the last two bytes of the bytecode to find the length of CBOR metadata.
-    let (rest, metadata_len_bytes) = bytecode.split_last_chunk()?;
-    let metadata_len = u16::from_be_bytes(*metadata_len_bytes) as usize;
-    if metadata_len > rest.len() {
-        return None;
-    }
-    ciborium::from_reader::<ciborium::Value, _>(&rest[rest.len() - metadata_len..])
-        .is_ok()
-        .then(|| rest.len() - metadata_len)
+    find_metadata(bytecode).map(|metadata| metadata.start)
 }
 
 /// Utility function to ignore metadata hash of the given bytecode.
@@ -86,7 +91,7 @@ pub fn has_metadata_hash(bytecode: &[u8]) -> bool {
     entries.iter().any(|(key, _)| matches!(key.as_text(), Some("ipfs" | "bzzr0" | "bzzr1")))
 }
 
-/// Strips all __$xxx$__ placeholders from the bytecode if it's an unlinked bytecode.
+/// Strips all library placeholders from the bytecode if it's an unlinked bytecode.
 /// by replacing them with 20 zero bytes.
 /// This is useful for matching bytecodes to a contract source, and for the source map,
 /// in which the actual address of the placeholder isn't important.

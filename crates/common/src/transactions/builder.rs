@@ -17,7 +17,7 @@ use tempo_alloy::{
     rpc::{ConfigurableAccountSimulationSpec, TempoTransactionRequest},
 };
 use tempo_primitives::{
-    SignatureType, TempoTxType,
+    TempoTxType,
     transaction::{Call, TempoSignedAuthorization},
 };
 
@@ -61,6 +61,9 @@ use op_alloy_rpc_types::OpTransactionRequest;
 pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
     /// Reset gas limit
     fn reset_gas_limit(&mut self);
+
+    /// Removes the gas price and the EIP-1559 fees, leaving the request unpriced.
+    fn reset_gas_fees(&mut self);
 
     /// Get the max fee per blob gas for the transaction.
     fn max_fee_per_blob_gas(&self) -> Option<u128> {
@@ -209,17 +212,6 @@ pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
         self
     }
 
-    /// Clone this request and prepare it for browser-wallet gas estimation.
-    ///
-    /// Complete signer hints are preserved. Missing or incomplete hints default to a conservative
-    /// WebAuthn signature size.
-    fn browser_wallet_gas_estimation_request(&self) -> Self
-    where
-        Self: Clone,
-    {
-        self.clone()
-    }
-
     /// Get the access key ID for a Tempo transaction.
     fn key_id(&self) -> Option<Address> {
         None
@@ -347,6 +339,12 @@ impl FoundryTransactionBuilder<Ethereum> for TransactionRequest {
         self.gas = None;
     }
 
+    fn reset_gas_fees(&mut self) {
+        self.gas_price = None;
+        self.max_fee_per_gas = None;
+        self.max_priority_fee_per_gas = None;
+    }
+
     fn max_fee_per_blob_gas(&self) -> Option<u128> {
         self.max_fee_per_blob_gas
     }
@@ -384,6 +382,12 @@ impl FoundryTransactionBuilder<Ethereum> for TransactionRequest {
 impl FoundryTransactionBuilder<AnyNetwork> for WithOtherFields<TransactionRequest> {
     fn reset_gas_limit(&mut self) {
         self.gas = None;
+    }
+
+    fn reset_gas_fees(&mut self) {
+        self.gas_price = None;
+        self.max_fee_per_gas = None;
+        self.max_priority_fee_per_gas = None;
     }
 
     fn max_fee_per_blob_gas(&self) -> Option<u128> {
@@ -426,6 +430,13 @@ impl FoundryTransactionBuilder<Base> for BaseTransactionRequest {
         self.as_mut().gas = None;
     }
 
+    fn reset_gas_fees(&mut self) {
+        let tx = self.as_mut();
+        tx.gas_price = None;
+        tx.max_fee_per_gas = None;
+        tx.max_priority_fee_per_gas = None;
+    }
+
     fn authorization_list(&self) -> Option<&Vec<SignedAuthorization>> {
         self.as_ref().authorization_list.as_ref()
     }
@@ -441,6 +452,13 @@ impl FoundryTransactionBuilder<Optimism> for OpTransactionRequest {
         self.as_mut().gas = None;
     }
 
+    fn reset_gas_fees(&mut self) {
+        let tx = self.as_mut();
+        tx.gas_price = None;
+        tx.max_fee_per_gas = None;
+        tx.max_priority_fee_per_gas = None;
+    }
+
     fn authorization_list(&self) -> Option<&Vec<SignedAuthorization>> {
         self.as_ref().authorization_list.as_ref()
     }
@@ -450,15 +468,15 @@ impl FoundryTransactionBuilder<Optimism> for OpTransactionRequest {
     }
 }
 
-/// Viem's Tempo formatter uses a 1,400-byte WebAuthn placeholder when the signature is not yet
-/// available. Tempo RPC encodes that size as a two-byte big-endian `keyData` value (`0x0578`).
-///
-/// See <https://github.com/wevm/viem/blob/61a40ec943652a09ee6622e2349c5fedca97ed5e/src/tempo/Formatters.ts#L148-L159>.
-const TEMPO_BROWSER_WEBAUTHN_DATA_SIZE: u16 = 1_400;
-
 impl FoundryTransactionBuilder<TempoNetwork> for TempoTransactionRequest {
     fn reset_gas_limit(&mut self) {
         self.gas = None;
+    }
+
+    fn reset_gas_fees(&mut self) {
+        self.gas_price = None;
+        self.max_fee_per_gas = None;
+        self.max_priority_fee_per_gas = None;
     }
 
     fn authorization_list(&self) -> Option<&Vec<SignedAuthorization>> {
@@ -530,20 +548,6 @@ impl FoundryTransactionBuilder<TempoNetwork> for TempoTransactionRequest {
 
     fn set_nonce_key(&mut self, nonce_key: U256) {
         self.nonce_key = Some(nonce_key);
-    }
-
-    fn browser_wallet_gas_estimation_request(&self) -> Self {
-        let mut request = self.clone();
-        if request.key_type.is_none() {
-            request.key_type = Some(SignatureType::WebAuthn);
-            request.key_data = Some(TEMPO_BROWSER_WEBAUTHN_DATA_SIZE.to_be_bytes().into());
-        } else if matches!(request.key_type, Some(SignatureType::WebAuthn))
-            && request.key_data.is_none()
-        {
-            request.key_data = Some(TEMPO_BROWSER_WEBAUTHN_DATA_SIZE.to_be_bytes().into());
-        }
-        request.convert_create_to_call();
-        request
     }
 
     fn key_id(&self) -> Option<Address> {

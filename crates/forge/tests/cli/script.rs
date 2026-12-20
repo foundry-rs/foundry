@@ -4,7 +4,7 @@ use crate::{
     constants::TEMPLATE_CONTRACT,
     utils::{KillOnDrop, assert_debug_dump_identifies_contract, generate_large_runtime_contract},
 };
-use alloy_consensus::{SignableTransaction, TxEip1559, TxEip7702, TxEnvelope};
+use alloy_consensus::{SignableTransaction, Transaction as _, TxEip1559, TxEip7702, TxEnvelope};
 use alloy_dyn_abi::DynSolValue;
 use alloy_hardforks::EthereumHardfork;
 use alloy_network::{
@@ -46,14 +46,48 @@ use std::{
 use tempo_alloy::{TempoNetwork, primitives::TempoTxEnvelope};
 
 #[cfg(feature = "monad")]
-use alloy_consensus::Transaction as _;
-#[cfg(feature = "monad")]
 use alloy_network::TransactionResponse as _;
 
 #[cfg(unix)]
 use rexpect::{Encoding, process::wait::WaitStatus, reader::Options, spawn_with_options};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
+
+fn successful_broadcast_stdout() -> impl IntoData {
+    str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Script ran successfully.
+
+## Setting up 1 EVM.
+
+==========================
+
+Chain 31337
+
+[ESTIMATED_MAX_FEE_PER_GAS]
+[ESTIMATED_BASE_FEE_PER_GAS]
+[ESTIMATED_PRIORITY_FEE_PER_GAS]
+
+[ESTIMATED_TOTAL_GAS_USED]
+
+[ESTIMATED_AMOUNT_REQUIRED]
+
+==========================
+
+
+==========================
+
+ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
+
+[SAVED_TRANSACTIONS]
+
+[SAVED_SENSITIVE_VALUES]
+
+
+"#]]
+}
 
 #[forgetest]
 fn script_non_interactive_help_covers_confirmations(cmd: _) {
@@ -738,6 +772,20 @@ Script ran successfully.
   script ran
   1
   2
+
+"#]]);
+}
+
+#[forgetest]
+fn rejects_script_args_with_raw_calldata(prj: _, cmd: _) {
+    prj.add_source(
+        "Demo",
+        "contract Demo { function run(uint256 amount) external pure { require(amount == 100); } }",
+    );
+    let calldata = "0xa444f5e90000000000000000000000000000000000000000000000000000000000000064";
+    cmd.args(["script", "Demo", "--sig", calldata]).assert_success();
+    cmd.arg("200").assert_failure().stderr_eq(str![[r#"
+Error: Arguments cannot be used with raw calldata. Use a function signature to encode arguments, or provide the complete calldata without arguments.
 
 "#]]);
 }
@@ -4397,39 +4445,7 @@ contract SimpleScript is Script {
         "SimpleScript",
     ]);
 
-    cmd.assert_success().stdout_eq(str![[r#"
-[COMPILING_FILES] with [SOLC_VERSION]
-[SOLC_VERSION] [ELAPSED]
-Compiler run successful!
-Script ran successfully.
-
-## Setting up 1 EVM.
-
-==========================
-
-Chain 31337
-
-[ESTIMATED_MAX_FEE_PER_GAS]
-[ESTIMATED_BASE_FEE_PER_GAS]
-[ESTIMATED_PRIORITY_FEE_PER_GAS]
-
-[ESTIMATED_TOTAL_GAS_USED]
-
-[ESTIMATED_AMOUNT_REQUIRED]
-
-==========================
-
-
-==========================
-
-ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
-
-[SAVED_TRANSACTIONS]
-
-[SAVED_SENSITIVE_VALUES]
-
-
-"#]]);
+    cmd.assert_success().stdout_eq(successful_broadcast_stdout());
 
     assert!(
         !api.get_code(address!("0x4e59b44847b379578588920cA78FbF26c0B4956C"), Default::default())
@@ -6194,39 +6210,7 @@ contract BatchCallDelegationScript is Script {
         "prague",
     ])
     .assert_success()
-    .stdout_eq(str![[r#"
-[COMPILING_FILES] with [SOLC_VERSION]
-[SOLC_VERSION] [ELAPSED]
-Compiler run successful!
-Script ran successfully.
-
-## Setting up 1 EVM.
-
-==========================
-
-Chain 31337
-
-[ESTIMATED_MAX_FEE_PER_GAS]
-[ESTIMATED_BASE_FEE_PER_GAS]
-[ESTIMATED_PRIORITY_FEE_PER_GAS]
-
-[ESTIMATED_TOTAL_GAS_USED]
-
-[ESTIMATED_AMOUNT_REQUIRED]
-
-==========================
-
-
-==========================
-
-ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
-
-[SAVED_TRANSACTIONS]
-
-[SAVED_SENSITIVE_VALUES]
-
-
-"#]]);
+    .stdout_eq(successful_broadcast_stdout());
 
     // Alice nonce should be 2 (tx sender and one auth)
     let alice_acc = api
@@ -6332,39 +6316,7 @@ contract SponsoredDelegationScript is Script {
         "prague",
     ])
     .assert_success()
-    .stdout_eq(str![[r#"
-[COMPILING_FILES] with [SOLC_VERSION]
-[SOLC_VERSION] [ELAPSED]
-Compiler run successful!
-Script ran successfully.
-
-## Setting up 1 EVM.
-
-==========================
-
-Chain 31337
-
-[ESTIMATED_MAX_FEE_PER_GAS]
-[ESTIMATED_BASE_FEE_PER_GAS]
-[ESTIMATED_PRIORITY_FEE_PER_GAS]
-
-[ESTIMATED_TOTAL_GAS_USED]
-
-[ESTIMATED_AMOUNT_REQUIRED]
-
-==========================
-
-
-==========================
-
-ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
-
-[SAVED_TRANSACTIONS]
-
-[SAVED_SENSITIVE_VALUES]
-
-
-"#]]);
+    .stdout_eq(successful_broadcast_stdout());
 
     let alice = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
     let bob = address!("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC");
@@ -8449,6 +8401,93 @@ contract TempoPresignedSetUserToken is Script {{
     assert_eq!(receipts[1]["feeToken"], "0x20c0000000000000000000000000000000000000");
 }
 
+// Tempo broadcasts pay no tip unless asked to, and `maxFeePerGas`, which Tempo reserves from the
+// fee token up front, stops at the base-fee cap plus the tip that is sent, both per transaction
+// and with `--batch`.
+#[forgetest_init]
+async fn tempo_script_pays_no_tip_by_default(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "TempoTip.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract TempoTipTarget {
+    uint256 public value;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract TempoTip is Script {
+    function run() external {
+        vm.startBroadcast();
+        TempoTipTarget target = new TempoTipTarget();
+        target.set(7);
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let rpc = handle.http_endpoint();
+    let private_key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    let broadcast = prj.root().join("broadcast");
+    // The artifact records the planned transactions; fees are set when they are sent.
+    let fees = async || {
+        let run_latest = foundry_common::fs::json_files(&broadcast)
+            .find(|path| {
+                path.ends_with("run-latest.json") && !path.to_string_lossy().contains("dry-run")
+            })
+            .expect("no broadcast artifact found");
+        let json: Value = foundry_common::fs::read_json_file(&run_latest).unwrap();
+        let mut fees = Vec::new();
+        for receipt in json["receipts"].as_array().unwrap() {
+            let hash = receipt["transactionHash"].as_str().unwrap().parse().unwrap();
+            let raw = provider.get_raw_transaction_by_hash(hash).await.unwrap().unwrap();
+            let tx = TempoTxEnvelope::decode_2718_exact(&raw).unwrap();
+            fees.push((tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()));
+        }
+        fees
+    };
+    let cap = u128::from(tempo_alloy::chainspec::constants::gas::TEMPO_T7_BASE_FEE_CAP);
+
+    // The genesis header carries the fixed T1 base fee; later blocks follow TIP-1067 and their
+    // base fees stay above half the cap for a few blocks, so the base-fee buffer is the cap.
+    api.evm_mine(None).await.unwrap();
+    cmd.arg("script").arg(&script).args([
+        "--tc",
+        "TempoTip",
+        "--rpc-url",
+        &rpc,
+        "--private-key",
+        private_key,
+        "--broadcast",
+    ]);
+    // Snapshots redact the estimate, so its tip line is compared directly.
+    let stdout = cmd.assert_success().get_output().stdout_lossy();
+    let estimated_tip =
+        stdout.lines().find(|line| line.starts_with("Estimated max priority fee per gas"));
+    assert_eq!(estimated_tip, Some("Estimated max priority fee per gas: 0 gwei"));
+    assert_eq!(fees().await, [(cap, Some(0)), (cap, Some(0))]);
+
+    cmd.forge_fuse().arg("script").arg(&script).args([
+        "--tc",
+        "TempoTip",
+        "--rpc-url",
+        &rpc,
+        "--private-key",
+        private_key,
+        "--broadcast",
+        "--batch",
+        "--priority-gas-price",
+        "5",
+    ]);
+    cmd.assert_success();
+    assert_eq!(fees().await, [(cap + 5, Some(5)), (cap + 5, Some(5))]);
+}
+
 // Tempo scripts keep script-specified gas and give ordinary transactions their simulated gas,
 // unless their intrinsic gas is not simulated, as for an expiring nonce.
 #[forgetest_init]
@@ -9028,6 +9067,168 @@ async fn tempo_script_assigns_expiring_nonce_discriminators(prj: _, cmd: _) {
     assert_eq!(transactions[0], transactions[1]);
 }
 
+// A 2D nonce lane has its own counter: each run's transactions take the lane's next nonces in
+// order, not the protocol nonces they were planned with, and wait on the lane's counter between
+// sends.
+#[forgetest_init]
+async fn tempo_script_uses_nonce_lane_nonces(prj: _, cmd: _) {
+    let script = prj.add_script("IdenticalTransfers.s.sol", TEMPO_IDENTICAL_TRANSFERS_SCRIPT);
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+
+    // The second run plans protocol nonces 0 and 1 while the lane is at 2.
+    for lane_nonces in [["0x0", "0x1"], ["0x2", "0x3"]] {
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            &handle.http_endpoint(),
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "--broadcast",
+            "--tempo.nonce-key",
+            "42",
+        ]);
+        cmd.assert_success();
+
+        let json: Value =
+            foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+        let mut sent = Vec::new();
+        for transaction in json["transactions"].as_array().unwrap() {
+            let hash = transaction["hash"].as_str().unwrap().to_string();
+            let tx = provider
+                .raw_request::<_, Value>("eth_getTransactionByHash".into(), (hash,))
+                .await
+                .unwrap();
+            sent.push((tx["nonceKey"].clone(), tx["nonce"].clone()));
+        }
+        assert_eq!(sent, lane_nonces.map(|nonce| (Value::from("0x2a"), Value::from(nonce))));
+    }
+    let lane_and_protocol_nonces = async || {
+        (
+            foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+            provider.get_transaction_count(sender).await.unwrap(),
+        )
+    };
+    assert_eq!(lane_and_protocol_nonces().await, (4, 0));
+
+    // A presigned transaction at the lane's next nonce, after a transfer that is assigned the same
+    // nonce, is rejected before either is sent.
+    let mut transfer = keccak256("transfer(address,uint256)")[..4].to_vec();
+    transfer.extend(
+        DynSolValue::Tuple(vec![
+            DynSolValue::Address(address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8")),
+            DynSolValue::Uint(U256::from(1), 256),
+        ])
+        .abi_encode_params(),
+    );
+    let payload = provider
+        .raw_request::<_, Bytes>(
+            "eth_signTransaction".into(),
+            (serde_json::json!({
+                "from": sender,
+                "type": "0x76",
+                "nonceKey": "0x2a",
+                "nonce": "0x4",
+                "gas": "0x1e8480",
+                "maxFeePerGas": "0x6fc23ac00",
+                "maxPriorityFeePerGas": "0x3b9aca00",
+                "calls": [{
+                    "to": "0x20C0000000000000000000000000000000000000",
+                    "value": "0x0",
+                    "input": Bytes::from(transfer),
+                }],
+            }),),
+        )
+        .await
+        .unwrap();
+    let script = prj.add_script(
+        "LaneReuse.s.sol",
+        &format!(
+            r#"
+import "forge-std/Script.sol";
+
+interface ITIP20Transfer {{
+    function transfer(address to, uint256 amount) external returns (bool);
+}}
+
+contract LaneReuse is Script {{
+    function run() external {{
+        vm.startBroadcast();
+        ITIP20Transfer(0x20C0000000000000000000000000000000000000)
+            .transfer(0x70997970C51812dc3A010C7d01b50e0d17dc79C8, 1);
+        vm.broadcastRawTransaction(hex"{}");
+        vm.stopBroadcast();
+    }}
+}}
+"#,
+            hex::encode(payload),
+        ),
+    );
+    cmd.forge_fuse().arg("script").arg(script).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+        "--tempo.nonce-key",
+        "42",
+    ]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+...
+Error: transaction 1 reuses nonce 4 of Tempo nonce key 42 from 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266, which an earlier transaction of this script already uses
+
+"#]]);
+    assert_eq!(lane_and_protocol_nonces().await, (4, 0));
+}
+
+// A lane transaction signed but not sent before `--resume` keeps its lane nonce, so the
+// transactions after it take the lane's following nonces rather than the one it holds.
+#[forgetest_init]
+async fn tempo_script_resume_continues_after_signed_lane_nonce(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "LaneTransfers.s.sol",
+        &TEMPO_IDENTICAL_TRANSFERS_SCRIPT.replace(
+            "vm.stopBroadcast();",
+            "token.transfer(recipient, 1);\n        vm.stopBroadcast();",
+        ),
+    );
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    // Only the first transaction is sent; the second is signed and saved, then rejected.
+    let failing = rpc::spawn_rpc_proxy_internal_error_after(
+        handle.http_endpoint(),
+        "eth_sendRawTransaction",
+        1,
+    )
+    .await;
+    let args = [
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+        "--tempo.nonce-key",
+        "42",
+    ];
+
+    cmd.arg("script").arg(&script).args(args).args(["--rpc-url", &failing]);
+    cmd.assert_failure();
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        1
+    );
+
+    cmd.forge_fuse().arg("script").arg(&script).args(args).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--resume",
+    ]);
+    cmd.assert_success();
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        3
+    );
+}
+
 // Before T12 the nonce must be 0, so identical expiring nonce transactions are one transaction.
 #[forgetest_init]
 async fn tempo_script_rejects_identical_expiring_nonce_transactions_before_t12(prj: _, cmd: _) {
@@ -9092,12 +9293,90 @@ contract ExpiringCreate is Script {
         .unwrap();
     let nonce = provider.get_transaction_count(sender).await.unwrap();
     assert_eq!(nonce, 1);
-    cmd.args(["--resume", "--tempo.expires", "30"]);
-    cmd.assert_failure().stderr_eq(str![[r#"
+    // A 2D nonce lane's nonce is not the protocol nonce that the CREATE address derives from.
+    for nonce_args in [["--tempo.expires", "30"], ["--tempo.nonce-key", "42"]] {
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            &handle.http_endpoint(),
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "--resume",
+        ]);
+        cmd.args(nonce_args);
+        cmd.assert_failure().stderr_eq(str![[r#"
 Error: CREATE address changed unexpectedly while sending transactions. Expected 0x5FbDB2315678afecb367f032d93F642f64180aa3 got 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512 from provider nonce.
 
 "#]]);
-    assert_eq!(provider.get_transaction_count(sender).await.unwrap(), nonce);
+        assert_eq!(provider.get_transaction_count(sender).await.unwrap(), nonce);
+        assert!(provider.get_code_at(sender.create(0)).await.unwrap().is_empty());
+        assert!(provider.get_code_at(sender.create(1)).await.unwrap().is_empty());
+    }
+}
+
+// A lane CREATE that Forge planned and signed keeps its address check on a `--resume` that does
+// not repeat `--tempo.nonce-key`.
+#[forgetest_init]
+async fn tempo_signed_lane_create_resume_rejects_changed_account_nonce(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "LaneCreate.s.sol",
+        r#"
+import "forge-std/Script.sol";
+
+contract LaneCreateTarget {}
+
+contract LaneCreate is Script {
+    function run() external {
+        vm.startBroadcast();
+        new LaneCreateTarget();
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    // The CREATE is signed and saved, then rejected.
+    let failing = rpc::spawn_rpc_proxy_internal_error_after(
+        handle.http_endpoint(),
+        "eth_sendRawTransaction",
+        0,
+    )
+    .await;
+    let args = [
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+    ];
+    cmd.arg("script").arg(&script).args(args).args([
+        "--rpc-url",
+        &failing,
+        "--tempo.nonce-key",
+        "42",
+    ]);
+    cmd.assert_failure();
+
+    provider
+        .send_transaction(TransactionRequest::default().with_from(sender).with_to(sender).into())
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    cmd.forge_fuse().arg("script").arg(&script).args(args).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--resume",
+    ]);
+    cmd.assert_failure().stderr_eq(str![[r#"
+...
+Error: CREATE address changed unexpectedly while sending transactions. Expected 0x5FbDB2315678afecb367f032d93F642f64180aa3 got 0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512 from provider nonce.
+
+"#]]);
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        0
+    );
     assert!(provider.get_code_at(sender.create(0)).await.unwrap().is_empty());
     assert!(provider.get_code_at(sender.create(1)).await.unwrap().is_empty());
 }
@@ -9153,6 +9432,69 @@ contract PresignedExpiringCreate is Script {{
     cmd.assert_success();
     assert_eq!(provider.get_code_at(sender.create(0)).await.unwrap(), bytes!("00"));
     assert!(provider.get_code_at(sender.create(7)).await.unwrap().is_empty());
+}
+
+// Without `--tempo.nonce-key`, the CREATE address of a presigned lane transaction is not checked
+// against the provider nonce, which does not count the transfer sent before it until it is mined.
+#[forgetest_init]
+async fn tempo_presigned_lane_create_after_pending_transfer(prj: _, cmd: _) {
+    let (_api, handle) =
+        spawn(NodeConfig::test_tempo().with_blocktime(Some(Duration::from_secs(2)))).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let payload = provider
+        .raw_request::<_, Bytes>(
+            "eth_signTransaction".into(),
+            (serde_json::json!({
+                "from": sender,
+                "type": "0x76",
+                "nonceKey": "0x2a",
+                "nonce": "0x0",
+                "gas": "0x1e8480",
+                "maxFeePerGas": "0x6fc23ac00",
+                // No tip, so the node orders it after the transfer.
+                "maxPriorityFeePerGas": "0x0",
+                "calls": [{"to": null, "value": "0x0", "input": "0x6001600c60003960016000f300"}],
+            }),),
+        )
+        .await
+        .unwrap();
+    let script = prj.add_script(
+        "PresignedLaneCreate.s.sol",
+        &format!(
+            r#"
+import "forge-std/Script.sol";
+
+interface ITIP20Transfer {{
+    function transfer(address to, uint256 amount) external returns (bool);
+}}
+
+contract PresignedLaneCreate is Script {{
+    function run() external {{
+        vm.startBroadcast();
+        ITIP20Transfer(0x20C0000000000000000000000000000000000000)
+            .transfer(0x70997970C51812dc3A010C7d01b50e0d17dc79C8, 1);
+        vm.broadcastRawTransaction(hex"{}");
+        vm.stopBroadcast();
+    }}
+}}
+"#,
+            hex::encode(payload),
+        ),
+    );
+    cmd.arg("script").arg(script).args([
+        "--rpc-url",
+        &handle.http_endpoint(),
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--broadcast",
+    ]);
+    cmd.assert_success();
+    assert_eq!(provider.get_code_at(sender.create(1)).await.unwrap(), bytes!("00"));
+    assert_eq!(
+        foundry_common::tempo::lane_nonce(&provider, sender, U256::from(42)).await.unwrap(),
+        1
+    );
 }
 
 #[forgetest_init]
@@ -10932,6 +11274,114 @@ Deployed contracts (chain 31337):
     assert_eq!(provider.get_transaction_count(account).await.unwrap(), 1);
 }
 
+/// An owner that resumes the saved transactions of a configurable account with its own key, as a
+/// `--tempo.owner` or a wallet, approves them with it, instead of signing each digest and passing
+/// it with `--tempo.owner-signature`.
+#[forgetest_init]
+async fn tempo_t14_script_resume_approves_with_local_owner_keys(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    let script = prj.add_script(
+        "CaLocalOwner.s.sol",
+        r#"
+import {Script} from "forge-std/Script.sol";
+import {Counter} from "../src/Counter.sol";
+
+contract CaLocalOwnerScript is Script {
+    function run() external {
+        vm.startBroadcast();
+        new Counter();
+        vm.stopBroadcast();
+    }
+}
+"#,
+    );
+    let (api, handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let (account, config, keys) = crate::utils::tempo_two_of_three_account();
+    let fee_token = foundry_common::tempo::ALPHA_USD_ADDRESS;
+    api.anvil_deal_tip20(account, fee_token, U256::from(1_000_000_000_000u64)).await.unwrap();
+    let (account_arg, fee_token) = (account.to_string(), fee_token.to_string());
+    let owner = format!("private-key://{}", keys[1]);
+    for (nonce, local_owner) in
+        [["--tempo.owner", owner.as_str()], ["--private-key", &keys[1]]].into_iter().enumerate()
+    {
+        // One local owner does not reach the threshold, so the transaction is saved.
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            rpc.as_str(),
+            "--sender",
+            &account_arg,
+            "--broadcast",
+            "--network",
+            "tempo",
+            "--tempo.fee-token",
+            &fee_token,
+            "--tempo.config",
+            &config,
+            "--private-key",
+            &keys[0],
+        ]);
+        cmd.assert_success();
+        assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce as u64);
+
+        // The second owner resumes on its own machine with its key.
+        cmd.forge_fuse().arg("script").arg(&script).args([
+            "--rpc-url",
+            rpc.as_str(),
+            "--resume",
+            "--network",
+            "tempo",
+        ]);
+        cmd.args(local_owner).assert_success();
+        assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce as u64 + 1);
+    }
+
+    // Signatures that complete the approvals are applied before the local owner keys, which are
+    // not opened then: here `--tempo.owner` names an unset environment variable.
+    cmd.forge_fuse().arg("script").arg(&script).args([
+        "--rpc-url",
+        rpc.as_str(),
+        "--sender",
+        &account_arg,
+        "--broadcast",
+        "--network",
+        "tempo",
+        "--tempo.fee-token",
+        &fee_token,
+        "--tempo.config",
+        &config,
+        "--private-key",
+        &keys[0],
+    ]);
+    cmd.assert_success();
+    let sequence: Value =
+        foundry_common::fs::read_json_file(&latest_broadcast_path(prj.root())).unwrap();
+    let digest = sequence["awaiting_owners"][0]["digest"].as_str().unwrap().to_string();
+    let approval = cmd
+        .cast_fuse()
+        .args(["wallet", "sign", "--no-hash", &digest, "--private-key", &keys[1]])
+        .assert_success()
+        .get_output()
+        .stdout_lossy()
+        .trim()
+        .to_string();
+    cmd.forge_fuse().arg("script").arg(&script).args([
+        "--rpc-url",
+        rpc.as_str(),
+        "--resume",
+        "--network",
+        "tempo",
+        "--tempo.owner-signature",
+        &approval,
+        "--tempo.owner",
+        "env://CA_UNSET_OWNER_KEY",
+    ]);
+    cmd.assert_success();
+    assert_eq!(provider.get_transaction_count(account).await.unwrap(), 3);
+}
+
 /// `--resume` runs the script again when the owner keys that the wallet options provide do not
 /// reach a configurable account's threshold, so that the script can provide the others, here with
 /// `vm.rememberKey`.
@@ -11308,8 +11758,10 @@ contract CaOfflineScript is Script {
              (`--p256 --private-key <KEY>` for a raw P-256 owner), or with a passkey: a WebAuthn \
              assertion whose challenge is the digest, saved as JSON with the credential's public \
              key. Then send the transactions by running the same command with `--resume` instead \
-             of `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. \
-             Approvals are kept once given, so they can be collected over several runs.\n",
+             of `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. An \
+             owner can also resume with their own key, given with `--tempo.owner`, \
+             `--private-key` or a keystore, which approves the transactions directly. Approvals \
+             are kept once given, so they can be collected over several runs.\n",
             missing[0], missing[1]
         )
     };
@@ -12069,7 +12521,7 @@ contract CaChecksScript is Script {
              not fit in one simulated block, and a node simulates at most 256 blocks; split the \
              script so that at most 256 operations run up to the last transaction of a \
              configurable account with offline owners; server returned an error response: error \
-             code -38013: err: intrinsic gas too high -- CallGasCostMoreThanGasLimit"
+             code -38013: err: intrinsic gas too low"
                 .to_string(),
         ),
         (
@@ -12517,6 +12969,28 @@ contract BroadcastsThroughTwoUrls is Base {
     }
 }
 "#;
+
+#[forgetest]
+fn missing_explicit_dotenv_json(cmd: _) {
+    cmd.env("FOUNDRY_ENV_FILE", ".env.missing");
+    cmd.args(["script", "Deploy", "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": false,
+  "data": null,
+  "errors": [{"level": "error", "code": "config.error", "message": "Failed to load FOUNDRY_ENV_FILE .env.missing: [..]"}],
+  "warnings": []
+}
+"#]],
+        )
+        .stderr_eq(str![[r#"
+Error: Failed to load FOUNDRY_ENV_FILE .env.missing: [..]
+
+"#]]);
+}
 
 // With `--json`, a failure ends stdout with an envelope whose code tells reverts and config
 // failures apart, while stderr is unchanged.
@@ -13101,4 +13575,43 @@ async fn script_retries_rejection_in_later_sequence_on_chain_fork(prj: _, cmd: _
     cmd.args(["script", "BroadcastsThroughTwoUrls", "--broadcast"]).assert_success();
     let sender = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
     assert_eq!(api.transaction_count(sender, None).await.unwrap(), U256::from(1));
+}
+
+// Decoding internal calls collects the contract sources that a plain script run skips.
+#[forgetest]
+fn script_decode_internal(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "Internal.s.sol",
+        r#"
+contract InternalScript {
+    uint256 public value;
+
+    function run() external {
+        set(1);
+    }
+
+    function set(uint256 newValue) internal {
+        value = newValue;
+    }
+}
+"#,
+    );
+
+    cmd.arg("script").arg(&script).args(["--decode-internal", "-vvvv"]).assert_success().stdout_eq(
+        str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Traces:
+  [22285] InternalScript::run()
+    ├─ [22132] InternalScript::set(uint256)(1)
+    │   └─ ← 
+    └─ ← [Stop]
+
+
+Script ran successfully.
+[GAS]
+
+"#]],
+    );
 }

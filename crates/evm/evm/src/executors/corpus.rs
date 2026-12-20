@@ -40,7 +40,8 @@ use super::corpus_io::{
 use crate::{
     executors::{
         Executor, RawCallResult,
-        campaign::{CampaignCallKind, execute_invariant_replay_tx},
+        campaign::{CampaignCallKind, execute_invariant_replay_tx_with},
+        fuzz::input_to_state_patches,
         invariant::execute_tx,
     },
     inspectors::{CmpOperands, EdgeIndexMap},
@@ -58,7 +59,7 @@ use foundry_cheatcodes::Vm::{
 use foundry_common::{ContractsByAddress, ContractsByArtifact, TestFunctionExt, sh_warn};
 use foundry_config::FuzzCorpusConfig;
 use foundry_evm_core::{
-    constants::{CALLER, CHEATCODE_ADDRESS},
+    constants::{CALLER, CHEATCODE_ADDRESS, MAGIC_ASSUME},
     evm::FoundryEvmNetwork,
 };
 use foundry_evm_coverage::MAX_EDGE_COUNT;
@@ -68,13 +69,15 @@ use foundry_evm_fuzz::{
         ArtifactFilters, FuzzRunIdentifiedContracts, InvariantContract, SenderFilters,
         TargetedContracts,
     },
-    sequence::{ComparisonHint, CorpusEntryView, SequenceGenerator, SequencePlan},
+    sequence::{
+        CmpHints, ComparisonHint, CorpusEntryView, SequenceGenerator, SequencePlan, WordPatch,
+    },
 };
 use parking_lot::{Condvar, Mutex};
 use proptest::test_runner::TestRunner;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fmt,
     path::{Path, PathBuf},
     sync::{
@@ -115,10 +118,10 @@ struct CorpusEntry {
     // Corpus call sequence.
     #[serde(skip_serializing)]
     tx_seq: Vec<BasicTxDetails>,
-    // Per-call EVM comparison operands observed while executing this corpus entry.
-    // Parallel to `tx_seq`. Empty inner vec means "no cmp data for this call".
+    // Per-call cmp mutation hints observed while executing this corpus entry.
+    // Parallel to `tx_seq`. Empty hints mean "no cmp data for this call".
     #[serde(skip_serializing)]
-    cmp_seq: Vec<Vec<ComparisonHint>>,
+    cmp_seq: Vec<CmpHints>,
     // Whether this corpus is favored, i.e. producing new finds more often than
     // `FAVORABILITY_THRESHOLD`.
     is_favored: bool,
@@ -137,11 +140,7 @@ impl CorpusEntry {
     }
 
     /// Creates a corpus entry with the given UUID and per-call cmp operand log.
-    pub fn new_with_cmp(
-        tx_seq: Vec<BasicTxDetails>,
-        cmp_seq: Vec<Vec<ComparisonHint>>,
-        uuid: Uuid,
-    ) -> Self {
+    pub fn new_with_cmp(tx_seq: Vec<BasicTxDetails>, cmp_seq: Vec<CmpHints>, uuid: Uuid) -> Self {
         Self {
             uuid,
             total_mutations: 0,
@@ -209,7 +208,7 @@ pub fn persist_corpus_seed(
     for dir in canonical_replay_dirs(root) {
         for entry in read_corpus_dir(&dir) {
             match entry.read_tx_seq() {
-                Ok(existing) if same_tx_sequence(&existing, &tx_seq) => {
+                Ok(existing) if existing == tx_seq => {
                     return Ok(Some(entry.path));
                 }
                 Ok(_) => {}
@@ -220,18 +219,6 @@ pub fn persist_corpus_seed(
     let corpus_dir = root.join(format!("{WORKER}0")).join(CORPUS_DIR);
     foundry_common::fs::create_dir_all(&corpus_dir)?;
     CorpusEntry::new(tx_seq).write_to_disk_in(&corpus_dir, config.corpus_gzip).map(Some)
-}
-
-fn same_tx_sequence(left: &[BasicTxDetails], right: &[BasicTxDetails]) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right).all(|(left, right)| {
-            left.warp == right.warp
-                && left.roll == right.roll
-                && left.sender == right.sender
-                && left.call_details.target == right.call_details.target
-                && left.call_details.calldata == right.call_details.calldata
-                && left.call_details.value == right.call_details.value
-        })
 }
 
 fn link_corpus_file(from: &Path, to: &Path) -> bool {
@@ -251,7 +238,7 @@ fn link_corpus_file(from: &Path, to: &Path) -> bool {
                 .read_tx_seq()
                 .ok()
                 .zip(entry(to).read_tx_seq().ok())
-                .is_some_and(|(from, to)| same_tx_sequence(&from, &to));
+                .is_some_and(|(from, to)| from == to);
             if !matches {
                 debug!(target: "corpus", from=?from, to=?to, "conflicting corpus file already exists");
             }
@@ -275,7 +262,7 @@ fn accept_synced_corpus_file(
             uuid: entry.uuid,
             timestamp: entry.timestamp,
         };
-        if existing.read_tx_seq().is_ok_and(|existing| same_tx_sequence(&existing, tx_seq)) {
+        if existing.read_tx_seq().is_ok_and(|existing| existing == tx_seq) {
             if let Err(err) = std::fs::remove_file(&entry.path) {
                 debug!(target: "corpus", %err, "failed to remove synced corpus link {}", entry.path.display());
                 return false;
@@ -310,8 +297,26 @@ struct ReplayOutcome {
     new_coverage: bool,
     /// Whether replay hit a first-time edge (advances the per-worker "time since new edge" timer).
     new_edge: bool,
-    cmp_seq: Vec<Vec<ComparisonHint>>,
+    cmp_seq: Vec<CmpHints>,
     failed_replays: usize,
+}
+
+impl ReplayOutcome {
+    fn new(len: usize) -> Self {
+        Self {
+            keep_entry: true,
+            new_coverage: false,
+            new_edge: false,
+            cmp_seq: Vec::with_capacity(len),
+            failed_replays: 0,
+        }
+    }
+
+    fn unmatched(&mut self, reject: bool) {
+        self.failed_replays += 1;
+        self.cmp_seq.push(CmpHints::default());
+        self.keep_entry = !reject;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -338,6 +343,21 @@ pub(crate) struct ReplayTarget<'a> {
     pub(crate) dynamic: Option<&'a DynamicTargetCtx<'a>>,
     /// Current invariant sender policy; persisted transactions from other senders are rejected.
     pub(crate) senders: Option<&'a SenderFilters>,
+}
+
+impl ReplayTarget<'_> {
+    fn can_replay(self, tx: &BasicTxDetails) -> bool {
+        WorkerCorpus::can_replay_tx(tx, self.stateless, self.fuzzed_contracts, self.senders)
+    }
+}
+
+/// How a corpus sequence is replayed.
+#[derive(Clone, Copy)]
+struct ReplayOptions {
+    trace_sync: bool,
+    reject_unmatched_function: bool,
+    /// Whether to measure cmp word patches for each call.
+    solve_patches: bool,
 }
 
 struct ReplayCoverage<'a> {
@@ -428,12 +448,21 @@ impl WorkerCorpusSeed {
         }
     }
 
+    /// Loads and replays the persisted corpus.
+    ///
+    /// `patch_workers` is the number of workers that [`Self::clone_for_worker`] shares the corpus
+    /// between when cmp word patches are measured. Each patch costs extra calls and only worker 0
+    /// mutates with them, so only its entries are solved.
     pub(crate) fn load_from_disk<FEN: FoundryEvmNetwork>(
         config: &FuzzCorpusConfig,
         replay_root: Option<&Path>,
         executor: Option<&Executor<FEN>>,
         target: ReplayTarget<'_>,
+        patch_workers: Option<usize>,
     ) -> Result<Self> {
+        // Whether worker 0 gets the entry in this in-memory corpus slot.
+        let solves =
+            |slot: usize| patch_workers.is_some_and(|workers| slot.is_multiple_of(workers));
         let mut seed = Self::empty(config).with_optimization_state(config);
         let Some(corpus_dir) = &config.corpus_dir else {
             return Ok(seed);
@@ -451,6 +480,7 @@ impl WorkerCorpusSeed {
 
         // Validate optimization seeds with the same ordered replay as ordinary corpus entries.
         // A static target check would reject calls to contracts created earlier in the sequence.
+        let mut seed_cmp_seq = Vec::new();
         if !seed.optimization_best_sequence.is_empty()
             && let Some(executor) = executor
         {
@@ -460,18 +490,21 @@ impl WorkerCorpusSeed {
                 sancov_history_map: &mut seed.sancov_history_map,
                 metrics: Some(&mut seed.metrics),
             };
-            let ReplayOutcome { keep_entry, new_edge, failed_replays, .. } =
+            let ReplayOutcome { keep_entry, new_edge, cmp_seq, failed_replays, .. } =
                 replay_corpus_sequence(
                     &seed.optimization_best_sequence,
                     executor,
                     target,
                     coverage,
+                    solves(0),
                 )?;
             seed.failed_replays += failed_replays;
             if new_edge {
                 seed.last_new_edge_at = Some(Instant::now());
             }
-            if !keep_entry {
+            if keep_entry {
+                seed_cmp_seq = cmp_seq;
+            } else {
                 seed.optimization_best_value = None;
                 seed.optimization_best_sequence.clear();
             }
@@ -480,7 +513,11 @@ impl WorkerCorpusSeed {
         // Seed in-memory corpus with the persisted optimization best sequence so the mutation
         // engine can build on it in future runs.
         if !seed.optimization_best_sequence.is_empty() {
-            seed.in_memory_corpus.push(CorpusEntry::new(seed.optimization_best_sequence.clone()));
+            seed.in_memory_corpus.push(CorpusEntry::new_with_cmp(
+                seed.optimization_best_sequence.clone(),
+                seed_cmp_seq,
+                Uuid::new_v4(),
+            ));
             seed.metrics.corpus_count += 1;
         }
 
@@ -514,6 +551,11 @@ impl WorkerCorpusSeed {
             }
         }
 
+        // Patches are solved for the slots worker 0 gets before replay drops any entry, so each
+        // kept entry is queued for the worker its slot was solved for.
+        let first_slot = seed.in_memory_corpus.len();
+        let workers = patch_workers.unwrap_or(1);
+        let mut shards = vec![VecDeque::new(); workers];
         let coverage = ReplayCoverage {
             history_map: &mut seed.history_map,
             edge_indices: &mut seed.edge_indices,
@@ -521,8 +563,10 @@ impl WorkerCorpusSeed {
             metrics: Some(&mut seed.metrics),
         };
         let sequences = entries.iter().map(|(_, tx_seq)| tx_seq.as_slice()).collect::<Vec<_>>();
-        let outcomes = replay_corpus_sequences(&sequences, executor, target, coverage)?;
-        for ((entry, tx_seq), outcome) in entries.into_iter().zip(outcomes) {
+        let outcomes = replay_corpus_sequences(&sequences, executor, target, coverage, |index| {
+            solves(first_slot + index)
+        })?;
+        for (index, ((entry, tx_seq), outcome)) in entries.into_iter().zip(outcomes).enumerate() {
             let ReplayOutcome { keep_entry, new_edge, cmp_seq, failed_replays, .. } = outcome;
             seed.failed_replays += failed_replays;
             // Start the timer at the baseline load if replay hit a first-time edge.
@@ -540,7 +584,19 @@ impl WorkerCorpusSeed {
                 tx_seq.len(),
                 entry.path.display()
             );
-            seed.in_memory_corpus.push(CorpusEntry::new_with_cmp(tx_seq, cmp_seq, entry.uuid));
+            shards[(first_slot + index) % workers]
+                .push_back(CorpusEntry::new_with_cmp(tx_seq, cmp_seq, entry.uuid));
+        }
+        // Deal the queues back in slot order. Only entries dealt after a queue runs short, near
+        // the end, land on another worker, and worker 0's queue is used last.
+        for slot in first_slot.. {
+            let Some(entry) = shards[slot % workers]
+                .pop_front()
+                .or_else(|| shards.iter_mut().rev().find_map(VecDeque::pop_front))
+            else {
+                break;
+            };
+            seed.in_memory_corpus.push(entry);
         }
 
         Ok(seed)
@@ -825,9 +881,16 @@ fn replay_corpus_sequence<FEN: FoundryEvmNetwork>(
     executor: &Executor<FEN>,
     target: ReplayTarget<'_>,
     coverage: ReplayCoverage<'_>,
+    solve_patches: bool,
 ) -> Result<ReplayOutcome> {
     let mut executor = executor.clone();
-    replay_corpus_sequence_with_executor(tx_seq, &mut executor, target, coverage, false, true)
+    replay_corpus_sequence_with_executor(
+        tx_seq,
+        &mut executor,
+        target,
+        coverage,
+        ReplayOptions { trace_sync: false, reject_unmatched_function: true, solve_patches },
+    )
 }
 
 fn replay_corpus_sequence_with_executor<FEN: FoundryEvmNetwork>(
@@ -835,93 +898,111 @@ fn replay_corpus_sequence_with_executor<FEN: FoundryEvmNetwork>(
     executor: &mut Executor<FEN>,
     target: ReplayTarget<'_>,
     mut coverage: ReplayCoverage<'_>,
-    trace_sync: bool,
-    reject_unmatched_function: bool,
+    options: ReplayOptions,
 ) -> Result<ReplayOutcome> {
-    let mut cmp_seq = Vec::with_capacity(tx_seq.len());
-    let mut failed_replays = 0;
-    let mut new_coverage_for_entry = false;
-    let mut new_edge_for_entry = false;
-    let mut created: Vec<Address> = Vec::new();
+    let ReplayOptions { trace_sync, reject_unmatched_function, solve_patches } = options;
+    let mut outcome = ReplayOutcome::new(tx_seq.len());
+    let mut created = Vec::new();
 
     for tx in tx_seq {
-        if WorkerCorpus::can_replay_tx(
-            tx,
-            target.stateless,
-            target.fuzzed_contracts,
-            target.senders,
-        ) {
-            let (kind, mut call_result) = if target.fuzzed_contracts.is_some() {
-                execute_invariant_replay_tx(executor, tx)?
-            } else {
-                (CampaignCallKind::Accepted, execute_tx(executor, tx)?)
-            };
-            cmp_seq.push(ComparisonHint::applicable(
-                &tx.call_details.calldata,
-                call_result
-                    .evm_cmp_values
-                    .take()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|cmp| ComparisonHint { lhs: cmp.op1, rhs: cmp.op2 }),
-            ));
-            let (new_coverage, is_edge) = call_result.merge_all_coverage(
-                coverage.history_map,
-                coverage.edge_indices,
-                coverage.sancov_history_map,
-            );
-            if new_coverage {
-                new_coverage_for_entry = true;
-                new_edge_for_entry |= is_edge;
-                if let Some(metrics) = coverage.metrics.as_deref_mut() {
-                    metrics.update_seen(is_edge);
-                }
-            }
-
-            if kind == CampaignCallKind::Accepted {
-                register_replay_created(
-                    &call_result.state_changeset,
-                    target.dynamic,
-                    target.fuzzed_contracts,
-                    &mut created,
-                );
-            }
-
-            if trace_sync {
-                trace!(
-                    target: "corpus",
-                    %new_coverage,
-                    ?tx,
-                    "replayed tx for syncing",
-                );
-            }
-        } else {
-            cmp_seq.push(Vec::new());
-            failed_replays += 1;
-
+        if !target.can_replay(tx) {
             // The campaign executes loaded sequences verbatim, so a persisted sequence with any
             // transaction outside the current targets, selectors, or senders must be dropped.
-            if reject_unmatched_function {
-                rollback_replay_created(target.fuzzed_contracts, created);
-                return Ok(ReplayOutcome {
-                    keep_entry: false,
-                    new_coverage: new_coverage_for_entry,
-                    new_edge: new_edge_for_entry,
-                    cmp_seq,
-                    failed_replays,
-                });
+            outcome.unmatched(reject_unmatched_function);
+            if !outcome.keep_entry {
+                break;
             }
+            continue;
+        }
+        let ReplayedCall { new_coverage, new_edge, cmp } =
+            replay_call(executor, tx, target, &mut coverage, solve_patches, &mut created)?;
+        outcome.cmp_seq.push(cmp);
+        if new_coverage {
+            outcome.new_coverage = true;
+            outcome.new_edge |= new_edge;
+        }
+        if trace_sync {
+            trace!(target: "corpus", %new_coverage, ?tx, "replayed tx for syncing");
         }
     }
     rollback_replay_created(target.fuzzed_contracts, created);
+    Ok(outcome)
+}
 
-    Ok(ReplayOutcome {
-        keep_entry: true,
-        new_coverage: new_coverage_for_entry,
-        new_edge: new_edge_for_entry,
-        cmp_seq,
-        failed_replays,
-    })
+/// A replayed call with what it added to the corpus.
+struct ReplayedCall {
+    new_coverage: bool,
+    new_edge: bool,
+    cmp: CmpHints,
+}
+
+/// Replays `tx` and measures its cmp hints.
+///
+/// Coverage is merged before the call is committed, so patches are measured only for calls that
+/// add coverage, on the state the call ran on. They are not persisted.
+fn replay_call<FEN: FoundryEvmNetwork>(
+    executor: &mut Executor<FEN>,
+    tx: &BasicTxDetails,
+    target: ReplayTarget<'_>,
+    coverage: &mut ReplayCoverage<'_>,
+    solve_patches: bool,
+    created: &mut Vec<Address>,
+) -> Result<ReplayedCall> {
+    let mut merge_and_solve = |executor: &Executor<FEN>, result: &mut RawCallResult<FEN>| {
+        let (new_coverage, new_edge) = result.merge_all_coverage(
+            coverage.history_map,
+            coverage.edge_indices,
+            coverage.sancov_history_map,
+        );
+        // Calls rejected by `vm.assume` are not kept, so their patches would go unused.
+        let function = if new_coverage && solve_patches && result.result.as_ref() != MAGIC_ASSUME {
+            match target.fuzzed_contracts {
+                Some(contracts) => contracts.targets().fuzzed_artifacts(tx).1.cloned(),
+                None => target.stateless.map(|stateless| stateless.function.clone()),
+            }
+        } else {
+            None
+        };
+        let patches = function.map_or_else(Vec::new, |function| {
+            input_to_state_patches(
+                executor,
+                tx,
+                &function,
+                result.evm_cmp_values.as_deref().unwrap_or_default(),
+                target.fuzzed_contracts.is_some(),
+            )
+        });
+        (new_coverage, new_edge, patches)
+    };
+    let (kind, mut result, (new_coverage, new_edge, patches)) = if target.fuzzed_contracts.is_some()
+    {
+        execute_invariant_replay_tx_with(executor, tx, merge_and_solve)?
+    } else {
+        let mut result = execute_tx(executor, tx)?;
+        let merged = merge_and_solve(executor, &mut result);
+        (CampaignCallKind::Accepted, result, merged)
+    };
+    let operands = ComparisonHint::applicable(
+        &tx.call_details.calldata,
+        result
+            .evm_cmp_values
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|cmp| ComparisonHint { lhs: cmp.op1, rhs: cmp.op2 }),
+    );
+    if new_coverage && let Some(metrics) = coverage.metrics.as_deref_mut() {
+        metrics.update_seen(new_edge);
+    }
+    if kind == CampaignCallKind::Accepted {
+        register_replay_created(
+            &result.state_changeset,
+            target.dynamic,
+            target.fuzzed_contracts,
+            created,
+        );
+    }
+    Ok(ReplayedCall { new_coverage, new_edge, cmp: CmpHints { operands, patches } })
 }
 
 /// Replays persisted corpus sequences, executing each distinct prefix once.
@@ -931,11 +1012,14 @@ fn replay_corpus_sequence_with_executor<FEN: FoundryEvmNetwork>(
 /// entry. The sequences are merged into a prefix tree that is replayed depth first, and the state
 /// is cloned where sequences diverge. The outcomes are in input order and match replaying each
 /// sequence on its own clone of `executor`, except that coverage is merged in tree order.
+///
+/// `solves` tells whether cmp word patches are measured for the sequence at an input index.
 fn replay_corpus_sequences<FEN: FoundryEvmNetwork>(
     sequences: &[&[BasicTxDetails]],
     executor: &Executor<FEN>,
     target: ReplayTarget<'_>,
-    coverage: ReplayCoverage<'_>,
+    mut coverage: ReplayCoverage<'_>,
+    solves: impl Fn(usize) -> bool,
 ) -> Result<Vec<ReplayOutcome>> {
     /// A call in the prefix tree; node 0 is the empty prefix.
     #[derive(Default)]
@@ -943,16 +1027,15 @@ fn replay_corpus_sequences<FEN: FoundryEvmNetwork>(
         tx: Option<&'a BasicTxDetails>,
         parent: usize,
         children: Vec<usize>,
-        replayed: bool,
-        new_coverage: bool,
-        new_edge: bool,
-        cmp: Vec<ComparisonHint>,
+        /// Whether a sequence that measures patches runs this call.
+        solve: bool,
+        replayed: Option<ReplayedCall>,
     }
 
-    let ReplayCoverage { history_map, edge_indices, sancov_history_map, mut metrics } = coverage;
     let mut nodes = vec![Node::default()];
     let mut ends = Vec::with_capacity(sequences.len());
-    for sequence in sequences {
+    for (index, sequence) in sequences.iter().enumerate() {
+        let solve = solves(index);
         let mut node = 0;
         for tx in *sequence {
             node = if let Some(child) =
@@ -965,6 +1048,7 @@ fn replay_corpus_sequences<FEN: FoundryEvmNetwork>(
                 nodes[node].children.push(child);
                 child
             };
+            nodes[node].solve |= solve;
         }
         ends.push(node);
     }
@@ -981,48 +1065,19 @@ fn replay_corpus_sequences<FEN: FoundryEvmNetwork>(
     while let Some((node, mut executor, created_len)) = pending.pop() {
         rollback_replay_created(target.fuzzed_contracts, created.split_off(created_len));
         let tx = nodes[node].tx.expect("only the root has no call");
-        if !WorkerCorpus::can_replay_tx(
-            tx,
-            target.stateless,
-            target.fuzzed_contracts,
-            target.senders,
-        ) {
+        if !target.can_replay(tx) {
             debug!(target: "corpus", ?tx, "persisted call is outside the current targets");
             continue;
         }
 
-        let (kind, mut call_result) = if target.fuzzed_contracts.is_some() {
-            execute_invariant_replay_tx(&mut executor, tx)?
-        } else {
-            (CampaignCallKind::Accepted, execute_tx(&mut executor, tx)?)
-        };
-        let cmp = ComparisonHint::applicable(
-            &tx.call_details.calldata,
-            call_result
-                .evm_cmp_values
-                .take()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|cmp| ComparisonHint { lhs: cmp.op1, rhs: cmp.op2 }),
-        );
-        let (new_coverage, new_edge) =
-            call_result.merge_all_coverage(history_map, edge_indices, sancov_history_map);
-        if new_coverage && let Some(metrics) = metrics.as_deref_mut() {
-            metrics.update_seen(new_edge);
-        }
-        if kind == CampaignCallKind::Accepted {
-            register_replay_created(
-                &call_result.state_changeset,
-                target.dynamic,
-                target.fuzzed_contracts,
-                &mut created,
-            );
-        }
-        let replayed = &mut nodes[node];
-        replayed.replayed = true;
-        replayed.new_coverage = new_coverage;
-        replayed.new_edge = new_edge;
-        replayed.cmp = cmp;
+        nodes[node].replayed = Some(replay_call(
+            &mut executor,
+            tx,
+            target,
+            &mut coverage,
+            nodes[node].solve,
+            &mut created,
+        )?);
 
         // The first child continues on this state; later children get their own clone.
         if let Some((&first, rest)) = nodes[node].children.split_first() {
@@ -1042,26 +1097,17 @@ fn replay_corpus_sequences<FEN: FoundryEvmNetwork>(
                 path.push(node);
                 node = nodes[node].parent;
             }
-            let mut outcome = ReplayOutcome {
-                keep_entry: true,
-                new_coverage: false,
-                new_edge: false,
-                cmp_seq: Vec::with_capacity(path.len()),
-                failed_replays: 0,
-            };
+            let mut outcome = ReplayOutcome::new(path.len());
             for &node in path.iter().rev() {
-                let node = &nodes[node];
-                if !node.replayed {
+                let Some(call) = &nodes[node].replayed else {
                     // Loaded sequences run verbatim, so a call outside the current targets,
                     // selectors, or senders drops the entry.
-                    outcome.keep_entry = false;
-                    outcome.failed_replays = 1;
-                    outcome.cmp_seq.push(Vec::new());
+                    outcome.unmatched(true);
                     break;
-                }
-                outcome.new_coverage |= node.new_coverage;
-                outcome.new_edge |= node.new_edge;
-                outcome.cmp_seq.push(node.cmp.clone());
+                };
+                outcome.new_coverage |= call.new_coverage;
+                outcome.new_edge |= call.new_edge;
+                outcome.cmp_seq.push(call.cmp.clone());
             }
             outcome
         })
@@ -1122,7 +1168,13 @@ impl WorkerCorpus {
         target: ReplayTarget<'_>,
     ) -> Result<Self> {
         let seed = if id == 0 {
-            WorkerCorpusSeed::load_from_disk(&config, replay_root, executor, target)?
+            WorkerCorpusSeed::load_from_disk(
+                &config,
+                replay_root,
+                executor,
+                target,
+                config.mutates_evm_comparisons().then_some(1),
+            )?
         } else {
             WorkerCorpusSeed::empty(&config).with_optimization_state(&config)
         };
@@ -1183,10 +1235,11 @@ impl WorkerCorpus {
         &mut self,
         inputs: &[BasicTxDetails],
         cmp_seq: &[Vec<CmpOperands>],
+        patch_seq: &[Vec<WordPatch>],
         new_coverage: bool,
         optimization: Option<(I256, &[BasicTxDetails])>,
     ) {
-        self.process_inputs_inner(inputs, cmp_seq, new_coverage, optimization, true);
+        self.process_inputs_inner(inputs, cmp_seq, patch_seq, new_coverage, optimization, true);
     }
 
     /// Updates worker-local corpus state and persists interesting inputs immediately, while
@@ -1198,16 +1251,18 @@ impl WorkerCorpus {
         &mut self,
         inputs: &[BasicTxDetails],
         cmp_seq: &[Vec<CmpOperands>],
+        patch_seq: &[Vec<WordPatch>],
         new_coverage: bool,
         optimization: Option<(I256, &[BasicTxDetails])>,
     ) {
-        self.process_inputs_inner(inputs, cmp_seq, new_coverage, optimization, false);
+        self.process_inputs_inner(inputs, cmp_seq, patch_seq, new_coverage, optimization, false);
     }
 
     fn process_inputs_inner(
         &mut self,
         inputs: &[BasicTxDetails],
         cmp_seq: &[Vec<CmpOperands>],
+        patch_seq: &[Vec<WordPatch>],
         new_coverage: bool,
         optimization: Option<(I256, &[BasicTxDetails])>,
         persist_optimization: bool,
@@ -1262,22 +1317,27 @@ impl WorkerCorpus {
         //
         // `inputs` can be empty when every call was discarded/popped but new coverage was
         // still recorded; there's nothing to persist, so skip without inserting an entry.
-        let corpus_inputs = if improved_optimization && (!new_coverage || inputs.is_empty()) {
-            self.optimization_best_sequence.clone()
-        } else {
-            inputs.to_vec()
-        };
+        let stores_best = improved_optimization && (!new_coverage || inputs.is_empty());
+        let corpus_inputs =
+            if stores_best { self.optimization_best_sequence.clone() } else { inputs.to_vec() };
         if corpus_inputs.is_empty() {
             return;
         }
         let corpus_cmp_seq = cmp_seq
             .iter()
             .zip(&corpus_inputs)
-            .map(|(values, tx)| {
-                ComparisonHint::applicable(
+            .enumerate()
+            .map(|(index, (values, tx))| CmpHints {
+                operands: ComparisonHint::applicable(
                     &tx.call_details.calldata,
                     values.iter().map(|cmp| ComparisonHint { lhs: cmp.op1, rhs: cmp.op2 }),
-                )
+                ),
+                // Patches are offsets into `inputs`, so they do not fit the best sequence.
+                patches: if stores_best {
+                    Vec::new()
+                } else {
+                    patch_seq.get(index).cloned().unwrap_or_default()
+                },
             })
             .collect();
         let corpus = CorpusEntry::new_with_cmp(corpus_inputs, corpus_cmp_seq, Uuid::new_v4());
@@ -1431,10 +1491,9 @@ impl WorkerCorpus {
 
             let exec = executor.clone();
 
-            let raw = match exec.call_raw(CALLER, invariant_contract.address, calldata, U256::ZERO)
-            {
-                Ok(raw) => raw,
-                Err(_) => continue,
+            let Ok(raw) = exec.call_raw(CALLER, invariant_contract.address, calldata, U256::ZERO)
+            else {
+                continue;
             };
             if raw.reverted {
                 continue;
@@ -1640,8 +1699,12 @@ impl WorkerCorpus {
                     &mut replay_executor,
                     target,
                     coverage,
-                    true,
-                    false,
+                    ReplayOptions {
+                        trace_sync: true,
+                        reject_unmatched_function: false,
+                        // The strict pass runs after fuzzing stops, so its patches would go unused.
+                        solve_patches: !strict && self.config.mutates_evm_comparisons(),
+                    },
                 )?;
 
             let sync_path = &entry.path;
@@ -1748,11 +1811,7 @@ impl WorkerCorpus {
     #[instrument(skip_all)]
     fn export_to_workers(&mut self, num_workers: usize) -> Result<()> {
         assert_eq!(self.id, 0, "master worker only");
-        if self.worker_dir.is_none() {
-            return Ok(());
-        }
-
-        let worker_dir = self.worker_dir.as_ref().unwrap();
+        let Some(worker_dir) = &self.worker_dir else { return Ok(()) };
         let master_corpus_dir = worker_dir.join(CORPUS_DIR);
         let startup_entries = if let Some(replay_dirs) = &self.initial_export_dirs {
             let mut seen_entries = HashSet::new();
@@ -1797,12 +1856,8 @@ impl WorkerCorpus {
         }
 
         let mut any_distributed = false;
-        let mut startup_delivered = true;
-        for path in &startup_entries {
-            let Some(name) = path.file_name() else {
-                startup_delivered = false;
-                continue;
-            };
+        let mut distribute = |path: &Path| {
+            let Some(name) = path.file_name() else { return false };
             let mut delivered_to_all = true;
             for target_dir in &target_dirs {
                 let sync_path = target_dir.join(name);
@@ -1813,22 +1868,14 @@ impl WorkerCorpus {
                     delivered_to_all = false;
                 }
             }
-            startup_delivered &= delivered_to_all;
+            delivered_to_all
+        };
+        let mut startup_delivered = true;
+        for path in &startup_entries {
+            startup_delivered &= distribute(path);
         }
-
         for (index, path) in pending_entries {
-            let Some(name) = path.file_name() else { continue };
-            let mut delivered_to_all = true;
-            for target_dir in &target_dirs {
-                let sync_path = target_dir.join(name);
-                if link_corpus_file(&path, &sync_path) {
-                    any_distributed = true;
-                    trace!(target: "corpus", name=%name.to_string_lossy(), ?target_dir, "distributed corpus");
-                } else {
-                    delivered_to_all = false;
-                }
-            }
-            if delivered_to_all {
+            if distribute(&path) {
                 delivered.insert(index);
             }
         }
@@ -1978,32 +2025,34 @@ impl WorkerCorpus {
     }
 }
 
+fn observed_tx(call: &ObservedCall) -> BasicTxDetails {
+    BasicTxDetails {
+        warp: None,
+        roll: None,
+        sender: call.caller,
+        call_details: CallDetails {
+            target: call.target,
+            calldata: call.calldata.clone(),
+            value: call.value,
+            gas_price: None,
+            gas_starvation: None,
+        },
+    }
+}
+
 fn sequence_from_observed(
     observed: &[ObservedCall],
     targets: &TargetedContracts,
     senders: &SenderFilters,
-    first_delay: Option<(Option<U256>, Option<U256>)>,
+    mut first_delay: Option<(Option<U256>, Option<U256>)>,
 ) -> Vec<BasicTxDetails> {
-    let mut first_delay = first_delay;
     observed
         .iter()
-        .filter_map(|call| {
-            let mut tx = BasicTxDetails {
-                warp: None,
-                roll: None,
-                sender: call.caller,
-                call_details: CallDetails {
-                    target: call.target,
-                    calldata: call.calldata.clone(),
-                    value: call.value,
-                },
-            };
-            (targets.can_replay(&tx) && senders.allows(tx.sender)).then(|| {
-                let (warp, roll) = first_delay.take().unwrap_or((None, None));
-                tx.warp = warp;
-                tx.roll = roll;
-                tx
-            })
+        .map(observed_tx)
+        .filter(|tx| targets.can_replay(tx) && senders.allows(tx.sender))
+        .map(|mut tx| {
+            (tx.warp, tx.roll) = first_delay.take().unwrap_or_default();
+            tx
         })
         .collect()
 }
@@ -2062,12 +2111,7 @@ fn sequence_from_test_trace(
         let tx = BasicTxDetails {
             warp: next_timestamp.checked_sub(timestamp).filter(|delay| !delay.is_zero()),
             roll: next_block_number.checked_sub(block_number).filter(|delay| !delay.is_zero()),
-            sender: call.caller,
-            call_details: CallDetails {
-                target: call.target,
-                calldata: call.calldata.clone(),
-                value: call.value,
-            },
+            ..observed_tx(call)
         };
         if targets.can_replay(&tx) && senders.allows(tx.sender) {
             timestamp = next_timestamp;
@@ -2145,10 +2189,11 @@ mod tests {
     };
     use alloy_dyn_abi::DynSolValue;
     use alloy_json_abi::JsonAbi;
+    use alloy_primitives::B256;
     use evm2::{EvmFeatures, bytecode::Bytecode, evm::InMemoryDB};
     use foundry_cheatcodes::{Cheatcodes, CheatsConfig};
     use foundry_config::FuzzDictionaryConfig;
-    use foundry_evm_core::{constants::MAGIC_ASSUME, evm::EthEvmNetwork};
+    use foundry_evm_core::evm::EthEvmNetwork;
     use foundry_evm_fuzz::{
         invariant::TargetedContract,
         strategies::{EvmFuzzState, TxGenerator},
@@ -2165,6 +2210,8 @@ mod tests {
                 target: Address::ZERO,
                 calldata: Bytes::new(),
                 value: None,
+                gas_price: None,
+                gas_starvation: None,
             },
         }
     }
@@ -2180,16 +2227,9 @@ mod tests {
         function: &Function,
         args: &[DynSolValue],
     ) -> BasicTxDetails {
-        BasicTxDetails {
-            warp: None,
-            roll: None,
-            sender: Address::ZERO,
-            call_details: foundry_evm_fuzz::CallDetails {
-                target,
-                calldata: Bytes::from(function.abi_encode_input(args).unwrap()),
-                value: None,
-            },
-        }
+        let mut tx = basic_tx_with_calldata(function.abi_encode_input(args).unwrap());
+        tx.call_details.target = target;
+        tx
     }
 
     fn empty_fuzz_state() -> EvmFuzzState {
@@ -2387,8 +2427,11 @@ mod tests {
                     sancov_history_map: &mut sancov_history_map,
                     metrics: None,
                 },
-                false,
-                true,
+                ReplayOptions {
+                    trace_sync: false,
+                    reject_unmatched_function: true,
+                    solve_patches: false,
+                },
             )
             .unwrap();
             assert!(outcome.keep_entry);
@@ -2533,7 +2576,7 @@ mod tests {
 
         assert!(worker.new_entry_indices.is_empty());
         let exported = read_corpus_dir(&master_sync).next().unwrap().read_tx_seq().unwrap();
-        assert!(same_tx_sequence(&exported, &[basic_tx_with_calldata([1])]));
+        assert_eq!(exported, [basic_tx_with_calldata([1])]);
     }
 
     #[test]
@@ -2591,6 +2634,53 @@ mod tests {
             .to_string();
 
         assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn calibration_solves_patches_only_while_fuzzing() {
+        let target = Address::repeat_byte(0x11);
+        let function = Function::parse("test(uint256)").unwrap();
+        let tx = tx_for_function(target, &function, &[DynSolValue::Uint(U256::from(7), 256)]);
+        for (strict, expected) in
+            [(false, vec![WordPatch { offset: 4, word: U256::from(42) }]), (true, vec![])]
+        {
+            let corpus_root = temp_corpus_dir();
+            let mut worker = empty_worker_corpus(0, corpus_root.clone());
+            assert!(worker.config.mutates_evm_comparisons());
+            let mut executor = sync_test_executor(corpus_root.clone(), target);
+            executor.inspector_mut().collect_evm_cmp_log(true);
+            // CALLDATALOAD(4) == 42; PUSH1 10; JUMPI; STOP; JUMPDEST; STOP.
+            executor
+                .set_code(
+                    target,
+                    Bytecode::new_raw(Bytes::from_static(&[
+                        0x60, 0x2a, 0x60, 0x04, 0x35, 0x14, 0x60, 0x0a, 0x57, 0x00, 0x5b, 0x00,
+                    ])),
+                )
+                .unwrap();
+            CorpusEntry::new(vec![tx.clone()])
+                .write_to_disk_in(&corpus_root.join("worker0").join(SYNC_DIR), false)
+                .unwrap();
+
+            worker
+                .calibrate(
+                    &executor,
+                    ReplayTarget {
+                        stateless: Some(StatelessReplayTarget {
+                            function: &function,
+                            address: target,
+                        }),
+                        fuzzed_contracts: None,
+                        dynamic: None,
+                        senders: None,
+                    },
+                    strict,
+                )
+                .unwrap();
+
+            assert_eq!(worker.in_memory_corpus.len(), 1, "strict: {strict}");
+            assert_eq!(worker.in_memory_corpus[0].cmp_seq[0].patches, expected, "strict: {strict}");
+        }
     }
 
     #[test]
@@ -2725,6 +2815,7 @@ mod tests {
             None,
             None,
             ReplayTarget { stateless: None, fuzzed_contracts: None, dynamic: None, senders: None },
+            None,
         )
         .unwrap();
         fs::create_dir_all(flat_root.join("worker1").join(CORPUS_DIR)).unwrap();
@@ -2776,7 +2867,7 @@ mod tests {
         let worker_subdir = corpus_root.join("worker1");
         let mut manager = empty_worker_corpus(1, corpus_root);
 
-        manager.process_inputs_for_campaign(&[basic_tx()], &[], true, None);
+        manager.process_inputs_for_campaign(&[basic_tx()], &[], &[], true, None);
 
         assert_eq!(manager.in_memory_corpus.len(), 1);
         assert_eq!(manager.metrics.corpus_count, 1);
@@ -2800,8 +2891,7 @@ mod tests {
         assert!(manager.time_since_new_edge().is_none());
         assert_eq!(manager.metrics.cumulative_edges_seen, 0);
 
-        let edge =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
+        let edge = EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
 
         // First-time edge starts the timer.
         assert!(manager.merge_edge_coverage(&mut edge_call(edge, 1)));
@@ -2816,7 +2906,7 @@ mod tests {
 
         // A distinct edge advances the timer.
         let other =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 1, jump_dest: U256::from(20) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 1, jump_dest: U256::from(20) };
         assert!(manager.merge_edge_coverage(&mut edge_call(other, 1)));
         let second = manager.last_new_edge_at.expect("timer present");
         assert!(second >= first);
@@ -2834,14 +2924,14 @@ mod tests {
         let worker_subdir = corpus_root.join("worker1");
         let mut manager = empty_worker_corpus(1, corpus_root);
 
-        manager.process_inputs_for_campaign(&[], &[], true, None);
+        manager.process_inputs_for_campaign(&[], &[], &[], true, None);
 
         assert_eq!(manager.in_memory_corpus.len(), 0);
         assert_eq!(manager.metrics.corpus_count, 0);
         assert_eq!(read_corpus_dir(&worker_subdir.join(CORPUS_DIR)).count(), 0);
 
         // Live processing path must also tolerate the empty sequence.
-        manager.process_inputs(&[], &[], true, None);
+        manager.process_inputs(&[], &[], &[], true, None);
         assert_eq!(manager.in_memory_corpus.len(), 0);
         assert_eq!(read_corpus_dir(&worker_subdir.join(CORPUS_DIR)).count(), 0);
     }
@@ -2853,6 +2943,7 @@ mod tests {
         let sequence = vec![basic_tx()];
         manager.process_inputs_for_campaign(
             &sequence,
+            &[],
             &[],
             false,
             Some((I256::try_from(7).unwrap(), &sequence)),
@@ -2926,13 +3017,19 @@ mod tests {
         let config = corpus_config(corpus_root.clone());
         let sequence = vec![basic_tx_with_calldata(vec![0x12, 0x34])];
 
+        let mut priced = sequence.clone();
+        priced[0].call_details.gas_price = Some(99);
+
         let first = persist_corpus_seed(&config, sequence.clone()).unwrap().unwrap();
         let second = persist_corpus_seed(&config, sequence).unwrap().unwrap();
+        // A sequence that differs only in gas price can reach other branches, so it is kept.
+        let third = persist_corpus_seed(&config, priced).unwrap().unwrap();
         let entries =
             read_corpus_dir(&corpus_root.join("worker0").join(CORPUS_DIR)).collect::<Vec<_>>();
 
         assert_eq!(first, second);
-        assert_eq!(entries.len(), 1);
+        assert_ne!(first, third);
+        assert_eq!(entries.len(), 2);
     }
 
     #[test]
@@ -2965,6 +3062,7 @@ mod tests {
         manager.process_inputs_for_campaign(
             &worse_sequence,
             &[],
+            &[],
             false,
             Some((I256::try_from(50).unwrap(), &worse_sequence)),
         );
@@ -2972,6 +3070,7 @@ mod tests {
         let better_sequence = vec![basic_tx()];
         manager.process_inputs_for_campaign(
             &better_sequence,
+            &[],
             &[],
             false,
             Some((I256::try_from(150).unwrap(), &better_sequence)),
@@ -3102,7 +3201,10 @@ mod tests {
             .map(|_| {
                 CorpusEntry::new_with_cmp(
                     vec![basic_tx()],
-                    vec![vec![ComparisonHint { lhs: cmp.op1, rhs: cmp.op2 }]],
+                    vec![CmpHints {
+                        operands: vec![ComparisonHint { lhs: cmp.op1, rhs: cmp.op2 }],
+                        patches: Vec::new(),
+                    }],
                     Uuid::new_v4(),
                 )
             })
@@ -3137,55 +3239,25 @@ mod tests {
         let bar_calldata = bar_selector.to_vec();
         let mut unknown_selector = vec![0u8; 36];
         unknown_selector[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
-        let value = U256::ONE;
-
-        let observed = vec![
-            ObservedCall {
-                depth: 1,
-                caller: observed_caller,
-                target: other,
-                calldata: Bytes::from(foo_calldata.clone()),
-                value: Some(value),
-            },
-            ObservedCall {
-                depth: 1,
-                caller: observed_caller,
-                target,
-                calldata: Bytes::from(foo_calldata),
-                value: None,
-            },
-            ObservedCall {
-                depth: 2,
-                caller: observed_caller,
-                target,
-                calldata: Bytes::from(bar_calldata),
-                value: None,
-            },
-            ObservedCall {
-                depth: 1,
-                caller: observed_caller,
-                target,
-                calldata: Bytes::from(unknown_selector),
-                value: None,
-            },
-            ObservedCall {
-                depth: 1,
-                caller: observed_caller,
-                target,
-                calldata: Bytes::from(vec![0u8; 3]),
-                value: None,
-            },
-        ];
-        let parent_tx = BasicTxDetails {
-            warp: Some(U256::from(123)),
-            roll: Some(U256::from(456)),
-            sender,
-            call_details: CallDetails {
-                target: Address::repeat_byte(0x99),
-                calldata: Bytes::new(),
-                value: None,
-            },
+        let call = |depth, target, calldata, value| ObservedCall {
+            depth,
+            caller: observed_caller,
+            target,
+            calldata: Bytes::from(calldata),
+            value,
         };
+        let observed = [
+            call(1, other, foo_calldata.clone(), Some(U256::ONE)),
+            call(1, target, foo_calldata, None),
+            call(2, target, bar_calldata, None),
+            call(1, target, unknown_selector, None),
+            call(1, target, vec![0u8; 3], None),
+        ];
+        let mut parent_tx = basic_tx();
+        parent_tx.warp = Some(U256::from(123));
+        parent_tx.roll = Some(U256::from(456));
+        parent_tx.sender = sender;
+        parent_tx.call_details.target = Address::repeat_byte(0x99);
         let mut manager = empty_worker_corpus(0, temp_corpus_dir());
 
         manager.hoist_observed_calls(
@@ -3218,25 +3290,30 @@ mod tests {
         assert_eq!(tx.call_details.value, None);
     }
 
-    #[test]
-    fn hoist_observed_calls_persists_immediately() {
+    fn observed_foo() -> (FuzzRunIdentifiedContracts, ObservedCall) {
         let target = Address::repeat_byte(0x42);
         let foo = Function::parse("foo()").unwrap();
         let selector = foo.selector();
         let targeted_contracts = targeted_contracts_with_selective_functions(target, vec![foo], []);
-        let observed = vec![ObservedCall {
+        let observed = ObservedCall {
             depth: 1,
             caller: Address::repeat_byte(0xaa),
             target,
             calldata: selector.into(),
             value: None,
-        }];
+        };
+        (targeted_contracts, observed)
+    }
+
+    #[test]
+    fn hoist_observed_calls_persists_immediately() {
+        let (targeted_contracts, observed) = observed_foo();
         let corpus_root = temp_corpus_dir();
         let worker_corpus_dir = corpus_root.join("worker1").join(CORPUS_DIR);
         let mut manager = empty_worker_corpus(1, corpus_root);
 
         manager.hoist_observed_calls(
-            &observed,
+            &[observed],
             &basic_tx(),
             &targeted_contracts,
             &SenderFilters::default(),
@@ -3249,17 +3326,7 @@ mod tests {
 
     #[test]
     fn hoist_observed_calls_skips_empty_or_non_coverage_guided_inputs() {
-        let target = Address::repeat_byte(0x42);
-        let foo = Function::parse("foo()").unwrap();
-        let selector = foo.selector();
-        let targeted_contracts = targeted_contracts_with_selective_functions(target, vec![foo], []);
-        let observed = vec![ObservedCall {
-            depth: 1,
-            caller: Address::repeat_byte(0xaa),
-            target,
-            calldata: selector.into(),
-            value: None,
-        }];
+        let (targeted_contracts, observed) = observed_foo();
 
         let mut no_corpus_config = corpus_config(temp_corpus_dir());
         no_corpus_config.corpus_dir = None;
@@ -3269,7 +3336,7 @@ mod tests {
             WorkerCorpus::from_seed(0, no_corpus_config, generator, WorkerCorpusSeed::default())
                 .unwrap();
         manager.hoist_observed_calls(
-            &observed,
+            &[observed],
             &basic_tx(),
             &targeted_contracts,
             &SenderFilters::default(),
@@ -3319,15 +3386,17 @@ mod tests {
             target_call(),
         ];
 
-        let sequence = sequence_from_test_trace(
-            &observed,
-            &targets,
-            &SenderFilters::default(),
-            U256::from(100),
-            U256::from(10),
-            SpecId::CANCUN,
-        )
-        .unwrap();
+        let replay = |calls: &[ObservedCall], spec_id| {
+            sequence_from_test_trace(
+                calls,
+                &targets,
+                &SenderFilters::default(),
+                U256::from(100),
+                U256::from(10),
+                spec_id,
+            )
+        };
+        let sequence = replay(&observed, SpecId::CANCUN).unwrap();
 
         assert_eq!(sequence.len(), 2);
         assert_eq!(sequence[0].warp, Some(U256::from(5)));
@@ -3341,32 +3410,14 @@ mod tests {
         }));
 
         for spec_id in [SpecId::PRAGUE, SpecId::OSAKA] {
-            assert!(
-                sequence_from_test_trace(
-                    &observed,
-                    &targets,
-                    &SenderFilters::default(),
-                    U256::from(100),
-                    U256::from(10),
-                    spec_id,
-                )
-                .is_none()
-            );
+            assert!(replay(&observed, spec_id).is_none());
 
             let unchanged_block = [
                 cheatcode_call(warpCall { newTimestamp: U256::from(105) }.abi_encode()),
                 cheatcode_call(rollCall { newHeight: U256::from(10) }.abi_encode()),
                 target_call(),
             ];
-            let sequence = sequence_from_test_trace(
-                &unchanged_block,
-                &targets,
-                &SenderFilters::default(),
-                U256::from(100),
-                U256::from(10),
-                spec_id,
-            )
-            .unwrap();
+            let sequence = replay(&unchanged_block, spec_id).unwrap();
             assert_eq!(sequence.len(), 1);
             assert_eq!(sequence[0].warp, Some(U256::from(5)));
             assert_eq!(sequence[0].roll, None);
@@ -3374,17 +3425,7 @@ mod tests {
 
         let backwards =
             [cheatcode_call(warpCall { newTimestamp: U256::from(99) }.abi_encode()), target_call()];
-        assert!(
-            sequence_from_test_trace(
-                &backwards,
-                &targets,
-                &SenderFilters::default(),
-                U256::from(100),
-                U256::from(10),
-                SpecId::CANCUN
-            )
-            .is_none()
-        );
+        assert!(replay(&backwards, SpecId::CANCUN).is_none());
 
         for calldata in [
             revertToCall { snapshotId: U256::ONE }.abi_encode(),
@@ -3399,17 +3440,7 @@ mod tests {
                 cheatcode_call(calldata),
                 target_call(),
             ];
-            assert!(
-                sequence_from_test_trace(
-                    &restored,
-                    &targets,
-                    &SenderFilters::default(),
-                    U256::from(100),
-                    U256::from(10),
-                    SpecId::CANCUN
-                )
-                .is_none()
-            );
+            assert!(replay(&restored, SpecId::CANCUN).is_none());
         }
     }
 
@@ -3467,7 +3498,7 @@ mod tests {
 
         // Mark this as the currently mutated corpus and process a run with new coverage.
         manager.current_mutated_index = Some(0);
-        manager.process_inputs(&[basic_tx()], &[], true, None);
+        manager.process_inputs(&[basic_tx()], &[], &[], true, None);
 
         let corpus = manager.in_memory_corpus.iter().find(|c| c.uuid == uuid).unwrap();
         assert!(corpus.is_favored, "expected favored to be true when ratio > threshold");
@@ -3489,7 +3520,7 @@ mod tests {
 
         // Next run does NOT produce coverage → only total_mutations increments, ratio drops.
         manager.current_mutated_index = Some(0);
-        manager.process_inputs(&[basic_tx()], &[], false, None);
+        manager.process_inputs(&[basic_tx()], &[], &[], false, None);
 
         let corpus = manager.in_memory_corpus.iter().find(|c| c.uuid == uuid).unwrap();
         assert!(!corpus.is_favored, "expected favored to be false when ratio < threshold");
@@ -3509,7 +3540,7 @@ mod tests {
         corpus.is_favored = false;
 
         manager.current_mutated_index = Some(0);
-        manager.process_inputs(&[basic_tx()], &[], true, None);
+        manager.process_inputs(&[basic_tx()], &[], &[], true, None);
 
         let corpus = manager.in_memory_corpus.iter().find(|c| c.uuid == uuid).unwrap();
         assert!(
@@ -3613,6 +3644,7 @@ mod tests {
                 dynamic: None,
                 senders: Some(&senders),
             },
+            None,
         )
         .unwrap();
 
@@ -3705,6 +3737,7 @@ mod tests {
                     dynamic: None,
                     senders: None,
                 },
+                None,
             )
             .unwrap();
 
@@ -3712,12 +3745,165 @@ mod tests {
             assert_eq!(seed.metrics.corpus_count, usize::from(replayable));
             assert_eq!(seed.optimization_best_value, replayable.then_some(best_value));
             if replayable {
-                assert!(same_tx_sequence(&seed.in_memory_corpus[0].tx_seq, &sequence));
-                assert!(same_tx_sequence(&seed.optimization_best_sequence, &sequence));
+                assert_eq!(seed.in_memory_corpus[0].tx_seq, sequence);
+                assert_eq!(seed.optimization_best_sequence, sequence);
             } else {
                 assert!(seed.optimization_best_sequence.is_empty());
             }
         }
+    }
+
+    /// Returns an executor whose target branches on `arg < 100`, and the targets to replay on.
+    fn patch_load_fixture(
+        corpus_root: PathBuf,
+        target: Address,
+        function: &Function,
+    ) -> (Executor<EthEvmNetwork>, FuzzRunIdentifiedContracts) {
+        let mut executor = sync_test_executor(corpus_root, target);
+        executor.evm_env_mut().set_feature(EvmFeatures::NONCE_CHECK, false);
+        executor.inspector_mut().collect_evm_cmp_log(true);
+        // CALLDATALOAD(4) < 100; PUSH1 10; JUMPI; STOP; JUMPDEST; STOP.
+        executor
+            .set_code(
+                target,
+                Bytecode::new_raw(Bytes::from_static(&[
+                    0x60, 0x64, 0x60, 0x04, 0x35, 0x10, 0x60, 0x0a, 0x57, 0x00, 0x5b, 0x00,
+                ])),
+            )
+            .unwrap();
+        let contracts = targeted_contracts_with_selective_functions(
+            target,
+            vec![function.clone()],
+            [function.selector()],
+        );
+        (executor, contracts)
+    }
+
+    #[test]
+    fn load_solves_patches_for_the_first_worker_shard() {
+        let corpus_root = temp_corpus_dir();
+        let target = Address::repeat_byte(0x11);
+        let function = Function::parse("test(uint256)").unwrap();
+        let removed = Function::parse("removed(uint256)").unwrap();
+        // Worker directories load in name order: an entry whose function is no longer targeted,
+        // then one call on each side of the branch, so both add coverage.
+        for (worker, function, arg) in [(0, &removed, 1), (1, &function, 1), (2, &function, 200)] {
+            let tx = tx_for_function(target, function, &[DynSolValue::Uint(U256::from(arg), 256)]);
+            let dir = corpus_root.join(format!("{WORKER}{worker}")).join(CORPUS_DIR);
+            fs::create_dir_all(&dir).unwrap();
+            CorpusEntry::new(vec![tx]).write_to_disk_in(&dir, false).unwrap();
+        }
+        let (executor, contracts) = patch_load_fixture(corpus_root.clone(), target, &function);
+
+        let seed = WorkerCorpusSeed::load_from_disk(
+            &corpus_config(corpus_root),
+            None,
+            Some(&executor),
+            ReplayTarget {
+                stateless: None,
+                fuzzed_contracts: Some(&contracts),
+                dynamic: None,
+                senders: None,
+            },
+            Some(2),
+        )
+        .unwrap();
+
+        // The dropped entry took worker 0's first slot, so worker 0 gets the entry solved for its
+        // next slot.
+        let loaded = seed
+            .in_memory_corpus
+            .iter()
+            .map(|entry| {
+                let arg = U256::from_be_slice(&entry.tx_seq[0].call_details.calldata[4..]);
+                (arg.to::<u64>(), !entry.cmp_seq[0].patches.is_empty())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(loaded, [(200, true), (1, false)]);
+    }
+
+    #[test]
+    fn load_solves_patches_for_the_optimization_seed() {
+        let corpus_root = temp_corpus_dir();
+        let target = Address::repeat_byte(0x11);
+        let function = Function::parse("test(uint256)").unwrap();
+        let tx = tx_for_function(target, &function, &[DynSolValue::Uint(U256::ONE, 256)]);
+        foundry_common::fs::write_json_file(
+            &corpus_root.join(OPTIMIZATION_BEST_FILE),
+            &OptimizationState {
+                best_value: I256::try_from(100).unwrap(),
+                best_sequence: vec![tx],
+            },
+        )
+        .unwrap();
+        let (executor, contracts) = patch_load_fixture(corpus_root.clone(), target, &function);
+
+        for workers in [1, 2] {
+            let seed = WorkerCorpusSeed::load_from_disk(
+                &corpus_config(corpus_root.clone()),
+                None,
+                Some(&executor),
+                ReplayTarget {
+                    stateless: None,
+                    fuzzed_contracts: Some(&contracts),
+                    dynamic: None,
+                    senders: None,
+                },
+                Some(workers),
+            )
+            .unwrap();
+
+            assert_eq!(seed.in_memory_corpus.len(), 1, "workers: {workers}");
+            assert_eq!(
+                seed.in_memory_corpus[0].cmp_seq[0].patches,
+                [WordPatch { offset: 4, word: U256::from(100) }],
+                "workers: {workers}"
+            );
+        }
+    }
+
+    #[test]
+    fn tree_replay_solves_calls_of_the_selected_sequences() {
+        let corpus_root = temp_corpus_dir();
+        let target = Address::repeat_byte(0x11);
+        let function = Function::parse("test(uint256)").unwrap();
+        let (executor, contracts) = patch_load_fixture(corpus_root, target, &function);
+        let tx =
+            |arg| tx_for_function(target, &function, &[DynSolValue::Uint(U256::from(arg), 256)]);
+        // Both sequences start with the same call; only the second takes the other branch.
+        let (short, long) = (vec![tx(1)], vec![tx(1), tx(200)]);
+
+        let (mut history_map, mut edge_indices, mut sancov_history_map) =
+            (Vec::new(), EdgeIndexMap::default(), Vec::new());
+        let outcomes = replay_corpus_sequences(
+            &[&short, &long],
+            &executor,
+            ReplayTarget {
+                stateless: None,
+                fuzzed_contracts: Some(&contracts),
+                dynamic: None,
+                senders: None,
+            },
+            ReplayCoverage {
+                history_map: &mut history_map,
+                edge_indices: &mut edge_indices,
+                sancov_history_map: &mut sancov_history_map,
+                metrics: None,
+            },
+            |index| index == 0,
+        )
+        .unwrap();
+
+        // The shared call is solved once for both sequences; the call only the unselected
+        // sequence runs is not, although it adds coverage.
+        let [short, long] = outcomes.as_slice() else {
+            panic!("replayed {} sequences", outcomes.len());
+        };
+        let solved = [WordPatch { offset: 4, word: U256::from(100) }];
+        assert_eq!(short.cmp_seq[0].patches, solved);
+        assert_eq!(long.cmp_seq[0].patches, solved);
+        assert!(long.new_coverage);
+        assert!(long.cmp_seq[1].patches.is_empty());
     }
 
     #[test]
@@ -3813,6 +3999,7 @@ mod tests {
                 sancov_history_map: &mut tree_sancov,
                 metrics: None,
             },
+            |_| false,
         )
         .unwrap();
 
@@ -3829,6 +4016,7 @@ mod tests {
                     sancov_history_map: &mut sancov,
                     metrics: None,
                 },
+                false,
             )
             .unwrap();
             assert_eq!(tree.keep_entry, outcome.keep_entry);

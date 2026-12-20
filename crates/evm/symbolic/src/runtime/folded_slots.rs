@@ -27,6 +27,12 @@ use foundry_compilers::artifacts::{Storage, StorageLayout, StorageType};
 
 const MAX_NESTED_MAPPING_HASHES: usize = 1 << 18;
 
+/// Maximum number of hashes spent per run on the constant roots of compared mapping chains, kept
+/// apart from [`MAX_NESTED_MAPPING_HASHES`] so that a root cannot exhaust the search of constant
+/// slots. A walk hashes every pair of candidate keys, so this covers one walk over about 1400 keys,
+/// such as those of an optimized OpenZeppelin Governor; the roots compared in a run share it.
+const MAX_ROOT_MAPPING_HASHES: usize = 1 << 21;
+
 /// Maximum number of slots recorded for one in-place namespace member. The remaining slots of a
 /// larger variable, such as a large fixed-size array, are still searched.
 const MAX_NAMESPACE_SLOTS_PER_VARIABLE: u64 = 1 << 10;
@@ -41,6 +47,8 @@ pub(crate) struct FoldedSlots {
     /// Mapping roots already searched for a nested preimage.
     searched_roots: HashSet<U256>,
     nested_hashes: usize,
+    /// Hashes spent on compared mapping roots in this run.
+    root_hashes: usize,
     /// Whether a registered contract declares a mapping nested three levels deep, the only kind
     /// whose entries can be rooted at a folded nested mapping root.
     has_three_level_mapping: bool,
@@ -164,7 +172,11 @@ impl FoldedSlots {
         {
             return true;
         }
-        let nested_hashes = &mut self.nested_hashes;
+        let (hashes, max_hashes) = if mapping_root {
+            (&mut self.root_hashes, MAX_ROOT_MAPPING_HASHES)
+        } else {
+            (&mut self.nested_hashes, MAX_NESTED_MAPPING_HASHES)
+        };
         let mut found = false;
         'search: for contract in self
             .contracts
@@ -184,10 +196,10 @@ impl FoldedSlots {
                     &contract.keys,
                     2,
                     &mut |cx, key, base| {
-                        if *nested_hashes >= MAX_NESTED_MAPPING_HASHES || past_deadline(deadline) {
+                        if *hashes >= max_hashes || past_deadline(deadline) {
                             return None;
                         }
-                        *nested_hashes += 1;
+                        *hashes += 1;
                         let (hash, bytes) = mapping_preimage(key, base);
                         if slot.wrapping_sub(hash) < max_offset {
                             record_preimage_bytes(cx, hash, &bytes);

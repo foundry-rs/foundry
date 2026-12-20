@@ -470,8 +470,7 @@ impl<T> Iterator for TransactionsIterator<T> {
             let (_, best) = self.independent.pop_last()?;
             let hash = best.transaction.hash();
 
-            let ready =
-                if let Some(ready) = self.all.get(&hash).cloned() { ready } else { continue };
+            let Some(ready) = self.all.get(&hash).cloned() else { continue };
 
             // Insert transactions that just got unlocked.
             for hash in &ready.unlocks {
@@ -572,6 +571,20 @@ impl<T> ReadyTransactions<T> {
     /// Returns the transaction for the hash if it's in the ready pool but not yet mined
     pub fn get(&self, hash: &TxHash) -> Option<ReadyTransaction<T>> {
         self.ready_tx.read().get(hash).cloned()
+    }
+
+    /// Returns the ready transactions that `f` selects, without ranking them.
+    pub fn select(
+        &self,
+        mut f: impl FnMut(&PoolTransaction<T>) -> bool,
+    ) -> Vec<Arc<PoolTransaction<T>>> {
+        self.ready_tx
+            .read()
+            .values()
+            .map(|tx| &tx.transaction.transaction)
+            .filter(|tx| f(tx))
+            .cloned()
+            .collect()
     }
 
     pub const fn provided_markers(&self) -> &HashMap<TxMarker, TxHash> {
@@ -708,6 +721,38 @@ impl<T> ReadyTransactions<T> {
         }
 
         removed
+    }
+
+    /// Makes the ready transaction `hash` require only `marker`, so it is mined after the ready
+    /// transaction that provides it, or nothing. It keeps its arrival order.
+    pub fn relink(&mut self, hash: &TxHash, marker: Option<TxMarker>)
+    where
+        T: Clone,
+    {
+        let mut ready = self.ready_tx.write();
+        let Some(mut tx) = ready.remove(hash) else { return };
+        for mark in &tx.transaction.transaction.requires {
+            if let Some(provider_hash) = self.provided_markers.get(mark)
+                && let Some(provider_tx) = ready.get_mut(provider_hash)
+                && let Some(idx) = provider_tx.unlocks.iter().position(|i| i == hash)
+            {
+                provider_tx.unlocks.swap_remove(idx);
+            }
+        }
+        self.independent_transactions.remove(&tx.transaction);
+
+        let provider = marker.as_ref().and_then(|mark| self.provided_markers.get(mark));
+        let requires = marker.into_iter().collect::<Vec<_>>();
+        tx.requires_offset = if provider.is_some() { 0 } else { requires.len() };
+        let transaction = PoolTransaction { requires, ..(*tx.transaction.transaction).clone() };
+        tx.transaction.transaction = Arc::new(transaction);
+        match provider.and_then(|provider| ready.get_mut(provider)) {
+            Some(provider) => provider.unlocks.push(*hash),
+            None => {
+                self.independent_transactions.insert(tx.transaction.clone());
+            }
+        }
+        ready.insert(*hash, tx);
     }
 }
 

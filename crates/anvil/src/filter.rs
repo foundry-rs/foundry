@@ -5,7 +5,7 @@ use crate::{
         backend::notifications::{ChainNotification, ChainNotifications},
         error::ToRpcResponseResult,
     },
-    pubsub::{filter_logs, filter_removed_logs},
+    pubsub::{filter_logs_ref, filter_removed_logs},
 };
 use alloy_consensus::TxReceipt;
 use alloy_network::{AnyRpcTransaction, Network};
@@ -32,17 +32,12 @@ type FilterMap<N> = Arc<Mutex<HashMap<String, (EthFilter<N>, Instant)>>>;
 pub const ACTIVE_FILTER_TIMEOUT_SECS: u64 = 60 * 5;
 
 /// Contains all registered filters
+#[derive(Clone)]
 pub struct Filters<N: Network> {
     /// all currently active filters
     active_filters: FilterMap<N>,
     /// How long we keep a live the filter after the last poll
     keepalive: Duration,
-}
-
-impl<N: Network> Clone for Filters<N> {
-    fn clone(&self) -> Self {
-        Self { active_filters: self.active_filters.clone(), keepalive: self.keepalive }
-    }
 }
 
 impl<N: Network> std::fmt::Debug for Filters<N> {
@@ -229,7 +224,7 @@ where
                 ChainNotification::Block(block) => {
                     if let Some(block_logs) =
                         self.storage.with_block_and_receipts(block.hash, |block, receipts| {
-                            filter_logs(block, receipts, &self.filter)
+                            filter_logs_ref(block, receipts, &self.filter)
                         })
                     {
                         logs.extend(block_logs)

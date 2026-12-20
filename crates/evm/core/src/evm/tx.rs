@@ -106,6 +106,8 @@ pub enum TxPayload {
     /// transaction as simulated.
     #[default]
     Simulated,
+    /// A signed transaction from an impersonated sender, which may carry a placeholder signature.
+    Impersonated,
 }
 
 impl TxPayload {

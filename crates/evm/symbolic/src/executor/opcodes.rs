@@ -1,5 +1,6 @@
 use super::*;
 use evm2::{constants::STACK_LIMIT, interpreter::opcode::OpCode};
+use foundry_evm::inspectors::cheatcodes::StorageHook;
 
 enum MappingStorageProvenance {
     None,
@@ -186,7 +187,7 @@ impl SymbolicExecutor {
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         used_paths: usize,
-        hook: SymbolicStorageHook,
+        hook: StorageHook,
         calldata: SymCalldata,
     ) -> Result<StepOutcome, SymbolicError> {
         let code = state.world.extcode(&mut self.cx, executor, hook.callback_target)?;
@@ -212,6 +213,7 @@ impl SymbolicExecutor {
 
         let mut parents = VecDeque::with_capacity(outcomes.len());
         for mut outcome in outcomes {
+            reject_left_prank(executor, &outcome.state)?;
             let mut parent = state.clone();
             parent.constraints = std::mem::take(&mut outcome.state.constraints);
             parent.witness_preferences = std::mem::take(&mut outcome.state.witness_preferences);
@@ -225,6 +227,7 @@ impl SymbolicExecutor {
                 std::mem::take(&mut outcome.state.mapping_hook_keccak_preimages);
             parent.persistent_writes = std::mem::take(&mut outcome.state.persistent_writes);
             parent.storage_hook_active = false;
+            parent.reverter = outcome.state.reverter;
 
             match outcome.status {
                 CallStatus::Success => {
@@ -232,6 +235,9 @@ impl SymbolicExecutor {
                     parent.block = outcome.state.block;
                 }
                 CallStatus::Revert | CallStatus::ExceptionalHalt | CallStatus::Failure => {
+                    if outcome.status == CallStatus::Revert {
+                        parent.reverter.get_or_insert(hook.callback_target);
+                    }
                     parent.world.merge_replay_metadata_from(&outcome.state.world);
                     let start = state.persistent_writes.len();
                     parent.replay_persistent_writes(&mut self.cx, executor, start)?;
@@ -242,15 +248,11 @@ impl SymbolicExecutor {
             parents.push_back(parent);
         }
 
-        let Some(first) = self.pop_next_path(&mut parents) else {
-            return Ok(StepOutcome::AssumeRejected);
-        };
-        *state = first;
-        worklist.extend(parents);
-        Ok(if std::mem::take(&mut state.pending_storage_hook_revert) {
-            StepOutcome::Revert
-        } else {
-            StepOutcome::Continue
+        Ok(match self.resume_parent_paths(state, worklist, parents) {
+            StepOutcome::Continue if std::mem::take(&mut state.pending_storage_hook_revert) => {
+                StepOutcome::Revert
+            }
+            outcome => outcome,
         })
     }
 
@@ -551,6 +553,9 @@ impl SymbolicExecutor {
         ) {
             state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
+        if self.split_concrete_ite_operands(state, worklist, op) {
+            return Ok(StepOutcome::Forked);
+        }
 
         match op {
             opcode::PUSH0 => {
@@ -757,6 +762,10 @@ impl SymbolicExecutor {
                     _ => state.callvalue.clone(),
                 };
                 state.stack.push(value)?;
+            }
+            // Forge's `failed()` call reads block hashes from an empty backend.
+            opcode::BLOCKHASH if state.world.in_legacy_failed_call() => {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
             }
             opcode::BLOCKHASH => {
                 let number = state.stack.pop()?;
@@ -1038,6 +1047,7 @@ impl SymbolicExecutor {
                     key.clone(),
                     concrete_key,
                 )?;
+                state.link_slot_symbols();
                 state.stack.push(value.clone())?;
                 if !state.storage_hook_active
                     && let Some(hook) =
@@ -1099,13 +1109,17 @@ impl SymbolicExecutor {
                 state.record_sstore(state.storage_address, key.clone());
                 let old_value = if hook.is_some() || mapping.is_some() {
                     let concrete_key = state.constrained_word(&mut self.cx, &key);
-                    Some(state.world.sload(
+                    let fresh = state.fresh_word(&mut self.cx, "untracked_storage");
+                    let value = state.world.sload_untracked(
                         &mut self.cx,
                         executor,
                         state.storage_address,
                         key.clone(),
                         concrete_key,
-                    )?)
+                        fresh,
+                    )?;
+                    state.link_slot_symbols();
+                    Some(value)
                 } else {
                     None
                 };
@@ -1194,7 +1208,7 @@ impl SymbolicExecutor {
                     }
                     Some(false) => {}
                     None => {
-                        let true_cond = cond.nonzero_bool(&mut self.cx);
+                        let true_cond = cond.clone().nonzero_bool(&mut self.cx);
                         let dest = match self.resolve_jump_destination(
                             state,
                             code,
@@ -1218,8 +1232,27 @@ impl SymbolicExecutor {
                                 return Ok(StepOutcome::Continue);
                             }
                         };
+                        if self.try_merge_loop_exit(
+                            executor, code, state, worklist, used_paths, &true_cond, dest,
+                        ) {
+                            return Ok(StepOutcome::Continue);
+                        }
                         let op_pc = state.pc.saturating_sub(1);
                         let _branch_span = trace_span!("jumpi_branch", pc = op_pc, dest).entered();
+                        // A forward branch whose arms only compute stack words continues as one
+                        // path. A pending branch target may constrain the comparisons they run.
+                        // A condition the constraints already fix forks, so the arm that cannot
+                        // run is dropped instead of counted against the depth limit.
+                        if dest > op_pc
+                            && state.satisfies_branch_target()
+                            && state.constrained_word(&mut self.cx, &cond).is_none()
+                            && state.constrained_bool(&mut self.cx, &true_cond).is_none()
+                            && self.try_merge_jumpi_diamond(
+                                executor, code, state, used_paths, &true_cond, dest,
+                            )
+                        {
+                            return Ok(StepOutcome::Continue);
+                        }
                         let false_cond = true_cond.clone().not(&mut self.cx);
                         let fallthrough = state.pc;
                         let (true_seed_models, false_seed_models) =
@@ -1338,7 +1371,7 @@ impl SymbolicExecutor {
                 {
                     return Ok(outcome);
                 }
-                return self.return_or_revert(state, op == opcode::REVERT);
+                return self.return_or_revert(executor, state, op == opcode::REVERT);
             }
             opcode::INVALID => return Ok(StepOutcome::ExceptionalHalt),
             opcode::CALL => {
@@ -1392,6 +1425,12 @@ impl SymbolicExecutor {
                 }
                 state.return_data = SymReturnData::empty(&mut self.cx);
                 return Ok(StepOutcome::Halt);
+            }
+            // Forge's `failed()` call looks environment overrides up without the fork.
+            opcode::CHAINID | opcode::BASEFEE | opcode::GASPRICE | opcode::BLOBHASH
+                if executor.env_overrides_on_fork && state.world.in_legacy_failed_call() =>
+            {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
             }
             opcode::CHAINID => {
                 let value = state.block.chain_id.clone();
@@ -1466,13 +1505,9 @@ impl SymbolicExecutor {
                     return Ok(outcome);
                 }
                 let offset = state.stack.pop()?;
-                if !self.symbolic_gas() && offset.contains_gasleft() {
-                    return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-                }
+                self.ensure_gas_modeled(&offset)?;
                 let size = state.stack.pop()?;
-                if !self.symbolic_gas() && size.contains_gasleft() {
-                    return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-                }
+                self.ensure_gas_modeled(&size)?;
                 let (data_len, data) = match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => (
                         SymExpr::constant(&mut self.cx, U256::from(size)),
@@ -1501,12 +1536,11 @@ impl SymbolicExecutor {
                 let mut log_topics = Vec::with_capacity(topics);
                 for _ in 0..topics {
                     let topic = state.stack.pop()?;
-                    if !self.symbolic_gas() && topic.contains_gasleft() {
-                        return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-                    }
+                    self.ensure_gas_modeled(&topic)?;
                     log_topics.push(topic);
                 }
                 return self.handle_log(
+                    executor,
                     state,
                     worklist,
                     SymbolicLog::new(log_topics, data_len, data, state.address),
@@ -1567,9 +1601,8 @@ impl SymbolicExecutor {
         offset: &SymExpr,
         size: &SymExpr,
     ) -> Result<Option<StepOutcome>, SymbolicError> {
-        if !self.symbolic_gas() && (offset.contains_gasleft() || size.contains_gasleft()) {
-            return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-        }
+        self.ensure_gas_modeled(offset)?;
+        self.ensure_gas_modeled(size)?;
         let return_data_len = state.return_data.len_word.clone();
         let offset_in_bounds = SymBoolExpr::cmp_word_expr(
             &mut self.cx,
@@ -1587,6 +1620,7 @@ impl SymbolicExecutor {
 
     pub(super) fn return_or_revert(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         is_revert: bool,
     ) -> Result<StepOutcome, SymbolicError> {
@@ -1606,11 +1640,12 @@ impl SymbolicExecutor {
                     state.memory.return_data_symbolic_size(&mut self.cx, offset, size, max_size)?;
             }
         }
-        if is_revert { self.classify_revert(state) } else { Ok(StepOutcome::Halt) }
+        if is_revert { self.classify_revert(executor, state) } else { Ok(StepOutcome::Halt) }
     }
 
     pub(super) fn classify_revert(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
     ) -> Result<StepOutcome, SymbolicError> {
         // Forge consumes this assumption in call_end, not create_end. A constructor must leave
@@ -1639,36 +1674,65 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Revert);
         }
         let data = state.return_data.read_concrete(&mut self.cx, "symbolic revert data");
-        // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
-        // or a `vm.skip` that reaches the top frame discards the run. Invariant predicates still
-        // treat it as a revert.
-        if !state.invariant_predicate
-            && data
-                .as_deref()
-                .is_ok_and(|data| data == MAGIC_ASSUME || data.starts_with(MAGIC_SKIP))
-        {
-            return Ok(StepOutcome::AssumeRejected);
-        }
-        // Like Forge, a test that reverts after a failed assertion fails, even when the assertion
-        // was caught or only set the fail slot.
-        if state.root_calldata.is_some() && state.assertion_failed {
-            return Ok(StepOutcome::Failure);
-        }
-        // Like Forge's `call_end` for the test call, a pending `vm.expectRevert` that a frame
-        // deeper left pending passes the depth check and turns a matching revert into a return.
+        // Like Forge's `call_end` for the test call, a pending `vm.expectRevert` settles on the
+        // test frame's revert, before the revert data is read as an assumption or a skip. A
+        // failed assertion that only set the fail slot fails the test first; one that reverted
+        // is the revert the expectation catches.
         if state.root_calldata.is_some()
             && !assumed
-            && let Some(mut expected) = state.expected_revert.take_if(|e| e.deeper_frame_ran())
+            && let Some(expected) = state.expected_revert.take()
         {
-            let reverter = expected.reverted_by(Some(state.address), state.first_failed_callee);
+            if state.assertion_failed && !executor.assertions_revert {
+                return Ok(StepOutcome::Failure);
+            }
+            // Outside internal `expectRevert` mode, Forge requires the revert to come from a
+            // deeper call: "call didn't revert at a lower depth than cheatcode call depth".
+            if !executor.internal_expect_revert
+                && !expected.deeper_frame_ran()
+                && !expected.matched_any()
+            {
+                return Ok(StepOutcome::Failure);
+            }
+            // A revert of the test frame itself has the test contract as its reverter.
+            let reverter = expected.reverted_by(
+                Some(state.address),
+                state.first_failed_callee.or(Some(state.address)),
+            );
             let return_data = state.return_data.clone();
             if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
                 return Ok(StepOutcome::Failure);
             }
-            if !expected.consume_one() {
-                state.expected_revert = Some(expected);
-            }
+            // Like Forge's `call_end_hook`, which returns once the revert settles, the test call
+            // ends here without checking a count left unmet or other pending expectations.
+            state.expected_emits.clear();
+            state.expected_calls.clear();
+            state.expected_creates.clear();
+            state.test_revert_expected = true;
             return Ok(StepOutcome::Halt);
+        }
+        // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
+        // that reaches the top frame discards the run. A `vm.skip` skips only a test, and a test
+        // whose runs all skip is skipped; Forge's invariant campaign commits a handler's skip as a
+        // revert. Invariant predicates still treat both as a revert. In the test frame, only the
+        // exact revert data of a `vm.skip` skips, and other revert data that starts like it is an
+        // ordinary revert.
+        if !state.invariant_predicate
+            && let Ok(data) = data.as_deref()
+        {
+            if data == MAGIC_ASSUME {
+                return Ok(StepOutcome::AssumeRejected);
+            }
+            if state.root_calldata.is_some()
+                && state.skip_payloads.iter().any(|payload| payload == data)
+            {
+                return Ok(StepOutcome::Skipped);
+            }
+        }
+        // Like Forge, a test that reverts after a failed assertion fails, even when the assertion
+        // was caught or only set the fail slot, or after `vm.revertToState` restored a failure.
+        if state.root_calldata.is_some() && (state.assertion_failed || state.state_snapshot_failure)
+        {
+            return Ok(StepOutcome::Failure);
         }
         // In `check*`/`prove*` tests, a `CheatcodeError` that reaches the top frame, such as an
         // unmet `vm.expectRevert`, is a failure. Invariant handlers treat it as a revert.
@@ -1700,9 +1764,7 @@ impl SymbolicExecutor {
         }
         // A call that failed a pending `vm.expectEmit` reverted with a bare string, so an
         // uncaught failure is classified from the expectation, not from the revert data.
-        if state.root_calldata.is_some()
-            && state.expected_emit.as_ref().is_some_and(ExpectedEmit::failed)
-        {
+        if state.root_calldata.is_some() && state.expected_emit_failed() {
             return Ok(StepOutcome::Failure);
         }
         Ok(StepOutcome::Revert)

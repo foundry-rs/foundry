@@ -1304,7 +1304,7 @@ mod tests {
         for include_history in [false, true] {
             let (api, _handle) = spawn(tempo_fork_config(config.clone(), &source)).await;
             let account = Address::repeat_byte(0x23);
-            let keys = vec![B256::ZERO];
+            let keys = vec![B256::ZERO.into()];
             api.anvil_set_balance(account, U256::ONE).await.unwrap();
             api.anvil_set_storage_at(account, U256::ZERO, B256::with_last_byte(1)).await.unwrap();
             api.mine_one().await.unwrap();

@@ -5,7 +5,7 @@ use foundry_compilers::FileFilter;
 use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     str::FromStr,
 };
 
@@ -52,11 +52,12 @@ impl GlobMatcher {
         false
     }
 
-    /// Matches file only if the filter does not apply.
+    /// Tests whether the given path matches this pattern, either as is or relative to `root`.
     ///
-    /// This returns the inverse of `self.is_match(file)`.
-    fn is_match_exclude(&self, path: &Path) -> bool {
-        !self.is_match(path)
+    /// Source paths are usually absolute, while globs are often written relative to the project
+    /// root.
+    pub fn is_match_with_root(&self, path: &Path, root: &Path) -> bool {
+        self.is_match(path) || path.strip_prefix(root).is_ok_and(|path| self.is_match(path))
     }
 
     /// Returns the `globset::Glob`.
@@ -123,14 +124,7 @@ pub struct SkipBuildFilters {
 impl FileFilter for SkipBuildFilters {
     /// Only returns a match if _no_  exclusion filter matches
     fn is_match(&self, file: &Path) -> bool {
-        self.matchers.iter().all(|matcher| {
-            if matcher.is_match_exclude(file) {
-                file.strip_prefix(&self.project_root)
-                    .map_or(true, |stripped| matcher.is_match_exclude(stripped))
-            } else {
-                false
-            }
-        })
+        !self.matchers.iter().any(|matcher| matcher.is_match_with_root(file, &self.project_root))
     }
 }
 
@@ -191,13 +185,24 @@ pub fn expand_globs(
     root: &Path,
     patterns: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> eyre::Result<Vec<PathBuf>> {
+    // Keep Windows path prefixes intact so glob can resolve the drive or share.
+    let prefix_len = match root.components().next() {
+        Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().len(),
+        _ => 0,
+    };
+    let root = root.to_string_lossy();
+    let (prefix, path) = root.split_at(prefix_len);
+    let escaped_root = format!("{prefix}{}", glob::Pattern::escape(path));
+    let root = Path::new(&escaped_root);
+
     let mut expanded = Vec::new();
     for pattern in patterns {
         let mut pattern = Path::new(pattern.as_ref());
         if pattern.ends_with("**") {
             pattern = pattern.parent().unwrap_or_else(|| Path::new(""));
         }
-        for path in glob::glob(&root.join(pattern).display().to_string())? {
+        // Path::join replaces the root when the pattern is absolute.
+        for path in glob::glob(&root.join(pattern).to_string_lossy())? {
             expanded.push(path?);
         }
     }
@@ -231,6 +236,31 @@ mod tests {
     }
 
     #[test]
+    fn test_expand_globs_with_brackets_in_root() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("project[dev]");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let src = root.join("src");
+        let file = src.join("Generated.sol");
+        fs::write(&file, "").unwrap();
+
+        assert_eq!(expand_globs(&root, ["src/**"]).unwrap(), vec![src]);
+        assert_eq!(expand_globs(&root, ["src/*.sol"]).unwrap(), vec![file]);
+    }
+
+    #[test]
+    fn test_expand_absolute_glob() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("project[dev]");
+        let file = temp.path().join("Match1.sol");
+        fs::write(&file, "").unwrap();
+        let pattern = temp.path().join("Match[12].sol");
+
+        assert_eq!(expand_globs(&root, [pattern.to_str().unwrap()]).unwrap(), vec![file]);
+    }
+
+    #[test]
     fn test_is_ignored_path() {
         let base = Path::new("/root");
         let ignored = [PathBuf::from("/root/test"), PathBuf::from("/root/src/A.sol")];
@@ -255,20 +285,20 @@ mod tests {
         let custom = |s| GlobMatcher::from_str(s).unwrap();
 
         let file = Path::new("A.t.sol");
-        assert!(!tests.is_match_exclude(file));
-        assert!(scripts.is_match_exclude(file));
-        assert!(!custom("A.t").is_match_exclude(file));
+        assert!(tests.is_match(file));
+        assert!(!scripts.is_match(file));
+        assert!(custom("A.t").is_match(file));
 
         let file = Path::new("A.s.sol");
-        assert!(tests.is_match_exclude(file));
-        assert!(!scripts.is_match_exclude(file));
-        assert!(!custom("A.s").is_match_exclude(file));
+        assert!(!tests.is_match(file));
+        assert!(scripts.is_match(file));
+        assert!(custom("A.s").is_match(file));
 
         let file = Path::new("/home/test/Foo.sol");
-        assert!(!custom("*/test/**").is_match_exclude(file));
+        assert!(custom("*/test/**").is_match(file));
 
         let file = Path::new("/home/script/Contract.sol");
-        assert!(!custom("*/script/**").is_match_exclude(file));
+        assert!(custom("*/script/**").is_match(file));
     }
 
     #[test]
@@ -283,6 +313,18 @@ mod tests {
     }
 
     #[test]
+    fn can_match_globs_relative_to_root() {
+        let root = Path::new("/home/user/project");
+        let matcher: GlobMatcher = "src/**/*.sol".parse().unwrap();
+
+        assert!(!matcher.is_match(Path::new("/home/user/project/src/A.sol")));
+        assert!(matcher.is_match_with_root(Path::new("/home/user/project/src/A.sol"), root));
+        assert!(matcher.is_match_with_root(Path::new("src/A.sol"), root));
+        assert!(!matcher.is_match_with_root(Path::new("/home/user/project/test/A.sol"), root));
+        assert!(!matcher.is_match_with_root(Path::new("/home/user/other/src/A.sol"), root));
+    }
+
+    #[test]
     fn can_match_absolute_glob_paths() {
         let matcher: GlobMatcher = "/home/user/projects/project/test/*".parse().unwrap();
 
@@ -290,11 +332,9 @@ mod tests {
         assert!(matcher.is_match(Path::new("/home/user/projects/project/test/Contract.t.sol")));
 
         // Absolute path that should not match the pattern
-        assert!(
-            matcher.is_match_exclude(Path::new("/home/user/other/project/test/Contract.t.sol"))
-        );
+        assert!(!matcher.is_match(Path::new("/home/user/other/project/test/Contract.t.sol")));
 
         // Relative path that should not match an absolute pattern
-        assert!(matcher.is_match_exclude(Path::new("projects/project/test/Contract.t.sol")));
+        assert!(!matcher.is_match(Path::new("projects/project/test/Contract.t.sol")));
     }
 }

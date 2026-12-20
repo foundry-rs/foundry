@@ -258,6 +258,50 @@ pub struct InvariantConfig {
     /// call_gas_limit = 30_000_000
     /// ```
     pub call_gas_limit: Option<u64>,
+    /// Maximum `tx.gasprice`, in wei, of generated handler calls.
+    ///
+    /// When set above 0, each generated call reads a random gas price, up to this value, through
+    /// the `GASPRICE` opcode, like Echidna's `maxGasprice`. Calls still run without fees, so
+    /// senders need no balance for gas. The price applies only to that call: invariant checks
+    /// and later calls read the configured `gas_price`. A price set with `vm.txGasPrice` takes
+    /// precedence. Counterexamples, persisted failures, and the corpus record each call's price
+    /// and replay it, even after this setting is removed.
+    ///
+    /// ```toml
+    /// [invariant]
+    /// max_gas_price = 1_000_000_000_000
+    /// ```
+    pub max_gas_price: Option<u64>,
+    /// Percentage of generated handler calls that run with one of their calls short of gas.
+    ///
+    /// It finds bugs where a contract ignores that a call it made ran out of gas, such as a
+    /// `try`/`catch` around the call or an unchecked low-level call, and then continues with
+    /// inconsistent state. The campaign first runs such a handler call normally. It then picks one
+    /// of the calls the handler made to another contract and runs the handler call again with
+    /// that call limited to less gas than it used. The second run counts only when the limited
+    /// call still succeeds although a call below it ran out of gas, which means a contract
+    /// absorbed the failure. Otherwise the normal run counts, so a call that only reverts for
+    /// lack of gas never fails the test.
+    ///
+    /// Only the direct calls of the handler are limited, not the handler itself, cheatcodes,
+    /// static calls or contract creations, and not the calls of a contract that the handler
+    /// creates. A call that transfers value keeps the stipend that the network adds to it. A
+    /// helper between the handler and the contracts under test, such as an actor proxy that
+    /// returns the result of a failed call, counts as a contract that absorbed the failure. When
+    /// the fuzzed contract is not a handler, the calls that it makes itself are the ones limited.
+    ///
+    /// Counterexamples, persisted failures, and the corpus record the limited call and its gas
+    /// limit, and a replay applies that limit as it is. Each such handler call executes twice, so
+    /// higher values lower the campaign throughput. A handler call that uses a cheatcode with
+    /// effects outside the EVM, such as `vm.writeLine`, `vm.ffi` or `vm.setEnv`, runs once and
+    /// is not limited. `0` disables the feature, values above 100 are treated as 100, and
+    /// campaigns with `call_override` ignore it.
+    ///
+    /// ```toml
+    /// [invariant]
+    /// gas_starvation_weight = 10
+    /// ```
+    pub gas_starvation_weight: u32,
 }
 
 impl Default for InvariantConfig {
@@ -285,6 +329,8 @@ impl Default for InvariantConfig {
             max_block_delay: None,
             check_interval: 1,
             call_gas_limit: None,
+            max_gas_price: None,
+            gas_starvation_weight: 0,
         }
     }
 }

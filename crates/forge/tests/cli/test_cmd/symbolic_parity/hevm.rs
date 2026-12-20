@@ -1,13 +1,10 @@
 use super::assert_symbolic_witness;
-use crate::skip_unless_z3;
 use foundry_test_utils::{forgetest_init, str};
 
 // hevm-style symbolic calldata constraint: a magic calldata value should be
 // solved directly rather than found through random fuzzing.
 #[forgetest_init]
 fn hevm_symbolic_calldata_constraint(prj: _, cmd: _) {
-    skip_unless_z3!("hevm_symbolic_calldata_constraint");
-
     prj.add_test(
         "HevmCalldataConstraint.t.sol",
         r#"

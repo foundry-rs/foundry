@@ -1,14 +1,15 @@
 use crate::{
     cmd::{
         auth::confirm_and_build,
-        configurable_key_auth::{
-            ConfigurableAccountArgs, send_keychain_tx_as_configurable_account,
-        },
+        configurable_key_auth::ConfigurableAccountArgs,
         print_json_or,
-        send::{SendOptions, cast_send},
+        send::{SendOptions, SendTxArgs, cast_send},
         tempo_policy_args::{parse_period, parse_scope, parse_selector_bytes},
     },
-    tempo::{apply_fee_payment, print_expires, require_hardfork, sponsor_hash, tempo_provider},
+    tempo::{
+        apply_fee_payment, print_expires, require_hardfork, resolve_configurable_account,
+        sponsor_hash, tempo_provider,
+    },
     tx::{CastTxBuilder, SendTxOpts, SenderKind, apply_poll_interval},
 };
 use alloy_consensus::BlockHeader;
@@ -18,10 +19,10 @@ use alloy_primitives::{Address, B256, Bytes, U256, hex};
 use alloy_provider::{Provider, ProviderBuilder as AlloyProviderBuilder};
 use alloy_rpc_types::BlockId;
 use alloy_signer::Signer;
-use alloy_sol_types::SolCall;
+use alloy_sol_types::{SolCall, SolInterface};
 use chrono::DateTime;
 use clap::Parser;
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use foundry_cli::{
     json::{print_json_object, print_json_success},
     opts::{RpcOpts, TempoOpts, TransactionOpts},
@@ -33,12 +34,13 @@ use foundry_common::{
     tempo::{
         self, AccountsStoreView, KeyType, active_tempo_hardfork,
         configurable_account::{ca_error, config_commitment},
-        is_tempo_hardfork_active, read_tempo_accounts_store, tempo_accounts_store_path,
+        held_fallback_fee_tokens, is_tempo_hardfork_active, read_tempo_accounts_store,
+        tempo_accounts_store_path,
     },
 };
-use foundry_wallets::{
-    BrowserWalletOpts, WalletOpts, WalletSigner, wallet_browser::signer::BrowserSigner,
-};
+use foundry_config::Config;
+use foundry_wallets::{WalletOpts, WalletSigner, wallet_browser::signer::BrowserSigner};
+use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Display;
@@ -433,7 +435,7 @@ pub enum KeyAuthorizationSubcommand {
     ///
     /// With `--tempo.configurable-account`, the configurable account's owners sign the
     /// authorization (T14, TIP-1111) and it is bound to the account. Its configuration is read
-    /// from the RPC or supplied with `--tempo.config` for a fresh multisig.
+    /// from the RPC or supplied with `--tempo.config` for an unregistered configurable account.
     Sign {
         #[command(flatten)]
         authorization: KeyAuthorizationArgs,
@@ -452,9 +454,6 @@ pub enum KeyAuthorizationSubcommand {
 
         #[command(flatten)]
         wallet: Box<WalletOpts>,
-
-        #[command(flatten)]
-        browser: BrowserWalletOpts,
     },
 
     /// Decode and inspect a Tempo key authorization (signed or unsigned).
@@ -626,6 +625,8 @@ const fn key_type_name(t: KeyType) -> &'static str {
         KeyType::P256 => "p256",
         KeyType::WebAuthn => "webauthn",
         KeyType::ConfigurableAccount => "configurableaccount",
+        KeyType::SlhDsa128 => "slhdsa128",
+        KeyType::MlDsa65 => "mldsa65",
     }
 }
 
@@ -635,6 +636,8 @@ const fn key_type_label(t: KeyType) -> &'static str {
         KeyType::P256 => "P256",
         KeyType::WebAuthn => "WebAuthn",
         KeyType::ConfigurableAccount => "ConfigurableAccount",
+        KeyType::SlhDsa128 => "SlhDsa128",
+        KeyType::MlDsa65 => "MlDsa65",
     }
 }
 
@@ -759,9 +762,7 @@ impl KeychainSubcommand {
             } => {
                 let fee_token = fee_token.or(tempo.fee_token);
                 let mut doctor = Doctor::new(root_account, key_address, fee_token);
-                doctor
-                    .run(key_address, root_account, to, selector, recipient, &mut tempo, rpc)
-                    .await;
+                doctor.run(to, selector, recipient, &mut tempo, rpc).await;
                 doctor.finish()
             }
             Self::Authorize {
@@ -873,16 +874,15 @@ impl KeychainSubcommand {
                 Ok(())
             }
             Self::UpdateLimit { key_address, token, new_limit, force, tx, send_tx } => {
-                send_keychain_call(
-                    &IAccountKeychain::updateSpendingLimitCall {
-                        keyId: key_address,
-                        token,
-                        newLimit: new_limit,
-                    },
+                KeychainPolicySubcommand::SetLimit {
+                    key_address,
+                    token,
+                    amount: new_limit,
+                    period: None,
                     tx,
-                    &send_tx,
-                    force,
-                )
+                    send_tx,
+                }
+                .run(force)
                 .await
             }
             Self::SetScope { key_address, scope, force, tx, send_tx } => {
@@ -895,13 +895,9 @@ impl KeychainSubcommand {
                 .await
             }
             Self::RemoveScope { key_address, target, force, tx, send_tx } => {
-                send_keychain_call(
-                    &IAccountKeychain::removeAllowedCallsCall { keyId: key_address, target },
-                    tx,
-                    &send_tx,
-                    force,
-                )
-                .await
+                KeychainPolicySubcommand::RemoveTarget { key_address, target, tx, send_tx }
+                    .run(force)
+                    .await
             }
             Self::Policy { force, command } => command.run(force).await,
         }
@@ -914,25 +910,21 @@ impl KeyAuthorizationSubcommand {
             Self::Encode { authorization, account } => {
                 let authorization = authorization.into_authorization(account)?;
                 let encoded = alloy_rlp::encode(&authorization);
+                let hex = hex::encode_prefixed(&encoded);
                 print_json_or(
                     json!({
-                        "key_authorization": hex::encode_prefixed(&encoded),
+                        "key_authorization": hex,
                         "signature_hash": authorization.signature_hash(),
                         "rlp_length": encoded.len(),
                         "is_admin": authorization.is_admin(),
                         "account": authorization.account,
                         "witness": authorization.witness(),
                     }),
-                    hex::encode_prefixed(&encoded),
+                    hex,
                 )
             }
-            Self::Sign { authorization, configurable, rpc, account, wallet, browser } => {
+            Self::Sign { authorization, configurable, rpc, account, wallet } => {
                 if let Some(configurable_account) = configurable.account() {
-                    eyre::ensure!(
-                        !browser.browser,
-                        "browser wallets cannot sign as a configurable account owner; pass \
-                         browser approvals with --tempo.owner-signature"
-                    );
                     return sign_configurable_key_authorization(
                         authorization,
                         *configurable,
@@ -943,7 +935,7 @@ impl KeyAuthorizationSubcommand {
                     )
                     .await;
                 }
-                run_key_auth_sign(authorization, account, *wallet, browser).await
+                run_key_auth_sign(authorization, account, *wallet).await
             }
             Self::Inspect { authorization, account } => {
                 run_key_auth_inspect(&authorization, account)
@@ -1234,15 +1226,8 @@ async fn remaining_limit<P: Provider<TempoNetwork>>(
 // `cast keychain doctor`
 // ---------------------------------------------------------------------------
 //
-// TODO(OSS-160 follow-up): browser-wallet KeyAuthorization signing still needs a
-// wallet-facing probe once the upstream browser-wallet surface lands. TIP-1009
-// and sponsorship have config-level diagnostics below, but full fee-payer digest
+// TIP-1009 and sponsorship have config-level diagnostics below, but full fee-payer digest
 // validation needs a concrete transaction payload.
-//
-//   * Browser-wallet `KeyAuthorization` signing — wallet capability is being added in
-//     foundry-rs/foundry#14743 + foundry-rs/foundry-core#67 + foundry-rs/foundry-browser-wallet#67.
-//     Once merged, doctor can probe whether the connected browser/passkey wallet can sign the
-//     digest.
 
 /// A doctor check as `(name, label)`.
 type Check = (&'static str, &'static str);
@@ -1428,21 +1413,12 @@ impl Doctor {
 
     /// Unwraps `result`, recording the failing step and stopping the diagnosis on `Err`.
     fn attempt<T>(&mut self, result: Result<T, DoctorStep>) -> Option<T> {
-        match result {
-            Ok(value) => Some(value),
-            Err(step) => {
-                self.steps.push(step);
-                None
-            }
-        }
+        result.map_err(|step| self.steps.push(step)).ok()
     }
 
     /// Diagnoses access-key signing failures, stopping at the first failing step.
-    #[allow(clippy::too_many_arguments)]
     async fn run(
         &mut self,
-        key_address: Option<Address>,
-        root_account: Option<Address>,
         to: Option<Address>,
         selector: Option<[u8; 4]>,
         recipient: Option<Address>,
@@ -1452,6 +1428,7 @@ impl Doctor {
         let resolved_expires_at = tempo.resolve_expires();
 
         // Step 1: Tempo Accounts store lookup.
+        let DoctorContext { key_address, root_account, .. } = self.context;
         let (step, candidates) =
             self.attempt(collect_local_candidates(key_address, root_account))?;
         self.steps.push(step);
@@ -2297,15 +2274,14 @@ fn match_allowed_call(
         Some(r) => AllowedCallMatch::Denied(format!(
             "recipient {r} not in allowed list for {selector_str} on {target}"
         )),
-        None => {
-            let mut recipients = Vec::new();
-            for recipient in matching_rules.iter().flat_map(|rule| &rule.recipients) {
-                if !recipients.contains(recipient) {
-                    recipients.push(*recipient);
-                }
-            }
-            AllowedCallMatch::RecipientRestricted(recipients)
-        }
+        None => AllowedCallMatch::RecipientRestricted(
+            matching_rules
+                .into_iter()
+                .flat_map(|rule| &rule.recipients)
+                .copied()
+                .unique()
+                .collect(),
+        ),
     }
 }
 
@@ -2351,17 +2327,8 @@ async fn payer_fee_token<P: Provider<TempoNetwork>>(
     {
         return preferred;
     }
-    let Some(hardfork) = hardfork.filter(|hardfork| hardfork.is_t13()) else {
-        return DEFAULT_FEE_TOKEN;
-    };
-    for &token in hardfork.fallback_fee_tokens() {
-        // A fallback token missing from this chain, like OUSD on a devnet, fails the lookup.
-        let balance = ITIP20::new(token, provider).balanceOf(payer).call().await;
-        if balance.is_ok_and(|balance| !balance.is_zero()) {
-            return token;
-        }
-    }
-    DEFAULT_FEE_TOKEN
+    let Some(hardfork) = hardfork else { return DEFAULT_FEE_TOKEN };
+    held_fallback_fee_tokens(provider, hardfork, payer).await[0]
 }
 
 /// Validate TIP-1009 expiring-nonce options, if supplied.
@@ -2686,48 +2653,16 @@ async fn run_authorize(
         .abi_encode()
     };
 
-    if tx_opts.tempo.has_configurable_account_options() {
-        return send_keychain_tx_as_configurable_account(calldata, tx_opts, &send_tx, force).await;
-    }
-    send_keychain_tx(calldata, tx_opts, &send_tx, None, force).await?;
-    Ok(())
+    send_keychain_tx(calldata, tx_opts, &send_tx, None, force).await
 }
 
 async fn run_key_auth_sign(
     args: KeyAuthorizationArgs,
     account: Option<Address>,
     wallet: WalletOpts,
-    browser: BrowserWalletOpts,
 ) -> Result<()> {
     let is_admin = args.admin;
     let chain_id = args.chain_id;
-
-    // TODO: remove this check once browser supports T5/T6 KeyAuthorization fields. Guard before
-    // `browser.run()` so the browser flow never starts for unsupported authorizations.
-    if browser.browser && (args.witness.is_some() || is_admin || account.is_some()) {
-        eyre::bail!(
-            "browser key authorization signing does not support T5/T6 fields yet: witness, admin, account"
-        );
-    }
-    // TODO: remove once the browser wallet serializes configurable account key authorizations.
-    if browser.browser && args.key_type == AuthSignatureType::ConfigurableAccount {
-        eyre::bail!(
-            "browser key authorization signing does not support the configurable key type yet"
-        );
-    }
-
-    if let Some(browser) = browser.run::<TempoNetwork>().await? {
-        let signer_address = browser.address();
-        ensure_root_sender(signer_address, wallet.from, "key authorization")?;
-        // The browser path rejects admin/witness/account above, so there is nothing to bind.
-        let authorization = args.into_authorization(None)?;
-        let key_type = authorization.key_type;
-        let signature_hash = authorization.signature_hash();
-        let signed =
-            foundry_common::tempo::sign_key_authorization_with_browser(&browser, authorization)
-                .await?;
-        return print_signed_key_authorization(&signed, signature_hash, signer_address, key_type);
-    }
 
     let (signer, tempo_access_key) =
         foundry_common::tempo::maybe_signer(&wallet, Some(chain_id)).await?;
@@ -2736,7 +2671,7 @@ async fn run_key_auth_sign(
         (None, Some(wallet)) => wallet.key_id()?,
         _ => eyre::bail!(
             "a signer is required to sign key authorizations; pass a signer with \
-             --browser, --private-key, --keystore, Ledger, Trezor, AWS, GCP, or Turnkey"
+             --private-key, --keystore, Ledger, Trezor, AWS, GCP, or Turnkey"
         ),
     };
 
@@ -2808,9 +2743,10 @@ fn print_signed_key_authorization(
     authorized_key_type: AuthSignatureType,
 ) -> Result<()> {
     let encoded = alloy_rlp::encode(signed);
+    let hex = hex::encode_prefixed(&encoded);
     print_json_or(
         json!({
-            "signed_key_authorization": hex::encode_prefixed(&encoded),
+            "signed_key_authorization": hex,
             "signature_hash": signature_hash,
             "rlp_length": encoded.len(),
             "signer": signer_address,
@@ -2820,7 +2756,7 @@ fn print_signed_key_authorization(
             "is_admin": signed.authorization().is_admin(),
             "account": signed.authorization().account,
         }),
-        hex::encode_prefixed(&encoded),
+        hex,
     )
 }
 
@@ -3054,8 +2990,7 @@ async fn run_policy_add_call(
         Some(root_account),
         force,
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3092,18 +3027,37 @@ pub(crate) async fn resolve_keychain_root_signer(
     expected_from: Option<Address>,
     print_sponsor_hash: bool,
 ) -> Result<KeychainRootSigner> {
-    const WHAT: &str = "AccountKeychain transaction";
-    // The signer must match both the caller's expected root and any requested `--from`.
-    let ensure_sender = |actual| {
-        ensure_root_sender(actual, expected_from, WHAT)?;
-        ensure_root_sender(actual, send_tx.eth.wallet.from, WHAT)
-    };
-    let (signer, tempo_access_key) =
-        foundry_common::tempo::maybe_signer(&send_tx.eth.wallet, None).await?;
     if let Some(browser) = send_tx.browser.run::<TempoNetwork>().await? {
-        ensure_sender(browser.address())?;
+        ensure_keychain_sender(browser.address(), send_tx, expected_from)?;
         return Ok(KeychainRootSigner::Browser(browser));
     }
+    let signer = keychain_wallet_signer(&send_tx.eth.wallet, false).await?;
+    keychain_root_wallet(signer, send_tx, expected_from, print_sponsor_hash).await
+}
+
+/// Ensures an AccountKeychain transaction is sent by the caller's expected root and any requested
+/// `--from`.
+fn ensure_keychain_sender(
+    actual: Address,
+    send_tx: &SendTxOpts,
+    expected_from: Option<Address>,
+) -> Result<()> {
+    const WHAT: &str = "AccountKeychain transaction";
+    ensure_root_sender(actual, expected_from, WHAT)?;
+    ensure_root_sender(actual, send_tx.eth.wallet.from, WHAT)
+}
+
+/// Resolves the wallet's own signer for an AccountKeychain transaction, rejecting Tempo access
+/// keys. With `configurable`, the signer approves as an owner of a configurable account.
+async fn keychain_wallet_signer(
+    wallet: &WalletOpts,
+    configurable: bool,
+) -> Result<Option<WalletSigner>> {
+    let (signer, tempo_access_key) = foundry_common::tempo::maybe_signer(wallet, None).await?;
+    eyre::ensure!(
+        !(configurable && tempo_access_key.is_some()),
+        "configurable account owners approve with their own keys, not a Tempo access key"
+    );
 
     // The T6 spec allows an active admin access key to authorize/revoke other keys, but submitting
     // these AccountKeychain mutators as access-key-signed precompile calldata reverts on-chain with
@@ -3114,21 +3068,31 @@ pub(crate) async fn resolve_keychain_root_signer(
         eyre::bail!(
             "submitting AccountKeychain admin mutators (authorize / revoke / policy) signed by a \
              Tempo access key currently reverts on-chain with UnauthorizedCaller() on the pinned \
-             Tempo build, even for an active admin key. Use a root account signer (--browser for \
-             passkey roots, or --private-key / --keystore / Ledger / Trezor / AWS / GCP / Turnkey) \
-             for direct mutations."
+             Tempo build, even for an active admin key. Use a root account signer (--browser, \
+             --private-key / --keystore / Ledger / Trezor / AWS / GCP / Turnkey) for direct \
+             mutations."
         );
     }
+    Ok(signer)
+}
 
+/// Returns the root wallet signer of an AccountKeychain transaction: `signer`, else the wallet's
+/// signer.
+async fn keychain_root_wallet(
+    signer: Option<WalletSigner>,
+    send_tx: &SendTxOpts,
+    expected_from: Option<Address>,
+    print_sponsor_hash: bool,
+) -> Result<KeychainRootSigner> {
     let signer = match signer {
         Some(signer) => signer,
         None if print_sponsor_hash => eyre::bail!(
             "--tempo.print-sponsor-hash requires a root account signer, such as \
-             --browser, --private-key, or --keystore"
+             --private-key or --keystore"
         ),
         None => send_tx.eth.wallet.signer().await?,
     };
-    ensure_sender(signer.address())?;
+    ensure_keychain_sender(signer.address(), send_tx, expected_from)?;
     Ok(KeychainRootSigner::Wallet(Box::new(signer)))
 }
 
@@ -3139,21 +3103,98 @@ async fn send_keychain_call(
     send_tx: &SendTxOpts,
     force: bool,
 ) -> Result<()> {
-    send_keychain_tx(call.abi_encode(), tx_opts, send_tx, None, force).await?;
-    Ok(())
+    send_keychain_tx(call.abi_encode(), tx_opts, send_tx, None, force).await
 }
 
-/// Send calldata to the Tempo AccountKeychain precompile as a root-authorized transaction.
+/// Send calldata to the Tempo AccountKeychain precompile from the root account: a browser
+/// wallet, the wallet signer, or the Tempo configurable account it signs for as an owner, which
+/// is detected and sent as `cast send` does.
 pub(crate) async fn send_keychain_tx(
     calldata: Vec<u8>,
     tx_opts: TransactionOpts,
     send_tx: &SendTxOpts,
     expected_from: Option<Address>,
     force: bool,
-) -> Result<KeychainTxOutcome> {
-    let root_signer =
-        resolve_keychain_root_signer(send_tx, expected_from, tx_opts.tempo.print_sponsor_hash)
-            .await?;
+) -> Result<()> {
+    let print_sponsor_hash = tx_opts.tempo.print_sponsor_hash;
+    let explicit = tx_opts.tempo.has_configurable_account_options();
+    let root_signer = if send_tx.browser.browser {
+        eyre::ensure!(!explicit, "browser wallets cannot approve as a configurable account owner");
+        tx_opts.tempo.ensure_browser_unsponsored(true)?;
+        resolve_keychain_root_signer(send_tx, expected_from, print_sponsor_hash).await?
+    } else {
+        // Only the account's owners can manage its keys.
+        let ensure_owners_sign = || -> Result<()> {
+            eyre::ensure!(
+                tx_opts.tempo.configurable_access_key.is_none(),
+                "an access key cannot manage the keys of the account it signs for"
+            );
+            eyre::ensure!(
+                tx_opts.tempo.session_id()?.is_none(),
+                "configurable account owners approve with their own keys; Tempo Accounts \
+                 sessions cannot sign for them"
+            );
+            Ok(())
+        };
+        if explicit {
+            ensure_owners_sign()?;
+        }
+        // `--from` may name the configurable account, so its owner key is resolved without it.
+        let mut wallet = send_tx.eth.wallet.clone();
+        if explicit {
+            wallet.from = None;
+        }
+        let mut signer = keychain_wallet_signer(&wallet, explicit).await?;
+        let config = send_tx.eth.load_config()?;
+        if let Some(account) = resolve_configurable_account::<TempoNetwork>(
+            &tx_opts.tempo,
+            &config,
+            &send_tx.eth.wallet,
+            &mut signer,
+        )
+        .await?
+        {
+            let sender = ensure_keychain_sender(account.sender(), send_tx, expected_from);
+            if explicit {
+                sender?;
+            } else {
+                ensure_owners_sign()?;
+                sender.wrap_err_with(|| {
+                    format!(
+                        "the keystore sends from its linked configurable account {}; pass --eoa \
+                         to send from its key",
+                        account.sender()
+                    )
+                })?;
+            }
+            let sender = account.sender();
+            let linked = if explicit || expected_from.is_some() {
+                None
+            } else {
+                tx_opts.tempo.configurable.linked_account(&send_tx.eth.wallet)?
+            };
+            let sent = SendTxArgs::send_as_configurable_account(
+                ACCOUNT_KEYCHAIN_ADDRESS,
+                hex::encode_prefixed(&calldata),
+                send_tx.clone(),
+                tx_opts,
+                force,
+                account,
+            )
+            .await;
+            if sent.is_err()
+                && let Some((_, owner)) = linked
+                && only_owner_holds_key(&config, sender, owner, &calldata).await
+            {
+                return sent.wrap_err(format!(
+                    "the keystore sends from its linked configurable account {sender}, but its \
+                     key holds this access key; pass --eoa to send from its key"
+                ));
+            }
+            return sent;
+        }
+        keychain_root_wallet(signer, send_tx, expected_from, print_sponsor_hash).await?
+    };
     send_precompile_tx_with_root_signer(
         ACCOUNT_KEYCHAIN_ADDRESS,
         calldata,
@@ -3163,7 +3204,34 @@ pub(crate) async fn send_keychain_tx(
         force,
         || Ok(()),
     )
-    .await
+    .await?;
+    Ok(())
+}
+
+/// Returns whether `owner`, and not its linked configurable `account`, holds the access key that
+/// `calldata` manages, as keys authorized before keychain changes were sent from the linked
+/// account are. It only picks a hint for a failed send, so any error returns `false`.
+async fn only_owner_holds_key(
+    config: &Config,
+    account: Address,
+    owner: Address,
+    calldata: &[u8],
+) -> bool {
+    let key = match IAccountKeychain::IAccountKeychainCalls::abi_decode(calldata) {
+        Ok(IAccountKeychain::IAccountKeychainCalls::revokeKey(call)) => call.keyId,
+        Ok(IAccountKeychain::IAccountKeychainCalls::updateSpendingLimit(call)) => call.keyId,
+        Ok(IAccountKeychain::IAccountKeychainCalls::setAllowedCalls(call)) => call.keyId,
+        Ok(IAccountKeychain::IAccountKeychainCalls::removeAllowedCalls(call)) => call.keyId,
+        _ => return false,
+    };
+    let Ok(provider) = ProviderBuilder::<TempoNetwork>::from_config(config).and_then(|b| b.build())
+    else {
+        return false;
+    };
+    let held_by = |root| provider.get_keychain_key(root, key);
+    tokio::try_join!(held_by(account), held_by(owner)).is_ok_and(|(on_account, on_owner)| {
+        on_account.keyId.is_zero() && !on_account.isRevoked && !on_owner.keyId.is_zero()
+    })
 }
 
 /// Send calldata to the Tempo precompile at `to` with an already-resolved root signer.
@@ -3235,8 +3303,12 @@ pub(crate) async fn send_precompile_tx_with_root_signer(
     else {
         return Ok(KeychainTxOutcome::Aborted);
     };
-    apply_fee_payment::<TempoNetwork, _>(tempo_sponsor.as_ref(), fee_provider, &mut tx, from)
-        .await?;
+    if is_browser {
+        foundry_common::tempo::ensure_browser_request::<TempoNetwork>(&tx)?;
+    } else {
+        apply_fee_payment::<TempoNetwork, _>(tempo_sponsor.as_ref(), fee_provider, &mut tx, from)
+            .await?;
+    }
     before_submit()?;
 
     match root_signer {
@@ -4155,7 +4227,11 @@ mod tests {
                 vec![preference(Address::ZERO), balance(0), balance(5)],
                 OUSD_ADDRESS,
             ),
-            (TempoHardfork::T13, vec![preference(Address::ZERO), balance(3)], PATH_USD_ADDRESS),
+            (
+                TempoHardfork::T13,
+                vec![preference(Address::ZERO), balance(3), balance(0)],
+                PATH_USD_ADDRESS,
+            ),
         ];
         for (hardfork, responses, expected) in cases {
             let asserter = alloy_provider::mock::Asserter::new();

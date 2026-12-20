@@ -55,6 +55,7 @@ impl<P: Provider> ProviderExt for P {}
 /// A convenience provider to retrieve a toml file.
 /// This will return an error if the env var is set but the file does not exist
 pub(crate) struct TomlFileProvider {
+    profile: Profile,
     env_var: Option<&'static str>,
     env_val: OnceCell<Option<String>>,
     default: PathBuf,
@@ -62,8 +63,12 @@ pub(crate) struct TomlFileProvider {
 }
 
 impl TomlFileProvider {
-    pub(crate) const fn new(env_var: Option<&'static str>, default: PathBuf) -> Self {
-        Self { env_var, env_val: OnceCell::new(), default, cache: OnceCell::new() }
+    pub(crate) const fn new(
+        env_var: Option<&'static str>,
+        default: PathBuf,
+        profile: Profile,
+    ) -> Self {
+        Self { profile, env_var, env_val: OnceCell::new(), default, cache: OnceCell::new() }
     }
 
     fn env_val(&self) -> Option<&str> {
@@ -75,13 +80,7 @@ impl TomlFileProvider {
     }
 
     fn is_missing(&self) -> bool {
-        if let Some(file) = self.env_val() {
-            let path = Path::new(&file);
-            if !path.exists() {
-                return true;
-            }
-        }
-        false
+        self.env_val().is_some_and(|file| !Path::new(file).exists())
     }
 
     /// Reads and processes the TOML configuration file, handling inheritance if configured.
@@ -99,25 +98,22 @@ impl TomlFileProvider {
             return Ok(Map::new());
         }
 
-        // Create a provider for the local config file
-        let local_provider = ChainAliasProvider(Toml::file(local_path.clone()).nested());
-
-        // Parse the local config to check for extends field
-        let local_path_str = local_path.to_string_lossy();
-        let local_content = std::fs::read_to_string(&local_path)
-            .map_err(|e| Error::custom(e.to_string()).with_path(&local_path_str))?;
-        let partial_config: extend::ExtendsPartialConfig = toml::from_str(&local_content)
-            .map_err(|e| Error::custom(e.to_string()).with_path(&local_path_str))?;
-
-        // Check if the currently active profile has an 'extends' field
-        let selected_profile = Config::selected_profile();
-        let extends_config = partial_config.profile.as_ref().and_then(|profiles| {
-            let profile_str = selected_profile.to_string();
-            profiles.get(&profile_str).and_then(|cfg| cfg.extends.as_ref())
-        });
+        let selected_profile = &self.profile;
+        let profile_str = selected_profile.to_string();
+        let read_profiles = |path: &Path| {
+            let name = path.to_string_lossy();
+            let content = std::fs::read_to_string(path)
+                .map_err(|e| Error::custom(e.to_string()).with_path(&name))?;
+            toml::from_str::<extend::ExtendsPartialConfig>(&content)
+                .map(|config| config.profile.unwrap_or_default())
+                .map_err(|e| Error::custom(e.to_string()).with_path(&name))
+        };
+        let profiles = read_profiles(&local_path)?;
 
         // If inheritance is configured, load and merge the base config
-        if let Some(extends_config) = extends_config {
+        if let Some(extends_config) =
+            profiles.get(&profile_str).and_then(|cfg| cfg.extends.as_ref())
+        {
             let extends_path = extends_config.path();
             let extends_strategy = extends_config.strategy();
             let relative_base_path = PathBuf::from(extends_path);
@@ -129,10 +125,7 @@ impl TomlFileProvider {
             })?;
 
             // `extends` takes a file path, but a profile name is an easy mistake to make.
-            let names_profile = partial_config
-                .profile
-                .as_ref()
-                .is_some_and(|profiles| profiles.contains_key(extends_path));
+            let names_profile = profiles.contains_key(extends_path);
             let base_path =
                 foundry_compilers::utils::canonicalize(local_dir.join(&relative_base_path))
                     .map_err(|e| {
@@ -165,25 +158,8 @@ impl TomlFileProvider {
                 )));
             }
 
-            // Parse the base config to check for nested inheritance
-            let base_path_str = base_path.to_string_lossy();
-            let base_content = std::fs::read_to_string(&base_path)
-                .map_err(|e| Error::custom(e.to_string()).with_path(&base_path_str))?;
-            let base_partial: extend::ExtendsPartialConfig = toml::from_str(&base_content)
-                .map_err(|e| Error::custom(e.to_string()).with_path(&base_path_str))?;
-
-            // Check if the base file's same profile also has extends (nested inheritance)
-            let base_extends = base_partial
-                .profile
-                .as_ref()
-                .and_then(|profiles| {
-                    let profile_str = selected_profile.to_string();
-                    profiles.get(&profile_str)
-                })
-                .and_then(|profile| profile.extends.as_ref());
-
-            // Prevent nested inheritance to avoid complexity and potential cycles
-            if base_extends.is_some() {
+            if read_profiles(&base_path)?.get(&profile_str).is_some_and(|cfg| cfg.extends.is_some())
+            {
                 return Err(Error::custom(format!(
                     "Nested inheritance is not allowed. Base file '{}' cannot have an 'extends' field in profile '{selected_profile}'.",
                     base_path.display()
@@ -192,178 +168,81 @@ impl TomlFileProvider {
 
             // Normalize standalone sections before merging so equivalent profile-qualified values
             // have the same shape across inherited files.
-            let base_provider = NormalizeSymbolicProvider::new(
-                NormalizeTracingProvider::new(
-                    ChainAliasProvider(Toml::file(base_path).nested()).legacy_labels(),
-                    selected_profile.clone(),
-                ),
-                selected_profile.clone(),
-            );
-            let local_provider = NormalizeSymbolicProvider::new(
-                NormalizeTracingProvider::new(
-                    local_provider.legacy_labels(),
-                    selected_profile.clone(),
-                ),
-                selected_profile.clone(),
-            );
+            let inherited = |path: PathBuf| InheritedProvider {
+                provider: ChainAliasProvider(Toml::file(path).nested()).legacy_labels(),
+                selected_profile,
+            };
+            let base_provider = inherited(base_path);
+            let local_provider = inherited(local_path);
 
-            // Apply the selected merge strategy
-            match extends_strategy {
-                extend::ExtendStrategy::ExtendArrays => {
-                    // Using 'admerge' strategy:
-                    // - Arrays are concatenated (base elements + local elements)
-                    // - Other values are replaced (local values override base values)
-                    // - The extends field is preserved in the final configuration
-                    Figment::new().merge(base_provider).admerge(local_provider).data()
-                }
-                extend::ExtendStrategy::ReplaceArrays => {
-                    // Using 'merge' strategy:
-                    // - Arrays are replaced entirely (local arrays replace base arrays)
-                    // - Other values are replaced (local values override base values)
-                    Figment::new().merge(base_provider).merge(local_provider).data()
-                }
-                extend::ExtendStrategy::NoCollision => {
-                    // Check for key collisions between base and local configs
-                    let base_data = base_provider.data()?;
-                    let local_data = local_provider.data()?;
-
-                    let profile_key = Profile::new("profile");
-                    if let (Some(local_profiles), Some(base_profiles)) =
-                        (local_data.get(&profile_key), base_data.get(&profile_key))
-                    {
-                        // Extract dicts for the selected profile
-                        let profile_str = selected_profile.to_string();
-                        let base_dict = base_profiles.get(&profile_str).and_then(|v| v.as_dict());
-                        let local_dict = local_profiles.get(&profile_str).and_then(|v| v.as_dict());
-
-                        // Find colliding keys
-                        if let (Some(local_dict), Some(base_dict)) = (local_dict, base_dict) {
-                            let collisions: Vec<&String> = local_dict
-                                .keys()
-                                .filter(|key| {
-                                    // Ignore the "extends" key as it's expected
-                                    *key != "extends" && base_dict.contains_key(*key)
-                                })
-                                .collect();
-
-                            if !collisions.is_empty() {
-                                return Err(Error::custom(format!(
-                                    "Key collision detected in profile '{profile_str}' when extending '{extends_path}'. \
-                                    Conflicting keys: {collisions:?}. Remove them from one file, or set `strategy` in \
-                                    `extends` to \"extend-arrays\" (the default) or \"replace-arrays\"."
-                                )));
-                            }
-                        }
+            if extends_strategy == extend::ExtendStrategy::NoCollision {
+                let base = base_provider.data()?;
+                let local = local_provider.data()?;
+                let key = Profile::new(Config::PROFILE_SECTION);
+                if let Some(Value::Dict(_, base)) = base.get(&key).and_then(|p| p.get(&profile_str))
+                    && let Some(Value::Dict(_, local)) =
+                        local.get(&key).and_then(|p| p.get(&profile_str))
+                {
+                    let collisions = local
+                        .keys()
+                        .filter(|key| *key != "extends" && base.contains_key(*key))
+                        .collect::<Vec<_>>();
+                    if !collisions.is_empty() {
+                        return Err(Error::custom(format!(
+                            "Key collision detected in profile '{profile_str}' when extending '{extends_path}'. \
+                            Conflicting keys: {collisions:?}. Remove them from one file, or set `strategy` in \
+                            `extends` to \"extend-arrays\" (the default) or \"replace-arrays\"."
+                        )));
                     }
-
-                    // Safe to merge the configs without collisions
-                    Figment::new().merge(base_provider).merge(local_provider).data()
                 }
             }
+            let base = Figment::new().merge(base_provider);
+            match extends_strategy {
+                extend::ExtendStrategy::ExtendArrays => base.admerge(local_provider),
+                extend::ExtendStrategy::ReplaceArrays | extend::ExtendStrategy::NoCollision => {
+                    base.merge(local_provider)
+                }
+            }
+            .data()
         } else {
             // No inheritance - return the local config as-is
-            local_provider.data()
+            ChainAliasProvider(Toml::file(local_path).nested()).data()
         }
     }
 }
 
-struct NormalizeSymbolicProvider<P> {
+struct InheritedProvider<'a, P> {
     provider: P,
-    selected_profile: Profile,
+    selected_profile: &'a Profile,
 }
 
-impl<P> NormalizeSymbolicProvider<P> {
-    const fn new(provider: P, selected_profile: Profile) -> Self {
-        Self { provider, selected_profile }
-    }
-}
-
-struct NormalizeTracingProvider<P> {
-    provider: P,
-    selected_profile: Profile,
-}
-
-impl<P> NormalizeTracingProvider<P> {
-    const fn new(provider: P, selected_profile: Profile) -> Self {
-        Self { provider, selected_profile }
-    }
-}
-
-impl<P: Provider> Provider for NormalizeTracingProvider<P> {
+impl<P: Provider> Provider for InheritedProvider<'_, P> {
     fn metadata(&self) -> Metadata {
         self.provider.metadata()
     }
 
     fn data(&self) -> Result<Map<Profile, Dict>, Error> {
         let mut data = self.provider.data()?;
-        normalize_tracing_section(&mut data, &self.selected_profile);
+        // Keep deprecated standalone labels for warnings and post-inheritance normalization.
+        for section in ["tracing", "symbolic"] {
+            if let Some(fallback) = data.remove(&Profile::new(section)) {
+                let profiles = data.entry(Profile::new(Config::PROFILE_SECTION)).or_default();
+                let profile = profiles
+                    .entry(self.selected_profile.to_string())
+                    .or_insert_with(|| Value::from(Dict::new()));
+                if let Value::Dict(_, profile) = profile {
+                    merge_missing(
+                        profile,
+                        Dict::from([(section.to_string(), Value::from(fallback))]),
+                    );
+                }
+            }
+        }
         Ok(data)
     }
 
     fn profile(&self) -> Option<Profile> {
         self.provider.profile()
-    }
-}
-
-/// Moves the standalone tracing section into the selected profile before inherited configs are
-/// merged. The deprecated standalone labels section remains in place for warning generation and
-/// is normalized again after inheritance is resolved.
-fn normalize_tracing_section(data: &mut Map<Profile, Dict>, selected_profile: &Profile) {
-    let Some(tracing) = data.remove(&Profile::new("tracing")) else { return };
-
-    let profiles = data.entry(Profile::new(Config::PROFILE_SECTION)).or_default();
-    let profile =
-        profiles.entry(selected_profile.to_string()).or_insert_with(|| Value::from(Dict::new()));
-    let Value::Dict(_, profile) = profile else { return };
-
-    match (profile.get_mut("tracing"), tracing) {
-        (Some(Value::Dict(_, profile_tracing)), tracing) => {
-            merge_missing(profile_tracing, tracing);
-        }
-        (None, tracing) => {
-            profile.insert("tracing".to_string(), Value::from(tracing));
-        }
-        _ => {}
-    }
-}
-
-impl<P: Provider> Provider for NormalizeSymbolicProvider<P> {
-    fn metadata(&self) -> Metadata {
-        self.provider.metadata()
-    }
-
-    fn data(&self) -> Result<Map<Profile, Dict>, Error> {
-        let mut data = self.provider.data()?;
-        normalize_symbolic_section(&mut data, &self.selected_profile);
-        Ok(data)
-    }
-
-    fn profile(&self) -> Option<Profile> {
-        self.provider.profile()
-    }
-}
-
-/// Moves the standalone symbolic section into the selected profile before inherited configs are
-/// merged.
-///
-/// This gives equivalent standalone and profile-qualified keys the same shape, so source
-/// precedence and collision detection apply consistently across inherited files.
-fn normalize_symbolic_section(data: &mut Map<Profile, Dict>, selected_profile: &Profile) {
-    let Some(symbolic) = data.remove(&Profile::new("symbolic")) else { return };
-
-    let profiles = data.entry(Profile::new(Config::PROFILE_SECTION)).or_default();
-    let profile =
-        profiles.entry(selected_profile.to_string()).or_insert_with(|| Value::from(Dict::new()));
-    let Value::Dict(_, profile) = profile else { return };
-
-    match (profile.get_mut("symbolic"), symbolic) {
-        (Some(Value::Dict(_, profile_symbolic)), symbolic) => {
-            merge_missing(profile_symbolic, symbolic);
-        }
-        (None, symbolic) => {
-            profile.insert("symbolic".to_string(), Value::from(symbolic));
-        }
-        _ => {}
     }
 }
 

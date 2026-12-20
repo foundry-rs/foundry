@@ -14,7 +14,7 @@ use serde::{Serialize, ser::SerializeSeq};
 use std::{
     collections::{BTreeMap, hash_map},
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub use foundry_evm::coverage::*;
@@ -149,6 +149,28 @@ impl CoverageReporter for LcovReporter {
                         .or_insert(item.hits);
                 }
             }
+            // A taken branch evaluated its line, so the line is not left unhit, which `genhtml`
+            // rejects. A condition that the optimizer proved has no code of its own. `LH` counts
+            // the line items of those lines as hit too, to match the `DA` records.
+            let mut raised_lines = HashSet::new();
+            for item in &items {
+                if matches!(item.kind, CoverageItemKind::Branch { .. })
+                    && let Some(hits) = line_hits.get_mut(&item.loc.lines.start)
+                {
+                    if *hits == 0 && item.hits > 0 {
+                        raised_lines.insert(item.loc.lines.start);
+                    }
+                    *hits = (*hits).max(item.hits);
+                }
+            }
+            let raised_line_hits = items
+                .iter()
+                .filter(|item| {
+                    matches!(item.kind, CoverageItemKind::Line)
+                        && item.hits == 0
+                        && raised_lines.contains(&item.loc.lines.start)
+                })
+                .count();
 
             let mut recorded_lines = HashSet::new();
 
@@ -210,7 +232,7 @@ impl CoverageReporter for LcovReporter {
 
             // Line summary
             writeln!(out, "LF:{}", summary.line_count)?;
-            writeln!(out, "LH:{}", summary.line_hits)?;
+            writeln!(out, "LH:{}", summary.line_hits + raised_line_hits)?;
 
             // Branch summary
             writeln!(out, "BRF:{}", summary.branch_count)?;
@@ -452,7 +474,7 @@ impl CoverageReporter for DebugReporter {
 
     fn report(&mut self, report: &CoverageReport) -> eyre::Result<()> {
         for (path, items) in report.items_by_file() {
-            let src = fs::read_to_string(path)?;
+            let src = Source::read(path)?.content;
             sh_println!("{}:", path.display())?;
             for item in items {
                 sh_println!("- {}", item.fmt_with_source(Some(&src)))?;
@@ -526,12 +548,16 @@ impl CoverageReporter for BytecodeReporter {
 
         let no_source_elements = Vec::new();
         let mut line_number_cache = LineNumberCache::new(self.root.clone());
+        let listing_paths = listing_paths(report, &self.root);
 
-        for (contract_id, hits) in &report.bytecode_hits {
+        for ((contract_id, is_deployed_code), hits) in &report.bytecode_hits {
             let mut formatted = String::new();
 
-            let source_elements =
-                report.source_maps.get(contract_id).map(|sm| &sm.1).unwrap_or(&no_source_elements);
+            let source_elements = report
+                .source_maps
+                .get(contract_id)
+                .map(|sm| if *is_deployed_code { &sm.1 } else { &sm.0 })
+                .unwrap_or(&no_source_elements);
 
             let ops = InstIter::new(hits.bytecode()).with_pc();
             for ((pc, inst), source_element) in std::iter::zip(ops, source_elements) {
@@ -567,14 +593,56 @@ impl CoverageReporter for BytecodeReporter {
                     writeln!(formatted, "{hits} {code:40}")?;
                 }
             }
-            fs::write(
-                self.destdir.join(&*contract_id.contract_name).with_extension("asm"),
-                formatted,
-            )?;
+            let mut listing = self.destdir.join(&listing_paths[contract_id]).into_os_string();
+            listing.push(if *is_deployed_code { ".asm" } else { ".creation.asm" });
+            let listing = PathBuf::from(listing);
+            if let Some(parent) = listing.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(listing, formatted)?;
         }
 
         Ok(())
     }
+}
+
+/// Returns each contract's bytecode listing path relative to the report directory, without the
+/// extension.
+///
+/// A contract is listed under its name. Contracts that share a name are listed under their source
+/// path instead (`<source path>/<name>`, as in the artifacts directory). The name is the artifact
+/// name, which already carries a version or profile suffix when one source is compiled several
+/// times, so the extension is appended rather than set.
+fn listing_paths<'a>(report: &'a CoverageReport, root: &Path) -> HashMap<&'a ContractId, PathBuf> {
+    let mut by_name = HashMap::<_, Vec<_>>::default();
+    // Creation and runtime code of a contract share its listing path.
+    for (contract_id, _) in report.bytecode_hits.keys() {
+        let contract_ids = by_name.entry(&contract_id.contract_name).or_default();
+        if !contract_ids.contains(&contract_id) {
+            contract_ids.push(contract_id);
+        }
+    }
+
+    let mut paths = HashMap::default();
+    for (name, contract_ids) in by_name {
+        if let [contract_id] = contract_ids[..] {
+            paths.insert(contract_id, PathBuf::from(&**name));
+            continue;
+        }
+
+        for contract_id in contract_ids {
+            let source = report
+                .get_source_path(&contract_id.build_id, contract_id.source_id)
+                .map(|path| path.strip_prefix(root).unwrap_or(path))
+                .unwrap_or_else(|| Path::new("unknown"));
+            let source = source
+                .components()
+                .filter(|component| matches!(component, Component::Normal(_)))
+                .collect::<PathBuf>();
+            paths.insert(contract_id, source.join(&**name));
+        }
+    }
+    paths
 }
 
 /// Cache line number offsets for source files
@@ -592,7 +660,8 @@ impl LineNumberCache {
         let line_offsets = match self.line_offsets.entry(path.to_path_buf()) {
             hash_map::Entry::Occupied(o) => o.into_mut(),
             hash_map::Entry::Vacant(v) => {
-                let text = fs::read_to_string(self.root.join(path))?;
+                // Source map offsets refer to the LF-normalized source.
+                let text = Source::read(&self.root.join(path))?.content;
                 let mut line_offsets = vec![0];
                 for line in text.lines() {
                     let line_offset = line.as_ptr() as usize - text.as_ptr() as usize;

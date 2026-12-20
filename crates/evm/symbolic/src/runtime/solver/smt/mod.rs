@@ -2,6 +2,10 @@
 
 use super::{normalize::ConstraintContext, *};
 
+mod int;
+
+pub(super) use int::{has_nonlinear_arithmetic, write_int_query};
+
 pub(super) fn write_smt_assertions(
     cx: &SymCx,
     out: &mut String,

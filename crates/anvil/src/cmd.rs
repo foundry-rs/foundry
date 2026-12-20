@@ -5,6 +5,7 @@ use crate::{
         EthApi, backend::db::SerializableState, miner::INSTANT_COALESCE_WINDOW,
         pool::transactions::TransactionOrder,
     },
+    logging::TRACE_PRINT_MIN_VERBOSITY,
 };
 use alloy_genesis::Genesis;
 use alloy_network::Network;
@@ -13,7 +14,7 @@ use alloy_signer_local::coins_bip39::{English, Entropy, Mnemonic, WordCount};
 use anvil_server::ServerConfig;
 use clap::Parser;
 use core::fmt;
-use foundry_common::shell;
+use foundry_common::{errors::FsPathError, sh_err, sh_warn, shell};
 use foundry_config::{Chain, Config, FigmentProviders};
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::NetworkConfigs;
@@ -21,9 +22,10 @@ use foundry_primitives::FoundryReceiptEnvelope;
 use futures::FutureExt;
 use rand_08::{Rng, RngCore, SeedableRng, rngs::StdRng};
 use std::{
+    io::{self, Write},
     net::IpAddr,
     num::NonZeroU64,
-    path::{Path, PathBuf},
+    path::{Path, PathBuf, is_separator},
     pin::Pin,
     str::FromStr,
     sync::{
@@ -34,6 +36,9 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Interval};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 #[derive(Clone, Debug, Parser)]
 pub struct NodeArgs {
@@ -143,8 +148,8 @@ pub struct NodeArgs {
     pub mixed_mining: bool,
 
     /// Allow blocks without an explicit timestamp to share their parent's timestamp when the wall
-    /// clock has not advanced past it, as on sub-second chains. By default each block advances at
-    /// least one second.
+    /// clock has not advanced past it, as on sub-second chains. Always enabled on Tempo. By
+    /// default each block advances at least one second.
     #[arg(long)]
     pub allow_equal_timestamps: bool,
 
@@ -170,7 +175,8 @@ pub struct NodeArgs {
     /// This is an alias for both --load-state and --dump-state.
     ///
     /// It initializes the chain with the state and block environment stored at the file, if it
-    /// exists, and dumps the chain's state on exit.
+    /// exists, and dumps the chain's state on exit. If the value is an existing directory or ends
+    /// with a path separator, the file is `<VALUE>/state.json`.
     #[arg(
         long,
         value_name = "PATH",
@@ -191,7 +197,8 @@ pub struct NodeArgs {
 
     /// Dump the state and block environment of chain on exit to the given file.
     ///
-    /// If the value is a directory, the state will be written to `<VALUE>/state.json`.
+    /// If the value is an existing directory or ends with a path separator, the state will be
+    /// written to `<VALUE>/state.json`.
     #[arg(long, value_name = "PATH", conflicts_with = "init")]
     pub dump_state: Option<PathBuf>,
 
@@ -200,7 +207,8 @@ pub struct NodeArgs {
     /// This will save the in-memory states of the chain at particular block hashes.
     ///
     /// These historical states will be loaded into the memory when `--load-state` / `--state`, and
-    /// aids in RPC calls beyond the block at which state was dumped.
+    /// aids in RPC calls beyond the block at which state was dumped. Without them, debug and trace
+    /// calls cannot replay transactions mined before the dump.
     #[arg(long, conflicts_with = "init", default_value = "false")]
     pub preserve_historical_states: bool,
 
@@ -227,6 +235,8 @@ pub struct NodeArgs {
     /// If a number argument is specified, at most this number of states is kept in memory.
     ///
     /// If enabled, no state will be persisted on disk, so `max_persisted_states` will be 0.
+    /// Calls that replay transactions, including the default `debug_traceTransaction`, fail for
+    /// blocks whose state was dropped.
     #[arg(long)]
     pub prune_history: Option<Option<usize>>,
 
@@ -365,12 +375,14 @@ impl NodeArgs {
             .with_server_config(self.server_config)
             .with_host(self.host)
             .set_silent(shell::is_quiet())
+            .with_verbosity(shell::verbosity())
             .set_config_out(self.config_out)
             .with_transaction_order(self.order)
             .with_genesis(self.init)
-            .with_steps_tracing(self.evm.steps_tracing)
             .with_print_logs(!self.evm.disable_console_log)
-            .with_print_traces(self.evm.print_traces)
+            .with_print_traces(
+                self.evm.print_traces || shell::verbosity() >= TRACE_PRINT_MIN_VERBOSITY,
+            )
             .with_auto_impersonate(self.evm.auto_impersonate)
             .with_ipc(self.ipc)
             .with_code_size_limit(self.evm.code_size_limit)
@@ -541,8 +553,8 @@ pub struct AnvilEvmArgs {
     /// If you want to fetch state from a specific block number, add a block number like `http://localhost:8545@1400000` or use the `--fork-block-number` argument.
     ///
     /// Multiple `--fork-url` flags can be provided to distribute requests across endpoints
-    /// using round-robin load balancing. On failure, the retry layer rotates to the next
-    /// endpoint.
+    /// using round-robin load balancing. A request that an endpoint fails to deliver moves on to
+    /// the next endpoint.
     #[arg(
         long,
         short,
@@ -701,7 +713,9 @@ pub struct AnvilEvmArgs {
     /// Enable the transaction gas limit check as imposed by EIP-7825 (Osaka hardfork).
     ///
     /// From Amsterdam, the cap always applies to regular gas only, and gas above it becomes the
-    /// EIP-8037 state gas reservoir. Tempo always applies its hardfork's cap.
+    /// EIP-8037 state gas reservoir. Tempo always applies its hardfork's cap. Arbitrum chains keep
+    /// the cap lifted, because Arbitrum caps L2 execution gas, which excludes the L1 gas that a
+    /// transaction's gas limit includes.
     #[arg(long, visible_alias = "tx-gas-limit", help_heading = "Environment config")]
     pub enable_tx_gas_limit: bool,
 
@@ -740,12 +754,10 @@ pub struct AnvilEvmArgs {
     #[arg(long, alias = "chain", help_heading = "Environment config")]
     pub chain_id: Option<Chain>,
 
-    /// Enable steps tracing used for debug calls returning geth-style traces
+    /// Enable steps tracing used for debug calls returning geth-style traces.
     ///
-    /// Steps are recorded by replaying the transaction from its parent block's state, so they
-    /// are unavailable once that state is pruned or when loading a state dump created without
-    /// `--preserve-historical-states`.
-    #[arg(long, visible_alias = "tracing")]
+    /// This noop flag is kept for backwards compatibility, as struct logs no longer depend on it.
+    #[arg(long, alias = "tracing", hide = true)]
     pub steps_tracing: bool,
 
     /// Disable printing of `console.log` invocations to stdout.
@@ -753,6 +765,8 @@ pub struct AnvilEvmArgs {
     pub disable_console_log: bool,
 
     /// Enable printing of traces for executed transactions and `eth_call` to stdout.
+    ///
+    /// Also enabled by `-vv` or higher.
     #[arg(long, visible_alias = "enable-trace-printing")]
     pub print_traces: bool,
 
@@ -825,7 +839,8 @@ impl AnvilEvmArgs {
 
 /// Helper type to periodically dump the state of the chain to disk
 struct PeriodicStateDumper<N: Network> {
-    in_progress_dump: Option<Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>>>,
+    in_progress_dump:
+        Option<Pin<Box<dyn Future<Output = eyre::Result<()>> + Send + Sync + 'static>>>,
     api: EthApi<N>,
     dump_state: Option<PathBuf>,
     preserve_historical_states: bool,
@@ -839,12 +854,7 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
         interval: Duration,
         preserve_historical_states: bool,
     ) -> Self {
-        let dump_state = dump_state.map(|mut dump_state| {
-            if dump_state.is_dir() {
-                dump_state = dump_state.join("state.json");
-            }
-            dump_state
-        });
+        let dump_state = dump_state.map(|dump_state| state_file_path(&dump_state));
 
         // periodically flush the state
         let interval = tokio::time::interval_at(Instant::now() + interval, interval);
@@ -854,26 +864,101 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
     async fn dump(mut self) {
         // Shutdown no longer polls the periodic future, so release its locks first.
         self.in_progress_dump = None;
-        if let Some(state) = self.dump_state {
-            Self::dump_state(self.api, state, self.preserve_historical_states).await
+        if let Some(state) = self.dump_state
+            && let Err(err) =
+                Self::dump_state(self.api, state, self.preserve_historical_states).await
+        {
+            let _ = sh_err!("failed to dump state: {err}");
         }
     }
 
-    /// Infallible state dump
-    async fn dump_state(api: EthApi<N>, dump_state: PathBuf, preserve_historical_states: bool) {
-        trace!(path=?dump_state, "Dumping state on shutdown");
-        match api.serialized_state(preserve_historical_states).await {
-            Ok(state) => {
-                if let Err(err) = foundry_common::fs::write_json_file(&dump_state, &state) {
-                    error!(?err, "Failed to dump state");
-                } else {
-                    trace!(path=?dump_state, "Dumped state on shutdown");
+    /// Dumps the state to `dump_state`, creating its parent directory if needed.
+    ///
+    /// The state is written to a new temporary file next to `dump_state` first and then renamed
+    /// over it, so a process killed mid-dump leaves the previous state intact, and its partial
+    /// temporary file, named `<file>.<random>.tmp`, next to it. A state file that cannot be
+    /// opened for writing fails the dump, as an in-place write would. When the temporary file
+    /// cannot be created or renamed, or the state file is a special file such as a fifo, the
+    /// state file is overwritten in place.
+    async fn dump_state(
+        api: EthApi<N>,
+        dump_state: PathBuf,
+        preserve_historical_states: bool,
+    ) -> eyre::Result<()> {
+        trace!(path=?dump_state, "Dumping state");
+        let state = api.serialized_state(preserve_historical_states).await?;
+        if let Some(parent) = dump_state.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            foundry_common::fs::create_dir_all(parent)?;
+        }
+        // Replace the target of a symlinked state file rather than the link itself.
+        let target = foundry_common::fs::canonicalize_path(&dump_state)
+            .unwrap_or_else(|_| dump_state.clone());
+        let dir =
+            target.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut prefix = target.file_name().unwrap_or_default().to_os_string();
+        prefix.push(".");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&prefix).suffix(".tmp");
+        // Create the file with the default mode, as a new state file would get.
+        #[cfg(unix)]
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        let existing = std::fs::metadata(&target).ok();
+        if let Some(metadata) = &existing
+            && metadata.is_file()
+        {
+            // Replace only a state file the dump could overwrite, so a read-only one stays intact.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .map_err(|err| FsPathError::create_file(err, &target))?;
+        }
+        let tmp = if target.is_symlink() || existing.as_ref().is_some_and(|m| !m.is_file()) {
+            None
+        } else {
+            match builder.tempfile_in(dir) {
+                Ok(tmp) => {
+                    // Keep the state file's permissions, such as `0600`, for the whole write.
+                    if let Some(metadata) = existing {
+                        let _ = tmp.as_file().set_permissions(metadata.permissions());
+                    }
+                    Some(tmp)
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    None
+                }
+                // Overwriting the state file on a full disk could lose it.
+                Err(err) => return Err(FsPathError::create_file(err, dir).into()),
+            }
+        };
+        match tmp {
+            // A dangling symlink has no file to lose, a special file such as a fifo is not
+            // replaced, and a read-only directory cannot hold the temporary file, so overwrite in
+            // place.
+            None => foundry_common::fs::write_json_file(&target, &state)?,
+            Some(mut tmp) => {
+                // A failed write drops, and so removes, the temporary file.
+                let path = tmp.path().to_path_buf();
+                let mut writer = io::BufWriter::new(tmp.as_file_mut());
+                serde_json::to_writer(&mut writer, &state)
+                    .map_err(|source| FsPathError::WriteJson { source, path: path.clone() })?;
+                writer.flush().map_err(|err| FsPathError::write(err, &path))?;
+                drop(writer);
+                if tmp.persist(&target).is_err() {
+                    // A bind-mounted or locked state file cannot be replaced, so overwrite it in
+                    // place.
+                    foundry_common::fs::write_json_file(&target, &state)?;
                 }
             }
-            Err(err) => {
-                error!(?err, "Failed to extract state");
-            }
         }
+        trace!(path=?dump_state, "Dumped state");
+        Ok(())
     }
 }
 
@@ -890,7 +975,11 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> Future for PeriodicSt
         loop {
             if let Some(mut flush) = this.in_progress_dump.take() {
                 match flush.poll_unpin(cx) {
-                    Poll::Ready(_) => {
+                    Poll::Ready(result) => {
+                        // A later periodic or the shutdown dump may still succeed.
+                        if let Err(err) = result {
+                            let _ = sh_warn!("failed to dump state: {err}");
+                        }
                         this.interval.reset();
                     }
                     Poll::Pending => {
@@ -930,11 +1019,7 @@ impl StateFile {
 
     /// Parse from file but only if it exists
     pub fn parse_path(path: impl AsRef<Path>) -> Result<Self, String> {
-        let mut path = path.as_ref().to_path_buf();
-        if path.is_dir() {
-            path = path.join("state.json");
-        }
-        let mut state = Self { path, state: None };
+        let mut state = Self { path: state_file_path(path.as_ref()), state: None };
         if !state.path.exists() {
             return Ok(state);
         }
@@ -1008,6 +1093,14 @@ fn duration_from_secs_f64(s: &str) -> Result<Duration, String> {
     Duration::try_from_secs_f64(s).map_err(|e| e.to_string())
 }
 
+/// Returns the state file for `path`: `<path>/state.json` when `path` is an existing directory or
+/// ends with a path separator, otherwise `path` itself.
+fn state_file_path(path: &Path) -> PathBuf {
+    let names_dir =
+        path.as_os_str().as_encoded_bytes().last().is_some_and(|&b| is_separator(b.into()));
+    if names_dir || path.is_dir() { path.join("state.json") } else { path.to_path_buf() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,6 +1142,162 @@ mod tests {
             let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
             assert_eq!(state.best_block_number, Some(0));
         }
+    }
+
+    #[tokio::test]
+    async fn dump_state_creates_missing_parent_dirs() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("sub").join("state.json");
+        PeriodicStateDumper::dump_state(api.clone(), path.clone(), false).await.unwrap();
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+
+        // A parent that cannot be created fails the dump instead of being skipped.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let parent = file.join("sub");
+        let io_err = std::fs::create_dir_all(&parent).unwrap_err();
+        let err = PeriodicStateDumper::dump_state(api, parent.join("state.json"), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), format!("failed to create dir {parent:?}: {io_err}"));
+    }
+
+    #[tokio::test]
+    async fn dump_state_replaces_the_previous_file() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "old").unwrap();
+        // The alias shares the old file, so it only keeps the old content if the dump never
+        // writes into that file.
+        let alias = dir.path().join("alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+
+        PeriodicStateDumper::dump_state(api, path.clone(), false).await.unwrap();
+
+        // The replaced file keeps the previous file's permissions.
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&path).unwrap().permissions()
+            ) & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&alias).unwrap(), "old");
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+        // No temporary file is left next to the state file and its alias.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    // A symlinked state file keeps its link, and the dump writes the link's target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dump_state_replaces_the_target_of_a_symlink() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        let link = dir.path().join("state.json");
+        std::fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        PeriodicStateDumper::dump_state(api.clone(), link.clone(), false).await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&target).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+
+        // A dangling link is followed as well, creating its target.
+        std::fs::remove_file(&target).unwrap();
+        PeriodicStateDumper::dump_state(api, link.clone(), false).await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&target).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+    }
+
+    // Another file named like a temporary state file, such as one another dump is writing, is
+    // left alone.
+    #[tokio::test]
+    async fn dump_state_leaves_other_temporary_files_alone() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let other = path.with_added_extension("tmp");
+        std::fs::write(&other, "other").unwrap();
+
+        PeriodicStateDumper::dump_state(api, path.clone(), false).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+    }
+
+    // A writable state file in a read-only directory cannot be replaced, so it is overwritten.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dump_state_overwrites_a_file_in_a_read_only_dir() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores directory permissions.
+        let read_only = std::fs::File::create(dir.path().join("probe")).is_err();
+
+        let result = PeriodicStateDumper::dump_state(api, path.clone(), false).await;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+        if read_only {
+            let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
+            assert_eq!(state.best_block_number, Some(0));
+        }
+    }
+
+    // A read-only state file in a writable directory fails the dump and keeps its content.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dump_state_keeps_a_read_only_file() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        // The error names the resolved path, such as macOS's `/private/var` for `/var`.
+        let path = dir.path().canonicalize().unwrap().join("state.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root ignores file permissions.
+        let Err(io_err) = std::fs::OpenOptions::new().write(true).open(&path) else { return };
+
+        let err = PeriodicStateDumper::dump_state(api, path.clone(), false).await.unwrap_err();
+
+        assert_eq!(err.to_string(), format!("failed to create file {path:?}: {io_err}"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn dump_state_to_missing_dir_with_trailing_separator() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        for (path, file) in [
+            (dir.path().join("missing/"), dir.path().join("missing").join("state.json")),
+            (dir.path().join("file"), dir.path().join("file")),
+        ] {
+            PeriodicStateDumper::new(api.clone(), Some(path), Duration::from_secs(60), false)
+                .dump()
+                .await;
+            let state = foundry_common::fs::read_json_file::<SerializableState>(&file).unwrap();
+            assert_eq!(state.best_block_number, Some(0));
+        }
+
+        let state = StateFile::parse_path(dir.path().join("other/")).unwrap();
+        assert_eq!(state.path, dir.path().join("other").join("state.json"));
+        assert!(state.state.is_none());
     }
 
     #[cfg(feature = "base")]

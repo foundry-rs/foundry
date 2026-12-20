@@ -31,7 +31,7 @@ use foundry_common::{
     namespaced_storage,
     provider::{ProviderBuilder, set_chain_poll_interval},
     tempo::configurable_account::{
-        detect_configurable_account, parse_config, reaches_threshold, stored_owner_keys,
+        detect_configurable_account, parse_config, select_owners, stored_owner_keys,
     },
 };
 use foundry_compilers::{
@@ -46,7 +46,7 @@ use foundry_evm::{
     core::evm::FoundryEvmNetwork,
     traces::{
         CallTraceDecoder,
-        debug::{ContractSources, lower_sources},
+        debug::{ContractSources, lower_sources, warn_removed_sources},
     },
 };
 use foundry_linking::Linker;
@@ -67,6 +67,9 @@ pub struct BuildData {
     pub output: ProjectCompileOutput,
     /// ID of target contract artifact.
     pub target: ArtifactId,
+    /// Whether to collect the contract sources, which only the debugger and internal call
+    /// decoding read.
+    pub collect_sources: bool,
 }
 
 impl BuildData {
@@ -174,7 +177,7 @@ pub struct LinkedBuildData {
     pub libraries: Libraries,
     /// Libraries that need to be deployed by sender before script execution.
     pub predeploy_libraries: ScriptPredeployLibraries,
-    /// Source files of the contracts. Used by debugger.
+    /// Source files of the contracts, empty unless the build data collects them.
     pub sources: ContractSources,
 }
 
@@ -184,12 +187,17 @@ impl LinkedBuildData {
         predeploy_libraries: ScriptPredeployLibraries,
         mut build_data: BuildData,
     ) -> Result<Self> {
-        lower_sources(&mut build_data.output);
-        let sources = ContractSources::from_project_output(
-            &build_data.output,
-            &build_data.project_root,
-            Some(&libraries),
-        )?;
+        let sources = if build_data.collect_sources {
+            lower_sources(&mut build_data.output);
+            ContractSources::from_project_output(
+                &build_data.output,
+                &build_data.project_root,
+                Some(&libraries),
+            )?
+        } else {
+            warn_removed_sources(&build_data.output)?;
+            ContractSources::default()
+        };
 
         let storage_layouts = namespaced_storage::project_storage_layouts(
             &mut build_data.output,
@@ -331,12 +339,18 @@ impl<FEN: FoundryEvmNetwork> PreprocessedState<FEN> {
 
         let target = target_id.ok_or_eyre("Could not find target contract")?;
 
+        let collect_sources = args.debug || script_config.config.tracing.decode_internal;
         Ok(CompiledState {
             args,
             script_config,
             script_wallets,
             browser_wallet,
-            build_data: BuildData { output, target, project_root: project.root().to_path_buf() },
+            build_data: BuildData {
+                output,
+                target,
+                project_root: project.root().to_path_buf(),
+                collect_sources,
+            },
         })
     }
 }
@@ -747,15 +761,16 @@ async fn configurable_account_signers_available<FEN: FoundryEvmNetwork>(
     available: bool,
 ) -> Result<bool> {
     let tempo = &script_config.tempo;
-    if !script_config.evm_opts.networks.is_tempo() || tempo.eoa || remaining.is_empty() {
+    if !script_config.evm_opts.networks.is_tempo() || tempo.configurable.eoa || remaining.is_empty()
+    {
         return Ok(available);
     }
     let signers = script_wallets
         .signers()
         .map_err(|e| eyre::eyre!("Failed to get available signers: {}", e))?;
-    let config = tempo.configurable_account_config.as_deref().map(parse_config).transpose()?;
+    let config = tempo.configurable.config.as_deref().map(parse_config).transpose()?;
     // Broadcast also signs with the `--tempo.owner` keys.
-    let Ok(owners) = tempo.owner_signers().await else { return Ok(false) };
+    let Ok(owners) = tempo.configurable.owner_signers().await else { return Ok(false) };
     let keys =
         signers.iter().copied().chain(owners.iter().map(Signer::address)).collect::<Vec<_>>();
     let mut scopes = remaining.to_vec();
@@ -765,8 +780,8 @@ async fn configurable_account_signers_available<FEN: FoundryEvmNetwork>(
     for scope in scopes {
         let own_key = signers.contains(&scope.sender);
         // As in broadcast, the configurable account options describe the account they name.
-        let explicit = !own_key || tempo.configurable_account == Some(scope.sender);
-        if !own_key && tempo.configurable_account.is_some_and(|account| account != scope.sender) {
+        let explicit = !own_key || tempo.configurable.account == Some(scope.sender);
+        if !own_key && tempo.configurable.account.is_some_and(|account| account != scope.sender) {
             return Ok(false);
         }
         // The endpoint broadcast uses, which honours `--rpc-url` on a single-chain resume.
@@ -790,12 +805,12 @@ async fn configurable_account_signers_available<FEN: FoundryEvmNetwork>(
         .await;
         match detected {
             Ok(Some(config)) => {
-                let keys = keys
-                    .iter()
-                    .copied()
-                    .chain(stored_owner_keys(scope.chain, &config).iter().map(|key| key.address()))
-                    .collect::<Vec<_>>();
-                if !reaches_threshold(&config, &keys) {
+                let stored = stored_owner_keys(scope.chain, &config);
+                if select_owners(&config, |owner| {
+                    keys.contains(owner) || stored.iter().any(|key| key.address() == *owner)
+                })
+                .is_err()
+                {
                     return Ok(false);
                 }
             }

@@ -7,15 +7,15 @@ use crate::{
 use alloy_network::EthereumWallet;
 use alloy_primitives::{Address, B256, bytes, map::B256HashSet};
 use alloy_provider::Provider;
-use alloy_rpc_types::{BlockId, BlockNumberOrTag, Filter, Log, TransactionRequest};
+use alloy_rpc_types::{BlockId, BlockNumberOrTag, Filter, FilteredParams, Log, TransactionRequest};
 use alloy_serde::WithOtherFields;
-use anvil::{NodeConfig, spawn};
+use anvil::{NodeConfig, pubsub::filter_logs, spawn};
 use anvil_core::types::ReorgOptions;
 use futures::StreamExt;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_past_events() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let (api, handle) = spawn(NodeConfig::test()).await;
 
     let wallet = handle.dev_wallets().next().unwrap();
     let account = wallet.address();
@@ -64,16 +64,17 @@ async fn get_past_events() {
         .topic1(B256::from(account.into_word()))
         .at_block_hash(hash);
 
-    let logs = provider
-        .get_logs(&filter)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|log| log.log_decode::<SimpleStorage::ValueChanged>().unwrap())
-        .collect::<Vec<_>>();
+    let logs = provider.get_logs(&filter).await.unwrap();
+    let storage = api.storage_info();
+    let block = storage.block(hash).unwrap();
+    let receipts = storage.receipts(hash).unwrap();
+    assert_eq!(filter_logs(block, receipts, &FilteredParams::new(Some(filter))), logs);
 
-    assert_eq!(logs[0].inner.newValue, "initial value");
     assert_eq!(logs.len(), 1);
+    assert_eq!(
+        logs[0].log_decode::<SimpleStorage::ValueChanged>().unwrap().inner.newValue,
+        "initial value"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

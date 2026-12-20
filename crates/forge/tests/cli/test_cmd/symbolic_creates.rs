@@ -1,19 +1,10 @@
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness, z3_available,
+    assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness,
 };
-use crate::skip_unless_z3;
-use foundry_common::sh_eprintln;
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
 #[forgetest_init]
 fn symbolic_create_contains_invalid_initcode_halt(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_contains_invalid_initcode_halt because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicInvalidInitcode.t.sol",
         r#"
@@ -68,13 +59,6 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_create_respects_configured_runtime_code_limit(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_respects_configured_runtime_code_limit because z3 is not available"
-        );
-        return;
-    }
-
     prj.update_config(|config| config.code_size_limit = Some(24_576));
     prj.add_test(
         "SymbolicCreateCodeLimit.t.sol",
@@ -296,13 +280,6 @@ Ran 2 tests for test/SymbolicCreateCodeLimit.t.sol:SymbolicCreateCodeLimit
 
 #[forgetest_init]
 fn symbolic_create_deploys_and_calls_helper(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_deploys_and_calls_helper because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCreate.t.sol",
         r#"
@@ -339,13 +316,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_create_respects_eip3541_runtime_prefix(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_respects_eip3541_runtime_prefix because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCreateEip3541.t.sol",
         r#"
@@ -765,8 +735,6 @@ contract DeployCodeCaller {
 // CREATE and CREATE2 with symbolic constructor args, initcode offset or size, and salt are modeled.
 #[forgetest_init]
 fn symbolic_create_accepts_symbolic_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_create_accepts_symbolic_operands");
-
     prj.add_test(
         "SymbolicCreateConstructorArgs.t.sol",
         r#"
@@ -930,13 +898,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_create_size_respects_path_width(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_size_respects_path_width because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCreateSize.t.sol",
         r#"
@@ -1001,13 +962,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_create2_deploys_and_calls_helper(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create2_deploys_and_calls_helper because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCreate2.t.sol",
         r#"
@@ -1051,15 +1005,746 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("unsupported opcode: 0xf5"), "{stdout}");
 }
 
+// A CREATE2 address with symbolic constructor arguments or salt hashes its preimage, so equal
+// addresses compare their preimages and a deploy collides with an earlier one at the same address.
 #[forgetest_init]
-fn symbolic_vm_expect_create_matches_and_reports_missing(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_expect_create_matches_and_reports_missing because z3 is not available"
-        );
-        return;
+fn symbolic_create2_addresses_compare_by_preimage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCreate2Preimage.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Child {
+    uint256 public immutable x;
+
+    constructor(uint256 _x) {
+        x = _x;
+    }
+}
+
+contract Tiny {
+    constructor() {
+        assembly {
+            mstore8(0, 0xfe)
+            return(0, 1)
+        }
+    }
+}
+
+contract Factory {
+    function make(bytes32 salt) external returns (address created) {
+        bytes memory code = type(Tiny).creationCode;
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+}
+
+contract CodeReader {
+    function read(address target) external view {
+        uint256 size = target.code.length;
+        assembly {
+            mstore(0, size)
+            revert(0, 32)
+        }
+    }
+}
+
+contract SymbolicCreate2Preimage is Test {
+    function predictFrom(address deployer, bytes32 salt, bytes32 hash) internal pure returns (address) {
+        return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), deployer, salt, hash)))));
     }
 
+    function predict(bytes32 salt, uint256 x) internal view returns (address) {
+        bytes32 hash = keccak256(abi.encodePacked(type(Child).creationCode, abi.encode(x)));
+        return address(uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, hash)))));
+    }
+
+    function deploy(bytes32 salt, uint256 x) internal returns (address created) {
+        bytes memory code = abi.encodePacked(type(Child).creationCode, abi.encode(x));
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function checkPredicted(bytes32 salt, uint256 x) public {
+        assert(address(new Child{salt: salt}(x)) == predict(salt, x));
+    }
+
+    function checkDistinctArgs(uint256 x, uint256 y) public {
+        if (x == y) return;
+        assert(deploy(0, x) != deploy(0, y));
+    }
+
+    function checkDistinctSalts(bytes32 s1, bytes32 s2) public {
+        if (s1 == s2) return;
+        assert(deploy(s1, 1) != deploy(s2, 1));
+    }
+
+    function checkSameArgsCollide(uint256 x) public {
+        assert(deploy(0, x) != address(0));
+        assert(deploy(0, x) == address(0));
+    }
+
+    function checkOtherSalt(bytes32 salt) public {
+        deploy(0, 1);
+        if (salt == 0) return;
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkArgsCollide(uint256 x, uint256 y) public {
+        deploy(0, x);
+        assert(deploy(0, y) != address(0));
+    }
+
+    function checkSymbolicThenConcrete(uint256 x) public {
+        deploy(0, x);
+        if (x == 1) return;
+        assert(deploy(0, 1) != address(0));
+    }
+
+    function checkSymbolicThenConcreteCollides(uint256 x) public {
+        deploy(0, x);
+        assert(deploy(0, 1) != address(0));
+    }
+
+    function checkConcreteThenSymbolic(uint256 x) public {
+        deploy(0, 1);
+        if (x == 1) return;
+        assert(deploy(0, x) != address(0));
+    }
+
+    function checkConcreteThenSymbolicCollides(uint256 x) public {
+        deploy(0, 1);
+        assert(deploy(0, x) != address(0));
+    }
+
+    function checkSymbolicSaltThenConcreteCollides(bytes32 salt) public {
+        deploy(salt, 1);
+        assert(deploy(0, 1) != address(0));
+    }
+
+    function checkSaltCollides(bytes32 salt) public {
+        deploy(0, 1);
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkPrecomputed(bytes32 salt) public {
+        address precomputed = predict(0, 1);
+        assert(deploy(salt, 1) != precomputed);
+    }
+
+    function checkComputed(bytes32 salt) public {
+        bytes32 hash = keccak256(abi.encodePacked(type(Child).creationCode, abi.encode(uint256(1))));
+        address computed = vm.computeCreate2Address(0, hash, address(this));
+        assert(deploy(salt, 1) != computed);
+    }
+
+    function checkFailedDeployHasCode(bytes32 x, bytes32 y) public {
+        address first = deploy(x, 1);
+        if (deploy(y, 1) == address(0)) {
+            assert(predict(y, 1).code.length == 0 || first == address(0));
+        }
+    }
+
+    function checkFailedDeployKeepsCode(bytes32 x, bytes32 y) public {
+        address first = deploy(x, 1);
+        if (deploy(y, 1) == address(0)) {
+            assert(predict(y, 1) == first && first.code.length > 0);
+        }
+    }
+
+    function checkConcreteFailedDeployHasCode(bytes32 x) public {
+        deploy(x, 1);
+        if (deploy(0, 1) == address(0)) {
+            assert(predict(0, 1).code.length == 0);
+        }
+    }
+
+    function checkRestoredFailedDeployHasCode(bytes32 x) public {
+        deploy(x, 1);
+        uint256 id = vm.snapshotState();
+        if (deploy(0, 1) == address(0)) {
+            vm.revertToState(id);
+            assert(predict(0, 1).code.length == 0);
+        }
+    }
+
+    function checkReadInRevertedCallBeforeCollision(bytes32 salt) public {
+        CodeReader reader = new CodeReader();
+        address target = predict(0, 1);
+        deploy(salt, 1);
+        (, bytes memory size) = address(reader).staticcall(abi.encodeCall(CodeReader.read, (target)));
+        uint256 before = abi.decode(size, (uint256));
+        deploy(0, 1);
+        if (salt == 0) assert(before != target.code.length);
+    }
+
+    function checkSymbolicSize(uint256 n) public {
+        uint256 size = 1 + (n & 1);
+        address created;
+        assembly {
+            created := create2(0, mload(0x40), size, 0)
+        }
+        assert(created != predictFrom(address(this), 0, keccak256(hex"00")));
+    }
+
+    function checkSymbolicSizeThenCollides(uint256 n) public {
+        uint256 size = 1 + (n & 1);
+        address second;
+        assembly {
+            pop(create2(0, mload(0x40), size, 0))
+            second := create2(0, mload(0x40), 2, 0)
+        }
+        if (n == 1) assert(second != address(0));
+    }
+
+    function checkCreateThenSymbolicSize(uint256 n) public {
+        new Tiny();
+        uint256 size = 1 + (n & 1);
+        assembly {
+            pop(create2(0, mload(0x40), size, 0))
+        }
+        assert(size < 3);
+    }
+
+    function checkSymbolicSizeThenCreate(uint256 n) public {
+        uint256 size = 1 + (n & 1);
+        assembly {
+            pop(create2(0, mload(0x40), size, 0))
+        }
+        new Tiny();
+        assert(size < 3);
+    }
+
+    function checkUnderfundedKeepsCode(uint256 x) public {
+        deploy(0, 0);
+        bytes memory code = abi.encodePacked(type(Child).creationCode, abi.encode(x));
+        assembly {
+            pop(create2(not(0), add(code, 0x20), mload(code), 0))
+        }
+        assert(predict(0, x).code.length == 0);
+    }
+
+    function checkSymbolicSizesDiffer(uint256 n, uint256 m) public {
+        uint256 first = 1 + (n & 1);
+        uint256 second = 1 + (m & 1);
+        address created;
+        assembly {
+            pop(create2(0, mload(0x40), first, 0))
+            created := create2(0, mload(0x40), second, 0)
+        }
+        assert(created == address(0));
+    }
+
+    function checkEtchedTarget(uint256 x) public {
+        vm.etch(predict(0, 0), hex"01");
+        assert(deploy(0, x) != address(0));
+    }
+
+    function deployZero(bytes32 salt) internal returns (address created) {
+        bytes memory code = hex"00";
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    // The CREATE2 address of `hex"00"` with salt zero, hard-coded without its preimage.
+    function checkEtchedLiteral(bytes32 salt) public {
+        vm.etch(0xB6ac711727C87eFBd2a2D758EC270f92344Bf941, hex"01");
+        assert(deployZero(salt) != address(0));
+    }
+
+    function checkNoncedLiteral(bytes32 salt) public {
+        vm.setNonce(0xB6ac711727C87eFBd2a2D758EC270f92344Bf941, 1);
+        assert(deployZero(salt) != address(0));
+    }
+
+    function checkPrankedLiteral(bytes32 salt) public {
+        vm.prank(0xB6ac711727C87eFBd2a2D758EC270f92344Bf941);
+        new Tiny();
+        assert(deployZero(salt) != address(0));
+    }
+
+    function checkMadeAddrCreator(bytes32 salt) public {
+        address alice = makeAddr("alice");
+        vm.deal(alice, 1);
+        vm.prank(alice);
+        new Tiny();
+        assert(deployZero(salt) != address(0));
+    }
+
+    function checkFundedTarget(uint256 x) public {
+        vm.deal(predict(0, 0), 7);
+        deploy(0, x);
+        assert(predict(0, x).balance == 0);
+    }
+
+    function checkNoncedTarget(uint256 x) public {
+        vm.setNonce(predict(0, 0), 1);
+        assert(deploy(0, x) != address(0));
+    }
+
+    function checkBalanceReadBeforeCollision(bytes32 salt) public {
+        bytes memory code = hex"00";
+        address target = predictFrom(address(this), 0, keccak256(code));
+        assembly {
+            pop(create2(1, add(code, 0x20), mload(code), salt))
+        }
+        uint256 before = target.balance;
+        assembly {
+            pop(create2(0, add(code, 0x20), mload(code), 0))
+        }
+        if (salt == 0) assert(before != target.balance);
+    }
+
+    function checkFactoryChild(bytes32 salt) public {
+        Factory factory = new Factory{salt: salt}();
+        address child = factory.make(bytes32(uint256(1)));
+        address predicted = predictFrom(address(this), bytes32(uint256(7)), keccak256(type(Factory).creationCode));
+        assert(child != predictFrom(predicted, bytes32(uint256(1)), keccak256(type(Tiny).creationCode)));
+    }
+
+    function checkNestedHashes(bytes32 a, bytes32 b) public pure {
+        for (uint256 i; i < 24; ++i) {
+            a = keccak256(abi.encode(a, a));
+            b = keccak256(abi.encode(b, b));
+        }
+        assert(a != b);
+    }
+
+    function wide(bytes32 word) internal pure returns (bytes32) {
+        bytes memory copies = new bytes(32 * 24);
+        for (uint256 i; i < 24; ++i) {
+            assembly {
+                mstore(add(add(copies, 0x20), mul(i, 0x20)), word)
+            }
+        }
+        return keccak256(copies);
+    }
+
+    function checkWideHashes(bytes32 a, bytes32 b) public pure {
+        for (uint256 i; i < 5; ++i) {
+            a = wide(a);
+            b = wide(b);
+        }
+        assert(a != b);
+    }
+}
+
+contract SetUpCreator is Test {
+    address internal creator;
+
+    function checkCreate2(bytes32 salt) public {
+        vm.prank(creator);
+        new Tiny();
+        bytes memory code = hex"00";
+        address created;
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+        assert(created != address(0));
+    }
+}
+
+contract MadeAddrSetUpCreate2 is SetUpCreator {
+    function setUp() public {
+        creator = makeAddr("alice");
+    }
+}
+
+contract RememberedKeysSetUpCreate2 is SetUpCreator {
+    function setUp() public {
+        string memory mnemonic = "test test test test test test test test test test test junk";
+        creator = vm.rememberKeys(mnemonic, "m/44'/60'/0'/0/", 1)[0];
+    }
+}
+
+contract SetUpDeployCollision is Test {
+    function deploy(bytes32 salt, uint256 x) internal returns (address created) {
+        bytes memory code = abi.encodePacked(type(Child).creationCode, abi.encode(x));
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function setUp() public {
+        deploy(0, 1);
+    }
+
+    function checkSaltCollides(bytes32 salt) public {
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkOtherSalt(bytes32 salt) public {
+        if (salt == 0) return;
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkArgsCollide(uint256 x) public {
+        assert(deploy(0, x) != address(0));
+    }
+
+    /// forge-config: default.symbolic.use_fuzz_corpus = true
+    function testInlineSaltCollides(bytes32 salt) public {
+        assert(deploy(salt, 1) != address(0));
+    }
+}
+
+contract BeforeTestSetupDeploy {
+    function deploy(bytes32 salt) public returns (address created) {
+        bytes memory code = hex"00";
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function beforeTestSetup(bytes4 testSelector) public view returns (bytes[] memory calls) {
+        if (testSelector == this.checkHookedCollides.selector) {
+            calls = new bytes[](1);
+            calls[0] = abi.encodeCall(this.deploy, (bytes32(0)));
+        }
+    }
+
+    function checkHookedCollides(bytes32 salt) public {
+        assert(deploy(salt) != address(0));
+    }
+
+    function checkUnhooked(bytes32 salt) public {
+        assert(deploy(salt) != address(0));
+    }
+}
+"#,
+    );
+
+    // Addresses that setUp derives from keys hash their public keys, so a CREATE2 address with a
+    // symbolic salt is distinct from them.
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SetUpCreate2"]))
+        .success()
+        .stdout_eq(str![[r#"
+...
+[PASS] checkCreate2(bytes32) ([METRICS])
+...
+[PASS] checkCreate2(bytes32) ([METRICS])
+...
+"#]]);
+
+    // A CREATE2 that may land on an account `setUp` created with CREATE2 collides with it, through
+    // the salt or constructor arguments.
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SetUpDeployCollision",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256) ([METRICS])
+[PASS] checkOtherSalt(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
+...
+"#]]);
+
+    // So does a fuzz test that only its own inline config runs symbolically.
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--match-contract",
+        "SetUpDeployCollision",
+        "--match-test",
+        "testInline",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] testInlineSaltCollides(bytes32) ([METRICS])
+...
+"#]]);
+
+    // A `beforeTestSetup` deployment collides only in the test it was made for.
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "BeforeTestSetupDeploy",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookedCollides(bytes32) ([METRICS])
+[PASS] checkUnhooked(bytes32) ([METRICS])
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCreate2Preimage"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 36 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkBalanceReadBeforeCollision(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkComputed(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkConcreteFailedDeployHasCode(bytes32) ([METRICS])
+[PASS] checkConcreteThenSymbolic(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConcreteThenSymbolicCollides(uint256) ([METRICS])
+[PASS] checkCreateThenSymbolicSize(uint256) ([METRICS])
+[PASS] checkDistinctArgs(uint256,uint256) ([METRICS])
+[PASS] checkDistinctSalts(bytes32,bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkEtchedLiteral(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEtchedTarget(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkFactoryChild(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFailedDeployHasCode(bytes32,bytes32) ([METRICS])
+[PASS] checkFailedDeployKeepsCode(bytes32,bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkFundedTarget(uint256) ([METRICS])
+[PASS] checkMadeAddrCreator(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNestedHashes(bytes32,bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkNoncedLiteral(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoncedTarget(uint256) ([METRICS])
+[PASS] checkOtherSalt(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkPrankedLiteral(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkPrecomputed(bytes32) ([METRICS])
+[PASS] checkPredicted(bytes32,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkReadInRevertedCallBeforeCollision(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkRestoredFailedDeployHasCode(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
+[PASS] checkSameArgsCollide(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkSymbolicSaltThenConcreteCollides(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSize(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSizeThenCollides(uint256) ([METRICS])
+[PASS] checkSymbolicSizeThenCreate(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSizesDiffer(uint256,uint256) ([METRICS])
+[PASS] checkSymbolicThenConcrete(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution [..]] checkSymbolicThenConcreteCollides(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkUnderfundedKeepsCode(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkWideHashes(bytes32,bytes32) ([METRICS])
+Suite result: FAILED. 11 passed; 25 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A CREATE2 in the test contract's constructor or `setUp` records its preimage, so a later CREATE2
+// with symbolic inputs collides with it exactly when the salts and initcode match.
+#[forgetest_init]
+fn symbolic_create2_collides_with_setup_deployments(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCreate2SetUp.t.sol",
+        r#"
+contract Child {
+    uint256 public immutable x;
+
+    constructor(uint256 _x) {
+        x = _x;
+    }
+}
+
+contract SymbolicCreate2SetUp {
+    Child constructed = new Child{salt: bytes32(uint256(5))}(1);
+
+    function deploy(bytes32 salt, uint256 x) internal returns (address created) {
+        bytes memory code = abi.encodePacked(type(Child).creationCode, abi.encode(x));
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function deployNew(bytes32 salt) external returns (address) {
+        return address(new Child{salt: salt}(1));
+    }
+
+    function setUp() public {
+        deploy(0, 1);
+        assembly {
+            pop(create2(0, mload(0x40), 1, 0))
+        }
+    }
+
+    function checkOtherSalt(bytes32 salt) public {
+        if (salt == 0 || salt == bytes32(uint256(5))) return;
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkOtherArg(uint256 x) public {
+        if (x == 1) return;
+        assert(deploy(0, x) != address(0));
+    }
+
+    function checkSaltCollides(bytes32 salt) public {
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkConstructorSaltCollides(bytes32 salt) public {
+        if (salt == 0) return;
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    function checkArgCollides(uint256 x) public {
+        assert(deploy(0, x) != address(0));
+    }
+
+    function checkSymbolicSizeSpendsValue(uint256 n) public {
+        uint256 size = 1 + (n & 1);
+        uint256 before = address(this).balance;
+        assembly {
+            pop(create2(1, mload(0x40), size, 0))
+        }
+        assert(address(this).balance == before - 1);
+    }
+
+    function checkNewCollides(bytes32 salt) public {
+        try this.deployNew(salt) {} catch {
+            assert(false);
+        }
+    }
+
+    function testFuzzSaltCollides(bytes32 salt) public {
+        assert(deploy(salt, 1) != address(0));
+    }
+
+    /// forge-config: default.symbolic.use_fuzz_corpus = true
+    function testInlineSaltCollides(bytes32 salt) public {
+        assert(deploy(salt, 1) != address(0));
+    }
+}
+
+contract SymbolicCreate2Hook {
+    function deploy(bytes32 salt) public returns (address created) {
+        bytes memory code = hex"00";
+        assembly {
+            created := create2(0, add(code, 0x20), mload(code), salt)
+        }
+    }
+
+    function beforeTestSetup(bytes4 testSelector) public view returns (bytes[] memory calls) {
+        if (testSelector == this.checkHookedCollides.selector) {
+            calls = new bytes[](1);
+            calls[0] = abi.encodeCall(this.deploy, (bytes32(0)));
+        }
+    }
+
+    function checkHookedCollides(bytes32 salt) public {
+        assert(deploy(salt) != address(0));
+    }
+
+    function checkUnhooked(bytes32 salt) public {
+        assert(deploy(salt) != address(0));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicCreate2SetUp",
+        "--match-test",
+        "check",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicCreate2SetUp.t.sol:SymbolicCreate2SetUp
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgCollides(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConstructorSaltCollides(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNewCollides(bytes32) ([METRICS])
+[PASS] checkOtherArg(uint256) ([METRICS])
+[PASS] checkOtherSalt(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSaltCollides(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSizeSpendsValue(uint256) ([METRICS])
+Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // Fuzz tests that run symbolically see the setup deployments too.
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic-use-fuzz-corpus",
+        "--match-contract",
+        "SymbolicCreate2SetUp",
+        "--match-test",
+        "testFuzz",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] testFuzzSaltCollides(bytes32) ([METRICS])
+...
+"#]]);
+
+    // So do fuzz tests that only their own inline config runs symbolically.
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--match-contract",
+        "SymbolicCreate2SetUp",
+        "--match-test",
+        "testInline",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] testInlineSaltCollides(bytes32) ([METRICS])
+...
+"#]]);
+
+    // A `beforeTestSetup` deployment collides only in the test it was made for.
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicCreate2Hook",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicCreate2SetUp.t.sol:SymbolicCreate2Hook
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookedCollides(bytes32) ([METRICS])
+[PASS] checkUnhooked(bytes32) ([METRICS])
+...
+"#]]);
+}
+
+// A hash comparison inside a constructor argument can decide whether a CREATE2 collides.
+#[forgetest_init]
+fn symbolic_create2_setup_collision_with_hash_derived_argument(prj: _, cmd: _) {
+    prj.add_test(
+        "Mask.t.sol",
+        r#"
+contract ChildWithMask {
+    constructor(uint256) {}
+}
+
+contract MaskTest {
+    function setUp() public {
+        new ChildWithMask{salt: 0}(type(uint256).max);
+    }
+
+    function checkMask(uint256 x, address expected) public {
+        bool matchFound = address(uint160(uint256(keccak256(abi.encode(x))))) == expected;
+        uint256 mask;
+        assembly { mask := sub(0, matchFound) }
+        try new ChildWithMask{salt: 0}(mask) {} catch { assert(false); }
+    }
+}
+"#,
+    );
+
+    // When the addresses match, the mask is all ones and the deployment collides with setup.
+    // Without a replayable witness the result must stay incomplete.
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkMask"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: incomplete symbolic execution [..]] checkMask(uint256,address) ([METRICS])
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_vm_expect_create_matches_and_reports_missing(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicExpectCreate.t.sol",
         r#"
@@ -1274,8 +1959,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // Failed creations: CREATE2 collisions, nonce bumps and revert data.
 #[forgetest_init]
 fn symbolic_create_failure_semantics(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_create_failure_semantics");
-
     prj.add_test(
         "SymbolicCreate2Collision.t.sol",
         r#"
@@ -1403,13 +2086,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_compute_create_address_cheatcodes(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_compute_create_address_cheatcodes because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicComputeCreateAddresses.t.sol",
         r#"
@@ -1524,11 +2200,6 @@ Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_nonce_cheatcodes(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!("skipping symbolic_vm_nonce_cheatcodes because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicNonceCheatcodes.t.sol",
         r#"
@@ -1595,13 +2266,6 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_set_nonce_rejects_decrement(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_set_nonce_rejects_decrement because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSetNonceRejectsDecrement.t.sol",
         r#"
@@ -1636,8 +2300,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // CREATE and CREATE2 with concrete, symbolic and insufficient value.
 #[forgetest_init]
 fn symbolic_create_value_transfers(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_create_value_transfers");
-
     prj.add_test(
         "SymbolicCreateValue.t.sol",
         r#"
@@ -1788,12 +2450,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_staticcall_rejects_create(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ =
-            sh_eprintln!("skipping symbolic_staticcall_rejects_create because z3 is not available");
-        return;
-    }
-
     prj.add_test(
         "SymbolicStaticCreate.t.sol",
         r#"
@@ -1841,13 +2497,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // the engine must report the unsupported feature.
 #[forgetest_init]
 fn symbolic_create_with_symbolic_runtime_size_reports_unsupported(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_create_with_symbolic_runtime_size_reports_unsupported because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicCreateRuntimeLen.t.sol",
         r#"
@@ -1888,4 +2537,105 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     // The engine fails closed at the constructor's RETURN with symbolic size
     // (upstream of the CREATE installation step). Either failure mode proves
     // the runtime image is never silently installed as max-length bytecode.
+}
+
+// With `always_use_create_2_factory`, Forge sends a CREATE2 from the test to the CREATE2 factory,
+// which the engine does not model, while a CREATE2 from another contract runs as usual.
+#[forgetest_init]
+fn symbolic_create2_factory_routing_reports_incomplete(prj: _, cmd: _) {
+    prj.update_config(|config| config.always_use_create_2_factory = true);
+    prj.add_test(
+        "SymbolicCreate2Factory.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Tiny {}
+
+contract Deployer is Test {
+    function deploy(bytes32 salt) external returns (address) {
+        return address(new Tiny{salt: salt}());
+    }
+
+    function prankDeploy(bytes32 salt) external returns (address) {
+        vm.prank(address(0xBEEF));
+        return address(new Tiny{salt: salt}());
+    }
+
+    function leakPrank() external {
+        vm.startPrank(address(0xBEEF));
+    }
+}
+
+contract SymbolicCreate2Factory is Test {
+    function checkFromTest(bytes32 salt) public {
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(this));
+        assertEq(address(new Tiny{salt: salt}()), predicted);
+    }
+
+    function checkFromContract(bytes32 salt) public {
+        Deployer deployer = new Deployer();
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(deployer));
+        assertEq(deployer.deploy(salt), predicted);
+    }
+
+    // The prank applies to the call, so the CREATE2 one level deeper is not routed.
+    function checkPrankedContract(bytes32 salt) public {
+        Deployer deployer = new Deployer();
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(deployer));
+        vm.prank(address(0xBEEF));
+        assertEq(deployer.deploy(salt), predicted);
+    }
+
+    // The test's own persistent prank does not route a CREATE2 one level deeper.
+    function checkStartPrankedContract(bytes32 salt) public {
+        Deployer deployer = new Deployer();
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(deployer));
+        vm.startPrank(address(0xBEEF));
+        assertEq(deployer.deploy(salt), predicted);
+        vm.stopPrank();
+    }
+
+    // A prank set by the deployer applies to its CREATE2, which is routed.
+    function checkContractPrank(bytes32 salt) public {
+        Deployer deployer = new Deployer();
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(0xBEEF));
+        assertEq(deployer.prankDeploy(salt), predicted);
+    }
+
+    // A prank the deployer leaves active routes its later CREATE2.
+    function checkLeakedPrank(bytes32 salt) public {
+        Deployer deployer = new Deployer();
+        deployer.leakPrank();
+        address predicted =
+            vm.computeCreate2Address(salt, keccak256(type(Tiny).creationCode), address(deployer));
+        assertEq(deployer.deploy(salt), predicted);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicCreate2Factory",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 6 tests for test/SymbolicCreate2Factory.t.sol:SymbolicCreate2Factory
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: CREATE2 through the CREATE2 factory with `always_use_create_2_factory`] checkContractPrank(bytes32) ([METRICS])
+[PASS] checkFromContract(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: CREATE2 through the CREATE2 factory with `always_use_create_2_factory`] checkFromTest(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: prank left active by a returning frame with `always_use_create_2_factory`] checkLeakedPrank(bytes32) ([METRICS])
+[PASS] checkPrankedContract(bytes32) ([METRICS])
+[PASS] checkStartPrankedContract(bytes32) ([METRICS])
+Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }

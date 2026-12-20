@@ -254,8 +254,9 @@ fn json_to_toml_value(json: JsonValue) -> TomlValue {
         JsonValue::String(s) => TomlValue::String(s),
         JsonValue::Number(n) => match n.as_i64() {
             Some(i) => TomlValue::Integer(i),
-            // TOML integers are i64, keep larger ones as strings instead of lossy floats.
-            None if n.is_u64() => TomlValue::String(n.to_string()),
+            // TOML integers are i64, keep wider integers as strings instead of lossy floats.
+            // `is_f64` is false for integer-shaped numbers, which keep their full precision.
+            None if !n.is_f64() => TomlValue::String(n.to_string()),
             None => match n.as_f64() {
                 Some(f) => TomlValue::Float(f),
                 None => TomlValue::String(n.to_string()),
@@ -461,6 +462,27 @@ chain_id = 8453
             upsert("", "9223372036854775809", ".amount").unwrap(),
             "amount = \"9223372036854775809\"\n"
         );
+
+        // Integers outside both i64 and u64, e.g. from a JSON file or raw `serializeJson` input.
+        let json = r#"{"big": 123456789012345678901234567890, "neg": -9223372036854775809}"#;
+        let toml = format_json_to_toml(serde_json::from_str(json).unwrap()).unwrap();
+        assert_eq!(
+            toml,
+            "big = \"123456789012345678901234567890\"\nneg = \"-9223372036854775809\"\n"
+        );
+        let value = parse_toml_coerce(&toml, ".big", &DynSolType::Uint(256)).unwrap();
+        assert_eq!(
+            value,
+            alloy_primitives::U256::from(123456789012345678901234567890u128).abi_encode()
+        );
+        let value = parse_toml_coerce(&toml, ".neg", &DynSolType::Int(256)).unwrap();
+        assert_eq!(
+            value,
+            alloy_primitives::I256::try_from(i64::MIN as i128 - 1).unwrap().abi_encode()
+        );
+
+        // Floats are still written as floats.
+        assert_eq!(upsert("", "1.5", ".amount").unwrap(), "amount = 1.5\n");
     }
 
     #[test]

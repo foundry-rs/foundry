@@ -1,4 +1,4 @@
-use crate::cmd::{confirm_continue, rpc_provider};
+use crate::cmd::confirm_continue;
 use alloy_chains::Chain;
 use alloy_dyn_abi::TypedData;
 use alloy_primitives::{Address, B256, Bytes, U256, eip191_hash_message, hex};
@@ -14,7 +14,7 @@ use eyre::{Context, Result};
 use foundry_cli::{
     json::{print_json_success, print_scalar},
     opts::{ChainValueParser, RpcOpts},
-    utils::parse_json,
+    utils::{LoadConfig, get_chain, get_provider, parse_json},
 };
 use foundry_common::{
     errors::FsPathError,
@@ -70,8 +70,9 @@ pub enum WalletSubcommands {
     /// RPC (`--rpc-url`, `ETH_RPC_URL` or `foundry.toml`) that serves a Tempo chain. The account is
     /// only created where the T14 hardfork is active: the RPC is asked when one is given,
     /// otherwise the compiled Tempo hardfork schedule is read for the chain. Without a Tempo
-    /// signal, or before T14, it creates a plain key (EOA). Pass `--eoa` to always create one: MPP
-    /// payment channels need an EOA.
+    /// signal, or before T14, it creates a plain key (EOA). Pass `--eoa` to always create one. On
+    /// T14 a configurable account cannot sign MPP payment-channel vouchers itself; from T15 it can
+    /// (TIP-1166).
     ///
     /// The account needs no saved configuration: it is recomputed from the key. A keystore is
     /// linked to its account in a `<keystore>.tempo-account` file next to it, so that
@@ -398,7 +399,11 @@ pub enum WalletSubcommands {
     /// Upgrade an EOA to a Tempo configurable account in place (TIP-1113).
     ///
     /// The account keeps its address, and its key can no longer sign for it: only the owners
-    /// can. This is irreversible, and the account can no longer act as an MPP voucher signer.
+    /// can. This is irreversible. Close the MPP payment channels it signs vouchers for first:
+    /// until they close, the old key can still sign vouchers for their deposits, and topping them
+    /// up reverts with RootKeyRetired. On T14 the account cannot open new channels as their
+    /// voucher signer; from T15 it can, with its configuration commitment as the salt
+    /// (TIP-1166).
     ///
     /// Examples:
     /// - cast wallet upgrade --account dev (the account's key becomes its only owner)
@@ -409,7 +414,8 @@ pub enum WalletSubcommands {
     /// Combine owner signatures into a signed Tempo configurable account transaction.
     ///
     /// Owners on other machines sign the digest from `cast mktx --raw-unsigned --tempo.digest`.
-    /// For a new multisig, pass the same initial `--tempo.config` to both commands.
+    /// For an unregistered configurable account, pass the same initial `--tempo.config` to both
+    /// commands.
     /// Prints the signed raw transaction for `cast publish`.
     ///
     /// Examples:
@@ -711,7 +717,7 @@ impl WalletSubcommands {
 
                 let typed_data = data.then(|| parse_typed_data(&message, from_file)).transpose()?;
 
-                let (signature, address) = if let Some(account) = configurable.account {
+                let (signature, address) = if let Some(account) = configurable.opts.account {
                     let hash = message_hash(&message, typed_data.as_ref(), no_hash)?;
                     (configurable.sign(account, hash, wallet, &rpc).await?.to_vec(), account)
                 } else if p256 {
@@ -728,8 +734,10 @@ impl WalletSubcommands {
                     let hash = B256::from_str(&message).wrap_err("invalid 32-byte hash")?;
                     let sig = sign_p256(&parse_p256_key(&private_key)?, &hash)?;
                     let address = sig.recover_signer(&hash).map_err(ca_error)?;
+                    ensure_from_is_signer(wallet.from, address, false)?;
                     (sig.to_bytes().to_vec(), address)
                 } else if let Some(browser) = browser.run::<alloy_network::Ethereum>().await? {
+                    ensure_from_is_signer(wallet.from, browser.address(), false)?;
                     let sig = if let Some(typed_data) = &typed_data {
                         browser.sign_dynamic_typed_data(typed_data).await?
                     } else {
@@ -737,7 +745,9 @@ impl WalletSubcommands {
                     };
                     (sig.as_bytes().to_vec(), browser.address())
                 } else {
+                    let from = wallet.from;
                     let wallet = wallet.signer().await?;
+                    ensure_from_is_signer(from, wallet.address(), true)?;
                     let sig = if let Some(typed_data) = &typed_data {
                         wallet.sign_dynamic_typed_data(typed_data).await?
                     } else if no_hash {
@@ -765,11 +775,9 @@ impl WalletSubcommands {
                 }
             }
             Self::SignAuth { rpc, nonce, chain, force, wallet, address, self_broadcast } => {
-                let provider = rpc_provider(&rpc)?;
-                let chain_id = match chain {
-                    Some(chain) => chain.id(),
-                    None => provider.get_chain_id().await?,
-                };
+                let config = rpc.load_config()?;
+                let provider = get_provider(&config)?;
+                let chain_id = get_chain(chain.or(config.chain), &provider).await?.id();
                 if chain_id == 0 && !force {
                     sh_warn!(
                         "Chain ID 0 creates an EIP-7702 authorization that is valid on every chain."
@@ -1632,6 +1640,28 @@ fn touch_id_enrollment_failure(
             touch_id_sidecar_path(keystore_path).display()
         ),
     }
+}
+
+/// Fails unless the sender `from` (from `--from` or `ETH_FROM`), if any, is the `signer`. With
+/// `configurable`, the error also points to `--tempo.configurable-account`, which the signer
+/// allows.
+fn ensure_from_is_signer(from: Option<Address>, signer: Address, configurable: bool) -> Result<()> {
+    if let Some(from) = from
+        && from != signer
+    {
+        let account = if configurable {
+            format!(
+                ", or --tempo.configurable-account {from} to sign as that Tempo configurable account"
+            )
+        } else {
+            String::new()
+        };
+        eyre::bail!(
+            "sender {from} (--from or ETH_FROM) is not the signer {signer}; unset ETH_FROM or pass \
+             --from {signer} to sign as the signer{account}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

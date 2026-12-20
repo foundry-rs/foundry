@@ -27,6 +27,17 @@ pub enum SymbolicExplorationOrder {
     Dfs,
 }
 
+/// When symbolic tests race an integer encoding of solver queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolicIntegerEncoding {
+    /// Send queries only to the configured solvers.
+    Off,
+    /// Race the integer encoding of queries against the configured solver.
+    #[default]
+    Auto,
+}
+
 /// Configuration for symbolic testing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolicConfig {
@@ -184,19 +195,44 @@ pub struct SymbolicConfig {
     /// order, launch delay and per-query outcome for comparison.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub solver_portfolio: Vec<String>,
+    /// Whether to race an integer encoding of queries against the configured solver.
+    ///
+    /// - `off`: queries go only to the configured solver.
+    /// - `auto`: a query that the integer encoding covers also goes to z3 on that encoding. For a
+    ///   query that multiplies, divides or takes a remainder between symbolic values or uses
+    ///   `addmod` or `mulmod`, the integer query starts first; for any other query, it starts only
+    ///   once the bit-vector query has run for a short time without an answer, so a query the
+    ///   configured solver answers quickly never waits for it. The first `sat` or `unsat` answer
+    ///   wins and cancels the other solver, after validating any model it returns; when an integer
+    ///   model fails validation and the bit-vector query is `unsat`, the query fails instead.
+    ///
+    /// The integer encoding is exact: each word becomes an integer in `[0, 2^256)` and wrapping
+    /// operators reduce modulo `2^256`, so both queries have the same answers and models. Integer
+    /// solving decides many products and quotients, and some comparisons of differences, that
+    /// bit-vector solving times out on. The race runs `z3` from `PATH`, is skipped when `z3` is
+    /// not installed, and is ignored when `solver_command` or `solver_portfolio` is set. The
+    /// `int_encoding_races` and `int_encoding_unsat` result counters record how many queries
+    /// raced the integer encoding and how many it decided `unsat`.
+    #[serde(default)]
+    pub integer_encoding: SymbolicIntegerEncoding,
     /// Solver timeout in seconds.
     ///
     /// It bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless
     /// tests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test
-    /// before it falls back to fuzzing. A timeout makes the result incomplete. `0` removes these
-    /// limits, except for `live`, where it disables assistance.
+    /// before it falls back to fuzzing. Once the solver leaves a branch of a stateless test
+    /// undecided, which makes the test incomplete, it also bounds the rest of that test, starting
+    /// from the first undecided query. When a stateless test reaches `max_paths` and is rerun with
+    /// merged loop exits, the rerun takes one more timeout, or what is left of the running one. A
+    /// timeout makes the result incomplete. `0` removes these limits, except for `live`, where it
+    /// disables assistance.
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///
     /// Each backward jump, counted per loop and calling context, is taken at most this many times
     /// on a path; paths that would iterate further are dropped. A `PASS` then covers only the
     /// explored iterations, and skipped iterations are not necessarily reported as incomplete.
-    /// When unset, loops are bounded only by `max_depth`.
+    /// When unset, loops are bounded only by `max_depth`. Setting it disables the merged-loop-exit
+    /// rerun described under `max_paths`.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_bound: Option<u32>,
     /// Halmos-compatible alias for `max_depth`, which it overrides when set.
@@ -212,7 +248,10 @@ pub struct SymbolicConfig {
     /// Maximum number of symbolic paths to explore per test.
     ///
     /// It also caps how many calldata shapes dynamic length sets expand into. Reaching it makes
-    /// the result incomplete. `width` overrides it when set.
+    /// the result incomplete, except that a stateless test that reached a symbolic branch of a
+    /// stack-only loop is rerun once with the paths that leave such loops through their exit
+    /// merged into one path per loop entry; the rerun's result is reported only when it passes or
+    /// finds a counterexample. `width` overrides it when set.
     pub max_paths: u32,
     /// Maximum number of calls in a bounded symbolic invariant sequence.
     ///
@@ -257,10 +296,10 @@ pub struct SymbolicConfig {
     /// Sets of lengths for dynamic ABI inputs, keyed by ABI argument name or generated symbolic
     /// name.
     ///
-    /// Keys are argument names or generated names such as `calldata_0`. Each value is a set of
-    /// lengths, such as `{ data = [3] }`; every length becomes a separate calldata shape, and
-    /// nested dynamic values explore the cross product. These lengths take precedence over every
-    /// other length setting.
+    /// Keys are argument names, array elements of them such as `"data[1]"`, or generated names
+    /// such as `calldata_0`. Each value is a set of lengths, such as `{ data = [3] }`; every
+    /// length becomes a separate calldata shape, and nested dynamic values explore the cross
+    /// product. These lengths take precedence over every other length setting.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dynamic_lengths: BTreeMap<String, Vec<u32>>,
     /// Set of lengths for dynamic ABI arrays without a `dynamic_lengths` entry.
@@ -324,6 +363,7 @@ impl Default for SymbolicConfig {
             solver: "z3".to_string(),
             solver_command: None,
             solver_portfolio: Vec::new(),
+            integer_encoding: SymbolicIntegerEncoding::default(),
             timeout: Some(30),
             loop_bound: None,
             depth: None,
@@ -399,6 +439,7 @@ mod tests {
         let config: SymbolicConfig = serde_json::from_value(value).unwrap();
 
         assert_eq!(config.exploration_order, SymbolicExplorationOrder::Bfs);
+        assert_eq!(config.integer_encoding, SymbolicIntegerEncoding::Auto);
         assert!(!config.live);
     }
 }

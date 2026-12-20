@@ -1,4 +1,3 @@
-use foundry_common::sh_eprintln;
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
 use foundry_test_utils::{
@@ -6,18 +5,12 @@ use foundry_test_utils::{
     util::{OTHER_SOLC_VERSION, OutputExt},
 };
 
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, z3_available};
-use crate::skip_unless_z3;
+use super::symbolic_helpers::{
+    assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref,
+};
 
 #[forgetest_init]
 fn symbolic_mapping_storage_finds_counterexample(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_mapping_storage_finds_counterexample because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMappingStorage.t.sol",
         r#"
@@ -53,13 +46,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_nested_mapping_storage_round_trips(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_nested_mapping_storage_round_trips because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicNestedMappingStorage.t.sol",
         r#"
@@ -96,13 +82,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_vm_store_load_accepts_symbolic_slot(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_vm_store_load_accepts_symbolic_slot because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicVmStoreLoadSlot.t.sol",
         r#"
@@ -136,13 +115,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_mapping_dynamic_array_storage_round_trips(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_mapping_dynamic_array_storage_round_trips because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicMappingDynamicArrayStorage.t.sol",
         r#"
@@ -188,13 +160,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_packed_storage_round_trips(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_packed_storage_round_trips because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicPackedStorage.t.sol",
         r#"
@@ -232,13 +197,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_erc20_storage_paths_round_trip(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_erc20_storage_paths_round_trip because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicErc20Storage.t.sol",
         r#"
@@ -282,13 +240,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 #[forgetest_init]
 fn symbolic_erc20_transfer_from_storage_paths_do_not_alias(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_erc20_transfer_from_storage_paths_do_not_alias because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicErc20TransferFromStorage.t.sol",
         r#"
@@ -333,13 +284,6 @@ Ran 1 test for test/SymbolicErc20TransferFromStorage.t.sol:SymbolicErc20Transfer
 
 #[forgetest_init]
 fn symbolic_svm_storage_helpers_are_supported(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_svm_storage_helpers_are_supported because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSvmStorageHelpers.t.sol",
         r#"
@@ -392,15 +336,1030 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic Halmos compatibility cheatcode"), "{stdout}");
 }
 
+// Once the path fixes a symbolic key, its read uses the concrete slot, and two key terms can
+// fix to one slot: the address word a getter hashes as is and the masked word of a pranked
+// `msg.sender`. Both must read the same arbitrary value, also after a reverted call or
+// `vm.revertToState`, also when an address alias settled in between, and so must a read made
+// before the path fixed the key, while a wrong balance claim still replays as a counterexample.
+// A slot that `vm.store` wrote stays explicit across the revert and no longer reads the value
+// drawn before, so a claim that it does still fails, whether the value was read in the reverted
+// region, tied to the key there, or read in an earlier reverted call. A value read and saved
+// before the region, or read again after a reverted call tied it to the key, still holds after it.
+// `vm.load` of a fixed key reads the value that a read of its constant slot drew.
 #[forgetest_init]
-fn symbolic_generic_storage_exposes_arbitrary_uninitialized_reads(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_generic_storage_exposes_arbitrary_uninitialized_reads because z3 is not available"
-        );
-        return;
+fn symbolic_arbitrary_storage_fixed_keys_read_one_slot(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFixedKeys.t.sol",
+        r#"
+interface Vm {
+    function assume(bool condition) external pure;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+    function makePersistent(address account) external;
+    function prank(address sender) external;
+    function revokePersistent(address account) external;
+    function setArbitraryStorage(address target) external;
+    function snapshotState() external returns (uint256);
+    function store(address target, bytes32 slot, bytes32 value) external;
+    function revertToState(uint256 id) external returns (bool);
+}
+
+contract Balances {
+    mapping(address => uint256) balances;
+
+    function sub(uint256 value) external {
+        balances[msg.sender] -= value;
     }
 
+    function balanceOf(address account) external view returns (uint256) {
+        return balances[account];
+    }
+
+    function balanceOfWord(uint256 account) external view returns (uint256 value) {
+        assembly {
+            mstore(0, account)
+            mstore(0x20, 0)
+            value := sload(keccak256(0, 0x40))
+        }
+    }
+
+    function readWord(uint256 key) external view returns (uint256 value) {
+        assembly {
+            value := sload(key)
+        }
+    }
+
+    function revertWithBalance(address account) external view {
+        uint256 value = balances[account];
+        assembly {
+            mstore(0, value)
+            revert(0, 0x20)
+        }
+    }
+}
+
+contract SymbolicFixedKeys {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Balances immutable balances = new Balances();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(balances));
+    }
+
+    // Fixes `account` to one of two accounts without making the word itself constant.
+    function fixAccount(uint256 account) internal view {
+        vm.assume(account == uint160(address(this)) || account == uint160(address(balances)));
+        if (account != uint160(address(this)) && account != uint160(address(balances))) return;
+    }
+
+    function subtract(uint256 account, uint256 value) internal returns (uint256, uint256) {
+        fixAccount(account);
+        uint256 balance = balances.balanceOfWord(account);
+        vm.assume(value != 0 && value <= balance);
+        vm.prank(address(uint160(account)));
+        balances.sub(value);
+        return (balance, balances.balanceOfWord(account));
+    }
+
+    function checkFixedSenderKey(uint256 account, uint256 value) public {
+        (uint256 before, uint256 afterSub) = subtract(account, value);
+        assert(afterSub == before - value);
+    }
+
+    function checkFixedSenderKeyWrong(uint256 account, uint256 value) public {
+        (uint256 before, uint256 afterSub) = subtract(account, value);
+        assert(afterSub == before);
+    }
+
+    function checkFixedKeyAfterRevertedCall(uint256 account) public {
+        fixAccount(account);
+        uint256 seen;
+        try balances.revertWithBalance(address(uint160(account))) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        assert(balances.balanceOfWord(account) == seen);
+    }
+
+    function checkFixedKeyAfterRevertToState(uint256 account) public {
+        fixAccount(account);
+        uint256 id = vm.snapshotState();
+        uint256 seen = balances.balanceOf(address(uint160(account)));
+        vm.revertToState(id);
+        assert(balances.balanceOfWord(account) == seen);
+    }
+
+    // Reading through the alias of `other` before the snapshot and dropping it once the path
+    // fixes `other` leaves as many first slot reads as the snapshot has, but not the same ones.
+    /// forge-config: default.symbolic.storage_layout = "generic"
+    function checkFixedKeyAfterSettledRevertToState(address other, uint256 account) public {
+        vm.makePersistent(other);
+        vm.revokePersistent(other);
+        vm.load(other, bytes32(0));
+        uint256 id = vm.snapshotState();
+        if (other != address(0xCA201)) return;
+        fixAccount(account);
+        uint256 seen = balances.balanceOfWord(account);
+        vm.revertToState(id);
+        assert(balances.balanceOf(address(uint160(account))) == seen);
+    }
+
+    function readStoreRevert(uint256 key) external {
+        uint256 value = balances.readWord(key);
+        vm.store(address(balances), bytes32(uint256(5)), bytes32(uint256(1)));
+        assembly {
+            mstore(0, value)
+            revert(0, 0x20)
+        }
+    }
+
+    function checkFixedKeyAfterStoreInRevertedCall(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 seen;
+        try this.readStoreRevert(key) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        assert(seen == balances.readWord(5));
+    }
+
+    function checkGuardedStoreOtherAccount(address target, uint256 key) public {
+        vm.assume(target == address(balances) || target == address(this));
+        vm.store(target, bytes32(uint256(5)), bytes32(uint256(1)));
+        if (target == address(balances)) return;
+        vm.assume(key == 5);
+        assert(balances.readWord(key) == balances.readWord(5));
+    }
+
+    function checkSameKeyAfterRevertedStore() public {
+        uint256 seen;
+        try this.readStoreRevert(5) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        vm.assume(seen != 0);
+        assert(seen == balances.readWord(5));
+    }
+
+    function checkLinkedKeyAfterStoreAndRevertToState(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 id = vm.snapshotState();
+        uint256 seen = balances.readWord(5);
+        balances.readWord(key);
+        vm.store(address(balances), bytes32(uint256(5)), bytes32(uint256(1)));
+        vm.revertToState(id);
+        assert(seen == balances.readWord(key));
+    }
+
+    function readRevert(uint256 key) external view {
+        uint256 value = balances.readWord(key);
+        assembly {
+            mstore(0, value)
+            revert(0, 0x20)
+        }
+    }
+
+    function checkReadInRevertedCallBeforeStore(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 seen;
+        try this.readRevert(key) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        uint256 id = vm.snapshotState();
+        vm.store(address(balances), bytes32(uint256(5)), bytes32(uint256(1)));
+        vm.revertToState(id);
+        assert(seen == balances.readWord(5));
+    }
+
+    function checkSavedReadAfterLinkAndRevertToState(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 saved = balances.readWord(5);
+        uint256 id = vm.snapshotState();
+        balances.readWord(key);
+        vm.store(address(balances), bytes32(uint256(5)), bytes32(uint256(1)));
+        vm.revertToState(id);
+        assert(saved == balances.readWord(5));
+    }
+
+    function linkStoreRevert(uint256 key) external {
+        balances.readWord(key);
+        vm.store(address(balances), bytes32(uint256(5)), bytes32(uint256(1)));
+        revert();
+    }
+
+    function checkSavedReadAfterLinkInRevertedCall(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 saved = balances.readWord(5);
+        try this.linkStoreRevert(key) {} catch {}
+        assert(saved == balances.readWord(5));
+    }
+
+    function linkRevert(uint256 key) external view {
+        balances.readWord(5);
+        balances.readWord(key);
+        revert();
+    }
+
+    function storeRevert() external {
+        vm.store(address(balances), bytes32(uint256(5)), bytes32(uint256(1)));
+        revert();
+    }
+
+    function checkResavedReadAfterRevertedLink(uint256 key) public {
+        vm.assume(key == 5);
+        try this.linkRevert(key) {} catch {}
+        uint256 saved = balances.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(saved == balances.readWord(5));
+    }
+
+    function checkResavedKeyReadAfterRevertedLink(uint256 key) public {
+        vm.assume(key == 5);
+        try this.linkRevert(key) {} catch {}
+        uint256 saved = balances.readWord(key);
+        try this.storeRevert() {} catch {}
+        assert(saved == balances.readWord(key));
+    }
+
+    function checkReadBeforeFixedKey(uint256 account) public view {
+        uint256 before = balances.balanceOfWord(account);
+        fixAccount(account);
+        balances.balanceOf(address(this));
+        balances.balanceOf(address(balances));
+        assert(balances.balanceOfWord(account) == before);
+    }
+
+    function checkLoadAfterFixedKey(uint256 key) public view {
+        uint256 value = balances.readWord(5);
+        vm.assume(key == 5);
+        if (key != 5) return;
+        assert(uint256(vm.load(address(balances), bytes32(key))) == value);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicFixedKeys"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 16 tests for test/SymbolicFixedKeys.t.sol:SymbolicFixedKeys
+[PASS] checkFixedKeyAfterRevertToState(uint256) ([METRICS])
+[PASS] checkFixedKeyAfterRevertedCall(uint256) ([METRICS])
+[PASS] checkFixedKeyAfterSettledRevertToState(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFixedKeyAfterStoreInRevertedCall(uint256) ([METRICS])
+[PASS] checkFixedSenderKey(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFixedSenderKeyWrong(uint256,uint256) ([METRICS])
+[PASS] checkGuardedStoreOtherAccount(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLinkedKeyAfterStoreAndRevertToState(uint256) ([METRICS])
+[PASS] checkLoadAfterFixedKey(uint256) ([METRICS])
+[PASS] checkReadBeforeFixedKey(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkReadInRevertedCallBeforeStore(uint256) ([METRICS])
+[PASS] checkResavedKeyReadAfterRevertedLink(uint256) ([METRICS])
+[PASS] checkResavedReadAfterRevertedLink(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSameKeyAfterRevertedStore() ([METRICS])
+[PASS] checkSavedReadAfterLinkAndRevertToState(uint256) ([METRICS])
+[PASS] checkSavedReadAfterLinkInRevertedCall(uint256) ([METRICS])
+Suite result: FAILED. 11 passed; 5 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // Reads of the restored state differ from the reads before it, so the counterexamples replay.
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicFixedKeys"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    for signature in [
+        "checkFixedKeyAfterStoreInRevertedCall(uint256)",
+        "checkLinkedKeyAfterStoreAndRevertToState(uint256)",
+        "checkReadInRevertedCallBeforeStore(uint256)",
+        "checkSameKeyAfterRevertedStore()",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{signature}: {result}");
+    }
+}
+
+// `vm.load` through a symbolic address reads each account only where the address denotes it,
+// so it saves no value drawn in reverted code, and a reverted `vm.store` still hides that value,
+// whatever the order of the load. Where the address is the account, Forge's save is not modeled,
+// so that claim is incomplete rather than proven.
+#[forgetest_init]
+fn symbolic_load_at_symbolic_address_saves_no_slot(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLoadSaves.t.sol",
+        r#"
+interface Vm {
+    function assume(bool condition) external pure;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+    function revertToState(uint256 id) external returns (bool);
+    function setArbitraryStorage(address target) external;
+    function snapshotState() external returns (uint256);
+    function store(address target, bytes32 slot, bytes32 value) external;
+}
+
+contract Words {
+    function readWord(uint256 key) external view returns (uint256 value) {
+        assembly {
+            value := sload(key)
+        }
+    }
+
+    function readRevert(uint256 key) external view {
+        assembly {
+            mstore(0, sload(key))
+            revert(0, 0x20)
+        }
+    }
+}
+
+contract SymbolicLoadSaves {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+    }
+
+    function storeRevert() external {
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        revert();
+    }
+
+    function revertedRead(uint256 key) internal view returns (uint256 seen) {
+        try words.readRevert(key) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+    }
+
+    function checkLoadBeforeRevertedStore(address t) public {
+        uint256 seen = revertedRead(5);
+        vm.load(t, bytes32(uint256(5)));
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadBeforeRevertedStoreAtFixedKey(address t, uint256 key) public {
+        vm.assume(key == 5);
+        uint256 seen = revertedRead(key);
+        vm.load(t, bytes32(uint256(5)));
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadBeforeRevertToState(address t) public {
+        uint256 seen = revertedRead(5);
+        vm.load(t, bytes32(uint256(5)));
+        uint256 id = vm.snapshotState();
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        vm.revertToState(id);
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadFirstBeforeRevertedStore(address t) public {
+        vm.load(t, bytes32(uint256(5)));
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadOfWordsBeforeRevertedStore(address t) public {
+        uint256 seen = revertedRead(5);
+        vm.load(t, bytes32(uint256(5)));
+        try this.storeRevert() {} catch {}
+        if (t == address(words)) assert(seen == words.readWord(5));
+    }
+
+    function loadRevert(address t) external view {
+        uint256 value = uint256(vm.load(t, bytes32(uint256(5))));
+        assembly {
+            mstore(0, value)
+            revert(0, 0x20)
+        }
+    }
+
+    function checkRevertedLoadOfWordsBeforeRevertedStore(address t) public {
+        uint256 seen;
+        try this.loadRevert(t) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        try this.storeRevert() {} catch {}
+        if (t == address(words)) assert(seen == words.readWord(5));
+    }
+
+    function checkLoadValue(address t) public view {
+        assert(uint256(vm.load(t, bytes32(uint256(5)))) != 42);
+    }
+
+    function checkNoLoad() public {
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadOtherSlot(address t) public {
+        uint256 seen = revertedRead(5);
+        vm.load(t, bytes32(uint256(6)));
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkLoadAfterRevertedStore(address t) public {
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        vm.load(t, bytes32(uint256(5)));
+        assert(seen == words.readWord(5));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicLoadSaves$"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 10 tests for test/SymbolicLoadSaves.t.sol:SymbolicLoadSaves
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadAfterRevertedStore(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadBeforeRevertToState(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadBeforeRevertedStore(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadBeforeRevertedStoreAtFixedKey(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadFirstBeforeRevertedStore(address) ([METRICS])
+[PASS] checkLoadOfWordsBeforeRevertedStore(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadOtherSlot(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadValue(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoLoad() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRevertedLoadOfWordsBeforeRevertedStore(address) ([METRICS])
+Suite result: FAILED. 1 passed; 9 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Forge's copy read writes a value into its source only where it draws one, so not where the slot
+// was drawn before (also in reverted code or `setUp`), a write to the copy serves it, or `vm.store`
+// made it explicit. A source read that draws nothing (one its own write serves, a `vm.load` of a
+// written or nonzero slot, or a store hook's read) leaves a later copy read to draw and write the
+// source, and a store hook's old value is not the slot's draw. Each case must behave as in Forge.
+// Reads the world cannot tell apart (symbolic keys, warmth, values `setUp` drew) are incomplete.
+#[forgetest_init]
+fn symbolic_copy_read_saves_no_drawn_source_slot(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCopyReads.t.sol",
+        r#"
+interface Vm {
+    function assume(bool condition) external pure;
+    function copyStorage(address from, address to) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+    function registerSstoreHook(address target, bytes4 callback) external;
+    function setArbitraryStorage(address target) external;
+    function setArbitraryStorage(address target, bool overwrite) external;
+    function store(address target, bytes32 slot, bytes32 value) external;
+    function warmSlot(address target, bytes32 slot) external;
+}
+
+interface Svm {
+    function enableSymbolicStorage(address target) external;
+}
+
+contract Words {
+    function readWord(uint256 key) external view returns (uint256 value) {
+        assembly {
+            value := sload(key)
+        }
+    }
+
+    function writeWord(uint256 key, uint256 value) external {
+        assembly {
+            sstore(key, value)
+        }
+    }
+
+    function readRevert(uint256 key) external view {
+        assembly {
+            mstore(0, sload(key))
+            revert(0, 0x20)
+        }
+    }
+}
+
+contract SymbolicCopyReads {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+    Words immutable copy2 = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        vm.copyStorage(address(words), address(copy2));
+    }
+
+    function storeRevert() external {
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        revert();
+    }
+
+    function revertedRead(uint256 key) internal view returns (uint256 seen) {
+        try words.readRevert(key) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+    }
+
+    function checkCopyReadBeforeRevertedStore() public {
+        uint256 seen = revertedRead(5);
+        copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyLoadBeforeRevertedStore() public {
+        uint256 seen = revertedRead(5);
+        vm.load(address(copy), bytes32(uint256(5)));
+        try this.storeRevert() {} catch {}
+        assert(seen == uint256(vm.load(address(words), bytes32(uint256(5)))));
+    }
+
+    function checkCopyValueBeforeRevertedStore() public {
+        revertedRead(5);
+        uint256 copied = copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(copied == words.readWord(5));
+    }
+
+    function checkNoCopyRead() public {
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadOtherSlot() public {
+        uint256 seen = revertedRead(5);
+        copy.readWord(6);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadAfterRevertedStore() public {
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        copy.readWord(5);
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadsDrawnValue() public view {
+        uint256 seen = revertedRead(5);
+        assert(copy.readWord(5) == seen);
+    }
+
+    function checkCopyReadFirstWritesSource() public {
+        uint256 copied = copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(copied == words.readWord(5));
+    }
+
+    function checkCopyReadAfterShadowedSourceRead() public {
+        words.writeWord(5, 9);
+        words.readWord(5);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function shadowedReadRevert() external {
+        words.writeWord(5, 9);
+        words.readWord(5);
+        revert();
+    }
+
+    function checkCopyReadAfterCopyStoreAtOtherSlot(uint256 key) public {
+        vm.assume(key != 5);
+        vm.store(address(copy), bytes32(key), bytes32(0));
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function storeCopyRevert(uint256 key) external {
+        vm.store(address(copy), bytes32(key), bytes32(0));
+        revert();
+    }
+
+    function checkOtherCopyReadAfterRevertedCopyStore(uint256 key) public {
+        try this.storeCopyRevert(key) {} catch {}
+        copy.readWord(5);
+        words.writeWord(5, 9);
+        copy2.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function checkCopyReadAfterWarmSourceRead() public {
+        vm.warmSlot(address(words), bytes32(uint256(5)));
+        words.readWord(5);
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function checkCopyReadAfterRevertedSymbolicKeyRead(uint256 key) public {
+        uint256 seen = revertedRead(key);
+        copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        if (key == 5) assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadAfterCopyZeroWrite() public {
+        copy.writeWord(5, 0);
+        copy.readWord(5);
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadAtFixedKeyBeforeRevertedStore(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 seen = revertedRead(5);
+        copy.readWord(key);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(key));
+    }
+
+    function checkCopyLoadAtFixedKeyBeforeRevertedStore(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 seen = revertedRead(5);
+        vm.load(address(copy), bytes32(key));
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(key));
+    }
+
+    function checkCopyReadAfterFixedKeyRevertedRead(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 seen = revertedRead(key);
+        copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadAfterRevertedShadowedRead() public {
+        try this.shadowedReadRevert() {} catch {}
+        uint256 copied = copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(copied == words.readWord(5));
+    }
+
+    function checkReadStoredCopyBeforeRevertedStore() public {
+        vm.store(address(copy), bytes32(uint256(5)), bytes32(uint256(7)));
+        copy.readWord(5);
+        uint256 seen = revertedRead(5);
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkSymbolicLoadBeforeRevertedStore(address t) public {
+        uint256 seen = revertedRead(5);
+        vm.load(t, bytes32(uint256(5)));
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+}
+
+contract SymbolicCopyReadsOverwrite {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words), true);
+        vm.copyStorage(address(words), address(copy));
+    }
+
+    function checkCopyReadAfterLoadOfWrittenSource() public {
+        words.writeWord(5, 9);
+        vm.load(address(words), bytes32(uint256(5)));
+        copy.readWord(5);
+        assert(uint256(vm.load(address(words), bytes32(uint256(5)))) == 9);
+    }
+}
+
+contract SymbolicCopyReadsBackend {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words), true);
+        vm.copyStorage(address(words), address(copy));
+        words.writeWord(5, 1);
+    }
+
+    function checkCopyReadAfterLoadOfNonzeroSource() public {
+        vm.load(address(words), bytes32(uint256(5)));
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+}
+
+contract SymbolicCopyReadsHook {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        vm.registerSstoreHook(address(words), this.onStore.selector);
+    }
+
+    uint256 oldValue;
+
+    function onStore(address, bytes32, bytes32 old, bytes32) external {
+        oldValue = uint256(old);
+    }
+
+    function storeRevert() external {
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        revert();
+    }
+
+    function hookedWriteRevert() external {
+        words.writeWord(5, 9);
+        revert();
+    }
+
+    function checkRevertedHookedWriteSavesNoDraw() public {
+        uint256 seen;
+        try words.readRevert(5) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        try this.hookedWriteRevert() {} catch {}
+        try this.storeRevert() {} catch {}
+        assert(seen == words.readWord(5));
+    }
+
+    function checkCopyReadAfterHookedSourceWrite() public {
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function checkHookOldValueAfterRevertedRead() public {
+        uint256 seen;
+        try words.readRevert(5) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        words.writeWord(5, 1);
+        assert(oldValue == seen);
+    }
+
+    function hookedOldValueRevert() external {
+        words.writeWord(5, 9);
+        uint256 old = oldValue;
+        assembly {
+            mstore(0, old)
+            revert(0, 0x20)
+        }
+    }
+
+    function checkRevertedHookOldValueIsNoDraw() public {
+        uint256 old;
+        try this.hookedOldValueRevert() {} catch (bytes memory data) {
+            old = abi.decode(data, (uint256));
+        }
+        assert(old == words.readWord(5));
+    }
+}
+
+contract SymbolicCopyReadsSetUpStore {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        vm.store(address(words), bytes32(uint256(5)), bytes32(0));
+    }
+
+    function checkCopyReadAfterSourceReadOfSetUpStore() public {
+        words.readWord(5);
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function checkCopyReadAfterSvmRemarkOfSetUpStore() public {
+        Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9).enableSymbolicStorage(address(words));
+        words.readWord(5);
+        words.writeWord(5, 9);
+        copy.readWord(5);
+        assert(words.readWord(5) == 9);
+    }
+
+    function checkCopyReadMatchesSourceReadOfSetUpStore() public view {
+        uint256 stored = words.readWord(5);
+        uint256 copied = copy.readWord(5);
+        assert(stored == copied);
+    }
+}
+
+contract SymbolicCopyReadsSetUpDraw {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        try words.readRevert(5) {} catch {}
+    }
+
+    function storeRevert() external {
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        revert();
+    }
+
+    function checkCopyReadOfSetUpDraw() public {
+        uint256 copied = copy.readWord(5);
+        try this.storeRevert() {} catch {}
+        assert(copied == words.readWord(5));
+    }
+}
+
+contract SymbolicCopyReadsSetUpCopyStore {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        vm.store(address(copy), bytes32(uint256(5)), bytes32(0));
+    }
+
+    function checkStoredCopyReadMatchesSourceRead() public view {
+        uint256 drawn = words.readWord(5);
+        uint256 copied = copy.readWord(5);
+        assert(drawn == copied);
+    }
+}
+
+contract SymbolicCopyReadsCopyHook {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words immutable words = new Words();
+    Words immutable copy = new Words();
+    Words immutable copy2 = new Words();
+    uint256 oldValue;
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(words));
+        vm.copyStorage(address(words), address(copy));
+        vm.copyStorage(address(words), address(copy2));
+        vm.registerSstoreHook(address(copy), this.onStore.selector);
+    }
+
+    function onStore(address, bytes32, bytes32 old, bytes32) external {
+        oldValue = uint256(old);
+    }
+
+    function checkHookedCopyWriteWritesNoSource() public {
+        words.writeWord(5, 9);
+        copy.writeWord(5, 1);
+        uint256 w = words.readWord(5);
+        assert(w == copy2.readWord(5));
+    }
+
+    function checkHookOldValueOfCopyIsNoSourceDraw() public {
+        uint256 drawn = words.readWord(5);
+        copy.writeWord(5, 1);
+        assert(oldValue == drawn);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReads$"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 20 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReads
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyLoadAtFixedKeyBeforeRevertedStore(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyLoadBeforeRevertedStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterCopyStoreAtOtherSlot(uint256) ([METRICS])
+[PASS] checkCopyReadAfterCopyZeroWrite() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterFixedKeyRevertedRead(uint256) ([METRICS])
+[PASS] checkCopyReadAfterRevertedShadowedRead() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterRevertedStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterRevertedSymbolicKeyRead(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterShadowedSourceRead() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic read of warmed arbitrary storage that overwrites or copies not modeled] checkCopyReadAfterWarmSourceRead() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAtFixedKeyBeforeRevertedStore(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadBeforeRevertedStore() ([METRICS])
+[PASS] checkCopyReadFirstWritesSource() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadOtherSlot() ([METRICS])
+[PASS] checkCopyReadsDrawnValue() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyValueBeforeRevertedStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNoCopyRead() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkOtherCopyReadAfterRevertedCopyStore(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkReadStoredCopyBeforeRevertedStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicLoadBeforeRevertedStore(address) ([METRICS])
+Suite result: FAILED. 4 passed; 16 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicCopyReadsOverwrite",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsOverwrite
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterLoadOfWrittenSource() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsBackend"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsBackend
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterLoadOfNonzeroSource() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsHook$"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsHook
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterHookedSourceWrite() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookOldValueAfterRevertedRead() ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkRevertedHookOldValueIsNoDraw() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRevertedHookedWriteSavesNoDraw() ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsSetUpCopyStore$"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsSetUpCopyStore
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkStoredCopyReadMatchesSourceRead() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicCopyReadsSetUpDraw$",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsSetUpDraw
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadOfSetUpDraw() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsSetUpStore$"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsSetUpStore
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterSourceReadOfSetUpStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterSvmRemarkOfSetUpStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadMatchesSourceReadOfSetUpStore() ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsCopyHook$"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsCopyHook
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookOldValueOfCopyIsNoSourceDraw() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookedCopyWriteWritesNoSource() ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_generic_storage_exposes_arbitrary_uninitialized_reads(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicGenericStorage.t.sol",
         r#"
@@ -448,6 +1407,693 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic Halmos compatibility cheatcode"), "{stdout}");
 }
 
+// Initial symbolic storage reads on the same account must be functionally consistent: equal
+// keys read the same value, regardless of how each key is constructed (masked `msg.sender` vs
+// raw ABI word, constant slot vs symbolic key, across reverts/snapshots, or indirect
+// equalities that require lazy CEGAR refinement), while genuine counterexamples with distinct
+// keys still replay cleanly.
+#[forgetest_init]
+fn symbolic_arbitrary_storage_relates_equal_symbolic_keys(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicEqualKeys.t.sol",
+        r#"
+interface Vm {
+    function assume(bool condition) external pure;
+    function prank(address sender) external;
+    function setArbitraryStorage(address target) external;
+    function snapshotState() external returns (uint256);
+    function revertToState(uint256 id) external returns (bool);
+}
+
+contract Balances {
+    mapping(address => uint256) balances;
+
+    function sub(uint256 value) external {
+        balances[msg.sender] -= value;
+    }
+
+    function balanceOf(address account) external view returns (uint256) {
+        return balances[account];
+    }
+
+    function balanceOfSelf() external view returns (uint256) {
+        return balances[address(this)];
+    }
+
+    function balanceOfWord(uint256 account) external view returns (uint256 value) {
+        assembly {
+            mstore(0, account)
+            mstore(0x20, 0)
+            value := sload(keccak256(0, 0x40))
+        }
+    }
+
+    function revertWithSecond(uint256 first, uint256 second) external view {
+        this.balanceOfWord(first);
+        uint256 value = this.balanceOfWord(second);
+        assembly {
+            mstore(0, value)
+            revert(0, 0x20)
+        }
+    }
+}
+
+contract SymbolicEqualKeys {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Balances immutable arbitrary = new Balances();
+    Balances immutable generic = new Balances();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(arbitrary));
+    }
+
+    function subtract(Balances balances, uint256 account, uint256 value) internal returns (uint256, uint256) {
+        vm.assume(account < 1 << 160);
+        uint256 balance = balances.balanceOfWord(account);
+        vm.assume(value != 0 && value <= balance);
+        vm.prank(address(uint160(account)));
+        balances.sub(value);
+        return (balance, balances.balanceOfWord(account));
+    }
+
+    function checkSenderKey(uint256 account, uint256 value) public {
+        (uint256 before, uint256 afterSub) = subtract(arbitrary, account, value);
+        assert(afterSub == before - value);
+    }
+
+    function checkSenderKeyWrong(uint256 account, uint256 value) public {
+        (uint256 before, uint256 afterSub) = subtract(arbitrary, account, value);
+        assert(afterSub == before);
+    }
+
+    function checkKeyAfterRevertedCall(uint256 first, uint256 second) public {
+        uint256 seen;
+        try arbitrary.revertWithSecond(first, second) {} catch (bytes memory data) {
+            seen = abi.decode(data, (uint256));
+        }
+        assert(arbitrary.balanceOfWord(second) == seen);
+    }
+
+    function checkKeyAfterRevertToState(uint256 first, uint256 second) public {
+        uint256 id = vm.snapshotState();
+        arbitrary.balanceOfWord(first);
+        uint256 seen = arbitrary.balanceOfWord(second);
+        vm.revertToState(id);
+        assert(arbitrary.balanceOfWord(second) == seen);
+    }
+
+    // Constant slot (`balances[address(this)]`) vs symbolic key (`balances[account]`) must agree
+    // when `account == address(this)`.
+    function checkConstantVsSymbolicKey(address account) public view {
+        vm.assume(account == address(arbitrary));
+        assert(arbitrary.balanceOf(account) == arbitrary.balanceOfSelf());
+    }
+
+    // Key equality implied only indirectly through arithmetic exercises the lazy CEGAR loop.
+    function checkIndirectEqualKeys(uint256 a, uint256 b) public view {
+        vm.assume((a ^ b) == 0);
+        uint256 x = arbitrary.balanceOfWord(a);
+        uint256 y = arbitrary.balanceOfWord(b);
+        assert(x == y);
+    }
+
+    // Each refinement round is a solver query: the proof needs two, so a budget of four stops it.
+    /// forge-config: default.symbolic.max_solver_queries = 4
+    function checkIndirectEqualKeysQueryBudget(uint256 a, uint256 b) public view {
+        checkIndirectEqualKeys(a, b);
+    }
+
+    /// forge-config: default.symbolic.storage_layout = "generic"
+    function checkSenderKeyGeneric(uint256 account, uint256 value) public {
+        (uint256 before, uint256 afterSub) = subtract(generic, account, value);
+        assert(afterSub == before - value);
+    }
+
+    /// forge-config: default.symbolic.storage_layout = "generic"
+    function checkSenderKeyGenericWrong(uint256 account, uint256 value) public {
+        (uint256 before, uint256 afterSub) = subtract(generic, account, value);
+        assert(afterSub == before);
+    }
+
+    // Key variables `a` and `b` appear only inside storage keys, never in branch conditions;
+    // lazy CEGAR must pick distinct `a != b` so the counterexample replays cleanly.
+    /// forge-config: default.symbolic.storage_layout = "generic"
+    function checkDistinctKeysReplay(uint256 a, uint256 b) public view {
+        uint256 x = generic.balanceOfWord(a);
+        uint256 y = generic.balanceOfWord(b);
+        if (x == 42 && y == 99) assert(false);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicEqualKeys"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 10 tests for test/SymbolicEqualKeys.t.sol:SymbolicEqualKeys
+[PASS] checkConstantVsSymbolicKey(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkDistinctKeysReplay(uint256,uint256) ([METRICS])
+[PASS] checkIndirectEqualKeys(uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic solver query limit exceeded (4)] checkIndirectEqualKeysQueryBudget(uint256,uint256) ([METRICS])
+[PASS] checkKeyAfterRevertToState(uint256,uint256) ([METRICS])
+[PASS] checkKeyAfterRevertedCall(uint256,uint256) ([METRICS])
+[PASS] checkSenderKey(uint256,uint256) ([METRICS])
+[PASS] checkSenderKeyGeneric(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSenderKeyGenericWrong(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSenderKeyWrong(uint256,uint256) ([METRICS])
+Suite result: FAILED. 6 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // The generic counterexample only fails with the storage it read, so its artifact carries
+    // that storage and replays from it.
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-test", "checkSenderKeyGenericWrong"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkSenderKeyGenericWrong(uint256,uint256)");
+    let symbolic = &result["symbolic"];
+    assert_eq!(symbolic["replay"]["status"], "confirmed", "{result}");
+    let artifact = read_artifact_ref(&symbolic["artifact"]);
+    assert!(!artifact["storage"].as_array().is_none_or(Vec::is_empty), "{artifact}");
+    let artifact_path = symbolic["artifact"]["path"].as_str().unwrap().to_string();
+    cmd.forge_fuse().args(["test", "--replay-symbolic-artifact", &artifact_path]).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSenderKeyGenericWrong(uint256,uint256) ([GAS])
+...
+"#]]);
+}
+
+// Forge keeps the value arbitrary storage draws for a slot across reverts, but a read returns it
+// only where Forge draws. A slot that `vm.store` wrote stays explicit after a revert drops the
+// write and reads what the restored state holds, and a slot with `overwrite` whose draw reverted
+// reads its value from before the run again. Claims that a value read in reverted code, or before
+// `vm.revertToState`, matches a later read of such a slot must replay as counterexamples, also
+// through nested calls, `DELEGATECALL`, a symbolic slot or target, `vm.load`, and a copy that
+// holds its own value, while reads of the same storage state still agree.
+#[forgetest_init]
+fn symbolic_arbitrary_storage_reads_restored_state(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRestoredStorage.t.sol",
+        r#"
+interface Vm {
+    function assume(bool condition) external pure;
+    function copyStorage(address from, address to) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+    function revertToState(uint256 id) external returns (bool);
+    function setArbitraryStorage(address target) external;
+    function setArbitraryStorage(address target, bool overwrite) external;
+    function snapshotState() external returns (uint256);
+    function store(address target, bytes32 slot, bytes32 value) external;
+}
+
+contract Words {
+    function readWord(uint256 key) external view returns (uint256 value) {
+        assembly {
+            value := sload(key)
+        }
+    }
+
+    function writeWord(uint256 key, uint256 value) external {
+        assembly {
+            sstore(key, value)
+        }
+    }
+}
+
+contract WordsProxy {
+    address immutable logic;
+
+    constructor(address logic_) {
+        logic = logic_;
+    }
+
+    function readWord(uint256 key) external view returns (uint256 value) {
+        (bool ok, bytes memory data) =
+            address(this).staticcall(abi.encodeCall(this.readWordAsLogic, (key)));
+        require(ok);
+        value = abi.decode(data, (uint256));
+    }
+
+    function readWordAsLogic(uint256 key) external returns (uint256 value) {
+        (bool ok, bytes memory data) = logic.delegatecall(abi.encodeCall(Words.readWord, (key)));
+        require(ok);
+        value = abi.decode(data, (uint256));
+    }
+}
+
+contract SymbolicRestoredStorage {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words words;
+    Words other;
+    Words overwritten;
+    Words source;
+    Words copy;
+    Words proxy;
+
+    function setUp() public {
+        words = new Words();
+        vm.setArbitraryStorage(address(words));
+        other = new Words();
+        vm.setArbitraryStorage(address(other));
+        overwritten = new Words();
+        overwritten.writeWord(5, 7);
+        vm.setArbitraryStorage(address(overwritten), true);
+        source = new Words();
+        source.writeWord(5, 7);
+        vm.setArbitraryStorage(address(source));
+        copy = new Words();
+        vm.copyStorage(address(source), address(copy));
+        copy.writeWord(5, 9);
+        proxy = Words(address(new WordsProxy(address(new Words()))));
+        vm.setArbitraryStorage(address(proxy));
+    }
+
+    function readRevert(Words target, uint256 key) external view {
+        uint256 value = target.readWord(key);
+        assembly {
+            mstore(0, value)
+            revert(0, 0x20)
+        }
+    }
+
+    function readStoreRevert(Words target, uint256 key) external {
+        uint256 value = target.readWord(key);
+        vm.store(address(target), bytes32(uint256(5)), bytes32(uint256(1)));
+        assembly {
+            mstore(0, value)
+            revert(0, 0x20)
+        }
+    }
+
+    function nestedReadStoreRevert(Words target, uint256 key) external {
+        uint256 value = seen(abi.encodeCall(this.readRevert, (target, key)));
+        vm.store(address(target), bytes32(uint256(5)), bytes32(uint256(1)));
+        assembly {
+            mstore(0, value)
+            revert(0, 0x20)
+        }
+    }
+
+    function storeRevert(address target, uint256 slot) external {
+        vm.store(target, bytes32(slot), bytes32(uint256(1)));
+        revert();
+    }
+
+    function seen(bytes memory call) internal returns (uint256 value) {
+        (bool ok, bytes memory data) = address(this).call(call);
+        require(!ok);
+        value = abi.decode(data, (uint256));
+    }
+
+    function checkConstantKeyAfterRevertedStore(uint256 key) public {
+        uint256 value = seen(abi.encodeCall(this.readStoreRevert, (words, key)));
+        assert(key != 5 || value == words.readWord(5));
+    }
+
+    function checkDelegatecallAfterRevertedStore(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 value = seen(abi.encodeCall(this.readStoreRevert, (proxy, key)));
+        assert(value == proxy.readWord(5));
+    }
+
+    function checkTwoRevertedCalls(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 value = seen(abi.encodeCall(this.readRevert, (words, key)));
+        try this.storeRevert(address(words), 5) {} catch {}
+        assert(value == words.readWord(5));
+    }
+
+    function checkNestedReverts(uint256 key) public {
+        uint256 value = seen(abi.encodeCall(this.nestedReadStoreRevert, (words, key)));
+        assert(key != 5 || value == words.readWord(5));
+    }
+
+    function checkReadAfterSnapshotThenStore(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 id = vm.snapshotState();
+        uint256 value = words.readWord(key);
+        vm.revertToState(id);
+        try this.storeRevert(address(words), 5) {} catch {}
+        assert(value == words.readWord(5));
+    }
+
+    function checkLiveReadAndStoreBeforeRevertToState(uint256 key) public {
+        uint256 id = vm.snapshotState();
+        uint256 value = words.readWord(key);
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        vm.revertToState(id);
+        assert(key != 5 || value == words.readWord(5));
+    }
+
+    function checkSymbolicSlotStore(uint256 key, uint256 slot) public {
+        uint256 value = seen(abi.encodeCall(this.readRevert, (words, key)));
+        try this.storeRevert(address(words), slot) {} catch {}
+        assert(value == words.readWord(key));
+    }
+
+    function checkGuardedTargetStore(address target, uint256 key) public {
+        vm.assume(target == address(words) || target == address(other));
+        uint256 value = seen(abi.encodeCall(this.readRevert, (words, key)));
+        try this.storeRevert(target, 5) {} catch {}
+        assert(key != 5 || value == words.readWord(5));
+    }
+
+    function checkLoadAfterRevertedStore(uint256 key) public {
+        uint256 value = seen(abi.encodeCall(this.readRevert, (words, key)));
+        try this.storeRevert(address(words), 5) {} catch {}
+        assert(key != 5 || value == uint256(vm.load(address(words), bytes32(uint256(5)))));
+    }
+
+    function checkOverwriteAfterRevertedRead(uint256 key) public {
+        uint256 value = seen(abi.encodeCall(this.readRevert, (overwritten, key)));
+        assert(key != 5 || value == overwritten.readWord(5));
+    }
+
+    function checkCopyAtSymbolicKey(uint256 key) public view {
+        uint256 value = source.readWord(key);
+        uint256 copied = copy.readWord(key);
+        assert(key != 5 || value == copied);
+    }
+
+    function checkLiveReadBeforeRevertedStore(uint256 key) public {
+        vm.assume(key == 5);
+        uint256 value = words.readWord(key);
+        try this.storeRevert(address(words), 5) {} catch {}
+        assert(value == words.readWord(5));
+    }
+
+    function checkLiveReadBeforeNestedReverts(uint256 key) public {
+        uint256 value = words.readWord(key);
+        try this.nestedReadStoreRevert(words, key) {} catch {}
+        assert(key != 5 || value == words.readWord(5));
+    }
+
+    function checkReadBeforeSnapshot(uint256 key) public {
+        uint256 value = words.readWord(key);
+        uint256 id = vm.snapshotState();
+        vm.store(address(words), bytes32(uint256(5)), bytes32(uint256(1)));
+        vm.revertToState(id);
+        assert(key != 5 || value == words.readWord(5));
+    }
+
+    function checkRevertedStoreOtherAccount(uint256 key) public {
+        uint256 value = seen(abi.encodeCall(this.readRevert, (words, key)));
+        try this.storeRevert(address(other), 5) {} catch {}
+        assert(key != 5 || value == words.readWord(5));
+    }
+
+    function checkOverwriteRestoresSetUpValue() public {
+        seen(abi.encodeCall(this.readRevert, (overwritten, 5)));
+        assert(overwritten.readWord(5) == 7);
+    }
+
+    function checkOverwriteZeroSlotAfterRevertedRead(uint256 key) public {
+        uint256 value = seen(abi.encodeCall(this.readRevert, (overwritten, key)));
+        assert(key != 6 || value == overwritten.readWord(6));
+    }
+
+    function checkRevertedReadsAgree(uint256 key) public {
+        uint256 value = seen(abi.encodeCall(this.readRevert, (words, key)));
+        assert(key != 5 || value == seen(abi.encodeCall(this.readRevert, (words, 5))));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicRestoredStorage"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 18 tests for test/SymbolicRestoredStorage.t.sol:SymbolicRestoredStorage
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkConstantKeyAfterRevertedStore(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyAtSymbolicKey(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkDelegatecallAfterRevertedStore(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkGuardedTargetStore(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLiveReadAndStoreBeforeRevertToState(uint256) ([METRICS])
+[PASS] checkLiveReadBeforeNestedReverts(uint256) ([METRICS])
+[PASS] checkLiveReadBeforeRevertedStore(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadAfterRevertedStore(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkNestedReverts(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkOverwriteAfterRevertedRead(uint256) ([METRICS])
+[PASS] checkOverwriteRestoresSetUpValue() ([METRICS])
+[PASS] checkOverwriteZeroSlotAfterRevertedRead(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkReadAfterSnapshotThenStore(uint256) ([METRICS])
+[PASS] checkReadBeforeSnapshot(uint256) ([METRICS])
+[PASS] checkRevertedReadsAgree(uint256) ([METRICS])
+[PASS] checkRevertedStoreOtherAccount(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicSlotStore(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkTwoRevertedCalls(uint256) ([METRICS])
+Suite result: FAILED. 7 passed; 11 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicRestoredStorage"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    for signature in [
+        "checkConstantKeyAfterRevertedStore(uint256)",
+        "checkCopyAtSymbolicKey(uint256)",
+        "checkDelegatecallAfterRevertedStore(uint256)",
+        "checkGuardedTargetStore(address,uint256)",
+        "checkLiveReadAndStoreBeforeRevertToState(uint256)",
+        "checkLoadAfterRevertedStore(uint256)",
+        "checkNestedReverts(uint256)",
+        "checkOverwriteAfterRevertedRead(uint256)",
+        "checkReadAfterSnapshotThenStore(uint256)",
+        "checkSymbolicSlotStore(uint256,uint256)",
+        "checkTwoRevertedCalls(uint256)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{signature}: {result}");
+    }
+}
+
+// Forge draws for an arbitrary storage read by rules a symbolic model must follow before it may
+// equate reads. A copy draws unless its own slot is explicit, also where its source's slot is,
+// and saves the draw over its source only where the source has no cached value. `vm.load` draws
+// only for a cold zero slot, also with `overwrite`, and a write to storage with `overwrite`
+// does not keep a later read from drawing. Claims that hold only if these reads agree must replay
+// as counterexamples, at constant and symbolic keys, while reads Forge keeps equal still pass. A
+// concrete run can find a slot of a copy that an earlier call wrote to zero cold again and draw,
+// which the model does not track, so such a read is incomplete unless the slot is explicit.
+#[forgetest_init]
+fn symbolic_arbitrary_storage_copy_and_load_rules(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicStorageDrawRules.t.sol",
+        r#"
+interface Vm {
+    function copyStorage(address from, address to) external;
+    function load(address target, bytes32 slot) external view returns (bytes32);
+    function setArbitraryStorage(address target) external;
+    function setArbitraryStorage(address target, bool overwrite) external;
+    function store(address target, bytes32 slot, bytes32 value) external;
+}
+
+contract Words {
+    function readWord(uint256 key) external view returns (uint256 value) {
+        assembly {
+            value := sload(key)
+        }
+    }
+
+    function writeWord(uint256 key, uint256 value) external {
+        assembly {
+            sstore(key, value)
+        }
+    }
+}
+
+contract SymbolicStorageDrawRules {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Words overwritten;
+    Words source;
+    Words copy;
+
+    function setUp() public {
+        overwritten = new Words();
+        overwritten.writeWord(5, 7);
+        vm.setArbitraryStorage(address(overwritten), true);
+        source = new Words();
+        vm.setArbitraryStorage(address(source));
+        copy = new Words();
+        vm.copyStorage(address(source), address(copy));
+    }
+
+    function storeRevert(address target, uint256 slot) external {
+        vm.store(target, bytes32(slot), bytes32(uint256(1)));
+        revert();
+    }
+
+    function checkCopyReadOverwritesStoredSource() public {
+        vm.store(address(source), bytes32(uint256(6)), bytes32(uint256(1)));
+        copy.readWord(6);
+        assert(source.readWord(6) == 1);
+    }
+
+    function checkCopyReadOverwritesStoredSourceAtSymbolicKey(uint256 key) public {
+        vm.store(address(source), bytes32(uint256(6)), bytes32(uint256(1)));
+        copy.readWord(key);
+        assert(source.readWord(6) == 1);
+    }
+
+    function checkCopyLoadOverwritesStoredSource() public {
+        vm.store(address(source), bytes32(uint256(6)), bytes32(uint256(1)));
+        vm.load(address(copy), bytes32(uint256(6)));
+        assert(source.readWord(6) == 1);
+    }
+
+    function checkCopyReadOverwritesRestoredSource() public {
+        try this.storeRevert(address(source), 6) {} catch {}
+        uint256 copied = copy.readWord(6);
+        assert(source.readWord(6) == 0 || copied == 0);
+    }
+
+    function checkCopyReadOfStoredSource(uint256 key) public {
+        vm.store(address(source), bytes32(uint256(6)), bytes32(uint256(1)));
+        uint256 copied = copy.readWord(key);
+        assert(key != 6 || source.readWord(6) == copied);
+    }
+
+    function checkCopyReadKeepsSourceWrite(uint256 key) public {
+        uint256 value = source.readWord(6);
+        source.writeWord(6, 3);
+        copy.readWord(key);
+        assert(key != 6 || source.readWord(6) == value);
+    }
+
+    function checkCopyReadAfterSourceWrite() public {
+        uint256 value = source.readWord(6);
+        source.writeWord(6, 3);
+        copy.readWord(6);
+        assert(source.readWord(6) == value);
+    }
+
+    function checkCopyReadKeepsCachedSource() public {
+        source.readWord(6);
+        source.writeWord(6, 3);
+        copy.readWord(6);
+        assert(source.readWord(6) == 3);
+    }
+
+    function checkCopyReadAfterZeroWrite() public {
+        copy.writeWord(6, 0);
+        assert(copy.readWord(6) == 0);
+    }
+
+    function checkCopyReadAfterZeroStore() public {
+        vm.store(address(copy), bytes32(uint256(6)), bytes32(0));
+        assert(copy.readWord(6) == 0);
+    }
+
+    function checkLoadIgnoresOverwrite(uint256 key) public view {
+        uint256 loaded = uint256(vm.load(address(overwritten), bytes32(key)));
+        assert(key != 5 || loaded == overwritten.readWord(5));
+    }
+
+    function checkLoadIgnoresOverwriteBothSymbolic(uint256 loadKey, uint256 readKey) public view {
+        uint256 loaded = uint256(vm.load(address(overwritten), bytes32(loadKey)));
+        uint256 value = overwritten.readWord(readKey);
+        assert(loadKey != readKey || loaded == value);
+    }
+
+    function checkLoadIgnoresOverwriteAtConstantKey() public view {
+        uint256 loaded = uint256(vm.load(address(overwritten), bytes32(uint256(5))));
+        assert(loaded == overwritten.readWord(5));
+    }
+
+    function checkLoadAfterOverwriteRead() public view {
+        uint256 value = overwritten.readWord(5);
+        assert(value == uint256(vm.load(address(overwritten), bytes32(uint256(5)))));
+    }
+
+    function checkLoadAfterOverwriteReadKeepsSetUpValue() public view {
+        overwritten.readWord(5);
+        assert(uint256(vm.load(address(overwritten), bytes32(uint256(5)))) == 7);
+    }
+
+    function checkOverwriteWriteThenRead(uint256 key) public {
+        overwritten.writeWord(8, 3);
+        uint256 value = overwritten.readWord(key);
+        assert(key != 8 || value == 3);
+    }
+
+    function checkOverwriteReadWriteRead(uint256 key) public {
+        overwritten.readWord(key);
+        overwritten.writeWord(key, 3);
+        assert(overwritten.readWord(key) == 3);
+    }
+
+    function checkOverwriteStoreThenRead() public {
+        vm.store(address(overwritten), bytes32(uint256(8)), bytes32(uint256(3)));
+        assert(overwritten.readWord(8) == 3);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicStorageDrawRules"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 18 tests for test/SymbolicStorageDrawRules.t.sol:SymbolicStorageDrawRules
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyLoadOverwritesStoredSource() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterSourceWrite() ([METRICS])
+[PASS] checkCopyReadAfterZeroStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterZeroWrite() ([METRICS])
+[PASS] checkCopyReadKeepsCachedSource() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadKeepsSourceWrite(uint256) ([METRICS])
+[PASS] checkCopyReadOfStoredSource(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadOverwritesRestoredSource() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadOverwritesStoredSource() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadOverwritesStoredSourceAtSymbolicKey(uint256) ([METRICS])
+[PASS] checkLoadAfterOverwriteRead() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadAfterOverwriteReadKeepsSetUpValue() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadIgnoresOverwrite(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadIgnoresOverwriteAtConstantKey() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkLoadIgnoresOverwriteBothSymbolic(uint256,uint256) ([METRICS])
+[PASS] checkOverwriteReadWriteRead(uint256) ([METRICS])
+[PASS] checkOverwriteStoreThenRead() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkOverwriteWriteThenRead(uint256) ([METRICS])
+Suite result: FAILED. 6 passed; 12 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicStorageDrawRules"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    for signature in [
+        "checkCopyLoadOverwritesStoredSource()",
+        "checkCopyReadAfterSourceWrite()",
+        "checkCopyReadKeepsSourceWrite(uint256)",
+        "checkCopyReadOverwritesRestoredSource()",
+        "checkCopyReadOverwritesStoredSource()",
+        "checkCopyReadOverwritesStoredSourceAtSymbolicKey(uint256)",
+        "checkLoadAfterOverwriteReadKeepsSetUpValue()",
+        "checkLoadIgnoresOverwrite(uint256)",
+        "checkLoadIgnoresOverwriteAtConstantKey()",
+        "checkLoadIgnoresOverwriteBothSymbolic(uint256,uint256)",
+        "checkOverwriteWriteThenRead(uint256)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{signature}: {result}");
+    }
+}
+
 // Reading an unwritten mapping at a symbolic key must yield a fresh symbolic
 // value, not a concrete zero. The assertion below claims that no caller is an
 // admin; because nothing has ever written to `isAdmin`, the solver can satisfy
@@ -459,8 +2105,6 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 // value: a bounded burn proves safe and a real burn replays.
 #[forgetest_init]
 fn symbolic_sload_unwritten_mapping_default_layout(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_sload_unwritten_mapping_default_layout");
-
     prj.add_test(
         "SymbolicSLoadUnwrittenMapping.t.sol",
         r#"
@@ -543,8 +2187,6 @@ Tip: Run `forge test --rerun` to retry only the 3 failed tests
 // These must not be proven safe.
 #[forgetest_init]
 fn symbolic_storage_layout_offset_aliases_fixed_slot(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_storage_layout_offset_aliases_fixed_slot");
-
     prj.add_test(
         "SymbolicStorageLayoutAlias.t.sol",
         r#"
@@ -667,7 +2309,7 @@ Ran 7 tests for test/SymbolicStorageLayoutAlias.t.sol:SymbolicStorageLayoutAlias
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKeyBoundedIndexCannotReachListElement(uint256,uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKeyBoundedIndexCannotReachNextSlot(uint256,uint256,uint256) ([METRICS])
 [PASS] checkSymbolicKeyBoundedIndexCannotReachOwner(uint256,uint256,uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): solver error: solver model does not satisfy path constraints involving symbolic Keccak heuristic] checkSymbolicKeyIndexCannotReachOwner(uint256,uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkSymbolicKeyIndexCannotReachOwner(uint256,uint256,uint256) ([METRICS])
 Suite result: FAILED. 1 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
@@ -680,8 +2322,6 @@ Suite result: FAILED. 1 passed; 6 failed; 0 skipped; [ELAPSED]
 // when a proxy delegates to the contract whose code holds the folded slot.
 #[forgetest_init]
 fn symbolic_keccak_known_preimage_bases_do_not_alias(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_keccak_known_preimage_bases_do_not_alias");
-
     prj.update_config(|config| config.optimizer = Some(true));
     prj.add_test(
         "SymbolicKeccakPreimage.t.sol",
@@ -822,8 +2462,6 @@ Suite result: FAILED. 3 passed; 6 failed; 0 skipped; [ELAPSED]
 // A custom layout base can name a folded entry in an independent namespace of the same contract.
 #[forgetest_init]
 fn symbolic_custom_layout_can_share_a_folded_slot(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_custom_layout_can_share_a_folded_slot");
-
     prj.update_config(|config| config.optimizer = Some(true));
     prj.add_test(
         "CustomLayout.t.sol",
@@ -872,8 +2510,6 @@ contract SymbolicCustomLayout {
 // source literals, the search would exhaust its budget and leave every run incomplete.
 #[forgetest_init]
 fn symbolic_erc7201_member_slot_skips_folded_mapping_search(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_erc7201_member_slot_skips_folded_mapping_search");
-
     let literals = (1..=600u64)
         .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
         .collect::<String>();
@@ -1006,8 +2642,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // source literals, the search would exhaust its budget and leave every run incomplete.
 #[forgetest_init]
 fn symbolic_eip1967_slot_skips_folded_mapping_search(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_eip1967_slot_skips_folded_mapping_search");
-
     let literals = (1..=600u64)
         .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
         .collect::<String>();
@@ -1112,8 +2746,6 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // same instruction, but not one whose replay runs out of gas elsewhere or within the limit.
 #[forgetest_init]
 fn symbolic_replay_out_of_gas_is_incomplete(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_replay_out_of_gas_is_incomplete");
-
     prj.add_test(
         "SymbolicReplayOutOfGas.t.sol",
         r#"
@@ -1274,8 +2906,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // profile is unoptimized, so solc pushes the owner slot whole instead of as `not(0x8b78c6d8)`.
 #[forgetest_init]
 fn symbolic_non_hash_constant_slot_skips_folded_mapping_search(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_non_hash_constant_slot_skips_folded_mapping_search");
-
     let branches: String =
         (0..256).map(|i| format!("        if (x == {}) return {i};\n", 1000 + i)).collect();
     prj.add_test(
@@ -1365,8 +2995,6 @@ Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 // symbolic run must recompile the artifacts it wrote without layouts.
 #[forgetest_init]
 fn symbolic_recompiles_cached_artifacts_without_storage_layouts(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_recompiles_cached_artifacts_without_storage_layouts");
-
     prj.update_config(|config| {
         config.optimizer = Some(true);
         config.ast = true;
@@ -1429,8 +3057,6 @@ Ran 1 test for test/SymbolicStaleLayout.t.sol:SymbolicStaleLayout
 // kept artifact of the other profile has no layout, so it must take the default profile's layout.
 #[forgetest_init]
 fn symbolic_keeps_cached_artifacts_of_other_profiles(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_keeps_cached_artifacts_of_other_profiles");
-
     prj.update_config(|config| {
         config.optimizer = Some(true);
         config.ast = true;
@@ -1445,6 +3071,7 @@ fn symbolic_keeps_cached_artifacts_of_other_profiles(prj: _, cmd: _) {
         config.compilation_restrictions = vec![CompilationRestrictions {
             paths: "test/Cancun.t.sol".parse().unwrap(),
             version: None,
+            compiler: None,
             via_ir: None,
             bytecode_hash: None,
             min_optimizer_runs: None,
@@ -1532,8 +3159,6 @@ No files changed, compilation skipped
 // solc version, so the stale artifacts of that compilation must be recompiled.
 #[forgetest_init]
 fn symbolic_recompiles_cached_artifacts_after_source_order_fallback(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_recompiles_cached_artifacts_after_source_order_fallback");
-
     prj.update_config(|config| {
         config.solc = None;
         config.optimizer = Some(true);
@@ -1622,11 +3247,11 @@ contract Anchor {{}}
 // replays only when replay applies the solver model's storage instead of fresh arbitrary values.
 // Replay draws the modeled values only where arbitrary storage would draw a fresh one, so slots
 // that setUp fixed, nonzero slots read with `vm.load`, and storage that the test itself makes
-// arbitrary keep their values, and the first read of a copy still writes back to its source.
+// arbitrary keep their values, and the first read of a copy still writes back to its source. The
+// model keeps the slots that setUp fixed or read and nonzero slots read with `vm.load` as well, so
+// the claims about them pass.
 #[forgetest_init]
 fn symbolic_single_call_replays_arbitrary_storage(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_single_call_replays_arbitrary_storage");
-
     prj.add_test(
         "SymbolicStorageReplay.t.sol",
         r#"
@@ -1730,6 +3355,19 @@ contract SymbolicStorageReplay {
         if (x == 42 || y == 99) revert("ordinary revert");
     }
 
+    // The copy reads the value its source drew for the slot, so the assertion cannot fail.
+    function checkCopyAfterSourceKeys(uint256 a, uint256 b) public view {
+        copySource.values(a);
+        uint256 value = copySource.values(b);
+        assert(copyTarget.values(b) == value);
+    }
+
+    // The same holds when the copy reads the slot through another key.
+    function checkCopyCrossKey(uint256 a, uint256 b) public view {
+        uint256 value = copySource.values(a);
+        if (a == b) assert(copyTarget.values(b) == value);
+    }
+
     // The first read of the copy writes its value back to the source.
     function checkCopyWriteBack() public {
         copySource.set(5);
@@ -1754,13 +3392,15 @@ contract SymbolicStorageReplay {
 
     assert_symbolic_witness(cmd.args(["test", "--symbolic"])).failure().stdout_eq(str![[r#"
 ...
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkAliased(uint256,uint256) ([METRICS])
+[PASS] checkAliased(uint256,uint256) ([METRICS])
+[PASS] checkCopyAfterSourceKeys(uint256,uint256) ([METRICS])
+[PASS] checkCopyCrossKey(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCopyWriteBack() ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkLoad() ([METRICS])
+[PASS] checkLoad() ([METRICS])
 [FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMint(uint256,address) ([METRICS])
 [FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMintNonZero(uint256,address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkPinnedSlot() ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkSetUpRead() ([METRICS])
+[PASS] checkPinnedSlot() ([METRICS])
+[PASS] checkSetUpRead() ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkStorageMadeArbitraryByTest() ([METRICS])
 ...
 "#]]);
@@ -1792,8 +3432,6 @@ contract SymbolicStorageReplay {
 // alias when `key'` is the same value as `key` in another expression, here a masked copy.
 #[forgetest_init]
 fn symbolic_struct_member_mapping_roots_do_not_alias(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_struct_member_mapping_roots_do_not_alias");
-
     prj.add_test(
         "SymbolicStructMemberRoots.t.sol",
         r#"
@@ -1858,8 +3496,6 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // `keccak(other, root)` when `id == other`, for a root at slot 0 and at a fixed namespaced slot.
 #[forgetest_init]
 fn symbolic_nested_mapping_entry_does_not_alias_fixed_root_entry(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_nested_mapping_entry_does_not_alias_fixed_root_entry");
-
     prj.add_test(
         "SymbolicNestedFixedRoot.t.sol",
         r#"
@@ -1951,8 +3587,6 @@ Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 // equality instead of a fixed slot and the write through `k1 = 7, k2 = 9` still aliases.
 #[forgetest_init]
 fn symbolic_folded_nested_mapping_root_is_not_a_fixed_slot(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_folded_nested_mapping_root_is_not_a_fixed_slot");
-
     prj.update_config(|config| config.optimizer = Some(true));
     prj.add_test(
         "SymbolicFoldedNestedRoot.t.sol",
@@ -2007,8 +3641,6 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 // `vm.load` accesses.
 #[forgetest_init]
 fn symbolic_folded_nested_mapping_aliases_symbolic_write(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_folded_nested_mapping_aliases_symbolic_write");
-
     prj.update_config(|config| config.optimizer = Some(true));
     prj.add_test(
         "SymbolicFoldedNestedMapping.t.sol",
@@ -2154,12 +3786,12 @@ Suite result: FAILED. 4 passed; 5 failed; 0 skipped; [ELAPSED]
 // root, only in variables that nest a mapping three levels deep, and ERC-7201 namespace roots are
 // skipped, so high pushed bases in contracts with two-level mappings, namespaces, or unused
 // three-level mappings do not exhaust the nested folded-slot budget even with many project
-// literals.
+// literals. A folded root that the search does not reach within its own budget, such as
+// `values[62837400007][62837400009]` behind every pair of the many candidate keys, reports
+// incomplete instead of a fixed slot that a write through `values[k1][k2]` never reaches.
 #[forgetest_init]
 fn symbolic_mapping_root_resolution_skips_non_matching_layouts(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_mapping_root_resolution_skips_non_matching_layouts");
-
-    let literals = (1..=600u64)
+    let literals = (1..=800u64)
         .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
         .collect::<String>();
     prj.add_source(
@@ -2262,10 +3894,38 @@ contract UnusedThreeLevelAndDiamond {
     }
 }
 
+contract FarFoldedRoot {
+    mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
+    uint256 private constant OUTER = 62837400007;
+    uint256 private constant INNER = 62837400009;
+    // `values[OUTER][INNER]`, as the optimizer folds it.
+    bytes32 private constant FOLDED_SLOT =
+        0xadc12205bda06b57eb79e07b4ca24497e4f2ea89117360420a28a86f09243cf7;
+
+    function setFoldedEntry(uint256 id, uint256 v) external {
+        bytes32 slot = keccak256(abi.encode(id, FOLDED_SLOT));
+        assembly {
+            sstore(slot, v)
+        }
+    }
+
+    function getFoldedEntry(uint256 id) external view returns (uint256 v) {
+        bytes32 slot = keccak256(abi.encode(id, FOLDED_SLOT));
+        assembly {
+            v := sload(slot)
+        }
+    }
+
+    function set(uint256 k1, uint256 k2, uint256 id, uint256 v) external {
+        values[k1][k2][id] = v;
+    }
+}
+
 contract SymbolicBudgetSafeMappingRoots {
     TwoLevelAndDiamond twoLevel = new TwoLevelAndDiamond();
     ThreeLevelWithNamespace namespaced = new ThreeLevelWithNamespace();
     UnusedThreeLevelAndDiamond unusedThreeLevel = new UnusedThreeLevelAndDiamond();
+    FarFoldedRoot farFolded = new FarFoldedRoot();
 
     function checkDiamondAgainstThreeLevelInTwoLevelContract(
         uint256 k,
@@ -2298,6 +3958,12 @@ contract SymbolicBudgetSafeMappingRoots {
         unusedThreeLevel.setOther(k, b);
         assert(unusedThreeLevel.getDiamond(k) == a);
     }
+
+    function checkFoldedRootPastBudget(uint256 k1, uint256 k2, uint256 id, uint256 a, uint256 b) public {
+        farFolded.setFoldedEntry(id, a);
+        farFolded.set(k1, k2, id, b);
+        assert(farFolded.getFoldedEntry(id) == a);
+    }
 }
 "#,
     );
@@ -2308,14 +3974,590 @@ contract SymbolicBudgetSafeMappingRoots {
         "--match-contract",
         "SymbolicBudgetSafeMappingRoots",
     ]))
-    .success()
+    .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/SymbolicBudgetSafeMappingRoots.t.sol:SymbolicBudgetSafeMappingRoots
+Ran 4 tests for test/SymbolicBudgetSafeMappingRoots.t.sol:SymbolicBudgetSafeMappingRoots
 [PASS] checkDiamondAgainstThreeLevelInTwoLevelContract(uint256,uint256,uint256,uint256,uint256,uint256) ([METRICS])
 [PASS] checkDiamondNextToUnusedThreeLevel(uint256,uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: folded mapping slot search incomplete] checkFoldedRootPastBudget(uint256,uint256,uint256,uint256,uint256) ([METRICS])
 [PASS] checkNestedErc7201AgainstThreeLevelWithManyLiterals(uint256,uint256,uint256,uint256,uint256,uint256) ([METRICS])
-Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A diamond-style root compared with a written three-level mapping is searched against every pair
+// of candidate keys. With a few hundred keys, as an unoptimized ERC721 has, that search completes
+// within the root budget, kept apart from the budget of constant slots, so the diamond entry
+// proves disjoint and the folded `values[7][9]` still aliases a write through `values[k1][k2]`.
+#[forgetest_init]
+fn symbolic_folded_root_search_covers_hundreds_of_keys(prj: _, cmd: _) {
+    let literals = (1..=300u64)
+        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
+        .collect::<String>();
+    prj.add_source(
+        "ManyLiterals.sol",
+        &r#"
+contract ManyLiterals {
+    function pick(uint256 i) external pure returns (uint256) {
+LITERALS        return 0;
+    }
+}
+"#
+        .replace("LITERALS", &literals),
+    );
+    prj.add_test(
+        "SymbolicRootSearchBudget.t.sol",
+        r#"
+contract ThreeLevelAndDiamond {
+    mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
+    bytes32 private constant DIAMOND_SLOT = keccak256("diamond.standard.diamond.storage");
+    uint256 private constant OUTER = 7;
+    uint256 private constant INNER = 9;
+    // `values[OUTER][INNER]`, as the optimizer folds it.
+    bytes32 private constant FOLDED_SLOT =
+        0x2d390500d99c0cb105fe18b4a7720295aed43a41f81c807ea7d6911c81d571c5;
+
+    function setDiamond(uint256 k, uint256 v) external {
+        bytes32 slot = keccak256(abi.encode(k, DIAMOND_SLOT));
+        assembly {
+            sstore(slot, v)
+        }
+    }
+
+    function getDiamond(uint256 k) external view returns (uint256 v) {
+        bytes32 slot = keccak256(abi.encode(k, DIAMOND_SLOT));
+        assembly {
+            v := sload(slot)
+        }
+    }
+
+    function setFoldedEntry(uint256 id, uint256 v) external {
+        bytes32 slot = keccak256(abi.encode(id, FOLDED_SLOT));
+        assembly {
+            sstore(slot, v)
+        }
+    }
+
+    function getFoldedEntry(uint256 id) external view returns (uint256 v) {
+        bytes32 slot = keccak256(abi.encode(id, FOLDED_SLOT));
+        assembly {
+            v := sload(slot)
+        }
+    }
+
+    function set(uint256 k1, uint256 k2, uint256 id, uint256 v) external {
+        values[k1][k2][id] = v;
+    }
+}
+
+contract SymbolicRootSearchBudget {
+    ThreeLevelAndDiamond store = new ThreeLevelAndDiamond();
+
+    function checkDiamondAgainstWrittenThreeLevel(uint256 k, uint256 k1, uint256 k2, uint256 id, uint256 a, uint256 b) public {
+        store.setDiamond(k, a);
+        store.set(k1, k2, id, b);
+        assert(store.getDiamond(k) == a);
+    }
+
+    function checkFoldedEntryAliasesAfterDiamond(uint256 k, uint256 k1, uint256 k2, uint256 id, uint256 a, uint256 b) public {
+        store.setDiamond(k, a);
+        store.setFoldedEntry(id, a);
+        store.set(k1, k2, id, b);
+        assert(store.getFoldedEntry(id) == a);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicRootSearchBudget"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicRootSearchBudget.t.sol:SymbolicRootSearchBudget
+[PASS] checkDiamondAgainstWrittenThreeLevel(uint256,uint256,uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkFoldedEntryAliasesAfterDiamond(uint256,uint256,uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Storage made arbitrary without `overwrite` keeps its `setUp` values, and replay only draws a
+// modeled value where it would draw a random one, so a counterexample that depends on a slot keyed
+// by calldata replays there too, and so does its artifact. A calldata key that resolves to a slot
+// read at a concrete key reads its own symbol, which the model can set differently, and that slot
+// still replays the value the concrete key needs, along with the other storage the model needs.
+#[forgetest_init]
+fn symbolic_replays_calldata_keys_of_kept_arbitrary_storage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicKeptStorageReplay.t.sol",
+        r#"
+interface Vm {
+    function assume(bool condition) external pure;
+    function setArbitraryStorage(address target) external;
+    function setArbitraryStorage(address target, bool overwrite) external;
+}
+
+contract Ledger {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+    mapping(uint256 => uint256) public amounts;
+}
+
+contract SymbolicKeptStorageReplay {
+    Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+    Ledger immutable ledger = new Ledger();
+    Ledger immutable overwritten = new Ledger();
+
+    function setUp() public {
+        vm.setArbitraryStorage(address(ledger));
+        vm.setArbitraryStorage(address(overwritten), true);
+    }
+
+    function checkBalance(address account) public view {
+        assert(ledger.balanceOf(account) != 42);
+    }
+
+    function checkAllowance(address owner, address spender) public view {
+        assert(ledger.allowance(owner, spender) != 42);
+    }
+
+    function checkUnconstrainedKey(uint256 id) public view {
+        assert(ledger.amounts(id) != 42);
+    }
+
+    function checkAliasedBalance(address account, address holder) public view {
+        uint256 own = ledger.balanceOf(address(this));
+        uint256 aliased = ledger.balanceOf(account);
+        vm.assume(account == address(this));
+        if (aliased > 1000) return;
+        assert(own != 42 || overwritten.balanceOf(holder) != 7);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicKeptStorageReplay",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicKeptStorageReplay.t.sol:SymbolicKeptStorageReplay
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAliasedBalance(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAllowance(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkBalance(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkUnconstrainedKey(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    let artifact_dir = prj
+        .root()
+        .join("cache/symbolic/test_SymbolicKeptStorageReplay_t_sol_SymbolicKeptStorageReplay");
+    let artifacts = std::fs::read_dir(artifact_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert!(!artifacts.is_empty());
+    for artifact in artifacts {
+        assert_symbolic_witness(cmd.forge_fuse().args([
+            "test",
+            "--replay-symbolic-artifact",
+            artifact.to_str().unwrap(),
+        ]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] check[..] ([GAS])
+...
+"#]]);
+    }
+}
+
+// Without a fork, a slot the backend has not loaded holds zero, so a counterexample that reads one
+// at a symbolic key replays where the model keeps it zero. A property that only fails for a nonzero
+// value of such a slot still has no replayable counterexample.
+#[forgetest_init]
+fn symbolic_counterexample_prefers_zero_unloaded_storage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnloadedStorage.t.sol",
+        r#"
+contract SymbolicUnloadedStorage {
+    mapping(uint256 => uint256) values;
+    mapping(uint256 => uint256) empty;
+    uint256 total = 5;
+    mapping(uint256 => uint256) otherEmpty;
+
+    function setUp() public {
+        values[1] = 11;
+        bytes32 slot = keccak256(abi.encode(uint256(7), uint256(12345)));
+        assembly {
+            sstore(slot, 5)
+        }
+    }
+
+    function checkEmptyPlusTotal(uint256 key, uint256 amount) public view {
+        uint256 sum;
+        unchecked {
+            sum = empty[key] + total + amount;
+        }
+        assert(sum != 21);
+    }
+
+    function checkTwoUnloadedSlots(uint256 key, uint256 amount) public view {
+        unchecked {
+            assert(empty[key] + otherEmpty[key] + amount != 21);
+        }
+    }
+
+    function checkValuesAtKey(uint256 key, uint256 amount) public view {
+        uint256 sum;
+        unchecked {
+            sum = values[key % 4] + total + amount;
+        }
+        assert(sum != 21);
+    }
+
+    function checkValueIsNotSeven(uint256 key) public view {
+        assert(values[key] != 7);
+    }
+
+    // Only a nonzero unwritten value fails the first branch, but the second fails with zero.
+    function checkRealFailureBesideUnwritten(uint256 key, uint256 amount) public view {
+        if (amount != 9) {
+            assert(empty[key] == 0);
+        } else {
+            assert(empty[key] + amount != 9);
+        }
+    }
+
+    // The fallback symbol stands for a slot `setUp` wrote, which replay reads at key 7.
+    function checkAliasedHashSlot(uint256 key) public view {
+        bytes32 slot = keccak256(abi.encode(key, uint256(12345)));
+        uint256 value;
+        assembly {
+            value := sload(slot)
+        }
+        assert(key != 7 || value != 5);
+    }
+
+    // The other branch fails without unwritten storage, but its replay runs out of gas expanding
+    // memory, so replay falls back to the aliased slot.
+    /// forge-config: default.symbolic.exploration_order = "dfs"
+    function checkAliasedBesideMemoryExpansion(uint256 key, bool flag) public view {
+        if (flag) {
+            bytes32 slot = keccak256(abi.encode(key, uint256(12345)));
+            uint256 value;
+            assembly {
+                value := sload(slot)
+            }
+            assert(key != 7 || value != 5);
+        } else {
+            uint256[] memory words = new uint256[](100000);
+            assert(words.length == 0);
+        }
+    }
+
+    // The zero-storage model costs no queries beyond the counterexample's own.
+    /// forge-config: default.symbolic.max_solver_queries = 3
+    function checkEmptyAboveSeven(uint256 key) public view {
+        assert(empty[key] > 7);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicUnloadedStorage",
+        "--gas-limit",
+        "2000000",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 8 tests for test/SymbolicUnloadedStorage.t.sol:SymbolicUnloadedStorage
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAliasedBesideMemoryExpansion(uint256,bool) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkAliasedHashSlot(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyAboveSeven(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEmptyPlusTotal(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRealFailureBesideUnwritten(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkTwoUnloadedSlots(uint256,uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkValueIsNotSeven(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkValuesAtKey(uint256,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// The zero preference for unloaded storage only applies to counterexamples, so it does not spend
+// the query budget that corpus seeding needs.
+#[forgetest_init]
+fn symbolic_zero_storage_preference_keeps_seed_budget(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSeedBudget.t.sol",
+        r#"
+contract SymbolicSeedBudget {
+    mapping(uint256 => uint256) values;
+    uint256 result;
+
+    /// forge-config: default.symbolic.max_solver_queries = 3
+    function testSeed(uint256 key) public {
+        if (values[key] == 7) return;
+        result = key;
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 7
+    function testSeedSum(uint256 key, uint256 amount) public {
+        uint256 sum;
+        unchecked {
+            sum = values[key] + amount;
+        }
+        if (sum == 7) return;
+        if (sum == 9) return;
+        if (sum == 11) return;
+        result = key;
+    }
+
+    function checkZeroValue(uint256 key) public view {
+        assert(values[key] != 0);
+    }
+}
+"#,
+    );
+
+    cmd.args([
+        "test",
+        "--match-test",
+        "testSeed",
+        "--symbolic-seed-corpus",
+        "--fuzz-corpus-dir",
+        "fuzz_corpus",
+    ])
+    .assert_success();
+
+    // The inputs of the symbolic paths that do not return early, `testSeed(0)` and
+    // `testSeedSum(0, 0)`, end their calldata with zero words.
+    for (test, args) in [("testSeed", 1), ("testSeedSum", 2)] {
+        let seed = format!("{}\"", "0".repeat(64 * args));
+        let corpus_dir =
+            prj.root().join(format!("fuzz_corpus/SymbolicSeedBudget/{test}/worker0/corpus"));
+        let seeded = std::fs::read_dir(&corpus_dir)
+            .unwrap()
+            .any(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap().contains(&seed));
+        assert!(seeded, "no symbolic seed in {}", corpus_dir.display());
+    }
+
+    // The plain model already keeps the slot zero, so no preference query adds to the two
+    // satisfiability queries and the model query.
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--json", "--match-test", "checkZeroValue"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkZeroValue(uint256)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample");
+    assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 3);
+}
+
+// A short `bytes` keeps its length beside its data, so reading it back from storage must fold the
+// length out of a slot whose other bytes are symbolic.
+#[forgetest_init]
+fn symbolic_short_bytes_storage_round_trip(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicShortBytesStorage.t.sol",
+        r#"
+contract Token {
+    string public uri;
+
+    function setURI(string memory value) external {
+        uri = value;
+    }
+}
+
+contract SymbolicShortBytesStorage {
+    Token token = new Token();
+
+    function checkUriRoundTrip(string memory value) public {
+        token.setURI(value);
+        bytes memory stored = bytes(token.uri());
+        assert(stored.length == bytes(value).length);
+        assert(stored[1] == bytes(value)[1]);
+    }
+
+    function checkUriWitness(string memory value) public {
+        token.setURI(value);
+        assert(bytes(token.uri())[1] != 0x42);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkUri"]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicShortBytesStorage.t.sol:SymbolicShortBytesStorage
+[PASS] checkUriRoundTrip(string) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUriWitness(string) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Under zero-init, a symbolic key may still name an entry `setUp` wrote at a key the run did not
+// recognize, so a property that entry breaks is not proven, while a counterexample that replays is
+// still preferred and a property it keeps still passes.
+#[forgetest_init]
+fn symbolic_zero_init_keeps_setup_mapping_entries(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicZeroInitSetupEntries.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ZeroInitToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+    uint256 public totalSupply;
+
+    constructor() {
+        allowance[address(0xA11CE)][address(0xB0B)] = 1;
+    }
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+        totalSupply += amount;
+    }
+
+    function approveFixed() external {
+        allowance[address(this)][msg.sender] = 5;
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicZeroInitSetupEntries is Test {
+    ZeroInitToken token;
+
+    function setUp() public {
+        token = new ZeroInitToken();
+        token.mint(makeAddr("alice"), 100);
+    }
+
+    function checkSetupBalance(address account) public view {
+        assert(token.balanceOf(account) == 0);
+    }
+
+    function checkConstructorAllowance(address owner, address spender) public view {
+        assert(token.allowance(owner, spender) == 0);
+    }
+
+    function checkBalanceWithinSupply(address account) public view {
+        assert(token.balanceOf(account) <= token.totalSupply());
+    }
+
+    function checkRunAllowance(address owner, address spender) public {
+        token.approveFixed();
+        assert(token.allowance(owner, spender) == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicZeroInitSetupEntries",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicZeroInitSetupEntries.t.sol:SymbolicZeroInitSetupEntries
+[PASS] checkBalanceWithinSupply(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkConstructorAllowance(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRunAllowance(address,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkSetupBalance(address) ([METRICS])
+Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Under zero-init, arbitrary storage reads of a `setUp` mapping entry prefer a hashed key that
+// does not alias it, while a raw key may still name its slot.
+#[forgetest_init]
+fn symbolic_zero_init_arbitrary_storage_prefers_replayable_keys(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicZeroInitArbitraryEntries.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ArbitraryBalances {
+    mapping(address => uint256) public balances;
+
+    function setBalance(address who, uint256 amount) external {
+        balances[who] = amount;
+    }
+
+    function rawLoad(uint256 slot) external view returns (uint256 value) {
+        assembly {
+            value := sload(slot)
+        }
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicZeroInitArbitraryEntries is Test {
+    // The slot of `balances[makeAddr("alice")]`.
+    uint256 constant ALICE_SLOT =
+        0xd3751b735d9edcdf3462f9493be94138f68ee6a5bfd2c14f7e1a7b0b58f11cca;
+
+    ArbitraryBalances source;
+    ArbitraryBalances copy;
+
+    function setUp() public {
+        source = new ArbitraryBalances();
+        copy = new ArbitraryBalances();
+        vm.setArbitraryStorage(address(source));
+        source.setBalance(makeAddr("alice"), 100);
+        vm.copyStorage(address(source), address(copy));
+    }
+
+    function checkMappingEntry(address account) public view {
+        uint256 balance = source.balances(account);
+        assert(balance % 50 != 0 || balance == 0 || balance > 100);
+    }
+
+    function checkRawSlot(uint256 slot) public view {
+        vm.assume(slot >= ALICE_SLOT && slot <= ALICE_SLOT + 1);
+        uint256 balance = copy.rawLoad(slot);
+        assert(balance % 50 != 0 || balance == 0 || balance > 100);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicZeroInitArbitraryEntries",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicZeroInitArbitraryEntries.t.sol:SymbolicZeroInitArbitraryEntries
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMappingEntry(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRawSlot(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

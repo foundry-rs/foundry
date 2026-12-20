@@ -1,9 +1,13 @@
 use crate::{init_tracing, rpc::rpc_endpoints};
 use eyre::{Result, WrapErr};
 use foundry_compilers::{
-    ArtifactOutput, ConfigurableArtifacts, PathStyle, ProjectPathsConfig, artifacts::Contract,
-    cache::CompilerCache, compilers::multi::MultiCompiler, project_util::TempProject,
-    solc::SolcSettings,
+    ArtifactOutput, ConfigurableArtifacts, PathStyle, Project, ProjectPathsConfig,
+    artifacts::Contract,
+    cache::CompilerCache,
+    compilers::multi::MultiCompiler,
+    project_util::TempProject,
+    solc::{SolcCompiler, SolcSettings},
+    utils::tempdir,
 };
 use foundry_config::Config;
 use parking_lot::Mutex;
@@ -178,8 +182,13 @@ impl TestProject {
     /// to a logical grouping of tests.
     pub fn new(name: &str, style: PathStyle) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-        let project = pretty_err(name, TempProject::with_style(&format!("{name}-{id}"), style));
-        Self::with_project(project)
+        let root = pretty_err(name, tempdir(&format!("{name}-{id}")));
+        let paths = pretty_err(name, style.paths(root.path()));
+        // Forge discovers Vyper from the fixture's sources when the test runs. Probing it here
+        // would launch Python for each empty CLI project under nextest.
+        let compiler = MultiCompiler::new(Some(SolcCompiler::AutoDetect), None).unwrap();
+        let project = pretty_err(name, Project::builder().paths(paths).build(compiler));
+        Self::with_project(pretty_err(name, TempProject::create_new(root, project)))
     }
 
     pub fn with_project(project: TempProject) -> Self {

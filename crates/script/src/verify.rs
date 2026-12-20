@@ -726,6 +726,7 @@ mod tests {
                     object: BytecodeObject::Bytecode(bytecode),
                     source_map: None,
                     link_references: Default::default(),
+                    coverage_aliases: Vec::new(),
                 }),
                 deployed_bytecode: None,
             },
@@ -944,6 +945,7 @@ mod tests {
                 project_root: dir.path().into(),
                 output: config.project().unwrap().compile().unwrap(),
                 target,
+                collect_sources: false,
             },
         )
         .unwrap();

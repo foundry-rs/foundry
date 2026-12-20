@@ -27,13 +27,23 @@ use alloy_rpc_types::{
         GethDebugBuiltInTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions,
     },
 };
-use alloy_rpc_types_eth::{Bundle, EthCallResponse};
+use alloy_rpc_types_eth::{Bundle, EthCallResponse, StateContext, TransactionIndex};
 use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse};
 use alloy_serde::WithOtherFields;
 use alloy_sol_types::SolCall;
-use anvil::{CHAIN_ID, EthereumHardfork, NodeConfig, eth::api::CLIENT_VERSION, spawn};
+use alloy_trie::root::storage_root_unhashed;
+use anvil::{
+    CHAIN_ID, EthereumHardfork, NodeConfig, PrecompileFactory,
+    eth::api::CLIENT_VERSION,
+    evm::{DynPrecompile, GasTracker, PrecompileId, PrecompileInput, PrecompileOutput},
+    spawn,
+};
 use futures::join;
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
+use tokio::sync::Notify;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_get_block_number() {
@@ -365,6 +375,63 @@ async fn can_get_pending_block() {
     assert_eq!(receipts[0].block_hash(), Some(block.header.hash));
 }
 
+// Accounts that the pending block does not touch keep their head state.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_pending_account() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let mut accounts = handle.dev_accounts();
+    let (sender, untouched) = (accounts.next().unwrap(), accounts.next().unwrap());
+
+    let recipient = Address::random();
+    let tx = TransactionRequest::default().from(sender).to(recipient).value(U256::from(100));
+    let _ = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+    let account = provider.get_account(untouched).await.unwrap();
+    assert_eq!(provider.get_account(untouched).pending().await.unwrap(), account);
+    assert_eq!(provider.get_account(recipient).pending().await.unwrap().balance, U256::from(100));
+}
+
+// While forking, accounts created locally are served at the pending block, and others need the
+// unavailable upstream state.
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_pending_created_account_on_fork() {
+    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
+    let (api, handle) =
+        spawn(NodeConfig::test().with_eth_rpc_url(Some(origin.http_endpoint()))).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+    let deploy = |code: Bytes| {
+        WithOtherFields::new(TransactionRequest::default().from(sender).with_deploy_code(code))
+    };
+
+    // The constructor runs `SSTORE(0, 7)` and deploys `SSTORE(0, CALLDATALOAD(0))`.
+    let mined = provider
+        .send_transaction(deploy(bytes!("60076000556008601160003960086000f36000356000550000")))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap()
+        .contract_address
+        .unwrap();
+
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let tx =
+        TransactionRequest::default().from(sender).to(mined).with_input(B256::with_last_byte(9));
+    let _ = provider.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+    // The constructor runs `SSTORE(0, 7)`.
+    let nonce = provider.get_transaction_count(sender).pending().await.unwrap();
+    let _ = provider.send_transaction(deploy(bytes!("6007600055"))).await.unwrap();
+
+    for (address, value) in [(mined, 9), (sender.create(nonce), 7)] {
+        let account = provider.get_account(address).pending().await.unwrap();
+        assert_eq!(account.storage_root, storage_root_unhashed([(B256::ZERO, U256::from(value))]));
+    }
+    assert!(provider.get_account(sender).pending().await.is_err());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rejects_estimate_gas_with_undersized_max_fee_per_gas() {
     let (api, handle) = spawn(NodeConfig::test()).await;
@@ -664,6 +731,11 @@ async fn can_call_with_precompile_overrides() {
     let error = provider.estimate_gas(request).overrides(reverts).await.unwrap_err();
     assert!(error.to_string().contains("execution reverted"), "{error}");
 
+    // Two precompiles can move to the same destination, which serves the higher source.
+    let mut both = account_override(ecrecover, None, Some(destination));
+    both.extend(account_override(identity, None, Some(destination)));
+    assert_eq!(provider.call(call(destination)).overrides(both).await.unwrap(), bytes!("1234"));
+
     // Only a precompile can move, and not to an address with its own override.
     let mut overridden = account_override(destination, Some(bytes!("00")), None);
     overridden.extend(account_override(identity, None, Some(destination)));
@@ -729,6 +801,72 @@ async fn can_call_many() {
     let output = response[0][1].clone().ensure_ok().unwrap();
     let value = SimpleStorage::getValueCall::abi_decode_returns(&output).unwrap();
     assert_eq!(value, "updated");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn call_many_at_transaction_index() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let wallet = handle.dev_wallets().next().unwrap();
+    let provider = http_provider_with_signer(&handle.http_endpoint(), wallet.into());
+
+    let storage = SimpleStorage::deploy(&provider, "initial".to_string()).await.unwrap();
+
+    api.anvil_set_auto_mine(false).await.unwrap();
+    let first = storage.setValue("first".to_string()).send().await.unwrap();
+    let second = storage.setValue("second".to_string()).send().await.unwrap();
+    api.mine_one().await.unwrap();
+    let block = first.get_receipt().await.unwrap().block_number.unwrap();
+    assert_eq!(second.get_receipt().await.unwrap().block_number, Some(block));
+
+    let get_value = WithOtherFields::new(
+        TransactionRequest::default()
+            .with_to(*storage.address())
+            .with_input(storage.getValue().calldata().clone()),
+    );
+    // An index past the last transaction is the state of the whole block.
+    for (index, expected) in ["initial", "first", "second", "second"].into_iter().enumerate() {
+        let response: Vec<Vec<EthCallResponse>> = provider
+            .client()
+            .request(
+                "eth_callMany",
+                (
+                    vec![Bundle { transactions: vec![get_value.clone()], block_override: None }],
+                    StateContext {
+                        block_number: Some(block.into()),
+                        transaction_index: Some(TransactionIndex::Index(index)),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let output = response[0][0].clone().ensure_ok().unwrap();
+        assert_eq!(SimpleStorage::getValueCall::abi_decode_returns(&output).unwrap(), expected);
+    }
+
+    // Calls at a transaction index keep the chain ID the block executed with, also at an index
+    // that covers the whole block.
+    api.anvil_set_chain_id(999).await.unwrap();
+    // CHAINID PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
+    let chain_id =
+        WithOtherFields::new(TransactionRequest::default().with_input(bytes!("0x465f5260205ff3")));
+    for index in [1, 2] {
+        let response: Vec<Vec<EthCallResponse>> = provider
+            .client()
+            .request(
+                "eth_callMany",
+                (
+                    vec![Bundle { transactions: vec![chain_id.clone()], block_override: None }],
+                    StateContext {
+                        block_number: Some(block.into()),
+                        transaction_index: Some(TransactionIndex::Index(index)),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let output = response[0][0].clone().ensure_ok().unwrap();
+        assert_eq!(U256::from_be_slice(&output), U256::from(CHAIN_ID));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1402,4 +1540,62 @@ async fn can_get_execution_witness() {
         .await
         .unwrap();
     assert_eq!(historical, witness);
+}
+
+const GATE_PRECOMPILE: Address = Address::repeat_byte(0x42);
+
+/// Precompile that signals when an EVM enters it and blocks until the test releases it.
+#[derive(Debug)]
+struct GatePrecompile {
+    entered: Arc<Notify>,
+    release: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl PrecompileFactory for GatePrecompile {
+    fn precompiles(&self) -> Vec<(Address, PrecompileId, DynPrecompile)> {
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        let precompile = Arc::new(move |_input: PrecompileInput<'_>, _gas: &mut GasTracker| {
+            entered.notify_one();
+            let _ = release.lock().unwrap().recv();
+            Ok(PrecompileOutput::new(Bytes::new()))
+        });
+        vec![(GATE_PRECOMPILE, PrecompileId::custom("gate"), precompile)]
+    }
+}
+
+// A long `eth_call` must not hold up requests on other connections while it runs.
+#[test]
+fn long_call_does_not_block_other_requests() {
+    let entered = Arc::new(Notify::new());
+    let (release, release_rx) = mpsc::channel::<()>();
+    let gate =
+        GatePrecompile { entered: Arc::clone(&entered), release: Arc::new(Mutex::new(release_rx)) };
+    // With a single worker, a call that runs on it stalls the node's I/O until it returns.
+    let node_rt =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let (_api, handle) = node_rt.block_on(spawn(NodeConfig::test().with_precompile_factory(gate)));
+
+    let (chain_id, call) = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let provider = handle.http_provider();
+        let call = TransactionRequest::default().with_to(GATE_PRECOMPILE);
+        let call =
+            tokio::spawn(async move { provider.call(call.into()).block(BlockId::latest()).await });
+
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("eth_call did not reach the EVM");
+        let chain_id =
+            tokio::time::timeout(Duration::from_secs(2), handle.http_provider().get_chain_id())
+                .await;
+        // Dropping the sender releases this and any later entry, also when the test panics.
+        drop(release);
+        (chain_id, tokio::time::timeout(Duration::from_secs(10), call).await)
+    });
+
+    chain_id.expect("eth_chainId waited for the eth_call").unwrap();
+    assert_eq!(
+        call.expect("eth_call did not return after release").unwrap().unwrap(),
+        Bytes::new()
+    );
 }

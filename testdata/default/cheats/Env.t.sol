@@ -1033,4 +1033,26 @@ contract EnvTest is Test {
         vm._expectCheatcodeRevert();
         vm.envOr(key, ",", defaultValues);
     }
+
+    function testEnvArrLeadingEmptyElement() public {
+        string memory key = "_foundryCheatcodeEnvArrLeadingEmptyTest";
+        vm.setEnv(key, " ,a,b");
+        string[] memory output = vm.envString(key, ",");
+        assertEq(output.length, 3);
+        assertEq(output[0], "");
+        assertEq(output[1], "a");
+        assertEq(output[2], "b");
+
+        // Only an empty (or whitespace-only) variable is an empty array.
+        vm.setEnv(key, " ");
+        assertEq(vm.envString(key, ",").length, 0);
+    }
+
+    function testEnvOrArrLeadingEmptyElementReverts() public {
+        string memory key = "_foundryCheatcodeEnvOrArrLeadingEmptyTest";
+        vm.setEnv(key, ",1,2");
+        uint256[] memory defaultValues = new uint256[](1);
+        vm._expectCheatcodeRevert("failed parsing $_foundryCheatcodeEnvOrArrLeadingEmptyTest[0] as type `uint256`");
+        vm.envOr(key, ",", defaultValues);
+    }
 }

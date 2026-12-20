@@ -1,5 +1,6 @@
 use self::ContractArtifactField as Caf;
 use alloy_json_abi::{Event, EventParam, InternalType, JsonAbi, Param};
+use alloy_primitives::map::IndexMap;
 use clap::Parser;
 use comfy_table::{
     Cell, Table,
@@ -11,7 +12,7 @@ use foundry_cli::{
     utils::LoadConfig,
 };
 use foundry_common::{
-    compile::{PathOrContractInfo, ProjectCompiler},
+    compile::{PathOrContractInfo, ProjectCompiler, dynamic_test_linking_keeps_native},
     find_matching_contract_artifact, find_target_path, namespaced_storage, shell,
 };
 use foundry_compilers::{
@@ -25,7 +26,9 @@ use foundry_compilers::{
         },
     },
     solc::{SolcCompiler, SolcLanguage},
+    svm_untagged,
 };
+use itertools::Itertools;
 use path_slash::PathExt;
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -105,6 +108,10 @@ impl InspectArgs {
             .external_compilers(&config)
             .external_artifacts(false)
             .target_files([target_path.clone()])
+            .dynamic_test_linking(
+                config.dynamic_test_linking
+                    && dynamic_test_linking_keeps_native(&project, &target_path),
+            )
             .quiet(true);
         if project.no_artifacts
             && project.cached
@@ -124,6 +131,15 @@ impl InspectArgs {
             compiler = compiler.cache_abi();
         }
         let mut output = compiler.compile(&project)?;
+
+        // The build normalizes settings with the version its job resolved to, which an artifact
+        // built by Solar doesn't record.
+        let job_version = output
+            .artifact_ids()
+            .find(|(id, _)| {
+                id.source == target_path && contract.name().is_none_or(|n| id.name == n)
+            })
+            .map(|(id, _)| svm_untagged(&id.version).unwrap_or(id.version));
 
         // Find the artifact
         let artifact = find_matching_contract_artifact(&mut output, &target_path, contract.name())?;
@@ -210,9 +226,10 @@ impl InspectArgs {
                 print_errors_events(&out, false, wrap)?;
             }
             ContractArtifactField::StandardJson => {
-                let version = match &project.compiler.solc {
-                    Some(SolcCompiler::Specific(solc)) => Some(solc.version.clone()),
-                    _ => artifact
+                let version = match (job_version, &project.compiler.solc) {
+                    (Some(version), _) => Some(version),
+                    (None, Some(SolcCompiler::Specific(solc))) => Some(solc.version.clone()),
+                    (None, _) => artifact
                         .metadata
                         .as_ref()
                         .map(|metadata| metadata.compiler.version.parse())
@@ -260,22 +277,48 @@ impl InspectArgs {
 }
 
 fn parse_errors(abi: &JsonAbi) -> Map<String, Value> {
-    let mut out = serde_json::Map::new();
-    for er in abi.errors.values().flatten() {
-        let types = get_ty_sig(&er.inputs);
-        let sig = format!("{:x}", er.selector());
-        let sig_trimmed = &sig[0..8];
-        out.insert(format!("{}({})", er.name, types), sig_trimmed.to_string().into());
-    }
-    out
+    collect_signatures(abi.errors().map(|error| {
+        let display = format!("{}({})", error.name, get_ty_sig(&error.inputs));
+        (display, error.signature(), Some(format!("{:x}", error.selector())))
+    }))
 }
 
 fn parse_events(abi: &JsonAbi) -> Map<String, Value> {
-    let mut out = serde_json::Map::new();
-    for ev in abi.events.values().flatten() {
-        let types = parse_event_params(&ev.inputs);
-        let topic = event_topic(ev).map_or(Value::Null, Into::into);
-        out.insert(format!("{}({})", ev.name, types), topic);
+    collect_signatures(abi.events().map(|event| {
+        let display = format!("{}({})", event.name, parse_event_params(&event.inputs));
+        (display, event.signature(), event_topic(event))
+    }))
+}
+
+/// Uses canonical ABI signatures when a display name refers to distinct signatures.
+fn collect_signatures(
+    items: impl Iterator<Item = (String, String, Option<String>)>,
+) -> Map<String, Value> {
+    let mut groups = IndexMap::<_, Vec<_>>::default();
+    for (display, signature, selector) in items {
+        groups.entry(display).or_default().push((signature, selector));
+    }
+
+    let mut out = Map::new();
+    let mut anonymous = Vec::new();
+    for (display, signatures) in groups {
+        let use_display = signatures.iter().map(|(signature, _)| signature).all_equal();
+        for (signature, selector) in signatures {
+            let label = if use_display { display.clone() } else { signature };
+            if let Some(selector) = selector {
+                out.insert(label, Value::String(selector));
+            } else {
+                anonymous.push(label.clone());
+                out.entry(label).or_insert(Value::Null);
+            }
+        }
+    }
+
+    // An ordinary event can claim the same label, even from a different display group.
+    for label in anonymous {
+        if !out[&label].is_null() {
+            out.insert(format!("{label} anonymous"), Value::Null);
+        }
     }
     out
 }

@@ -1,8 +1,9 @@
 use alloy_primitives::Address;
-use alloy_signer_local::PrivateKeySigner;
 use clap::Parser;
-use eyre::Result;
+use eyre::{Result, eyre};
 use foundry_common::tempo::{EnsureAccessKeyConfig, decode_key_authorization, ensure_access_key};
+use foundry_wallets::{error::PrivateKeyError, utils::create_local_signer};
+use std::{convert::Infallible, fmt, str::FromStr};
 use tempo_alloy::accounts::TempoAccountsStore;
 use tempo_primitives::transaction::SignedKeyAuthorization;
 
@@ -23,10 +24,7 @@ impl TempoArgs {
 
 /// Tempo wallet and zone integration commands.
 #[derive(Debug, Parser)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "parsed once; retaining PrivateKeySigner keeps access-key input typed and redacted"
-)]
+#[allow(clippy::large_enum_variant, reason = "parsed once per process")]
 pub enum TempoSubcommand {
     /// Deposit into and withdraw from Tempo zones.
     Zone(zone::ZoneArgs),
@@ -60,7 +58,7 @@ pub enum TempoSubcommand {
 
         /// Access-key private key to persist.
         #[arg(long, env = "TEMPO_ACCESS_KEY", hide_env_values = true)]
-        access_key: PrivateKeySigner,
+        access_key: AccessKeyInput,
 
         /// Signed key authorization encoded as RLP hex.
         #[arg(long)]
@@ -85,6 +83,15 @@ impl TempoSubcommand {
                 Ok(())
             }
             Self::ImportAccessKey { account, access_key, authorization } => {
+                // The helper names an unprefixed input that matches an env var; don't echo it.
+                let access_key = create_local_signer(&access_key.0).map_err(|err| {
+                    match err.downcast_ref::<PrivateKeyError>() {
+                        Some(PrivateKeyError::ExistsAsEnvVar(_)) => {
+                            eyre!("Failed to decode private key")
+                        }
+                        _ => err,
+                    }
+                })?;
                 let authorization =
                     decode_key_authorization::<SignedKeyAuthorization>(&authorization)?;
                 let chain_id = authorization.chain_id;
@@ -101,5 +108,23 @@ impl TempoSubcommand {
                 Ok(())
             }
         }
+    }
+}
+
+/// Raw access-key input, parsed in `run` so neither clap errors nor `Debug` output show it.
+#[derive(Clone)]
+pub struct AccessKeyInput(String);
+
+impl FromStr for AccessKeyInput {
+    type Err = Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(s.to_string()))
+    }
+}
+
+impl fmt::Debug for AccessKeyInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccessKeyInput(<redacted>)")
     }
 }

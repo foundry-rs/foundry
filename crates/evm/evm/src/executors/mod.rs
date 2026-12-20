@@ -43,7 +43,7 @@ use foundry_evm_core::{
     },
 };
 use foundry_evm_coverage::HitMaps;
-use foundry_evm_fuzz::ObservedCall;
+use foundry_evm_fuzz::{ObservedCall, OutgoingCall};
 use foundry_evm_networks::NetworkConfigs;
 use foundry_evm_traces::{SparsedTraceArena, TraceRequirements};
 use sancov::SancovGuard;
@@ -1116,10 +1116,15 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
             .unwrap_or_default()
     }
 
-    /// Enables returning retained storage observations from committing setup calls.
-    /// Disable this before running tests so campaigns do not copy setup-only metadata.
-    pub const fn set_collect_setup_storage(&mut self, enabled: bool) {
+    /// Enables returning retained storage observations from committing setup calls, and, with
+    /// `record_create2_deployments`, recording the CREATE2 deployments that symbolic execution
+    /// compares its CREATE2 addresses with. Disable this before running tests so campaigns do not
+    /// copy setup-only metadata.
+    pub fn set_collect_setup_storage(&mut self, enabled: bool, record_create2_deployments: bool) {
         self.collect_setup_storage = enabled;
+        if let Some(cheats) = self.inspector_mut().cheatcodes.as_deref_mut() {
+            cheats.core.record_create2_deployments = enabled && record_create2_deployments;
+        }
     }
 }
 
@@ -1431,6 +1436,8 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub evm_cmp_values: Option<Vec<CmpOperands>>,
     /// Observed sub-calls collected during the call.
     pub observed_calls: Vec<ObservedCall>,
+    /// Calls the callee made to other contracts, when the fuzzer recorded them.
+    pub outgoing_calls: Vec<OutgoingCall>,
     /// Sancov edge coverage from instrumented native Rust crates (e.g. precompiles).
     /// Tracked separately from EVM edge coverage to avoid ID-space collisions.
     pub sancov_coverage: Option<Vec<u8>>,
@@ -1513,6 +1520,7 @@ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
             edge_coverage: None,
             evm_cmp_values: None,
             observed_calls: Vec::new(),
+            outgoing_calls: Vec::new(),
             sancov_coverage: None,
             sancov_cmp_values: None,
             transactions: None,
@@ -1836,11 +1844,11 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
     let sancov_trace_cmp = inspector.inner.sancov_trace_cmp;
     let instrumented_edges = inspector.inner.instrumented_edges;
     let instrumented_cmp_log = inspector.inner.instrumented_cmp_log;
-    let observed_calls = inspector
+    let (observed_calls, outgoing_calls) = inspector
         .inner
         .fuzzer
         .as_mut()
-        .map(|fuzzer| fuzzer.take_observed_calls())
+        .map(|fuzzer| (fuzzer.take_observed_calls(), fuzzer.take_outgoing_calls()))
         .unwrap_or_default();
 
     let InspectorData {
@@ -1904,6 +1912,7 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         edge_coverage,
         evm_cmp_values,
         observed_calls,
+        outgoing_calls,
         sancov_coverage: None,
         sancov_cmp_values: None,
         transactions,
@@ -2226,9 +2235,9 @@ mod tests {
     #[test]
     fn collision_free_edge_merge_uses_stable_indices() {
         let first =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
         let second =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
         let mut history = Vec::new();
         let mut edge_indices = EdgeIndexMap::default();
 
@@ -2254,9 +2263,9 @@ mod tests {
     #[test]
     fn collision_free_edge_merge_handles_sparse_observation_indices() {
         let first =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(10) };
         let second =
-            EdgeKey { address: Address::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
+            EdgeKey { code_hash: B256::ZERO, depth: None, pc: 0, jump_dest: U256::from(20) };
         let mut edge_indices = EdgeIndexMap::default();
         edge_indices.edge_index(first);
         edge_indices.edge_index(second);
@@ -2862,10 +2871,10 @@ mod tests {
         assert!(!result.reverted);
     }
 
-    #[test]
-    fn campaign_deadline_interrupts_active_evm_execution() {
-        const GAS_LIMIT: u64 = 1 << 24;
-        let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(GAS_LIMIT));
+    const DEADLINE_GAS_LIMIT: u64 = 1 << 24;
+
+    fn assert_campaign_deadline(code: &'static [u8]) -> RawCallResult {
+        let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(DEADLINE_GAS_LIMIT));
         let cancellation = EvmExecutionCancellation::campaign(
             EarlyExit::new(false),
             Arc::new(AtomicBool::new(false)),
@@ -2874,42 +2883,28 @@ mod tests {
         executor.inspector_mut().set_execution_cancellation(cancellation);
 
         let target = Address::repeat_byte(0x11);
-        executor
-            .set_code(target, Bytecode::new_raw(Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56])))
-            .unwrap();
+        executor.set_code(target, Bytecode::new_raw(Bytes::from_static(code))).unwrap();
 
         let result = executor.transact_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
         assert!(result.execution_cancelled);
         assert!(!result.reverted);
         assert_eq!(result.exit_reason, Some(InstrStop::Stop));
-        assert!(result.gas_used < GAS_LIMIT, "execution ran out of gas instead of timing out");
+        result
+    }
+
+    #[test]
+    fn campaign_deadline_interrupts_active_evm_execution() {
+        let result = assert_campaign_deadline(&[0x5b, 0x60, 0x00, 0x56]);
+        assert!(
+            result.gas_used < DEADLINE_GAS_LIMIT,
+            "execution ran out of gas instead of timing out"
+        );
     }
 
     #[test]
     fn campaign_deadline_is_polled_at_calls() {
-        let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(1 << 24));
-        let cancellation = EvmExecutionCancellation::campaign(
-            EarlyExit::new(false),
-            Arc::new(AtomicBool::new(false)),
-            Some(Instant::now()),
-        );
-        executor.inspector_mut().set_execution_cancellation(cancellation);
-
-        let target = Address::repeat_byte(0x11);
         // PUSH0 x5; ADDRESS; GAS; CALL; STOP calls itself without a jump until the call stops.
-        executor
-            .set_code(
-                target,
-                Bytecode::new_raw(Bytes::from_static(&[
-                    0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00,
-                ])),
-            )
-            .unwrap();
-
-        let result = executor.transact_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
-        assert!(result.execution_cancelled);
-        assert!(!result.reverted);
-        assert_eq!(result.exit_reason, Some(InstrStop::Stop));
+        assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
     }
 
     #[test]

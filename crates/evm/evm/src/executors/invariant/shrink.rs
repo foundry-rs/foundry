@@ -441,6 +441,21 @@ where
     A: FnMut(),
 {
     let mut shrinker = SequenceShrink::new(calls_len);
+    let mut try_removing = |run: &mut ShrinkRun, shrinker: &mut SequenceShrink, block: &[usize]| {
+        for &idx in block {
+            shrinker.remove(idx);
+        }
+        let decision = run.try_candidate_decision(|| predicate(shrinker, block[0]));
+        if decision.is_some() {
+            on_attempt();
+        }
+        if decision != Some(true) {
+            for &idx in block {
+                shrinker.restore(idx);
+            }
+        }
+        decision == Some(true)
+    };
 
     let mut chunk = if drop_blocks { calls_len / 2 } else { 0 };
     while chunk >= 2 && run.can_try() && !should_stop() {
@@ -450,20 +465,7 @@ where
             if !run.can_try() || should_stop() {
                 break;
             }
-            for &call_idx in block {
-                shrinker.remove(call_idx);
-            }
-            let decision = run.try_candidate_decision(|| predicate(&shrinker, block[0]));
-            if decision.is_some() {
-                on_attempt();
-            }
-            if decision == Some(true) {
-                accepted_block = true;
-            } else {
-                for &call_idx in block {
-                    shrinker.restore(call_idx);
-                }
-            }
+            accepted_block |= try_removing(run, &mut shrinker, block);
         }
         // The first levels cost a few attempts. Once a level has eight or more blocks and none
         // can go, the needed calls are dense and single removals are the cheaper path.
@@ -477,38 +479,14 @@ where
     // Kept calls tried without an accepted removal since the last change.
     let mut unchanged_candidates = 0usize;
 
-    while run.can_try() {
-        if should_stop() {
-            break;
-        }
-        let included_count = shrinker.included_count();
-        if included_count == 0 || unchanged_candidates >= included_count {
-            break;
-        }
-
-        // Already-removed indices have nothing to drop.
-        if !shrinker.contains(call_idx) {
-            call_idx = shrinker.next_index(call_idx);
-            continue;
-        }
-
-        shrinker.remove(call_idx);
-
-        match run.try_candidate_decision(|| predicate(&shrinker, call_idx)) {
-            Some(true) => {
-                on_attempt();
+    while run.can_try() && !should_stop() && unchanged_candidates < shrinker.included_count() {
+        if shrinker.contains(call_idx) {
+            if try_removing(run, &mut shrinker, &[call_idx]) {
                 unchanged_candidates = 0;
                 if shrinker.included_count() == 1 {
                     break;
                 }
-            }
-            Some(false) => {
-                on_attempt();
-                shrinker.restore(call_idx);
-                unchanged_candidates += 1;
-            }
-            None => {
-                shrinker.restore(call_idx);
+            } else {
                 unchanged_candidates += 1;
             }
         }
@@ -639,13 +617,9 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
         |shrinker, first_removed| {
             sequence.clear();
             sequence.extend(shrinker.current());
-            let result = match replay.check(&sequence, first_removed) {
-                Ok(result) => result,
-                Err(err) => {
-                    last_result_matches_shrinker = false;
-                    return Err(err);
-                }
-            };
+            let result = replay.check(&sequence, first_removed).inspect_err(|_| {
+                last_result_matches_shrinker = false;
+            })?;
             // Bug still present iff the invariant predicate did not pass. A result after the
             // deadline may come from a cancelled replay, and `run_shrink_loop` discards it.
             let bug_still_present = !result.success;
@@ -1479,6 +1453,9 @@ pub(crate) fn shrink_handler_sequence<FEN: FoundryEvmNetwork>(
         calls,
         HandlerReplayPolicy { accumulate_warp_roll, rd: None },
     );
+    let same_failure = |outcome: HandlerReplayOutcome| {
+        outcome.anchor_asserted && outcome.anchor_fingerprint == expected_fingerprint
+    };
     let shrinker = run_shrink_loop(
         config,
         calls,
@@ -1490,8 +1467,7 @@ pub(crate) fn shrink_handler_sequence<FEN: FoundryEvmNetwork>(
         |shrinker, first_removed| {
             sequence.clear();
             sequence.extend(shrinker.current());
-            let outcome = replay.check(&sequence, first_removed)?;
-            Ok(outcome.anchor_asserted && outcome.anchor_fingerprint == expected_fingerprint)
+            replay.check(&sequence, first_removed).map(same_failure)
         },
     );
 
@@ -1510,28 +1486,15 @@ pub(crate) fn shrink_handler_sequence<FEN: FoundryEvmNetwork>(
     // verification.
     sequence.clear();
     sequence.extend(shrinker.current());
-    let verified = handler_sequence_still_triggers_bug(
+    let verified = replay_handler_failure_sequence(
         candidates.as_ref().clone(),
         calls,
         &sequence,
         accumulate_warp_roll,
-        expected_fingerprint,
+        None,
     )
-    .unwrap_or(false);
+    .is_ok_and(same_failure);
     if verified || deadline_passed(deadline) { Ok(shrunk) } else { Ok(calls.to_vec()) }
-}
-
-/// Shrink predicate: anchor asserts on the same path as the originally recorded bug.
-fn handler_sequence_still_triggers_bug<FEN: FoundryEvmNetwork>(
-    executor: Executor<FEN>,
-    calls: &[BasicTxDetails],
-    sequence: &[usize],
-    accumulate_warp_roll: bool,
-    expected_fingerprint: B256,
-) -> eyre::Result<bool> {
-    let outcome =
-        replay_handler_failure_sequence(executor, calls, sequence, accumulate_warp_roll, None)?;
-    Ok(outcome.anchor_asserted && outcome.anchor_fingerprint == expected_fingerprint)
 }
 
 /// Executes a call sequence and returns the optimization value (int256) from the invariant
@@ -1657,6 +1620,8 @@ mod tests {
                 target: Address::ZERO,
                 calldata: Bytes::new(),
                 value: None,
+                gas_price: None,
+                gas_starvation: None,
             },
         }
     }
@@ -1670,6 +1635,8 @@ mod tests {
                 target: Address::ZERO,
                 calldata: Bytes::from(vec![byte]),
                 value: None,
+                gas_price: None,
+                gas_starvation: None,
             },
         }
     }

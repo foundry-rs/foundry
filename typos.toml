@@ -13,6 +13,8 @@ extend-exclude = [
     "**/test/**",
     "**/*_test.*",
     "**/*_tests.*",
+    "crates/wallets/src/wallet_browser/app/assets/",
+    "**/CHANGELOG.md",
 ]
 
 [default.extend-words]
@@ -23,3 +25,7 @@ froms = "froms"
 strat = "strat"
 ba = "ba"
 consts = "consts"
+Arguements = "Arguements"
+Lod = "Lod"
+# Substring of `[Rr]elease` regex patterns in per-crate `cliff.toml` files.
+elease = "elease"

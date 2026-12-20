@@ -12,9 +12,8 @@ pub struct AssignmentMutator;
 
 impl Mutator for AssignmentMutator {
     fn generate_mutants(&self, context: &MutationContext<'_>) -> Result<Vec<Mutant>> {
-        let (assign_var_type, replacement_span) = match extract_rhs_info(context) {
-            Some(info) => info,
-            None => return Ok(vec![]), // is_applicable should filter this
+        let Some((assign_var_type, replacement_span)) = extract_rhs_info(context) else {
+            return Ok(vec![]); // is_applicable should filter this
         };
 
         let original = context.original_text();

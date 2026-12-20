@@ -113,6 +113,14 @@ impl DependencyInstallOpts {
     pub fn install_missing_dependencies(self, config: &mut Config) -> bool {
         let lib = config.install_lib_dir();
         if self.git(config).has_missing_dependencies(Some(lib)).unwrap_or(false) {
+            if config.offline {
+                let _ = sh_warn!(
+                    "Missing dependencies were not installed in offline mode. \
+                     Run `forge install` if needed."
+                );
+                return false;
+            }
+
             let _ = sh_status!("Missing dependencies found. Installing now...");
 
             if self.install_existing_dependencies(config).is_err() {
@@ -575,10 +583,7 @@ impl Installer<'_> {
     }
 
     fn remove_nested_git_dirs_inner(root: &Path, dir: &Path) -> Result<()> {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(_) => return Ok(()),
-        };
+        let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
         for entry in entries {
             let entry = entry?;
             let ft = entry.file_type()?;

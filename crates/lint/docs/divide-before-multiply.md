@@ -6,7 +6,8 @@
 ## What it does
 
 Warns on expressions of the form `(a / b) * c` (or equivalent shapes), where the integer division
-truncates before the result is multiplied.
+truncates before the result is multiplied. This includes `a /= b; return a * c;` when `a` is a
+function parameter.
 
 ## Why is this bad?
 
