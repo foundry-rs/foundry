@@ -56,7 +56,7 @@ use foundry_compilers::{
         Language,
         multi::{MultiCompiler, MultiCompilerLanguage, MultiCompilerParser},
     },
-    utils::source_files_iter,
+    utils::{source_files_iter, source_name},
 };
 use foundry_config::{
     Config, InlineConfig, InvariantDepthMode, InvariantWorkers, figment,
@@ -330,6 +330,13 @@ pub(super) struct TestInputs {
 }
 
 impl TestInputs {
+    /// Only source and test roots are direct inputs. Scripts enter through imports.
+    fn roots(config: &Config) -> impl Iterator<Item = PathBuf> {
+        [&config.src, &config.test]
+            .into_iter()
+            .flat_map(|root| source_files_iter(root, MultiCompilerLanguage::FILE_EXTENSIONS))
+    }
+
     pub(super) fn collect(
         config: &Config,
         filter: &ProjectPathsAwareFilter,
@@ -1598,7 +1605,15 @@ impl TestArgs {
         test_filter: &ProjectPathsAwareFilter,
     ) -> Result<(BTreeSet<PathBuf>, ProjectCompileOutput)> {
         let mut project = config.create_project(config.cache, true)?;
-        let sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
+        let mut sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
+        // Importers can be outside --match-path. Only explicit exclusions apply to them.
+        let exclude = test_filter.args().path_pattern_inverse.as_ref().filter(|_| self.list);
+        let include = |path: &PathBuf| {
+            exclude.is_none_or(|glob| !glob.is_match(source_name(path, &config.root)))
+        };
+        if exclude.is_some() {
+            sources.retain(include);
+        }
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
         // incremental ABI compilation after edits.
         let output = compile_abi_project_cached(
@@ -1607,11 +1622,7 @@ impl TestArgs {
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
-                .source_order_fallback(
-                    source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
-                        source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
-                    ),
-                )
+                .source_order_fallback(TestInputs::roots(config).filter(include))
                 .quiet(true),
         )?;
         if output.has_compiler_errors() {
@@ -1822,16 +1833,16 @@ impl TestArgs {
         };
         let (output, selected_sources, inline_config) = if self.list && filter.has_script_targets()
         {
-            let (_, output) = self.compile_test_abis(&config, &filter)?;
-            (output, BTreeSet::new(), None)
+            (self.compile_test_abis(&config, &filter)?.1, BTreeSet::new(), None)
         } else if self.list {
             let compiler = compiler().external_artifacts(false);
-            // A rerun must honor path exclusions even when no built-in file matches.
-            let compiler = if rerun
-                || (filter.args().path_pattern.is_some()
-                    && config.extra_output.is_empty()
-                    && config.extra_output_files.is_empty()
-                    && !config.build_info)
+            // Once all script targets are excluded, do not add standalone scripts back.
+            let compiler = if rerun {
+                compiler.files(TestInputs::roots(&config).filter(|path| filter.matches_path(path)))
+            } else if filter.args().path_pattern.is_some()
+                && config.extra_output.is_empty()
+                && config.extra_output_files.is_empty()
+                && !config.build_info
             {
                 compiler.files(
                     project.paths.input_files_iter().filter(|path| filter.matches_path(path)),
@@ -3059,8 +3070,8 @@ impl TestArgs {
             filter.path_pattern = self.path.clone();
         }
         let mut filter = filter.merge_with_config(config);
-        if let Some(record) = rerun_failures {
-            filter.select_rerun_failures(record, self.filter.test_pattern.as_ref());
+        if let Some(failures) = rerun_failures {
+            filter.select_rerun_failures(failures, self.filter.test_pattern.as_ref());
         }
         Ok(filter)
     }
