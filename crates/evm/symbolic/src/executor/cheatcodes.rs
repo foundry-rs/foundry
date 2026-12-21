@@ -459,9 +459,12 @@ impl SymbolicExecutor {
         used_paths: usize,
         selector: [u8; 4],
         in_offset: usize,
+        input_size: &SymExpr,
+        in_size: usize,
         out_offset: SymExpr,
         out_size: &BoundedCopySize,
     ) -> Result<Option<StepOutcome>, SymbolicError> {
+        const REASON: &str = "symbolic vm.deployCode CALL input size";
         let args_offset = in_offset + 4;
         // Forge's overloads take the artifact, then optional constructor args and value.
         let (has_args, has_value) = match selector {
@@ -484,7 +487,7 @@ impl SymbolicExecutor {
                 state,
                 args_offset,
                 1,
-                usize::MAX,
+                in_size,
                 "symbolic vm.deployCode args",
             )?
         } else {
@@ -495,6 +498,24 @@ impl SymbolicExecutor {
         } else {
             SymExpr::zero(&mut self.cx)
         };
+        // Forge's decoder rejects an input that ends before an argument, so every feasible input
+        // size must hold the artifact and the constructor args.
+        let mut required = 4 + 32 * (1 + usize::from(has_args) + usize::from(has_value));
+        for (index, len) in [(0, artifact.len()), (1, constructor_args.len())]
+            .into_iter()
+            .take(1 + usize::from(has_args))
+        {
+            let offset = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, index)?;
+            let offset = state.expect_constrained_usize(&mut self.cx, offset, REASON)?;
+            let end = offset
+                .checked_add(4 + 32)
+                .and_then(|start| start.checked_add(len))
+                .ok_or(SymbolicError::Unsupported(REASON))?;
+            required = required.max(end);
+        }
+        if required > in_size || !self.proves_expr_at_least(state, input_size, required)? {
+            return Err(SymbolicError::Unsupported(REASON));
+        }
 
         self.deploy_code_cheatcode_call(
             executor,

@@ -2568,6 +2568,16 @@ contract SymbolicDeployCodeArgs is Test {
         assert(Box(vm.deployCode(BOX, abi.encode(x))).x() != 42);
     }
 
+    // Forge rejects an input that ends inside the constructor args.
+    function checkTruncatedArgs(uint256 x) public {
+        bytes memory data = abi.encodeWithSignature("deployCode(string,bytes)", BOX, abi.encode(x));
+        assembly {
+            mstore(data, sub(mload(data), 1))
+        }
+        (bool ok,) = address(vm).call(data);
+        assert(ok);
+    }
+
     function checkValue(uint256 value) public {
         vm.deal(address(this), 100);
         uint64 nonce = vm.getNonce(address(this));
@@ -2617,13 +2627,14 @@ contract Reverting {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 5 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
+Ran 6 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
 [PASS] checkPrankedPayerAndRevert(uint256) ([METRICS])
 [PASS] checkSymbolicArgs(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicArgsCounterexample(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkTruncatedArgs(uint256) ([METRICS])
 [PASS] checkValue(uint256) ([METRICS])
 [PASS] checkValueNoArgs() ([METRICS])
-Suite result: FAILED. 4 passed; 1 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 4 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
