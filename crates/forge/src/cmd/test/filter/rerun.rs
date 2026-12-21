@@ -54,7 +54,9 @@ impl RerunPlan {
             return &self.ordinary;
         }
         self.pairs.get_or_init(|| {
-            let mut pairs = self.ordinary.clone();
+            let scripts = self.scripts.values().map(|target| target.tests.len()).sum::<usize>();
+            let mut pairs = Vec::with_capacity(self.ordinary.len() + scripts);
+            pairs.extend_from_slice(&self.ordinary);
             for (contract, target) in &self.scripts {
                 for test in &target.tests {
                     pairs.push(RerunFailure { contract: contract.clone(), test: test.clone() });
@@ -133,7 +135,14 @@ impl FilterArgs {
         if record.failures.is_empty() {
             return None;
         }
-        let pattern = record.failures.iter().map(|failure| regex::escape(&failure.test)).join("|");
+        // Only the prefilter shares names. Exact matches still use every suite below.
+        let pattern = record
+            .failures
+            .iter()
+            .map(|failure| failure.test.as_str())
+            .unique()
+            .map(regex::escape)
+            .join("|");
         self.test_pattern = Regex::new(&pattern).ok();
         Some(record)
     }
@@ -154,11 +163,14 @@ impl ProjectPathsAwareFilter {
     /// suite's version or profile suffix, but the exact failure pairs still apply.
     pub(in crate::cmd::test) fn select_rerun_failures(
         &mut self,
-        record: RerunFailures,
+        mut record: RerunFailures,
         pattern: Option<&regex::Regex>,
     ) {
         let mut plan = RerunPlan { script_pattern: pattern.cloned(), ..Default::default() };
-        for failure in record.failures {
+        // Forge writes failures in suite order. The map also merges nonadjacent records.
+        for group in record.failures.chunk_by_mut(|a, b| a.contract == b.contract) {
+            let mut failures = group.iter_mut().map(std::mem::take);
+            let mut failure = failures.next().unwrap();
             let Some((source, suite)) = failure.contract.rsplit_once(':') else { continue };
             let source = Path::new(source);
             let saved = record.scripts.get(&failure.contract);
@@ -170,17 +182,22 @@ impl ProjectPathsAwareFilter {
             // filtering before checking for missing inputs. Bare names wait for ABI.
             if !self.script_only(source) {
                 plan.ordinary.push(failure);
+                plan.ordinary.extend(failures);
                 continue;
             }
-            if !self.matches_path(source)
-                || (failure.test.contains('(')
-                    && !plan.matches_signature(self.args(), &failure.test))
-            {
+            if !self.matches_path(source) {
                 continue;
             }
+            let mut tests = std::iter::once(failure.test)
+                .chain(failures.map(|f| f.test))
+                .filter(|test| !test.contains('(') || plan.matches_signature(self.args(), test));
+            let Some(test) = tests.next() else { continue };
+            failure.test = test;
+            let others = tests.collect_vec();
             let source = source_name(source, &self.paths.root);
             let target = plan.scripts.entry(format!("{}:{suite}", source.display())).or_default();
             target.tests.insert(failure.test);
+            target.tests.extend(others);
         }
         self.rerun_failures = Some(plan);
     }

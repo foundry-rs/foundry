@@ -330,6 +330,13 @@ pub(super) struct TestInputs {
 }
 
 impl TestInputs {
+    /// Only source and test roots are direct inputs. Scripts enter through imports.
+    fn roots(config: &Config) -> impl Iterator<Item = PathBuf> {
+        let extensions = MultiCompilerLanguage::FILE_EXTENSIONS;
+        source_files_iter(&config.src, extensions)
+            .chain(source_files_iter(&config.test, extensions))
+    }
+
     pub(super) fn collect(
         config: &Config,
         filter: &ProjectPathsAwareFilter,
@@ -1607,11 +1614,7 @@ impl TestArgs {
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
-                .source_order_fallback(
-                    source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
-                        source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
-                    ),
-                )
+                .source_order_fallback(TestInputs::roots(config))
                 .quiet(true),
         )?;
         if output.has_compiler_errors() {
@@ -1636,13 +1639,10 @@ impl TestArgs {
         test_filter: &mut ProjectPathsAwareFilter,
         symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
     ) -> Result<(BTreeSet<PathBuf>, InputVersions, Option<Arc<InlineConfig>>)> {
-        let src_files = || source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS);
-        let test_files = || source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS);
-
         // An empty filter doesn't filter out anything.
         // We can still optimize slightly by excluding scripts.
         if test_filter.is_empty() {
-            return Ok((src_files().chain(test_files()).collect(), InputVersions::new(), None));
+            return Ok((TestInputs::roots(config).collect(), InputVersions::new(), None));
         }
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
@@ -1825,12 +1825,13 @@ impl TestArgs {
             (output, BTreeSet::new(), None)
         } else if self.list {
             let compiler = compiler().external_artifacts(false);
-            // A rerun must honor path exclusions even when no built-in file matches.
-            let compiler = if rerun
-                || (filter.args().path_pattern.is_some()
-                    && config.extra_output.is_empty()
-                    && config.extra_output_files.is_empty()
-                    && !config.build_info)
+            // Once all script targets are excluded, do not add standalone scripts back.
+            let compiler = if rerun {
+                compiler.files(TestInputs::roots(&config).filter(|path| filter.matches_path(path)))
+            } else if filter.args().path_pattern.is_some()
+                && config.extra_output.is_empty()
+                && config.extra_output_files.is_empty()
+                && !config.build_info
             {
                 compiler.files(
                     project.paths.input_files_iter().filter(|path| filter.matches_path(path)),
@@ -1852,13 +1853,7 @@ impl TestArgs {
                 let compiler = if filter.is_empty() {
                     compiler()
                 } else {
-                    compiler().source_order_fallback(
-                        source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
-                            .chain(source_files_iter(
-                                &config.test,
-                                MultiCompilerLanguage::FILE_EXTENSIONS,
-                            )),
-                    )
+                    compiler().source_order_fallback(TestInputs::roots(&config))
                 };
                 compiler.files(files.iter().cloned()).input_versions(&versions).compile(&project)
             };

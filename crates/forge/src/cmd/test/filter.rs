@@ -31,7 +31,7 @@ pub(super) use rerun::RerunFailures;
 pub(super) type InputVersions = HashMap<PathBuf, Version>;
 
 /// A failed test persisted for `forge test --rerun`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RerunFailure {
     /// The test suite identifier (`path:contract_name`).
     pub contract: String,
@@ -467,8 +467,14 @@ impl ProjectPathsAwareFilter {
             }
         }
 
-        let normalize = |path: &str| {
-            let path = Path::new(path);
+        let failure_path = Path::new(failure_path);
+        let contract_path = Path::new(contract_path);
+        // The runner and current failure records use project-relative paths.
+        if failure_path.is_relative() && contract_path.is_relative() {
+            return failure_path == contract_path;
+        }
+
+        let normalize = |path: &Path| {
             if let Ok(path) = path.strip_prefix(&self.paths.root) {
                 return path.to_path_buf();
             }

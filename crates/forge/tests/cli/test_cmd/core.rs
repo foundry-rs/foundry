@@ -1022,9 +1022,49 @@ fn rerun_filters_before_checking_script_jobs(prj: _, cmd: _) {
   "test/Selected.t.sol": {"Selected": ["testOther"]}
 }
 "#]]);
-    rerun(&prj, &["--mt", "^testMissing", "--list"])
-        .assert_json_stdout(r#"{"test/Selected.t.sol":{"Selected":["testOther"]}}"#);
+    // Listing ordinary failures must not compile unrelated standalone scripts.
+    prj.add_script("Broken.s.sol", "contract Broken {");
+    for filter in [["--mt", "^testMissing"], ["--mc", "^Selected$"]] {
+        rerun(&prj, &["--list"])
+            .args(filter)
+            .assert_json_stdout(r#"{"test/Selected.t.sol":{"Selected":["testOther"]}}"#);
+    }
     assert_eq!(failures(&prj), original);
+}
+
+#[forgetest]
+fn rerun_selects_signatures_within_each_script_suite(prj: _) {
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"
+contract Deploy {
+    function testDrop() public {}
+    function testKeep() public {}
+    function testMore() public {}
+    function testOther() public {}
+}
+contract Second is Deploy {}
+"#,
+    );
+    prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
+    prj.create_file(
+        FAILURES,
+        r#"{"version":1,"failures":[
+        {"contract":"script/Deploy.s.sol:Deploy","test":"testDrop()"},
+        {"contract":"script/Deploy.s.sol:Deploy","test":"testKeep()"},
+        {"contract":"script/Deploy.s.sol:Deploy","test":"testMore()"},
+        {"contract":"script/Deploy.s.sol:Second","test":"testKeep()"},
+        {"contract":"script/Deploy.s.sol:Deploy","test":"testOther()"}
+    ]}"#,
+    );
+    rerun(&prj, &["--nmt", "testDrop", "--list"]).assert_json_stdout(str![[r#"
+{
+  "script/Deploy.s.sol": {
+    "Deploy": ["testKeep", "testMore", "testOther"],
+    "Second": ["testKeep"]
+  }
+}
+"#]]);
 }
 
 #[forgetest_init]
