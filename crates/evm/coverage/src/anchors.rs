@@ -178,7 +178,7 @@ pub fn find_anchors(
                     .function(item_id, anchor_loc, &reach)
                     .map(|(anchor, entries)| (anchor, None, entries)),
                 _ => index
-                    .simple_unshared(item_id, anchor_loc, &reaches)
+                    .simple_unshared(item_id, anchor_loc, &reach)
                     .map(|(anchor, entries)| (anchor, None, entries)),
             }
             .or_else(|error| recover().ok_or(error))
