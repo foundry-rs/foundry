@@ -2533,3 +2533,97 @@ Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// `vm.deployCode` takes symbolic constructor args and, like Forge, sends `value` to the
+// constructor. A creator that cannot pay reverts the cheatcode with no data and no nonce bump.
+#[forgetest_init]
+fn symbolic_deploy_code_symbolic_args_and_value(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicDeployCodeArgs.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Box {
+    uint256 public x;
+    uint256 public paid;
+
+    constructor(uint256 x_) payable {
+        x = x_;
+        paid = msg.value;
+    }
+}
+
+contract Empty {
+    constructor() payable {}
+}
+
+contract SymbolicDeployCodeArgs is Test {
+    string constant BOX = "SymbolicDeployCodeArgs.t.sol:Box";
+
+    function checkSymbolicArgs(uint256 x) public {
+        assert(Box(vm.deployCode(BOX, abi.encode(x))).x() == x);
+    }
+
+    function checkSymbolicArgsCounterexample(uint256 x) public {
+        assert(Box(vm.deployCode(BOX, abi.encode(x))).x() != 42);
+    }
+
+    function checkValue(uint256 value) public {
+        vm.deal(address(this), 100);
+        uint64 nonce = vm.getNonce(address(this));
+        try vm.deployCode(BOX, abi.encode(uint256(1)), value) returns (address created) {
+            assert(value <= 100);
+            assert(created.balance == value && Box(created).paid() == value);
+            assert(address(this).balance == 100 - value);
+            assert(vm.getNonce(address(this)) == nonce + 1);
+        } catch (bytes memory err) {
+            assert(value > 100 && err.length == 0);
+            assert(vm.getNonce(address(this)) == nonce);
+        }
+    }
+
+    function checkValueNoArgs() public {
+        vm.deal(address(this), 1);
+        assert(vm.deployCode("SymbolicDeployCodeArgs.t.sol:Empty", 1).balance == 1);
+    }
+
+    // The pranked sender pays, and a reverting constructor gets its value back.
+    function checkPrankedPayerAndRevert(uint256 value) public {
+        address payer = address(0xBEEF);
+        vm.deal(payer, 100);
+        vm.assume(value <= 100);
+        vm.prank(payer);
+        address created = vm.deployCode("SymbolicDeployCodeArgs.t.sol:Empty", value);
+        assert(created.balance == value && payer.balance == 100 - value);
+        vm.deal(address(this), 100);
+        try vm.deployCode("SymbolicDeployCodeArgs.t.sol:Reverting", value) returns (address) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature("Error(string)", "no")));
+        }
+        assert(address(this).balance == 100);
+    }
+}
+
+contract Reverting {
+    constructor() payable {
+        revert("no");
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicDeployCodeArgs")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 5 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
+[PASS] checkPrankedPayerAndRevert(uint256) ([METRICS])
+[PASS] checkSymbolicArgs(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicArgsCounterexample(uint256) ([METRICS])
+[PASS] checkValue(uint256) ([METRICS])
+[PASS] checkValueNoArgs() ([METRICS])
+Suite result: FAILED. 4 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
