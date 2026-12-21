@@ -12,6 +12,7 @@ use foundry_test_utils::{
 };
 use regex::Regex;
 use serde_json::{Value, json};
+use std::path::Path;
 
 #[forgetest_init]
 fn failing_test_after_failed_setup(prj: _, cmd: _) {
@@ -612,6 +613,25 @@ Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing te
 "#]]);
 }
 
+#[forgetest]
+fn rerun_keeps_empty_path_selection(prj: _, cmd: _) {
+    // Any fallback to compiling the whole project hits this syntax error.
+    prj.add_test("Excluded.t.sol", "contract Excluded {");
+    prj.create_file(
+        "cache/test-failures",
+        r#"{"version":1,"failures":[{"contract":"test/Gone.t.sol:Gone","test":"testGone"}]}"#,
+    );
+
+    cmd.args(["test", "--rerun", "--list", "--json", "--match-path", "test/Gone.t.sol"])
+        .assert_json_stdout("{}");
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--list", "--json", "--no-match-path", "test/Excluded.t.sol"])
+        .assert_json_stdout("{}");
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--json", "--match-path", "test/Gone.t.sol"])
+        .assert_json_stdout("{}");
+}
+
 #[forgetest_init]
 fn rerun_filters_same_named_tests_by_contract(prj: _, cmd: _) {
     prj.add_test(
@@ -922,6 +942,8 @@ fn filtered_tests_separately_cached_script_profiles(prj: _, cmd: _) {
         foundry_common::fs::read_json_file(&prj.root().join("cache/test-failures")).unwrap();
     let script = &saved["scripts"]["script/Deploy.s.sol:Deploy"];
     assert_eq!(script["profile"], "prod");
+    assert_eq!(script["input"].as_str().map(Path::new), Some(Path::new("test/Prod.t.sol")));
+    assert_eq!(script["selected_as"], "Deploy.prod");
     assert_eq!(script["version"], SOLC_VERSION);
     assert_eq!(saved["failures"][0]["test"], "testDeploy()");
     // The filtered run saved the failure as Deploy, without a profile suffix.
@@ -994,6 +1016,12 @@ fn rerun_filters_before_checking_script_jobs(prj: _, cmd: _) {
     prj.add_test("Selected.t.sol", FAILING_TEST);
     cmd.arg("test").assert_failure();
     let original = failures(&prj);
+    rerun(&prj, &["--list"]).assert_json_stdout(str![[r#"
+{
+  "script/Deploy.s.sol": {"Deploy": ["testDeploy"]},
+  "test/Selected.t.sol": {"Selected": ["testOther"]}
+}
+"#]]);
     rerun(&prj, &["--mt", "^testMissing", "--list"])
         .assert_json_stdout(r#"{"test/Selected.t.sol":{"Selected":["testOther"]}}"#);
     assert_eq!(failures(&prj), original);

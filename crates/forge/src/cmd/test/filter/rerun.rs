@@ -4,7 +4,7 @@ use super::{
     ArtifactOutput, ConfigurableArtifacts, FilterArgs, ProjectCompileOutput,
     ProjectPathsAwareFilter, RerunFailure, TestFilter, input_importers, original_name, source_name,
 };
-use foundry_common::{fs, sh_warn};
+use foundry_common::{fs, get_contract_name, sh_warn};
 use foundry_compilers::{ArtifactFile, artifacts::ConfigurableContractArtifact};
 use foundry_config::Config;
 use itertools::Itertools;
@@ -12,7 +12,7 @@ use regex::Regex;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -35,6 +35,7 @@ pub(super) struct RerunPlan {
     scripts: BTreeMap<String, ScriptTarget>,
     script_pattern: Option<regex::Regex>,
     pairs: OnceLock<Vec<RerunFailure>>,
+    by_contract: OnceLock<HashMap<String, Vec<usize>>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -61,6 +62,21 @@ impl RerunPlan {
             }
             pairs
         })
+    }
+
+    /// Group by bare contract name so absolute paths and shortened script IDs still match.
+    pub(super) fn failures_for_contract(
+        &self,
+        contract_id: &str,
+    ) -> impl Iterator<Item = &RerunFailure> {
+        let failures = self.failures();
+        let by_contract = self.by_contract.get_or_init(|| {
+            (0..failures.len()).into_group_map_by(|&i| {
+                original_name(get_contract_name(&failures[i].contract)).to_owned()
+            })
+        });
+        let name = original_name(get_contract_name(contract_id));
+        by_contract.get(name).into_iter().flatten().map(move |&i| &failures[i])
     }
 }
 
@@ -193,35 +209,31 @@ impl ProjectPathsAwareFilter {
             let selected = self.selected_name(source, suite, job)?;
             let inputs = input_importers(output.graph(), &path, job);
             let (path, _) = inputs.min_by_key(|(p, depth)| (self.script_only(p), *depth, *p))?;
-            let input = Some(source_name(path, root).to_owned());
-            let selected_as = (selected != actual).then(|| selected.to_owned());
-            let build = ScriptArtifact {
+            Some(ScriptArtifact {
                 version: file.version.clone(),
                 profile: file.profile.clone(),
-                input,
-                selected_as,
-            };
-            Some(build)
+                input: Some(source_name(path, root).to_owned()),
+                selected_as: (selected != suite).then(|| selected.to_owned()),
+            })
         });
         builds.at_most_one().ok().flatten()
     }
 
-    /// Persist the actual compilation job, including the import root.
+    /// Scripts need full signatures even if their compilation job is ambiguous.
     pub(in crate::cmd::test) fn record_script(
         &self,
         output: &ProjectCompileOutput,
         record: &mut RerunFailures,
         contract: &str,
-    ) -> Option<String> {
-        let (source, suite) = contract.rsplit_once(':')?;
+    ) -> bool {
+        let Some((source, suite)) = contract.rsplit_once(':') else { return false };
         let source = Path::new(source);
         if !self.script_only(source) {
-            return None;
+            return false;
         }
-        let key = contract.to_owned();
         if let Some(job) = self.script_build(output, source, suite) {
-            record.scripts.insert(key.clone(), job);
+            record.scripts.insert(contract.to_owned(), job);
         }
-        Some(key)
+        true
     }
 }
