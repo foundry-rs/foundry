@@ -3942,7 +3942,10 @@ LITERALS        return 0;
         r#"
 contract ThreeLevelAndDiamond {
     mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
-    bytes32 private constant DIAMOND_SLOT = keccak256("diamond.standard.diamond.storage");
+    // `keccak256("diamond.standard.diamond.storage")`, not spelled as a literal so the root search
+    // runs.
+    bytes32 private constant DIAMOND_SLOT =
+        0xc8fcad8db84d3cc18b4c41d551ea0ee66dd599cde068d998e57d5e09332c131c;
     uint256 private constant OUTER = 7;
     uint256 private constant INNER = 9;
     // `values[OUTER][INNER]`, as the optimizer folds it.
