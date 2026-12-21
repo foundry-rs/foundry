@@ -36,6 +36,9 @@ vault.withdraw(amount);
 
 ## Limitations
 
-Only calls nested in another external call or in a cheatcode call are flagged. If `_withdraw` and
-`_amount` are internal functions, `_withdraw(vault.maxWithdraw(user))` and
+Only calls nested in another external call, a cheatcode call or a `console.log` call are flagged.
+If `_withdraw` and `_amount` are internal functions, `_withdraw(vault.maxWithdraw(user))` and
 `vault.withdraw(_amount())` can have the same problem without a warning.
+
+With a count above 1, as in `vm.expectRevert(Vault.InsufficientBalance.selector, 2)`, the
+expectation also applies to the calls after the first one, but only the first one is checked.

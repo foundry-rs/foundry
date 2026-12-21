@@ -92,11 +92,7 @@ impl SymbolicExecutor {
         err: SymbolicError,
         completed_paths: usize,
     ) -> SymbolicRunResult {
-        let first = SymbolicRunResult::Incomplete {
-            kind: err.stop_reason(),
-            reason: err.to_string(),
-            stats: self.stats_with_paths(completed_paths),
-        };
+        let first = self.incomplete_with_paths(&err, completed_paths);
         if !self.stateless_retry_safe
             || !self.loop_merge.candidate_seen
             || self.config.loop_bound.is_some()
@@ -110,11 +106,7 @@ impl SymbolicExecutor {
         // timeout, or what is left of the one the first pass started.
         let deadline = self.deadline;
         if deadline.is_none() {
-            self.deadline = self
-                .config
-                .timeout
-                .filter(|seconds| *seconds > 0)
-                .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()));
+            self.deadline = self.timeout_deadline();
             self.solver.set_deadline(self.deadline);
         }
         self.deferred_incomplete = None;

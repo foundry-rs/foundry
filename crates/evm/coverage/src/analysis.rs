@@ -1,4 +1,4 @@
-use super::{CoverageItem, CoverageItemKind, RevertGuard, SourceLocation};
+use super::{CoverageItem, CoverageItemKind, ExecutionAnchorKind, RevertGuard, SourceLocation};
 use alloy_primitives::map::{HashMap, HashSet};
 use foundry_common::TestFunctionExt;
 use foundry_compilers::ProjectCompileOutput;
@@ -145,20 +145,13 @@ pub(crate) struct TernaryArms {
     pub(crate) false_arm: SourceLocation,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EmptySpecialFunctionKind {
-    Constructor,
-    Receive,
-    Fallback,
-}
-
 struct ResolvedEmptySpecialFunction {
     contract_source_id: u32,
     contract_name: Arc<str>,
     function_source_id: u32,
     function_contract_name: Arc<str>,
     function_bytes: Range<u32>,
-    kind: EmptySpecialFunctionKind,
+    kind: ExecutionAnchorKind,
 }
 
 fn resolve_empty_special_functions(
@@ -173,11 +166,11 @@ fn resolve_empty_special_functions(
             gcx.hir
                 .contract(base_id)
                 .ctor
-                .map(|function_id| (function_id, EmptySpecialFunctionKind::Constructor))
+                .map(|function_id| (function_id, ExecutionAnchorKind::Constructor))
         });
         let runtime_functions = [
-            (contract.receive, EmptySpecialFunctionKind::Receive),
-            (contract.fallback, EmptySpecialFunctionKind::Fallback),
+            (contract.receive, ExecutionAnchorKind::Receive),
+            (contract.fallback, ExecutionAnchorKind::Fallback),
         ]
         .into_iter()
         .filter_map(|(function_id, kind)| function_id.map(|function_id| (function_id, kind)));
@@ -527,6 +520,17 @@ impl<'gcx> SourceVisitor<'gcx> {
         self.branch_id = id + 1;
         id
     }
+
+    fn push_jump_branch(&mut self, kind: BranchKind, span: Span) {
+        let branch_id = self.next_branch_id();
+        self.branch_kinds.push((branch_id, kind));
+        for path_id in 0..2 {
+            self.push_item_kind(
+                CoverageItemKind::Branch { branch_id, path_id, is_first_opcode: false },
+                span,
+            );
+        }
+    }
 }
 
 impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
@@ -726,29 +730,11 @@ impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
                     },
                 ));
 
-                if let ExprKind::Ident(ident) = &callee.kind {
-                    // Might be a require call, add branch coverage.
-                    // Asserts should not be considered branches: <https://github.com/foundry-rs/foundry/issues/9460>.
-                    if ident.as_str() == "require" {
-                        let branch_id = self.next_branch_id();
-                        self.branch_kinds.push((branch_id, BranchKind::Require));
-                        self.push_item_kind(
-                            CoverageItemKind::Branch {
-                                branch_id,
-                                path_id: 0,
-                                is_first_opcode: false,
-                            },
-                            expr.span,
-                        );
-                        self.push_item_kind(
-                            CoverageItemKind::Branch {
-                                branch_id,
-                                path_id: 1,
-                                is_first_opcode: false,
-                            },
-                            expr.span,
-                        );
-                    }
+                // Asserts are not branches: <https://github.com/foundry-rs/foundry/issues/9460>.
+                if let ExprKind::Ident(ident) = &callee.kind
+                    && ident.as_str() == "require"
+                {
+                    self.push_jump_branch(BranchKind::Require, expr.span);
                 }
             }
             _ => {}
@@ -771,16 +757,11 @@ impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
                 return ControlFlow::Continue(());
             }
             StmtKind::If(_, body) => {
-                let branch_id = self.next_branch_id();
-                let body = self.source_location_for(body.span);
-                self.branch_kinds.push((branch_id, BranchKind::YulIf(body)));
                 // Track both outcomes, including the implicit path that skips the body.
-                for path_id in 0..2 {
-                    self.push_item_kind(
-                        CoverageItemKind::Branch { branch_id, path_id, is_first_opcode: false },
-                        stmt.span,
-                    );
-                }
+                self.push_jump_branch(
+                    BranchKind::YulIf(self.source_location_for(body.span)),
+                    stmt.span,
+                );
             }
             StmtKind::For(yul::StmtFor { body, .. }) => {
                 self.push_stmt(body.span);
@@ -825,20 +806,13 @@ impl<'ast> ast::Visit<'ast> for TernaryVisitor<'_, '_> {
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr<'ast>) -> ControlFlow<Self::BreakValue> {
         if let ExprKind::Ternary(_, true_arm, false_arm) = &expr.kind {
-            let branch_id = self.0.next_branch_id();
             let arms = TernaryArms {
                 true_arm: self.0.source_location_for(true_arm.span),
                 false_arm: self.0.source_location_for(false_arm.span),
             };
-            self.0.branch_kinds.push((branch_id, BranchKind::Ternary(arms)));
             // Ternary path 0 is the false arm and path 1 the true arm. Which side of the jump each
             // is on depends on the compiler.
-            for path_id in 0..2 {
-                self.0.push_item_kind(
-                    CoverageItemKind::Branch { branch_id, path_id, is_first_opcode: false },
-                    expr.span,
-                );
-            }
+            self.0.push_jump_branch(BranchKind::Ternary(arms), expr.span);
         }
         self.walk_expr(expr)
     }
@@ -1273,7 +1247,7 @@ pub struct SourceAnalysis {
     /// Source ID to `(offset, len)` into `all_items`.
     map: Vec<(u32, u32)>,
     /// Empty receive and fallback items keyed by coverage item ID.
-    empty_special_functions: HashMap<u32, EmptySpecialFunctionKind>,
+    empty_special_functions: HashMap<u32, ExecutionAnchorKind>,
     /// Empty receive and fallback item IDs resolved for each contract, including inheritance.
     contract_empty_special_functions: HashMap<u32, HashMap<Arc<str>, Vec<u32>>>,
 }
@@ -1448,24 +1422,20 @@ impl SourceAnalysis {
         let mut contract_empty_special_functions =
             HashMap::<u32, HashMap<Arc<str>, Vec<u32>>>::default();
         for resolved in resolved_empty_special_functions {
-            let item_ids = all_items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| {
-                    item.loc.source_id == resolved.function_source_id as usize
-                        && item.loc.contract_name == resolved.function_contract_name
-                        && item.loc.bytes == resolved.function_bytes
-                })
-                .map(|(item_id, _)| item_id as u32)
-                .collect::<Vec<_>>();
-            empty_special_functions
-                .extend(item_ids.iter().map(|&item_id| (item_id, resolved.kind)));
-            contract_empty_special_functions
+            let item_ids = contract_empty_special_functions
                 .entry(resolved.contract_source_id)
                 .or_default()
                 .entry(resolved.contract_name)
-                .or_default()
-                .extend(item_ids);
+                .or_default();
+            for (id, item) in all_items.iter().enumerate() {
+                if item.loc.source_id == resolved.function_source_id as usize
+                    && item.loc.contract_name == resolved.function_contract_name
+                    && item.loc.bytes == resolved.function_bytes
+                {
+                    empty_special_functions.insert(id as u32, resolved.kind);
+                    item_ids.push(id as u32);
+                }
+            }
         }
 
         Ok(Self {
@@ -1533,10 +1503,7 @@ impl SourceAnalysis {
         self.all_items.get(item_id as usize)
     }
 
-    pub(crate) fn empty_special_function_kind(
-        &self,
-        item_id: u32,
-    ) -> Option<EmptySpecialFunctionKind> {
+    pub(crate) fn empty_special_function_kind(&self, item_id: u32) -> Option<ExecutionAnchorKind> {
         self.empty_special_functions.get(&item_id).copied()
     }
 

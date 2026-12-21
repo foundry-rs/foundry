@@ -1142,10 +1142,7 @@ impl<S: ParsedSource> fmt::Display for DisplayNode<'_, S> {
 /// These messages intentionally use the generic word "compiler" rather than naming a specific
 /// language, because the resolver is reused for every [`Compiler`] (Solidity, Vyper, …).
 #[derive(Debug, thiserror::Error)]
-#[allow(dead_code)]
 enum SourceVersionError {
-    #[error("Failed to parse compiler version {0}: {1}")]
-    InvalidVersion(String, SolcError),
     #[error("No compiler version exists that matches the version requirement: {0}")]
     NoMatchingVersion(VersionReq),
     #[error("No compiler version installed that matches the version requirement: {0}")]
