@@ -76,6 +76,7 @@ pub struct MutationEvmConfig<FEN: FoundryEvmNetwork = EthEvmNetwork> {
 pub struct MutationInputs {
     pub files: Arc<Vec<PathBuf>>,
     pub versions: Arc<[(PathBuf, Version)]>,
+    pub fallback: Arc<[PathBuf]>,
 }
 
 impl From<Arc<Vec<PathBuf>>> for MutationInputs {
@@ -85,10 +86,16 @@ impl From<Arc<Vec<PathBuf>>> for MutationInputs {
 }
 
 impl MutationInputs {
-    pub(super) fn compiler(&self, root: &Path) -> ProjectCompiler {
+    pub(super) fn compiler(&self, config: &Config) -> ProjectCompiler {
+        let root = &config.root;
         let files = self.files.iter().map(|path| root.join(path)).filter(|path| path.exists());
         let versions = self.versions.iter().map(|(path, version)| (root.join(path), version));
-        ProjectCompiler::new().files(files).input_versions(versions)
+        ProjectCompiler::new()
+            .files(files)
+            .input_versions(versions)
+            .allow_linked_libraries(config.allow_linked_libraries)
+            .dynamic_test_linking(config.dynamic_test_linking)
+            .source_order_fallback(self.fallback.iter().map(|path| root.join(path)))
     }
 }
 
@@ -192,11 +199,11 @@ pub fn run_mutations_parallel_with_progress<FEN: FoundryEvmNetwork>(
     silent: bool,
     filter_args: FilterArgs,
     rerun_failures: Option<Vec<RerunFailure>>,
-    selected_sources_relative: impl Into<MutationInputs>,
+    inputs: impl Into<MutationInputs>,
     isolate: bool,
     cancellation_requested: Arc<AtomicBool>,
 ) -> Result<MutationBatchResult> {
-    let selected_sources_relative = selected_sources_relative.into();
+    let inputs = inputs.into();
     let total = mutants.len();
     if total == 0 {
         return Ok(MutationBatchResult { results: vec![], cancelled: false });
@@ -288,7 +295,7 @@ pub fn run_mutations_parallel_with_progress<FEN: FoundryEvmNetwork>(
                     &temp_root,
                     &filter_args,
                     &rerun_failures,
-                    &selected_sources_relative,
+                    &inputs,
                     isolate,
                 )
             }));
@@ -367,7 +374,7 @@ fn test_single_mutant_isolated<FEN: FoundryEvmNetwork>(
     temp_root: &Path,
     filter_args: &Arc<FilterArgs>,
     rerun_failures: &Arc<Option<Vec<RerunFailure>>>,
-    selected_sources_relative: &MutationInputs,
+    inputs: &MutationInputs,
     isolate: bool,
 ) -> MutantTestResult {
     // Show progress or log
@@ -438,7 +445,7 @@ fn test_single_mutant_isolated<FEN: FoundryEvmNetwork>(
             shared_state,
             filter_args.clone(),
             rerun_failures.clone(),
-            selected_sources_relative.clone(),
+            inputs.clone(),
             isolate,
         ),
         None => {
@@ -447,7 +454,7 @@ fn test_single_mutant_isolated<FEN: FoundryEvmNetwork>(
                 evm,
                 filter_args,
                 rerun_failures.as_ref().as_deref(),
-                selected_sources_relative,
+                inputs,
                 isolate,
                 None,
             ) {
@@ -488,7 +495,7 @@ fn run_compile_and_test_with_timeout<FEN: FoundryEvmNetwork>(
     shared_state: &Arc<SharedMutationState>,
     filter_args: Arc<FilterArgs>,
     rerun_failures: Arc<Option<Vec<RerunFailure>>>,
-    selected_sources_relative: MutationInputs,
+    inputs: MutationInputs,
     isolate: bool,
 ) -> MutationResult {
     let deadline = Instant::now() + budget;
@@ -515,7 +522,7 @@ fn run_compile_and_test_with_timeout<FEN: FoundryEvmNetwork>(
                         &evm,
                         &filter_for_worker,
                         rerun_for_worker.as_ref().as_deref(),
-                        &selected_sources_relative,
+                        &inputs,
                         isolate,
                         Some(deadline),
                     )
@@ -641,18 +648,12 @@ fn compile_and_test<FEN: FoundryEvmNetwork>(
     evm: &MutationEvmConfig<FEN>,
     filter_args: &FilterArgs,
     rerun_failures: Option<&[RerunFailure]>,
-    selected_sources_relative: &MutationInputs,
+    inputs: &MutationInputs,
     isolate: bool,
     deadline: Option<Instant>,
 ) -> Result<bool> {
     let evm_opts = &evm.opts;
-    let compiler = selected_sources_relative
-        .compiler(&config.root)
-        .allow_linked_libraries(config.allow_linked_libraries)
-        .dynamic_test_linking(config.dynamic_test_linking)
-        .quiet(true);
-
-    let compile_output = compiler.compile(&config.project()?)?;
+    let compile_output = inputs.compiler(config).quiet(true).compile(&config.project()?)?;
     let inline_config = Arc::new(InlineConfig::new_parsed(&compile_output, config)?);
 
     // Rebuild the per-mutant test filter so `--match-test`, `--match-contract`,

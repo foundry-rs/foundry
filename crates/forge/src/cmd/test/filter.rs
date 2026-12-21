@@ -291,11 +291,12 @@ impl ProjectPathsAwareFilter {
             && !self.paths.root.join(path).starts_with(&self.paths.sources)
     }
 
-    /// A discovery name may no longer match the final build's contract filter.
-    pub(super) fn has_filtered_scripts(&self) -> bool {
-        self.args().has_contract_filter()
-            && (self.rerun_failures.is_some()
-                || self.selected_scripts.as_ref().is_some_and(|s| !s.is_empty()))
+    /// Rerun paths can be absolute, and even excluded scripts can match a contract
+    /// pattern after a filtered build drops their suffix.
+    pub(super) fn needs_mutation_replay(&self, contracts: &DeployableContracts) -> bool {
+        self.is_rerun()
+            || (self.args().has_contract_filter()
+                && contracts.keys().any(|id| self.script_only(&id.source)))
     }
 
     /// Keep the discovery name even if a filtered build shortens the suite.

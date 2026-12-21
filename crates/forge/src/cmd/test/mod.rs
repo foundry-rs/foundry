@@ -325,11 +325,18 @@ impl TestExecutionOptions {
 
 /// Native inputs used for both ABI discovery and coverage cache identity.
 #[derive(Default)]
-pub(super) struct TestInputs {
+pub(crate) struct TestInputs {
     pub(super) files: BTreeSet<PathBuf>,
 }
 
 impl TestInputs {
+    /// All native test roots, including fixtures and excluding standalone scripts.
+    pub(crate) fn all(config: &Config) -> impl Iterator<Item = PathBuf> {
+        let extensions = MultiCompilerLanguage::FILE_EXTENSIONS;
+        source_files_iter(&config.src, extensions)
+            .chain(source_files_iter(&config.test, extensions))
+    }
+
     pub(super) fn collect(
         config: &Config,
         filter: &ProjectPathsAwareFilter,
@@ -1607,11 +1614,7 @@ impl TestArgs {
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
-                .source_order_fallback(
-                    source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
-                        source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
-                    ),
-                )
+                .source_order_fallback(TestInputs::all(config))
                 .quiet(true),
         )?;
         if output.has_compiler_errors() {
@@ -1636,13 +1639,10 @@ impl TestArgs {
         test_filter: &mut ProjectPathsAwareFilter,
         symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
     ) -> Result<(BTreeSet<PathBuf>, InputVersions, Option<Arc<InlineConfig>>)> {
-        let src_files = || source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS);
-        let test_files = || source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS);
-
         // An empty filter doesn't filter out anything.
         // We can still optimize slightly by excluding scripts.
         if test_filter.is_empty() {
-            return Ok((src_files().chain(test_files()).collect(), InputVersions::new(), None));
+            return Ok((TestInputs::all(config).collect(), InputVersions::new(), None));
         }
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
@@ -1848,13 +1848,7 @@ impl TestArgs {
                 let compiler = if filter.is_empty() {
                     compiler()
                 } else {
-                    compiler().source_order_fallback(
-                        source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
-                            .chain(source_files_iter(
-                                &config.test,
-                                MultiCompilerLanguage::FILE_EXTENSIONS,
-                            )),
-                    )
+                    compiler().source_order_fallback(TestInputs::all(&config))
                 };
                 compiler.files(files.iter().cloned()).input_versions(&versions).compile(&project)
             };
@@ -2144,8 +2138,9 @@ impl TestArgs {
                     .await?;
                 filter.resolve_suites(&mut runner.contracts);
                 let libraries = runner.libraries.clone();
-                // Filtered scripts can lose a suffix. Replay the signatures under their final names.
-                let mutation_pairs = (self.mutate.is_some() && filter.has_filtered_scripts())
+                // Resolve project-relative suite IDs and overloads before moving the runner.
+                let mutation_pairs = (self.mutate.is_some()
+                    && filter.needs_mutation_replay(&runner.contracts))
                     .then(|| collect_matching_tests(&runner.list_signatures(&filter)));
                 let mut outcome = self
                     .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
@@ -2282,13 +2277,8 @@ impl TestArgs {
                         num_workers: self.mutation_jobs.unwrap_or(0),
                         show_progress: self.show_progress,
                         json_output,
-                        // Carry the filter the baseline actually used (positional path shorthand
-                        // folded into `path_pattern`, `--rerun` failures injected into
-                        // `test_pattern`) and its isolation flag so every mutant exercises the
-                        // exact same test set.
                         filter_args: filter.args().clone(),
-                        rerun_failures: mutation_pairs
-                            .or_else(|| filter.rerun_failures().map(<[RerunFailure]>::to_vec)),
+                        rerun_failures: mutation_pairs,
                         selected_sources_relative,
                         isolate: evm_opts_for_mutation.isolate,
                     };

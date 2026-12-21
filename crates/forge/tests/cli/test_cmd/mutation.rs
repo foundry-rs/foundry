@@ -9,6 +9,7 @@ use foundry_test_utils::{
     str,
     util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION},
 };
+use serde_json::json;
 use std::{fs, str::FromStr};
 
 #[cfg(unix)]
@@ -869,8 +870,33 @@ contract StrongTest {
     }
 }
 
+const SCRIPT_PROFILES: &str = r#"[profile.default]
+additional_compiler_profiles = [{ name = "prod", via_ir = true }]
+compilation_restrictions = [{ paths = "test/Prod*.sol", via_ir = true }]
+"#;
 const ID_CONTRACT: &str = "pragma solidity ^0.8.0; contract Id { function id(uint x) public pure returns (uint) { return x; } }";
 const ID_MUTATIONS: &str = r#"{"summary":{"total":2,"killed":1,"survived":1,"invalid":0,"skipped":0,"timed_out":0,"mutation_score":50.0,"duration_secs":"{...}"},"survived_mutants":"{...}"}"#;
+
+#[forgetest]
+fn mutation_rerun_rebases_absolute_suite(prj: _, cmd: _) {
+    prj.add_source("Id.sol", ID_CONTRACT);
+    let path = prj.add_test(
+        "Keep.t.sol",
+        r#"
+import "../src/Id.sol";
+contract Keep {
+    function testId() public { assert(new Id().id(1) == 1); }
+}"#,
+    );
+    let record = json!({
+        "version": 1,
+        "failures": [{"contract": format!("{}:Keep", path.display()), "test": "testId()"}]
+    });
+    prj.create_file("cache/test-failures", &record.to_string());
+
+    cmd.args(["test", "--mutate", "src/Id.sol", "--rerun", "--json"])
+        .assert_json_stdout(ID_MUTATIONS);
+}
 
 #[forgetest]
 fn mutation_keeps_script_overload(prj: _) {
@@ -896,30 +922,88 @@ contract Deploy {
     check(&[]);
 
     // Filtering out the default job shortens the mutant suite name.
-    prj.create_file(
-        "foundry.toml",
-        r#"[profile.default]
-additional_compiler_profiles = [{ name = "prod", via_ir = true }]
-compilation_restrictions = [{ paths = "test/Prod*.sol", via_ir = true }]
-"#,
-    );
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
     prj.add_test("Prod.t.sol", import);
     check(&["--mc", r"^Deploy\.prod$"]);
 }
 
 #[forgetest]
-fn mutation_keeps_script_compiler_versions(prj: _, cmd: _) {
+fn mutation_keeps_excluded_scripts_out(prj: _, cmd: _) {
     prj.add_source("Id.sol", ID_CONTRACT);
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
     prj.add_script(
         "Deploy.s.sol",
-        r#"pragma solidity ^0.8.0;
+        r#"
 import "../src/Id.sol";
 contract Deploy {
+    function testId() public { assert(new Id().id(2) == 2); }
+}"#,
+    );
+    prj.add_test(
+        "Keep.t.sol",
+        r#"
+import "../script/Deploy.s.sol";
+contract Keep {
     function testId() public { assert(new Id().id(1) == 1); }
 }"#,
     );
-    // Filtering out Anchor lets the importers share the older compiler unless
-    // the worker preserves both baseline jobs. Neither qualified suite would match.
+    prj.add_test("Prod.t.sol", r#"import "../script/Deploy.s.sol";"#);
+
+    // Neither profile matches during discovery. Keep still imports the now unqualified
+    // Deploy, which would kill the constant-return mutant that Keep leaves alive.
+    for filter in [["--mc", "^(Keep|Deploy)$"], ["--nmc", r"^Deploy\."]] {
+        cmd.forge_fuse()
+            .args(["test", "--mutate", "src/Id.sol", "--json"])
+            .args(filter)
+            .assert_json_stdout(ID_MUTATIONS);
+    }
+}
+
+#[forgetest]
+fn mutation_replays_source_order_fallback(prj: _, cmd: _) {
+    prj.add_source("Id.sol", ID_CONTRACT);
+    prj.add_test("helpers/Base.sol", r#"import "./Derived.sol"; contract Base {}"#);
+    prj.add_test("helpers/Derived.sol", r#"import "./Base.sol"; contract Derived is Base {}"#);
+    // Anchor restores the import order on retry (solc error 2449), but must never run.
+    prj.add_test(
+        "Anchor.t.sol",
+        r#"import "./helpers/Derived.sol"; contract Anchor { function testOther() public pure { revert(); } }"#,
+    );
+    prj.add_test(
+        "Selected.t.sol",
+        r#"import "../src/Id.sol"; contract Selected { function testId() public { assert(new Id().id(1) == 1); } }"#,
+    );
+    // Reuse baseline artifacts but force fresh mutation results on the second run.
+    for seed in ["1", "2"] {
+        cmd.forge_fuse()
+            .args(["test", "--mutate", "src/Id.sol", "--mc", "Selected", "--json"])
+            .args(["--fuzz-seed", seed])
+            .assert_json_stdout(ID_MUTATIONS);
+    }
+}
+
+#[forgetest]
+fn mutation_keeps_script_compiler_versions(prj: _, cmd: _) {
+    prj.add_source("Id.sol", ID_CONTRACT);
+    // Solidity metadata ends with the solc patch byte followed by its two-byte length.
+    // Each job kills a different constant-return mutant, so losing either changes the score.
+    let older = OTHER_SOLC_VERSION.parse::<semver::Version>().unwrap();
+    prj.add_script(
+        "Deploy.s.sol",
+        &format!(
+            r#"pragma solidity ^0.8.0;
+import "../src/Id.sol";
+contract Deploy {{
+    function testId() public {{
+        bytes memory code = address(this).code;
+        uint x = uint8(code[code.length - 3]) == {} ? 0 : 1;
+        assert(new Id().id(x) == x);
+    }}
+}}"#,
+            older.patch
+        ),
+    );
+    // Filtering out Anchor lets the importers share the older compiler.
     let import = r#"import "../script/Deploy.s.sol";"#;
     prj.add_test("Anchor.t.sol", "contract Anchor {}");
     let flexible = format!("pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION};");
@@ -927,7 +1011,9 @@ contract Deploy {
     prj.add_test("Older.t.sol", &format!("pragma solidity ={OTHER_SOLC_VERSION}; {import}"));
     cmd.args(["test", "--mutate", "src/Id.sol", "--json"])
         .args(["--mc", "^Deploy", "--evm-version", "cancun"])
-        .assert_json_stdout(ID_MUTATIONS);
+        .assert_json_stdout(str![[r#"
+{"summary":{"total":2,"killed":2,"survived":0,"invalid":0,"skipped":0,"timed_out":0,"mutation_score":100.0,"duration_secs":"{...}"},"survived_mutants":{}}
+"#]]);
 }
 
 #[forgetest_init]
