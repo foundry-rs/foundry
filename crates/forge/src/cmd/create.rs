@@ -594,6 +594,7 @@ impl CreateArgs {
             is_legacy,
             browser_signer.is_some(),
             eip1559_fee_estimate,
+            true,
         )
         .await?;
 

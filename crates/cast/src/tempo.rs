@@ -635,7 +635,8 @@ where
     if tx.nonce().is_none() {
         tx.set_nonce(provider.get_transaction_count(prepared.account()).await?);
     }
-    fill_transaction_gas_fees(provider, tx, chain.is_legacy(), false, eip1559_fee_estimate).await?;
+    fill_transaction_gas_fees(provider, tx, chain.is_legacy(), false, eip1559_fee_estimate, false)
+        .await?;
     if tx.gas_limit().is_none() {
         tx.set_gas_limit(provider.estimate_gas(tx.clone()).await?);
     }

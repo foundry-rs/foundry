@@ -192,6 +192,7 @@ pub(crate) async fn register_virtual_master(
             chain.is_legacy(),
             false,
             config.eip1559_fee_estimate,
+            false,
         )
         .await?;
         tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(sender)).await?;

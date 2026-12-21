@@ -226,12 +226,15 @@ fn estimate_priority_fee(rewards: &[Vec<u128>], gas_used_ratio: &[f64]) -> u128 
 }
 
 /// Fills gas price or EIP-1559 fee fields from the provider and validates the final pair.
+///
+/// With `suggest_legacy`, a failed EIP-1559 fee estimate suggests retrying with `--legacy`.
 pub async fn fill_transaction_gas_fees<N: Network, P: Provider<N>>(
     provider: &P,
     tx: &mut N::TransactionRequest,
     legacy: bool,
     browser: bool,
     eip1559_fee_estimate: Eip1559FeeEstimatePreset,
+    suggest_legacy: bool,
 ) -> Result<()>
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
@@ -244,9 +247,14 @@ where
     }
 
     if tx.max_fee_per_gas().is_none() || tx.max_priority_fee_per_gas().is_none() {
-        let mut estimate = estimate_eip1559_fees(provider, eip1559_fee_estimate).await.wrap_err(
-            "Failed to estimate EIP1559 fees. This chain might not support EIP1559, try adding --legacy to your command.",
-        )?;
+        let estimate = estimate_eip1559_fees(provider, eip1559_fee_estimate).await;
+        let mut estimate = if suggest_legacy {
+            estimate.wrap_err(
+                "Failed to estimate EIP1559 fees. This chain might not support EIP1559, try adding --legacy to your command.",
+            )?
+        } else {
+            estimate?
+        };
         // Only a Tempo network's request type pays fees in a fee token.
         let tempo = tx.supports_fee_token();
         if tempo {

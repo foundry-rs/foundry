@@ -1005,7 +1005,7 @@ where
         if blob && tx.max_fee_per_blob_gas().is_none() {
             tx.set_max_fee_per_blob_gas(provider.get_blob_base_fee().await?)
         }
-        fill_transaction_gas_fees(provider, tx, legacy, browser, eip1559_fee_estimate).await
+        fill_transaction_gas_fees(provider, tx, legacy, browser, eip1559_fee_estimate, false).await
     }
 
     /// Estimate tx gas from provider call. Tries to decode custom error if execution reverted.
