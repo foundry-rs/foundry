@@ -1419,19 +1419,18 @@ impl PathState {
                             self.expr_upper_bound_usize_cached(left, bounds, ordering, remaining)
                         }
                     },
-                    SymBinOp::And => right
-                        .as_const()
-                        .and_then(|value| usize::try_from(value).ok())
-                        .or_else(|| left.as_const().and_then(|value| usize::try_from(value).ok()))
-                        .map(|mask| {
-                            self.expr_upper_bound_usize_cached(left, bounds, ordering, remaining)
-                                .or_else(|| {
-                                    self.expr_upper_bound_usize_cached(
-                                        right, bounds, ordering, remaining,
-                                    )
-                                })
-                                .map_or(mask, |bound| bound.min(mask))
-                        }),
+                    SymBinOp::And => {
+                        let left_bound =
+                            self.expr_upper_bound_usize_cached(left, bounds, ordering, remaining);
+                        let right_bound =
+                            self.expr_upper_bound_usize_cached(right, bounds, ordering, remaining);
+                        match (left_bound, right_bound) {
+                            (Some(left_bound), Some(right_bound)) => {
+                                Some(left_bound.min(right_bound))
+                            }
+                            (bound @ Some(_), None) | (None, bound) => bound,
+                        }
+                    }
                     SymBinOp::Shr => {
                         let shift = right.as_const()?;
                         if shift >= U256::from(256) {
