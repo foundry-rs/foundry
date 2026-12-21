@@ -104,7 +104,7 @@ mod evm_profile_server;
 mod filter;
 mod gas_snapshots;
 mod summary;
-use filter::{InputVersions, RerunFailures, ScriptPhase};
+use filter::{InputVersions, RerunFailures};
 use summary::{TestSummaryReport, format_invariant_metrics_table};
 
 pub use filter::{FilterArgs, ProjectPathsAwareFilter, RerunFailure};
@@ -1662,7 +1662,6 @@ impl TestArgs {
         test_filter.resolve_script_names(&output, &mut inline_config, false)?;
         let test_matcher =
             TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
-        test_filter.bind_script_jobs(&output, ScriptPhase::Discovery)?;
         let paths = test_filter.paths();
         let empty_filter = EmptyTestFilter::default();
         let filter_args = test_filter.args();
@@ -2070,8 +2069,6 @@ impl TestArgs {
             &mut execution.inline_config,
             self.mutate.is_some(),
         )?;
-        let phase = if self.list { ScriptPhase::Discovery } else { ScriptPhase::Final };
-        resolved.bind_script_jobs(output, phase)?;
         let matcher = TestFunctionMatcher::new(
             &config,
             &execution.inline_config,

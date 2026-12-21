@@ -26,7 +26,7 @@ use std::{
 
 mod rerun;
 
-pub(super) use rerun::{RerunFailures, ScriptPhase};
+pub(super) use rerun::RerunFailures;
 
 pub(super) type InputVersions = HashMap<PathBuf, Version>;
 
@@ -348,7 +348,7 @@ impl ProjectPathsAwareFilter {
     }
 
     /// Separate builds can cache different jobs as `Deploy.json` in different directories.
-    /// Restore the compiler suffixes before the runner groups results by suite name.
+    /// Restore compiler suffixes before binding reruns and grouping results by suite name.
     pub(super) fn resolve_script_names(
         &mut self,
         output: &ProjectCompileOutput,
@@ -422,7 +422,7 @@ impl ProjectPathsAwareFilter {
                 }
             }
         }
-        Ok(())
+        self.bind_script_jobs(output)
     }
 
     pub(super) fn resolve_id(&self, mut id: ArtifactId) -> ArtifactId {
@@ -456,27 +456,24 @@ impl ProjectPathsAwareFilter {
             (!a.name.contains('.'), &a.source).cmp(&(!b.name.contains('.'), &b.source))
         });
         // A version suffix can come from a different profile. Only constrain versions
-        // when the contract filter excluded another build within this profile.
+        // for reruns or when a contract filter excluded another build within this profile.
         let excluded = excluded.iter().map(script_key).collect::<HashSet<_>>();
         let by_contract = !self.is_rerun() && self.args().has_contract_filter();
         self.selected_scripts = by_contract.then(|| Vec::with_capacity(targets.len()));
         let mut versions = InputVersions::new();
         for id in targets {
-            let exact_version = excluded.contains(&script_key(&id));
+            let exact_version = self.is_rerun() || excluded.contains(&script_key(&id));
             let path = self.paths.root.join(&id.source);
             let job = (&id.version, id.profile.as_str());
             let preferred = self.saved_job(&id).and_then(|job| job.input.as_deref());
             let root = input_importers(graph, &path, job).min_by_key(|(path, depth)| {
-                (
-                    !files.contains(*path),
-                    preferred.is_some_and(|p| p != source_name(path, &self.paths.root)),
-                    *depth,
-                    *path,
-                )
+                let hinted = preferred.is_some_and(|p| p == source_name(path, &self.paths.root));
+                (!files.contains(*path), !hinted, *depth, *path)
             });
-            // Pin existing roots only for a rerun or a version-specific selection.
+            // An existing root can switch compilers after filtering. Pin it only if the
+            // selected script would reject a different version.
             if let Some((root, _)) = root
-                && (files.insert(root.to_owned()) || self.is_rerun() || exact_version)
+                && (files.insert(root.to_owned()) || exact_version)
             {
                 versions.insert(root.to_owned(), id.version.clone());
             }

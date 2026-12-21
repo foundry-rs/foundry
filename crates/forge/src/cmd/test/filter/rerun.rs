@@ -28,20 +28,7 @@ pub(in crate::cmd::test) struct RerunFailures {
     scripts: BTreeMap<String, ScriptArtifact>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::cmd::test) enum ScriptPhase {
-    Discovery,
-    Final,
-    Record,
-}
-
 type ScriptFile = ArtifactFile<ConfigurableContractArtifact>;
-
-enum ScriptBuild<'a> {
-    Bound(String, ScriptArtifact, &'a ScriptFile),
-    Missing,
-    Ambiguous,
-}
 
 /// Identifies an imported contract independently of the other jobs in the build.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -185,56 +172,47 @@ impl ProjectPathsAwareFilter {
         self.rerun_failures().is_some_and(|pairs| self.first_script < pairs.len())
     }
 
+    fn script_name(&self, file: &ScriptFile) -> Option<String> {
+        self.script_names
+            .get(&file.file)
+            .cloned()
+            .or_else(|| ConfigurableArtifacts::contract_name(&file.file))
+    }
+
     /// Resolve one active build, ignoring artifacts cached for other inputs.
-    fn script_build<'a>(
+    fn script_build(
         &self,
-        output: &'a ProjectCompileOutput,
+        output: &ProjectCompileOutput,
         source: &Path,
         suite: &str,
         saved: Option<&ScriptArtifact>,
-        phase: ScriptPhase,
-    ) -> ScriptBuild<'a> {
+    ) -> Option<ScriptArtifact> {
         let root = &self.paths.root;
         let path = root.join(source);
+        let best_input = |job| {
+            let inputs = input_importers(output.graph(), &path, job);
+            let (path, _) = inputs.min_by_key(|(p, depth)| (self.script_only(p), *depth, *p))?;
+            Some(source_name(path, root).to_owned())
+        };
+        // A bound job already identifies the build. Refresh its importer only on failure.
+        if let Some(saved) = saved {
+            return Some(ScriptArtifact { input: Some(best_input(saved.job())?), ..saved.clone() });
+        }
         let builds = script_files(output, &path, root, suite).filter_map(|file| {
             let job = (&file.version, file.profile.as_str());
-            let alias = self.script_names.get(&file.file);
-            let actual =
-                alias.cloned().or_else(|| ConfigurableArtifacts::contract_name(&file.file))?;
-            let matches = match saved {
-                Some(saved) => saved.job() == job,
-                None if phase == ScriptPhase::Record => actual == suite,
-                None => actual == suite || matches_legacy_job(suite, job),
-            };
-            if !matches {
+            let actual = self.script_name(file)?;
+            if actual != suite {
                 return None;
             }
             let selected = self.selected_name(source, suite, job)?;
-            let mut inputs = input_importers(output.graph(), &path, job);
-            let input = if phase == ScriptPhase::Discovery {
-                // Only verify reachability here. Final root selection uses the saved hint.
-                inputs.next()?;
-                saved.and_then(|j| j.input.clone())
-            } else {
-                let (path, _) =
-                    inputs.min_by_key(|(p, depth)| (self.script_only(p), *depth, *p))?;
-                Some(source_name(path, root).to_owned())
-            };
-            let selected_as = saved
-                .and_then(|j| j.selected_as.clone())
-                .or_else(|| (selected != actual).then(|| selected.to_owned()));
-            let build = ScriptArtifact {
+            Some(ScriptArtifact {
                 version: file.version.clone(),
                 profile: file.profile.clone(),
-                input,
-                selected_as,
-            };
-            Some(ScriptBuild::Bound(actual, build, file))
+                input: Some(best_input(job)?),
+                selected_as: (selected != suite).then(|| selected.to_owned()),
+            })
         });
-        match builds.at_most_one() {
-            Ok(build) => build.unwrap_or(ScriptBuild::Missing),
-            Err(_) => ScriptBuild::Ambiguous,
-        }
+        builds.at_most_one().ok().flatten()
     }
 
     /// Scripts need full signatures even if their compilation job is ambiguous.
@@ -249,23 +227,15 @@ impl ProjectPathsAwareFilter {
         if !self.script_only(source) {
             return false;
         }
-        let job = match self.script_jobs.get(contract) {
-            Some(job) => job.clone(),
-            None => match self.script_build(output, source, suite, None, ScriptPhase::Record) {
-                ScriptBuild::Bound(_, job, _) => job,
-                _ => return true,
-            },
-        };
-        record.scripts.insert(contract.to_owned(), job);
+        let saved = self.script_jobs.get(contract);
+        if let Some(job) = self.script_build(output, source, suite, saved) {
+            record.scripts.insert(contract.to_owned(), job);
+        }
         true
     }
 
     /// Match failures against the current artifact names at discovery and after filtering.
-    pub(in crate::cmd::test) fn bind_script_jobs(
-        &mut self,
-        output: &ProjectCompileOutput,
-        phase: ScriptPhase,
-    ) -> Result<()> {
+    pub(super) fn bind_script_jobs(&mut self, output: &ProjectCompileOutput) -> Result<()> {
         if !self.has_script_targets() {
             return Ok(());
         }
@@ -273,20 +243,38 @@ impl ProjectPathsAwareFilter {
         let scripts = &mut failures[self.first_script..];
         let mut bound = Vec::with_capacity(scripts.len());
         let mut jobs = BTreeMap::new();
+        let root = &self.paths.root;
         for group in scripts.chunk_by_mut(|a, b| a.contract == b.contract) {
             let contract = &group[0].contract;
             let Some((source, suite)) = contract.rsplit_once(':') else { continue };
             let saved = self.script_jobs.get(contract);
-            let build = self.script_build(output, Path::new(source), suite, saved, phase);
-            let (actual, job, file) = match build {
-                ScriptBuild::Bound(actual, job, file) => (actual, job, file),
-                ScriptBuild::Ambiguous => eyre::bail!(
+            let path = root.join(source);
+            let builds = script_files(output, &path, root, suite).filter_map(|file| {
+                let job = (&file.version, file.profile.as_str());
+                let actual = self.script_name(file)?;
+                let matches = match saved {
+                    Some(saved) => saved.job() == job,
+                    None => actual == suite || matches_legacy_job(suite, job),
+                };
+                if !matches {
+                    return None;
+                }
+                let selected = self.selected_name(Path::new(source), suite, job)?;
+                input_importers(output.graph(), &path, job).next()?;
+                Some((actual, selected, file))
+            });
+            let (actual, selected, file) = match builds.at_most_one() {
+                Ok(Some(build)) => build,
+                Err(_) => eyre::bail!(
                     "Ambiguous script failure {contract}. Run the original test selection again to record the compiler version and profile."
                 ),
-                ScriptBuild::Missing => {
+                Ok(None) => {
                     eyre::bail!("Cannot rerun {contract} without a matching build")
                 }
             };
+            let selected_as = saved
+                .and_then(|s| s.selected_as.clone())
+                .or_else(|| (selected != actual).then(|| selected.to_owned()));
             let id = format!("{source}:{actual}");
             let start = bound.len();
             for failure in group {
@@ -307,6 +295,12 @@ impl ProjectPathsAwareFilter {
                 }
             }
             if bound.len() > start {
+                let job = ScriptArtifact {
+                    version: file.version.clone(),
+                    profile: file.profile.clone(),
+                    input: saved.and_then(|s| s.input.clone()),
+                    selected_as,
+                };
                 jobs.insert(id, job);
             }
         }
