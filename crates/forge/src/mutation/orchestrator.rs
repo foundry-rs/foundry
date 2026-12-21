@@ -32,7 +32,7 @@ use foundry_evm::{
 };
 
 use crate::{
-    cmd::test::{FilterArgs, RerunFailure, TestInputs},
+    cmd::test::{FilterArgs, RerunFailure},
     mutation::{
         MutationHandler, MutationProgress, MutationReporter, MutationsSummary,
         mutant::{Mutant, MutationResult, MutationType},
@@ -175,7 +175,9 @@ pub async fn run_mutation_testing<FEN: FoundryEvmNetwork>(
         if mutation_config.filter_args.is_empty() && mutation_config.rerun_failures.is_none() {
             Arc::default()
         } else {
-            TestInputs::all(&config)
+            [&config.src, &config.test]
+                .into_iter()
+                .flat_map(|dir| source_files_iter(dir, MultiCompilerLanguage::FILE_EXTENSIONS))
                 .filter_map(|path| project_relative_path(&config.root, &path))
                 .collect()
         };

@@ -325,18 +325,11 @@ impl TestExecutionOptions {
 
 /// Native inputs used for both ABI discovery and coverage cache identity.
 #[derive(Default)]
-pub(crate) struct TestInputs {
+pub(super) struct TestInputs {
     pub(super) files: BTreeSet<PathBuf>,
 }
 
 impl TestInputs {
-    /// All native test roots, including fixtures and excluding standalone scripts.
-    pub(crate) fn all(config: &Config) -> impl Iterator<Item = PathBuf> {
-        let extensions = MultiCompilerLanguage::FILE_EXTENSIONS;
-        source_files_iter(&config.src, extensions)
-            .chain(source_files_iter(&config.test, extensions))
-    }
-
     pub(super) fn collect(
         config: &Config,
         filter: &ProjectPathsAwareFilter,
@@ -1614,7 +1607,11 @@ impl TestArgs {
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
-                .source_order_fallback(TestInputs::all(config))
+                .source_order_fallback(
+                    source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
+                        source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
+                    ),
+                )
                 .quiet(true),
         )?;
         if output.has_compiler_errors() {
@@ -1639,16 +1636,19 @@ impl TestArgs {
         test_filter: &mut ProjectPathsAwareFilter,
         symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
     ) -> Result<(BTreeSet<PathBuf>, InputVersions, Option<Arc<InlineConfig>>)> {
+        let src_files = || source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS);
+        let test_files = || source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS);
+
         // An empty filter doesn't filter out anything.
         // We can still optimize slightly by excluding scripts.
         if test_filter.is_empty() {
-            return Ok((TestInputs::all(config).collect(), InputVersions::new(), None));
+            return Ok((src_files().chain(test_files()).collect(), InputVersions::new(), None));
         }
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
 
         let mut inline_config = Arc::new(InlineConfig::new_parsed(&output, config)?);
-        test_filter.resolve_script_names(&output, &mut inline_config)?;
+        test_filter.resolve_script_names(&output, &mut inline_config, false)?;
         let test_matcher =
             TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
         let paths = test_filter.paths();
@@ -1848,7 +1848,13 @@ impl TestArgs {
                 let compiler = if filter.is_empty() {
                     compiler()
                 } else {
-                    compiler().source_order_fallback(TestInputs::all(&config))
+                    compiler().source_order_fallback(
+                        source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
+                            .chain(source_files_iter(
+                                &config.test,
+                                MultiCompilerLanguage::FILE_EXTENSIONS,
+                            )),
+                    )
                 };
                 compiler.files(files.iter().cloned()).input_versions(&versions).compile(&project)
             };
@@ -2043,7 +2049,11 @@ impl TestArgs {
             bail!("`fuzz.run` must be greater than 0");
         }
 
-        resolved.resolve_script_names(output, &mut execution.inline_config)?;
+        resolved.resolve_script_names(
+            output,
+            &mut execution.inline_config,
+            self.mutate.is_some(),
+        )?;
         let matcher = TestFunctionMatcher::new(
             &config,
             &execution.inline_config,
@@ -2277,6 +2287,10 @@ impl TestArgs {
                         num_workers: self.mutation_jobs.unwrap_or(0),
                         show_progress: self.show_progress,
                         json_output,
+                        // Carry the filter the baseline actually used (positional path shorthand
+                        // folded into `path_pattern`, `--rerun` failures injected into
+                        // `test_pattern`) and its isolation flag so every mutant exercises the
+                        // exact same test set.
                         filter_args: filter.args().clone(),
                         rerun_failures: mutation_pairs,
                         selected_sources_relative,
