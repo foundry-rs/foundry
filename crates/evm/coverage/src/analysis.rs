@@ -1613,31 +1613,70 @@ impl SourceAnalysis {
     /// virtual name stands for every function with that name, and functions of sources that the
     /// report leaves out take part with their references.
     pub(crate) fn function_reaches(&self, name: &str, loc: &SourceLocation) -> bool {
-        let functions = |source: usize| {
-            self.items_for_source(source as u32)
-                .1
-                .iter()
-                .filter(|item| matches!(item.kind, CoverageItemKind::Function { .. }))
-        };
-        let Some(target) = functions(loc.source_id)
+        let Some(target) = self.function_holding(loc) else { return false };
+        let named = self.functions_by_name();
+        let starts = named.get(name).cloned().unwrap_or_default();
+        self.reaches_function(starts, target, &named)
+    }
+
+    /// Returns whether the function with the body that holds the source range can run the
+    /// function that holds `loc`, as [`Self::function_reaches`], or `None` when no function holds
+    /// the range.
+    pub(crate) fn span_reaches(
+        &self,
+        source: usize,
+        bytes: &Range<u32>,
+        loc: &SourceLocation,
+    ) -> Option<bool> {
+        let owner = self
+            .functions
+            .values()
+            .flatten()
+            .filter(|key| key.0 == source && key.1 <= bytes.start && key.2 >= bytes.end)
+            .min_by_key(|key| key.2 - key.1)
+            .copied()?;
+        let target = self.function_holding(loc)?;
+        Some(self.reaches_function(vec![owner], target, &self.functions_by_name()))
+    }
+
+    /// Returns the key of the innermost function item that holds `loc`.
+    fn function_holding(&self, loc: &SourceLocation) -> Option<FunctionKey> {
+        self.items_for_source(loc.source_id as u32)
+            .1
+            .iter()
+            .filter(|item| matches!(item.kind, CoverageItemKind::Function { .. }))
             .filter(|item| {
                 item.loc.bytes.start <= loc.bytes.start && item.loc.bytes.end >= loc.bytes.end
             })
             .min_by_key(|item| item.loc.bytes.len())
             .map(|item| callee_key(&item.loc))
-        else {
-            return false;
-        };
+    }
+
+    /// Returns the keys of the functions by name, from the items and from every function with a
+    /// body.
+    fn functions_by_name(&self) -> HashMap<&str, Vec<FunctionKey>> {
         let mut named = HashMap::<&str, Vec<FunctionKey>>::default();
-        for item in (0..self.map.len()).flat_map(functions) {
-            if let CoverageItemKind::Function { name } = &item.kind {
-                let name = name.split('.').next().unwrap_or_default();
-                named.entry(name).or_default().push(callee_key(&item.loc));
+        for source in 0..self.map.len() {
+            for item in self.items_for_source(source as u32).1 {
+                if let CoverageItemKind::Function { name } = &item.kind {
+                    let name = name.split('.').next().unwrap_or_default();
+                    named.entry(name).or_default().push(callee_key(&item.loc));
+                }
             }
         }
         for (name, keys) in &self.functions {
             named.entry(name).or_default().extend(keys);
         }
+        named
+    }
+
+    /// Returns whether any of the `starts` can run the `target`, by the references of functions.
+    fn reaches_function(
+        &self,
+        mut pending: Vec<FunctionKey>,
+        target: FunctionKey,
+        named: &HashMap<&str, Vec<FunctionKey>>,
+    ) -> bool {
         let expand = |references: &[Reference], pending: &mut Vec<FunctionKey>| {
             for reference in references {
                 match reference {
@@ -1648,7 +1687,6 @@ impl SourceAnalysis {
                 }
             }
         };
-        let mut pending = named.get(name).cloned().unwrap_or_default();
         expand(self.call_edges.get(&None).map_or(&[], Vec::as_slice), &mut pending);
         let mut seen = FxHashSet::default();
         while let Some(function) = pending.pop() {
