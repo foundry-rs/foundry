@@ -106,35 +106,31 @@ impl ProjectPathsAwareFilter {
             let selected = self.selected_name(source, suite, job)?;
             let inputs = input_importers(output.graph(), &path, job);
             let (path, _) = inputs.min_by_key(|(p, depth)| (self.script_only(p), *depth, *p))?;
-            let input = Some(source_name(path, root).to_owned());
-            let selected_as = (selected != actual).then(|| selected.to_owned());
-            let build = ScriptArtifact {
+            Some(ScriptArtifact {
                 version: file.version.clone(),
                 profile: file.profile.clone(),
-                input,
-                selected_as,
-            };
-            Some(build)
+                input: Some(source_name(path, root).to_owned()),
+                selected_as: (selected != suite).then(|| selected.to_owned()),
+            })
         });
         builds.at_most_one().ok().flatten()
     }
 
-    /// Persist the actual compilation job, including the import root.
+    /// Scripts need full signatures even if their compilation job is ambiguous.
     pub(in crate::cmd::test) fn record_script(
         &self,
         output: &ProjectCompileOutput,
         record: &mut RerunFailures,
         contract: &str,
-    ) -> Option<String> {
-        let (source, suite) = contract.rsplit_once(':')?;
+    ) -> bool {
+        let Some((source, suite)) = contract.rsplit_once(':') else { return false };
         let source = Path::new(source);
         if !self.script_only(source) {
-            return None;
+            return false;
         }
-        let key = contract.to_owned();
         if let Some(job) = self.script_build(output, source, suite) {
-            record.scripts.insert(key.clone(), job);
+            record.scripts.insert(contract.to_owned(), job);
         }
-        Some(key)
+        true
     }
 }

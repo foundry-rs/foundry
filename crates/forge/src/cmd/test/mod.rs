@@ -3592,35 +3592,39 @@ fn persist_run_failures(
     output: &ProjectCompileOutput,
     filter: &ProjectPathsAwareFilter,
 ) {
-    let mut record = RerunFailures::default();
-    if record.failures.is_empty() && outcome.failures().next().is_none() {
+    if outcome.failures().next().is_none() {
         let _ = fs::remove_file(&config.test_failures_file);
-        return;
+    } else {
+        let mut record = RerunFailures::default();
+        record.failures = outcome
+            .results
+            .iter()
+            .flat_map(|(contract, suite)| {
+                let mut failed_tests = suite
+                    .failures()
+                    .flat_map(|(name, result)| rerun_filter_matches(name, result))
+                    .peekable();
+                let script = (failed_tests.peek().is_some() || !suite.blocked_tests.is_empty())
+                    && filter.record_script(output, &mut record, contract);
+                failed_tests.chain(suite.blocked_tests.iter().map(String::as_str)).map(
+                    move |test| {
+                        let kind = TestFunctionKind::classify(test, false, true);
+                        // Scripts need signatures even for bare invariant predicates.
+                        let test = if script && kind.is_invariant_test() && !test.contains('(') {
+                            format!("{test}()")
+                        } else if script || kind.is_symbolic_test() {
+                            test.to_owned()
+                        } else {
+                            test.split('(').next().unwrap_or(test).to_owned()
+                        };
+                        RerunFailure { contract: contract.clone(), test }
+                    },
+                )
+            })
+            .collect();
+
+        let _ = fs::write_json_file(&config.test_failures_file, &record);
     }
-    for (contract, suite) in &outcome.results {
-        let mut tests = suite
-            .failures()
-            .flat_map(|(name, result)| rerun_filter_matches(name, result))
-            .chain(suite.blocked_tests.iter().map(String::as_str))
-            .peekable();
-        if tests.peek().is_none() {
-            continue;
-        }
-        let script = filter.record_script(output, &mut record, contract);
-        let key = script.as_ref().unwrap_or(contract);
-        record.failures.extend(tests.map(|test| {
-            let kind = TestFunctionKind::classify(test, false, true);
-            // Scripts need signatures for filtering before ABI discovery.
-            let test = match (script.is_some(), test.split_once('(')) {
-                (false, Some((name, _))) if !kind.is_symbolic_test() => name.to_owned(),
-                // Invariant campaigns report bare names for zero-argument predicates.
-                (true, None) if kind.is_invariant_test() => format!("{test}()"),
-                _ => test.to_owned(),
-            };
-            RerunFailure { contract: key.clone(), test }
-        }));
-    }
-    let _ = fs::write_json_file(&config.test_failures_file, &record);
 }
 
 /// Returns the rerun keys of a failed test: its failed invariant predicates, or the test name when

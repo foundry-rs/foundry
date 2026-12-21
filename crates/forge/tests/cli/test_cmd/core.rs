@@ -10,6 +10,7 @@ use foundry_test_utils::{
 };
 use regex::Regex;
 use serde_json::{Value, json};
+use std::path::Path;
 
 #[forgetest_init]
 fn failing_test_after_failed_setup(prj: _, cmd: _) {
@@ -939,6 +940,8 @@ fn filtered_tests_separately_cached_script_profiles(prj: _, cmd: _) {
         foundry_common::fs::read_json_file(&prj.root().join("cache/test-failures")).unwrap();
     let script = &saved["scripts"]["script/Deploy.s.sol:Deploy"];
     assert_eq!(script["profile"], "prod");
+    assert_eq!(script["input"].as_str().map(Path::new), Some(Path::new("test/Prod.t.sol")));
+    assert_eq!(script["selected_as"], "Deploy.prod");
     assert_eq!(script["version"], SOLC_VERSION);
     assert_eq!(saved["failures"][0]["test"], "testDeploy()");
     // The filtered run saved the failure as Deploy, without a profile suffix.
