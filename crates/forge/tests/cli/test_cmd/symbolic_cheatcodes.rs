@@ -10439,6 +10439,17 @@ import "forge-std/Test.sol";
 contract Emitter {
     event A(uint256 indexed x);
     event B(uint256 indexed x);
+    event Extra(uint256 x);
+
+    function noop() external {}
+
+    function emitA(uint256 x) external {
+        emit A(x);
+    }
+
+    function emitB(uint256 x) external {
+        emit B(x);
+    }
 
     function emitAB(uint256 x) external {
         emit A(x);
@@ -10449,6 +10460,29 @@ contract Emitter {
         emit B(x);
         emit A(x);
     }
+
+    function emitAThenTwoExtras(uint256 x) external {
+        emit A(x);
+        emit Extra(x);
+        emit Extra(x);
+    }
+
+    function emitAZeroThenTwoOnes() external {
+        emit A(0);
+        emit A(1);
+        emit A(1);
+    }
+}
+
+contract EmitHelper is Test {
+    event A(uint256 indexed x);
+    event B(uint256 indexed x);
+
+    function emitAAndArmUnmetB(uint256 x) external {
+        emit A(x);
+        vm.expectEmit();
+        emit B(x);
+    }
 }
 
 contract SymbolicExpectEmitQueue is Test {
@@ -10456,6 +10490,7 @@ contract SymbolicExpectEmitQueue is Test {
     event B(uint256 indexed x);
 
     Emitter emitter = new Emitter();
+    EmitHelper helper = new EmitHelper();
 
     function checkQueuedInOrder(uint256 x) public {
         vm.expectEmit(address(emitter));
@@ -10484,6 +10519,46 @@ contract SymbolicExpectEmitQueue is Test {
             emitter.emitAB(x);
         }
     }
+
+    function checkQueuedMissingSecond(uint256 x) public {
+        vm.expectEmit(address(emitter));
+        emit A(x);
+        vm.expectEmit(address(emitter));
+        emit B(x);
+        emitter.emitA(x);
+    }
+
+    function checkBackToBackMoveMismatchToFront(uint256 x) public {
+        vm.expectEmit();
+        vm.expectEmit();
+        emit A(x);
+        emit B(x);
+        emitter.emitAThenTwoExtras(x);
+    }
+
+    function checkBackToBackMoveSymbolicMismatchToFront(uint256 x) public {
+        vm.expectEmit();
+        vm.expectEmit();
+        emit A(0);
+        emit A(x);
+        vm.assume(x != 0);
+        emitter.emitAZeroThenTwoOnes();
+    }
+
+    function checkHelperArmedUnmetBeforeLaterLog(uint256 x) public {
+        vm.expectEmit(address(helper));
+        emit A(x);
+        helper.emitAAndArmUnmetB(x);
+        emitter.emitB(x);
+    }
+
+    function checkSatisfiedAfterCaughtUnmetCallDoesNotFailUserRevert(uint256 x) public {
+        vm.expectEmit();
+        emit A(1);
+        try emitter.noop() {} catch {}
+        emit A(1);
+        require(x != 7);
+    }
 }
 "#,
     );
@@ -10492,11 +10567,16 @@ contract SymbolicExpectEmitQueue is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/SymbolicExpectEmitQueue.t.sol:SymbolicExpectEmitQueue
+Ran 8 tests for test/SymbolicExpectEmitQueue.t.sol:SymbolicExpectEmitQueue
+[FAIL: Extra != expected A; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBackToBackMoveMismatchToFront(uint256) ([METRICS])
+[FAIL: A param mismatch at x: expected=0, got=1; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBackToBackMoveSymbolicMismatchToFront(uint256) ([METRICS])
+[FAIL: log != expected log; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkHelperArmedUnmetBeforeLaterLog(uint256) ([METRICS])
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMixedCountRevert(uint256) ([METRICS])
 [PASS] checkQueuedInOrder(uint256) ([METRICS])
+[FAIL: log != expected log; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkQueuedMissingSecond(uint256) ([METRICS])
 [FAIL: log != expected log; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkQueuedOutOfOrder(uint256) ([METRICS])
-Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectEmit failure message] checkSatisfiedAfterCaughtUnmetCallDoesNotFailUserRevert(uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
