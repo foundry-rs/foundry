@@ -67,7 +67,7 @@ impl SymbolicExecutor {
                 .cloned();
             let writes_caller =
                 self.call_writes_pranked_caller(executor, state, kind, value.as_ref());
-            let writes_origin = self.call_writes_pranked_origin(kind);
+            let writes_origin = self.call_writes_pranked_origin(state, kind);
             let prank_pre_state = state.clone();
             self.cx.start_recording_concrete_ite_split();
             state.resolve_prank_addresses(&mut self.cx, executor, writes_caller, writes_origin);

@@ -2145,6 +2145,35 @@ impl PathState {
             .find_map(|prank| prank.overwrite_error(persistent))
     }
 
+    /// Resolves a pranked address word to its concrete account or representative symbolic slot,
+    /// guarding a fresh representative against active precompiles not yet ruled out by the path.
+    pub(crate) fn alias_pranked_address(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: SymExpr,
+    ) -> Address {
+        let address = self.address_or_symbolic_slot(cx, word.clone());
+        // An alias that already holds state, such as a dealt balance, may hold it for a
+        // precompile, so a guard would hide that state from reads through its address.
+        if self.constrained_word(cx, &word).is_none() {
+            self.world.record_pranked_address(word.clone());
+            if !self.world.alias_holds_state(&word) {
+                let precompiles = active_precompile_addresses(executor.spec_id)
+                    .into_iter()
+                    .filter(|precompile| {
+                        let eq = SymBoolExpr::eq_word_const(cx, &word, address_word(*precompile));
+                        !self.constraints.contains(&eq.not(cx))
+                    })
+                    .collect::<Vec<_>>();
+                if !precompiles.is_empty() {
+                    self.world.guard_symbolic_address(&word, &precompiles, false);
+                }
+            }
+        }
+        address
+    }
+
     /// Resolves the pranked caller and origin accounts from their words again, so a word the
     /// path fixed after the prank, such as one the pranked call forked, names its account.
     ///
@@ -2170,23 +2199,7 @@ impl PathState {
         ] {
             let Some((address, word)) = slot else { continue };
             if writes_account {
-                *address = self.address_or_symbolic_slot(cx, word.clone());
-                // An alias that already holds state, such as a dealt balance, may hold it for a
-                // precompile, so a guard would hide that state from reads through its address.
-                if self.constrained_word(cx, word).is_none() && !self.world.alias_holds_state(word)
-                {
-                    let precompiles = active_precompile_addresses(executor.spec_id)
-                        .into_iter()
-                        .filter(|precompile| {
-                            let eq =
-                                SymBoolExpr::eq_word_const(cx, word, address_word(*precompile));
-                            !self.constraints.contains(&eq.not(cx))
-                        })
-                        .collect::<Vec<_>>();
-                    if !precompiles.is_empty() {
-                        self.world.guard_symbolic_address(word, &precompiles, false);
-                    }
-                }
+                *address = self.alias_pranked_address(cx, executor, word.clone());
             } else {
                 let resolved = self
                     .constrained_word(cx, word)

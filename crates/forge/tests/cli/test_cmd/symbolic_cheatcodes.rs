@@ -11303,10 +11303,22 @@ interface Svm {
 }
 
 contract Bomb {
+    address public owner;
+
+    function setOwner() external {
+        owner = msg.sender;
+    }
+
     function boom() external {
-        if (msg.sender.code.length != 0) {
-            selfdestruct(payable(msg.sender));
-        }
+        selfdestruct(payable(msg.sender));
+    }
+
+    function boomOrigin() external {
+        selfdestruct(payable(tx.origin));
+    }
+
+    function boomOwner() external {
+        selfdestruct(payable(owner));
     }
 }
 
@@ -11314,11 +11326,9 @@ contract ConcreteSenderConsumer {
     address constant VM_ADDRESS = address(uint160(uint256(keccak256("hevm cheat code"))));
     address constant SVM_ADDRESS = address(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
 
-    function setCoinbaseToContractSender() external {
-        if (msg.sender.code.length != 0) {
-            (bool ok,) = VM_ADDRESS.call(abi.encodeWithSignature("coinbase(address)", msg.sender));
-            require(ok);
-        }
+    function setCoinbaseToSender() external {
+        (bool ok,) = VM_ADDRESS.call(abi.encodeWithSignature("coinbase(address)", msg.sender));
+        require(ok);
     }
 
     function calldataForSenderPair(address a, address b) external returns (bytes memory data) {
@@ -11513,11 +11523,52 @@ contract SymbolicStartPrankStatefulFollowup is Test {
         assert(address(this).balance == b);
     }
 
+    function checkPrankSelfdestructOriginFindsContractOrigin(address caller, address origin)
+        public
+    {
+        Bomb bomb = new Bomb();
+        vm.deal(address(bomb), 1);
+        uint256 b = address(this).balance;
+        vm.prank(caller, origin);
+        bomb.boomOrigin();
+        assert(address(this).balance == b);
+    }
+
+    function checkPrankSelfdestructStoredOwnerFindsContractOwner(address who) public {
+        Bomb bomb = new Bomb();
+        vm.deal(address(bomb), 1);
+        uint256 b = address(this).balance;
+        vm.prank(who);
+        bomb.setOwner();
+        bomb.boomOwner();
+        assert(address(this).balance == b);
+    }
+
+    function checkPrankSelfdestructCreditsBeneficiary(address who) public {
+        Bomb bomb = new Bomb();
+        vm.assume(who != address(bomb));
+        vm.deal(address(bomb), 1);
+        uint256 before = who.balance;
+        vm.prank(who);
+        bomb.boom();
+        assert(address(bomb).balance == 0);
+        assert(who.balance == before + 1);
+    }
+
     function checkPrankCoinbaseForksContractCaller(address who) public {
         ConcreteSenderConsumer consumer = new ConcreteSenderConsumer();
         vm.prank(who);
-        consumer.setCoinbaseToContractSender();
-        assert(block.coinbase != address(fundedPeer));
+        consumer.setCoinbaseToSender();
+        assert(block.coinbase != address(consumer));
+    }
+
+    function checkPrankCoinbaseTracksSymbolicAndConcreteUpdates(address who) public {
+        ConcreteSenderConsumer consumer = new ConcreteSenderConsumer();
+        vm.prank(who);
+        consumer.setCoinbaseToSender();
+        assert(block.coinbase == who);
+        vm.coinbase(address(fundedPeer));
+        assert(block.coinbase == address(fundedPeer));
     }
 
     /// forge-config: default.symbolic.max_calldata_bytes = 68
@@ -11565,21 +11616,25 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 13 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+Ran 17 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesExpectCallOnCodelessAccount(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesMockFunctionOnCodelessAccount(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCoinbaseForksContractCaller(address) ([METRICS])
+[PASS] checkPrankCoinbaseTracksSymbolicAndConcreteUpdates(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCreateCalldataForksContractCaller(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankSelfdestructBeneficiaryFindsContractCaller(address) ([METRICS])
+[PASS] checkPrankSelfdestructCreditsBeneficiary(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankSelfdestructOriginFindsContractOrigin(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankSelfdestructStoredOwnerFindsContractOwner(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankValueRefundIteUpdatesCodelessBalance(address,bool) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankValueRefundWithHighBitUpdatesCodelessBalance(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenCreateAliasesFundedCreator(address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenValueCallAliasesFundedContract(address) ([METRICS])
 [PASS] checkStartPrankStatelessThenValueCallPreservesBalances(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStaticThenIsolatedCallBumpsConcreteNonce(address) ([METRICS])
-Suite result: FAILED. 1 passed; 12 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 14 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

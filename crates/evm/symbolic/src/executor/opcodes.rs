@@ -1517,11 +1517,17 @@ impl SymbolicExecutor {
                 // A fresh symbolic beneficiary slot never aliases an existing account, so the
                 // credit would ignore the balance the beneficiary already holds.
                 let beneficiary = state.stack.pop()?.address_operand(&mut self.cx);
-                let beneficiary = word_to_address(state.expect_constrained_word(
-                    &mut self.cx,
-                    beneficiary,
-                    "symbolic SELFDESTRUCT beneficiary",
-                )?);
+                let beneficiary = if let Some(word) =
+                    state.constrained_word(&mut self.cx, &beneficiary)
+                {
+                    word_to_address(word)
+                } else if state.world.is_pranked_address(&beneficiary) {
+                    // A pranked beneficiary already forked over every known concrete account
+                    // above, so the remaining branch resolves to its representative slot.
+                    state.alias_pranked_address(&mut self.cx, executor, beneficiary)
+                } else {
+                    return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
+                };
                 if spec_id < SpecId::CANCUN
                     || state.world.was_created_in_current_transaction(state.address)
                 {

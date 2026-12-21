@@ -1049,6 +1049,9 @@ impl SymbolicExecutor {
             let store_word = store
                 .then(|| read_abi_word_arg(&mut self.cx, memory, args_offset, 0))
                 .transpose()?;
+            let coinbase_word = (selector == coinbaseCall::SELECTOR)
+                .then(|| read_abi_word_arg(&mut self.cx, memory, args_offset, 0))
+                .transpose()?;
             let leading_words = if [
                 etchCall::SELECTOR,
                 setNonceCall::SELECTOR,
@@ -1108,8 +1111,7 @@ impl SymbolicExecutor {
             {
                 words = self.create_prank_targets(executor, state, words);
             }
-            if selector == coinbaseCall::SELECTOR {
-                let word = read_abi_word_arg(&mut self.cx, memory, args_offset, 0)?;
+            if let Some(word) = coinbase_word {
                 words =
                     self.known_pranked_words(executor, state, std::slice::from_ref(&word), words);
             }
@@ -1237,14 +1239,20 @@ impl SymbolicExecutor {
             }
             for pranked in state.world.pranked_words_in(expr) {
                 let address = pranked.clone().address_operand(&mut self.cx);
-                if !words.iter().any(|(known, _)| *known == pranked)
-                    && state.constrained_word(&mut self.cx, &address).is_none()
-                {
-                    let known = candidates
-                        .get_or_insert_with(|| state.world.concrete_alias_candidates(executor));
-                    if !known.is_empty() {
-                        words.push((pranked, known.clone()));
-                    }
+                if state.constrained_word(&mut self.cx, &address).is_some() {
+                    continue;
+                }
+                let known = candidates
+                    .get_or_insert_with(|| state.world.concrete_alias_candidates(executor));
+                if known.is_empty() {
+                    continue;
+                }
+                if let Some((_, existing)) = words.iter_mut().find(|(word, _)| *word == pranked) {
+                    existing.extend(known.iter().copied());
+                    existing.sort_unstable();
+                    existing.dedup();
+                } else {
+                    words.push((pranked, known.clone()));
                 }
             }
         }
@@ -2772,14 +2780,18 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             coinbaseCall::SELECTOR => {
-                let coinbase = read_abi_constrained_address_arg(
-                    &mut self.cx,
-                    state,
-                    args_offset,
-                    0,
-                    "symbolic vm.coinbase value",
-                )?;
-                state.block.coinbase = coinbase;
+                let word = read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?
+                    .address_operand(&mut self.cx);
+                if let Some(value) = state.constrained_word(&mut self.cx, &word) {
+                    state.block.coinbase = word_to_address(value);
+                    state.block.coinbase_word = None;
+                } else if state.world.is_pranked_address(&word) {
+                    state.block.coinbase =
+                        state.alias_pranked_address(&mut self.cx, executor, word.clone());
+                    state.block.coinbase_word = Some(word);
+                } else {
+                    return Err(SymbolicError::Unsupported("symbolic vm.coinbase value"));
+                }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             getBlockNumberCall::SELECTOR => {
