@@ -1,11 +1,10 @@
 //! Sequential Monad simulation owns its block cursor independently of local script execution.
 
-use super::{PreSimulationState, RpcSimulationContext, SimulatedTransaction, SimulationOutcome};
+use super::{PreSimulationState, RpcSimulationContext, Simulation};
 use crate::{
     ScriptResult,
     runner::{GasSearch, ScriptRunner, needs_more_gas},
     simulate::FilledTransactionsState,
-    transaction::ScriptTransactionBuilder,
 };
 use alloy_consensus::transaction::Recovered;
 use alloy_eips::eip7702::SignedAuthorization;
@@ -14,14 +13,14 @@ use alloy_primitives::{Address, Bytes, TxKind, U256, map::HashMap};
 use alloy_provider::Provider;
 use alloy_rpc_types::TransactionRequest;
 use evm2::interpreter::InstrStop;
-use eyre::{Result, WrapErr};
+use eyre::Result;
 use foundry_common::{FoundryTransactionBuilder, TransactionMaybeSigned};
 use foundry_evm::{
     core::evm::{
         BlockContext, ChainFor, EvmEnvFor, EvmFactoryFor, FoundryEvmFactory, FoundryTxConversion,
         MonadEvmNetwork, TxFor, TypesFor,
     },
-    executors::{EvmError, RawCallResult},
+    executors::{EvmError, Executor, RawCallResult},
 };
 
 struct MonadSimulation {
@@ -177,6 +176,24 @@ impl MonadSimulation {
     }
 }
 
+impl Simulation<MonadEvmNetwork> for MonadSimulation {
+    fn simulate(
+        &mut self,
+        transaction: &TransactionMaybeSigned<Ethereum>,
+        is_fixed_gas_limit: bool,
+    ) -> Result<ScriptResult<Ethereum>> {
+        Self::simulate(self, transaction, is_fixed_gas_limit)
+    }
+
+    fn advance_block(&mut self) {
+        Self::advance_block(self)
+    }
+
+    fn executor(&self) -> &Executor<MonadEvmNetwork> {
+        &self.runner.executor
+    }
+}
+
 impl PreSimulationState<MonadEvmNetwork> {
     pub(crate) async fn fill_monad_metadata(
         mut self,
@@ -197,51 +214,7 @@ impl PreSimulationState<MonadEvmNetwork> {
         }
         let transactions =
             self.transaction_metadata(|rpc| &contexts.get(rpc).expect("invalid rpc url").decoder)?;
-        self.show_simulation_header()?;
-        let results = transactions
-            .into_iter()
-            .map(|transaction| {
-                let rpc = transaction.rpc.clone();
-                let simulation = &mut contexts.get_mut(&rpc).expect("invalid rpc url").runner;
-
-                let tx = transaction.tx();
-                let to = tx.to();
-                let result = simulation
-                    .simulate(tx, transaction.is_fixed_gas_limit)
-                    .wrap_err("Internal EVM error during simulation")?;
-                if !result.success {
-                    return Ok(SimulationOutcome {
-                        rpc,
-                        transaction: SimulatedTransaction::Failed,
-                        traces: result.traces,
-                    });
-                }
-                if self.args.slow {
-                    simulation.advance_block();
-                }
-                let is_noop = if let Some(to) = to {
-                    simulation.runner.executor.is_empty_code(to)?
-                        && tx.value().unwrap_or_default().is_zero()
-                } else {
-                    false
-                };
-                let transaction = ScriptTransactionBuilder::from(transaction)
-                    .with_execution_result(
-                        &result,
-                        self.args.gas_estimate_multiplier,
-                        self.execution_artifacts.rpc_data.chain_ids.get(&rpc).copied(),
-                        self.execution_artifacts.rpc_data.hardforks.get(&rpc).copied(),
-                        &self.build_data,
-                    )?
-                    .build();
-                eyre::Ok(SimulationOutcome {
-                    rpc,
-                    transaction: SimulatedTransaction::succeeded(transaction, is_noop),
-                    traces: result.traces,
-                })
-            })
-            .collect::<Vec<_>>();
-        let transactions = self.collect_simulation_results(results, &contexts).await?;
+        let transactions = self.simulate_and_fill_with_contexts(transactions, contexts).await?;
         Ok(self.into_filled(transactions))
     }
 }
