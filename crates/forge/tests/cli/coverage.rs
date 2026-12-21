@@ -3743,6 +3743,56 @@ BRDA:9,1,0,3
     );
 }
 
+// With the optimizer, `setA` and `setC` compile to one body that both run, so no count belongs to
+// either. Their lines, functions and branches report no hits together, and `setB` keeps its own.
+#[forgetest]
+fn identical_require_bodies_report_no_hits_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "R.sol",
+        r#"
+contract R {
+    uint256 public x;
+    function setA(uint256 v) external { require(v > 10, "small"); x = v; }
+    function setB(uint256 v) external { require(v > 11, "other"); x = v + 1; }
+    function setC(uint256 v) external { require(v > 10, "small"); x = v; }
+}
+"#,
+    );
+    prj.add_test(
+        "R.t.sol",
+        r#"
+import "../src/R.sol";
+
+contract RTest {
+    function testRun() public {
+        R r = new R();
+        r.setA(20);
+        r.setA(30);
+        r.setB(40);
+        r.setC(50);
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/R.sol
+DA:6,0
+...
+DA:7,1
+...
+DA:8,0
+...
+LF:3
+LH:1
+...
+"#]],
+    );
+}
+
 // An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
 // calls only when nothing else can run that function. Every `never` below is not compiled and its
 // function runs another way, so no arm may report hits, while the live control reports its own.

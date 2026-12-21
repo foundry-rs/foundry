@@ -173,6 +173,13 @@ pub fn find_anchors(
                     .map(|(anchor, entries)| (anchor, None, entries)),
             }
             .or_else(|error| recover().ok_or(error))
+            .and_then(|found| {
+                if matches!(item.kind, CoverageItemKind::Branch { .. }) {
+                    index.branch_unshared(found, anchor_loc, &reach)
+                } else {
+                    Ok(found)
+                }
+            })
             .inspect_err(|err| warn!(%item, %err, "could not find anchor"))
             .ok()
         })
@@ -658,6 +665,33 @@ impl<'a> AnchorIndex<'a> {
                 "the code of {loc} is shared by external functions that do not call its function"
             )
         })
+    }
+
+    /// Applies [`Self::unshared`] to a branch path. A path that counts a taken edge counts the
+    /// executions of its jump, which cannot be told apart when other functions run the jump's
+    /// code, so it gets no count. Any other path counts without the entries of those functions.
+    fn branch_unshared(
+        &self,
+        (anchor, jump, mut entries): EdgeAnchor,
+        loc: &SourceLocation,
+        reach: &Reach<'_>,
+    ) -> eyre::Result<EdgeAnchor> {
+        if let Some(jump) = jump {
+            let at_jump = ItemAnchor { instruction: jump, item_id: anchor.item_id };
+            ensure!(
+                self.unshared(at_jump, loc, reach)?.1.is_empty(),
+                "the branch of {loc} is shared"
+            );
+            return Ok((anchor, Some(jump), entries));
+        }
+        let (anchor, shared) = self.unshared(anchor, loc, reach)?;
+        // The path may already count without the entries of foreign functions.
+        for entry in shared {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        Ok((anchor, None, entries))
     }
 
     /// Returns the jumps that enter the block of the instruction `ic` from functions that cannot
