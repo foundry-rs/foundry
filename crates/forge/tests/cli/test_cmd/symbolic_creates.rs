@@ -2568,6 +2568,16 @@ contract SymbolicDeployCodeArgs is Test {
         assert(Box(vm.deployCode(BOX, abi.encode(x))).x() != 42);
     }
 
+    // Forge rejects an artifact length past the input, which must not be read.
+    function checkHugeArtifactLength(uint256 value) public {
+        bytes memory data = abi.encodeWithSignature("deployCode(string,uint256)", BOX, value);
+        assembly {
+            mstore(add(data, 100), shl(63, 1))
+        }
+        (bool ok,) = address(vm).call(data);
+        assert(ok);
+    }
+
     // Forge rejects an input that ends inside the constructor args.
     function checkTruncatedArgs(uint256 x) public {
         bytes memory data = abi.encodeWithSignature("deployCode(string,bytes)", BOX, abi.encode(x));
@@ -2627,14 +2637,15 @@ contract Reverting {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 6 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
+Ran 7 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkHugeArtifactLength(uint256) ([METRICS])
 [PASS] checkPrankedPayerAndRevert(uint256) ([METRICS])
 [PASS] checkSymbolicArgs(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicArgsCounterexample(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkTruncatedArgs(uint256) ([METRICS])
 [PASS] checkValue(uint256) ([METRICS])
 [PASS] checkValueNoArgs() ([METRICS])
-Suite result: FAILED. 4 passed; 2 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 4 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
