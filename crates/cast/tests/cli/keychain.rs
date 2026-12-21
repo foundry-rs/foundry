@@ -1,6 +1,6 @@
 //! CLI tests for `cast keychain` subcommands.
 
-use crate::PRECOMPUTED_VADDR_SALT_FOR_ADDR1;
+use crate::{EIP7702_PROMPT, PRECOMPUTED_VADDR_SALT_FOR_ADDR1};
 use alloy_consensus::{TxEnvelope, transaction::SignerRecoverable};
 use alloy_eips::{Decodable2718, Encodable2718};
 use alloy_primitives::{Address, B256, U256, hex};
@@ -535,146 +535,75 @@ async fn keychain_rejects_remote_sponsor_instead_of_ignoring_it(cmd: _) {
     assert!(stderr.contains("--sponsor-url is not supported by cast keychain"), "{stderr}");
 }
 
-// Offline: signing an admin key authorization round-trips `is_admin`/`account` into the JSON.
 #[casttest]
-fn key_authorization_sign_admin_emits_admin_json(cmd: _) {
-    // `sign --admin` derives the bound account from the signer (it has no auth-level --account),
-    // so signing with PK1 binds the authorization to ADDR1.
-    let output = cmd
-        .args([
-            "key-authorization",
-            "sign",
-            accounts::ADDR2,
-            "--chain-id",
-            "31337",
-            "--admin",
-            "--private-key",
-            accounts::PK1,
-            "--json",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
+fn key_authorization_signed_admin_round_trip(cmd: _) {
+    let sign = [
+        "key-authorization",
+        "sign",
+        accounts::ADDR2,
+        "--chain-id",
+        "31337",
+        "--admin",
+        "--private-key",
+        accounts::PK1,
+    ];
+    let signed = cmd.args(sign).assert_success().get_output().stdout_lossy();
+    let signed = signed.trim();
+    assert!(signed.starts_with("0x"));
 
-    let parsed: serde_json::Value = parse_json(output.trim())
-        .expect("cast key-authorization sign --admin --json should emit valid JSON");
-    assert_eq!(parsed["is_admin"], serde_json::Value::Bool(true), "got: {output}");
-    // The bound account equals the signer (ADDR1), not the authorized key (ADDR2).
-    assert_eq!(
-        parsed["account"].as_str().map(str::to_lowercase),
-        Some(accounts::ADDR1.to_lowercase()),
-        "got: {output}"
+    // The signer binds the authorization to its own account, not the authorized key.
+    let root = accounts::ADDR1.to_lowercase();
+    cmd.cast_fuse().args(sign).arg("--json").assert_json_stdout(
+        json!({
+            "signed_key_authorization": signed,
+            "signature_hash": "0xf9240b1b25e75cf9a56824e55dc3c7c8a13913786d4c28d4b1bee408ba79f9a4",
+            "rlp_length": 121,
+            "signer": root,
+            "authorized_key_type": "secp256k1",
+            "signature_type": "secp256k1",
+            "witness": null,
+            "is_admin": true,
+            "account": root,
+        })
+        .to_string(),
     );
-    assert!(
-        parsed["signed_key_authorization"].as_str().is_some_and(|s| s.starts_with("0x")),
-        "got: {output}"
+
+    let inspect = ["key-authorization", "inspect", signed];
+    cmd.cast_fuse().args(inspect).arg("--json").assert_json_stdout(
+        json!({
+            "signed": true,
+            "signer": root,
+            "chain_id": 31337,
+            "key_address": accounts::ADDR2.to_lowercase(),
+            "key_type": "secp256k1",
+            "is_admin": true,
+            "account": root,
+            "expiry": null,
+            "witness": null,
+            "enforce_limits": false,
+            "scoped_calls": false,
+        })
+        .to_string(),
     );
-}
 
-// Offline: `--admin` without `--account` is rejected before any signing happens.
-#[casttest]
-fn key_authorization_encode_admin_requires_account(cmd: _) {
-    let stderr = cmd
-        .args(["key-authorization", "encode", accounts::ADDR2, "--chain-id", "31337", "--admin"])
-        .assert_failure()
-        .get_output()
-        .stderr_lossy();
-
-    assert!(stderr.contains("--admin requires --account"), "unexpected stderr:\n{stderr}");
-}
-
-// Offline: an admin key authorization cannot carry an expiry.
-#[casttest]
-fn key_authorization_encode_admin_rejects_expiry(cmd: _) {
-    let stderr = cmd
-        .args([
-            "key-authorization",
-            "encode",
-            accounts::ADDR2,
-            "--chain-id",
-            "31337",
-            "--admin",
-            "--account",
+    cmd.cast_fuse().args(inspect).args(["--account", accounts::ADDR2]).assert_failure().stderr_eq(
+        format!(
+            "Error: key authorization is bound to account {} but {} was expected\n",
             accounts::ADDR1,
-            "--expiry",
-            "1782647677",
-        ])
-        .assert_failure()
-        .get_output()
-        .stderr_lossy();
-
-    assert!(stderr.contains("--expiry"), "unexpected stderr:\n{stderr}");
-}
-
-// Offline: `key-authorization inspect` decodes a signed admin authorization and exposes T6 fields.
-#[casttest]
-fn key_authorization_inspect_signed_admin_json(cmd: _) {
-    let signed = cmd
-        .args([
-            "key-authorization",
-            "sign",
-            accounts::ADDR2,
-            "--chain-id",
-            "31337",
-            "--admin",
-            "--private-key",
-            accounts::PK1, // root account ADDR1; the bound account is derived from the signer
-        ])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let signed = signed.trim().to_string();
-
-    let output = cmd
-        .cast_fuse()
-        .args(["key-authorization", "inspect", &signed, "--json"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-
-    let parsed: serde_json::Value = parse_json(output.trim())
-        .expect("cast key-authorization inspect --json should emit valid JSON");
-    assert_eq!(parsed["signed"], serde_json::Value::Bool(true), "got: {output}");
-    assert_eq!(parsed["is_admin"], serde_json::Value::Bool(true), "got: {output}");
-    assert_eq!(
-        parsed["account"].as_str().map(str::to_lowercase),
-        Some(accounts::ADDR1.to_lowercase()),
-        "got: {output}"
-    );
-    assert_eq!(
-        parsed["signer"].as_str().map(str::to_lowercase),
-        Some(accounts::ADDR1.to_lowercase()),
-        "got: {output}"
+            accounts::ADDR2
+        ),
     );
 }
 
-// Offline: inspecting with a mismatched `--account` rejects a replayed admin authorization.
 #[casttest]
-fn key_authorization_inspect_account_mismatch_rejected(cmd: _) {
-    let signed = cmd
-        .args([
-            "key-authorization",
-            "sign",
-            accounts::ADDR2,
-            "--chain-id",
-            "31337",
-            "--admin",
-            "--private-key",
-            accounts::PK1, // bound to ADDR1
-        ])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let signed = signed.trim().to_string();
-
-    let stderr = cmd
-        .cast_fuse()
-        .args(["key-authorization", "inspect", &signed, "--account", accounts::ADDR2])
+fn key_authorization_encode_admin_constraints(cmd: _) {
+    let encode = ["key-authorization", "encode", accounts::ADDR2, "--chain-id", "31337", "--admin"];
+    cmd.args(encode).assert_failure().stderr_eq("Error: --admin requires --account\n");
+    cmd.cast_fuse()
+        .args(encode)
+        .args(["--account", accounts::ADDR1, "--expiry", "1782647677"])
         .assert_failure()
-        .get_output()
-        .stderr_lossy();
-
-    assert!(stderr.contains("is bound to account"), "unexpected stderr:\n{stderr}");
+        .stderr_eq("Error: --admin cannot be combined with --expiry\n");
 }
 
 // On-chain (T6): authorize an admin key, then confirm it via `keychain is-admin --json`.
@@ -1559,12 +1488,7 @@ fn keychain_eip7702_auth_disclosure(cmd: _) {
         .stdin("n\n")
         .assert_success()
         .stdout_eq(str![""])
-        .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+        .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 
     let stderr =
         cmd.cast_fuse().args(args).arg("--force").assert_failure().get_output().stderr_lossy();
@@ -1637,15 +1561,10 @@ async fn wallet_session_revoke_revokes_provisioned_key_on_chain(cmd: _) {
         "--rpc-url",
         &rpc,
     ])
-        .stdin("n\n")
-        .assert_success()
-        .stdout_eq(str![""])
-        .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+    .stdin("n\n")
+    .assert_success()
+    .stdout_eq(str![""])
+    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
     assert_accounts_store_key_signable(tempo_home.path(), "aborted revoke");
 
     cmd.cast_fuse();

@@ -2056,16 +2056,10 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             }
         }
 
-        // Insert `targetArtifacts` into the executor `targeted_abi`, if they have not been seen
-        // before.
+        // Keep excluded targets in the map. An empty map would allow unrelated artifacts.
         for contract in targeted_artifacts {
             let identifier = self.validate_selected_contract(contract, &[])?;
-
-            if !self.artifact_filters.targeted.contains_key(&identifier)
-                && !self.artifact_filters.excluded.contains(&identifier)
-            {
-                self.artifact_filters.targeted.insert(identifier, vec![]);
-            }
+            self.artifact_filters.targeted.entry(identifier).or_default();
         }
         Ok(())
     }

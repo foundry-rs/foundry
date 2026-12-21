@@ -322,6 +322,10 @@ pub(crate) struct PathState {
     /// Account of the first call that reverted in or below this frame since it was entered,
     /// which Forge reports as the `vm.assumeNoRevert` reverter.
     pub(crate) first_reverted_callee: Option<Address>,
+    /// Account of the first call that reverted anywhere in the run, also in a storage hook
+    /// callback, which Forge's inspector stack reports as the reverter for
+    /// `fuzz.fail_on_revert`.
+    pub(crate) reverter: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
     /// Whether the test frame ended in a revert that a `vm.expectRevert` settled, whose writes
@@ -422,6 +426,7 @@ impl PathState {
             outer_expected_revert: false,
             first_failed_callee: None,
             first_reverted_callee: None,
+            reverter: None,
             assertion_failed: false,
             test_revert_expected: false,
             state_snapshot_failure: false,
@@ -476,6 +481,8 @@ impl PathState {
         self.storage_store_hooks.extend(executor.storage_store_hooks.iter().copied());
         self.mapping_storage_store_hooks
             .extend(executor.mapping_storage_store_hooks.iter().copied());
+        self.world.next_snapshot_id = executor.next_snapshot_id;
+        self.world.backend_snapshots = executor.backend_snapshots.iter().copied().collect();
         if executor.expects_safe_memory {
             return Err(SymbolicError::Unsupported(
                 "symbolic vm.expectSafeMemory inherited from setUp",
@@ -715,11 +722,17 @@ impl PathState {
         result
     }
 
-    /// Adds the equalities that the world's latest storage reads at fixed symbolic keys made.
+    /// Adds the equalities that the world's latest storage reads at fixed symbolic keys made, and
+    /// the preferences their zero-init reads made.
     pub(crate) fn link_slot_symbols(&mut self) {
         for link in self.world.take_slot_symbol_links() {
             if !self.constraints.contains(&link) {
                 self.constraints.push(link);
+            }
+        }
+        for preference in self.world.take_unaliased_slot_preferences() {
+            if !self.witness_preferences.contains(&preference) {
+                self.witness_preferences.push(preference);
             }
         }
     }
@@ -909,6 +922,7 @@ impl PathState {
 
     /// Takes the cheatcode state of `other`, which survives reverts and exceptional halts.
     fn take_inspector_state(&mut self, other: &mut Self) {
+        self.reverter = other.reverter;
         self.access_record = other.access_record.take();
         self.block = other.block.clone();
         self.gas_price = other.gas_price.clone();
@@ -2927,9 +2941,14 @@ pub(crate) struct SymbolicWorld {
     state: Arc<SymbolicWorldState>,
     snapshots: HashMap<U256, SymbolicSnapshot>,
     next_snapshot_id: u64,
+    /// Snapshots the backend held when the run started, whose state the world cannot restore.
+    backend_snapshots: HashSet<U256>,
     /// Equalities between the value a read at a fixed symbolic key draws and the first value of
     /// its slot, for the path to add to its constraints.
     slot_symbol_links: Vec<SymBoolExpr>,
+    /// Conditions that zero-init reads at symbolic keys did not alias a slot `setUp` wrote at a
+    /// key the run did not recognize, for the path to prefer in its counterexample models.
+    unaliased_slot_preferences: Vec<SymBoolExpr>,
     /// While a read through a symbolic address reads one account it may denote, the condition
     /// that it denotes that account. The read happens only where the condition holds.
     symbolic_account_guard: Option<SymBoolExpr>,
@@ -3748,11 +3767,12 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn delete_snapshot(&mut self, id: U256) -> bool {
-        self.snapshots.remove(&id).is_some()
+        self.snapshots.remove(&id).is_some() || self.backend_snapshots.remove(&id)
     }
 
     pub(crate) fn delete_snapshots(&mut self) {
         self.snapshots.clear();
+        self.backend_snapshots.clear();
     }
 
     /// Takes `other`'s snapshot registry; like Forge's backend, a failed call keeps the snapshots
@@ -3760,6 +3780,12 @@ impl SymbolicWorld {
     pub(crate) fn take_snapshots_from(&mut self, other: &mut Self) {
         self.snapshots = std::mem::take(&mut other.snapshots);
         self.next_snapshot_id = other.next_snapshot_id;
+        self.backend_snapshots = std::mem::take(&mut other.backend_snapshots);
+    }
+
+    /// Returns whether `id` is a snapshot the backend held when the run started.
+    pub(crate) fn is_backend_snapshot(&self, id: U256) -> bool {
+        self.backend_snapshots.contains(&id)
     }
 
     pub(crate) fn storage_base(
@@ -3787,7 +3813,7 @@ impl SymbolicWorld {
             }
             // Unwritten slots are zero under zero-init and abstract otherwise, but the backend's
             // cached slots, such as the slots `setUp` wrote, are known concrete state.
-            let mut value = if self.zero_init_symbolic_storage {
+            let value = if self.zero_init_symbolic_storage {
                 SymExpr::zero(cx)
             } else {
                 let name = symbolic_storage_symbol(cx, address, key);
@@ -3800,14 +3826,7 @@ impl SymbolicWorld {
                 }
                 SymExpr::get_var(cx, name)
             };
-            for (slot, slot_value) in executor.backend.storage_slots(address) {
-                if self.zero_init_symbolic_storage && slot_value.is_zero() {
-                    continue;
-                }
-                let slot = SymExpr::constant(cx, slot);
-                let slot_value = SymExpr::constant(cx, slot_value);
-                value = key.clone().select_storage_write(cx, slot, slot_value, value);
-            }
+            let value = self.select_cached_slots(cx, executor, address, key, value);
             Arc::make_mut(&mut self.state)
                 .symbolic_key_base_reads
                 .insert((address, key.clone()), value.clone());
@@ -4130,7 +4149,7 @@ impl SymbolicWorld {
     /// Returns the value that Forge's journal holds at `key` of `address` below the writes of
     /// this world: the value a live read drew and saved there, or else the value before the run.
     fn journal_storage_word(
-        &self,
+        &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
@@ -4161,7 +4180,7 @@ impl SymbolicWorld {
     /// Returns the value of `key` of `address` before the run, which Forge's journal holds
     /// where no live read saved a draw and no write landed.
     fn original_storage_word(
-        &self,
+        &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
@@ -4181,7 +4200,7 @@ impl SymbolicWorld {
         // storage and its copies hold zero there, where Forge draws.
         let arbitrary = self.arbitrary_storage_accounts.contains_key(&address)
             || self.arbitrary_storage_copies.contains_key(&address);
-        let mut value = if self.zero_init_symbolic_storage
+        let value = if self.zero_init_symbolic_storage
             || (arbitrary && executor.active_fork_id.is_none())
         {
             SymExpr::zero(cx)
@@ -4189,12 +4208,33 @@ impl SymbolicWorld {
             let symbol = original_storage_symbol(cx, address, key);
             SymExpr::get_var(cx, symbol)
         };
+        Ok(self.select_cached_slots(cx, executor, address, key, value))
+    }
+
+    /// Returns `value` with the backend's cached slots of `address` selected where `key` names
+    /// them, such as the slots `setUp` wrote.
+    fn select_cached_slots(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        key: &SymExpr,
+        mut value: SymExpr,
+    ) -> SymExpr {
         for (slot, slot_value) in executor.backend.storage_slots(address) {
+            if self.zero_init_symbolic_storage && slot_value.is_zero() {
+                continue;
+            }
             let slot = SymExpr::constant(cx, slot);
             let slot_value = SymExpr::constant(cx, slot_value);
-            value = key.clone().select_storage_write(cx, slot, slot_value, value);
+            value = if self.zero_init_symbolic_storage {
+                let preferences = &mut self.unaliased_slot_preferences;
+                key.clone().select_cached_storage_slot(cx, slot, slot_value, value, preferences)
+            } else {
+                key.clone().select_storage_write(cx, slot, slot_value, value)
+            };
         }
-        Ok(value)
+        value
     }
 
     /// Returns the symbol of the first read of `slot` of `address` at a concrete key, and records
@@ -4210,6 +4250,11 @@ impl SymbolicWorld {
     /// Returns the equalities that reads at fixed symbolic keys made since the last call.
     pub(crate) fn take_slot_symbol_links(&mut self) -> Vec<SymBoolExpr> {
         std::mem::take(&mut self.slot_symbol_links)
+    }
+
+    /// Returns the preferences that zero-init reads at symbolic keys made since the last call.
+    pub(crate) fn take_unaliased_slot_preferences(&mut self) -> Vec<SymBoolExpr> {
+        std::mem::take(&mut self.unaliased_slot_preferences)
     }
 
     /// Marks `slot` of `address` as written by `vm.store` where `guard` holds. Like Forge's
