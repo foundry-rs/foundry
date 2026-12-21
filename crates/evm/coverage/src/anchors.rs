@@ -746,11 +746,11 @@ impl<'a> AnchorIndex<'a> {
                     return None;
                 }
             } else {
-                match self.bytecode.get(jump)? {
-                    &opcode::JUMPI if self.bytecode.get(jump + 1) != Some(&opcode::JUMPDEST) => {
+                match *self.bytecode.get(jump)? {
+                    opcode::JUMPI if self.bytecode.get(jump + 1) != Some(&opcode::JUMPDEST) => {
                         entries.push((jump as u32, true));
                     }
-                    &opcode::JUMP => entries.push((jump as u32, false)),
+                    opcode::JUMP => entries.push((jump as u32, false)),
                     _ => return None,
                 }
             }
