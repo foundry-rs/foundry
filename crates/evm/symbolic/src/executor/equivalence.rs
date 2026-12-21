@@ -368,6 +368,10 @@ impl SymbolicExecutor {
         let cx = &mut self.cx;
         let mut root = PathState::new(cx, input.address, input.sender, U256::ZERO, calldata, false);
         root.apply_executor_env(cx, &input.executor)?;
+        // Equivalence mode runs without forks or cheatcodes, so Foundry's default persistent
+        // accounts (`CHEATCODE_ADDRESS`, `DEFAULT_CREATE2_DEPLOYER`, `CALLER`) are ordinary
+        // accounts and must not block alias settlement.
+        root.persistent_accounts.clear();
         root.world.set_storage_layout(self.config.storage_layout);
         root.world.clear_transaction_scoped_state(cx);
         root.world.install_code(input.address, code.clone());
