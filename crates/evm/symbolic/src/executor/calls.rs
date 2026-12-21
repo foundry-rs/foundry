@@ -1251,6 +1251,8 @@ impl SymbolicExecutor {
                         used_paths,
                         selector,
                         concrete_in_offset,
+                        &in_size_word,
+                        in_size,
                         out_offset.clone(),
                         &out_size,
                     )?
