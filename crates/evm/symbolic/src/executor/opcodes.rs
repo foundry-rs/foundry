@@ -1189,8 +1189,25 @@ impl SymbolicExecutor {
             opcode::JUMPI => {
                 let dest = state.stack.pop()?;
                 let cond = state.stack.pop()?;
-                match cond.as_const().map(|value| !value.is_zero()) {
+                let mut cached_true_cond = None;
+                let decided = cond.as_const().map(|value| !value.is_zero()).or_else(|| {
+                    if state.has_deferred_feasibility_check() {
+                        return None;
+                    }
+                    let true_cond = cond.clone().nonzero_bool(&mut self.cx);
+                    let value = state.constrained_bool(&mut self.cx, &true_cond).or_else(|| {
+                        state.constrained_word(&mut self.cx, &cond).map(|word| !word.is_zero())
+                    });
+                    cached_true_cond = Some(true_cond);
+                    value
+                });
+                match decided {
                     Some(true) => {
+                        if let Some(true_cond) = cached_true_cond
+                            && !state.constraints.contains(&true_cond)
+                        {
+                            state.constraints.push(true_cond);
+                        }
                         let Some(dest) = self.resolve_jump_destination(
                             state,
                             code,
@@ -1206,9 +1223,17 @@ impl SymbolicExecutor {
                         }
                         state.pc = dest;
                     }
-                    Some(false) => {}
+                    Some(false) => {
+                        if let Some(true_cond) = cached_true_cond {
+                            let false_cond = true_cond.not(&mut self.cx);
+                            if !state.constraints.contains(&false_cond) {
+                                state.constraints.push(false_cond);
+                            }
+                        }
+                    }
                     None => {
-                        let true_cond = cond.clone().nonzero_bool(&mut self.cx);
+                        let true_cond = cached_true_cond
+                            .unwrap_or_else(|| cond.clone().nonzero_bool(&mut self.cx));
                         let dest = match self.resolve_jump_destination(
                             state,
                             code,
