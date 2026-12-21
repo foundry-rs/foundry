@@ -3607,6 +3607,50 @@ end_of_record
     );
 }
 
+// A function that returns an immutable runs the code of the getter of that immutable, which the
+// optimizer merges. The getter was never called, so the function keeps all its calls.
+#[forgetest]
+fn function_merged_with_an_uncalled_getter_keeps_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "E.sol",
+        r#"
+contract E {
+    address public immutable baseAsset;
+    address public immutable other;
+    constructor(address a) { baseAsset = a; other = a; }
+    function asset() external view returns (address) { return baseAsset; }
+}
+"#,
+    );
+    prj.add_test(
+        "E.t.sol",
+        r#"
+import "../src/E.sol";
+
+contract ETest {
+    function testRun() public {
+        E e = new E(address(1));
+        e.asset();
+        e.asset();
+        e.asset();
+    }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
+    let expected = str![[r#"
+TN:
+SF:src/E.sol
+...
+FN:8,E.asset
+FNDA:3,E.asset
+...
+"#]];
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(cmd.args(optimized), expected);
+}
+
 // An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
 // calls only when nothing else can run that function. Every `never` below is not compiled and its
 // function runs another way, so no arm may report hits, while the live control reports its own.
