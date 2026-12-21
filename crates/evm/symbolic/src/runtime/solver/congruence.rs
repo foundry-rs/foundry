@@ -203,6 +203,13 @@ struct ConstraintSymbolGraph {
     unconstrained_ids: HashMap<Symbol, usize>,
 }
 
+struct NodeCouplingMeta {
+    keys: Vec<CouplingKey>,
+    is_const_preimage: bool,
+    preimage_constrained: bool,
+    output_component: Option<usize>,
+}
+
 impl ConstraintSymbolGraph {
     fn from_constraints(constraints: &[SymBoolExpr]) -> Self {
         let mut symbol_index = HashMap::<Symbol, usize>::default();
@@ -255,33 +262,35 @@ impl ConstraintSymbolGraph {
         self.symbol_index.get(&symbol).map(|&idx| self.output_parent[idx])
     }
 
-    fn coupling_keys(
+    fn coupling_meta(
         &mut self,
         output_symbol: Symbol,
         preimage_symbols: &[Symbol],
-    ) -> (Vec<CouplingKey>, bool) {
-        if preimage_symbols.is_empty() {
-            return (vec![CouplingKey::ConstPreimage], true);
-        }
-        let mut keys = Vec::with_capacity(preimage_symbols.len() + 1);
-        let mut has_top_constrained = false;
-        for &sym in preimage_symbols {
-            if let Some(component) = self.preimage_component_of(sym) {
-                has_top_constrained = true;
-                keys.push(CouplingKey::PreimageComponent(component));
-            } else {
-                let next_id = self.unconstrained_ids.len();
-                let id = *self.unconstrained_ids.entry(sym).or_insert(next_id);
-                keys.push(CouplingKey::PreimageSymbol(id));
+    ) -> NodeCouplingMeta {
+        let is_const_preimage = preimage_symbols.is_empty();
+        let output_component = self.output_component_of(output_symbol);
+        let mut keys = Vec::with_capacity(preimage_symbols.len() + 2);
+        let mut preimage_constrained = is_const_preimage;
+        if is_const_preimage {
+            keys.push(CouplingKey::ConstPreimage);
+        } else {
+            for &sym in preimage_symbols {
+                if let Some(component) = self.preimage_component_of(sym) {
+                    preimage_constrained = true;
+                    keys.push(CouplingKey::PreimageComponent(component));
+                } else {
+                    let next_id = self.unconstrained_ids.len();
+                    let id = *self.unconstrained_ids.entry(sym).or_insert(next_id);
+                    keys.push(CouplingKey::PreimageSymbol(id));
+                }
             }
         }
-        if has_top_constrained && let Some(out_component) = self.output_component_of(output_symbol)
-        {
+        if preimage_constrained && let Some(out_component) = output_component {
             keys.push(CouplingKey::ConstrainedOutputComponent(out_component));
         }
         keys.sort_unstable();
         keys.dedup();
-        (keys, has_top_constrained)
+        NodeCouplingMeta { keys, is_const_preimage, preimage_constrained, output_component }
     }
 }
 
@@ -318,18 +327,12 @@ fn collect_active_preimage_symbols(len: Option<&SymExpr>, bytes: &[SymExpr]) -> 
     symbols.into_iter().collect()
 }
 
-fn keccak_coupling_keys(
-    graph: &mut ConstraintSymbolGraph,
-    node: &KeccakNode,
-) -> (Vec<CouplingKey>, bool) {
+fn keccak_coupling_meta(graph: &mut ConstraintSymbolGraph, node: &KeccakNode) -> NodeCouplingMeta {
     let symbols = collect_active_preimage_symbols(Some(&node.len), &node.bytes);
-    graph.coupling_keys(node.symbol, &symbols)
+    graph.coupling_meta(node.symbol, &symbols)
 }
 
-fn hash_coupling_keys(
-    graph: &mut ConstraintSymbolGraph,
-    node: &HashNode,
-) -> (Vec<CouplingKey>, bool) {
+fn hash_coupling_meta(graph: &mut ConstraintSymbolGraph, node: &HashNode) -> NodeCouplingMeta {
     let symbols = if is_sized_hash_algorithm(node.algorithm) {
         if let Some((len, payload)) = node.bytes.split_first() {
             collect_active_preimage_symbols(Some(len), payload)
@@ -339,7 +342,7 @@ fn hash_coupling_keys(
     } else {
         collect_active_preimage_symbols(None, &node.bytes)
     };
-    graph.coupling_keys(node.symbol, &symbols)
+    graph.coupling_meta(node.symbol, &symbols)
 }
 
 fn shares_coupling_key(left: &[CouplingKey], right: &[CouplingKey]) -> bool {
@@ -354,23 +357,58 @@ fn shares_coupling_key(left: &[CouplingKey], right: &[CouplingKey]) -> bool {
     false
 }
 
-/// Splits `bucket` into connected components of at least two indices that share a `CouplingKey`.
-/// Uncoupled hashes fall into singleton components and are skipped in `O(n)` with zero pair checks.
-fn partition_bucket_by_coupling_keys(
-    bucket: &[usize],
-    keys: &[Vec<CouplingKey>],
-) -> Vec<Vec<usize>> {
+fn const_preimage_couples_with(const_meta: &NodeCouplingMeta, other: &NodeCouplingMeta) -> bool {
+    other.preimage_constrained
+        || (const_meta.output_component.is_some()
+            && const_meta.output_component == other.output_component)
+}
+
+fn nodes_couple(left: &NodeCouplingMeta, right: &NodeCouplingMeta) -> bool {
+    shares_coupling_key(&left.keys, &right.keys)
+        || (left.is_const_preimage && const_preimage_couples_with(left, right))
+        || (right.is_const_preimage && const_preimage_couples_with(right, left))
+}
+
+/// Splits `bucket` into connected components of at least two indices that can couple. Uncoupled
+/// hashes fall into singleton components and are skipped in `O(n)` with zero pair checks.
+fn partition_bucket_by_coupling(bucket: &[usize], meta: &[NodeCouplingMeta]) -> Vec<Vec<usize>> {
     if bucket.len() < 2 {
         return Vec::new();
     }
     let mut parent = (0..bucket.len()).collect::<Vec<_>>();
     let mut first_with_key = HashMap::<CouplingKey, usize>::default();
+    let mut first_const_pos = None::<usize>;
+    let mut const_out_components = HashSet::<usize>::default();
     for (pos, &node_idx) in bucket.iter().enumerate() {
-        for &key in &keys[node_idx] {
+        let node_meta = &meta[node_idx];
+        for &key in &node_meta.keys {
             if let Some(&first) = first_with_key.get(&key) {
                 union_roots(&mut parent, first, pos);
             } else {
                 first_with_key.insert(key, pos);
+            }
+        }
+        if node_meta.is_const_preimage {
+            first_const_pos.get_or_insert(pos);
+            if let Some(comp) = node_meta.output_component {
+                const_out_components.insert(comp);
+            }
+        }
+    }
+    if let Some(const_pos) = first_const_pos {
+        // A hash whose preimage folded to constants can match any constrained or output-linked
+        // symbolic preimage in the same bucket.
+        for (pos, &node_idx) in bucket.iter().enumerate() {
+            let node_meta = &meta[node_idx];
+            if node_meta.is_const_preimage {
+                continue;
+            }
+            if node_meta.preimage_constrained
+                || node_meta
+                    .output_component
+                    .is_some_and(|comp| const_out_components.contains(&comp))
+            {
+                union_roots(&mut parent, const_pos, pos);
             }
         }
     }
@@ -388,36 +426,58 @@ fn partition_bucket_by_coupling_keys(
     components
 }
 
-/// Filters `left` and `right` to the indices that share at least one `CouplingKey` with the other
+/// Filters `left` and `right` to the indices that can couple with at least one node on the other
 /// side before running cross-bucket pair checks.
 fn filter_coupled_cross_sides(
     left: &[usize],
     right: &[usize],
-    keys: &[Vec<CouplingKey>],
+    meta: &[NodeCouplingMeta],
 ) -> (Vec<usize>, Vec<usize>) {
     let right_keys =
-        right.iter().flat_map(|&idx| keys[idx].iter().copied()).collect::<HashSet<_>>();
+        right.iter().flat_map(|&idx| meta[idx].keys.iter().copied()).collect::<HashSet<_>>();
+    let right_has_const = right.iter().any(|&idx| meta[idx].is_const_preimage);
+    let right_const_out = right
+        .iter()
+        .filter(|&&idx| meta[idx].is_const_preimage)
+        .filter_map(|&idx| meta[idx].output_component)
+        .collect::<HashSet<_>>();
     let coupled_left = left
         .iter()
         .copied()
-        .filter(|&idx| keys[idx].iter().any(|key| right_keys.contains(key)))
+        .filter(|&idx| {
+            let m = &meta[idx];
+            m.keys.iter().any(|key| right_keys.contains(key))
+                || (right_has_const
+                    && (m.preimage_constrained
+                        || m.output_component.is_some_and(|comp| right_const_out.contains(&comp))))
+        })
         .collect::<Vec<_>>();
     if coupled_left.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let left_keys =
-        coupled_left.iter().flat_map(|&idx| keys[idx].iter().copied()).collect::<HashSet<_>>();
+        coupled_left.iter().flat_map(|&idx| meta[idx].keys.iter().copied()).collect::<HashSet<_>>();
+    let left_has_constrained = coupled_left.iter().any(|&idx| meta[idx].preimage_constrained);
+    let left_out =
+        coupled_left.iter().filter_map(|&idx| meta[idx].output_component).collect::<HashSet<_>>();
     let coupled_right = right
         .iter()
         .copied()
-        .filter(|&idx| keys[idx].iter().any(|key| left_keys.contains(key)))
+        .filter(|&idx| {
+            let m = &meta[idx];
+            m.keys.iter().any(|key| left_keys.contains(key))
+                || (m.is_const_preimage
+                    && (left_has_constrained
+                        || m.output_component.is_some_and(|comp| left_out.contains(&comp))))
+        })
         .collect::<Vec<_>>();
     (coupled_left, coupled_right)
 }
 
 /// Computes compatible `(left, right)` candidate index pairs across all `Keccak` and `Hash`
-/// buckets once, pairing only nodes whose preimages share a symbol/constraint component or whose
-/// constrained outputs are linked by top-level constraints.
+/// buckets once, pairing only nodes whose preimages share a symbol/constraint component, whose
+/// constrained outputs are linked by top-level constraints, or where a constant-preimage hash can
+/// match a constrained or output-linked symbolic hash.
 fn congruence_pairs(collected: &CollectedHashes, constraints: &[SymBoolExpr]) -> CongruencePairs {
     let mut keccak_pairs = Vec::new();
     let mut hash_pairs = Vec::new();
@@ -425,19 +485,19 @@ fn congruence_pairs(collected: &CollectedHashes, constraints: &[SymBoolExpr]) ->
     let mut pair_checks = 0usize;
 
     let mut graph = ConstraintSymbolGraph::from_constraints(constraints);
-    let mut keccak_keys = Vec::with_capacity(collected.keccaks.len());
-    let mut keccak_preimage_constrained = Vec::with_capacity(collected.keccaks.len());
-    for node in &collected.keccaks {
-        let (keys, constrained) = keccak_coupling_keys(&mut graph, node);
-        keccak_keys.push(keys);
-        keccak_preimage_constrained.push(constrained);
-    }
+    let keccak_meta = collected
+        .keccaks
+        .iter()
+        .map(|node| keccak_coupling_meta(&mut graph, node))
+        .collect::<Vec<_>>();
+    let keccak_preimage_constrained =
+        keccak_meta.iter().map(|meta| meta.preimage_constrained).collect::<Vec<_>>();
 
     let keccak_buckets = KeccakBuckets::new(&collected.keccaks);
     for bucket in keccak_buckets.by_const_len.values() {
-        for component in partition_bucket_by_coupling_keys(bucket, &keccak_keys) {
+        for component in partition_bucket_by_coupling(bucket, &keccak_meta) {
             let finished = visit_bucket_pairs(&component, &mut pair_checks, |a, b| {
-                if shares_coupling_key(&keccak_keys[a], &keccak_keys[b])
+                if nodes_couple(&keccak_meta[a], &keccak_meta[b])
                     && may_have_equal_preimage(
                         (&collected.keccaks[a].len, &collected.keccaks[a].bytes),
                         (&collected.keccaks[b].len, &collected.keccaks[b].bytes),
@@ -454,11 +514,9 @@ fn congruence_pairs(collected: &CollectedHashes, constraints: &[SymBoolExpr]) ->
     }
 
     if !keccak_buckets.symbolic_len.is_empty() {
-        for component in
-            partition_bucket_by_coupling_keys(&keccak_buckets.symbolic_len, &keccak_keys)
-        {
+        for component in partition_bucket_by_coupling(&keccak_buckets.symbolic_len, &keccak_meta) {
             let finished = visit_bucket_pairs(&component, &mut pair_checks, |a, b| {
-                if shares_coupling_key(&keccak_keys[a], &keccak_keys[b])
+                if nodes_couple(&keccak_meta[a], &keccak_meta[b])
                     && may_have_equal_preimage(
                         (&collected.keccaks[a].len, &collected.keccaks[a].bytes),
                         (&collected.keccaks[b].len, &collected.keccaks[b].bytes),
@@ -483,13 +541,13 @@ fn congruence_pairs(collected: &CollectedHashes, constraints: &[SymBoolExpr]) ->
                 continue;
             }
             let (coupled_sym, coupled_const) =
-                filter_coupled_cross_sides(&compatible_sym, bucket, &keccak_keys);
+                filter_coupled_cross_sides(&compatible_sym, bucket, &keccak_meta);
             if coupled_sym.is_empty() || coupled_const.is_empty() {
                 continue;
             }
             let finished =
                 visit_cross_pairs(&coupled_sym, &coupled_const, &mut pair_checks, |a, b| {
-                    if shares_coupling_key(&keccak_keys[a], &keccak_keys[b])
+                    if nodes_couple(&keccak_meta[a], &keccak_meta[b])
                         && may_have_equal_preimage(
                             (&collected.keccaks[a].len, &collected.keccaks[a].bytes),
                             (&collected.keccaks[b].len, &collected.keccaks[b].bytes),
@@ -510,18 +568,18 @@ fn congruence_pairs(collected: &CollectedHashes, constraints: &[SymBoolExpr]) ->
         }
     }
 
-    let hash_keys = collected
+    let hash_meta = collected
         .hashes
         .iter()
-        .map(|node| hash_coupling_keys(&mut graph, node).0)
+        .map(|node| hash_coupling_meta(&mut graph, node))
         .collect::<Vec<_>>();
     let hash_buckets = HashBuckets::new(&collected.hashes);
     for bucket in
         hash_buckets.unsized_by_len.values().chain(hash_buckets.sized_by_const_len.values())
     {
-        for component in partition_bucket_by_coupling_keys(bucket, &hash_keys) {
+        for component in partition_bucket_by_coupling(bucket, &hash_meta) {
             let finished = visit_bucket_pairs(&component, &mut pair_checks, |a, b| {
-                if shares_coupling_key(&hash_keys[a], &hash_keys[b])
+                if nodes_couple(&hash_meta[a], &hash_meta[b])
                     && hash_nodes_may_congrue(&collected.hashes[a], &collected.hashes[b])
                 {
                     hash_pairs.push((a, b));
@@ -535,9 +593,9 @@ fn congruence_pairs(collected: &CollectedHashes, constraints: &[SymBoolExpr]) ->
     }
 
     for (&alg, sym_bucket) in &hash_buckets.sized_symbolic_len {
-        for component in partition_bucket_by_coupling_keys(sym_bucket, &hash_keys) {
+        for component in partition_bucket_by_coupling(sym_bucket, &hash_meta) {
             let finished = visit_bucket_pairs(&component, &mut pair_checks, |a, b| {
-                if shares_coupling_key(&hash_keys[a], &hash_keys[b])
+                if nodes_couple(&hash_meta[a], &hash_meta[b])
                     && hash_nodes_may_congrue(&collected.hashes[a], &collected.hashes[b])
                 {
                     hash_pairs.push((a, b));
@@ -560,13 +618,13 @@ fn congruence_pairs(collected: &CollectedHashes, constraints: &[SymBoolExpr]) ->
                 continue;
             }
             let (coupled_sym, coupled_const) =
-                filter_coupled_cross_sides(&compatible_sym, bucket, &hash_keys);
+                filter_coupled_cross_sides(&compatible_sym, bucket, &hash_meta);
             if coupled_sym.is_empty() || coupled_const.is_empty() {
                 continue;
             }
             let finished =
                 visit_cross_pairs(&coupled_sym, &coupled_const, &mut pair_checks, |a, b| {
-                    if shares_coupling_key(&hash_keys[a], &hash_keys[b])
+                    if nodes_couple(&hash_meta[a], &hash_meta[b])
                         && hash_nodes_may_congrue(&collected.hashes[a], &collected.hashes[b])
                     {
                         hash_pairs.push((a, b));

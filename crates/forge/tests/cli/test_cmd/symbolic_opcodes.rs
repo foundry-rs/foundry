@@ -1124,6 +1124,24 @@ contract SymbolicNestedPreimageCoupling {
             }
         }
     }
+
+    function checkConstPreimageCoupling(uint256 x, uint256 y) external pure {
+        uint256 h = uint256(keccak256(abi.encode(x, x)));
+        require(h == 5);
+        require(y == 5);
+        assert((uint256(keccak256(abi.encode(h))) & 1) == (uint256(keccak256(abi.encode(y))) & 1));
+    }
+
+    function checkConstPreimageSeparateBranches(uint256 x, uint256 y) external pure {
+        uint256 h = uint256(keccak256(abi.encode(x, x)));
+        require(h == 5);
+        require(y == 5);
+        if ((uint256(keccak256(abi.encode(h))) & 1) == 0) {
+            if ((uint256(keccak256(abi.encode(y))) & 1) == 1) {
+                assert(false);
+            }
+        }
+    }
 }
 "#,
     );
@@ -1137,10 +1155,12 @@ contract SymbolicNestedPreimageCoupling {
     .success()
     .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicNestedPreimageCoupling.t.sol:SymbolicNestedPreimageCoupling
+Ran 4 tests for test/SymbolicNestedPreimageCoupling.t.sol:SymbolicNestedPreimageCoupling
+[PASS] checkConstPreimageCoupling(uint256,uint256) ([METRICS])
+[PASS] checkConstPreimageSeparateBranches(uint256,uint256) ([METRICS])
 [PASS] checkNestedPreimageCoupling(uint256,uint256) ([METRICS])
 [PASS] checkSharedInputSingleHashBranchesStayCoupled(address) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
