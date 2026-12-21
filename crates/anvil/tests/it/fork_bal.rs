@@ -18,6 +18,11 @@ use foundry_primitives::FoundryNetwork;
 use foundry_test_utils::rpc::{
     spawn_rpc_proxy_internal_error_after, spawn_rpc_proxy_method_not_found_before,
 };
+use std::time::Duration;
+use tokio::{
+    io::copy_bidirectional,
+    net::{TcpListener, TcpStream},
+};
 
 mod accounts;
 
@@ -286,4 +291,31 @@ async fn fork_bal_transaction_hash_uses_parent_seed_and_replays_target_prefix() 
     assert_eq!(api.storage_at(CONTRACT, U256::ZERO, None).await.unwrap(), B256::with_last_byte(2));
     assert!(api.backend.mined_transaction_by_hash(transactions[0]).is_some());
     assert!(api.backend.mined_transaction_by_hash(transactions[1]).is_none());
+}
+
+/// Forwards each new TCP connection to `upstream` only after `delay`, like a slow TLS handshake.
+async fn spawn_slow_connect_proxy(upstream: &str, delay: Duration) -> String {
+    let upstream = upstream.trim_start_matches("http://").to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let Ok(mut outbound) = TcpStream::connect(upstream).await else { return };
+                let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+        }
+    });
+    endpoint
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_bal_prefill_survives_slow_connection_setup() {
+    let origin = BalOrigin::new().await;
+    // Longer than the node-info probe timeout, so a probe on a new connection gives up.
+    let endpoint = spawn_slow_connect_proxy(&origin.endpoint, Duration::from_millis(600)).await;
+    let (api, _handle) = spawn(origin.config().with_eth_rpc_url(Some(endpoint))).await;
+    assert_eq!(cached_storage(&api, CONTRACT, U256::ZERO).await, Some(U256::ONE));
 }
