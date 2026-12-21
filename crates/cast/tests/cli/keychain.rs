@@ -270,7 +270,7 @@ fn assert_accounts_store_key_retired(tempo_home: &Path, context: &str) {
         keys.iter().all(|key| key.get("privateKey").is_none()),
         "{context} managed key must not retain private key material:\n{contents}"
     );
-    assert!(!tempo_home.join("wallet/sessions.toml").exists());
+    assert!(!tempo_home.join("foundry/sessions.toml").exists());
 }
 
 fn assert_accounts_store_key_signable(tempo_home: &Path, context: &str) {
@@ -283,7 +283,7 @@ fn assert_accounts_store_key_signable(tempo_home: &Path, context: &str) {
         keys.iter().any(|key| key.get("privateKey").is_some()),
         "{context} managed key should retain private key material:\n{contents}"
     );
-    assert!(!tempo_home.join("wallet/sessions.toml").exists());
+    assert!(!tempo_home.join("foundry/sessions.toml").exists());
 }
 
 fn assert_async_tx_hash(stdout: &str, command: &str) {
@@ -1753,7 +1753,7 @@ async fn wallet_session_store_preserves_existing_access_keys(prj: _, cmd: _) {
         .unwrap();
     assert!(retired.get("privateKey").is_none());
     assert!(retired.get("keyAuthorization").is_some());
-    assert!(!tempo_home.join("wallet/sessions.toml").exists());
+    assert!(!tempo_home.join("foundry/sessions.toml").exists());
 }
 
 #[casttest]
