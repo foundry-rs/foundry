@@ -677,6 +677,25 @@ impl<'a> AnchorIndex<'a> {
         })
     }
 
+    /// Returns whether the `JUMPI` at the instruction `ic` can only skip to a failure stub, as a
+    /// check of the call value does, so the code after it runs whenever the call goes on.
+    fn jumps_to_failure(&self, ic: usize) -> bool {
+        let Some(push) = ic.checked_sub(1) else { return false };
+        let Some(&pc) = self.pcs.get(push) else { return false };
+        let Some(&opcode) = self.bytecode.get(pc as usize) else { return false };
+        if !(opcode::PUSH1..=opcode::PUSH4).contains(&opcode) {
+            return false;
+        }
+        let len = (opcode - opcode::PUSH0) as usize;
+        let Some(immediate) = self.bytecode.get(pc as usize + 1..pc as usize + 1 + len) else {
+            return false;
+        };
+        let target = immediate.iter().fold(0usize, |acc, &byte| acc << 8 | byte as usize);
+        self.pcs
+            .binary_search(&(target as u32))
+            .is_ok_and(|ic| in_reverting_run(&self.reverting_runs, ic))
+    }
+
     /// Returns the conditional jumps of the dispatcher checks of the `foreign` selectors when
     /// every one of them jumps straight to the block of the instruction `ic`, which no jump or
     /// fall-through other than a call of its function skips to.
@@ -687,7 +706,8 @@ impl<'a> AnchorIndex<'a> {
         // The anchor must run on every entry of the block.
         let start_ic = self.pcs.binary_search(&start).ok()?;
         let straight = (start_ic..ic).all(|before| {
-            !matches!(self.bytecode.get(self.pcs[before] as usize), Some(&opcode::JUMPI))
+            self.bytecode.get(self.pcs[before] as usize) != Some(&opcode::JUMPI)
+                || self.jumps_to_failure(before)
         });
         let entries = foreign
             .iter()
