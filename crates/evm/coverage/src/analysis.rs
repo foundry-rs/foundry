@@ -1354,8 +1354,8 @@ pub struct SourceAnalysis {
     /// What each function can run through references, by [`callee_key`], or `None` for what
     /// references outside of any function and operator bindings run.
     call_edges: HashMap<Option<FunctionKey>, Vec<Reference>>,
-    /// The functions with a body that sources left out of the report declare, by name.
-    excluded_functions: HashMap<Arc<str>, Vec<FunctionKey>>,
+    /// The functions with a body, by name, also those without items, such as a test contract's.
+    functions: HashMap<Arc<str>, Vec<FunctionKey>>,
     /// Source ID to `(offset, len)` into `all_items`.
     map: Vec<(u32, u32)>,
     /// Empty receive and fallback items keyed by coverage item ID.
@@ -1476,6 +1476,8 @@ impl SourceAnalysis {
                     // that is not a call, as a function pointer's value, runs the function too.
                     visitor.resolve_function_calls(hir_source_id);
 
+                    // Functions of test contracts have no items but still run what they call.
+                    let functions = visitor.reachable_functions(hir_source_id);
                     if !visitor.items.is_empty() {
                         visitor.disambiguate_functions();
                         visitor.sort();
@@ -1491,6 +1493,7 @@ impl SourceAnalysis {
                         visitor.member_calls,
                         visitor.value_refs,
                         visitor.call_edges,
+                        functions,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -1509,7 +1512,7 @@ impl SourceAnalysis {
         let mut member_calls = HashMap::<_, u32>::default();
         let mut value_refs = HashMap::<_, u32>::default();
         let mut call_edges = HashMap::<_, Vec<_>>::default();
-        let mut excluded_functions = HashMap::<Arc<str>, Vec<FunctionKey>>::default();
+        let mut functions = HashMap::<Arc<str>, Vec<FunctionKey>>::default();
         let mut merge_counts = |calls: HashMap<_, (u32, Arc<str>)>,
                                 members: HashMap<_, u32>,
                                 refs: HashMap<_, u32>| {
@@ -1523,17 +1526,20 @@ impl SourceAnalysis {
                 *member_calls.entry(name).or_default() += count;
             }
         };
-        for (calls, members, refs, edges, functions) in excluded_counts {
+        for (calls, members, refs, edges, named) in excluded_counts {
             merge_counts(calls, members, refs);
             for (caller, reference) in edges {
                 call_edges.entry(caller).or_default().push(reference);
             }
-            for (name, key) in functions {
-                excluded_functions.entry(name).or_default().push(key);
+            for (name, key) in named {
+                functions.entry(name).or_default().push(key);
             }
         }
-        for (idx, items, hints, branches, calls, members, refs, edges) in sourced_items {
+        for (idx, items, hints, branches, calls, members, refs, edges, named) in sourced_items {
             merge_counts(calls, members, refs);
+            for (name, key) in named {
+                functions.entry(name).or_default().push(key);
+            }
             for (caller, callee) in edges {
                 call_edges.entry(caller).or_default().push(callee);
             }
@@ -1582,7 +1588,7 @@ impl SourceAnalysis {
             member_calls,
             value_refs,
             call_edges,
-            excluded_functions,
+            functions,
             empty_special_functions,
             contract_empty_special_functions,
         })
@@ -1629,7 +1635,7 @@ impl SourceAnalysis {
                 named.entry(name).or_default().push(callee_key(&item.loc));
             }
         }
-        for (name, keys) in &self.excluded_functions {
+        for (name, keys) in &self.functions {
             named.entry(name).or_default().extend(keys);
         }
         let expand = |references: &[Reference], pending: &mut Vec<FunctionKey>| {
@@ -2162,7 +2168,7 @@ mod tests {
             map: vec![(0, 1)],
             all_items: vec![hook.clone()],
             call_edges: [(Some(run), vec![Reference::Name("_hook".into())])].into_iter().collect(),
-            excluded_functions: [("run".into(), vec![run]), ("other".into(), vec![other])]
+            functions: [("run".into(), vec![run]), ("other".into(), vec![other])]
                 .into_iter()
                 .collect(),
             ..Default::default()

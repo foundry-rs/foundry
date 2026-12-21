@@ -3598,6 +3598,46 @@ FNDA:3,E.asset
     assert_lcov(cmd.args(optimized), expected);
 }
 
+// A helper that two test functions call runs for both, though the report has no items for test
+// functions. The optimizer merges the two calls into one block that both selectors enter.
+#[forgetest]
+fn helper_called_by_test_functions_keeps_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Helper.sol",
+        r#"
+abstract contract Helper {
+    uint256 public t;
+    function _bump() internal { t = t + 1; }
+}
+"#,
+    );
+    prj.add_test(
+        "Helper.t.sol",
+        r#"
+import "../src/Helper.sol";
+
+contract HelperTest is Helper {
+    function testOne() public { _bump(); }
+    function testTwo() public { _bump(); }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
+    let expected = str![[r#"
+TN:
+SF:src/Helper.sol
+...
+FNDA:2,Helper._bump
+...
+"#]];
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(cmd.args(optimized), expected.clone());
+    prj.update_config(|config| config.via_ir = false);
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(cmd.forge_fuse().args(optimized).arg("--use").arg(&solar), expected);
+}
+
 // An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
 // calls only when nothing else can run that function. Every `never` below is not compiled and its
 // function runs another way, so no arm may report hits, while the live control reports its own.
