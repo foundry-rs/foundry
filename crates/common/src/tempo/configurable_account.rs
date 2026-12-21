@@ -28,6 +28,7 @@ use base64::{
 };
 use eyre::{Context, Result};
 use foundry_wallets::WalletSigner;
+use itertools::Itertools;
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -316,35 +317,23 @@ pub async fn config_from_logs<N: Network, P: Provider<N>>(
 
 /// Rebuilds the configuration that a configuration event announces.
 pub fn config_from_log(log: &Log) -> Result<Option<ConfigurableAccountConfig>> {
-    let owners = |owners: Vec<AbiOwner>| {
-        owners
-            .into_iter()
-            .map(|owner| ConfigurableAccountOwner { owner: owner.owner, weight: owner.weight })
-            .collect()
-    };
-    let config = match log.topic0() {
+    let (salt, version, threshold, owners) = match log.topic0() {
         Some(&ConfigurableAccountConfigUpdated::SIGNATURE_HASH) => {
             let event = ConfigurableAccountConfigUpdated::decode_log_data(log.data())?;
-            ConfigurableAccountConfig {
-                salt: event.salt,
-                version: event.version,
-                threshold: event.threshold,
-                owners: owners(event.owners),
-            }
+            (event.salt, event.version, event.threshold, event.owners)
         }
         // TIP-1113 installs version one.
         Some(&AccountUpgraded::SIGNATURE_HASH) => {
             let event = AccountUpgraded::decode_log_data(log.data())?;
-            ConfigurableAccountConfig {
-                salt: event.salt,
-                version: 1,
-                threshold: event.threshold,
-                owners: owners(event.owners),
-            }
+            (event.salt, 1, event.threshold, event.owners)
         }
         _ => return Ok(None),
     };
-    Ok(Some(config))
+    let owners = owners
+        .into_iter()
+        .map(|owner| ConfigurableAccountOwner { owner: owner.owner, weight: owner.weight })
+        .collect();
+    Ok(Some(ConfigurableAccountConfig { salt, version, threshold, owners }))
 }
 
 /// Returns `config`'s owners as `IConfigurableAccount` encodes them.
@@ -364,24 +353,15 @@ pub fn simulation_spec(
     config: &ConfigurableAccountConfig,
     approvals: &[(Address, PrimitiveSignatureType)],
 ) -> ConfigurableAccountSimulationSpec {
+    let approval =
+        |owner, key_type| ConfigurableAccountSimulationApproval { owner, key_type, key_data: None };
     let mut approvals = if approvals.is_empty() {
         quorum(&config.owners, config.threshold, true)
             .into_iter()
-            .map(|owner| ConfigurableAccountSimulationApproval {
-                owner,
-                key_type: None,
-                key_data: None,
-            })
+            .map(|owner| approval(owner, None))
             .collect::<Vec<_>>()
     } else {
-        approvals
-            .iter()
-            .map(|(owner, key_type)| ConfigurableAccountSimulationApproval {
-                owner: *owner,
-                key_type: Some(*key_type),
-                key_data: None,
-            })
-            .collect()
+        approvals.iter().map(|&(owner, key_type)| approval(owner, Some(key_type))).collect()
     };
     approvals.sort_by_key(|approval| approval.owner);
     ConfigurableAccountSimulationSpec { signer: Some(account), config: config.clone(), approvals }
@@ -855,14 +835,13 @@ impl ConfigurableAccountSigner {
                 let skipped = if skipped.is_empty() {
                     String::new()
                 } else {
-                    let owners = skipped.iter().map(ToString::to_string).collect::<Vec<_>>();
                     let short = match u16::from(config.threshold).saturating_sub(weight) {
                         0 => String::new(),
                         short => format!(", so the others are weight {short} short"),
                     };
                     format!(
                         " The hardware wallet owners {} cannot sign a raw hash{short}.",
-                        owners.join(", ")
+                        skipped.iter().join(", ")
                     )
                 };
                 let local = if owners.is_empty() && skipped.is_empty() {
@@ -870,8 +849,7 @@ impl ConfigurableAccountSigner {
                 } else if owners.is_empty() {
                     "no local key that can sign a raw hash is an owner".to_string()
                 } else {
-                    let keys = owners.iter().map(ToString::to_string).collect::<Vec<_>>();
-                    let keys = keys.join(", ");
+                    let keys = owners.iter().join(", ");
                     if weight < u16::from(config.threshold) {
                         format!("the local owner keys {keys} reach weight {weight}")
                     } else {
@@ -885,12 +863,12 @@ impl ConfigurableAccountSigner {
                     .owners
                     .iter()
                     .map(|owner| format!("{} (weight {})", owner.owner, owner.weight))
-                    .collect::<Vec<_>>();
+                    .join(", ");
                 eyre::eyre!(
                     "{account} is a Tempo configurable account that needs owner weight {}, but \
                      {local}.{skipped} Its owners are {}. {hint}",
                     config.threshold,
-                    all.join(", "),
+                    all,
                 )
             },
         )?;

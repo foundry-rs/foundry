@@ -10,6 +10,7 @@ use foundry_test_utils::{
 };
 use regex::Regex;
 use serde_json::{Value, json};
+use std::path::Path;
 
 #[forgetest_init]
 fn failing_test_after_failed_setup(prj: _, cmd: _) {
@@ -610,6 +611,25 @@ Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing te
 "#]]);
 }
 
+#[forgetest]
+fn rerun_keeps_empty_path_selection(prj: _, cmd: _) {
+    // Any fallback to compiling the whole project hits this syntax error.
+    prj.add_test("Excluded.t.sol", "contract Excluded {");
+    prj.create_file(
+        "cache/test-failures",
+        r#"{"version":1,"failures":[{"contract":"test/Gone.t.sol:Gone","test":"testGone"}]}"#,
+    );
+
+    cmd.args(["test", "--rerun", "--list", "--json", "--match-path", "test/Gone.t.sol"])
+        .assert_json_stdout("{}");
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--list", "--json", "--no-match-path", "test/Excluded.t.sol"])
+        .assert_json_stdout("{}");
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--json", "--match-path", "test/Gone.t.sol"])
+        .assert_json_stdout("{}");
+}
+
 #[forgetest_init]
 fn rerun_filters_same_named_tests_by_contract(prj: _, cmd: _) {
     prj.add_test(
@@ -916,6 +936,14 @@ fn filtered_tests_separately_cached_script_profiles(prj: _, cmd: _) {
     check_deploy(&prj, &["--mc", r"^Deploy\.default$"]);
     check_deploy(&prj, &["--mc", r"^Deploy\.prod$"]);
 
+    let saved: Value =
+        foundry_common::fs::read_json_file(&prj.root().join("cache/test-failures")).unwrap();
+    let script = &saved["scripts"]["script/Deploy.s.sol:Deploy"];
+    assert_eq!(script["profile"], "prod");
+    assert_eq!(script["input"].as_str().map(Path::new), Some(Path::new("test/Prod.t.sol")));
+    assert_eq!(script["selected_as"], "Deploy.prod");
+    assert_eq!(script["version"], SOLC_VERSION);
+    assert_eq!(saved["failures"][0]["test"], "testDeploy()");
     // The filtered run saved the failure as Deploy, without a profile suffix.
     prj.forge_command().args(["test", "--rerun"]).assert_code(1).stdout_eq(str![[r#"
 ...
@@ -1057,9 +1085,10 @@ contract TestFails is Test {
 "#;
     prj.add_test("RerunMixed.t.sol", source);
 
-    // Rerun selection must override the configured pattern, just as the initial CLI filter does.
+    // Ordinary reruns still override an explicit test pattern.
     cmd.args(["test", "--match-test", "^test[AB]", "-j1"]).assert_failure();
-    cmd.forge_fuse().args(["test", "--rerun", "-j1"]).assert_failure().stdout_eq(str![[r#"
+    cmd.forge_fuse().args(["test", "--rerun", "--mt", "testB", "-j1"]);
+    cmd.assert_failure().stdout_eq(str![[r#"
 No files changed, compilation skipped
 
 Ran 1 test for test/RerunMixed.t.sol:SetupFails

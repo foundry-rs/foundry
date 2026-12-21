@@ -33,7 +33,7 @@ use evm2::evm::PendingState;
 use eyre::{ContextCompat, Result, eyre};
 use foundry_common::{
     TestFunctionExt,
-    contracts::{ContractsByAddress, ContractsByArtifact},
+    contracts::{ContractData, ContractsByAddress, ContractsByArtifact},
     sh_eprintln,
 };
 use foundry_config::{FuzzCorpusConfig, InvariantConfig, InvariantDepthMode, InvariantWorkers};
@@ -2219,12 +2219,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         for IInvariantTest::FuzzInterface { addr, artifacts } in &interfaces {
             // Identifiers are specified as an array, so we loop through them.
             for identifier in artifacts {
-                // Try to find the contract by name or identifier in the project's contracts.
-                if let Some((_, contract_data)) =
-                    self.project_contracts.iter().find(|(artifact, _)| {
-                        &artifact.name == identifier || &artifact.identifier() == identifier
-                    })
-                {
+                if let Some(contract_data) = self.find_target_interface(identifier) {
                     let abi = &contract_data.abi;
                     combined
                         // Check if there's an entry for the given key in the 'combined' map.
@@ -2243,6 +2238,11 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                 contract_data.storage_layout.as_ref().map(Arc::clone);
                             contract
                         });
+                } else {
+                    eyre::bail!(
+                        "Target interface `{identifier}` for {addr} not found in the compiled artifacts. \
+                         Import the interface directly in the invariant test."
+                    );
                 }
             }
         }
@@ -2250,6 +2250,36 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         targeted_contracts.extend(combined.inner);
 
         Ok(())
+    }
+
+    /// Prefer exact identifiers, including explicitly versioned artifacts.
+    fn find_target_interface(&self, identifier: &str) -> Option<&ContractData> {
+        let (source, name) = match identifier.rsplit_once(':') {
+            Some((source, name)) => (Some(source), name),
+            None => (None, identifier),
+        };
+        let mut candidates = self
+            .project_contracts
+            .iter()
+            .filter(|(id, _)| source.is_none_or(|source| id.source.to_string_lossy() == source));
+        if let Some((_, contract)) = candidates.clone().find(|(id, _)| id.name == name) {
+            return Some(contract);
+        }
+
+        // Only ignore compiler suffixes. Standalone sources like IToken.errors.sol also produce
+        // dotted artifact names when AST output is enabled.
+        candidates.find_map(|(id, contract)| {
+            let (base, suffix) = id.name.split_once('.')?;
+            if base != name {
+                return None;
+            }
+            let v = &id.version;
+            let version = format!("{}.{}.{}", v.major, v.minor, v.patch);
+            (suffix == id.profile
+                || suffix == version
+                || suffix == format!("{version}.{}", id.profile))
+            .then_some(contract)
+        })
     }
 
     /// Selects the functions to fuzz based on the contract method `targetSelectors()` and
