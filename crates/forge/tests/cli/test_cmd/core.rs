@@ -6,11 +6,10 @@ use foundry_compilers::{
 };
 use foundry_test_utils::{
     TestProject, str,
-    util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION, read_string},
+    util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION},
 };
 use regex::Regex;
 use serde_json::{Value, json};
-use std::path::Path;
 
 #[forgetest_init]
 fn failing_test_after_failed_setup(prj: _, cmd: _) {
@@ -936,14 +935,6 @@ fn filtered_tests_separately_cached_script_profiles(prj: _, cmd: _) {
     check_deploy(&prj, &["--mc", r"^Deploy\.default$"]);
     check_deploy(&prj, &["--mc", r"^Deploy\.prod$"]);
 
-    let saved: Value =
-        foundry_common::fs::read_json_file(&prj.root().join("cache/test-failures")).unwrap();
-    let script = &saved["scripts"]["script/Deploy.s.sol:Deploy"];
-    assert_eq!(script["profile"], "prod");
-    assert_eq!(script["input"].as_str().map(Path::new), Some(Path::new("test/Prod.t.sol")));
-    assert_eq!(script["selected_as"], "Deploy.prod");
-    assert_eq!(script["version"], SOLC_VERSION);
-    assert_eq!(saved["failures"][0]["test"], "testDeploy()");
     // The filtered run saved the failure as Deploy, without a profile suffix.
     prj.forge_command().args(["test", "--rerun"]).assert_code(1).stdout_eq(str![[r#"
 ...
@@ -963,6 +954,24 @@ Ran 1 test for script/Deploy.s.sol:Deploy[..]
             false,
             r#"{"script/Deploy.s.sol:Deploy":"{...}","test/Default.t.sol:Selected":"{...}"}"#,
         );
+}
+
+#[forgetest]
+fn rerun_keeps_script_profile_suffix(prj: _, cmd: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    prj.add_test("Default.t.sol", IMPORT_DEPLOY);
+    prj.create_file(
+        "cache/test-failures",
+        r#"{"version":1,"failures":[{"contract":"script/Deploy.s.sol:Deploy.prod","test":"testDeploy"}]}"#,
+    );
+
+    // A build of only the prod importer would record `Deploy`, which also selects the default job.
+    for _ in 0..2 {
+        cmd.forge_fuse().args(["test", "--rerun", "--json"]).assert_json_stdout_with_status(
+            false,
+            r#"{"script/Deploy.s.sol:Deploy.prod":"{...}"}"#,
+        );
+    }
 }
 
 #[forgetest]
@@ -993,98 +1002,6 @@ contract Deploy {
             "script/Deploy.s.sol:Deploy.prod": suite
         })
         .to_string(),
-    );
-}
-
-const FAILURES: &str = "cache/test-failures";
-const LIST_RERUN: [&str; 4] = ["test", "--rerun", "--list", "--json"];
-
-#[forgetest]
-fn rerun_filters_before_checking_script_jobs(prj: _, cmd: _) {
-    add_prod_deploy(&prj, FAILING_SCRIPT);
-    prj.add_test("Selected.t.sol", FAILING_TEST);
-    cmd.arg("test").assert_failure();
-    let file = prj.root().join(FAILURES);
-    let original = read_string(&file);
-    cmd.forge_fuse().args(LIST_RERUN).assert_json_stdout(str![[r#"
-{
-  "script/Deploy.s.sol": {"Deploy": ["testDeploy"]},
-  "test/Selected.t.sol": {"Selected": ["testOther"]}
-}
-"#]]);
-    // Listing ordinary failures must not compile unrelated standalone scripts.
-    prj.add_script("Broken.s.sol", "contract Broken {");
-    for filter in [["--mt", "^testMissing"], ["--mc", "^Selected$"]] {
-        cmd.forge_fuse()
-            .args(LIST_RERUN)
-            .args(filter)
-            .assert_json_stdout(r#"{"test/Selected.t.sol":{"Selected":["testOther"]}}"#);
-    }
-    assert_eq!(read_string(file), original);
-}
-
-#[forgetest]
-fn rerun_selects_signatures_within_each_script_suite(prj: _, cmd: _) {
-    let script = r#"contract Deploy {
-        function testDrop() public {}
-        function testKeep() public {}
-        function testMore() public {}
-        function testOther() public {}
-    }
-    contract Second is Deploy {}"#;
-    prj.add_script("Deploy.s.sol", script);
-    prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
-    let record = r#"{"version":1,"failures":[
-        {"contract":"script/Deploy.s.sol:Deploy","test":"testDrop()"},
-        {"contract":"script/Deploy.s.sol:Deploy","test":"testKeep()"},
-        {"contract":"script/Deploy.s.sol:Deploy","test":"testMore()"},
-        {"contract":"script/Deploy.s.sol:Second","test":"testKeep()"},
-        {"contract":"script/Deploy.s.sol:Deploy","test":"testOther()"}
-    ]}"#;
-    prj.create_file(FAILURES, record);
-    let expected = r#"{"script/Deploy.s.sol":{
-        "Deploy":["testKeep","testMore","testOther"], "Second":["testKeep"]
-    }}"#;
-    cmd.args(LIST_RERUN).args(["--nmt", "testDrop"]).assert_json_stdout(expected);
-}
-
-fn check_deploy_list(prj: &TestProject, test: &str, args: &[&str]) {
-    let failure = json!({"contract": "script/Deploy.s.sol:Deploy", "test": test});
-    let record = json!({"version": 1, "failures": [failure]}).to_string();
-    let file = prj.create_file(FAILURES, &record);
-    prj.forge_command()
-        .args(LIST_RERUN)
-        .args(args)
-        .assert_json_stdout(r#"{"script/Deploy.s.sol":{"Deploy":["testDeploy"]}}"#);
-    assert_eq!(read_string(file), record);
-}
-
-#[forgetest]
-fn rerun_list_respects_explicit_exclusions_without_losing_importers(prj: _) {
-    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
-    prj.add_test("Fixture.sol", IMPORT_DEPLOY);
-    prj.add_source("Broken.sol", "contract Broken {");
-    prj.add_test("Broken.sol", "contract Broken {");
-    // The importer is outside --mp. Only nested test directories match */test/*.
-    let exclude = "{src/Broken.sol,test/Broken.sol,*/test/*}";
-    check_deploy_list(&prj, "testDeploy()", &["--mp", "script/*", "--nmp", exclude]);
-}
-
-#[forgetest]
-fn rerun_filters_legacy_script_overloads_by_signature(prj: _, cmd: _) {
-    let script = r#"contract Deploy {
-        function testDeploy() public pure { revert(); }
-        function testDeploy(uint256) public pure {}
-    }"#;
-    prj.add_script("Deploy.s.sol", script);
-    prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
-    let filter = ["--mt", r"^testDeploy\(uint256\)$"];
-    check_deploy_list(&prj, "testDeploy", &filter);
-    cmd.args(["test", "--rerun", "--json"]).args(filter).assert_json_stdout(
-        r#"{"script/Deploy.s.sol:Deploy":{
-            "test_results":{"testDeploy(uint256)":{"status":"Success","...":"{...}"}},
-            "...":"{...}"
-        }}"#,
     );
 }
 

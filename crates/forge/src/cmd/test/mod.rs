@@ -56,7 +56,7 @@ use foundry_compilers::{
         Language,
         multi::{MultiCompiler, MultiCompilerLanguage, MultiCompilerParser},
     },
-    utils::{source_files_iter, source_name},
+    utils::source_files_iter,
 };
 use foundry_config::{
     Config, InlineConfig, InvariantDepthMode, InvariantWorkers, figment,
@@ -330,13 +330,6 @@ pub(super) struct TestInputs {
 }
 
 impl TestInputs {
-    /// Only source and test roots are direct inputs. Scripts enter through imports.
-    fn roots(config: &Config) -> impl Iterator<Item = PathBuf> {
-        [&config.src, &config.test]
-            .into_iter()
-            .flat_map(|root| source_files_iter(root, MultiCompilerLanguage::FILE_EXTENSIONS))
-    }
-
     pub(super) fn collect(
         config: &Config,
         filter: &ProjectPathsAwareFilter,
@@ -1605,15 +1598,7 @@ impl TestArgs {
         test_filter: &ProjectPathsAwareFilter,
     ) -> Result<(BTreeSet<PathBuf>, ProjectCompileOutput)> {
         let mut project = config.create_project(config.cache, true)?;
-        let mut sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
-        // Importers can be outside --match-path. Only explicit exclusions apply to them.
-        let exclude = test_filter.args().path_pattern_inverse.as_ref().filter(|_| self.list);
-        let include = |path: &PathBuf| {
-            exclude.is_none_or(|glob| !glob.is_match(source_name(path, &config.root)))
-        };
-        if exclude.is_some() {
-            sources.retain(include);
-        }
+        let sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
         // incremental ABI compilation after edits.
         let output = compile_abi_project_cached(
@@ -1622,7 +1607,11 @@ impl TestArgs {
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
-                .source_order_fallback(TestInputs::roots(config).filter(include))
+                .source_order_fallback(
+                    source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
+                        source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
+                    ),
+                )
                 .quiet(true),
         )?;
         if output.has_compiler_errors() {
@@ -1654,6 +1643,12 @@ impl TestArgs {
         // We can still optimize slightly by excluding scripts.
         if test_filter.is_empty() {
             return Ok((src_files().chain(test_files()).collect(), InputVersions::new(), None));
+        }
+        // Pruning inputs can drop a script suite's compiler suffix or move its importer to
+        // another compiler, so rerun script failures with the full test build.
+        if test_filter.reruns_scripts() {
+            let files = TestInputs::collect(config, test_filter, std::iter::empty()).files;
+            return Ok((files, InputVersions::new(), None));
         }
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
@@ -1830,18 +1825,14 @@ impl TestArgs {
                 .dynamic_test_linking(config.dynamic_test_linking)
                 .quiet(shell::is_json() || self.junit)
         };
-        let (output, selected_sources, inline_config) = if self.list && filter.has_script_targets()
-        {
-            (self.compile_test_abis(&config, &filter)?.1, BTreeSet::new(), None)
-        } else if self.list {
+        let (output, selected_sources, inline_config) = if self.list {
             let compiler = compiler().external_artifacts(false);
-            // Once all script targets are excluded, do not add standalone scripts back.
-            let compiler = if rerun {
-                compiler.files(TestInputs::roots(&config).filter(|path| filter.matches_path(path)))
-            } else if filter.args().path_pattern.is_some()
-                && config.extra_output.is_empty()
-                && config.extra_output_files.is_empty()
-                && !config.build_info
+            // A rerun must honor path exclusions even when no built-in file matches.
+            let compiler = if rerun
+                || (filter.args().path_pattern.is_some()
+                    && config.extra_output.is_empty()
+                    && config.extra_output_files.is_empty()
+                    && !config.build_info)
             {
                 compiler.files(
                     project.paths.input_files_iter().filter(|path| filter.matches_path(path)),
@@ -2188,7 +2179,7 @@ impl TestArgs {
                 }
 
                 // Record failures once after merging all network passes, including successful runs.
-                persist_run_failures(&config_for_mutation, &outcome, output, &filter);
+                persist_run_failures(&config_for_mutation, &outcome);
 
                 if let Some(replay) = &execution.replay_symbolic_artifact {
                     let target = &replay.artifact.test;
@@ -3068,7 +3059,7 @@ impl TestArgs {
         }
         let mut filter = filter.merge_with_config(config);
         if let Some(failures) = rerun_failures {
-            filter.select_rerun_failures(failures, self.filter.test_pattern.as_ref());
+            filter.set_rerun_failures(failures.failures);
         }
         Ok(filter)
     }
@@ -3600,45 +3591,35 @@ fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
     output
 }
 
-/// Store the failed signatures and the build that produced each script.
-fn persist_run_failures(
-    config: &Config,
-    outcome: &TestOutcome,
-    output: &ProjectCompileOutput,
-    filter: &ProjectPathsAwareFilter,
-) {
-    if outcome.failures().next().is_none() {
+/// Replace the last run failures, clearing the record when the run succeeds.
+fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
+    if outcome.failed() == 0 {
         let _ = fs::remove_file(&config.test_failures_file);
-    } else {
-        let mut record = RerunFailures::default();
-        record.failures = outcome
+    } else if fs::create_file(&config.test_failures_file).is_ok() {
+        let failures = outcome
             .results
             .iter()
             .flat_map(|(contract, suite)| {
-                let mut failed_tests = suite
+                suite
                     .failures()
                     .flat_map(|(name, result)| rerun_filter_matches(name, result))
-                    .peekable();
-                let script = (failed_tests.peek().is_some() || !suite.blocked_tests.is_empty())
-                    && filter.record_script(output, &mut record, contract);
-                failed_tests.chain(suite.blocked_tests.iter().map(String::as_str)).map(
-                    move |test| {
+                    .chain(suite.blocked_tests.iter().map(String::as_str))
+                    .map(move |test| {
+                        // Only rerun the failed symbolic overload.
                         let kind = TestFunctionKind::classify(test, false, true);
-                        // Scripts need signatures even for bare invariant predicates.
-                        let test = if script && kind.is_invariant_test() && !test.contains('(') {
-                            format!("{test}()")
-                        } else if script || kind.is_symbolic_test() {
+                        let test = if kind.is_symbolic_test() {
                             test.to_owned()
                         } else {
                             test.split('(').next().unwrap_or(test).to_owned()
                         };
                         RerunFailure { contract: contract.clone(), test }
-                    },
-                )
+                    })
             })
-            .collect();
+            .collect::<Vec<_>>();
 
-        let _ = fs::write_json_file(&config.test_failures_file, &record);
+        if let Ok(output) = serde_json::to_string(&RerunFailures { version: 1, failures }) {
+            let _ = fs::write(&config.test_failures_file, output);
+        }
     }
 }
 

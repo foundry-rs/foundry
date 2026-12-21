@@ -2627,3 +2627,50 @@ Suite result: FAILED. 4 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
+
+// Like Forge, `vm.deployCode` at an address that already has code reverts with no data and keeps
+// the nonce bump.
+#[forgetest_init]
+fn symbolic_deploy_code_collision_reverts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicDeployCodeCollision.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Planted {}
+
+contract SymbolicDeployCodeCollision is Test {
+    function plant() internal returns (uint64 nonce) {
+        nonce = vm.getNonce(address(this));
+        vm.etch(vm.computeCreateAddress(address(this), nonce), hex"00");
+    }
+
+    function checkCaughtCollision() public {
+        uint64 nonce = plant();
+        try vm.deployCode("SymbolicDeployCodeCollision.t.sol:Planted") returns (address) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(err.length == 0);
+        }
+        assert(vm.getNonce(address(this)) == nonce + 1);
+    }
+
+    function checkUncaughtCollision() public {
+        plant();
+        vm.deployCode("SymbolicDeployCodeCollision.t.sol:Planted");
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicDeployCodeCollision")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicDeployCodeCollision.t.sol:SymbolicDeployCodeCollision
+[PASS] checkCaughtCollision() ([METRICS])
+[FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkUncaughtCollision() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

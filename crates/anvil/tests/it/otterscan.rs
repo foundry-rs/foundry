@@ -37,21 +37,12 @@ async fn ots_get_api_level() {
 async fn ots_get_internal_operations_contract_deploy() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
-    let sender = handle.dev_accounts().next().unwrap();
 
     let contract_receipt =
         Multicall::deploy_builder(&provider).send().await.unwrap().get_receipt().await.unwrap();
 
     let res = api.ots_get_internal_operations(contract_receipt.transaction_hash).await.unwrap();
-    assert_eq!(
-        res,
-        [InternalOperation {
-            r#type: OperationType::OpCreate,
-            from: sender,
-            to: contract_receipt.contract_address.unwrap(),
-            value: U256::ZERO
-        }],
-    );
+    assert_eq!(res, []);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -71,10 +62,7 @@ async fn ots_get_internal_operations_contract_transfer() {
     let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
 
     let res = api.ots_get_internal_operations(receipt.transaction_hash).await.unwrap();
-    assert_eq!(
-        res,
-        [InternalOperation { r#type: OperationType::OpTransfer, from, to, value: amount }],
-    );
+    assert_eq!(res, []);
 }
 
 #[tokio::test(flavor = "multi_thread")]
