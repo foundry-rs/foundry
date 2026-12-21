@@ -22,10 +22,7 @@ use foundry_common::{
     FoundryTransactionBuilder, TransactionReceiptWithRevertReason,
     fmt::*,
     get_pretty_receipt_w_reason_attr,
-    provider::{
-        fee::{estimate_eip1559_fees, resolve_broadcast_eip1559_fees},
-        set_chain_poll_interval,
-    },
+    provider::{fee::fill_transaction_gas_fees, set_chain_poll_interval},
     shell,
     tempo::{
         ensure_expiring_nonce_discriminator_active, estimate_sponsored_gas,
@@ -1080,66 +1077,6 @@ where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
     TxBuilderInner::<N, P>::estimate_gas(provider, request, multiplier, sponsored, None).await
-}
-
-/// Fills gas price or EIP-1559 fee fields from the provider and validates the final pair.
-pub(crate) async fn fill_transaction_gas_fees<N: Network, P: Provider<N>>(
-    provider: &P,
-    tx: &mut N::TransactionRequest,
-    legacy: bool,
-    browser: bool,
-    eip1559_fee_estimate: Eip1559FeeEstimatePreset,
-) -> Result<()>
-where
-    N::TransactionRequest: FoundryTransactionBuilder<N>,
-{
-    if legacy {
-        if tx.gas_price().is_none() {
-            tx.set_gas_price(provider.get_gas_price().await?);
-        }
-        return Ok(());
-    }
-
-    if tx.max_fee_per_gas().is_none() || tx.max_priority_fee_per_gas().is_none() {
-        let mut estimate = estimate_eip1559_fees(provider, eip1559_fee_estimate).await?;
-        // Only a Tempo network's request type pays fees in a fee token.
-        let tempo = tx.supports_fee_token();
-        if tempo {
-            estimate = estimate.for_tempo(eip1559_fee_estimate);
-        }
-
-        // Only honor the browser-suggested tip when the user has not pinned a
-        // priority fee and the preset sends a tip; `resolve_broadcast_eip1559_fees` ignores a
-        // lower tip.
-        let browser_suggested_tip = if browser
-            && tx.max_priority_fee_per_gas().is_none()
-            && (!tempo || eip1559_fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
-        {
-            provider.get_max_priority_fee_per_gas().await.ok()
-        } else {
-            None
-        };
-
-        // The user's `--gas-price`/`--priority-gas-price` are already set on `tx`; passing them
-        // builds `maxFeePerGas` from the tip that is sent.
-        let estimate = resolve_broadcast_eip1559_fees(
-            estimate,
-            tx.max_fee_per_gas(),
-            tx.max_priority_fee_per_gas(),
-            browser_suggested_tip,
-        )?;
-        tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
-        tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
-    }
-
-    if let (Some(max_fee), Some(priority)) = (tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()) {
-        eyre::ensure!(
-            priority <= max_fee,
-            "max priority fee per gas ({priority}) cannot exceed max fee per gas ({max_fee})"
-        );
-    }
-
-    Ok(())
 }
 
 /// Custom errors decoded by this process, by revert data, so a later decoding finds them even when
