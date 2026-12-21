@@ -175,7 +175,7 @@ pub fn find_anchors(
                     .map(|(anchor, entries)| (anchor, None, entries)),
                 _ => index
                     .simple_unshared(item_id, anchor_loc, &reaches)
-                    .map(|anchor| (anchor, None, vec![])),
+                    .map(|(anchor, entries)| (anchor, None, entries)),
             }
             .or_else(|error| recover().ok_or(error))
             .inspect_err(|err| warn!(%item, %err, "could not find anchor"))
