@@ -1400,6 +1400,22 @@ mod tests {
             req => panic!("unexpected request: {req:?}"),
         }
 
+        assert!(
+            parse(r#"{"method": "anvil_setIntervalMining", "params": ["0x10000000000000000"]}"#)
+                .is_err()
+        );
+        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": []}"#).is_err());
+        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": [1, 2]}"#).is_err());
+        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": null}"#).is_err());
+    }
+
+    #[test]
+    fn test_u256_params_accept_json_numbers_above_u64() {
+        let parse = |s: &str| {
+            let value: serde_json::Value = serde_json::from_str(s).unwrap();
+            serde_json::from_value::<EthRequest>(value)
+        };
+
         // JSON integers above `u64::MAX` reach the deserializer as `u128` from a `Value`.
         match parse(
             r#"{"method": "anvil_setBalance", "params": ["0x00000000000000000000000000000000000000aa", 20000000000000000000]}"#,
@@ -1419,14 +1435,6 @@ mod tests {
             }
             req => panic!("unexpected request: {req:?}"),
         }
-
-        assert!(
-            parse(r#"{"method": "anvil_setIntervalMining", "params": ["0x10000000000000000"]}"#)
-                .is_err()
-        );
-        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": []}"#).is_err());
-        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": [1, 2]}"#).is_err());
-        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": null}"#).is_err());
     }
 
     #[test]
