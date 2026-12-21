@@ -373,6 +373,19 @@ contract ExcludeArtifacts is Test {
         require(excluded.world() == true, "false world");
     }
 }
+
+contract TargetExcludedArtifact is ExcludeArtifacts {
+    function targetArtifacts() public returns (string[] memory) {
+        return excludeArtifacts();
+    }
+}
+
+contract TargetReadOnlyArtifact is ExcludeArtifacts {
+    function targetArtifacts() public pure returns (string[] memory targets) {
+        targets = new string[](1);
+        targets[0] = "NoMutFunctions";
+    }
+}
 "#,
     );
 
@@ -710,6 +723,15 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]]);
+
+    // Filtering out the only targeted artifact must not cause Forge to fuzz Hello.
+    for name in ["TargetExcludedArtifact", "TargetReadOnlyArtifact"] {
+        cmd.forge_fuse().args(["test", "--mc", name]).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: failed to set up invariant testing environment: No contracts to fuzz.] invariantShouldPass() (runs: 0, calls: 0, reverts: 0)
+...
+"#]]);
+    }
 
     // Test TargetArtifactSelectors2 (should fail)
     assert_invariant(cmd.forge_fuse().args(["test", "--mc", "TargetArtifactSelectors2"]))
