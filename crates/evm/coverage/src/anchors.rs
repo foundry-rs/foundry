@@ -790,6 +790,25 @@ impl<'a> AnchorIndex<'a> {
                 None => successors[from].push(to),
             }
         }
+        // A return address that code pushes before it jumps to a helper is the instruction after
+        // that jump, so the code that follows the call is reached from the code that makes it.
+        for &(target, push) in &self.address_pushes {
+            if self.jumps.binary_search(&(target, push)).is_ok() {
+                continue;
+            }
+            let (Some(to), Some(&from)) = (block_at(target), block_of.get(push)) else { continue };
+            let call = (push..self.pcs.len())
+                .take_while(|&ic| {
+                    !matches!(
+                        self.bytecode.get(self.pcs[ic] as usize),
+                        Some(&(opcode::JUMPDEST | opcode::STOP | opcode::RETURN | opcode::REVERT))
+                    ) || ic == push
+                })
+                .find(|&ic| self.bytecode.get(self.pcs[ic] as usize) == Some(&opcode::JUMP));
+            if call.is_some_and(|ic| self.pcs.get(ic + 1) == Some(&target)) {
+                successors[from].push(to);
+            }
+        }
         for (block, &start) in block_starts.iter().enumerate().skip(1) {
             if self.falls_through.get(start).copied().unwrap_or_default() {
                 successors[block - 1].push(block);
