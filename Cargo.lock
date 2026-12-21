@@ -1104,7 +1104,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-mpp"
 version = "0.2.0"
-source = "git+https://github.com/tempoxyz/mpp-rs?rev=627c344d0dd03e13b8c83c15bdb1c5927fda2a08#627c344d0dd03e13b8c83c15bdb1c5927fda2a08"
+source = "git+https://github.com/tempoxyz/mpp-rs?rev=3a8f11bc8466735388aeb301ccac558f686d322e#3a8f11bc8466735388aeb301ccac558f686d322e"
 dependencies = [
  "alloy-json-rpc",
  "alloy-pubsub",
@@ -9071,7 +9071,7 @@ dependencies = [
 [[package]]
 name = "mpp"
 version = "0.26.1"
-source = "git+https://github.com/tempoxyz/mpp-rs?rev=627c344d0dd03e13b8c83c15bdb1c5927fda2a08#627c344d0dd03e13b8c83c15bdb1c5927fda2a08"
+source = "git+https://github.com/tempoxyz/mpp-rs?rev=3a8f11bc8466735388aeb301ccac558f686d322e#3a8f11bc8466735388aeb301ccac558f686d322e"
 dependencies = [
  "alloy",
  "async-stream",
