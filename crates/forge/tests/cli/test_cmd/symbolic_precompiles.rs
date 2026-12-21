@@ -985,3 +985,45 @@ Ran 3 tests for test/SymbolicNestedSha256.t.sol:SymbolicNestedSha256
 ...
 "#]]);
 }
+
+// A symbolic sha256 compared with one the run computed from concrete input is decided by its
+// input, like Keccak.
+#[forgetest_init]
+fn symbolic_sha256_known_preimage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSha256Known.t.sol",
+        r#"
+contract SymbolicSha256Known {
+    function checkSha256KnownPreimage(uint256 x) public pure {
+        assert(sha256(abi.encode(x)) != sha256(abi.encode(uint256(42))));
+    }
+
+    function checkSha256KnownPreimageDiffers(uint256 x, uint256 y) public pure {
+        bytes32 known = sha256(abi.encode(uint256(42)));
+        assert(x == 42 || sha256(abi.encode(x)) != known);
+        assert(sha256(abi.encode(x)) != sha256(abi.encode(x, y)));
+    }
+
+    // Pinning the input runs the precompile, whose recorded output must not free the earlier term.
+    function checkSha256PinnedKeepsEarlierTerm(uint256 a) public pure {
+        bytes32 first = sha256(abi.encode(a));
+        if (a == 1) {
+            sha256(abi.encode(a));
+            assert(uint256(first) != 0);
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicSha256Known")))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicSha256Known.t.sol:SymbolicSha256Known
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSha256KnownPreimage(uint256) ([METRICS])
+[PASS] checkSha256KnownPreimageDiffers(uint256,uint256) ([METRICS])
+[PASS] checkSha256PinnedKeepsEarlierTerm(uint256) ([METRICS])
+...
+"#]]);
+}

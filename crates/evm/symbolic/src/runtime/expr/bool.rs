@@ -105,8 +105,8 @@ impl SymBoolExpr {
             SymCmpOp::Eq => {
                 if let Some(condition) = Self::ite_eq_arm(cx, &left, &right)
                     .or_else(|| Self::ite_eq_arm(cx, &right, &left))
-                    .or_else(|| Self::keccak_eq_known_preimage(cx, &left, &right))
-                    .or_else(|| Self::keccak_eq_known_preimage(cx, &right, &left))
+                    .or_else(|| Self::hash_eq_known_preimage(cx, &left, &right))
+                    .or_else(|| Self::hash_eq_known_preimage(cx, &right, &left))
                     .or_else(|| Self::address_keccak_eq(cx, &left, &right))
                     .or_else(|| Self::address_keccak_eq(cx, &right, &left))
                 {
@@ -171,6 +171,21 @@ impl SymBoolExpr {
                             vec![Self::eq(cx, left_len.clone(), right_len.clone())];
                         conditions.extend(Self::bytes_eq(cx, left_bytes, right_bytes));
                         Self::and(cx, conditions)
+                    }
+                    (
+                        SymExprKind::Hash { algorithm: left_algorithm, bytes: left_bytes, .. },
+                        SymExprKind::Hash {
+                            algorithm: right_algorithm, bytes: right_bytes, ..
+                        },
+                    ) if left_algorithm == right_algorithm
+                        && matches!(*left_algorithm, "sha256" | "ripemd160")
+                        && left_bytes[0]
+                            .as_const()
+                            .zip(right_bytes[0].as_const())
+                            .is_some_and(|(left_len, right_len)| left_len != right_len) =>
+                    {
+                        // `hash(a) == hash(b) => false` for different input lengths.
+                        Self::constant(cx, false)
                     }
                     (
                         SymExprKind::Hash { algorithm: left_algorithm, bytes: left_bytes, .. },
@@ -395,20 +410,27 @@ impl SymBoolExpr {
         None
     }
 
-    /// Compares a symbolic Keccak with a hash whose preimage was computed during the run.
+    /// Compares a symbolic Keccak or SHA256 hash with a hash of the same function whose preimage
+    /// was computed during the run.
     ///
     /// Assuming no collisions, the hashes are equal only when the inputs are equal.
-    fn keccak_eq_known_preimage(cx: &mut SymCx, keccak: &SymExpr, hash: &SymExpr) -> Option<Self> {
-        let SymExprKind::Keccak { len, bytes, .. } = keccak.kind() else {
-            return None;
+    fn hash_eq_known_preimage(cx: &mut SymCx, hash: &SymExpr, known: &SymExpr) -> Option<Self> {
+        let known = known.as_const()?;
+        let (len, bytes, preimage) = match hash.kind() {
+            SymExprKind::Keccak { len, bytes, .. } => {
+                (len.as_const()?, &bytes[..], cx.concrete_keccak_preimage(known)?)
+            }
+            // The first entry of a SHA256 hash is its input length.
+            SymExprKind::Hash { algorithm: "sha256", bytes, .. } => {
+                (bytes[0].as_const()?, &bytes[1..], cx.concrete_sha256_preimage(known)?)
+            }
+            _ => return None,
         };
-        let preimage = cx.concrete_keccak_preimage(hash.as_const()?)?;
-        let len = len.as_const()?;
         if len != U256::from(preimage.len()) {
-            // `keccak(a) == keccak(b) => false` for different input lengths.
+            // `hash(a) == hash(b) => false` for different input lengths.
             return Some(Self::constant(cx, false));
         }
-        // `keccak(a) == keccak(b) => bytes(a) == bytes(b)`.
+        // `hash(a) == hash(b) => bytes(a) == bytes(b)`.
         let conditions = Self::bytes_eq(cx, bytes.get(..preimage.len())?, &preimage);
         Some(Self::and(cx, conditions))
     }

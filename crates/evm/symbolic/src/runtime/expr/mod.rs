@@ -175,7 +175,24 @@ impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
     fn eval_word(&mut self, expr: &SymExpr) -> Result<U256, SymbolicError> {
         let kind = expr.kind();
         if let Some(var) = kind.get_eval_var() {
-            return Ok(self.model.value(var).unwrap_or_default());
+            if let Some(value) = self.model.value(var).or_else(|| self.words.get(expr).copied()) {
+                return Ok(value);
+            }
+            // A SHA256 hash the model leaves free, such as one decided by its known preimage, takes
+            // the value of its input.
+            if let SymExprKind::Hash { algorithm: "sha256", bytes, .. } = kind
+                && let Ok(len) = usize::try_from(self.eval_word(&bytes[0])?)
+                && let Some(input) = bytes[1..].get(..len)
+            {
+                let input = input
+                    .iter()
+                    .map(|byte| Ok(self.eval_word(byte)?.byte(0)))
+                    .collect::<Result<Vec<_>, SymbolicError>>()?;
+                let value = sha256_word(&input);
+                self.words.insert(expr.clone(), value);
+                return Ok(value);
+            }
+            return Ok(U256::ZERO);
         }
         if let SymExprKind::Const(value) = kind {
             return Ok(*value);

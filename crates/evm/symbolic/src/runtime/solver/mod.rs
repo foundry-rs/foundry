@@ -2580,12 +2580,20 @@ fn validate_parsed_model(
     if eval_model_constraints(constraints, &model) {
         return Ok(model);
     }
-    // Blame the Keccak heuristic only when every constraint the model fails depends on it, so an
-    // unrelated encoding bug on a path that also hashes still fails loudly.
+    // Blame the hash heuristics only when every constraint the model fails depends on them, so an
+    // unrelated encoding bug on a path that also hashes still fails loudly. A SHA256 hash the model
+    // leaves free evaluates to the hash of its input, which the solver does not know.
     let keccak_only = constraints
         .iter()
         .filter(|constraint| !eval_model_constraints(std::slice::from_ref(constraint), &model))
-        .all(SymBoolExpr::contains_keccak);
+        .all(|constraint| {
+            constraint.visit_bool(|expr| {
+                matches!(
+                    expr.kind(),
+                    SymExprKind::Keccak { .. } | SymExprKind::Hash { algorithm: "sha256", .. }
+                )
+            })
+        });
     debug!(
         constraint_count = constraints.len(),
         keccak_only, "solver model does not satisfy path constraints"

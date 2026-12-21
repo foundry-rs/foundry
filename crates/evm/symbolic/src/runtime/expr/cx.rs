@@ -13,6 +13,8 @@ pub(crate) struct SymCx {
     concrete_keccak_preimages: BTreeMap<U256, Arc<[SymExpr]>>,
     /// Recorded concrete hashes by their low 160 bits, the address a CREATE2 preimage hashes to.
     concrete_keccak_addresses: HashMap<U256, U256>,
+    /// Inputs of the SHA256 precompile calls the run made with concrete input, by their output.
+    concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
     /// How many byte comparisons compare words of a preimage by their own preimages, nested.
     pub(in crate::runtime::expr) word_eq_depth: usize,
     /// How many more words of preimages the byte comparison in progress may compare as words.
@@ -61,6 +63,7 @@ impl SymCx {
             replayable_inputs: SymbolicVars::default(),
             concrete_keccak_preimages: BTreeMap::new(),
             concrete_keccak_addresses: HashMap::default(),
+            concrete_sha256_preimages: HashMap::default(),
             word_eq_depth: 0,
             word_eq_budget: 0,
             storage_read_keys: HashMap::default(),
@@ -129,6 +132,21 @@ impl SymCx {
         hash: U256,
     ) -> Option<Arc<[SymExpr]>> {
         self.concrete_keccak_preimages.get(&hash).cloned()
+    }
+
+    pub(crate) fn record_concrete_sha256_preimage(&mut self, hash: U256, bytes: Arc<[SymExpr]>) {
+        self.concrete_sha256_preimages.entry(hash).or_insert(bytes);
+    }
+
+    pub(crate) fn has_concrete_sha256_preimage(&self, hash: U256) -> bool {
+        self.concrete_sha256_preimages.contains_key(&hash)
+    }
+
+    pub(in crate::runtime::expr) fn concrete_sha256_preimage(
+        &self,
+        hash: U256,
+    ) -> Option<Arc<[SymExpr]>> {
+        self.concrete_sha256_preimages.get(&hash).cloned()
     }
 
     /// Returns a recorded concrete hash whose low 160 bits are `address`.

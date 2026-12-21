@@ -1594,6 +1594,24 @@ impl SymbolicExecutor {
                     .constraints
                     .extend(ties.into_iter().filter(|equal| equal.as_const() != Some(true)));
             }
+            // A symbolic SHA256 hash compared with the output of a constant input is decided by
+            // its input. A pinned symbolic input is left out: its tie above would reduce to the
+            // pin and leave the earlier term free.
+            if let Some((pinned, false)) = &pinned_input
+                && let Some(concrete) = &outcome
+                && precompile_number_for_spec(code_address, spec_id) == Some(2)
+            {
+                let hash = concrete.bytes.word_at(&mut self.cx, 0);
+                if let Some(hash) = hash.as_const()
+                    && !self.cx.has_concrete_sha256_preimage(hash)
+                {
+                    let preimage = pinned
+                        .iter()
+                        .map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)))
+                        .collect();
+                    self.cx.record_concrete_sha256_preimage(hash, preimage);
+                }
+            }
             return self.apply_precompile_outcome(
                 executor,
                 state,
