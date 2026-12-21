@@ -18,6 +18,9 @@
 //! treated as fixed slots in mapping-preimage comparisons, where an unresolved large constant
 //! otherwise stays a word equality. An explicit Solidity layout base can be chosen to coincide
 //! with a folded mapping entry and must still be searched.
+//!
+//! Solc also folds `keccak256` of a string or hex literal, so the hashes of the source's string and
+//! hex literals are recorded too.
 
 use super::*;
 use foundry_common::{
@@ -26,6 +29,7 @@ use foundry_common::{
     slot_identifier::{ENCODING_INPLACE, ENCODING_MAPPING},
 };
 use foundry_compilers::artifacts::{Storage, StorageLayout, StorageType};
+use foundry_evm::fuzz::strategies::LiteralMaps;
 
 const MAX_NESTED_MAPPING_HASHES: usize = 1 << 18;
 
@@ -71,6 +75,9 @@ impl FoldedSlots {
         deadline: Option<Instant>,
     ) -> Self {
         let mut folded = Self::default();
+        if let Some(literals) = executor.literals {
+            record_literal_hashes(cx, literals.get(), deadline);
+        }
         let Some(known_contracts) = executor.known_contracts else { return folded };
         let literals = executor
             .literals
@@ -350,7 +357,7 @@ fn record_mapping_preimage(cx: &mut SymCx, key: U256, slot: U256) -> U256 {
     hash
 }
 
-fn record_preimage_bytes(cx: &mut SymCx, hash: U256, bytes: &[u8; 64]) {
+fn record_preimage_bytes(cx: &mut SymCx, hash: U256, bytes: &[u8]) {
     let preimage = bytes.iter().map(|&byte| SymExpr::constant(cx, U256::from(byte))).collect();
     cx.record_concrete_keccak_preimage(hash, preimage);
 }
@@ -370,5 +377,17 @@ fn has_nested_mapping(layout: &StorageLayout, type_id: &str, depth: usize) -> bo
         members.iter().any(|member| has_nested_mapping(layout, &member.storage_type, depth))
     } else {
         false
+    }
+}
+
+/// Records the hashes of the source's string and hex literals, which solc folds into constants for
+/// `keccak256("...")`, so a symbolic hash compares with them by its input.
+fn record_literal_hashes(cx: &mut SymCx, literals: &LiteralMaps, deadline: Option<Instant>) {
+    let strings = literals.strings.iter().map(String::as_bytes);
+    for bytes in strings.chain(literals.bytes.iter().map(|bytes| bytes.as_ref())) {
+        if past_deadline(deadline) {
+            return;
+        }
+        record_preimage_bytes(cx, keccak256(bytes).into(), bytes);
     }
 }

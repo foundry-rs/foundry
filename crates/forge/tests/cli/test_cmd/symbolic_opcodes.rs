@@ -888,7 +888,8 @@ contract SymbolicKeccakInvalidModel {
     // Breadth-first exploration reaches the hash-equality failure before the other one.
     /// forge-config: default.symbolic.exploration_order = "bfs"
     function checkOtherPathFails(string memory s, uint256 x) public pure {
-        if (keccak256(bytes(s)) != keccak256("admin")) {
+        // `keccak256("admin")`, not spelled as a literal so its preimage stays unknown.
+        if (keccak256(bytes(s)) != 0xf23ec0bb4210edd5cba85afd05127efcd2fc6a781bfed49188da1081670b22d8) {
             assert(x != 6);
         } else {
             assert(x != 5);
@@ -905,6 +906,47 @@ contract SymbolicKeccakInvalidModel {
 Ran 1 test for test/SymbolicKeccakInvalidModel.t.sol:SymbolicKeccakInvalidModel
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOtherPathFails(string,uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Solc folds `keccak256` of a string literal into a constant, so its preimage comes from the
+// source literals and a symbolic hash compared with it is decided by its input.
+#[forgetest_init]
+fn symbolic_keccak_folded_literal_has_preimage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicKeccakLiteral.t.sol",
+        r#"
+contract SymbolicKeccakLiteral {
+    // Solc hashes the raw byte of an escape that is not UTF-8.
+    function checkEscapedLiteralHashImpliesInput(bytes memory s) public pure {
+        if (keccak256(s) == keccak256("\xff")) {
+            assert(s.length == 1 && s[0] == 0xff);
+        }
+    }
+
+    function checkLiteralHashImpliesInput(string memory s) public pure {
+        if (keccak256(bytes(s)) == keccak256("ab")) {
+            assert(bytes(s)[0] == "a" && bytes(s)[1] == "b");
+        }
+    }
+
+    function checkLiteralHashFindsInput(string memory s) public pure {
+        assert(keccak256(bytes(s)) != keccak256("ab"));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicKeccakLiteral")))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicKeccakLiteral.t.sol:SymbolicKeccakLiteral
+[PASS] checkEscapedLiteralHashImpliesInput(bytes) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLiteralHashFindsInput(string) ([METRICS])
+[PASS] checkLiteralHashImpliesInput(string) ([METRICS])
+Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
