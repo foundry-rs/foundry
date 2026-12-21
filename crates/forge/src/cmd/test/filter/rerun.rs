@@ -2,7 +2,7 @@
 
 use super::{
     ArtifactOutput, ConfigurableArtifacts, FilterArgs, ProjectCompileOutput,
-    ProjectPathsAwareFilter, RerunFailure, input_importers, original_name, source_name,
+    ProjectPathsAwareFilter, RerunFailure, TestFilter, input_importers, original_name, source_name,
 };
 use foundry_common::{fs, sh_warn};
 use foundry_compilers::{ArtifactFile, artifacts::ConfigurableContractArtifact};
@@ -79,13 +79,65 @@ impl FilterArgs {
         if record.failures.is_empty() {
             return None;
         }
-        let pattern = record.failures.iter().map(|failure| regex::escape(&failure.test)).join("|");
+        let tests = record.failures.iter().map(|failure| failure.test.as_str());
+        let pattern = tests.unique().map(regex::escape).join("|");
         self.test_pattern = Regex::new(&pattern).ok();
         Some(record)
     }
 }
 
 impl ProjectPathsAwareFilter {
+    /// Filter saved suite names before a smaller build can drop their compiler suffixes.
+    pub(in crate::cmd::test) fn select_rerun_failures(
+        &mut self,
+        mut record: RerunFailures,
+        pattern: Option<&Regex>,
+    ) {
+        let mut failures = Vec::with_capacity(record.failures.len());
+        let mut scripts = Vec::new();
+        // Forge records failures in suite order, so check the path once per group.
+        for group in record.failures.chunk_by_mut(|a, b| a.contract == b.contract) {
+            let contract = &group[0].contract;
+            let Some((source, suite)) = contract.rsplit_once(':') else { continue };
+            let source = Path::new(source);
+            let saved = record.scripts.get(contract);
+            let name = saved.and_then(|job| job.selected_as.as_deref()).unwrap_or(suite);
+            if !self.matches_contract(name) {
+                continue;
+            }
+            if !self.script_only(source) {
+                failures.extend(group.iter_mut().map(std::mem::take));
+            } else if self.matches_path(source) {
+                let relative = source.is_absolute().then(|| {
+                    format!("{}:{suite}", source_name(source, &self.paths.root).display())
+                });
+                for failure in group {
+                    let test = &failure.test;
+                    if !test.contains('(')
+                        || self.matches_test(test) && pattern.is_none_or(|p| p.is_match(test))
+                    {
+                        if let Some(id) = &relative {
+                            failure.contract.clone_from(id);
+                        }
+                        scripts.push(std::mem::take(failure));
+                    }
+                }
+            }
+        }
+        // Merge nonadjacent script entries without reordering ordinary failures.
+        scripts.sort_unstable();
+        scripts.dedup();
+        let first_script = failures.len();
+        failures.extend(scripts);
+        self.set_rerun_failures(failures);
+        self.first_script = first_script;
+        self.script_pattern = pattern.cloned();
+    }
+
+    pub(in crate::cmd) fn has_script_targets(&self) -> bool {
+        self.rerun_failures().is_some_and(|pairs| self.first_script < pairs.len())
+    }
+
     /// Resolve one active build, ignoring artifacts cached for other inputs.
     fn script_build(
         &self,
