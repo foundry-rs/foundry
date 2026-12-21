@@ -106,7 +106,9 @@ impl MonadSimulation {
         }
         (env, tx)
     }
+}
 
+impl Simulation<MonadEvmNetwork> for MonadSimulation {
     fn simulate(
         &mut self,
         transaction: &TransactionMaybeSigned<Ethereum>,
@@ -173,20 +175,6 @@ impl MonadSimulation {
             cursor.advance_block();
         }
         self.runner.executor.evm_env_mut().block.number += U256::ONE;
-    }
-}
-
-impl Simulation<MonadEvmNetwork> for MonadSimulation {
-    fn simulate(
-        &mut self,
-        transaction: &TransactionMaybeSigned<Ethereum>,
-        is_fixed_gas_limit: bool,
-    ) -> Result<ScriptResult<Ethereum>> {
-        Self::simulate(self, transaction, is_fixed_gas_limit)
-    }
-
-    fn advance_block(&mut self) {
-        Self::advance_block(self)
     }
 
     fn executor(&self) -> &Executor<MonadEvmNetwork> {

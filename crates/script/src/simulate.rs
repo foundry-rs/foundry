@@ -91,6 +91,7 @@ impl<N: Network> SimulatedTransaction<N> {
 
 /// Runs the broadcastable transactions of one RPC in order, committing each one.
 trait Simulation<FEN: FoundryEvmNetwork> {
+    /// Executes and commits `transaction`.
     fn simulate(
         &mut self,
         transaction: &TransactionMaybeSigned<FEN::Network>,
@@ -100,6 +101,7 @@ trait Simulation<FEN: FoundryEvmNetwork> {
     /// Moves to the next block, for `--slow`.
     fn advance_block(&mut self);
 
+    /// Returns the executor holding the simulated state.
     fn executor(&self) -> &Executor<FEN>;
 }
 
