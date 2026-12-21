@@ -5560,8 +5560,9 @@ impl SymbolicWorld {
         ) -> Result<SymExpr, SymbolicError>,
     ) -> Result<SymExpr, SymbolicError> {
         let idx = self.record_symbolic_code_account(word.clone(), account);
+        let canonical_account = self.symbolic_code_accounts[idx].1;
         let earlier = self.symbolic_code_accounts[..idx].to_vec();
-        let mut result = raw_for(self, cx, executor, &word, account)?;
+        let mut result = raw_for(self, cx, executor, &word, canonical_account)?;
         for (earlier_word, earlier_account) in earlier.into_iter().rev() {
             let same = SymBoolExpr::eq(cx, word.clone(), earlier_word.clone());
             if same.as_const() != Some(false) {
