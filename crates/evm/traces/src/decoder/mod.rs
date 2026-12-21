@@ -3,7 +3,7 @@ use crate::{
     DecodedTraceStep, TransientStorage,
     debug::DebugTraceIdentifier,
     erc8021,
-    identifier::{IdentifiedAddress, LocalTraceIdentifier, SignaturesIdentifier, TraceIdentifier},
+    identifier::{IdentifiedAddress, SignaturesIdentifier, TraceIdentifier},
 };
 use alloy_dyn_abi::{DynSolValue, EventExt, FunctionExt, JsonAbiExt};
 use alloy_json_abi::{Constructor, Error, Event, Function, JsonAbi};
@@ -136,12 +136,6 @@ impl CallTraceDecoderBuilder {
         self
     }
 
-    /// Add known contracts to the decoder from a `LocalTraceIdentifier`.
-    #[inline]
-    pub fn with_local_identifier_abis(self, identifier: &LocalTraceIdentifier<'_>) -> Self {
-        self.with_known_contracts(identifier.contracts())
-    }
-
     /// Sets the verbosity level of the decoder.
     #[inline]
     pub const fn with_verbosity(mut self, level: u8) -> Self {
@@ -163,13 +157,6 @@ impl CallTraceDecoderBuilder {
     #[inline]
     pub fn with_signature_identifier(mut self, identifier: SignaturesIdentifier) -> Self {
         self.decoder.signature_identifier = Some(identifier);
-        self
-    }
-
-    /// Sets the signature identifier for events and functions.
-    #[inline]
-    pub const fn with_label_disabled(mut self, disable_alias: bool) -> Self {
-        self.decoder.disable_labels = disable_alias;
         self
     }
 
@@ -197,13 +184,6 @@ impl CallTraceDecoderBuilder {
     #[inline]
     pub const fn with_hardfork(mut self, hardfork: Option<FoundryHardfork>) -> Self {
         self.decoder.hardfork = hardfork;
-        self
-    }
-
-    /// Hides addresses in trace parameters when a label is available.
-    #[inline]
-    pub const fn with_compact_labels(mut self, compact: bool) -> Self {
-        self.decoder.compact_labels = compact;
         self
     }
 
@@ -939,10 +919,6 @@ impl CallTraceDecoder {
     /// Adds a single error to the decoder.
     pub fn push_error(&mut self, error: Error) {
         self.revert_decoder.push_error(error);
-    }
-
-    pub const fn without_label(&mut self, disable: bool) {
-        self.disable_labels = disable;
     }
 
     fn collect_identified_addresses(
