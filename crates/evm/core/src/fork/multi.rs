@@ -3,11 +3,11 @@
 //! The design is similar to the single `SharedBackend`, `BackendHandler` but supports multiple
 //! concurrently active pairs at once.
 
-use super::{BlobExcessGasAndPrice, BlockEnv, CreateFork, Fork, bal};
+use super::{BlobExcessGasAndPrice, BlockEnv, CreateFork, Fork, bal, source_id};
 use crate::{evm::EthEvmNetwork, opts::ForkContext};
 use alloy_eips::{BlockNumHash, eip7928::BlockAccessList};
 use alloy_network::AnyNetwork;
-use alloy_primitives::map::HashMap;
+use alloy_primitives::{B256, ChainId, map::HashMap};
 use foundry_common::sh_warn;
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use foundry_fork_db::{
@@ -264,6 +264,7 @@ type CreateFuture = Pin<
                     Fork,
                     BlockEnv,
                     Option<BlockAccessList>,
+                    Option<ChainId>,
                 )>,
             > + Send,
     >,
@@ -325,6 +326,15 @@ pub struct MultiForkHandler {
 
     /// Prefetch workers of the backends created by this handler.
     prefetches: Vec<super::prefetch::Prefetch>,
+
+    /// Chain IDs of fork sources that answered `anvil_nodeInfo` with method-not-found, keyed by
+    /// the source's URL, headers and JWT.
+    ///
+    /// Such an identity is the chain ID alone, so later forks of the same source reuse it instead
+    /// of probing `anvil_nodeInfo` and `eth_chainId` around each block request. Entries are never
+    /// invalidated, so a URL that later serves another chain or an Anvil node keeps its first
+    /// chain ID until the handler shuts down.
+    non_anvil_sources: HashMap<B256, ChainId>,
 }
 
 impl MultiForkHandler {
@@ -336,6 +346,7 @@ impl MultiForkHandler {
             forks: Default::default(),
             flush_cache_interval: None,
             prefetches: Default::default(),
+            non_anvil_sources: Default::default(),
         }
     }
 
@@ -407,7 +418,19 @@ impl MultiForkHandler {
         let task_id =
             resolved_id.unwrap_or_else(|| ForkId::new(&fork.url, fork.evm_opts.fork_block_number));
         let needs_bal = prewarm_bal && !already_prewarmed;
-        let future = Box::pin(create_fork(fork, expected_identity, needs_bal, exact_block));
+        let source = source_id(
+            &fork.url,
+            fork.evm_opts.fork_source_headers(),
+            fork.evm_opts.rpc_jwt.as_deref(),
+        );
+        let non_anvil_chain_id = self.non_anvil_sources.get(&source).copied();
+        let future = Box::pin(create_fork(
+            fork,
+            expected_identity,
+            needs_bal,
+            exact_block,
+            non_anvil_chain_id,
+        ));
         self.pending_tasks.push(ForkTask::Create {
             future,
             id: task_id,
@@ -541,7 +564,11 @@ impl Future for MultiForkHandler {
                     additional_senders,
                 } => {
                     if let Poll::Ready(resp) = future.poll_unpin(cx) {
-                        let resp = resp.and_then(|(fork_id, opts, resolved, block_env, mut bal)| {
+                        let resp = resp.and_then(|created| {
+                            let (fork_id, opts, resolved, block_env, mut bal, non_anvil) = created;
+                            if let Some(chain_id) = non_anvil {
+                                this.non_anvil_sources.insert(resolved.source_id(), chain_id);
+                            }
                             let (fork_id, fork) = if let Some(mut cached) =
                                 this.forks.get(&fork_id).cloned()
                             {
@@ -745,7 +772,8 @@ async fn create_fork(
     expected_identity: Option<ForkContext>,
     prewarm_bal: bool,
     exact_block: Option<(Fork, BlockNumHash)>,
-) -> eyre::Result<(ForkId, CreateFork, Fork, BlockEnv, Option<BlockAccessList>)> {
+    non_anvil_chain_id: Option<ChainId>,
+) -> eyre::Result<(ForkId, CreateFork, Fork, BlockEnv, Option<BlockAccessList>, Option<ChainId>)> {
     // Ensure evm_opts reflects the fork URL (may differ from the resolved CreateFork url when
     // created via cheatcodes, where evm_opts is cloned from the base config).
     let execution_networks = fork.evm_opts.networks;
@@ -775,6 +803,9 @@ async fn create_fork(
         }
     }
     fork.evm_opts.fork_url = Some(fork.url.clone());
+    if let Some(chain_id) = non_anvil_chain_id {
+        fork.evm_opts.reuse_non_anvil_endpoint(chain_id);
+    }
 
     // Initialise the fork environment.
     // Here we use [`AnyNetwork`] to maximize compatibility with custom chains, aligned with
@@ -832,10 +863,17 @@ async fn create_fork(
     } else {
         None
     };
+    // A fork that reused a cached identity skipped the probes. Otherwise a failed `anvil_nodeInfo`
+    // probe also resolves without Anvil identity, so only a source that answers it with
+    // method-not-found is cached as non-Anvil. A prepared BAL already proved that.
+    let confirmed_non_anvil = (fork.evm_opts.fork_endpoint.is_none()
+        && fork_context.hardfork.is_none()
+        && (bal.is_some() || bal::immutable_source(&any_provider).await))
+        .then_some(fork_context.execution_chain_id);
     let fork_id = ForkId::resolved(&fork.url, &resolved);
 
     let block_env = cache_block_env(&evm_env.block, resolved.block.header.excess_blob_gas);
-    Ok((fork_id, fork, resolved, block_env, bal))
+    Ok((fork_id, fork, resolved, block_env, bal, confirmed_non_anvil))
 }
 
 /// Creates the backend of a resolved fork.
@@ -914,7 +952,7 @@ mod tests {
         eip7928::{AccountChanges, BlockAccessIndex, SlotChanges, StorageChange},
     };
     use alloy_network::{AnyHeader, AnyRpcBlock, AnyRpcHeader, TransactionBuilder};
-    use alloy_primitives::{Address, B256, U256, bytes};
+    use alloy_primitives::{Address, U256, bytes};
     use alloy_provider::{Provider, ProviderBuilder, mock::Asserter};
     use alloy_rpc_types::{Block, TransactionRequest};
     use alloy_serde::WithOtherFields;
@@ -922,7 +960,8 @@ mod tests {
     use foundry_config::{Config, cache::StorageCachingConfig};
     use foundry_fork_db::AccountFetchPolicy;
     use foundry_test_utils::rpc::{
-        spawn_rpc_proxy_method_not_found_before, spawn_rpc_proxy_recording_method,
+        spawn_rpc_proxy_method_error_after_when_enabled, spawn_rpc_proxy_method_not_found_before,
+        spawn_rpc_proxy_recording_method,
     };
     use futures::{channel::oneshot, task::noop_waker_ref};
     use std::sync::mpsc::{Receiver as OneshotReceiver, TryRecvError};
@@ -1133,6 +1172,7 @@ mod tests {
                 candidate,
                 BlockEnv::default(),
                 Some(bal),
+                None,
             )));
             let (_incoming, receiver) = channel(1);
             let mut manager = MultiForkHandler::new(receiver);
@@ -1200,8 +1240,8 @@ mod tests {
                 cache_dir: None,
                 evm_opts: EvmOpts { fork_state_by_number: state_by_number, ..opts.clone() },
             };
-            let (_, fork, fork_state, block_env, _) =
-                create_fork(fork, None, false, None).await.unwrap();
+            let (_, fork, fork_state, block_env, ..) =
+                create_fork(fork, None, false, None, None).await.unwrap();
             let (backend, handler) = create_backend(&fork, &fork_state, &block_env).unwrap();
             assert_eq!(backend.data().storage.read().contains_key(&address), !state_by_number);
             if state_by_number {
@@ -1244,8 +1284,8 @@ mod tests {
             ..Default::default()
         };
         let fork = evm_opts.get_fork(&config, chain_id, None).unwrap();
-        let (_, fork, fork_state, block_env, _) =
-            create_fork(fork, None, false, None).await.unwrap();
+        let (_, fork, fork_state, block_env, ..) =
+            create_fork(fork, None, false, None, None).await.unwrap();
         let (backend, handler) = create_backend(&fork, &fork_state, &block_env).unwrap();
         backend
             .data()
@@ -1383,10 +1423,66 @@ mod tests {
             probe_counts.push(probes.lock().unwrap().len() - before);
         }
 
-        // Only cold caches need the two source probes surrounding BAL preparation.
-        assert_eq!(probe_counts[0], probe_counts[1] + 2);
-        assert_eq!(probe_counts[1], probe_counts[2]);
-        assert_eq!(probe_counts[0], probe_counts[3]);
+        // A new source is probed around the exact block and twice by BAL preparation, which also
+        // confirms it lacks Anvil node info. Later forks of that source reuse its identity.
+        assert_eq!(probe_counts, [4, 0, 0, 4]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fork_reuses_only_confirmed_non_anvil_source_identity() {
+        let (_api, handle) =
+            anvil::spawn(anvil::NodeConfig::test().with_chain_id(Some(1u64))).await;
+        let without_node_info = spawn_rpc_proxy_method_not_found_before(
+            handle.http_endpoint(),
+            "anvil_nodeInfo",
+            usize::MAX,
+        )
+        .await;
+        let (failing_node_info, node_info_fails) = spawn_rpc_proxy_method_error_after_when_enabled(
+            handle.http_endpoint(),
+            "anvil_nodeInfo",
+            0,
+            -32603,
+            "internal error",
+        )
+        .await;
+        let (_incoming, receiver) = channel(1);
+        let mut manager = MultiForkHandler::new(receiver);
+
+        // Each fork reports whether it identified Anvil and its `anvil_nodeInfo` and
+        // `eth_chainId` requests.
+        for (upstream, expected) in [
+            (failing_node_info, [(false, [3, 2]), (true, [2, 2])]),
+            (without_node_info, [(false, [3, 2]), (false, [0, 0])]),
+            (handle.http_endpoint(), [(true, [2, 2]), (true, [2, 2])]),
+        ] {
+            let (endpoint, node_info) =
+                spawn_rpc_proxy_recording_method(upstream, "anvil_nodeInfo").await;
+            let (endpoint, chain_ids) =
+                spawn_rpc_proxy_recording_method(endpoint, "eth_chainId").await;
+            let mut forks = Vec::new();
+            for _ in 0..2 {
+                let before =
+                    [&node_info, &chain_ids].map(|requests| requests.lock().unwrap().len());
+                let fork = CreateFork {
+                    enable_caching: false,
+                    cache_dir: None,
+                    url: endpoint.clone(),
+                    evm_opts: EvmOpts { fork_url: Some(endpoint.clone()), ..Default::default() },
+                };
+                let (sender, receiver) = oneshot_channel();
+                manager.create_fork(fork, sender);
+                let result = complete_fork(&mut manager, receiver).await;
+                let after = [&node_info, &chain_ids].map(|requests| requests.lock().unwrap().len());
+                forks.push((
+                    result.fork.context().hardfork.is_some(),
+                    [after[0] - before[0], after[1] - before[1]],
+                ));
+                // Only the first fork of the failing source sees the error.
+                node_info_fails.store(false, Ordering::SeqCst);
+            }
+            assert_eq!(forks, expected);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
