@@ -310,6 +310,8 @@ impl ProjectCompiler {
         DynamicTestLinkingPreprocessor: Preprocessor<C>,
     {
         self.project_root = project.root().to_path_buf();
+        let explicit_selection =
+            self.allow_empty || !self.files.is_empty() || !self.selected_paths.is_empty();
 
         // TODO: Avoid using std::process::exit(0).
         // Replacing this with a return (e.g., Ok(ProjectCompileOutput::default())) would be more
@@ -317,14 +319,12 @@ impl ProjectCompiler {
         // breaks compatibility with downstream crates like `foundry-cli`. This would need a
         // broader refactor across the call chain. Leaving it as-is for now until a larger
         // refactor is feasible.
-        if !self.allow_empty
-            && !project.paths.has_input_files()
-            && self.files.is_empty()
-            && self.selected_paths.is_empty()
+        if !explicit_selection
             && self
                 .external_compilers
                 .as_ref()
                 .is_none_or(|config| config.external_compilers.is_empty())
+            && !project.paths.has_input_files()
         {
             sh_println!("Nothing to compile")?;
             std::process::exit(0);
@@ -334,8 +334,6 @@ impl ProjectCompiler {
         let files = std::mem::take(&mut self.files);
         let fallback_files = std::mem::take(&mut self.source_order_fallback);
         let input_versions = std::mem::take(&mut self.input_versions);
-        let explicit_selection =
-            self.allow_empty || !files.is_empty() || !self.selected_paths.is_empty();
         let selected_paths = std::mem::take(&mut self.selected_paths);
         let preprocess = self.dynamic_test_linking;
         let abi_cache = self.abi_cache;

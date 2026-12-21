@@ -1,4 +1,4 @@
-use super::{CoverageItem, CoverageItemKind, RevertGuard, SourceLocation};
+use super::{CoverageItem, CoverageItemKind, ExecutionAnchorKind, RevertGuard, SourceLocation};
 use alloy_primitives::map::{HashMap, HashSet};
 use foundry_common::TestFunctionExt;
 use foundry_compilers::ProjectCompileOutput;
@@ -10,7 +10,7 @@ use solar::{
         map::{FxHashMap, FxHashSet},
     },
     interface::{RelativeBytePos, Span, Symbol, sym},
-    sema::{Gcx, hir},
+    sema::{Gcx, builtins::Builtin, hir},
 };
 use std::{
     ops::{ControlFlow, Range},
@@ -55,8 +55,8 @@ struct SourceVisitor<'gcx> {
     /// function, with the function's name. A function that outside callers can reach counts twice
     /// per call, so it never counts as called once.
     callee_calls: HashMap<(usize, u32, u32), (u32, Arc<str>)>,
-    /// How many member accesses, such as `super.f` in a call, name each function. They resolve
-    /// statically, so they count against every function with that name.
+    /// How many member accesses that type checking did not resolve, such as `super.f` in a call,
+    /// name each function. They count against every function with that name.
     member_calls: HashMap<Arc<str>, u32>,
     /// How many references to each function are not the callee of a call, such as a function
     /// pointer's value, by [`callee_key`]. The pointer can run the function from elsewhere.
@@ -145,20 +145,13 @@ pub(crate) struct TernaryArms {
     pub(crate) false_arm: SourceLocation,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EmptySpecialFunctionKind {
-    Constructor,
-    Receive,
-    Fallback,
-}
-
 struct ResolvedEmptySpecialFunction {
     contract_source_id: u32,
     contract_name: Arc<str>,
     function_source_id: u32,
     function_contract_name: Arc<str>,
     function_bytes: Range<u32>,
-    kind: EmptySpecialFunctionKind,
+    kind: ExecutionAnchorKind,
 }
 
 fn resolve_empty_special_functions(
@@ -173,11 +166,11 @@ fn resolve_empty_special_functions(
             gcx.hir
                 .contract(base_id)
                 .ctor
-                .map(|function_id| (function_id, EmptySpecialFunctionKind::Constructor))
+                .map(|function_id| (function_id, ExecutionAnchorKind::Constructor))
         });
         let runtime_functions = [
-            (contract.receive, EmptySpecialFunctionKind::Receive),
-            (contract.fallback, EmptySpecialFunctionKind::Fallback),
+            (contract.receive, ExecutionAnchorKind::Receive),
+            (contract.fallback, ExecutionAnchorKind::Fallback),
         ]
         .into_iter()
         .filter_map(|(function_id, kind)| function_id.map(|function_id| (function_id, kind)));
@@ -527,6 +520,17 @@ impl<'gcx> SourceVisitor<'gcx> {
         self.branch_id = id + 1;
         id
     }
+
+    fn push_jump_branch(&mut self, kind: BranchKind, span: Span) {
+        let branch_id = self.next_branch_id();
+        self.branch_kinds.push((branch_id, kind));
+        for path_id in 0..2 {
+            self.push_item_kind(
+                CoverageItemKind::Branch { branch_id, path_id, is_first_opcode: false },
+                span,
+            );
+        }
+    }
 }
 
 impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
@@ -726,29 +730,11 @@ impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
                     },
                 ));
 
-                if let ExprKind::Ident(ident) = &callee.kind {
-                    // Might be a require call, add branch coverage.
-                    // Asserts should not be considered branches: <https://github.com/foundry-rs/foundry/issues/9460>.
-                    if ident.as_str() == "require" {
-                        let branch_id = self.next_branch_id();
-                        self.branch_kinds.push((branch_id, BranchKind::Require));
-                        self.push_item_kind(
-                            CoverageItemKind::Branch {
-                                branch_id,
-                                path_id: 0,
-                                is_first_opcode: false,
-                            },
-                            expr.span,
-                        );
-                        self.push_item_kind(
-                            CoverageItemKind::Branch {
-                                branch_id,
-                                path_id: 1,
-                                is_first_opcode: false,
-                            },
-                            expr.span,
-                        );
-                    }
+                // Asserts are not branches: <https://github.com/foundry-rs/foundry/issues/9460>.
+                if let ExprKind::Ident(ident) = &callee.kind
+                    && ident.as_str() == "require"
+                {
+                    self.push_jump_branch(BranchKind::Require, expr.span);
                 }
             }
             _ => {}
@@ -771,16 +757,11 @@ impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
                 return ControlFlow::Continue(());
             }
             StmtKind::If(_, body) => {
-                let branch_id = self.next_branch_id();
-                let body = self.source_location_for(body.span);
-                self.branch_kinds.push((branch_id, BranchKind::YulIf(body)));
                 // Track both outcomes, including the implicit path that skips the body.
-                for path_id in 0..2 {
-                    self.push_item_kind(
-                        CoverageItemKind::Branch { branch_id, path_id, is_first_opcode: false },
-                        stmt.span,
-                    );
-                }
+                self.push_jump_branch(
+                    BranchKind::YulIf(self.source_location_for(body.span)),
+                    stmt.span,
+                );
             }
             StmtKind::For(yul::StmtFor { body, .. }) => {
                 self.push_stmt(body.span);
@@ -825,20 +806,13 @@ impl<'ast> ast::Visit<'ast> for TernaryVisitor<'_, '_> {
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr<'ast>) -> ControlFlow<Self::BreakValue> {
         if let ExprKind::Ternary(_, true_arm, false_arm) = &expr.kind {
-            let branch_id = self.0.next_branch_id();
             let arms = TernaryArms {
                 true_arm: self.0.source_location_for(true_arm.span),
                 false_arm: self.0.source_location_for(false_arm.span),
             };
-            self.0.branch_kinds.push((branch_id, BranchKind::Ternary(arms)));
             // Ternary path 0 is the false arm and path 1 the true arm. Which side of the jump each
             // is on depends on the compiler.
-            for path_id in 0..2 {
-                self.0.push_item_kind(
-                    CoverageItemKind::Branch { branch_id, path_id, is_first_opcode: false },
-                    expr.span,
-                );
-            }
+            self.0.push_jump_branch(BranchKind::Ternary(arms), expr.span);
         }
         self.walk_expr(expr)
     }
@@ -853,8 +827,25 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
 
     fn visit_expr(&mut self, expr: &'gcx hir::Expr<'gcx>) -> ControlFlow<Self::BreakValue> {
         match &expr.kind {
-            hir::ExprKind::Member(_, member) => {
-                *self.member_calls.entry(Arc::from(member.as_str())).or_default() += 1;
+            hir::ExprKind::Member(base, member) => {
+                // `super` dispatches along the linearization of the most derived contract, which
+                // can run another function than the one type checking resolves in this contract.
+                let is_super = matches!(
+                    base.peel_parens().kind,
+                    hir::ExprKind::Ident([hir::Res::Builtin(Builtin::Super)])
+                );
+                match self.gcx.resolved_expr(expr) {
+                    // Type checking selected the function that the access names.
+                    Some(hir::Res::Item(hir::ItemId::Function(id))) if !is_super => {
+                        if let Some(key) = self.function_key(self.gcx.hir.function(id)) {
+                            *self.value_refs.entry(key).or_default() += 1;
+                        }
+                    }
+                    Some(_) if !is_super => {}
+                    _ => {
+                        *self.member_calls.entry(Arc::from(member.as_str())).or_default() += 1;
+                    }
+                }
             }
             hir::ExprKind::Ident(res) if !self.callee_idents.contains(&expr.span) => {
                 for res in *res {
@@ -1249,14 +1240,14 @@ pub struct SourceAnalysis {
     branch_kinds: HashMap<(u32, u32), BranchKind>,
     /// How many calls by name resolve to each function, by [`callee_key`], with its name.
     callee_calls: HashMap<(usize, u32, u32), (u32, Arc<str>)>,
-    /// How many member accesses name each function.
+    /// How many member accesses that type checking did not resolve name each function.
     member_calls: HashMap<Arc<str>, u32>,
     /// How many references to each function are not the callee of a call, by [`callee_key`].
     value_refs: HashMap<(usize, u32, u32), u32>,
     /// Source ID to `(offset, len)` into `all_items`.
     map: Vec<(u32, u32)>,
     /// Empty receive and fallback items keyed by coverage item ID.
-    empty_special_functions: HashMap<u32, EmptySpecialFunctionKind>,
+    empty_special_functions: HashMap<u32, ExecutionAnchorKind>,
     /// Empty receive and fallback item IDs resolved for each contract, including inheritance.
     contract_empty_special_functions: HashMap<u32, HashMap<Arc<str>, Vec<u32>>>,
 }
@@ -1280,6 +1271,11 @@ impl SourceAnalysis {
         let mut resolved_empty_special_functions = Vec::new();
         let mut excluded_counts = Vec::new();
         let mut sourced_items = output.parser().solc().compiler().enter(|compiler| {
+            // Type checking resolves member accesses and overrides, which the walk counts by
+            // function. Without it they count by name, which is coarser.
+            if !compiler.gcx().has_typeck_results() {
+                let _ = compiler.analysis();
+            }
             let hir_source_ids = Arc::new(
                 data.sources
                     .iter()
@@ -1426,24 +1422,20 @@ impl SourceAnalysis {
         let mut contract_empty_special_functions =
             HashMap::<u32, HashMap<Arc<str>, Vec<u32>>>::default();
         for resolved in resolved_empty_special_functions {
-            let item_ids = all_items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| {
-                    item.loc.source_id == resolved.function_source_id as usize
-                        && item.loc.contract_name == resolved.function_contract_name
-                        && item.loc.bytes == resolved.function_bytes
-                })
-                .map(|(item_id, _)| item_id as u32)
-                .collect::<Vec<_>>();
-            empty_special_functions
-                .extend(item_ids.iter().map(|&item_id| (item_id, resolved.kind)));
-            contract_empty_special_functions
+            let item_ids = contract_empty_special_functions
                 .entry(resolved.contract_source_id)
                 .or_default()
                 .entry(resolved.contract_name)
-                .or_default()
-                .extend(item_ids);
+                .or_default();
+            for (id, item) in all_items.iter().enumerate() {
+                if item.loc.source_id == resolved.function_source_id as usize
+                    && item.loc.contract_name == resolved.function_contract_name
+                    && item.loc.bytes == resolved.function_bytes
+                {
+                    empty_special_functions.insert(id as u32, resolved.kind);
+                    item_ids.push(id as u32);
+                }
+            }
         }
 
         Ok(Self {
@@ -1511,10 +1503,7 @@ impl SourceAnalysis {
         self.all_items.get(item_id as usize)
     }
 
-    pub(crate) fn empty_special_function_kind(
-        &self,
-        item_id: u32,
-    ) -> Option<EmptySpecialFunctionKind> {
+    pub(crate) fn empty_special_function_kind(&self, item_id: u32) -> Option<ExecutionAnchorKind> {
         self.empty_special_functions.get(&item_id).copied()
     }
 
@@ -1540,6 +1529,13 @@ impl SourceAnalysis {
             branch_kinds: branch_kinds.into_iter().map(|(id, kind)| ((0, id), kind)).collect(),
             ..Default::default()
         }
+    }
+
+    /// Sets how many calls by name resolve to the function at `loc`.
+    #[cfg(test)]
+    pub(crate) fn with_callee_calls(mut self, loc: &SourceLocation, calls: u32) -> Self {
+        self.callee_calls.insert(callee_key(loc), (calls, Arc::from("")));
+        self
     }
 }
 

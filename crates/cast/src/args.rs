@@ -443,7 +443,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let mut data_tokens = Vec::new();
             for (input, token) in event.inputs.iter().zip(tokens) {
                 if input.indexed {
-                    topics.push(encode_event_topic(&token));
+                    topics.push(token.encode_topic());
                 } else {
                     data_tokens.push(token);
                 }
@@ -1812,44 +1812,6 @@ fn with_trailing_flag_hint(err: eyre::Report, expected: usize, args: &[String]) 
     }
 }
 
-/// Encodes the topic of an indexed event parameter.
-///
-/// Value types are encoded as their 32-byte word. Reference types are hashed over the special
-/// in-place encoding defined for indexed event parameters, which differs from regular ABI
-/// encoding: `string` and `bytes` contribute their raw contents, and array or struct members are
-/// concatenated recursively without any offsets or length prefixes.
-///
-/// See <https://docs.soliditylang.org/en/latest/abi-spec.html#encoding-of-indexed-event-parameters>
-pub(super) fn encode_event_topic(value: &DynSolValue) -> B256 {
-    if let Some(word) = value.as_word() {
-        return word;
-    }
-    // Top-level `string` and `bytes` hash their raw contents without padding.
-    if let Some(bytes) = value.as_packed_seq() {
-        return keccak256(bytes);
-    }
-    let mut preimage = Vec::new();
-    encode_event_topic_preimage(value, &mut preimage);
-    keccak256(preimage)
-}
-
-/// Encodes a value into the in-place preimage of an indexed event parameter: words as-is,
-/// `string`/`bytes` right-padded to a multiple of 32 bytes, and sequences as the concatenation of
-/// their encoded members.
-fn encode_event_topic_preimage(value: &DynSolValue, out: &mut Vec<u8>) {
-    if let Some(word) = value.as_word() {
-        out.extend_from_slice(word.as_slice());
-    } else if let Some(bytes) = value.as_packed_seq() {
-        let pad = bytes.len().next_multiple_of(32) - bytes.len();
-        out.extend_from_slice(bytes);
-        out.resize(out.len() + pad, 0);
-    } else if let Some(values) = value.as_fixed_seq().or_else(|| value.as_array()) {
-        for value in values {
-            encode_event_topic_preimage(value, out);
-        }
-    }
-}
-
 /// Returns the signature of a function selector from the local signatures cache, which
 /// `forge build` and trace decoding populate.
 ///
@@ -1984,7 +1946,6 @@ fn rpc_revert_data(error: &TransportError) -> Option<Option<Bytes>> {
 mod tests {
     use super::*;
     use alloy_json_rpc::ErrorPayload;
-    use alloy_sol_types::{EventTopic, sol_data};
     use alloy_transport::TransportErrorKind;
 
     #[test]
@@ -2042,83 +2003,6 @@ mod tests {
             assert_eq!(get_selector(&optimized, 0).unwrap().0, selector, "{optimized}");
             assert!(selector.starts_with("0x00"));
         }
-    }
-
-    /// Compares [`super::encode_event_topic`] against alloy's static [`EventTopic`]
-    /// implementation, which `sol!`-generated events use to compute indexed topics.
-    #[test]
-    fn encode_event_topic_matches_static_encoding() {
-        let uint = |n: u64| DynSolValue::Uint(U256::from(n), 256);
-        let string = |s: &str| DynSolValue::String(s.into());
-        let topic = |v: &DynSolValue| super::encode_event_topic(v);
-
-        let long = "abcdefghijklmnopqrstuvwxyz0123456789abcd";
-        for s in ["", "hello", long] {
-            assert_eq!(
-                topic(&string(s)),
-                <sol_data::String as EventTopic>::encode_topic(&s.to_string()).0,
-                "string {s:?}"
-            );
-        }
-
-        let bytes = hex::decode("deadbeef").unwrap();
-        assert_eq!(
-            topic(&DynSolValue::Bytes(bytes.clone())),
-            <sol_data::Bytes as EventTopic>::encode_topic(&Bytes::from(bytes)).0,
-        );
-
-        let addr = Address::repeat_byte(0x42);
-        assert_eq!(
-            topic(&DynSolValue::Address(addr)),
-            <sol_data::Address as EventTopic>::encode_topic(&addr).0,
-        );
-
-        assert_eq!(
-            topic(&DynSolValue::Array(vec![uint(1), uint(2)])),
-            <sol_data::Array<sol_data::Uint<256>> as EventTopic>::encode_topic(&vec![
-                U256::ONE,
-                U256::from(2)
-            ])
-            .0,
-        );
-
-        assert_eq!(
-            topic(&DynSolValue::FixedArray(vec![uint(7), uint(9)])),
-            <sol_data::FixedArray<sol_data::Uint<256>, 2> as EventTopic>::encode_topic(&[
-                U256::from(7),
-                U256::from(9)
-            ])
-            .0,
-        );
-
-        assert_eq!(
-            topic(&DynSolValue::Array(vec![string("alpha"), string(long)])),
-            <sol_data::Array<sol_data::String> as EventTopic>::encode_topic(&vec![
-                "alpha".to_string(),
-                long.to_string()
-            ])
-            .0,
-        );
-
-        assert_eq!(
-            topic(&DynSolValue::Tuple(vec![uint(7), string("hello")])),
-            <(sol_data::Uint<256>, sol_data::String) as EventTopic>::encode_topic(&(
-                U256::from(7),
-                "hello".to_string()
-            ))
-            .0,
-        );
-
-        assert_eq!(
-            topic(&DynSolValue::Array(vec![
-                DynSolValue::Array(vec![uint(1)]),
-                DynSolValue::Array(vec![uint(2), uint(3)]),
-            ])),
-            <sol_data::Array<sol_data::Array<sol_data::Uint<256>>> as EventTopic>::encode_topic(
-                &vec![vec![U256::ONE], vec![U256::from(2), U256::from(3)]]
-            )
-            .0,
-        );
     }
 
     #[test]

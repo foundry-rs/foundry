@@ -245,63 +245,42 @@ impl<BLOCK: Clone> InspectorStackBuilder<BLOCK> {
     where
         BLOCK: Into<BlockEnvFor<FEN>>,
     {
-        let Self {
-            analysis,
-            block,
-            gas_price,
-            cheatcodes,
-            fuzzer,
-            trace_requirements,
-            logs,
-            line_coverage,
-            print,
-            chisel_state,
-            enable_isolation,
-            fork_prefetch,
-            tempo_labels,
-            extra_cheatcode_addresses,
-            wallets,
-            create2_deployer,
-        } = self;
         let mut stack = InspectorStack::new();
-        // inspectors
-        if let Some(config) = cheatcodes {
+        if let Some(config) = self.cheatcodes {
             let mut cheatcodes = Cheatcodes::new(config);
-            cheatcodes.set_extra_cheatcode_addresses(extra_cheatcode_addresses);
-            // Set analysis capabilities if they are provided
-            if let Some(analysis) = analysis {
+            cheatcodes.set_extra_cheatcode_addresses(self.extra_cheatcode_addresses);
+            if let Some(analysis) = self.analysis {
                 stack.set_analysis(analysis.clone());
                 cheatcodes.core.set_analysis(CheatcodeAnalysis::new(analysis));
             }
-            // Set wallets if they are provided
-            if let Some(wallets) = wallets {
+            if let Some(wallets) = self.wallets {
                 cheatcodes.core.set_wallets(wallets);
             }
             stack.set_cheatcodes(cheatcodes);
         }
 
-        if let Some(fuzzer) = fuzzer {
+        if let Some(fuzzer) = self.fuzzer {
             stack.set_fuzzer(fuzzer);
         }
-        if let Some(chisel_state) = chisel_state {
+        if let Some(chisel_state) = self.chisel_state {
             stack.set_chisel(chisel_state);
         }
-        stack.collect_line_coverage(line_coverage.unwrap_or(false));
-        stack.collect_logs(logs);
-        stack.print(print.unwrap_or(false));
-        stack.tracing_requirements(trace_requirements);
+        stack.collect_line_coverage(self.line_coverage.unwrap_or(false));
+        stack.collect_logs(self.logs);
+        stack.print(self.print.unwrap_or(false));
+        stack.tracing_requirements(self.trace_requirements);
 
-        stack.enable_isolation(enable_isolation);
-        stack.fork_prefetch(fork_prefetch);
-        stack.inner.tempo_labels = tempo_labels;
-        stack.set_extra_cheatcode_addresses(extra_cheatcode_addresses);
-        stack.set_create2_deployer(create2_deployer);
+        stack.enable_isolation(self.enable_isolation);
+        stack.fork_prefetch(self.fork_prefetch);
+        stack.inner.tempo_labels = self.tempo_labels;
+        stack.set_extra_cheatcode_addresses(self.extra_cheatcode_addresses);
+        stack.set_create2_deployer(self.create2_deployer);
 
-        // environment, must come after all of the inspectors
-        if let Some(block) = block {
+        // Install the environment after all inspectors.
+        if let Some(block) = self.block {
             stack.set_block(block.into());
         }
-        if let Some(gas_price) = gas_price {
+        if let Some(gas_price) = self.gas_price {
             stack.set_gas_price(gas_price);
         }
 
