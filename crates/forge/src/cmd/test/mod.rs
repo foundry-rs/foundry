@@ -1648,7 +1648,7 @@ impl TestArgs {
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
 
         let mut inline_config = Arc::new(InlineConfig::new_parsed(&output, config)?);
-        test_filter.resolve_script_names(&output, &mut inline_config)?;
+        test_filter.resolve_script_names(&output, &mut inline_config, false)?;
         let test_matcher =
             TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
         let paths = test_filter.paths();
@@ -2049,7 +2049,11 @@ impl TestArgs {
             bail!("`fuzz.run` must be greater than 0");
         }
 
-        resolved.resolve_script_names(output, &mut execution.inline_config)?;
+        resolved.resolve_script_names(
+            output,
+            &mut execution.inline_config,
+            self.mutate.is_some(),
+        )?;
         let matcher = TestFunctionMatcher::new(
             &config,
             &execution.inline_config,
@@ -2129,7 +2133,7 @@ impl TestArgs {
                     network_passes(config, evm_opts, &override_networks);
                 let default_config = Arc::new(default_pass.config);
                 let default_verbosity = default_pass.evm_opts.verbosity;
-                let runner = self
+                let mut runner = self
                     .build_runner::<Net>(
                         default_config.clone(),
                         default_pass.evm_opts,
@@ -2142,7 +2146,12 @@ impl TestArgs {
                         ExecutorBuilder::<Net>::new(),
                     )
                     .await?;
+                filter.resolve_suites(&mut runner.contracts);
                 let libraries = runner.libraries.clone();
+                // Resolve project-relative suite IDs and overloads before moving the runner.
+                let mutation_pairs = (self.mutate.is_some()
+                    && filter.needs_mutation_replay(&runner.contracts))
+                    .then(|| collect_matching_tests(&runner.list_signatures(&filter)));
                 let mut outcome = self
                     .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
                     .await?;
@@ -2283,7 +2292,7 @@ impl TestArgs {
                         // `test_pattern`) and its isolation flag so every mutant exercises the
                         // exact same test set.
                         filter_args: filter.args().clone(),
-                        rerun_failures: filter.rerun_failures().map(<[RerunFailure]>::to_vec),
+                        rerun_failures: mutation_pairs,
                         selected_sources_relative,
                         isolate: evm_opts_for_mutation.isolate,
                     };
@@ -2443,7 +2452,7 @@ impl TestArgs {
         let config = Arc::new(config);
         dispatch_network!(&evm_opts, |Net| {
             let backend = spawn_backend::<Net>(&config, &evm_opts)?;
-            let runner = self
+            let mut runner = self
                 .build_runner::<Net>(
                     config.clone(),
                     evm_opts,
@@ -2453,6 +2462,7 @@ impl TestArgs {
                     ExecutorBuilder::<Net>::new(),
                 )
                 .await?;
+            filter.resolve_suites(&mut runner.contracts);
             self.run_tests_inner(runner, config, verbosity, filter, output).await
         })
     }
@@ -2511,7 +2521,6 @@ impl TestArgs {
         let tracing = &config.tracing;
         let trace_verbosity = tracing.verbosity;
 
-        filter.resolve_suites(&mut runner.contracts);
         let mut num_filtered = runner.matching_test_functions(filter).count();
 
         if !self.opcodes.is_empty() && trace_verbosity < 5 {
@@ -2583,9 +2592,9 @@ impl TestArgs {
             && tui_mode().is_interactive()
             && debug_selection_term.is_term();
         let mut matching_debug_tests = if interactive_debug_selection {
-            collect_matching_debug_tests(&runner.list_signatures(filter))
+            collect_matching_tests(&runner.list_signatures(filter))
         } else if self.debug && num_filtered != 1 {
-            collect_matching_debug_tests(&runner.list(filter))
+            collect_matching_tests(&runner.list(filter))
         } else {
             Vec::new()
         };
@@ -3541,7 +3550,7 @@ fn merge_suite_results(
     }
 }
 
-fn collect_matching_debug_tests(
+fn collect_matching_tests(
     matching_tests: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
 ) -> Vec<RerunFailure> {
     matching_tests
@@ -3892,7 +3901,7 @@ mod tests {
             )]),
         )]);
 
-        let candidates = collect_matching_debug_tests(&matching);
+        let candidates = collect_matching_tests(&matching);
 
         assert_eq!(candidates[0].contract, "test/Counter.t.sol:CounterTest");
         assert_eq!(candidates[0].test, "testFuzz_SetNumber(uint256)");
