@@ -5,7 +5,6 @@ use crate::{
     cache::{Cache, ChainCache},
 };
 use eyre::{ContextCompat, WrapErr};
-use figment::providers::Env;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -76,31 +75,6 @@ impl Config {
         let path = dirs::data_dir().wrap_err("Failed to find data directory")?.join("foundry");
         std::fs::create_dir_all(&path).wrap_err("Failed to create module directory")?;
         Ok(path)
-    }
-
-    /// Returns the path to the `foundry.toml` file, the file is searched for in
-    /// the current working directory and all parent directories until the root,
-    /// and the first hit is used.
-    ///
-    /// If this search comes up empty, then it checks if a global `foundry.toml` exists at
-    /// `~/.foundry/foundry.toml`, see [`Self::foundry_dir_toml`].
-    pub fn find_config_file() -> Option<PathBuf> {
-        fn find(path: &Path) -> Option<PathBuf> {
-            if path.is_absolute() {
-                return path.is_file().then(|| path.to_path_buf());
-            }
-            let cwd = std::env::current_dir().ok()?;
-            let mut cwd = cwd.as_path();
-            loop {
-                let file_path = cwd.join(path);
-                if file_path.is_file() {
-                    return Some(file_path);
-                }
-                cwd = cwd.parent()?;
-            }
-        }
-        find(Env::var_or("FOUNDRY_CONFIG", Self::FILE_NAME).as_ref())
-            .or_else(|| Self::foundry_dir_toml().filter(|p| p.exists()))
     }
 
     /// Clears the foundry cache.
