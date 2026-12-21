@@ -45,7 +45,6 @@ use itertools::Itertools;
 use reqwest::Url;
 use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use yansi::Paint;
 
 #[cfg(all(test, feature = "monad"))]
@@ -137,17 +136,15 @@ pub fn build_project(
 
     let mut output = compiler.compile(&project)?;
 
-    // A bare name must resolve to one source across both cached and newly compiled artifacts.
+    // Merge by source path so a file in both maps is listed only once, in path order.
     let name = &args.contract.name;
-    let paths = output
-        .artifacts_with_files()
-        .filter_map(|(path, contract, _)| (contract == name).then_some(path))
-        .collect::<BTreeSet<_>>();
-    if paths.len() > 1 {
-        let candidates = paths
-            .into_iter()
-            .map(|path| format!("{}:{name}", source_name(path, project.root()).display()))
-            .join("\n  ");
+    let [cached, fresh] = [output.cached_artifacts(), output.compiled_artifacts()].map(|files| {
+        files.iter().filter_map(|(path, names)| names.get(name)?.first().map(|_| path))
+    });
+    if let Err(paths) = cached.merge_join_by(fresh, Ord::cmp).at_most_one() {
+        let candidates = paths.format_with("\n  ", |path, f| {
+            f(&format_args!("{}:{name}", source_name(path.into_left(), project.root()).display()))
+        });
         eyre::bail!(
             "Multiple contracts found with the name `{name}`. Specify the full path.\n  {candidates}"
         );
@@ -624,7 +621,6 @@ mod tests {
     use super::*;
     use crate::verify::VerifierArgs;
     use alloy_json_abi::JsonAbi;
-    use clap::Parser;
     use foundry_cli::opts::EtherscanOpts;
     use foundry_compilers::PathStyle;
     use foundry_config::NamedChain;
@@ -756,7 +752,7 @@ contract Broken {
 "#,
         );
 
-        let mut config = Config::load_with_root(prj.root()).unwrap();
+        let mut config = Config::with_root(prj.root()).sanitized();
         config.solc = Some(SOLC_VERSION.into());
         let args = VerifyBytecodeArgs {
             address: Address::ZERO,
@@ -777,29 +773,18 @@ contract Broken {
         let artifact = build_project(&args, &config).unwrap();
 
         assert!(artifact.bytecode.and_then(|bytecode| bytecode.into_bytes()).is_some());
-    }
 
-    #[test]
-    fn build_project_rejects_ambiguous_contract_names() {
-        let prj = TestProject::new("verify-bytecode-ambiguous", PathStyle::Dapptools);
-        prj.add_source("A", "contract Vault {}");
-        prj.add_source("B", "contract Vault {}");
-        let mut config = Config::with_root(prj.root()).sanitized();
-        config.solc = Some(SOLC_VERSION.into());
-        let mut args = VerifyBytecodeArgs::parse_from([
-            "verify-bytecode",
-            &Address::ZERO.to_string(),
-            "src/B.sol:Vault",
-        ]);
+        // The cached Counter.sol sorts between the two new sources.
+        prj.add_source("Broken.sol", "contract Counter {}");
+        prj.add_source("Other.sol", "contract Counter {}");
+        assert_eq!(build_project(&args, &config).unwrap().abi, artifact.abi);
 
-        // Cache B first so the mixed and fully cached builds iterate in different orders.
-        build_project(&args, &config).unwrap();
-        args.contract = "Vault".parse().unwrap();
+        let args = VerifyBytecodeArgs { contract: "Counter".parse().unwrap(), ..args };
         for _ in 0..2 {
             assert_eq!(
                 build_project(&args, &config).unwrap_err().to_string(),
-                "Multiple contracts found with the name `Vault`. Specify the full path.\
-                 \n  src/A.sol:Vault\n  src/B.sol:Vault"
+                "Multiple contracts found with the name `Counter`. Specify the full path.\
+                 \n  src/Broken.sol:Counter\n  src/Counter.sol:Counter\n  src/Other.sol:Counter"
             );
         }
     }
