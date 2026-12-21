@@ -1,6 +1,9 @@
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
-use super::symbolic_helpers::{assert_symbolic_witness, symbolic_contract, symbolic_test};
+use super::{
+    symbolic_helpers::{assert_symbolic_witness, symbolic_contract, symbolic_test},
+    symbolic_parity::json_test_result,
+};
 
 #[forgetest_init]
 fn symbolic_opcode_byte_and_signextend_accept_symbolic_index(prj: _, cmd: _) {
@@ -1105,6 +1108,22 @@ contract SymbolicNestedPreimageCoupling {
             }
         }
     }
+
+    function checkSharedInputSingleHashBranchesStayCoupled(address account) external pure {
+        uint256 solHash = uint256(keccak256(abi.encodePacked(bytes1(0xff), account)));
+        uint256 asmHash;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, calldataload(0x04))
+            mstore8(add(ptr, 0x0b), 0xff)
+            asmHash := keccak256(add(ptr, 0x0b), 0x15)
+        }
+        if ((solHash & 1) == 0) {
+            if ((asmHash & 1) == 1) {
+                assert(false);
+            }
+        }
+    }
 }
 "#,
     );
@@ -1118,9 +1137,89 @@ contract SymbolicNestedPreimageCoupling {
     .success()
     .stdout_eq(str![[r#"
 ...
-Ran 1 test for test/SymbolicNestedPreimageCoupling.t.sol:SymbolicNestedPreimageCoupling
+Ran 2 tests for test/SymbolicNestedPreimageCoupling.t.sol:SymbolicNestedPreimageCoupling
 [PASS] checkNestedPreimageCoupling(uint256,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkSharedInputSingleHashBranchesStayCoupled(address) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+#[forgetest_init]
+fn symbolic_independent_keccak_branches_stay_pruned(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicIndependentKeccakBranches.t.sol",
+        r#"
+contract SymbolicIndependentKeccakBranches {
+    function checkIndependentKeccakBranches(
+        uint256 x1,
+        uint256 x2,
+        uint256 x3,
+        uint256 x4,
+        uint256 x5,
+        uint256 x6
+    ) external pure {
+        uint256 c;
+        if (uint256(keccak256(abi.encode(x1))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x2))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x3))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x4))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x5))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x6))) & 1 == 0) c++;
+        assert(c <= 6);
+    }
+
+    function checkIndependentAddressKeccakBranches(
+        address x1,
+        address x2,
+        address x3,
+        address x4
+    ) external pure {
+        uint256 c;
+        if (uint256(keccak256(abi.encode(x1))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x2))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x3))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x4))) & 1 == 0) c++;
+        assert(c <= 4);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-contract",
+            "SymbolicIndependentKeccakBranches",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let uint_result = json_test_result(
+        &output,
+        "checkIndependentKeccakBranches(uint256,uint256,uint256,uint256,uint256,uint256)",
+    );
+    assert_eq!(uint_result["symbolic"]["status"], "pass", "{uint_result}");
+    assert_eq!(
+        uint_result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+        "expected 0 SMT queries, got {uint_result}"
+    );
+    assert_eq!(
+        uint_result["symbolic"]["solver"]["stats"]["solver_queries"], 1,
+        "expected 1 solver query, got {uint_result}"
+    );
+
+    let addr_result = json_test_result(
+        &output,
+        "checkIndependentAddressKeccakBranches(address,address,address,address)",
+    );
+    assert_eq!(addr_result["symbolic"]["status"], "pass", "{addr_result}");
+    assert_eq!(
+        addr_result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+        "expected 0 SMT queries for distinct-address branches, got {addr_result}"
+    );
 }

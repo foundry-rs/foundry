@@ -1519,7 +1519,7 @@ fn remove_witnessed_isolated_hash_constraints(
 }
 
 /// Collects variables as the SMT writer sees them, stopping at opaque hash leaves.
-fn collect_solver_vars(constraint: &SymBoolExpr, vars: &mut SymbolicVars) -> bool {
+pub(super) fn collect_solver_vars(constraint: &SymBoolExpr, vars: &mut SymbolicVars) -> bool {
     fn visit_bool(expr: &SymBoolExpr, vars: &mut SymbolicVars) -> bool {
         match expr.kind() {
             SymBoolExprKind::Const(_) => false,

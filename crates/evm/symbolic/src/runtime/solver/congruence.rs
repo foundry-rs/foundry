@@ -174,55 +174,302 @@ struct CongruencePairs {
     keccak_pairs: Vec<(usize, usize)>,
     hash_pairs: Vec<(usize, usize)>,
     exhausted_groups: Vec<Vec<Symbol>>,
+    keccak_preimage_constrained: Vec<bool>,
+}
+
+/// Key describing why two same-bucket hashes can be forced to share a preimage in a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CouplingKey {
+    /// Active preimage has no symbolic inputs.
+    ConstPreimage,
+    /// Active preimages share a symbol that does not appear at top level in any constraint.
+    PreimageSymbol(usize),
+    /// Active preimages mention symbols linked by top-level constraints.
+    PreimageComponent(usize),
+    /// Output hash symbols are linked by top-level constraints and both active preimages mention
+    /// at least one symbol constrained at top level.
+    ConstrainedOutputComponent(usize),
+}
+
+/// Connected components of top-level solver variables across normalized constraints.
+///
+/// `preimage_parent` omits bare disequalities (`a != b`) so assuming two inputs are distinct does
+/// not treat their hashes as coupled, while `output_parent` includes all constraints so hash
+/// outputs compared by `!=` remain linked.
+struct ConstraintSymbolGraph {
+    symbol_index: HashMap<Symbol, usize>,
+    preimage_parent: Vec<usize>,
+    output_parent: Vec<usize>,
+    unconstrained_ids: HashMap<Symbol, usize>,
+}
+
+impl ConstraintSymbolGraph {
+    fn from_constraints(constraints: &[SymBoolExpr]) -> Self {
+        let mut symbol_index = HashMap::<Symbol, usize>::default();
+        let mut preimage_parent = Vec::<usize>::new();
+        let mut output_parent = Vec::<usize>::new();
+        let mut vars = SymbolicVars::default();
+
+        for constraint in constraints {
+            vars.clear();
+            collect_solver_vars(constraint, &mut vars);
+            let is_disequality = matches!(
+                constraint.kind(),
+                SymBoolExprKind::Not(inner)
+                    if matches!(inner.kind(), SymBoolExprKind::Cmp(SymCmpOp::Eq, _, _))
+            );
+            let mut first = None;
+            for &var in &vars {
+                let idx = *symbol_index.entry(var).or_insert_with(|| {
+                    let next = preimage_parent.len();
+                    preimage_parent.push(next);
+                    output_parent.push(next);
+                    next
+                });
+                if let Some(first_idx) = first {
+                    union_roots(&mut output_parent, first_idx, idx);
+                    if !is_disequality {
+                        union_roots(&mut preimage_parent, first_idx, idx);
+                    }
+                } else {
+                    first = Some(idx);
+                }
+            }
+        }
+
+        // Compress every parent link once so lookups are immutable and `O(1)`.
+        for idx in 0..preimage_parent.len() {
+            let pre_root = find_root(&mut preimage_parent, idx);
+            preimage_parent[idx] = pre_root;
+            let out_root = find_root(&mut output_parent, idx);
+            output_parent[idx] = out_root;
+        }
+        Self { symbol_index, preimage_parent, output_parent, unconstrained_ids: HashMap::default() }
+    }
+
+    fn preimage_component_of(&self, symbol: Symbol) -> Option<usize> {
+        self.symbol_index.get(&symbol).map(|&idx| self.preimage_parent[idx])
+    }
+
+    fn output_component_of(&self, symbol: Symbol) -> Option<usize> {
+        self.symbol_index.get(&symbol).map(|&idx| self.output_parent[idx])
+    }
+
+    fn coupling_keys(
+        &mut self,
+        output_symbol: Symbol,
+        preimage_symbols: &[Symbol],
+    ) -> (Vec<CouplingKey>, bool) {
+        if preimage_symbols.is_empty() {
+            return (vec![CouplingKey::ConstPreimage], true);
+        }
+        let mut keys = Vec::with_capacity(preimage_symbols.len() + 1);
+        let mut has_top_constrained = false;
+        for &sym in preimage_symbols {
+            if let Some(component) = self.preimage_component_of(sym) {
+                has_top_constrained = true;
+                keys.push(CouplingKey::PreimageComponent(component));
+            } else {
+                let next_id = self.unconstrained_ids.len();
+                let id = *self.unconstrained_ids.entry(sym).or_insert(next_id);
+                keys.push(CouplingKey::PreimageSymbol(id));
+            }
+        }
+        if has_top_constrained && let Some(out_component) = self.output_component_of(output_symbol)
+        {
+            keys.push(CouplingKey::ConstrainedOutputComponent(out_component));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        (keys, has_top_constrained)
+    }
+}
+
+const fn find_root(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        parent[index] = parent[parent[index]];
+        index = parent[index];
+    }
+    index
+}
+
+fn union_roots(parent: &mut [usize], left: usize, right: usize) {
+    let left = find_root(parent, left);
+    let right = find_root(parent, right);
+    parent[left.max(right)] = left.min(right);
+}
+
+fn collect_active_preimage_symbols(len: Option<&SymExpr>, bytes: &[SymExpr]) -> Vec<Symbol> {
+    let active_bytes = match len.and_then(SymExpr::as_const) {
+        Some(const_len) => {
+            usize::try_from(const_len).ok().and_then(|n| bytes.get(..n)).unwrap_or(&[])
+        }
+        None => bytes,
+    };
+    let mut symbols = SymbolicVars::default();
+    let _ = visit_unique_many::<()>(
+        len.into_iter().chain(active_bytes.iter()),
+        std::iter::empty(),
+        |expr| {
+            symbols.extend(expr.kind().get_var());
+            ControlFlow::Continue(())
+        },
+    );
+    symbols.into_iter().collect()
+}
+
+fn keccak_coupling_keys(
+    graph: &mut ConstraintSymbolGraph,
+    node: &KeccakNode,
+) -> (Vec<CouplingKey>, bool) {
+    let symbols = collect_active_preimage_symbols(Some(&node.len), &node.bytes);
+    graph.coupling_keys(node.symbol, &symbols)
+}
+
+fn hash_coupling_keys(
+    graph: &mut ConstraintSymbolGraph,
+    node: &HashNode,
+) -> (Vec<CouplingKey>, bool) {
+    let symbols = if is_sized_hash_algorithm(node.algorithm) {
+        if let Some((len, payload)) = node.bytes.split_first() {
+            collect_active_preimage_symbols(Some(len), payload)
+        } else {
+            Vec::new()
+        }
+    } else {
+        collect_active_preimage_symbols(None, &node.bytes)
+    };
+    graph.coupling_keys(node.symbol, &symbols)
+}
+
+fn shares_coupling_key(left: &[CouplingKey], right: &[CouplingKey]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    false
+}
+
+/// Splits `bucket` into connected components of at least two indices that share a `CouplingKey`.
+/// Uncoupled hashes fall into singleton components and are skipped in `O(n)` with zero pair checks.
+fn partition_bucket_by_coupling_keys(
+    bucket: &[usize],
+    keys: &[Vec<CouplingKey>],
+) -> Vec<Vec<usize>> {
+    if bucket.len() < 2 {
+        return Vec::new();
+    }
+    let mut parent = (0..bucket.len()).collect::<Vec<_>>();
+    let mut first_with_key = HashMap::<CouplingKey, usize>::default();
+    for (pos, &node_idx) in bucket.iter().enumerate() {
+        for &key in &keys[node_idx] {
+            if let Some(&first) = first_with_key.get(&key) {
+                union_roots(&mut parent, first, pos);
+            } else {
+                first_with_key.insert(key, pos);
+            }
+        }
+    }
+    let mut components = Vec::<Vec<usize>>::new();
+    let mut component_of_root = HashMap::<usize, usize>::default();
+    for (pos, &node_idx) in bucket.iter().enumerate() {
+        let root = find_root(&mut parent, pos);
+        let comp = *component_of_root.entry(root).or_insert_with(|| {
+            components.push(Vec::new());
+            components.len() - 1
+        });
+        components[comp].push(node_idx);
+    }
+    components.retain(|component| component.len() >= 2);
+    components
+}
+
+/// Filters `left` and `right` to the indices that share at least one `CouplingKey` with the other
+/// side before running cross-bucket pair checks.
+fn filter_coupled_cross_sides(
+    left: &[usize],
+    right: &[usize],
+    keys: &[Vec<CouplingKey>],
+) -> (Vec<usize>, Vec<usize>) {
+    let right_keys =
+        right.iter().flat_map(|&idx| keys[idx].iter().copied()).collect::<HashSet<_>>();
+    let coupled_left = left
+        .iter()
+        .copied()
+        .filter(|&idx| keys[idx].iter().any(|key| right_keys.contains(key)))
+        .collect::<Vec<_>>();
+    if coupled_left.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let left_keys =
+        coupled_left.iter().flat_map(|&idx| keys[idx].iter().copied()).collect::<HashSet<_>>();
+    let coupled_right = right
+        .iter()
+        .copied()
+        .filter(|&idx| keys[idx].iter().any(|key| left_keys.contains(key)))
+        .collect::<Vec<_>>();
+    (coupled_left, coupled_right)
 }
 
 /// Computes compatible `(left, right)` candidate index pairs across all `Keccak` and `Hash`
-/// buckets once, recording any bucket whose pair-check budget was exhausted so consumers can
-/// conservatively couple its symbols.
-fn congruence_pairs(collected: &CollectedHashes) -> CongruencePairs {
+/// buckets once, pairing only nodes whose preimages share a symbol/constraint component or whose
+/// constrained outputs are linked by top-level constraints.
+fn congruence_pairs(collected: &CollectedHashes, constraints: &[SymBoolExpr]) -> CongruencePairs {
     let mut keccak_pairs = Vec::new();
     let mut hash_pairs = Vec::new();
     let mut exhausted_groups = Vec::new();
     let mut pair_checks = 0usize;
 
+    let mut graph = ConstraintSymbolGraph::from_constraints(constraints);
+    let mut keccak_keys = Vec::with_capacity(collected.keccaks.len());
+    let mut keccak_preimage_constrained = Vec::with_capacity(collected.keccaks.len());
+    for node in &collected.keccaks {
+        let (keys, constrained) = keccak_coupling_keys(&mut graph, node);
+        keccak_keys.push(keys);
+        keccak_preimage_constrained.push(constrained);
+    }
+
     let keccak_buckets = KeccakBuckets::new(&collected.keccaks);
     for bucket in keccak_buckets.by_const_len.values() {
-        if bucket.len() < 2 {
-            continue;
-        }
-        let finished = visit_bucket_pairs(bucket, &mut pair_checks, |a, b| {
-            if may_have_equal_preimage(
-                (&collected.keccaks[a].len, &collected.keccaks[a].bytes),
-                (&collected.keccaks[b].len, &collected.keccaks[b].bytes),
-            ) {
-                keccak_pairs.push((a, b));
+        for component in partition_bucket_by_coupling_keys(bucket, &keccak_keys) {
+            let finished = visit_bucket_pairs(&component, &mut pair_checks, |a, b| {
+                if shares_coupling_key(&keccak_keys[a], &keccak_keys[b])
+                    && may_have_equal_preimage(
+                        (&collected.keccaks[a].len, &collected.keccaks[a].bytes),
+                        (&collected.keccaks[b].len, &collected.keccaks[b].bytes),
+                    )
+                {
+                    keccak_pairs.push((a, b));
+                }
+            });
+            if !finished {
+                exhausted_groups
+                    .push(component.iter().map(|&idx| collected.keccaks[idx].symbol).collect());
             }
-        });
-        if !finished {
-            exhausted_groups
-                .push(bucket.iter().map(|&idx| collected.keccaks[idx].symbol).collect());
         }
     }
 
     if !keccak_buckets.symbolic_len.is_empty() {
-        if keccak_buckets.symbolic_len.len() >= 2 {
-            let finished =
-                visit_bucket_pairs(&keccak_buckets.symbolic_len, &mut pair_checks, |a, b| {
-                    if may_have_equal_preimage(
+        for component in
+            partition_bucket_by_coupling_keys(&keccak_buckets.symbolic_len, &keccak_keys)
+        {
+            let finished = visit_bucket_pairs(&component, &mut pair_checks, |a, b| {
+                if shares_coupling_key(&keccak_keys[a], &keccak_keys[b])
+                    && may_have_equal_preimage(
                         (&collected.keccaks[a].len, &collected.keccaks[a].bytes),
                         (&collected.keccaks[b].len, &collected.keccaks[b].bytes),
-                    ) {
-                        keccak_pairs.push((a, b));
-                    }
-                });
+                    )
+                {
+                    keccak_pairs.push((a, b));
+                }
+            });
             if !finished {
-                exhausted_groups.push(
-                    keccak_buckets
-                        .symbolic_len
-                        .iter()
-                        .map(|&idx| collected.keccaks[idx].symbol)
-                        .collect(),
-                );
+                exhausted_groups
+                    .push(component.iter().map(|&idx| collected.keccaks[idx].symbol).collect());
             }
         }
         for (&const_len, bucket) in &keccak_buckets.by_const_len {
@@ -235,19 +482,27 @@ fn congruence_pairs(collected: &CollectedHashes) -> CongruencePairs {
             if compatible_sym.is_empty() {
                 continue;
             }
-            let finished = visit_cross_pairs(&compatible_sym, bucket, &mut pair_checks, |a, b| {
-                if may_have_equal_preimage(
-                    (&collected.keccaks[a].len, &collected.keccaks[a].bytes),
-                    (&collected.keccaks[b].len, &collected.keccaks[b].bytes),
-                ) {
-                    keccak_pairs.push((a, b));
-                }
-            });
+            let (coupled_sym, coupled_const) =
+                filter_coupled_cross_sides(&compatible_sym, bucket, &keccak_keys);
+            if coupled_sym.is_empty() || coupled_const.is_empty() {
+                continue;
+            }
+            let finished =
+                visit_cross_pairs(&coupled_sym, &coupled_const, &mut pair_checks, |a, b| {
+                    if shares_coupling_key(&keccak_keys[a], &keccak_keys[b])
+                        && may_have_equal_preimage(
+                            (&collected.keccaks[a].len, &collected.keccaks[a].bytes),
+                            (&collected.keccaks[b].len, &collected.keccaks[b].bytes),
+                        )
+                    {
+                        keccak_pairs.push((a, b));
+                    }
+                });
             if !finished {
                 exhausted_groups.push(
-                    compatible_sym
+                    coupled_sym
                         .iter()
-                        .chain(bucket.iter())
+                        .chain(coupled_const.iter())
                         .map(|&idx| collected.keccaks[idx].symbol)
                         .collect(),
                 );
@@ -255,33 +510,42 @@ fn congruence_pairs(collected: &CollectedHashes) -> CongruencePairs {
         }
     }
 
+    let hash_keys = collected
+        .hashes
+        .iter()
+        .map(|node| hash_coupling_keys(&mut graph, node).0)
+        .collect::<Vec<_>>();
     let hash_buckets = HashBuckets::new(&collected.hashes);
     for bucket in
         hash_buckets.unsized_by_len.values().chain(hash_buckets.sized_by_const_len.values())
     {
-        if bucket.len() < 2 {
-            continue;
-        }
-        let finished = visit_bucket_pairs(bucket, &mut pair_checks, |a, b| {
-            if hash_nodes_may_congrue(&collected.hashes[a], &collected.hashes[b]) {
-                hash_pairs.push((a, b));
-            }
-        });
-        if !finished {
-            exhausted_groups.push(bucket.iter().map(|&idx| collected.hashes[idx].symbol).collect());
-        }
-    }
-
-    for (&alg, sym_bucket) in &hash_buckets.sized_symbolic_len {
-        if sym_bucket.len() >= 2 {
-            let finished = visit_bucket_pairs(sym_bucket, &mut pair_checks, |a, b| {
-                if hash_nodes_may_congrue(&collected.hashes[a], &collected.hashes[b]) {
+        for component in partition_bucket_by_coupling_keys(bucket, &hash_keys) {
+            let finished = visit_bucket_pairs(&component, &mut pair_checks, |a, b| {
+                if shares_coupling_key(&hash_keys[a], &hash_keys[b])
+                    && hash_nodes_may_congrue(&collected.hashes[a], &collected.hashes[b])
+                {
                     hash_pairs.push((a, b));
                 }
             });
             if !finished {
                 exhausted_groups
-                    .push(sym_bucket.iter().map(|&idx| collected.hashes[idx].symbol).collect());
+                    .push(component.iter().map(|&idx| collected.hashes[idx].symbol).collect());
+            }
+        }
+    }
+
+    for (&alg, sym_bucket) in &hash_buckets.sized_symbolic_len {
+        for component in partition_bucket_by_coupling_keys(sym_bucket, &hash_keys) {
+            let finished = visit_bucket_pairs(&component, &mut pair_checks, |a, b| {
+                if shares_coupling_key(&hash_keys[a], &hash_keys[b])
+                    && hash_nodes_may_congrue(&collected.hashes[a], &collected.hashes[b])
+                {
+                    hash_pairs.push((a, b));
+                }
+            });
+            if !finished {
+                exhausted_groups
+                    .push(component.iter().map(|&idx| collected.hashes[idx].symbol).collect());
             }
         }
         for (&(_, const_len), bucket) in
@@ -295,16 +559,24 @@ fn congruence_pairs(collected: &CollectedHashes) -> CongruencePairs {
             if compatible_sym.is_empty() {
                 continue;
             }
-            let finished = visit_cross_pairs(&compatible_sym, bucket, &mut pair_checks, |a, b| {
-                if hash_nodes_may_congrue(&collected.hashes[a], &collected.hashes[b]) {
-                    hash_pairs.push((a, b));
-                }
-            });
+            let (coupled_sym, coupled_const) =
+                filter_coupled_cross_sides(&compatible_sym, bucket, &hash_keys);
+            if coupled_sym.is_empty() || coupled_const.is_empty() {
+                continue;
+            }
+            let finished =
+                visit_cross_pairs(&coupled_sym, &coupled_const, &mut pair_checks, |a, b| {
+                    if shares_coupling_key(&hash_keys[a], &hash_keys[b])
+                        && hash_nodes_may_congrue(&collected.hashes[a], &collected.hashes[b])
+                    {
+                        hash_pairs.push((a, b));
+                    }
+                });
             if !finished {
                 exhausted_groups.push(
-                    compatible_sym
+                    coupled_sym
                         .iter()
-                        .chain(bucket.iter())
+                        .chain(coupled_const.iter())
                         .map(|&idx| collected.hashes[idx].symbol)
                         .collect(),
                 );
@@ -312,7 +584,7 @@ fn congruence_pairs(collected: &CollectedHashes) -> CongruencePairs {
         }
     }
 
-    CongruencePairs { keccak_pairs, hash_pairs, exhausted_groups }
+    CongruencePairs { keccak_pairs, hash_pairs, exhausted_groups, keccak_preimage_constrained }
 }
 
 /// Precomputed reachable hashes and candidate congruent pairs for one normalized constraint set,
@@ -323,6 +595,7 @@ pub(super) struct CongruencePlan {
     keccak_pairs: Vec<(usize, usize)>,
     hash_pairs: Vec<(usize, usize)>,
     exhausted_groups: Vec<Vec<Symbol>>,
+    keccak_preimage_constrained: Vec<bool>,
 }
 
 impl CongruencePlan {
@@ -331,9 +604,13 @@ impl CongruencePlan {
         if collected.is_empty() {
             return Self::default();
         }
-        let CongruencePairs { keccak_pairs, hash_pairs, exhausted_groups } =
-            congruence_pairs(&collected);
-        Self { collected, keccak_pairs, hash_pairs, exhausted_groups }
+        let CongruencePairs {
+            keccak_pairs,
+            hash_pairs,
+            exhausted_groups,
+            keccak_preimage_constrained,
+        } = congruence_pairs(&collected, constraints);
+        Self { collected, keccak_pairs, hash_pairs, exhausted_groups, keccak_preimage_constrained }
     }
 
     /// Returns the hash symbols in `constraints` that may participate in a congruence axiom, so
@@ -357,12 +634,22 @@ impl CongruencePlan {
         }
         if !self.collected.keccaks.is_empty() && !cx.concrete_keccak_preimages().is_empty() {
             let referenced_concrete = referenced_concrete_keccaks(cx, constraints);
-            for keccak in &self.collected.keccaks {
+            let symbol_constants = if referenced_concrete.is_empty() {
+                HashMap::default()
+            } else {
+                collect_symbol_constants(constraints)
+            };
+            for (idx, keccak) in self.collected.keccaks.iter().enumerate() {
                 if coupled.contains(&keccak.symbol) {
                     continue;
                 }
-                let matches_referenced = referenced_concrete.iter().any(|(_, preimage)| {
-                    may_have_equal_concrete_preimage((&keccak.len, &keccak.bytes), preimage)
+                let preimage_constrained = self.keccak_preimage_constrained[idx];
+                let own_constants = symbol_constants.get(&keccak.symbol);
+                let matches_referenced = referenced_concrete.iter().any(|(hash, preimage)| {
+                    (preimage_constrained
+                        || own_constants
+                            .is_some_and(|consts| concrete_hash_referenced(consts, *hash)))
+                        && may_have_equal_concrete_preimage((&keccak.len, &keccak.bytes), preimage)
                 });
                 if matches_referenced
                     || syntactic_unreferenced_concrete_keccak(cx, keccak).is_some()
@@ -407,20 +694,6 @@ impl CongruencePlan {
         first_with_var: &HashMap<Symbol, usize>,
         parent: &mut [usize],
     ) {
-        const fn find_root(parent: &mut [usize], mut index: usize) -> usize {
-            while parent[index] != index {
-                parent[index] = parent[parent[index]];
-                index = parent[index];
-            }
-            index
-        }
-
-        fn union_roots(parent: &mut [usize], left: usize, right: usize) {
-            let left = find_root(parent, left);
-            let right = find_root(parent, right);
-            parent[left.max(right)] = left.min(right);
-        }
-
         for &(a, b) in &self.keccak_pairs {
             if let (Some(&ia), Some(&ib)) = (
                 first_with_var.get(&self.collected.keccaks[a].symbol),
@@ -689,6 +962,32 @@ fn collect_query_constants(constraints: &[SymBoolExpr]) -> HashSet<U256> {
     constants
 }
 
+/// Maps each top-level solver symbol to the constants appearing in constraints that mention it.
+fn collect_symbol_constants(constraints: &[SymBoolExpr]) -> HashMap<Symbol, HashSet<U256>> {
+    let mut out = HashMap::<Symbol, HashSet<U256>>::default();
+    let mut vars = SymbolicVars::default();
+    for constraint in constraints {
+        vars.clear();
+        if !collect_solver_vars(constraint, &mut vars) {
+            continue;
+        }
+        let mut constants = HashSet::<U256>::default();
+        let _ = constraint.visit_exprs::<()>(&mut |expr| {
+            if let SymExprKind::Const(value) = expr.kind() {
+                constants.insert(*value);
+            }
+            ControlFlow::Continue(())
+        });
+        if constants.is_empty() {
+            continue;
+        }
+        for &var in &vars {
+            out.entry(var).or_default().extend(constants.iter().copied());
+        }
+    }
+    out
+}
+
 fn concrete_hash_referenced(constants: &HashSet<U256>, hash: U256) -> bool {
     let address = hash & ((U256::ONE << 160) - U256::ONE);
     constants.contains(&hash) || constants.contains(&address)
@@ -905,7 +1204,32 @@ fn congruence_bytes_eq(
 }
 
 fn congruence_word_at(cx: &mut SymCx, bytes: &[SymExpr]) -> Option<SymExpr> {
-    SymExpr::word_of_bytes(cx, bytes).or_else(|| word_from_extracted_bytes(bytes))
+    SymExpr::word_of_bytes(cx, bytes)
+        .or_else(|| word_from_extracted_bytes(bytes))
+        .or_else(|| low_masked_word_from_extracted_bytes(cx, bytes))
+}
+
+/// Reconstructs `source & ((1 << 8*k) - 1)` when an ABI-encoded narrow word (such as an `address`)
+/// has `32 - k` leading zero bytes followed by bytes `32 - k..32` extracted from `source`.
+fn low_masked_word_from_extracted_bytes(cx: &mut SymCx, bytes: &[SymExpr]) -> Option<SymExpr> {
+    let chunk = bytes.get(..32)?;
+    let first_non_zero = chunk.iter().position(|byte| byte.as_const() != Some(U256::ZERO))?;
+    if first_non_zero == 0 {
+        return None;
+    }
+    let source = chunk[first_non_zero].extracted_byte_source(first_non_zero)?;
+    for (idx, byte) in chunk.iter().enumerate().skip(first_non_zero + 1) {
+        if byte.as_const().is_none() {
+            if byte.extracted_byte_source(idx) != Some(source.clone()) {
+                return None;
+            }
+        } else if source.known_byte(idx) != byte.as_const().map(|value| value.to::<u8>()) {
+            return None;
+        }
+    }
+    let bits = (32 - first_non_zero) * 8;
+    let mask = SymExpr::constant(cx, (U256::ONE << bits) - U256::ONE);
+    Some(SymExpr::binop(cx, SymBinOp::And, source, mask))
 }
 
 fn congruence_word_eq(
