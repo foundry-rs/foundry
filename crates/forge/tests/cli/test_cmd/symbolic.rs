@@ -1558,6 +1558,60 @@ contract SymbolicAssert {
         if (x == 255) revert(string(abi.encodePacked("assertion failed: ", bytes1(uint8(x)))));
     }
 
+    // A symbolic byte can complete the assertion prefix.
+    function checkRejectsSymbolicBytePrefix(bytes1 c) public pure {
+        if (c == "f") revert(string(abi.encodePacked("assertion ", c, "ailed")));
+    }
+
+    // A symbolic message length can include the prefix, but a shorter message cuts it off.
+    function checkRejectsSymbolicLengthAssertionMessage(uint8 n) public pure {
+        if (n < 16 || n > 26) return;
+        bytes memory message = bytes("assertion failed: xxxxxxxx");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
+    // Only the bytes within a symbolic message length must be valid UTF-8.
+    function checkRejectsSymbolicLengthBeforeInvalidUtf8(uint8 n) public pure {
+        if (n < 16 || n > 17) return;
+        bytes memory message = bytes("assertion failed\xff");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
+    // A symbolic length that always includes an invalid byte is not an assertion message.
+    function checkIgnoresSymbolicLengthInvalidUtf8(uint8 n) public pure {
+        if (n < 17 || n > 18) return;
+        bytes memory message = bytes("assertion failed\xff\xff");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
+    // A symbolic message length can cut a multi-byte character in half.
+    function checkIgnoresSymbolicLengthTruncatedUtf8(uint8 n) public pure {
+        if (n != 17) return;
+        bytes memory message = bytes("assertion failed\xc3\xa9");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
+    function checkIgnoresShortSymbolicLengthAssertionMessage(uint8 n) public pure {
+        if (n >= 16) return;
+        bytes memory message = bytes("assertion failed: xxxxxxxx");
+        assembly {
+            mstore(message, n)
+        }
+        revert(string(message));
+    }
+
     function checkIgnoresTrailingAssertionMessage(uint256 x) public pure {
         assembly {
             if eq(x, 1) {
@@ -1578,13 +1632,19 @@ contract SymbolicAssert {
             .failure()
             .stdout_eq(str![[r#"
 ...
-Ran 5 tests for test/SymbolicAssert.t.sol:SymbolicAssert
+Ran 11 tests for test/SymbolicAssert.t.sol:SymbolicAssert
 [PASS] checkIgnoresInvalidUtf8AssertionMessage(uint256) ([METRICS])
+[PASS] checkIgnoresShortSymbolicLengthAssertionMessage(uint8) ([METRICS])
+[PASS] checkIgnoresSymbolicLengthInvalidUtf8(uint8) ([METRICS])
+[PASS] checkIgnoresSymbolicLengthTruncatedUtf8(uint8) ([METRICS])
 [PASS] checkIgnoresTrailingAssertionMessage(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xf24fa427000000000000000000000000000000000000000000000000000000000000002a args=[42]] checkRejectsFortyTwo(uint256) ([METRICS])
 [FAIL: assertion failed: [..]; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[42]] checkRejectsSymbolicAssertionMessage(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x66]] checkRejectsSymbolicBytePrefix(bytes1) ([METRICS])
+[FAIL: assertion failed[..]; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkRejectsSymbolicLengthAssertionMessage(uint8) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[16]] checkRejectsSymbolicLengthBeforeInvalidUtf8(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[1]] checkRejectsSymbolicPanicCode(uint256) ([METRICS])
-Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 5 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
             .get_output()
@@ -6225,6 +6285,136 @@ contract SymbolicInlineImportFuzzCorpus {
     let used = symbolic["corpus_seeds"]["used"].as_array().unwrap();
     assert_eq!(used.len(), 1);
     assert_eq!(used[0]["calldata"], calldata);
+}
+
+#[forgetest_init]
+fn symbolic_import_fuzz_corpus_fails_on_revert(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFuzzCorpusReverts.t.sol",
+        r#"
+import "forge-std/Test.sol";
+import {VmSafe} from "forge-std/Vm.sol";
+
+contract Reverter {
+    function f(uint256 a) external pure {
+        require(a != 9);
+    }
+}
+
+contract Counter {
+    uint256 public number;
+
+    function set(uint256 v) external {
+        number = v;
+    }
+}
+
+contract SymbolicFuzzCorpusReverts is Test {
+    Reverter reverter;
+    Counter counter;
+
+    function setUp() public {
+        reverter = new Reverter();
+        counter = new Counter();
+    }
+
+    function onStore(address, bytes32, bytes32, bytes32 newValue) external pure {
+        require(uint256(newValue) != 42);
+    }
+
+    function onStoreHalt(address, bytes32, bytes32, bytes32 newValue) external pure {
+        if (uint256(newValue) == 42) {
+            assembly {
+                invalid()
+            }
+        }
+    }
+
+    function testFuzz_require(uint256 a) public pure {
+        require(a != 42);
+    }
+
+    function testFuzz_overflow(uint256 a, uint256 b) public pure {
+        uint256 c = a + b;
+        c;
+    }
+
+    function testFuzz_assume(uint256 a) public pure {
+        vm.assume(a != 42);
+    }
+
+    function checkRequire(uint256 a) public pure {
+        require(a != 42);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_externalRevert(uint256 a) public view {
+        reverter.f(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_ownRevert(uint256 a) public pure {
+        require(a != 42);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_caughtExternalRevert(uint256 a) public view {
+        try reverter.f(a) {} catch {}
+        assertTrue(a != 9);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_storageHookRevert(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStore.selector);
+        counter.set(a);
+    }
+
+    // Forge names the reverting frame, not a halting callback, so the revert is ignored.
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_storageHookHalt(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStoreHalt.selector);
+        counter.set(a);
+    }
+
+    // The hooked contract, not the callback, is the `vm.assumeNoRevert` reverter.
+    function testFuzz_storageHookAssumedRevert(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStore.selector);
+        vm.assumeNoRevert(VmSafe.PotentialRevert({reverter: address(counter), partialMatch: true, revertData: ""}));
+        counter.set(a);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--symbolic-use-fuzz-corpus",
+            "--fuzz-corpus-dir",
+            "fuzz_corpus",
+            "--json",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let status = |test| json_test_result(&output, test)["symbolic"]["status"].clone();
+    let raw_args =
+        |test| json_test_result(&output, test)["symbolic"]["counterexample"]["raw_args"].clone();
+    assert_eq!(status("testFuzz_require(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_require(uint256)"), "42");
+    assert_eq!(status("testFuzz_overflow(uint256,uint256)"), "fail_counterexample");
+    assert_eq!(status("testFuzz_ownRevert(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_ownRevert(uint256)"), "42");
+    assert_eq!(status("testFuzz_assume(uint256)"), "pass");
+    assert_eq!(status("checkRequire(uint256)"), "pass");
+    assert_eq!(status("testFuzz_externalRevert(uint256)"), "pass");
+    assert_eq!(status("testFuzz_caughtExternalRevert(uint256)"), "pass");
+    assert_eq!(status("testFuzz_storageHookRevert(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_storageHookRevert(uint256)"), "42");
+    assert_eq!(status("testFuzz_storageHookHalt(uint256)"), "pass");
+    assert_eq!(status("testFuzz_storageHookAssumedRevert(uint256)"), "pass");
 }
 
 #[forgetest_init]

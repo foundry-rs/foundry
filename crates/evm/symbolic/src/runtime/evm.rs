@@ -201,33 +201,50 @@ pub(crate) fn assertion_revert_condition(
 }
 
 /// Returns the condition under which symbolic revert data is an `Error(string)` whose message
-/// contains the assertion prefix, validated like `is_revert_assertion_failure`: the encoded length
-/// must be concrete and within the data, the concrete bytes must contain the prefix on their own,
-/// and the whole message must be valid UTF-8.
+/// contains the assertion prefix, validated like `is_revert_assertion_failure`: the prefix may lie
+/// anywhere in the message, also in its symbolic bytes, the message must be within the data, and
+/// the message must be valid UTF-8 up to its length.
 fn assertion_message_condition(cx: &mut SymCx, data: &SymReturnData) -> Option<SymBoolExpr> {
     let mut header = Revert::SELECTOR.to_vec();
     header.extend(U256::from(32).to_be_bytes::<32>());
     let header = SymBytes::concrete(cx, header);
     let header = data.bytes.prefix_condition(cx, &header)?;
-    let message_len = usize::try_from(data.bytes.word_at(cx, 36).as_const()?).ok()?;
-    let end = ERROR_DATA_MIN_LEN.checked_add(message_len).filter(|end| *end <= data.len())?;
-    let message =
-        (ERROR_DATA_MIN_LEN..end).map(|offset| data.bytes.byte(cx, offset)).collect::<Vec<_>>();
-    // The placeholder is outside the prefix, so symbolic bytes never complete it.
-    let concrete = message
-        .iter()
-        .map(|byte| byte.as_const().map_or(Some(b'_'), |value| u8::try_from(value).ok()))
-        .collect::<Option<Vec<_>>>()?;
-    if !concrete
-        .windows(ASSERTION_FAILED_PREFIX.len())
-        .any(|w| w == ASSERTION_FAILED_PREFIX.as_bytes())
-    {
+    let max_len = data.len().checked_sub(ERROR_DATA_MIN_LEN)?;
+    let message_len = data.bytes.word_at(cx, 36);
+    let available = match message_len.as_const() {
+        Some(len) => usize::try_from(len).ok().filter(|len| *len <= max_len)?,
+        None => max_len,
+    };
+    let message = (ERROR_DATA_MIN_LEN..ERROR_DATA_MIN_LEN + available)
+        .map(|offset| data.bytes.byte(cx, offset))
+        .collect::<Vec<_>>();
+    let prefix = ASSERTION_FAILED_PREFIX.as_bytes();
+    let mut windows = Vec::new();
+    'windows: for start in 0..=available.checked_sub(prefix.len())? {
+        let mut window = Vec::with_capacity(prefix.len() + 1);
+        for (byte, expected) in message[start..].iter().zip(prefix) {
+            let eq = SymBoolExpr::eq_word_const(cx, byte, U256::from(*expected));
+            if eq.as_const() == Some(false) {
+                continue 'windows;
+            }
+            window.push(eq);
+        }
+        let end = U256::from(start + prefix.len());
+        window.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Uge, &message_len, end));
+        windows.push(SymBoolExpr::and(cx, window));
+    }
+    if windows.is_empty() {
         return None;
     }
-    let mut conditions = vec![header];
-    conditions.extend(utf8_conditions(cx, &message));
-    let len = SymExpr::constant(cx, U256::from(end));
-    conditions.push(SymBoolExpr::cmp_word_expr(cx, SymCmpOp::Uge, &data.len_word, len));
+    let mut conditions = vec![header, SymBoolExpr::or(cx, windows)];
+    if message_len.as_const().is_none() {
+        let max_len = U256::from(max_len);
+        conditions.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &message_len, max_len));
+    }
+    conditions.extend(utf8_conditions(cx, &message, Some(&message_len)));
+    let min_len = SymExpr::constant(cx, U256::from(ERROR_DATA_MIN_LEN));
+    let end = SymExpr::binop(cx, SymBinOp::Add, message_len, min_len);
+    conditions.push(SymBoolExpr::cmp_word_expr(cx, SymCmpOp::Uge, &data.len_word, end));
     Some(SymBoolExpr::and(cx, conditions))
 }
 

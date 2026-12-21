@@ -925,17 +925,9 @@ contract Deploy {
     let flexible = format!("pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION};");
     prj.add_test("Flexible.t.sol", &format!("{flexible} {import}"));
     prj.add_test("Older.t.sol", &format!("pragma solidity ={OTHER_SOLC_VERSION}; {import}"));
-    cmd.args([
-        "test",
-        "--mutate",
-        "src/Id.sol",
-        "--mc",
-        "^Deploy",
-        "--evm-version",
-        "cancun",
-        "--json",
-    ])
-    .assert_json_stdout(ID_MUTATIONS);
+    cmd.args(["test", "--mutate", "src/Id.sol", "--json"])
+        .args(["--mc", "^Deploy", "--evm-version", "cancun"])
+        .assert_json_stdout(ID_MUTATIONS);
 }
 
 #[forgetest_init]

@@ -163,8 +163,7 @@ pub async fn run_mutation_testing<FEN: FoundryEvmNetwork>(
         mutation_config.selected_sources_relative.iter().cloned(),
         artifact_link_references,
     );
-    // Without the baseline jobs, flexible importers can collapse into one compiler
-    // version and lose the suite suffixes used by the exact test filter.
+    // Keep flexible importers in their baseline jobs so suite suffixes remain distinct.
     let graph = output.graph();
     let versions = graph
         .source_files()
@@ -177,7 +176,12 @@ pub async fn run_mutation_testing<FEN: FoundryEvmNetwork>(
 
     // Determine which paths to mutate
     let mutate_paths = resolve_mutate_paths(&config, output, &mutation_config)?;
-    let execution_cache_output = inputs.compile(&config, json_output)?;
+    let execution_cache_output = inputs
+        .compiler(&config.root)
+        .allow_linked_libraries(config.allow_linked_libraries)
+        .dynamic_test_linking(config.dynamic_test_linking)
+        .quiet(json_output)
+        .compile(&config.project()?)?;
     let execution_cache_key = mutation_execution_cache_key(
         &config,
         &execution_cache_output,
