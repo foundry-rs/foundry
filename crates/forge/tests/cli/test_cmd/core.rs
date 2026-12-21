@@ -610,6 +610,25 @@ Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing te
 "#]]);
 }
 
+#[forgetest]
+fn rerun_keeps_empty_path_selection(prj: _, cmd: _) {
+    // Any fallback to compiling the whole project hits this syntax error.
+    prj.add_test("Excluded.t.sol", "contract Excluded {");
+    prj.create_file(
+        "cache/test-failures",
+        r#"{"version":1,"failures":[{"contract":"test/Gone.t.sol:Gone","test":"testGone"}]}"#,
+    );
+
+    cmd.args(["test", "--rerun", "--list", "--json", "--match-path", "test/Gone.t.sol"])
+        .assert_json_stdout("{}");
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--list", "--json", "--no-match-path", "test/Excluded.t.sol"])
+        .assert_json_stdout("{}");
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--json", "--match-path", "test/Gone.t.sol"])
+        .assert_json_stdout("{}");
+}
+
 #[forgetest_init]
 fn rerun_filters_same_named_tests_by_contract(prj: _, cmd: _) {
     prj.add_test(

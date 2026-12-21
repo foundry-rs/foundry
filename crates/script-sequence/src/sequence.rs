@@ -212,6 +212,12 @@ impl<N: Network> ScriptSequence<N> {
         self.receipts.push(receipt);
     }
 
+    /// Whether this hash has a recorded receipt or revert.
+    pub fn is_completed(&self, hash: TxHash) -> bool {
+        self.reverted.contains(&hash)
+            || self.receipts.iter().any(|receipt| receipt.transaction_hash() == hash)
+    }
+
     /// Sorts all receipts with ascending transaction index
     pub fn sort_receipts(&mut self) {
         self.receipts.sort_by_key(|r| (r.block_number(), r.transaction_index()));

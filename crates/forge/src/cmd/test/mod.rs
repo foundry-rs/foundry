@@ -1648,7 +1648,7 @@ impl TestArgs {
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
 
         let mut inline_config = Arc::new(InlineConfig::new_parsed(&output, config)?);
-        test_filter.resolve_script_names(&output, &mut inline_config)?;
+        test_filter.resolve_script_names(&output, &mut inline_config, false)?;
         let test_matcher =
             TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
         let paths = test_filter.paths();
@@ -1672,7 +1672,7 @@ impl TestArgs {
                     return Some((id, abi));
                 }
                 // Build imported scripts through their roots to preserve compiler restrictions.
-                if paths.is_script(&id.source) {
+                if paths.is_script(&id.source) && !is_external_artifact(&id.build_id) {
                     let id = test_filter.resolve_id(id.with_stripped_file_prefixes(&config.root));
                     if test_matcher.matches_contract(test_filter, &id, abi)
                         && is_runnable_test_contract(&output, config, &id, artifact, abi)
@@ -1810,8 +1810,10 @@ impl TestArgs {
         }
         trace!(target: "forge::test", ?filter, "using filter");
 
+        let rerun = filter.is_rerun();
         let compiler = || {
             ProjectCompiler::new()
+                .allow_empty(rerun)
                 .allow_linked_libraries(config.allow_linked_libraries || self.list)
                 .external_compilers(&config)
                 .dynamic_test_linking(config.dynamic_test_linking)
@@ -1819,18 +1821,16 @@ impl TestArgs {
         };
         let (output, selected_sources, inline_config) = if self.list {
             let compiler = compiler().external_artifacts(false);
-            // Only the ABI is needed to list tests, so skip the full compile when possible.
-            let compiler = if filter.args().path_pattern.is_some()
-                && config.extra_output.is_empty()
-                && config.extra_output_files.is_empty()
-                && !config.build_info
+            // A rerun must honor path exclusions even when no built-in file matches.
+            let compiler = if rerun
+                || (filter.args().path_pattern.is_some()
+                    && config.extra_output.is_empty()
+                    && config.extra_output_files.is_empty()
+                    && !config.build_info)
             {
-                let files = project
-                    .paths
-                    .input_files_iter()
-                    .filter(|path| filter.matches_path(path))
-                    .collect::<Vec<_>>();
-                if files.is_empty() { compiler } else { compiler.files(files) }
+                compiler.files(
+                    project.paths.input_files_iter().filter(|path| filter.matches_path(path)),
+                )
             } else {
                 compiler
             };
@@ -1856,11 +1856,7 @@ impl TestArgs {
                             )),
                     )
                 };
-                compiler
-                    .allow_empty(filter.is_rerun())
-                    .files(files.iter().cloned())
-                    .input_versions(&versions)
-                    .compile(&project)
+                compiler.files(files.iter().cloned()).input_versions(&versions).compile(&project)
             };
             let mut output = compile(&files);
             let mut reresolved = false;
@@ -2053,7 +2049,11 @@ impl TestArgs {
             bail!("`fuzz.run` must be greater than 0");
         }
 
-        resolved.resolve_script_names(output, &mut execution.inline_config)?;
+        resolved.resolve_script_names(
+            output,
+            &mut execution.inline_config,
+            self.mutate.is_some(),
+        )?;
         let matcher = TestFunctionMatcher::new(
             &config,
             &execution.inline_config,
@@ -2148,10 +2148,10 @@ impl TestArgs {
                     .await?;
                 filter.resolve_suites(&mut runner.contracts);
                 let libraries = runner.libraries.clone();
-                // Mutants only see final suite names. Preserve the exact baseline selection
-                // when a script lost a compiler or profile suffix after discovery.
-                let mutation_pairs = (self.mutate.is_some() && filter.has_filtered_scripts())
-                    .then(|| collect_test_pairs(runner.list_signatures(&filter)));
+                // Resolve project-relative suite IDs and overloads before moving the runner.
+                let mutation_pairs = (self.mutate.is_some()
+                    && filter.needs_mutation_replay(&runner.contracts))
+                    .then(|| collect_matching_tests(&runner.list_signatures(&filter)));
                 let mut outcome = self
                     .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
                     .await?;
@@ -2292,7 +2292,7 @@ impl TestArgs {
                         // `test_pattern`) and its isolation flag so every mutant exercises the
                         // exact same test set.
                         filter_args: filter.args().clone(),
-                        rerun_failures: mutation_pairs.or_else(|| filter.rerun_failures().map(<[RerunFailure]>::to_vec)),
+                        rerun_failures: mutation_pairs,
                         selected_sources_relative,
                         isolate: evm_opts_for_mutation.isolate,
                     };
@@ -2592,9 +2592,9 @@ impl TestArgs {
             && tui_mode().is_interactive()
             && debug_selection_term.is_term();
         let mut matching_debug_tests = if interactive_debug_selection {
-            collect_test_pairs(runner.list_signatures(filter))
+            collect_matching_tests(&runner.list_signatures(filter))
         } else if self.debug && num_filtered != 1 {
-            collect_test_pairs(runner.list(filter))
+            collect_matching_tests(&runner.list(filter))
         } else {
             Vec::new()
         };
@@ -3550,18 +3550,20 @@ fn merge_suite_results(
     }
 }
 
-fn collect_test_pairs(
-    matching_tests: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+fn collect_matching_tests(
+    matching_tests: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
 ) -> Vec<RerunFailure> {
-    let mut pairs = Vec::new();
-    for (source, contracts) in matching_tests {
-        for (contract, tests) in contracts {
-            for test in tests {
-                pairs.push(RerunFailure { contract: format!("{source}:{contract}"), test });
-            }
-        }
-    }
-    pairs
+    matching_tests
+        .iter()
+        .flat_map(|(source, contracts)| {
+            contracts.iter().flat_map(move |(contract, tests)| {
+                tests.iter().map(move |test| RerunFailure {
+                    contract: format!("{source}:{contract}"),
+                    test: test.clone(),
+                })
+            })
+        })
+        .collect()
 }
 
 fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
@@ -3905,7 +3907,7 @@ mod tests {
             )]),
         )]);
 
-        let candidates = collect_test_pairs(matching);
+        let candidates = collect_matching_tests(&matching);
 
         assert_eq!(candidates[0].contract, "test/Counter.t.sol:CounterTest");
         assert_eq!(candidates[0].test, "testFuzz_SetNumber(uint256)");
