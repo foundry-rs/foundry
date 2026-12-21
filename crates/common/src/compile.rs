@@ -99,6 +99,9 @@ pub struct ProjectCompiler {
     /// Extra files to include, that are not necessarily in the project's source directory.
     files: Vec<PathBuf>,
 
+    /// Whether an empty file selection should compile no built-in sources.
+    allow_empty: bool,
+
     /// Preferred compiler versions for selected input paths in this compilation.
     input_versions: HashMap<PathBuf, Version>,
 
@@ -146,6 +149,7 @@ impl ProjectCompiler {
             ignore_eip_3860: false,
             size_limits: ContractSizeLimits::default(),
             files: Vec::new(),
+            allow_empty: false,
             input_versions: HashMap::new(),
             source_order_fallback: Vec::new(),
             selected_paths: Vec::new(),
@@ -211,6 +215,13 @@ impl ProjectCompiler {
     #[inline]
     pub fn files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
         self.files.extend(files);
+        self
+    }
+
+    /// Allow an explicitly empty built-in selection without falling back to all project files.
+    /// External compiler discovery is independent of this selection.
+    pub const fn allow_empty(mut self, yes: bool) -> Self {
+        self.allow_empty = yes;
         self
     }
 
@@ -299,6 +310,8 @@ impl ProjectCompiler {
         DynamicTestLinkingPreprocessor: Preprocessor<C>,
     {
         self.project_root = project.root().to_path_buf();
+        let explicit_selection =
+            self.allow_empty || !self.files.is_empty() || !self.selected_paths.is_empty();
 
         // TODO: Avoid using std::process::exit(0).
         // Replacing this with a return (e.g., Ok(ProjectCompileOutput::default())) would be more
@@ -306,13 +319,12 @@ impl ProjectCompiler {
         // breaks compatibility with downstream crates like `foundry-cli`. This would need a
         // broader refactor across the call chain. Leaving it as-is for now until a larger
         // refactor is feasible.
-        if !project.paths.has_input_files()
-            && self.files.is_empty()
-            && self.selected_paths.is_empty()
+        if !explicit_selection
             && self
                 .external_compilers
                 .as_ref()
                 .is_none_or(|config| config.external_compilers.is_empty())
+            && !project.paths.has_input_files()
         {
             sh_println!("Nothing to compile")?;
             std::process::exit(0);
@@ -322,7 +334,6 @@ impl ProjectCompiler {
         let files = std::mem::take(&mut self.files);
         let fallback_files = std::mem::take(&mut self.source_order_fallback);
         let input_versions = std::mem::take(&mut self.input_versions);
-        let explicit_selection = !files.is_empty() || !self.selected_paths.is_empty();
         let selected_paths = std::mem::take(&mut self.selected_paths);
         let preprocess = self.dynamic_test_linking;
         let abi_cache = self.abi_cache;
