@@ -14,7 +14,7 @@ use alloy_signer_local::coins_bip39::{English, Entropy, Mnemonic, WordCount};
 use anvil_server::ServerConfig;
 use clap::Parser;
 use core::fmt;
-use foundry_common::{sh_err, sh_warn, shell};
+use foundry_common::{errors::FsPathError, sh_err, sh_warn, shell};
 use foundry_config::{Chain, Config, FigmentProviders};
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_evm_networks::NetworkConfigs;
@@ -22,6 +22,7 @@ use foundry_primitives::FoundryReceiptEnvelope;
 use futures::FutureExt;
 use rand_08::{Rng, RngCore, SeedableRng, rngs::StdRng};
 use std::{
+    io::{self, Write},
     net::IpAddr,
     num::NonZeroU64,
     path::{Path, PathBuf, is_separator},
@@ -35,6 +36,9 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Interval};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 #[derive(Clone, Debug, Parser)]
 pub struct NodeArgs {
@@ -869,6 +873,13 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
     }
 
     /// Dumps the state to `dump_state`, creating its parent directory if needed.
+    ///
+    /// The state is written to a new temporary file next to `dump_state` first and then renamed
+    /// over it, so a process killed mid-dump leaves the previous state intact, and its partial
+    /// temporary file, named `<file>.<random>.tmp`, next to it. A state file that cannot be
+    /// opened for writing fails the dump, as an in-place write would. When the temporary file
+    /// cannot be created or renamed, or the state file is a special file such as a fifo, the
+    /// state file is overwritten in place.
     async fn dump_state(
         api: EthApi<N>,
         dump_state: PathBuf,
@@ -881,7 +892,71 @@ impl<N: Network<ReceiptEnvelope = FoundryReceiptEnvelope>> PeriodicStateDumper<N
         {
             foundry_common::fs::create_dir_all(parent)?;
         }
-        foundry_common::fs::write_json_file(&dump_state, &state)?;
+        // Replace the target of a symlinked state file rather than the link itself.
+        let target = foundry_common::fs::canonicalize_path(&dump_state)
+            .unwrap_or_else(|_| dump_state.clone());
+        let dir =
+            target.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut prefix = target.file_name().unwrap_or_default().to_os_string();
+        prefix.push(".");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&prefix).suffix(".tmp");
+        // Create the file with the default mode, as a new state file would get.
+        #[cfg(unix)]
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+        let existing = std::fs::metadata(&target).ok();
+        if let Some(metadata) = &existing
+            && metadata.is_file()
+        {
+            // Replace only a state file the dump could overwrite, so a read-only one stays intact.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .map_err(|err| FsPathError::create_file(err, &target))?;
+        }
+        let tmp = if target.is_symlink() || existing.as_ref().is_some_and(|m| !m.is_file()) {
+            None
+        } else {
+            match builder.tempfile_in(dir) {
+                Ok(tmp) => {
+                    // Keep the state file's permissions, such as `0600`, for the whole write.
+                    if let Some(metadata) = existing {
+                        let _ = tmp.as_file().set_permissions(metadata.permissions());
+                    }
+                    Some(tmp)
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    None
+                }
+                // Overwriting the state file on a full disk could lose it.
+                Err(err) => return Err(FsPathError::create_file(err, dir).into()),
+            }
+        };
+        match tmp {
+            // A dangling symlink has no file to lose, a special file such as a fifo is not
+            // replaced, and a read-only directory cannot hold the temporary file, so overwrite in
+            // place.
+            None => foundry_common::fs::write_json_file(&target, &state)?,
+            Some(mut tmp) => {
+                // A failed write drops, and so removes, the temporary file.
+                let path = tmp.path().to_path_buf();
+                let mut writer = io::BufWriter::new(tmp.as_file_mut());
+                serde_json::to_writer(&mut writer, &state)
+                    .map_err(|source| FsPathError::WriteJson { source, path: path.clone() })?;
+                writer.flush().map_err(|err| FsPathError::write(err, &path))?;
+                drop(writer);
+                if tmp.persist(&target).is_err() {
+                    // A bind-mounted or locked state file cannot be replaced, so overwrite it in
+                    // place.
+                    foundry_common::fs::write_json_file(&target, &state)?;
+                }
+            }
+        }
         trace!(path=?dump_state, "Dumped state");
         Ok(())
     }
@@ -1087,6 +1162,122 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), format!("failed to create dir {parent:?}: {io_err}"));
+    }
+
+    #[tokio::test]
+    async fn dump_state_replaces_the_previous_file() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "old").unwrap();
+        // The alias shares the old file, so it only keeps the old content if the dump never
+        // writes into that file.
+        let alias = dir.path().join("alias");
+        std::fs::hard_link(&path, &alias).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+
+        PeriodicStateDumper::dump_state(api, path.clone(), false).await.unwrap();
+
+        // The replaced file keeps the previous file's permissions.
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&path).unwrap().permissions()
+            ) & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&alias).unwrap(), "old");
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+        // No temporary file is left next to the state file and its alias.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    // A symlinked state file keeps its link, and the dump writes the link's target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dump_state_replaces_the_target_of_a_symlink() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        let link = dir.path().join("state.json");
+        std::fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        PeriodicStateDumper::dump_state(api.clone(), link.clone(), false).await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&target).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+
+        // A dangling link is followed as well, creating its target.
+        std::fs::remove_file(&target).unwrap();
+        PeriodicStateDumper::dump_state(api, link.clone(), false).await.unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&target).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+    }
+
+    // Another file named like a temporary state file, such as one another dump is writing, is
+    // left alone.
+    #[tokio::test]
+    async fn dump_state_leaves_other_temporary_files_alone() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let other = path.with_added_extension("tmp");
+        std::fs::write(&other, "other").unwrap();
+
+        PeriodicStateDumper::dump_state(api, path.clone(), false).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
+        assert_eq!(state.best_block_number, Some(0));
+    }
+
+    // A writable state file in a read-only directory cannot be replaced, so it is overwritten.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dump_state_overwrites_a_file_in_a_read_only_dir() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores directory permissions.
+        let read_only = std::fs::File::create(dir.path().join("probe")).is_err();
+
+        let result = PeriodicStateDumper::dump_state(api, path.clone(), false).await;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+        if read_only {
+            let state = foundry_common::fs::read_json_file::<SerializableState>(&path).unwrap();
+            assert_eq!(state.best_block_number, Some(0));
+        }
+    }
+
+    // A read-only state file in a writable directory fails the dump and keeps its content.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dump_state_keeps_a_read_only_file() {
+        let (api, _handle) = crate::spawn(NodeConfig::test()).await;
+        let dir = tempfile::tempdir().unwrap();
+        // The error names the resolved path, such as macOS's `/private/var` for `/var`.
+        let path = dir.path().canonicalize().unwrap().join("state.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root ignores file permissions.
+        let Err(io_err) = std::fs::OpenOptions::new().write(true).open(&path) else { return };
+
+        let err = PeriodicStateDumper::dump_state(api, path.clone(), false).await.unwrap_err();
+
+        assert_eq!(err.to_string(), format!("failed to create file {path:?}: {io_err}"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]

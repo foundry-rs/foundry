@@ -525,32 +525,20 @@ impl SymbolicExecutor {
         callee: Address,
         calldata: &SymBytes,
     ) -> Result<Option<Address>, SymbolicError> {
-        for idx in (0..state.function_mocks.len()).rev() {
-            if state.function_mocks[idx].calldata_len() != calldata.len() {
-                continue;
-            }
-            let Some(condition) =
-                state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
-            else {
-                continue;
-            };
-            if let Some(constraints) = self.constraints_for_condition(state, condition)? {
-                state.constraints = constraints;
-                return Ok(Some(state.function_mocks[idx].target()));
-            }
-        }
-        for idx in (0..state.function_mocks.len()).rev() {
-            if state.function_mocks[idx].calldata_len() != 4 {
-                continue;
-            }
-            let Some(condition) =
-                state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
-            else {
-                continue;
-            };
-            if let Some(constraints) = self.constraints_for_condition(state, condition)? {
-                state.constraints = constraints;
-                return Ok(Some(state.function_mocks[idx].target()));
+        for calldata_len in [calldata.len(), 4] {
+            for idx in (0..state.function_mocks.len()).rev() {
+                if state.function_mocks[idx].calldata_len() != calldata_len {
+                    continue;
+                }
+                let Some(condition) =
+                    state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
+                else {
+                    continue;
+                };
+                if let Some(constraints) = self.constraints_for_condition(state, condition)? {
+                    state.constraints = constraints;
+                    return Ok(Some(state.function_mocks[idx].target()));
+                }
             }
         }
         Ok(None)
@@ -702,6 +690,7 @@ impl SymbolicExecutor {
         let assumed_revert = status == CallStatus::Revert && assumption.is_some();
         if status == CallStatus::Revert {
             state.first_reverted_callee.get_or_insert(reverter);
+            state.reverter.get_or_insert(reverter);
         }
         if let Some(assumption) = &assumption
             && assumed_revert
@@ -1123,6 +1112,17 @@ impl SymbolicExecutor {
                         .try_into()
                         .map_err(|_| SymbolicError::Unsupported("symbolic cheatcode selector"))?
                 };
+                // Forge calls `failed()` with the cheatcode state from before the test, so only
+                // cheatcodes that read none of it answer there as they do on this path.
+                if state.world.in_legacy_failed_call()
+                    && (compatibility_cheatcode
+                        || !VmCalls::name_by_selector(selector).is_some_and(|name| {
+                            matches!(name, "load" | "assume" | "skip" | "bound")
+                                || name.starts_with("assert")
+                        }))
+                {
+                    return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+                }
                 let full_word_array_assertion =
                     to == CHEATCODE_ADDRESS && is_full_word_array_assertion(selector);
                 // These handlers prove that a symbolic input size holds their arguments, so a
@@ -1142,11 +1142,14 @@ impl SymbolicExecutor {
                             "symbolic cheatcode CALL input size",
                         ));
                     }
+                    // Forge reverts a call too short to decode, so a shorter size is not assumed
+                    // away.
                     if !proves_input_size
-                        && state.lower_bound_usize(&in_size_word) < min_size
-                        && !self.assume_expr_at_least(state, &in_size_word, min_size)?
+                        && !self.proves_expr_at_least(state, &in_size_word, min_size)?
                     {
-                        return Ok(StepOutcome::AssumeRejected);
+                        return Err(SymbolicError::Unsupported(
+                            "symbolic cheatcode CALL input size",
+                        ));
                     }
                 } else if concrete_input.is_none() && !full_word_array_assertion {
                     // The decoder needs concrete bytes at a concrete offset. Without it, never read
@@ -1370,6 +1373,12 @@ impl SymbolicExecutor {
                 return Ok(StepOutcome::Forked);
             }
             return result;
+        }
+
+        // A call from Forge's `failed()` would see the cheatcode state `setUp` and the test left,
+        // such as pranks, broadcasts, mocks, and expectations, which is not modeled here.
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
         }
 
         if to == HARDHAT_CONSOLE_ADDRESS {
@@ -1728,6 +1737,7 @@ impl SymbolicExecutor {
                 (!matches!(outcome.status, CallStatus::Success)).then_some(outcome.state.address);
             if matches!(outcome.status, CallStatus::Revert) {
                 outcome.state.first_reverted_callee.get_or_insert(outcome.state.address);
+                outcome.state.reverter.get_or_insert(outcome.state.address);
             }
             match self.join_call_outcome(
                 executor,
@@ -2113,6 +2123,9 @@ impl SymbolicExecutor {
         out_offset: SymExpr,
         out_size: BoundedCopySize,
     ) -> Result<StepOutcome, SymbolicError> {
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
+        }
         let mut candidates = state.world.symbolic_call_targets(&mut self.cx, executor)?;
         candidates.push(SYMBOLIC_VM_COMPAT_ADDRESS);
         if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
@@ -2369,12 +2382,7 @@ impl SymbolicExecutor {
             }
         }
 
-        let Some(first) = self.pop_next_path(&mut parents) else {
-            return Ok(StepOutcome::AssumeRejected);
-        };
-        *state = first;
-        worklist.extend(parents);
-        Ok(StepOutcome::Continue)
+        Ok(self.resume_parent_paths(state, worklist, parents))
     }
 
     /// Decides mock and expectation matches before executing a symbolic-target candidate.
@@ -2810,7 +2818,7 @@ fn constrained_byte(cx: &mut SymCx, state: &PathState, byte: &SymExpr) -> Option
 }
 
 impl SymbolicExecutor {
-    fn ensure_gas_modeled(&self, expr: &SymExpr) -> Result<(), SymbolicError> {
+    pub(super) fn ensure_gas_modeled(&self, expr: &SymExpr) -> Result<(), SymbolicError> {
         if !self.symbolic_gas() && expr.contains_gasleft() {
             Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"))
         } else {

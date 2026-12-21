@@ -4,7 +4,7 @@ use inturn::unsync::Interner;
 use std::collections::BTreeMap;
 
 pub(crate) struct SymCx {
-    words: HashCons<SymExprKind>,
+    words: HashCons<SymExprKind, SymExprMemo>,
     bools: HashCons<SymBoolExprKind>,
     bytes: HashCons<SymBytesKind>,
     symbols: Interner<Symbol, DefaultHashBuilder>,

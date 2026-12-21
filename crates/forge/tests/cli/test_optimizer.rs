@@ -6,6 +6,8 @@ use foundry_compilers::artifacts::{
     ConfigurableContractArtifact, EvmVersion, remappings::Remapping,
 };
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
+use foundry_test_utils::util::OutputExt;
+use itertools::Itertools;
 use std::fs;
 
 #[cfg(unix)]
@@ -1294,6 +1296,12 @@ Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
     cmd.forge_fuse().args(["selectors", "list"]).assert_success();
     assert!(!invoked.exists(), "selector compilation did not reuse the preprocessed cache");
 
+    cmd.forge_fuse().args(["inspect", "Counter", "bytecode"]).assert_success();
+    assert!(!invoked.exists(), "inspect did not reuse the preprocessed cache");
+
+    cmd.forge_fuse().args(["eip712", "src/Counter.sol"]).assert_success();
+    assert!(!invoked.exists(), "eip712 did not reuse the preprocessed cache");
+
     // A new, unselected test is available only through discovery's secondary cache.
     prj.update_config(|config| {
         config.solc = Some(foundry_config::SolcReq::Version(
@@ -1359,6 +1367,80 @@ Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
     }
     cmd.forge_fuse().arg("clean").assert_success();
     assert!(!abi_cache.exists());
+}
+
+// Dynamic linking rewrites test contracts, so inspecting one, or a contract that imports one,
+// still reports its native bytecode.
+#[forgetest_init]
+fn inspect_test_contract_reports_native_bytecode(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| config.dynamic_test_linking = true);
+    prj.add_test(
+        "Factory.t.sol",
+        r#"
+import {Counter} from "../src/Counter.sol";
+
+contract Factory {
+    function make() external returns (Counter) {
+        return new Counter();
+    }
+}
+"#,
+    );
+    // Sources and scripts embed the rewritten code of the tests they import.
+    prj.add_source(
+        "UsesFactory.sol",
+        r#"
+import {Factory} from "../test/Factory.t.sol";
+
+contract UsesFactory {
+    function make() external returns (Factory) {
+        return new Factory();
+    }
+}
+"#,
+    );
+    prj.add_script(
+        "ScriptFactory.s.sol",
+        r#"
+import {Factory} from "../test/Factory.t.sol";
+
+contract ScriptFactory {
+    function make() external returns (Factory) {
+        return new Factory();
+    }
+}
+"#,
+    );
+    cmd.arg("build").assert_success();
+
+    for (target, path) in [
+        ("Factory", "test/Factory.t.sol"),
+        ("UsesFactory", "src/UsesFactory.sol"),
+        ("ScriptFactory", "script/ScriptFactory.s.sol"),
+    ] {
+        let dynamic = cmd
+            .forge_fuse()
+            .args(["inspect", target, "bytecode"])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        let native = cmd
+            .forge_fuse()
+            .args(["inspect", target, "bytecode", "--no-dynamic-test-linking"])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        assert_eq!(dynamic, native, "{target}");
+        // Without a contract name, the file must not also yield the generated linking helper.
+        let by_path = cmd
+            .forge_fuse()
+            .args(["inspect", path, "bytecode"])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        assert_eq!(by_path, native, "{path}");
+    }
 }
 
 // <https://github.com/foundry-rs/foundry/issues/8842>
@@ -5542,6 +5624,35 @@ Error: Compiler run failed:
 Error: Yul exception:Variable _8 is 1 too deep in the stack.
 
 "#]]);
+    let located = |kind, message, file| {
+        let mut error = error(kind, message);
+        error["sourceLocation"] = serde_json::json!({ "file": file, "start": 0, "end": 1 });
+        error
+    };
+    let untouched = located("CompilerError", "Stack too deep.", "test/Empty.t.sol");
+    for errors in [
+        // One failure that native linking shares does not hide another that DTL may have caused.
+        vec![untouched, located("CompilerError", "Stack too deep.", "test/Deploy.t.sol")],
+        // The IR pipeline can inline rewritten code into an untouched source.
+        vec![located(
+            "YulException",
+            "Variable _8 is 1 too deep in the stack.",
+            "test/Empty.t.sol",
+        )],
+    ] {
+        fs::write(
+            solc.with_extension("error"),
+            serde_json::to_vec(&serde_json::json!({"errors": errors})).unwrap(),
+        )
+        .unwrap();
+        cmd.forge_fuse().args(["build", "--force"]).assert_failure().stderr_eq(str![[r#"
+Warning: dynamic test linking failed (stack too deep); retrying with native test linking. Use --no-dynamic-test-linking to skip the failed attempt.
+Error: Compiler run failed:
+...
+"#]]);
+    }
+
+    stack_error();
     // Explicit opt-out never retries, even for a recognized diagnostic.
     cmd.forge_fuse()
         .args(["build", "--force", "--no-dynamic-test-linking"])
@@ -5555,6 +5666,71 @@ Error: Yul exception:Variable _8 is 1 too deep in the stack.
 Error: Compiler run failed:
 Error: Yul exception:Variable _8 is 1 too deep in the stack.
 
+"#]]);
+}
+
+// Solc reports the source of a legacy codegen stack error, so only a rewritten source retries.
+#[forgetest]
+fn preprocess_codegen_fallback_skips_untouched_sources(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.dynamic_test_linking = true;
+        config.lint.lint_on_build = false;
+    });
+    let locals = |count| (0..count).map(|i| format!("uint256 v{i} = {i};")).join(" ");
+    prj.add_source("Impl.sol", "contract Impl { constructor(uint256) {} }");
+
+    // `new Impl(v0)` can still reach `v0`, but the cheatcode call that replaces it cannot.
+    prj.add_test(
+        "Deploy.t.sol",
+        &format!(
+            r#"
+import "../src/Impl.sol";
+contract DeployTest {{
+    function test_deploy() public {{
+        {}
+        new Impl(v0);
+    }}
+}}
+"#,
+            locals(14)
+        ),
+    );
+    cmd.args(["build", "--force"]).assert_success().stderr_eq(str![[r#"
+Warning: dynamic test linking failed (stack too deep); retrying with native test linking. Use --no-dynamic-test-linking to skip the failed attempt.
+
+"#]]);
+
+    prj.add_test(
+        "Deploy.t.sol",
+        r#"
+import "../src/Impl.sol";
+contract DeployTest {
+    function test_deploy() public {
+        new Impl(1);
+    }
+}
+"#,
+    );
+    prj.add_source(
+        "Deep.sol",
+        &format!(
+            "contract Deep {{ function deep() public pure returns (uint256) {{ {} return v0; }} }}",
+            locals(17)
+        ),
+    );
+    cmd.forge_fuse()
+        .args(["build", "--force"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+
+"#]])
+        .stderr_eq(str![[r#"
+Error: Compiler run failed:
+Error: Compiler error ([..]): Stack too deep. [..]
+ [FILE]:3:[..]
+...
 "#]]);
 }
 

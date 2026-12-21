@@ -1,5 +1,6 @@
 use super::*;
 use evm2::{constants::STACK_LIMIT, interpreter::opcode::OpCode};
+use foundry_evm::inspectors::cheatcodes::StorageHook;
 
 enum MappingStorageProvenance {
     None,
@@ -186,7 +187,7 @@ impl SymbolicExecutor {
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         used_paths: usize,
-        hook: SymbolicStorageHook,
+        hook: StorageHook,
         calldata: SymCalldata,
     ) -> Result<StepOutcome, SymbolicError> {
         let code = state.world.extcode(&mut self.cx, executor, hook.callback_target)?;
@@ -226,6 +227,7 @@ impl SymbolicExecutor {
                 std::mem::take(&mut outcome.state.mapping_hook_keccak_preimages);
             parent.persistent_writes = std::mem::take(&mut outcome.state.persistent_writes);
             parent.storage_hook_active = false;
+            parent.reverter = outcome.state.reverter;
 
             match outcome.status {
                 CallStatus::Success => {
@@ -233,6 +235,9 @@ impl SymbolicExecutor {
                     parent.block = outcome.state.block;
                 }
                 CallStatus::Revert | CallStatus::ExceptionalHalt | CallStatus::Failure => {
+                    if outcome.status == CallStatus::Revert {
+                        parent.reverter.get_or_insert(hook.callback_target);
+                    }
                     parent.world.merge_replay_metadata_from(&outcome.state.world);
                     let start = state.persistent_writes.len();
                     parent.replay_persistent_writes(&mut self.cx, executor, start)?;
@@ -243,15 +248,11 @@ impl SymbolicExecutor {
             parents.push_back(parent);
         }
 
-        let Some(first) = self.pop_next_path(&mut parents) else {
-            return Ok(StepOutcome::AssumeRejected);
-        };
-        *state = first;
-        worklist.extend(parents);
-        Ok(if std::mem::take(&mut state.pending_storage_hook_revert) {
-            StepOutcome::Revert
-        } else {
-            StepOutcome::Continue
+        Ok(match self.resume_parent_paths(state, worklist, parents) {
+            StepOutcome::Continue if std::mem::take(&mut state.pending_storage_hook_revert) => {
+                StepOutcome::Revert
+            }
+            outcome => outcome,
         })
     }
 
@@ -761,6 +762,10 @@ impl SymbolicExecutor {
                     _ => state.callvalue.clone(),
                 };
                 state.stack.push(value)?;
+            }
+            // Forge's `failed()` call reads block hashes from an empty backend.
+            opcode::BLOCKHASH if state.world.in_legacy_failed_call() => {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
             }
             opcode::BLOCKHASH => {
                 let number = state.stack.pop()?;
@@ -1421,6 +1426,12 @@ impl SymbolicExecutor {
                 state.return_data = SymReturnData::empty(&mut self.cx);
                 return Ok(StepOutcome::Halt);
             }
+            // Forge's `failed()` call looks environment overrides up without the fork.
+            opcode::CHAINID | opcode::BASEFEE | opcode::GASPRICE | opcode::BLOBHASH
+                if executor.env_overrides_on_fork && state.world.in_legacy_failed_call() =>
+            {
+                return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+            }
             opcode::CHAINID => {
                 let value = state.block.chain_id.clone();
                 state.stack.push(value)?;
@@ -1494,13 +1505,9 @@ impl SymbolicExecutor {
                     return Ok(outcome);
                 }
                 let offset = state.stack.pop()?;
-                if !self.symbolic_gas() && offset.contains_gasleft() {
-                    return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-                }
+                self.ensure_gas_modeled(&offset)?;
                 let size = state.stack.pop()?;
-                if !self.symbolic_gas() && size.contains_gasleft() {
-                    return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-                }
+                self.ensure_gas_modeled(&size)?;
                 let (data_len, data) = match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => (
                         SymExpr::constant(&mut self.cx, U256::from(size)),
@@ -1529,9 +1536,7 @@ impl SymbolicExecutor {
                 let mut log_topics = Vec::with_capacity(topics);
                 for _ in 0..topics {
                     let topic = state.stack.pop()?;
-                    if !self.symbolic_gas() && topic.contains_gasleft() {
-                        return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-                    }
+                    self.ensure_gas_modeled(&topic)?;
                     log_topics.push(topic);
                 }
                 return self.handle_log(
@@ -1596,9 +1601,8 @@ impl SymbolicExecutor {
         offset: &SymExpr,
         size: &SymExpr,
     ) -> Result<Option<StepOutcome>, SymbolicError> {
-        if !self.symbolic_gas() && (offset.contains_gasleft() || size.contains_gasleft()) {
-            return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-        }
+        self.ensure_gas_modeled(offset)?;
+        self.ensure_gas_modeled(size)?;
         let return_data_len = state.return_data.len_word.clone();
         let offset_in_bounds = SymBoolExpr::cmp_word_expr(
             &mut self.cx,
@@ -1703,21 +1707,24 @@ impl SymbolicExecutor {
             state.expected_emits.clear();
             state.expected_calls.clear();
             state.expected_creates.clear();
+            state.test_revert_expected = true;
             return Ok(StepOutcome::Halt);
         }
         // Like Forge's fuzz and invariant runners, a `vm.assume` or `vm.assumeNoRevert` rejection
-        // or a `vm.skip` that reaches the top frame discards the run, and a test whose runs all
-        // skip is skipped. Invariant predicates still treat it as a revert. In the test frame, only
-        // the exact revert data of a `vm.skip` skips, and other revert data that starts like it is
-        // an ordinary revert.
+        // that reaches the top frame discards the run. A `vm.skip` skips only a test, and a test
+        // whose runs all skip is skipped; Forge's invariant campaign commits a handler's skip as a
+        // revert. Invariant predicates still treat both as a revert. In the test frame, only the
+        // exact revert data of a `vm.skip` skips, and other revert data that starts like it is an
+        // ordinary revert.
         if !state.invariant_predicate
             && let Ok(data) = data.as_deref()
-            && (data == MAGIC_ASSUME || data.starts_with(MAGIC_SKIP))
         {
-            if data == MAGIC_ASSUME || state.root_calldata.is_none() {
+            if data == MAGIC_ASSUME {
                 return Ok(StepOutcome::AssumeRejected);
             }
-            if state.skip_payloads.iter().any(|payload| payload == data) {
+            if state.root_calldata.is_some()
+                && state.skip_payloads.iter().any(|payload| payload == data)
+            {
                 return Ok(StepOutcome::Skipped);
             }
         }

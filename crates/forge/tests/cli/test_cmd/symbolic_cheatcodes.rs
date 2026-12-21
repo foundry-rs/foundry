@@ -1,6 +1,7 @@
 use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness, json_test_result,
-    read_artifact_ref,
+    read_artifact_ref, symbolic_contract, symbolic_contract_json, symbolic_test,
+    symbolic_test_json,
 };
 use alloy_primitives::{U256, address};
 use anvil::{NodeConfig, spawn};
@@ -99,14 +100,9 @@ contract SymbolicAddressCheatcodes is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicAddressCheatcodes",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicAddressCheatcodes")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 5 tests for test/SymbolicAddressCheatcodes.t.sol:SymbolicAddressCheatcodes
 [PASS] checkSymbolicDealStoreLoadAndNonce(address,bytes32) ([METRICS])
@@ -117,8 +113,8 @@ Ran 5 tests for test/SymbolicAddressCheatcodes.t.sol:SymbolicAddressCheatcodes
 Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic vm.deal target"), "{stdout}");
     assert!(!stdout.contains("symbolic vm.store target"), "{stdout}");
@@ -303,12 +299,7 @@ contract SymbolicPrankSender is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicPrankSender",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPrankSender")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -370,14 +361,9 @@ contract SymbolicBalance is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicBalance",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicBalance")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 2 tests for test/SymbolicBalance.t.sol:SymbolicBalance
 [PASS] checkHighBitsBalance(uint256) ([METRICS])
@@ -385,8 +371,8 @@ Ran 2 tests for test/SymbolicBalance.t.sol:SymbolicBalance
 Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic BALANCE target"), "{stdout}");
 }
@@ -466,14 +452,9 @@ contract SymbolicExtcodeSize is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExtcodeSize",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExtcodeSize")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 2 tests for test/SymbolicExtcodeSize.t.sol:SymbolicExtcodeSize
 [PASS] checkHighBitsCodeLength(uint256) ([METRICS])
@@ -481,8 +462,8 @@ Ran 2 tests for test/SymbolicExtcodeSize.t.sol:SymbolicExtcodeSize
 Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic EXTCODESIZE target"), "{stdout}");
 }
@@ -530,14 +511,9 @@ contract SymbolicExtcodeHash is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExtcodeHash",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExtcodeHash")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 3 tests for test/SymbolicExtcodeHash.t.sol:SymbolicExtcodeHash
 [PASS] checkEmptiedCodeHash() ([METRICS])
@@ -546,8 +522,8 @@ Ran 3 tests for test/SymbolicExtcodeHash.t.sol:SymbolicExtcodeHash
 Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic EXTCODEHASH target"), "{stdout}");
 }
@@ -578,22 +554,17 @@ contract SymbolicExtcodeCopy is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExtcodeCopy",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExtcodeCopy")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicExtcodeCopy.t.sol:SymbolicExtcodeCopy
 [PASS] checkSymbolicExtcodeCopy(address) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic EXTCODECOPY target"), "{stdout}");
 }
@@ -800,12 +771,7 @@ contract SymbolicSetupAccounts is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicSetupAccounts",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicSetupAccounts")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1005,12 +971,9 @@ contract SymbolicAssumeNoRevert is Test {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
+    let stdout = assert_symbolic(cmd.args(symbolic_test(
         "^(checkPrank|checkExpectRevert|checkMockFunction|checkAssumeNoRevertPrunes)\\(",
-    ]))
+    )))
     .success()
     .stdout_eq(
         str![[r#"
@@ -1151,7 +1114,7 @@ contract SymbolicCaughtAssertionInvariant is Test {
     );
 
     let stdout =
-        assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicVmAssert$"]))
+        assert_symbolic(cmd.args(symbolic_contract("SymbolicVmAssert$")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1174,18 +1137,225 @@ Suite result: FAILED. 2 passed; 8 failed; 0 skipped; [ELAPSED]
 
     assert!(!stdout.contains("counterexample did not replay"), "{stdout}");
 
-    assert_symbolic_witness(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicCaughtAssertionInvariant$",
-    ]))
+    assert_symbolic_witness(
+        cmd.forge_fuse().args(symbolic_contract("SymbolicCaughtAssertionInvariant$")),
+    )
     .failure()
     .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicVmAssert.t.sol:SymbolicCaughtAssertionInvariant
 ...
 "#]]);
+}
+
+// `assertApproxEq*` and the decimal comparisons follow Forge's semantics, including a relative
+// delta that is undefined for a zero `right` or does not fit in a word.
+#[forgetest_init]
+fn symbolic_vm_approx_and_decimal_assertions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicApproxAssert.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicApproxAssert is Test {
+    function checkConcreteApprox() public pure {
+        vm.assertApproxEqAbs(uint256(100), uint256(101), 1);
+        vm.assertApproxEqAbs(int256(-1), int256(1), 2);
+        vm.assertApproxEqAbs(type(int256).min, type(int256).max, type(uint256).max);
+        vm.assertApproxEqRel(uint256(0), uint256(0), 0);
+        vm.assertApproxEqRel(uint256(99), uint256(100), 0.01e18);
+        vm.assertApproxEqRel(int256(-99), int256(-100), 0.01e18, "rel");
+        vm.assertApproxEqAbsDecimal(uint256(100), uint256(101), 1, 18);
+        vm.assertApproxEqRelDecimal(int256(-99), int256(-100), 0.01e18, 18);
+        vm.assertApproxEqRel(type(int256).min, type(int256).min, 0);
+        vm.assertApproxEqAbsDecimal(int256(-1), int256(1), 2, 18, "abs");
+        vm.assertApproxEqRelDecimal(uint256(99), uint256(100), 0.01e18, 18, "rel");
+        assertApproxEqAbs(uint256(7), uint256(9), 2);
+        assertApproxEqRel(uint256(1000), uint256(1010), 0.01e18);
+    }
+
+    function checkConcreteDecimalOrder() public pure {
+        vm.assertGtDecimal(uint256(2), uint256(1), 18);
+        vm.assertGeDecimal(int256(-1), int256(-1), 18);
+        vm.assertLtDecimal(uint256(1), uint256(2), 18, "lt");
+        vm.assertLeDecimal(int256(-2), int256(-1), 18);
+        vm.assertNotEqDecimal(uint256(1), uint256(2), 18);
+        vm.assertNotEqDecimal(int256(-1), int256(1), 18);
+        vm.assertLeDecimal(int256(-1), int256(1), 18);
+        vm.assertGtDecimal(int256(1), int256(-1), 18);
+    }
+
+    function checkAbsFullDelta() public pure {
+        vm.assertApproxEqAbs(type(int256).min, type(int256).max, type(uint256).max - 1);
+    }
+
+    function checkRelNegativeRight() public pure {
+        vm.assertApproxEqRel(int256(-50), int256(-100), 0.1e18);
+    }
+
+    function checkRelZeroRight(uint256 x) public pure {
+        vm.assertApproxEqRel(x, uint256(0), type(uint256).max);
+    }
+
+    function checkRelOverflow() public pure {
+        vm.assertApproxEqRel(type(uint256).max, uint256(1), type(uint256).max);
+    }
+
+    function checkAbs(uint128 x) public pure {
+        vm.assertApproxEqAbs(uint256(x), uint256(x) + 1, 1);
+    }
+
+    function checkRelSafe(uint64 x) public pure {
+        vm.assume(x > 0);
+        vm.assertApproxEqRel(uint256(x) * 100, uint256(x) * 101, 0.01e18);
+    }
+
+    function checkAbsFails(uint256 x) public pure {
+        vm.assertApproxEqAbs(x, uint256(1000), 5);
+    }
+
+    function checkRelFails(uint256 x) public pure {
+        vm.assertApproxEqRel(x, uint256(1000), 0.1e18);
+    }
+
+    function checkSignedAbsFails(int256 x) public pure {
+        vm.assertApproxEqAbs(x, int256(-3), 1);
+    }
+
+    function checkGtDecimalFails(uint256 x) public pure {
+        vm.assertGtDecimal(x, uint256(7), 18, "too small");
+    }
+
+    // Forge rejects a message whose length word is past the input.
+    function checkMessageOutsideInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertApproxEqAbs(uint256,uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0)
+            mstore(add(p, 0x64), 0x80)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0x84, 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Every message length the input allows fits it.
+    function checkSymbolicMessageLength(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), and(x, 31))
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Forge rejects every odd `x`, whose message length wraps the end past the input.
+    function checkWrappingMessageLength(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), sub(0, mul(and(x, 1), 0x84)))
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0xa4, 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Forge rejects the 132-byte input, which misses the message byte.
+    function checkMessageBytesOutsideInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0x60)
+            mstore(add(p, 0x64), 1)
+            mstore(add(p, 0x84), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, add(0x84, and(x, 0x20)), 0, 0)
+        }
+        assert(ok);
+    }
+
+    // Forge rejects the 68-byte input, which misses the message offset word.
+    function checkMessageHeadOutsideInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertGe(uint256,uint256,string)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), 0)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, 0x44, 0, 0)
+        }
+        if (x == 0) assert(ok);
+    }
+
+    // Forge rejects the 68-byte input, which misses `maxDelta`.
+    function checkShortSymbolicInput(uint256 x) public view {
+        bytes4 selector = bytes4(keccak256("assertApproxEqAbs(uint256,uint256,uint256)"));
+        bool ok;
+        assembly {
+            let p := mload(0x40)
+            mstore(p, selector)
+            mstore(add(p, 0x04), x)
+            mstore(add(p, 0x24), x)
+            mstore(add(p, 0x44), 0)
+            ok := staticcall(gas(), 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, p, add(68, and(x, 32)), 0, 0)
+        }
+        assert(ok);
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicApproxAssert")))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 18 tests for test/SymbolicApproxAssert.t.sol:SymbolicApproxAssert
+[PASS] checkAbs(uint128) ([METRICS])
+[FAIL: assertion failed: 0 !~= 1000 (max delta: 5, real delta: 1000); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAbsFails(uint256) ([METRICS])
+[FAIL: assertion failed: -57896044618658097711785492504343953926634992332820282019728792003956564819968 !~= 57896044618658097711785492504343953926634992332820282019728792003956564819967 (max delta: 115792089237316195423570985008687907853269984665640564039457584007913129639934, real delta: 115792089237316195423570985008687907853269984665640564039457584007913129639935); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAbsFullDelta() ([METRICS])
+[PASS] checkConcreteApprox() ([METRICS])
+[PASS] checkConcreteDecimalOrder() ([METRICS])
+[FAIL: too small: 0.000000000000000000 <= 0.000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkGtDecimalFails(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageBytesOutsideInput(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageHeadOutsideInput(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkMessageOutsideInput(uint256) ([METRICS])
+[FAIL: assertion failed: 0 !~= 1000 (max delta: 10.0000000000000000%, real delta: 100.0000000000000000%); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelFails(uint256) ([METRICS])
+[FAIL: assertion failed: -50 !~= -100 (max delta: 10.0000000000000000%, real delta: 50.0000000000000000%); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelNegativeRight() ([METRICS])
+[FAIL: assertion failed: overflow in delta calculation; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelOverflow() ([METRICS])
+[PASS] checkRelSafe(uint64) ([METRICS])
+[FAIL: assertion failed: 1 !~= 0 (max delta: 11579208923731619542357098500868790785326998466564056403945758.4007913129639935%, real delta: undefined); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRelZeroRight(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic cheatcode CALL input size] checkShortSymbolicInput(uint256) ([METRICS])
+[FAIL: assertion failed: 0 !~= -3 (max delta: 1, real delta: 3); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSignedAbsFails(int256) ([METRICS])
+[PASS] checkSymbolicMessageLength(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkWrappingMessageLength(uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 13 failed; 0 skipped; [ELAPSED]
+...
+"#]])
+    .get_output()
+    .stdout_lossy();
+
+    assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
 }
 
 #[forgetest_init]
@@ -1310,14 +1480,9 @@ contract SymbolicRecordedLogs is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicRecordedLogs",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicRecordedLogs")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 4 tests for test/SymbolicRecordedLogs.t.sol:SymbolicRecordedLogs
 [PASS] checkRecordedLogs(uint256,bytes) ([METRICS])
@@ -1327,8 +1492,8 @@ Ran 4 tests for test/SymbolicRecordedLogs.t.sol:SymbolicRecordedLogs
 Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
     assert!(!stdout.contains("symbolic vm.getRecordedLogsJson"), "{stdout}");
@@ -1510,14 +1675,9 @@ contract SymbolicEnvCryptoConsole is Test {
     cmd.env("FOUNDRY_SYMBOLIC_ENV_MIXED_BOOL", "tRuE");
     cmd.env("FOUNDRY_SYMBOLIC_ENV_QUOTED", "\"hello\"");
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicEnvCryptoConsole",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicEnvCryptoConsole")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 7 tests for test/SymbolicEnvCryptoConsole.t.sol:SymbolicEnvCryptoConsole
 [PASS] checkBase64Utilities() ([METRICS])
@@ -1530,8 +1690,8 @@ Ran 7 tests for test/SymbolicEnvCryptoConsole.t.sol:SymbolicEnvCryptoConsole
 Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
 }
@@ -1578,7 +1738,7 @@ contract SymbolicEnvNonUnicode is Test {
 
     cmd.env("FOUNDRY_SYMBOLIC_ENV_NON_UNICODE", OsStr::from_bytes(b"\xff"));
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicEnvNonUnicode"]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicEnvNonUnicode")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1611,7 +1771,7 @@ contract SymbolicFfiDisabled is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkFfiDisabled"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkFfiDisabled")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1726,12 +1886,7 @@ contract SymbolicEtch is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicEtch",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicEtch")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1944,12 +2099,7 @@ contract SymbolicExtcodeCopySize is Test {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkCodeHash|checkExtcodeCopy|checkCodeCopy|checkExtcodeCopyOffset|checkCodeCopySize|checkExtcodeCopySize)\\(",
-    ]))
+    let stdout = assert_symbolic(cmd.args(symbolic_test("^(checkCodeHash|checkExtcodeCopy|checkCodeCopy|checkExtcodeCopyOffset|checkCodeCopySize|checkExtcodeCopySize)\\(")))
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -2097,12 +2247,7 @@ contract SymbolicSelfdestructBeneficiary is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSelfdestructBeneficiary",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSelfdestructBeneficiary")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2197,12 +2342,9 @@ contract SymbolicSelfdestructCancunSameTx is Test {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
+    let stdout = assert_symbolic(cmd.args(symbolic_test(
         "^(checkCancunSelfdestructExisting|checkCancunSelfdestructSameTransaction)\\(",
-    ]))
+    )))
     .success()
     .stdout_eq(
         str![[r#"
@@ -2258,12 +2400,7 @@ contract SymbolicSelfdestructCancunWrongDelete is Test {
     );
 
     let stdout = cmd
-        .args([
-            "test",
-            "--symbolic",
-            "--match-test",
-            "checkCancunSelfdestructDoesNotDeleteExisting",
-        ])
+        .args(symbolic_test("checkCancunSelfdestructDoesNotDeleteExisting"))
         .assert_failure()
         .get_output()
         .stdout_lossy();
@@ -2354,12 +2491,9 @@ contract SymbolicBlockhashValue is Test {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
+    let stdout = assert_symbolic(cmd.args(symbolic_test(
         "^(checkSetBlockhash|checkSymbolicBlockhashNumber|checkSymbolicBlockhashValue)\\(",
-    ]))
+    )))
     .success()
     .stdout_eq(
         str![[r#"
@@ -2386,7 +2520,132 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     }
 }
 
+// Like Forge on Prague and later, `vm.roll` and `vm.setBlockhash` write EIP-2935 history storage,
+// and a revert undoes the writes.
+#[forgetest_init]
+fn symbolic_eip2935_history_cheatcodes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicEip2935.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicEip2935 is Test {
+    address constant HIST = 0x0000F90827F1C53a10cb7A02335B175320002935;
+
+    function hist(uint256 n) internal view returns (bool ok, bytes32 value) {
+        bytes memory data;
+        (ok, data) = HIST.staticcall(abi.encode(n));
+        if (ok) value = abi.decode(data, (bytes32));
+    }
+
+    function rollAndRevert() external {
+        vm.roll(10);
+        revert();
+    }
+
+    function checkRollFillsHistory() public {
+        vm.roll(10);
+        (bool ok, bytes32 value) = hist(5);
+        assertTrue(ok);
+        assertEq(value, blockhash(5));
+        assertTrue(value != bytes32(0));
+    }
+
+    function checkRollFillUsesSetBlockhash() public {
+        vm.roll(1000);
+        vm.setBlockhash(1000, bytes32(uint256(0xbeef)));
+        vm.roll(1001);
+        (, bytes32 value) = hist(1000);
+        assertEq(value, bytes32(uint256(0xbeef)));
+    }
+
+    function checkLargeRollWindow() public {
+        vm.roll(20000);
+        (bool ok, bytes32 value) = hist(11809);
+        assertTrue(ok && value != bytes32(0));
+        // Block 19999 shares its ring slot with 11808, before the window.
+        assertEq(vm.load(HIST, bytes32(uint256(3617))), blockhash(19999));
+    }
+
+    function checkSetBlockhashHistory(bytes32 hash) public {
+        vm.roll(10);
+        vm.setBlockhash(9, hash);
+        assertEq(vm.load(HIST, bytes32(uint256(9))), hash);
+        (, bytes32 value) = hist(9);
+        assertEq(value, hash);
+    }
+
+    function checkRollRevertRollsBackHistory() public {
+        try this.rollAndRevert() {} catch {}
+        assertEq(block.number, 10);
+        assertEq(vm.load(HIST, bytes32(uint256(5))), bytes32(0));
+    }
+
+    function checkEtchedHistoryRead() public {
+        vm.roll(10);
+        vm.etch(HIST, hex"00");
+        assertEq(vm.load(HIST, bytes32(uint256(5))), bytes32(0));
+    }
+
+    function checkSymbolicEtchedHistoryRead(bytes1 op) public {
+        vm.roll(10);
+        vm.etch(HIST, abi.encodePacked(op));
+        assertEq(vm.load(HIST, bytes32(uint256(5))), bytes32(0));
+    }
+
+    function checkEtchedHistoryKeepsNewWrites() public {
+        // Stores 7 at slot 0.
+        vm.etch(HIST, hex"6007600055");
+        (bool ok,) = HIST.call("");
+        assertTrue(ok);
+        assertEq(vm.load(HIST, bytes32(0)), bytes32(uint256(7)));
+    }
+
+    function checkSymbolicRoll(uint256 n) public {
+        vm.roll(n);
+        assertEq(block.number, n);
+    }
+
+    function checkSymbolicRollHistoryRead(uint256 n) public {
+        vm.assume(n > 10 && n < 1000);
+        vm.roll(n);
+        (bool ok, bytes32 value) = hist(n - 1);
+        assertTrue(ok && value != bytes32(0));
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--evm-version",
+        "prague",
+        "--match-contract",
+        "SymbolicEip2935",
+    ]))
+    .failure()
+    .stdout_eq(
+        str![[r#"
+...
+[PASS] checkEtchedHistoryKeepsNewWrites() ([METRICS])
+[PASS] checkEtchedHistoryRead() ([METRICS])
+[PASS] checkLargeRollWindow() ([METRICS])
+[PASS] checkRollFillUsesSetBlockhash() ([METRICS])
+[PASS] checkRollFillsHistory() ([METRICS])
+[PASS] checkRollRevertRollsBackHistory() ([METRICS])
+[PASS] checkSetBlockhashHistory(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: unmodeled EIP-2935 history storage] checkSymbolicEtchedHistoryRead(bytes1) ([METRICS])
+[PASS] checkSymbolicRoll(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: unmodeled EIP-2935 history storage] checkSymbolicRollHistoryRead(uint256) ([METRICS])
+...
+"#]]
+        .unordered(),
+    );
+}
+
 // Block environment cheatcodes and the prepared executor environment.
+
 #[forgetest_init]
 fn symbolic_block_environment_cheatcodes(prj: _, cmd: _) {
     prj.add_test(
@@ -2526,12 +2785,7 @@ contract SymbolicEnvironmentArgumentChecks is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkBlockEnvironment|checkPreparedEnvironment|checkSnapshotRestoresEnvironment|check[A-Za-z]*Rejects[A-Za-z]*|checkDifficultyRejectedAfterParis)\\(",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("^(checkBlockEnvironment|checkPreparedEnvironment|checkSnapshotRestoresEnvironment|check[A-Za-z]*Rejects[A-Za-z]*|checkDifficultyRejectedAfterParis)\\(")))
     .failure()
     .stdout_eq(
         str![[r#"
@@ -2822,12 +3076,10 @@ Ran 4 test suites [ELAPSED]: 0 tests passed, 7 failed, 0 skipped (7 total tests)
 ...
 "#]]);
 
-    assert_symbolic_witness(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkStateSnapshots|checkSnapshotsSurviveRevertingCall)\\(",
-    ]))
+    assert_symbolic_witness(
+        cmd.forge_fuse()
+            .args(symbolic_test("^(checkStateSnapshots|checkSnapshotsSurviveRevertingCall)\\(")),
+    )
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -2835,6 +3087,86 @@ Ran 2 tests for test/SymbolicStateSnapshots.t.sol:SymbolicStateSnapshots
 [PASS] checkSnapshotsSurviveRevertingCall(uint256) ([METRICS])
 [PASS] checkStateSnapshots(uint256) ([METRICS])
 Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Snapshots `setUp` took keep their ids: the test cannot revert to one symbolically, but it can
+// delete one, and its own snapshots continue after them.
+#[forgetest_init]
+fn symbolic_vm_state_snapshots_from_setup(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSetupSnapshots.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SnapshotCounter {
+    uint256 public n;
+
+    function inc() external {
+        n++;
+    }
+}
+
+contract SymbolicSetupSnapshots is Test {
+    SnapshotCounter counter;
+    uint256 snapshotId;
+    uint256 deletedId;
+
+    function setUp() public {
+        counter = new SnapshotCounter();
+        snapshotId = vm.snapshotState();
+        deletedId = vm.snapshotState();
+        vm.deleteStateSnapshot(deletedId);
+    }
+
+    function checkRevertToSetupSnapshot(uint256 x) public {
+        counter.inc();
+        vm.revertToState(snapshotId);
+        if (x == 42) assertEq(counter.n(), 1);
+    }
+
+    function checkOwnSnapshotIds() public {
+        uint256 own = vm.snapshotState();
+        assertEq(own, 2);
+        counter.inc();
+        assertTrue(vm.revertToState(own));
+        assertEq(counter.n(), 0);
+        assertFalse(vm.revertToState(deletedId));
+    }
+
+    function checkDeleteSetupSnapshot() public {
+        assertTrue(vm.deleteStateSnapshot(snapshotId));
+        assertFalse(vm.revertToState(snapshotId));
+    }
+
+    function checkDeleteAllSnapshots() public {
+        vm.deleteStateSnapshots();
+        assertFalse(vm.revertToState(snapshotId));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicSetupSnapshots",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+Ran 4 tests for test/SymbolicSetupSnapshots.t.sol:SymbolicSetupSnapshots
+[PASS] checkDeleteAllSnapshots() ([METRICS])
+[PASS] checkDeleteSetupSnapshot() ([METRICS])
+[PASS] checkOwnSnapshotIds() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.revertToState to a snapshot taken before the test] checkRevertToSetupSnapshot(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+
 ...
 "#]]);
 }
@@ -2891,12 +3223,7 @@ contract SymbolicRandomBytesLength is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkRandomBytes|checkRandomBytesSymbolicLength|checkRandomUint[A-Za-z]*)\\(",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("^(checkRandomBytes|checkRandomBytesSymbolicLength|checkRandomUint[A-Za-z]*)\\(")))
     .failure()
     .stdout_eq(
         str![[r#"
@@ -2975,14 +3302,10 @@ contract SymbolicConstrainedCheatcodes is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicConstrainedCheatcodes",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout =
+        assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicConstrainedCheatcodes")))
+            .success()
+            .stdout_eq(str![[r#"
 ...
 Ran 4 tests for test/SymbolicConstrainedCheatcodes.t.sol:SymbolicConstrainedCheatcodes
 [PASS] checkConstrainedDeal(address,uint256) ([METRICS])
@@ -2992,8 +3315,8 @@ Ran 4 tests for test/SymbolicConstrainedCheatcodes.t.sol:SymbolicConstrainedChea
 Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+            .get_output()
+            .stdout_lossy();
 
     assert!(!stdout.contains("symbolic vm.deal target"), "{stdout}");
     assert!(!stdout.contains("symbolic vm.deal value"), "{stdout}");
@@ -3067,7 +3390,7 @@ contract SymbolicAddressAlias is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicAddressAlias"]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicAddressAlias")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -3569,7 +3892,7 @@ contract SymbolicPrankedMany is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicPrankedAddress"]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicPrankedAddress")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -3594,14 +3917,9 @@ Suite result: FAILED. 1 passed; 15 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicPrankedMany",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicPrankedMany")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 4 tests for test/SymbolicPrankedAddress.t.sol:SymbolicPrankedMany
 [PASS] checkBoundedSenderDoesNotFork(address) ([METRICS])
@@ -3862,7 +4180,7 @@ contract SymbolicFixedAddress is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicFixedAddress"]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicFixedAddress")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -4117,7 +4435,7 @@ contract SymbolicSettleAfterRead is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicSettleAfterRead"]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicSettleAfterRead")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -4332,12 +4650,7 @@ contract SymbolicRevertKeepsCheatcodes is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicRevertKeepsCheatcodes",
-    ]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicRevertKeepsCheatcodes")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -4655,12 +4968,7 @@ contract SymbolicCheatWritesSurviveRevert is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicCheatWritesSurviveRevert",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCheatWritesSurviveRevert")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -4723,12 +5031,7 @@ contract SymbolicExpectCallRedirect is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExpectCallRedirect",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExpectCallRedirect")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -4759,7 +5062,7 @@ contract SymbolicDealGasValue is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkGasDealValue"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkGasDealValue")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -4785,12 +5088,7 @@ contract SymbolicDerivedDealGasValue is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkDerivedGasDealValue",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkDerivedGasDealValue")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -4851,14 +5149,9 @@ contract SymbolicCheatcodeInputSize is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicCheatcodeInputSize",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCheatcodeInputSize")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 2 tests for test/SymbolicCheatcodeInputSize.t.sol:SymbolicCheatcodeInputSize
 [PASS] checkLowLevelAssumeSize(uint256,bool) ([METRICS])
@@ -4866,8 +5159,8 @@ Ran 2 tests for test/SymbolicCheatcodeInputSize.t.sol:SymbolicCheatcodeInputSize
 Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic cheatcode CALL input size"), "{stdout}");
 }
@@ -4975,32 +5268,22 @@ contract SymbolicSvmInvariant is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSvmCreators",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSvmCreators")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicSvmCreators.t.sol:SymbolicSvmCreators
 [PASS] checkSvmCreators(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic Halmos compatibility cheatcode"), "{stdout}");
 
     // Replay answers the `svm` calls with the solver model, so only a real failure confirms.
-    assert_symbolic_witness(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSvmReplay",
-    ]))
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("checkSvmReplay")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -5058,7 +5341,7 @@ Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
     // Invariant replay does not answer `svm` calls, so the handler revert must not confirm.
     let output = cmd
         .forge_fuse()
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_svmValue"])
+        .args(symbolic_test_json("invariant_svmValue"))
         .assert_success()
         .get_output()
         .stdout
@@ -5102,12 +5385,7 @@ contract DoubleExpectRevert is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkDoubleExpectRevert",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkDoubleExpectRevert")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -5229,7 +5507,7 @@ contract NestedExpectRevert is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkNested"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkNested")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -5271,12 +5549,7 @@ contract SymbolicExpectRevertMissing is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMissingExpectedRevert",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkMissingExpectedRevert")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -5317,12 +5590,7 @@ contract SymbolicExpectRevertMismatch is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMismatchedExpectedRevert",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkMismatchedExpectedRevert")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -5446,12 +5714,7 @@ contract SymbolicExpectRevertSymbolicMismatch is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicExpectedRevertMismatch",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSymbolicExpectedRevertMismatch")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -5465,12 +5728,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
     assert!(!stdout.contains("symbolic expected revert data"), "{stdout}");
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicExpectedReverterMismatch",
-    ]))
+    let stdout = assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkSymbolicExpectedReverterMismatch")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -5609,12 +5867,7 @@ contract SymbolicExpectRevertUnmet is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExpectRevertUnmet",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExpectRevertUnmet")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -5722,12 +5975,7 @@ contract SymbolicExpectRevertMatch is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExpectRevertMatch",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExpectRevertMatch")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -5911,12 +6159,7 @@ contract SymbolicExpectRevertReverter is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExpectRevertReverter",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExpectRevertReverter")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -5990,21 +6233,16 @@ contract SymbolicTransferOverflow is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicTransferOverflow",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicTransferOverflow"))).success().stdout_eq(
+        str![[r#"
 ...
 Ran 2 tests for test/SymbolicTransferOverflow.t.sol:SymbolicTransferOverflow
 [PASS] checkOverflow() ([METRICS])
 [PASS] checkSymbolicValue(uint256) ([METRICS])
 Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]],
+    );
 }
 
 // Like Forge, the next call consumes `vm.expectRevert` and `vm.assumeNoRevert` even when it runs no
@@ -6119,12 +6357,7 @@ contract SymbolicExpectRevertCodeless is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExpectRevertCodeless",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExpectRevertCodeless")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -6224,12 +6457,7 @@ contract SymbolicExpectRevertCreateFailure is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExpectRevertCreateFailure",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExpectRevertCreateFailure")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -6352,12 +6580,7 @@ contract SymbolicExpectEmit is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkExpectEmit",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkExpectEmit")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -6412,12 +6635,7 @@ contract SymbolicExpectEmitMismatch is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMismatchedExpectEmit",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkMismatchedExpectEmit")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -6428,12 +6646,7 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMismatchedExpectEmitSymbolicEmitter",
-    ]))
+    let stdout = assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkMismatchedExpectEmitSymbolicEmitter")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -6596,27 +6809,17 @@ contract SymbolicExpectCall is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkExpectCallMatches",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkExpectCallMatches"))).success().stdout_eq(
+        str![[r#"
 ...
 Ran 1 test for test/SymbolicExpectCall.t.sol:SymbolicExpectCall
 [PASS] checkExpectCallMatches(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]],
+    );
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkExpectCallGasUnsupported",
-    ]))
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkExpectCallGasUnsupported")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -6626,12 +6829,9 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkExpectCallSymbolicCallee",
-    ]))
+    let stdout = assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("checkExpectCallSymbolicCallee")),
+    )
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -6645,12 +6845,7 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
     assert!(!stdout.contains("symbolic vm.expectCall"), "{stdout}");
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkExpectCallMissing",
-    ]))
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkExpectCallMissing")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -6660,12 +6855,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicCalleeExpectedCallMismatch",
-    ]))
+    let stdout = assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkSymbolicCalleeExpectedCallMismatch")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -6679,12 +6869,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
     assert!(!stdout.contains("symbolic vm.expectCall"), "{stdout}");
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkExpectCallMinGasMissing",
-    ]))
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkExpectCallMinGasMissing")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -6694,12 +6879,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkExpectCallCountsEveryMatch",
-    ]))
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkExpectCallCountsEveryMatch")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -6709,14 +6889,9 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkExpectCallAdditive",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkExpectCallAdditive")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicExpectCall.t.sol:SymbolicExpectCall
 [PASS] checkExpectCallAdditive(uint256) ([METRICS])
@@ -6724,12 +6899,9 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test(
         "^(checkExpectCallCountedDuplicateReverts|checkExpectCallNonCountedOverCountedReverts)\\(",
-    ]))
+    )))
     .success()
     .stdout_eq(
         str![[r#"
@@ -6919,7 +7091,7 @@ contract SymbolicMockCall is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkAliased"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkAliased")))
         .failure()
         .stdout_eq(str![[r#"
 [COMPILING_FILES] with [SOLC_VERSION]
@@ -6938,14 +7110,9 @@ Ran 1 test suite [ELAPSED]: 4 tests passed, 1 failed, 0 skipped (5 total tests)
 ...
 "#]]);
 
-    let stdout = assert_symbolic_witness(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMockCall",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("checkMockCall")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 5 tests for test/SymbolicMockCall.t.sol:SymbolicMockCall
 [PASS] checkMockCall(uint256) ([METRICS])
@@ -6956,18 +7123,15 @@ Ran 5 tests for test/SymbolicMockCall.t.sol:SymbolicMockCall
 Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
     assert!(!stdout.contains("symbolic vm.mockCall"), "{stdout}");
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSelectorMockCallsAndClear",
-    ]))
+    let stdout = assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("checkSelectorMockCallsAndClear")),
+    )
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -6981,12 +7145,9 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMockCallsAcceptsSymbolicData",
-    ]))
+    let stdout = assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("checkMockCallsAcceptsSymbolicData")),
+    )
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -7001,12 +7162,7 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
     assert!(!stdout.contains("symbolic vm.mockCalls"), "{stdout}");
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicCalleeMockMismatch",
-    ]))
+    let stdout = assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkSymbolicCalleeMockMismatch")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -7020,12 +7176,9 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
     assert!(!stdout.contains("symbolic vm.mockCall"), "{stdout}");
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMockCallRemockReplacesStaleValue",
-    ]))
+    let stdout = assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("checkMockCallRemockReplacesStaleValue")),
+    )
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -7093,14 +7246,9 @@ contract SymbolicUnpinnedCallValue is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicUnpinnedCallValue",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicUnpinnedCallValue")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 2 tests for test/SymbolicUnpinnedCallValue.t.sol:SymbolicUnpinnedCallValue
 [PASS] checkExpectCallAllowsSymbolicValue(uint8) ([METRICS])
@@ -7108,8 +7256,8 @@ Ran 2 tests for test/SymbolicUnpinnedCallValue.t.sol:SymbolicUnpinnedCallValue
 Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic expected call value"), "{stdout}");
     assert!(!stdout.contains("symbolic mocked call value"), "{stdout}");
@@ -7210,12 +7358,7 @@ contract SymbolicPinnedCallValue is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkExpectCallMissingSecondValue|checkExpectCallPinnedValueFindsMismatch)\\(",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("^(checkExpectCallMissingSecondValue|checkExpectCallPinnedValueFindsMismatch)\\(")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -7230,12 +7373,9 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 
     assert!(!stdout.contains("symbolic expected call value"), "{stdout}");
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMockCallPinnedValueMatches",
-    ]))
+    let stdout = assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("checkMockCallPinnedValueMatches")),
+    )
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -7249,14 +7389,9 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
     assert!(!stdout.contains("symbolic mocked call value"), "{stdout}");
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkDelegateCallHasNoValue",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkDelegateCallHasNoValue")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicPinnedCallValue.t.sol:SymbolicPinnedCallValue
 [PASS] checkDelegateCallHasNoValue() ([METRICS])
@@ -7264,12 +7399,7 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMockCallPinnedValueFindsMismatch",
-    ]))
+    let stdout = assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkMockCallPinnedValueFindsMismatch")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -7413,12 +7543,7 @@ contract SymbolicCallDataCheatcodes is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicCallDataCheatcodes",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCallDataCheatcodes")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -7534,12 +7659,7 @@ contract SymbolicCallDataMismatch is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkExpectCallSymbolicDataFindsMismatch|checkMockCallSymbolicDataFindsMismatch|checkMockFunctionSymbolicDataFindsMismatch|checkMockFunctionSymbolicCalleeFindsMismatch)\\(",
-    ]))
+    let stdout = assert_symbolic_witness(prj.forge_command().args(symbolic_test("^(checkExpectCallSymbolicDataFindsMismatch|checkMockCallSymbolicDataFindsMismatch|checkMockFunctionSymbolicDataFindsMismatch|checkMockFunctionSymbolicCalleeFindsMismatch)\\(")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -7707,14 +7827,9 @@ contract SymbolicRecordAccesses is Test {
     cmd.args(["test", "--match-test", "testRecord"]).assert_success();
     cmd.forge_fuse();
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkRecordAccesses",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkRecordAccesses")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 5 tests for test/SymbolicRecordAccesses.t.sol:SymbolicRecordAccesses
 [PASS] checkRecordAccesses(bytes32,bytes32) ([METRICS])
@@ -7725,8 +7840,8 @@ Ran 5 tests for test/SymbolicRecordAccesses.t.sol:SymbolicRecordAccesses
 Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(
         stdout
@@ -7911,14 +8026,9 @@ contract SymbolicBoundSkip is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicBoundSkip",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicBoundSkip")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 3 tests for test/SymbolicBoundSkip.t.sol:SymbolicBoundSkip
 [PASS] checkBoundSkipAndGasNoops(uint256,int256) ([METRICS])
@@ -7927,8 +8037,8 @@ Ran 3 tests for test/SymbolicBoundSkip.t.sol:SymbolicBoundSkip
 Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
 }
@@ -7984,7 +8094,7 @@ contract SymbolicLabel is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicLabel"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicLabel")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -8330,12 +8440,7 @@ contract SymbolicAssumeNoRevertPredicate is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^checkAssumeNoRevert(.*Prunes|CaughtReturnsMagic|SkipsCreate|CalleeFilterSkipsNestedRevert)\\(",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("^checkAssumeNoRevert(.*Prunes|CaughtReturnsMagic|SkipsCreate|CalleeFilterSkipsNestedRevert)\\(")))
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -8354,12 +8459,7 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic vm.assumeNoRevert"), "{stdout}");
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
 
-    let stdout = assert_symbolic_witness(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^checkAssumeNoRevert(Caught|FilteredCaught|NestedReverterFilterCaught|WrongData|WrongReverter)Fails\\(",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("^checkAssumeNoRevert(Caught|FilteredCaught|NestedReverterFilterCaught|WrongData|WrongReverter)Fails\\(")))
     .failure()
     .stdout_eq(
         str![[r#"
@@ -8381,12 +8481,7 @@ Suite result: FAILED. 0 passed; 5 failed; 0 skipped; [ELAPSED]
         assert!(!stdout.contains(reason), "{stdout}");
     }
 
-    assert_symbolic_witness(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^check(FirstReverterSurvivesCreate|ConstructorAssumptionRemainsPending|ChildAssumptionClears)\\(",
-    ]))
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("^check(FirstReverterSurvivesCreate|ConstructorAssumptionRemainsPending|ChildAssumptionClears)\\(")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -8400,12 +8495,7 @@ Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 
     // Like Forge, an invariant predicate that reverts with `FOUNDRY::ASSUME` is broken, and an
     // ambiguous symbolic match is reported as incomplete instead of being narrowed.
-    assert_symbolic_witness(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(invariant_assumeNoRevertInPredicateBreaks|checkAssumeNoRevertAmbiguousMatchIncomplete)\\(",
-    ]))
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("^(invariant_assumeNoRevertInPredicateBreaks|checkAssumeNoRevertAmbiguousMatchIncomplete)\\(")))
     .failure()
     .stdout_eq(
         str![[r#"
@@ -8458,12 +8548,7 @@ contract SymbolicPrankDelegateCall is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkPrankDelegateCall",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkPrankDelegateCall")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -8550,14 +8635,10 @@ contract SymbolicDeployCodeCheatcode is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicDeployCodeCheatcode",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout =
+        assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicDeployCodeCheatcode")))
+            .success()
+            .stdout_eq(str![[r#"
 ...
 Ran 4 tests for test/SymbolicDeployCodeCheatcode.t.sol:SymbolicDeployCodeCheatcode
 [PASS] checkDeployCodeBranchingConstructor() ([METRICS])
@@ -8567,8 +8648,8 @@ Ran 4 tests for test/SymbolicDeployCodeCheatcode.t.sol:SymbolicDeployCodeCheatco
 Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+            .get_output()
+            .stdout_lossy();
 
     assert!(!stdout.contains("symbolic vm.deployCode"), "{stdout}");
     assert!(!stdout.contains("symbolic Foundry cheatcode"), "{stdout}");
@@ -9976,18 +10057,11 @@ contract SymbolicMappingStorageHooksSymbolicSize is Test {
 }
 "#,
     );
-    cmd.args(["test", "--symbolic", "--match-contract", "^SymbolicMappingStorageHooks$"])
-        .assert_success();
+    cmd.args(symbolic_contract("^SymbolicMappingStorageHooks$")).assert_success();
 
     cmd.forge_fuse();
     let output = cmd
-        .args([
-            "test",
-            "--symbolic",
-            "--json",
-            "--match-contract",
-            "^SymbolicMappingStorageHooksStale$",
-        ])
+        .args(symbolic_contract_json("^SymbolicMappingStorageHooksStale$"))
         .assert_success()
         .get_output()
         .stdout
@@ -10007,13 +10081,7 @@ contract SymbolicMappingStorageHooksSymbolicSize is Test {
 
     cmd.forge_fuse();
     let output = cmd
-        .args([
-            "test",
-            "--symbolic",
-            "--json",
-            "--match-contract",
-            "^SymbolicMappingStorageHooksSymbolicSize$",
-        ])
+        .args(symbolic_contract_json("^SymbolicMappingStorageHooksSymbolicSize$"))
         .assert_failure()
         .get_output()
         .stdout
@@ -10420,7 +10488,7 @@ contract SymbolicExpectEmitQueue is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicExpectEmitQueue"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExpectEmitQueue")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -10472,12 +10540,7 @@ contract SymbolicExpectCallComplement {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExpectCallComplement",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicExpectCallComplement")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -10592,12 +10655,7 @@ contract TestFrameExpectRevert is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "TestFrameExpectRevert",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("TestFrameExpectRevert")))
     .failure()
     .stdout_eq(str![[r#"
 ...

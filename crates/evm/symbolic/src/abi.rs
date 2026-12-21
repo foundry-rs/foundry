@@ -185,7 +185,7 @@ impl SymbolicCalldata {
         let mut builder = SymbolicAbiBuilder { config, cx };
         let mut state = SymbolicAbiState::default();
         let bytes = (0..CREATE_CALLDATA_FALLBACK_LEN.min(max_len))
-            .map(|idx| builder.fresh_byte(&mut state, &format!("{prefix}_fallback_{idx}"), false))
+            .map(|idx| builder.fresh_byte(&mut state, &format!("{prefix}_fallback_{idx}")))
             .collect();
         let bytes = SymBytes::exprs(cx, bytes);
         let selector = bytes.right_aligned_word(cx, 0, 4);
@@ -311,9 +311,9 @@ impl SymbolicInput {
         let ty =
             DynSolType::parse(ty).map_err(|_| SymbolicError::UnsupportedAbi(ty.to_string()))?;
         let name = format!("{prefix}_{idx}");
-        let aliases =
-            abi_name.filter(|name| !name.is_empty()).map(str::to_string).into_iter().collect();
-        builder.value_variants(state, name, aliases, &ty).map(|variants| {
+        let abi_name = abi_name.filter(|name| !name.is_empty()).map(str::to_string);
+        let path = AbiInputPath { halmos: abi_name.clone(), legacy: abi_name };
+        builder.value_variants(state, name, path, &ty).map(|variants| {
             variants.into_iter().map(|(state, value)| (state, Self { value })).collect()
         })
     }
@@ -361,7 +361,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
             }
             DynSolType::FixedBytes(size) => {
                 let bytes = (0..*size)
-                    .map(|idx| self.fresh_byte(state, &format!("{name}_{idx}"), false))
+                    .map(|idx| self.fresh_byte(state, &format!("{name}_{idx}")))
                     .collect();
                 SymbolicAbiValue::FixedBytes { bytes: SymBytes::exprs(self.cx, bytes), size: *size }
             }
@@ -378,24 +378,20 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         &mut self,
         state: SymbolicAbiState,
         name: String,
-        aliases: Vec<String>,
+        path: AbiInputPath,
         ty: &DynSolType,
     ) -> Result<Vec<(SymbolicAbiState, SymbolicAbiValue)>, SymbolicError> {
         Ok(match ty {
             DynSolType::Bytes => {
                 let mut state = state;
-                let lengths = self.next_dynamic_length_options(
-                    &mut state,
-                    &name,
-                    &aliases,
-                    DynamicKind::Bytes,
-                )?;
+                let lengths =
+                    self.next_dynamic_length_options(&mut state, &name, &path, DynamicKind::Bytes)?;
                 let limit = calldata_variant_limit(self.config);
                 let mut variants = Vec::new();
                 for len in lengths {
                     let mut state = state.clone();
                     let bytes = (0..len as usize)
-                        .map(|idx| self.fresh_byte(&mut state, &format!("{name}_{idx}"), false))
+                        .map(|idx| self.fresh_byte(&mut state, &format!("{name}_{idx}")))
                         .collect();
                     let value = SymbolicAbiValue::Bytes {
                         len: SymExpr::constant(self.cx, U256::from(len)),
@@ -410,7 +406,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                 let lengths = self.next_dynamic_length_options(
                     &mut state,
                     &name,
-                    &aliases,
+                    &path,
                     DynamicKind::String,
                 )?;
                 let limit = calldata_variant_limit(self.config);
@@ -418,8 +414,9 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                 for len in lengths {
                     let mut state = state.clone();
                     let bytes = (0..len as usize)
-                        .map(|idx| self.fresh_byte(&mut state, &format!("{name}_{idx}"), true))
-                        .collect();
+                        .map(|idx| self.fresh_byte(&mut state, &format!("{name}_{idx}")))
+                        .collect::<Vec<_>>();
+                    state.constraints.extend(utf8_conditions(self.cx, &bytes, None));
                     let value = SymbolicAbiValue::String { bytes: SymBytes::exprs(self.cx, bytes) };
                     push_variant(&mut variants, (state, value), limit)?;
                 }
@@ -427,19 +424,15 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
             }
             DynSolType::Array(inner) => {
                 let mut state = state;
-                let lengths = self.next_dynamic_length_options(
-                    &mut state,
-                    &name,
-                    &aliases,
-                    DynamicKind::Array,
-                )?;
+                let lengths =
+                    self.next_dynamic_length_options(&mut state, &name, &path, DynamicKind::Array)?;
                 let limit = calldata_variant_limit(self.config);
                 let mut variants = Vec::new();
                 for len in lengths {
                     for (state, elements) in self.array_elements_variants(
                         state.clone(),
                         &name,
-                        &aliases,
+                        &path,
                         inner,
                         len as usize,
                     )? {
@@ -452,21 +445,21 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                 }
                 variants
             }
-            DynSolType::FixedArray(inner, len) => self
-                .array_elements_variants(state, &name, &aliases, inner, *len)
-                .map(|variants| {
+            DynSolType::FixedArray(inner, len) => {
+                self.array_elements_variants(state, &name, &path, inner, *len).map(|variants| {
                     variants
                         .into_iter()
                         .map(|(state, elements)| (state, SymbolicAbiValue::FixedArray { elements }))
                         .collect()
-                })?,
+                })?
+            }
             DynSolType::Tuple(types) => self
-                .tuple_elements_variants(state, &name, &aliases, types)?
+                .tuple_elements_variants(state, &name, &path, types)?
                 .into_iter()
                 .map(|(state, elements)| (state, SymbolicAbiValue::Tuple { elements }))
                 .collect(),
             DynSolType::CustomStruct { tuple, .. } => self
-                .tuple_elements_variants(state, &name, &aliases, tuple)?
+                .tuple_elements_variants(state, &name, &path, tuple)?
                 .into_iter()
                 .map(|(state, elements)| (state, SymbolicAbiValue::Tuple { elements }))
                 .collect(),
@@ -482,7 +475,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         &mut self,
         state: SymbolicAbiState,
         name: &str,
-        aliases: &[String],
+        path: &AbiInputPath,
         inner: &DynSolType,
         len: usize,
     ) -> Result<Vec<(SymbolicAbiState, Vec<SymbolicAbiValue>)>, SymbolicError> {
@@ -491,12 +484,9 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         for idx in 0..len {
             let mut next_variants = Vec::new();
             for (state, elements) in variants {
-                for (state, value) in self.value_variants(
-                    state,
-                    format!("{name}_{idx}"),
-                    child_aliases(aliases, idx),
-                    inner,
-                )? {
+                for (state, value) in
+                    self.value_variants(state, format!("{name}_{idx}"), path.element(idx), inner)?
+                {
                     let mut elements = elements.clone();
                     elements.push(value);
                     push_variant(&mut next_variants, (state, elements), limit)?;
@@ -511,7 +501,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         &mut self,
         state: SymbolicAbiState,
         name: &str,
-        aliases: &[String],
+        path: &AbiInputPath,
         types: &[DynSolType],
     ) -> Result<Vec<(SymbolicAbiState, Vec<SymbolicAbiValue>)>, SymbolicError> {
         let limit = calldata_variant_limit(self.config);
@@ -519,12 +509,9 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         for (idx, ty) in types.iter().enumerate() {
             let mut next_variants = Vec::new();
             for (state, elements) in variants {
-                for (state, value) in self.value_variants(
-                    state,
-                    format!("{name}_{idx}"),
-                    child_aliases(aliases, idx),
-                    ty,
-                )? {
+                for (state, value) in
+                    self.value_variants(state, format!("{name}_{idx}"), path.member(idx), ty)?
+                {
                     let mut elements = elements.clone();
                     elements.push(value);
                     push_variant(&mut next_variants, (state, elements), limit)?;
@@ -541,12 +528,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         SymExpr::get_var(self.cx, symbol)
     }
 
-    pub(super) fn fresh_byte(
-        &mut self,
-        state: &mut SymbolicAbiState,
-        name: &str,
-        printable: bool,
-    ) -> SymExpr {
+    pub(super) fn fresh_byte(&mut self, state: &mut SymbolicAbiState, name: &str) -> SymExpr {
         let word = self.fresh_word(name);
         state.constraints.push(SymBoolExpr::cmp_word_const(
             self.cx,
@@ -554,20 +536,6 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
             &word,
             U256::from(256),
         ));
-        if printable {
-            state.constraints.push(SymBoolExpr::cmp_word_const(
-                self.cx,
-                SymCmpOp::Uge,
-                &word,
-                U256::from(0x20),
-            ));
-            state.constraints.push(SymBoolExpr::cmp_word_const(
-                self.cx,
-                SymCmpOp::Ule,
-                &word,
-                U256::from(0x7e),
-            ));
-        }
         word
     }
 
@@ -575,11 +543,13 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         &self,
         state: &mut SymbolicAbiState,
         name: &str,
-        aliases: &[String],
+        path: &AbiInputPath,
         kind: DynamicKind,
     ) -> Result<Vec<u32>, SymbolicError> {
+        // The Halmos path wins over the legacy one.
         let named_lengths = std::iter::once(name)
-            .chain(aliases.iter().map(String::as_str))
+            .chain(path.halmos.as_deref())
+            .chain(path.legacy.as_deref())
             .find_map(|name| self.config.dynamic_lengths.get(name));
 
         let lengths = if let Some(lengths) = named_lengths {
@@ -735,8 +705,29 @@ impl DynamicKind {
     }
 }
 
-pub(super) fn child_aliases(aliases: &[String], idx: usize) -> Vec<String> {
-    aliases.iter().map(|alias| format!("{alias}_{idx}")).collect()
+/// The names a dynamic input's lengths can be keyed by, besides its generated name.
+#[derive(Debug)]
+pub(super) struct AbiInputPath {
+    /// The Halmos path, such as `items[1]`.
+    halmos: Option<String>,
+    /// The legacy path, such as `items_1`.
+    legacy: Option<String>,
+}
+
+impl AbiInputPath {
+    /// Returns the paths of array element `idx`.
+    fn element(&self, idx: usize) -> Self {
+        Self {
+            halmos: self.halmos.as_ref().map(|path| format!("{path}[{idx}]")),
+            legacy: self.legacy.as_ref().map(|path| format!("{path}_{idx}")),
+        }
+    }
+
+    /// Returns the paths of tuple member `idx`; Halmos names members by field name, which is not
+    /// tracked here.
+    fn member(&self, idx: usize) -> Self {
+        Self { halmos: None, legacy: self.legacy.as_ref().map(|path| format!("{path}_{idx}")) }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1001,4 +992,86 @@ pub(super) fn encode_packed_bytes_with_len(
     let len = len.into_bytes(cx);
     let padding = SymBytes::concrete(cx, vec![0; padded_len - bytes.len()]);
     SymBytes::concat(cx, [len, bytes.clone(), padding])
+}
+
+/// Returns the conditions under which `bytes` are well-formed UTF-8, the strings Forge
+/// generates, replays, and decodes as revert messages. With `total`, only the first `total` bytes
+/// must be well-formed.
+pub(crate) fn utf8_conditions(
+    cx: &mut SymCx,
+    bytes: &[SymExpr],
+    total: Option<&SymExpr>,
+) -> Vec<SymBoolExpr> {
+    let ge = |cx: &mut SymCx, byte: &SymExpr, value: u8| {
+        SymBoolExpr::cmp_word_const(cx, SymCmpOp::Uge, byte, U256::from(value))
+    };
+    let le = |cx: &mut SymCx, byte: &SymExpr, value: u8| {
+        SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, byte, U256::from(value))
+    };
+    let range = |cx: &mut SymCx, byte: &SymExpr, low: u8, high: u8| {
+        let low = ge(cx, byte, low);
+        let high = le(cx, byte, high);
+        SymBoolExpr::and(cx, vec![low, high])
+    };
+    // Lead bytes of 2, 3, and 4 byte sequences.
+    let leads = [(2, 0xc2, 0xdf), (3, 0xe0, 0xef), (4, 0xf0, 0xf4)];
+    let mut valid = Vec::with_capacity(bytes.len());
+    for (idx, byte) in bytes.iter().enumerate() {
+        let mut cases = vec![range(cx, byte, 0x00, 0x7f)];
+
+        // A continuation byte must belong to the sequence of a lead byte before it.
+        let mut owners = Vec::new();
+        for (len, low, high) in leads {
+            for back in (1..len).filter(|back| *back <= idx) {
+                owners.push(range(cx, &bytes[idx - back], low, high));
+            }
+        }
+        let owner = SymBoolExpr::or(cx, owners);
+        let continuation = range(cx, byte, 0x80, 0xbf);
+        cases.push(SymBoolExpr::and(cx, vec![continuation, owner]));
+
+        // A lead byte must be followed by its continuation bytes, without overlong encodings,
+        // surrogates, or code points above U+10FFFF.
+        for (len, low, high) in leads.into_iter().filter(|(len, ..)| idx + len <= bytes.len()) {
+            let mut conditions = vec![range(cx, byte, low, high)];
+            conditions.extend((1..len).map(|next| range(cx, &bytes[idx + next], 0x80, 0xbf)));
+            if let Some(total) = total {
+                conditions.push(SymBoolExpr::cmp_word_const(
+                    cx,
+                    SymCmpOp::Uge,
+                    total,
+                    U256::from(idx + len),
+                ));
+            }
+            let next = &bytes[idx + 1];
+            match len {
+                3 => {
+                    // `E0` needs `A0..=BF` next, and `ED` needs `80..=9F` next.
+                    let not_e0 = ge(cx, byte, 0xe1);
+                    let next_high = ge(cx, next, 0xa0);
+                    conditions.push(SymBoolExpr::or(cx, vec![not_e0, next_high]));
+                    let below_ed = le(cx, byte, 0xec);
+                    let above_ed = ge(cx, byte, 0xee);
+                    let next_low = le(cx, next, 0x9f);
+                    conditions.push(SymBoolExpr::or(cx, vec![below_ed, above_ed, next_low]));
+                }
+                4 => {
+                    // `F0` needs `90..=BF` next, and `F4` needs `80..=8F` next.
+                    let not_f0 = ge(cx, byte, 0xf1);
+                    let next_high = ge(cx, next, 0x90);
+                    conditions.push(SymBoolExpr::or(cx, vec![not_f0, next_high]));
+                    let not_f4 = le(cx, byte, 0xf3);
+                    let next_low = le(cx, next, 0x8f);
+                    conditions.push(SymBoolExpr::or(cx, vec![not_f4, next_low]));
+                }
+                _ => {}
+            }
+            cases.push(SymBoolExpr::and(cx, conditions));
+        }
+        if let Some(total) = total {
+            cases.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, total, U256::from(idx)));
+        }
+        valid.push(SymBoolExpr::or(cx, cases));
+    }
+    valid
 }

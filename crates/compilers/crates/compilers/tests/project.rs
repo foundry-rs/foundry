@@ -2,9 +2,9 @@
 
 use alloy_primitives::{Address, Bytes};
 use foundry_compilers::{
-    Artifact, ConfigurableArtifacts, ExtraOutputFiles, ExtraOutputValues, Graph, Project,
-    ProjectBuilder, ProjectCompileOutput, ProjectPathsConfig, RestrictionsWithVersion, SVM_BUILD,
-    TestFileFilter, Updates, apply_updates,
+    Artifact, ArtifactFile, ArtifactOutput, ConfigurableArtifacts, ExtraOutputFiles,
+    ExtraOutputValues, Graph, Project, ProjectBuilder, ProjectCompileOutput, ProjectPathsConfig,
+    RestrictionsWithVersion, SVM_BUILD, TestFileFilter, Updates, apply_updates,
     buildinfo::{BuildInfo, SourceEdit},
     cache::{CompilerCache, SOLIDITY_FILES_CACHE_FILENAME},
     compilers::{
@@ -16,16 +16,17 @@ use foundry_compilers::{
     flatten::Flattener,
     info::ContractInfo,
     multi::{MultiCompilerInput, MultiCompilerParser, MultiCompilerRestrictions},
+    output::sources::VersionedSourceFile,
     project::{NativeDependencyState, Preprocessor, PreprocessorState, ProjectCompiler},
     project_util::*,
     solc::{Restriction, SolcRestrictions, SolcSettings},
     take_solc_installer_lock,
 };
 use foundry_compilers_artifacts::{
-    BytecodeHash, Contract, DevDoc, Error, ErrorDoc, EventDoc, EvmVersion, FunctionDebugData,
-    Libraries, MethodDoc, ModelCheckerEngine::CHC, ModelCheckerSettings, Settings, Severity,
-    SolarSettings, SolcInput, Source, Sources, UserDoc, UserDocNotice,
-    output_selection::OutputSelection, remappings::Remapping,
+    BytecodeHash, CompactContractBytecode, Contract, DevDoc, Error, ErrorDoc, EventDoc, EvmVersion,
+    FunctionDebugData, Libraries, MethodDoc, ModelCheckerEngine::CHC, ModelCheckerSettings,
+    Settings, Severity, SolarSettings, SolcInput, Source, SourceFile, Sources, UserDoc,
+    UserDocNotice, output_selection::OutputSelection, remappings::Remapping,
 };
 use foundry_compilers_core::{
     error::{Result, SolcError},
@@ -713,12 +714,24 @@ fn preprocessor_state_replaces_only_compiled_profile() {
         },
     );
 
-    ProjectCompiler::new(project.project())
-        .unwrap()
-        .with_preprocessor(ClassifyCommon(true))
-        .compile()
-        .unwrap()
-        .assert_success();
+    let compile = || {
+        ProjectCompiler::new(project.project())
+            .unwrap()
+            .with_preprocessor(ClassifyCommon(true))
+            .compile()
+            .unwrap()
+    };
+    let output = compile();
+    output.assert_success();
+
+    // A partial rebuild must preserve the suffix that distinguishes the two test suites.
+    let optimized_path =
+        output.artifact_ids().find(|(id, _)| id.name == "Common.optimized").unwrap().0.path;
+    fs::write(&optimized_path, "{}").unwrap();
+    let rebuilt = compile();
+    rebuilt.assert_success();
+    assert!(rebuilt.compiled_artifacts().has_artifact(&optimized_path));
+
     // Regenerate only the optimized context while the default artifacts remain cached.
     let cache = CompilerCache::<MultiCompilerSettings>::read(project.cache_path()).unwrap();
     for file in [Path::new("src/Common.sol"), Path::new("src/Optimized.sol")] {
@@ -1433,21 +1446,23 @@ fn abi_cache_separates_artifact_value_settings() {
     }
 }
 
+#[derive(Debug)]
+struct Noop;
+
+impl Preprocessor<MultiCompiler> for Noop {
+    fn preprocess(
+        &self,
+        _: &MultiCompiler,
+        _: &mut MultiCompilerInput,
+        _: &ProjectPathsConfig<MultiCompilerLanguage>,
+        _: &mut HashSet<PathBuf>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn abi_cache_prunes_obsolete_contexts_and_preserves_valid_filters() {
-    #[derive(Debug)]
-    struct Noop;
-    impl Preprocessor<MultiCompiler> for Noop {
-        fn preprocess(
-            &self,
-            _: &MultiCompiler,
-            _: &mut MultiCompilerInput,
-            _: &ProjectPathsConfig<MultiCompilerLanguage>,
-            _: &mut HashSet<PathBuf>,
-        ) -> foundry_compilers::error::Result<()> {
-            Ok(())
-        }
-    }
     let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
     project.set_solc("0.8.30");
     project.project_mut().update_output_selection(|selection| {
@@ -1497,19 +1512,6 @@ fn abi_cache_prunes_obsolete_contexts_and_preserves_valid_filters() {
 
 #[test]
 fn abi_cache_migrates_legacy_storage_after_successful_publication() {
-    #[derive(Debug)]
-    struct Noop;
-    impl Preprocessor<MultiCompiler> for Noop {
-        fn preprocess(
-            &self,
-            _: &MultiCompiler,
-            _: &mut MultiCompilerInput,
-            _: &ProjectPathsConfig<MultiCompilerLanguage>,
-            _: &mut HashSet<PathBuf>,
-        ) -> foundry_compilers::error::Result<()> {
-            Ok(())
-        }
-    }
     let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
     project.set_solc("0.8.30");
     project.add_source("Built", "pragma solidity ^0.8.0; contract Built {}").unwrap();
@@ -2508,6 +2510,197 @@ fn can_compile_dapp_sample_with_cache() {
     std::fs::remove_file(project.paths.sources.join("Dapp.sol")).unwrap();
     let compiled: ProjectCompileOutput<_> = project.compile().unwrap();
     assert!(compiled.find_first("Dapp").is_none());
+}
+
+#[test]
+fn cached_compile_rejects_overwritten_artifact() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.set_solc("0.8.30");
+    let source = project.add_basic_source("A", "^0.8.0").unwrap();
+    project.add_basic_source("B", "^0.8.0").unwrap();
+    let original = project.compile().unwrap();
+    original.assert_success();
+
+    // An uncached build can overwrite A without updating the original cache.
+    let mut uncached = project.project().clone();
+    uncached.cached = false;
+    uncached.settings.solc.optimizer.enabled = Some(true);
+    let optimized = uncached.compile_file(&source).unwrap();
+    optimized.assert_success();
+    assert_ne!(original.find_first("A"), optimized.find_first("A"));
+
+    let cache = CompilerCache::<MultiCompilerSettings>::read_joined(project.paths()).unwrap();
+    assert!(matches!(
+        cache.read_artifact::<serde_json::Value>(&source, "A"),
+        Err(SolcError::ArtifactNotFound(..))
+    ));
+
+    let valid = cache.read_artifacts::<serde_json::Value>().unwrap();
+    assert!(!valid.contains_key(&source));
+    assert!(valid.find_first("B").is_some());
+
+    let rebuilt = project.compile().unwrap();
+    rebuilt.assert_success();
+    assert_eq!(rebuilt.compiled_artifacts().find_first("A"), original.find_first("A"));
+    assert!(rebuilt.cached_artifacts().find_first("B").is_some());
+    assert!(project.compile().unwrap().is_unchanged());
+
+    // An ABI-only repair can reuse B, but cannot promise bytecode for the whole profile.
+    uncached.compile_file(&source).unwrap().assert_success();
+    let mut abi = project.project().clone();
+    abi.settings.solc.output_selection = OutputSelection::common_output_selection(["abi".into()]);
+    let partial = abi.compile().unwrap();
+    partial.assert_success();
+    assert!(partial.compiled_artifacts().find_first("A").unwrap().bytecode.is_none());
+    assert!(partial.cached_artifacts().find_first("B").is_some());
+    assert!(abi.compile().unwrap().is_unchanged());
+
+    let full = project.compile().unwrap();
+    full.assert_success();
+    assert_eq!(full.compiled_artifacts().find_first("A"), original.find_first("A"));
+    assert_eq!(full.find_first("B"), original.find_first("B"));
+    assert!(project.compile().unwrap().is_unchanged());
+}
+
+#[test]
+fn cached_compile_recovers_legacy_artifact_after_ast_only_build() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.set_solc("0.8.30");
+    let source = project.add_basic_source("A", "^0.8.0").unwrap();
+    let compile = |project| {
+        let output =
+            ProjectCompiler::new(project).unwrap().with_preprocessor(Noop).compile().unwrap();
+        output.assert_success();
+        output
+    };
+    let original = compile(project.project());
+    assert!(original.find_first("A").unwrap().bytecode.is_some());
+
+    // Manifests written before artifact hashing have no content hash.
+    let mut cache = CompilerCache::<MultiCompilerSettings>::read(project.cache_path()).unwrap();
+    for artifact in cache.files.values_mut().flat_map(|entry| entry.artifacts_mut()) {
+        artifact.content_hash = None;
+    }
+    cache.write(project.cache_path()).unwrap();
+
+    // A direct lookup can still inspect a legacy file, but the compiler must rebuild it.
+    let legacy = project.project().read_cache_file().unwrap();
+    assert_eq!(Some(&legacy.read_artifact(&source, "A").unwrap()), original.find_first("A"));
+    assert!(legacy.read_artifacts::<serde_json::Value>().unwrap().is_empty());
+
+    let mut ast = project.project().clone();
+    ast.settings.solc.output_selection = OutputSelection::ast_output_selection();
+    let output = compile(&ast);
+    assert!(output.compiled_artifacts().is_empty());
+    assert!(!output.output().sources.0.is_empty());
+    assert!(compile(&ast).output().build_infos.is_empty());
+
+    let rebuilt = compile(project.project());
+    assert_eq!(rebuilt.compiled_artifacts().find_first("A"), original.find_first("A"));
+    let cached = compile(project.project());
+    assert!(cached.is_unchanged());
+    assert_eq!(cached.find_first("A"), original.find_first("A"));
+}
+
+#[test]
+fn cached_compile_recovers_after_artifactless_repair() {
+    for (file, source, selection) in [
+        ("A.yul", r#"object "A" { code { stop() } }"#, OutputSelection::ast_output_selection()),
+        (
+            "Free.sol",
+            "pragma solidity ^0.8.0; function f() pure {}",
+            OutputSelection::common_output_selection(["abi".into()]),
+        ),
+    ] {
+        for preprocess in [false, true] {
+            let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+            project.set_solc("0.8.30");
+            fs::write(project.paths().sources.join(file), source).unwrap();
+            let compile = |project| {
+                let compiler = ProjectCompiler::new(project).unwrap();
+                let compiler = if preprocess { compiler.with_preprocessor(Noop) } else { compiler };
+                let output = compiler.compile().unwrap();
+                output.assert_success();
+                output
+            };
+            let original = compile(project.project());
+            let (id, artifact) = original.artifact_ids().next().unwrap();
+            fs::write(id.path, "{}").unwrap();
+
+            // Neither source declares a Solidity contract, but both can produce artifacts.
+            let mut narrow = project.project().clone();
+            narrow.settings.solc.output_selection = selection.clone();
+            let repaired = compile(&narrow);
+            assert!(!repaired.output().build_infos.is_empty());
+            assert!(repaired.artifacts().next().is_none());
+            assert!(compile(&narrow).output().build_infos.is_empty());
+
+            let rebuilt = compile(project.project());
+            assert_eq!(rebuilt.compiled_artifacts().find_first(&id.name), Some(artifact), "{file}");
+            let cached = compile(project.project());
+            assert_eq!(cached.cached_artifacts().find_first(&id.name), Some(artifact), "{file}");
+        }
+    }
+}
+
+#[test]
+fn cached_compile_recovers_after_ast_only_repair_in_another_profile() {
+    let mut tmp = TempProject::<MultiCompiler>::dapptools().unwrap();
+    tmp.set_solc("0.8.30");
+    let source = tmp.add_basic_source("A", "^0.8.0").unwrap();
+    let mut default = tmp.project().clone();
+    default.cached = false;
+    let mut optimized = tmp.project().settings.clone();
+    optimized.solc.optimizer.enabled = Some(true);
+    optimized.solc.optimizer.runs = Some(10000);
+    tmp.project_mut().additional_settings.insert("optimized".into(), optimized);
+    tmp.project_mut().restrictions.entry(source).or_default().solc.optimizer_runs.min = Some(10000);
+    let original = tmp.compile().unwrap();
+    original.assert_success();
+    let (id, artifact) = original.artifact_ids().next().unwrap();
+    assert_eq!(id.profile, "optimized");
+
+    // Overwrite the optimized artifact without updating the cache, then repair only its AST.
+    let expected = default.compile().unwrap();
+    expected.assert_success();
+    assert!(expected.compiled_artifacts().has_artifact(&id.path));
+    let expected = expected.find_first("A").unwrap();
+    assert_ne!(artifact, expected);
+    assert!(expected.bytecode.is_some());
+    tmp.project_mut().additional_settings.get_mut("optimized").unwrap().solc.output_selection =
+        OutputSelection::ast_output_selection();
+    let repair = tmp.compile().unwrap();
+    repair.assert_success();
+    assert!(repair.artifacts().next().is_none());
+    assert!(!repair.output().build_infos.is_empty());
+    assert!(tmp.compile().unwrap().output().build_infos.is_empty());
+
+    // The default profile already requested bytecode before the repair.
+    tmp.project_mut().restrictions.clear();
+    let rebuilt = tmp.compile().unwrap();
+    rebuilt.assert_success();
+    assert_eq!(rebuilt.compiled_artifacts().find_first("A"), Some(expected));
+    let warm = tmp.compile().unwrap();
+    warm.assert_success();
+    assert_eq!(warm.cached_artifacts().find_first("A"), Some(expected));
+}
+
+#[test]
+fn cached_compile_recovers_after_ast_only_edit() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.set_solc("0.8.30");
+    project.add_basic_source("A", "^0.8.0").unwrap();
+    project.compile().unwrap().assert_success();
+
+    // Editing the source removes its old entry before the AST-only build.
+    project.add_source("A", "pragma solidity ^0.8.0; contract A { uint x; }").unwrap();
+    let mut ast = project.project().clone();
+    ast.settings.solc.output_selection = OutputSelection::ast_output_selection();
+    ast.compile().unwrap().assert_success();
+    assert!(ast.compile().unwrap().output().build_infos.is_empty());
+    let full = project.compile().unwrap();
+    assert!(full.compiled_artifacts().find_first("A").unwrap().bytecode.is_some());
+    assert!(project.compile().unwrap().is_unchanged());
 }
 
 #[test]
@@ -4522,7 +4715,7 @@ fn restricted_files_resolve_with_their_compiler() {
         resolve(&tmp),
         [
             "Lib 0.7.6+svm",
-            "Lib 0.8.30+commit.3a70399.solar.0.2.0",
+            "Lib 0.8.18+commit.3a70399.solar.0.2.0",
             "Old 0.7.6+svm",
             "Range 0.8.18+commit.3a70399.solar.0.2.0",
         ]
@@ -5775,133 +5968,83 @@ contract NotERC20 is INotERC20 {
 
     assert!(compiled.find_first("INotERC20").is_some());
     let contract = compiled.remove_first("INotERC20").unwrap();
-    assert_eq!(
-        contract.userdoc,
-        Some(UserDoc {
-            version: Some(1),
-            kind: Some("user".to_string()),
-            notice: Some("Do not use this.".to_string()),
-            methods: BTreeMap::from([(
-                "transfer(address,uint256)".to_string(),
-                UserDocNotice::Notice { notice: "Transfer tokens.".to_string() }
-            ),]),
-            events: BTreeMap::from([(
-                "Transfer(address,address,uint256)".to_string(),
-                UserDocNotice::Notice { notice: "Transfer some tokens.".to_string() }
-            ),]),
-            errors: BTreeMap::from([(
-                "InsufficientBalance(uint256,uint256)".to_string(),
-                vec![UserDocNotice::Notice {
-                    notice: "Insufficient balance for transfer.".to_string()
-                }]
-            ),]),
-        })
-    );
-    assert_eq!(
-        contract.devdoc,
-        Some(DevDoc {
-            version: Some(1),
-            kind: Some("dev".to_string()),
-            author: Some("Notadev".to_string()),
-            details: Some("This is not an ERC20 implementation.".to_string()),
-            custom_experimental: Some("This is an experimental contract.".to_string()),
-            methods: BTreeMap::from([(
-                "transfer(address,uint256)".to_string(),
-                MethodDoc {
-                    details: Some("Transfer `amount` tokens to account `to`.".to_string()),
-                    params: BTreeMap::from([
-                        ("to".to_string(), "Target account.".to_string()),
-                        ("amount".to_string(), "Transfer amount.".to_string())
-                    ]),
-                    returns: BTreeMap::from([(
-                        "_0".to_string(),
-                        "A boolean value indicating whether the operation succeeded.".to_string()
-                    ),])
-                }
-            ),]),
-            events: BTreeMap::from([(
-                "Transfer(address,address,uint256)".to_string(),
-                EventDoc {
-                    details: Some("Emitted when transfer.".to_string()),
-                    params: BTreeMap::from([
-                        ("from".to_string(), "Source account.".to_string()),
-                        ("to".to_string(), "Target account.".to_string()),
-                        ("value".to_string(), "Transfer amount.".to_string()),
-                    ]),
-                }
-            ),]),
-            errors: BTreeMap::from([(
-                "InsufficientBalance(uint256,uint256)".to_string(),
-                vec![ErrorDoc {
-                    details: Some("Needed `required` but only `available` available.".to_string()),
-                    params: BTreeMap::from([
-                        ("available".to_string(), "Balance available.".to_string()),
-                        ("required".to_string(), "Requested amount to transfer.".to_string())
-                    ]),
-                }]
-            ),]),
-            title: Some("Not an ERC20.".to_string())
-        })
-    );
+    let userdoc = UserDoc {
+        version: Some(1),
+        kind: Some("user".to_string()),
+        notice: Some("Do not use this.".to_string()),
+        methods: BTreeMap::from([(
+            "transfer(address,uint256)".to_string(),
+            UserDocNotice::Notice { notice: "Transfer tokens.".to_string() },
+        )]),
+        events: BTreeMap::from([(
+            "Transfer(address,address,uint256)".to_string(),
+            UserDocNotice::Notice { notice: "Transfer some tokens.".to_string() },
+        )]),
+        errors: BTreeMap::from([(
+            "InsufficientBalance(uint256,uint256)".to_string(),
+            vec![UserDocNotice::Notice {
+                notice: "Insufficient balance for transfer.".to_string(),
+            }],
+        )]),
+    };
+    let devdoc = DevDoc {
+        version: Some(1),
+        kind: Some("dev".to_string()),
+        author: Some("Notadev".to_string()),
+        details: Some("This is not an ERC20 implementation.".to_string()),
+        custom_experimental: Some("This is an experimental contract.".to_string()),
+        methods: BTreeMap::from([(
+            "transfer(address,uint256)".to_string(),
+            MethodDoc {
+                details: Some("Transfer `amount` tokens to account `to`.".to_string()),
+                params: BTreeMap::from([
+                    ("to".to_string(), "Target account.".to_string()),
+                    ("amount".to_string(), "Transfer amount.".to_string()),
+                ]),
+                returns: BTreeMap::from([(
+                    "_0".to_string(),
+                    "A boolean value indicating whether the operation succeeded.".to_string(),
+                )]),
+            },
+        )]),
+        events: BTreeMap::from([(
+            "Transfer(address,address,uint256)".to_string(),
+            EventDoc {
+                details: Some("Emitted when transfer.".to_string()),
+                params: BTreeMap::from([
+                    ("from".to_string(), "Source account.".to_string()),
+                    ("to".to_string(), "Target account.".to_string()),
+                    ("value".to_string(), "Transfer amount.".to_string()),
+                ]),
+            },
+        )]),
+        errors: BTreeMap::from([(
+            "InsufficientBalance(uint256,uint256)".to_string(),
+            vec![ErrorDoc {
+                details: Some("Needed `required` but only `available` available.".to_string()),
+                params: BTreeMap::from([
+                    ("available".to_string(), "Balance available.".to_string()),
+                    ("required".to_string(), "Requested amount to transfer.".to_string()),
+                ]),
+            }],
+        )]),
+        title: Some("Not an ERC20.".to_string()),
+    };
+    assert_eq!(contract.userdoc.as_ref(), Some(&userdoc));
+    assert_eq!(contract.devdoc.as_ref(), Some(&devdoc));
 
     assert!(compiled.find_first("NotERC20").is_some());
     let contract = compiled.remove_first("NotERC20").unwrap();
-    assert_eq!(
-        contract.userdoc,
-        Some(UserDoc {
-            version: Some(1),
-            kind: Some("user".to_string()),
-            notice: None,
-            methods: BTreeMap::from([(
-                "transfer(address,uint256)".to_string(),
-                UserDocNotice::Notice { notice: "Transfer tokens.".to_string() }
-            ),]),
-            events: BTreeMap::from([(
-                "Transfer(address,address,uint256)".to_string(),
-                UserDocNotice::Notice { notice: "Transfer some tokens.".to_string() }
-            ),]),
-            errors: BTreeMap::from([(
-                "InsufficientBalance(uint256,uint256)".to_string(),
-                vec![UserDocNotice::Notice {
-                    notice: "Insufficient balance for transfer.".to_string()
-                }]
-            ),]),
-        })
-    );
+    assert_eq!(contract.userdoc, Some(UserDoc { notice: None, ..userdoc }));
     assert_eq!(
         contract.devdoc,
         Some(DevDoc {
-            version: Some(1),
-            kind: Some("dev".to_string()),
             author: None,
             details: None,
             custom_experimental: None,
-            methods: BTreeMap::from([(
-                "transfer(address,uint256)".to_string(),
-                MethodDoc {
-                    details: Some("Transfer `amount` tokens to account `to`.".to_string()),
-                    params: BTreeMap::from([
-                        ("to".to_string(), "Target account.".to_string()),
-                        ("amount".to_string(), "Transfer amount.".to_string())
-                    ]),
-                    returns: BTreeMap::from([(
-                        "_0".to_string(),
-                        "A boolean value indicating whether the operation succeeded.".to_string()
-                    ),])
-                }
-            ),]),
             events: BTreeMap::new(),
-            errors: BTreeMap::from([(
-                "InsufficientBalance(uint256,uint256)".to_string(),
-                vec![ErrorDoc {
-                    details: Some("Needed `required` but only `available` available.".to_string()),
-                    params: BTreeMap::from([
-                        ("available".to_string(), "Balance available.".to_string()),
-                        ("required".to_string(), "Requested amount to transfer.".to_string())
-                    ]),
-                }]
-            ),]),
-            title: None
+            title: None,
+            ..devdoc
         })
     );
 }
@@ -6077,108 +6220,20 @@ fn can_handle_conflicting_files() {
 // <https://github.com/foundry-rs/foundry/issues/2843>
 #[test]
 fn can_handle_conflicting_files_recompile() {
-    let project = TempProject::<MultiCompiler>::dapptools().unwrap();
-
-    project
-        .add_source(
-            "A",
-            r"
-    pragma solidity ^0.8.10;
-
-    contract A {
-            function foo() public{}
-    }
-   ",
-        )
-        .unwrap();
-
-    project
-        .add_source(
-            "inner/A",
-            r"
-    pragma solidity ^0.8.10;
-
-    contract A {
-            function bar() public{}
-    }
-   ",
-        )
-        .unwrap();
-
-    let compiled = project.compile().unwrap();
-    compiled.assert_success();
-
-    let artifacts = compiled.artifacts().count();
-    assert_eq!(artifacts, 2);
-
-    // nothing to compile
-    let compiled = project.compile().unwrap();
-    assert!(compiled.is_unchanged());
-    let artifacts = compiled.artifacts().count();
-    assert_eq!(artifacts, 2);
-
-    let cache = CompilerCache::<SolcSettings>::read(project.cache_path()).unwrap();
-
-    let mut source_files = cache.files.keys().cloned().collect::<Vec<_>>();
-    source_files.sort_unstable();
-
-    assert_eq!(source_files, vec![PathBuf::from("src/A.sol"), PathBuf::from("src/inner/A.sol"),]);
-
-    let mut artifacts =
-        project.artifacts_snapshot().unwrap().artifacts.into_stripped_file_prefixes(project.root());
-    artifacts.strip_prefix_all(&project.paths().artifacts);
-
-    assert_eq!(artifacts.len(), 2);
-    let mut artifact_files = artifacts.artifact_files().map(|f| f.file.clone()).collect::<Vec<_>>();
-    artifact_files.sort_unstable();
-
-    let expected_files = vec![PathBuf::from("A.sol/A.json"), PathBuf::from("inner/A.sol/A.json")];
-    assert_eq!(artifact_files, expected_files);
-
-    // overwrite conflicting nested file, effectively changing it
-    project
-        .add_source(
-            "inner/A",
-            r"
-    pragma solidity ^0.8.10;
-    contract A {
-    function bar() public{}
-    function baz() public{}
-    }
-   ",
-        )
-        .unwrap();
-
-    let compiled = project.compile().unwrap();
-    compiled.assert_success();
-
-    let mut recompiled_artifacts =
-        project.artifacts_snapshot().unwrap().artifacts.into_stripped_file_prefixes(project.root());
-    recompiled_artifacts.strip_prefix_all(&project.paths().artifacts);
-
-    assert_eq!(recompiled_artifacts.len(), 2);
-    let mut artifact_files =
-        recompiled_artifacts.artifact_files().map(|f| f.file.clone()).collect::<Vec<_>>();
-    artifact_files.sort_unstable();
-    assert_eq!(artifact_files, expected_files);
-
-    // ensure that `a.sol/A.json` is unchanged
-    let outer = artifacts.find("src/A.sol".as_ref(), "A").unwrap();
-    let outer_recompiled = recompiled_artifacts.find("src/A.sol".as_ref(), "A").unwrap();
-    assert_eq!(outer, outer_recompiled);
-
-    let inner_recompiled = recompiled_artifacts.find("src/inner/A.sol".as_ref(), "A").unwrap();
-    assert!(inner_recompiled.get_abi().unwrap().functions.contains_key("baz"));
+    check_conflicting_files_recompile("A");
 }
 
-// <https://github.com/foundry-rs/foundry/issues/2843>
 #[test]
 fn can_handle_conflicting_files_case_sensitive_recompile() {
+    check_conflicting_files_recompile("a");
+}
+
+fn check_conflicting_files_recompile(name: &str) {
     let project = TempProject::<MultiCompiler>::dapptools().unwrap();
 
     project
         .add_source(
-            "a",
+            name,
             r"
     pragma solidity ^0.8.10;
 
@@ -6219,7 +6274,8 @@ fn can_handle_conflicting_files_case_sensitive_recompile() {
     let mut source_files = cache.files.keys().cloned().collect::<Vec<_>>();
     source_files.sort_unstable();
 
-    assert_eq!(source_files, vec![PathBuf::from("src/a.sol"), PathBuf::from("src/inner/A.sol"),]);
+    let outer_path = PathBuf::from(format!("src/{name}.sol"));
+    assert_eq!(source_files, vec![outer_path.clone(), PathBuf::from("src/inner/A.sol")]);
 
     let mut artifacts =
         project.artifacts_snapshot().unwrap().artifacts.into_stripped_file_prefixes(project.root());
@@ -6229,7 +6285,8 @@ fn can_handle_conflicting_files_case_sensitive_recompile() {
     let mut artifact_files = artifacts.artifact_files().map(|f| f.file.clone()).collect::<Vec<_>>();
     artifact_files.sort_unstable();
 
-    let expected_files = vec![PathBuf::from("a.sol/A.json"), PathBuf::from("inner/A.sol/A.json")];
+    let expected_files =
+        vec![PathBuf::from(format!("{name}.sol/A.json")), PathBuf::from("inner/A.sol/A.json")];
     assert_eq!(artifact_files, expected_files);
 
     // overwrite conflicting nested file, effectively changing it
@@ -6259,9 +6316,9 @@ fn can_handle_conflicting_files_case_sensitive_recompile() {
     artifact_files.sort_unstable();
     assert_eq!(artifact_files, expected_files);
 
-    // ensure that `a.sol/A.json` is unchanged
-    let outer = artifacts.find("src/a.sol".as_ref(), "A").unwrap();
-    let outer_recompiled = recompiled_artifacts.find("src/a.sol".as_ref(), "A").unwrap();
+    // Only the nested contract changed.
+    let outer = artifacts.find(&outer_path, "A").unwrap();
+    let outer_recompiled = recompiled_artifacts.find(&outer_path, "A").unwrap();
     assert_eq!(outer, outer_recompiled);
 
     let inner_recompiled = recompiled_artifacts.find("src/inner/A.sol".as_ref(), "A").unwrap();
@@ -7198,6 +7255,65 @@ contract Consumer is Dependency {}
     assert!(alias_content.get(start..start + length).unwrap().contains("contract Dependency"));
 }
 
+#[derive(Debug, Default)]
+struct CountingArtifacts {
+    checks: AtomicUsize,
+    fail: bool,
+}
+
+impl ArtifactOutput for CountingArtifacts {
+    type Artifact = CompactContractBytecode;
+    type CompilerContract = Contract;
+
+    fn contract_to_artifact(
+        &self,
+        _: &Path,
+        _: &str,
+        contract: Contract,
+        _: Option<&SourceFile>,
+    ) -> Self::Artifact {
+        contract.into()
+    }
+
+    fn standalone_source_file_to_artifact(
+        &self,
+        _: &Path,
+        _: &VersionedSourceFile,
+    ) -> Option<Self::Artifact> {
+        None
+    }
+
+    fn is_dirty(&self, _: &ArtifactFile<Self::Artifact>) -> Result<bool> {
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        if self.fail {
+            return Err(SolcError::msg("cannot check extra outputs"));
+        }
+        Ok(false)
+    }
+}
+
+#[test]
+fn checks_extra_outputs_once_per_cache_snapshot() {
+    let mut project = TempProject::<MultiCompiler, CountingArtifacts>::with_artifacts(
+        ProjectPathsConfig::builder(),
+        CountingArtifacts::default(),
+    )
+    .unwrap();
+    project.set_solc("0.8.30");
+    project.add_basic_source("A", "^0.8.0").unwrap();
+    project.add_basic_source("B", "^0.8.0").unwrap();
+    project.compile().unwrap().assert_success();
+
+    project.project_mut().no_compile = true;
+    assert!(project.compile().unwrap().is_unchanged());
+    assert_eq!(project.project().artifacts.checks.swap(0, Ordering::Relaxed), 2);
+
+    // A handler error on the next snapshot still invalidates both sources.
+    project.project_mut().artifacts.fail = true;
+    assert!(matches!(project.compile(), Err(SolcError::StaleSources(files)) if files.len() == 2));
+    assert_eq!(project.project().artifacts.checks.load(Ordering::Relaxed), 1);
+}
+
 // https://github.com/foundry-rs/foundry/issues/13057
 // Tests that extra output files (.bin) are correctly generated for each profile
 // when the same contract is compiled with multiple profiles using the SAME solc version.
@@ -7331,6 +7447,17 @@ contract Simple {
     // artifact for both profiles (matches by version only), causing the second write to
     // overwrite the first.
     assert_eq!(bin_files.len(), 2, "expected 2 .bin files (one per profile), got: {bin_files:?}");
+
+    // Overwriting only the optimized artifact must not invalidate the default profile.
+    let path = |profile: &str| {
+        &counter_artifacts.iter().find(|(id, _)| id.profile == profile).unwrap().0.path
+    };
+    fs::copy(path("default"), path("optimized")).unwrap();
+    project.project_mut().no_compile = true;
+    assert!(project.project().compile_file(&counter_path).unwrap().is_unchanged());
+    assert!(
+        matches!(project.compile(), Err(SolcError::StaleSources(files)) if files == [counter_path])
+    );
 }
 
 // https://github.com/foundry-rs/compilers/issues/112
@@ -7571,6 +7698,39 @@ contract Test is PBTSimple {
     }
 }
 
+#[track_caller]
+fn compile_before_and_after_flattening(
+    project: &TempProject,
+    target: &Path,
+) -> (ProjectCompileOutput, ProjectCompileOutput) {
+    let original = project.project().compile_file(target).unwrap();
+    original.assert_success();
+    let flattened = Flattener::new(project.project().clone(), target).unwrap().flatten();
+    let path = project.add_source("Flattened", flattened).unwrap();
+    let compiled = project.project().compile_file(path).unwrap();
+    compiled.assert_success();
+    (original, compiled)
+}
+
+#[track_caller]
+fn assert_flattened_abi(project: &TempProject, target: &Path) {
+    let (original, compiled) = compile_before_and_after_flattening(project, target);
+    assert_eq!(
+        original.find_first("Target").unwrap().abi,
+        compiled.find_first("Target").unwrap().abi
+    );
+}
+
+#[track_caller]
+fn assert_flattened_bytecode(project: &TempProject, target: &Path, case: &str) {
+    let (original, compiled) = compile_before_and_after_flattening(project, target);
+    assert_eq!(
+        original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap(),
+        compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap(),
+        "{case}"
+    );
+}
+
 #[test]
 fn can_flatten_aliased_errors_and_events() {
     let project = TempProject::<MultiCompiler>::dapptools().unwrap();
@@ -7598,14 +7758,7 @@ contract Target {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
-    let original_abi = original.find_first("Target").unwrap().abi.clone();
-    let result = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let flattened = project.add_source("Flattened", result).unwrap();
-    let compiled = project.project().compile_file(flattened).unwrap();
-    compiled.assert_success();
-    assert_eq!(original_abi, compiled.find_first("Target").unwrap().abi);
+    assert_flattened_abi(&project, &target);
 }
 
 #[test]
@@ -7799,14 +7952,7 @@ contract Target {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
-    let original_abi = original.find_first("Target").unwrap().abi.clone();
-    let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let path = project.add_source("Flattened", flattened).unwrap();
-    let compiled = project.project().compile_file(path).unwrap();
-    compiled.assert_success();
-    assert_eq!(original_abi, compiled.find_first("Target").unwrap().abi);
+    assert_flattened_abi(&project, &target);
 }
 
 #[test]
@@ -7839,13 +7985,8 @@ contract Target {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
+    let (original, compiled) = compile_before_and_after_flattening(&project, &target);
     let original_abi = original.find_first("Target").unwrap().abi.clone();
-    let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let path = project.add_source("Flattened", flattened).unwrap();
-    let compiled = project.project().compile_file(path).unwrap();
-    compiled.assert_success();
     let abi = compiled.find_first("Target").unwrap().abi.as_ref().unwrap();
     assert_eq!(
         original_abi
@@ -7886,14 +8027,7 @@ contract Target is Base {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
-    let original_abi = original.find_first("Target").unwrap().abi.clone();
-    let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let path = project.add_source("Flattened", flattened).unwrap();
-    let compiled = project.project().compile_file(path).unwrap();
-    compiled.assert_success();
-    assert_eq!(original_abi, compiled.find_first("Target").unwrap().abi);
+    assert_flattened_abi(&project, &target);
 }
 
 #[test]
@@ -7929,14 +8063,7 @@ contract Target is Base {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
-    let original_abi = original.find_first("Target").unwrap().abi.clone();
-    let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let path = project.add_source("Flattened", flattened).unwrap();
-    let compiled = project.project().compile_file(path).unwrap();
-    compiled.assert_success();
-    assert_eq!(original_abi, compiled.find_first("Target").unwrap().abi);
+    assert_flattened_abi(&project, &target);
 }
 
 #[test]
@@ -7973,19 +8100,7 @@ contract Target {{
                 ),
             )
             .unwrap();
-        let original = project.project().compile_file(&target).unwrap();
-        original.assert_success();
-        let original_code =
-            original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap();
-        let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-        let path = project.add_source("Flattened", flattened).unwrap();
-        let compiled = project.project().compile_file(path).unwrap();
-        compiled.assert_success();
-        assert_eq!(
-            original_code,
-            compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap(),
-            "{declaration}"
-        );
+        assert_flattened_bytecode(&project, &target, declaration);
     }
 }
 
@@ -8076,18 +8191,7 @@ contract Target {{
                 ),
             )
             .unwrap();
-        let original = project.project().compile_file(&target).unwrap();
-        original.assert_success();
-        let original_code =
-            original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap();
-        let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-        let path = project.add_source("Flattened", flattened).unwrap();
-        let compiled = project.project().compile_file(path).unwrap();
-        compiled.assert_success();
-        assert_eq!(
-            original_code,
-            compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap()
-        );
+        assert_flattened_bytecode(&project, &target, parameters);
     }
 }
 
@@ -8114,18 +8218,7 @@ contract Target {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
-    let original_code =
-        original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap();
-    let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let path = project.add_source("Flattened", flattened).unwrap();
-    let compiled = project.project().compile_file(path).unwrap();
-    compiled.assert_success();
-    assert_eq!(
-        original_code,
-        compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap()
-    );
+    assert_flattened_bytecode(&project, &target, "contract type name");
 }
 
 #[test]
@@ -8171,18 +8264,7 @@ contract Target {{
                 ),
             )
             .unwrap();
-        let original = project.project().compile_file(&target).unwrap();
-        original.assert_success();
-        let original_code =
-            original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap();
-        let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-        let path = project.add_source("Flattened", flattened).unwrap();
-        let compiled = project.project().compile_file(path).unwrap();
-        compiled.assert_success();
-        assert_eq!(
-            original_code,
-            compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap()
-        );
+        assert_flattened_bytecode(&project, &target, assembly);
     }
 }
 
@@ -8218,19 +8300,7 @@ contract Target {{
                 ),
             )
             .unwrap();
-        let original = project.project().compile_file(&target).unwrap();
-        original.assert_success();
-        let original_code =
-            original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap();
-        let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-        let path = project.add_source("Flattened", flattened).unwrap();
-        let compiled = project.project().compile_file(path).unwrap();
-        compiled.assert_success();
-        assert_eq!(
-            original_code,
-            compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap(),
-            "{name}"
-        );
+        assert_flattened_bytecode(&project, &target, name);
     }
 }
 
@@ -8451,8 +8521,11 @@ fn preprocessor_context_growth_invalidates_out_of_scope_consumers() {
     );
     assert!(compile().is_unchanged());
 
-    project.project_mut().cached = false;
-    let clean = ProjectCompiler::new(project.project())
+    // Keep the reference build from overwriting the incremental build's artifacts.
+    let mut reference = project.project().clone();
+    reference.cached = false;
+    reference.no_artifacts = true;
+    let clean = ProjectCompiler::new(&reference)
         .unwrap()
         .with_preprocessor(ContextSensitivePreprocessor)
         .compile()
@@ -8463,7 +8536,6 @@ fn preprocessor_context_growth_invalidates_out_of_scope_consumers() {
         clean.find_first("Consumer").unwrap().get_deployed_bytecode_bytes().unwrap()
     );
 
-    project.project_mut().cached = true;
     fs::remove_file(project.paths().sources.join("Added.sol")).unwrap();
     let removed = ProjectCompiler::new(project.project())
         .unwrap()
@@ -8623,8 +8695,9 @@ fn can_compile_split_output_selection_with_unlisted_import() {
 }
 
 // solc reports error 2449 ("Definition of base has to precede definition of derived contract")
-// for an import cycle when the output selection covers the derived contract's file but not the
-// base contract's file. The split must not turn a clean whole input into a failed compile.
+// for an import cycle that it enters at another file than for the whole input, which depends on
+// the files the output selection requests. The split must not turn a clean whole input into a
+// failed compile.
 #[test]
 fn can_compile_split_output_selection_with_import_cycle() {
     // Padding makes these two the heaviest files, so the partition puts them in different parts.
@@ -8645,7 +8718,7 @@ fn can_compile_split_output_selection_with_import_cycle() {
     ]);
     for i in 0..2 * OutputSelection::MIN_FILES_PER_PART {
         let source = format!(
-            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{A}} from \"./A.sol\";\ncontract C{i} {{ A public a; }}\n"
+            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{B}} from \"./B.sol\";\ncontract C{i} {{ B public b; }}\n"
         );
         sources.insert(PathBuf::from(format!("C{i}.sol")), Source::new(source));
     }
@@ -8654,7 +8727,8 @@ fn can_compile_split_output_selection_with_import_cycle() {
         ..Default::default()
     };
     let settings = SolcSettings { settings, ..Default::default() };
-    let solc = SolcCompiler::Specific(Solc::find_or_install(&Version::new(0, 8, 28)).unwrap());
+    let compiler = Solc::find_or_install(&Version::new(0, 8, 28)).unwrap();
+    let solc = SolcCompiler::Specific(compiler.clone());
     let input = SolcVersionedInput::build(
         sources,
         settings,
@@ -8665,6 +8739,26 @@ fn can_compile_split_output_selection_with_import_cycle() {
     let whole = solc.compile(&input).unwrap();
     assert!(whole.errors.is_empty(), "{:?}", whole.errors);
     assert_eq!(whole.contracts.len(), 2 * OutputSelection::MIN_FILES_PER_PART + 2);
+    // A part can enter the cycle out of order on its own, which requesting every file of the
+    // whole input for a contract that cannot exist repairs, so the whole input is not compiled
+    // again.
+    let mut out_of_order = 0;
+    for mut part in input.input.split(2).unwrap() {
+        let output = compiler.compile(&part).unwrap();
+        if output.errors.iter().any(|error| error.error_code == Some(2449)) {
+            out_of_order += 1;
+            for file in input.input.settings.output_selection.0.keys() {
+                part.settings
+                    .output_selection
+                    .0
+                    .entry(file.clone())
+                    .or_insert_with(|| [("-".to_string(), vec![])].into());
+            }
+            let output = compiler.compile(&part).unwrap();
+            assert!(output.errors.is_empty(), "{:?}", output.errors);
+        }
+    }
+    assert_eq!(out_of_order, 1);
     let parts = solc.compile_with_jobs(&input, 2).unwrap();
     assert_eq!(parts.errors, whole.errors);
     assert_eq!(parts.sources, whole.sources);

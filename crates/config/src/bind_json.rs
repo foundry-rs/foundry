@@ -13,12 +13,15 @@ pub struct BindJsonConfig {
     pub out: PathBuf,
     /// Glob patterns of the source files whose structs get bindings.
     ///
-    /// When set, only matching files are included. When empty, all project source files are
-    /// included except those in library directories.
+    /// Each pattern is matched against the file's absolute path and its path relative to the
+    /// project root, such as `src/**/*.sol`, and also matches any file whose name contains the
+    /// pattern. When set, only matching files are included. When empty, all project source files
+    /// are included except those in library directories.
     pub include: Vec<GlobMatcher>,
     /// Glob patterns of source files whose structs get no bindings.
     ///
-    /// Applied after `include`.
+    /// Matched like `include`, so `src/legacy/**` excludes everything under `src/legacy`. Applied
+    /// after `include`.
     pub exclude: Vec<GlobMatcher>,
 }
 

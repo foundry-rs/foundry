@@ -52,11 +52,12 @@ impl GlobMatcher {
         false
     }
 
-    /// Matches file only if the filter does not apply.
+    /// Tests whether the given path matches this pattern, either as is or relative to `root`.
     ///
-    /// This returns the inverse of `self.is_match(file)`.
-    fn is_match_exclude(&self, path: &Path) -> bool {
-        !self.is_match(path)
+    /// Source paths are usually absolute, while globs are often written relative to the project
+    /// root.
+    pub fn is_match_with_root(&self, path: &Path, root: &Path) -> bool {
+        self.is_match(path) || path.strip_prefix(root).is_ok_and(|path| self.is_match(path))
     }
 
     /// Returns the `globset::Glob`.
@@ -123,14 +124,7 @@ pub struct SkipBuildFilters {
 impl FileFilter for SkipBuildFilters {
     /// Only returns a match if _no_  exclusion filter matches
     fn is_match(&self, file: &Path) -> bool {
-        self.matchers.iter().all(|matcher| {
-            if matcher.is_match_exclude(file) {
-                file.strip_prefix(&self.project_root)
-                    .map_or(true, |stripped| matcher.is_match_exclude(stripped))
-            } else {
-                false
-            }
-        })
+        !self.matchers.iter().any(|matcher| matcher.is_match_with_root(file, &self.project_root))
     }
 }
 
@@ -291,20 +285,20 @@ mod tests {
         let custom = |s| GlobMatcher::from_str(s).unwrap();
 
         let file = Path::new("A.t.sol");
-        assert!(!tests.is_match_exclude(file));
-        assert!(scripts.is_match_exclude(file));
-        assert!(!custom("A.t").is_match_exclude(file));
+        assert!(tests.is_match(file));
+        assert!(!scripts.is_match(file));
+        assert!(custom("A.t").is_match(file));
 
         let file = Path::new("A.s.sol");
-        assert!(tests.is_match_exclude(file));
-        assert!(!scripts.is_match_exclude(file));
-        assert!(!custom("A.s").is_match_exclude(file));
+        assert!(!tests.is_match(file));
+        assert!(scripts.is_match(file));
+        assert!(custom("A.s").is_match(file));
 
         let file = Path::new("/home/test/Foo.sol");
-        assert!(!custom("*/test/**").is_match_exclude(file));
+        assert!(custom("*/test/**").is_match(file));
 
         let file = Path::new("/home/script/Contract.sol");
-        assert!(!custom("*/script/**").is_match_exclude(file));
+        assert!(custom("*/script/**").is_match(file));
     }
 
     #[test]
@@ -319,6 +313,18 @@ mod tests {
     }
 
     #[test]
+    fn can_match_globs_relative_to_root() {
+        let root = Path::new("/home/user/project");
+        let matcher: GlobMatcher = "src/**/*.sol".parse().unwrap();
+
+        assert!(!matcher.is_match(Path::new("/home/user/project/src/A.sol")));
+        assert!(matcher.is_match_with_root(Path::new("/home/user/project/src/A.sol"), root));
+        assert!(matcher.is_match_with_root(Path::new("src/A.sol"), root));
+        assert!(!matcher.is_match_with_root(Path::new("/home/user/project/test/A.sol"), root));
+        assert!(!matcher.is_match_with_root(Path::new("/home/user/other/src/A.sol"), root));
+    }
+
+    #[test]
     fn can_match_absolute_glob_paths() {
         let matcher: GlobMatcher = "/home/user/projects/project/test/*".parse().unwrap();
 
@@ -326,11 +332,9 @@ mod tests {
         assert!(matcher.is_match(Path::new("/home/user/projects/project/test/Contract.t.sol")));
 
         // Absolute path that should not match the pattern
-        assert!(
-            matcher.is_match_exclude(Path::new("/home/user/other/project/test/Contract.t.sol"))
-        );
+        assert!(!matcher.is_match(Path::new("/home/user/other/project/test/Contract.t.sol")));
 
         // Relative path that should not match an absolute pattern
-        assert!(matcher.is_match_exclude(Path::new("projects/project/test/Contract.t.sol")));
+        assert!(!matcher.is_match(Path::new("projects/project/test/Contract.t.sol")));
     }
 }

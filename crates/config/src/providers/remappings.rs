@@ -43,15 +43,14 @@ struct RemappingsOutput {
 pub struct Remappings {
     /// Remappings.
     remappings: Vec<Remapping>,
-    /// Source, test and script configured project dirs.
-    /// Remappings of these dirs from libs are ignored.
-    project_paths: Vec<Remapping>,
+    /// Names of source, test and script directories reserved by the project.
+    project_paths: Vec<String>,
 }
 
 impl Remappings {
     /// Create a new `Remappings` wrapper with an empty vector.
     pub const fn new() -> Self {
-        Self { remappings: Vec::new(), project_paths: Vec::new() }
+        Self::new_with_remappings(Vec::new())
     }
 
     /// Create a new `Remappings` wrapper with a vector of remappings.
@@ -61,21 +60,13 @@ impl Remappings {
 
     /// Extract project paths that cannot be remapped by dependencies.
     pub fn with_figment(mut self, figment: &Figment) -> Self {
-        let mut add_project_remapping = |path: &str| {
-            if let Ok(path) = figment.find_value(path)
+        for key in ["src", "test", "script"] {
+            if let Ok(path) = figment.find_value(key)
                 && let Some(path) = path.into_string()
             {
-                let remapping = Remapping {
-                    context: None,
-                    name: project_path_remapping_name(Path::new(&path)),
-                    path: format!("{path}/"),
-                };
-                self.project_paths.push(remapping);
+                self.project_paths.push(project_path_remapping_name(Path::new(&path)));
             }
-        };
-        add_project_remapping("src");
-        add_project_remapping("test");
-        add_project_remapping("script");
+        }
         self
     }
 
@@ -129,10 +120,7 @@ impl Remappings {
         // Ignore global remappings of root project src, test or script dir.
         // See <https://github.com/foundry-rs/foundry/issues/3440>.
         if remapping.context.is_none()
-            && self
-                .project_paths
-                .iter()
-                .any(|project_path| remapping.name.eq_ignore_ascii_case(&project_path.name))
+            && self.project_paths.iter().any(|name| remapping.name.eq_ignore_ascii_case(name))
         {
             return false;
         };
@@ -165,27 +153,22 @@ impl Remappings {
     /// Narrow CLI aliases are overlaid into generated contexts; explicit contexts are unchanged.
     pub fn extend_with_config_remappings(
         &mut self,
-        config_remappings: Vec<Remapping>,
+        mut config_remappings: Vec<Remapping>,
         generated_contextual_remappings: &[Remapping],
     ) {
-        let authoritative = self.remappings.clone();
-        let mut suppressed = HashSet::new();
         let mut overlays = Vec::new();
-        for (index, remapping) in config_remappings.iter().enumerate().filter(|(_, remapping)| {
-            remapping.context.is_some() && generated_contextual_remappings.contains(remapping)
-        }) {
-            if let Some(contextual) = contextual_overlays(&authoritative, remapping) {
-                overlays.extend(contextual);
-            } else {
-                suppressed.insert(index);
+        config_remappings.retain(|remapping| {
+            if remapping.context.is_none() || !generated_contextual_remappings.contains(remapping) {
+                return true;
             }
-        }
+            let Some(contextual) = contextual_overlays(&self.remappings, remapping) else {
+                return false;
+            };
+            overlays.extend(contextual);
+            true
+        });
         self.extend(overlays);
-        for (index, remapping) in config_remappings.into_iter().enumerate() {
-            if !suppressed.contains(&index) {
-                self.push(remapping);
-            }
-        }
+        self.extend(config_remappings);
     }
 }
 
@@ -246,21 +229,17 @@ impl RemappingsProvider<'_> {
         /// Prioritizes remappings by shortest path, then a `src` target, then lexical path.
         ///   - ("a", "1/2") over ("a", "1/2/3")
         ///   - ("a", "1/src") over ("a", "1/lib")
-        ///
-        /// grouped by remapping context
         fn insert_closest(
-            mappings: &mut BTreeMap<Option<String>, BTreeMap<String, PathBuf>>,
-            context: Option<String>,
-            key: String,
-            path: PathBuf,
+            mappings: &mut BTreeMap<(Option<String>, String), String>,
+            Remapping { context, name, path }: Remapping,
         ) {
-            let context_mappings = mappings.entry(context).or_default();
-            match context_mappings.entry(key) {
+            fn priority(path: &str) -> (usize, bool, &Path) {
+                let path = Path::new(path);
+                (path.components().count(), !path.ends_with("src"), path)
+            }
+            match mappings.entry((context, name)) {
                 Entry::Occupied(mut entry) => {
-                    let existing = entry.get();
-                    if (path.components().count(), !path.ends_with("src"), &path)
-                        < (existing.components().count(), !existing.ends_with("src"), existing)
-                    {
+                    if priority(&path) < priority(entry.get()) {
                         entry.insert(path);
                     }
                 }
@@ -270,28 +249,13 @@ impl RemappingsProvider<'_> {
             }
         }
 
-        // Let's first just extend the remappings with the ones that were passed in,
-        // without any filtering.
-        let mut user_remappings = Vec::new();
-
-        // check env vars
-        if let Some(env_remappings) = remappings_from_env_var("DAPP_REMAPPINGS")
+        let into_remapping = |((context, name), path)| Remapping { context, name, path };
+        let mut user_remappings = remappings_from_env_var("DAPP_REMAPPINGS")
             .or_else(|| remappings_from_env_var("FOUNDRY_REMAPPINGS"))
-        {
-            user_remappings
-                .extend(env_remappings.map_err::<Error, _>(|err| err.to_string().into())?);
-        }
-
-        // check remappings.txt file
-        let remappings_file = self.root.join("remappings.txt");
-        if remappings_file.is_file() {
-            let content = fs::read_to_string(remappings_file).map_err(|err| err.to_string())?;
-            let remappings_from_file: Result<Vec<_>, _> =
-                remappings_from_newline(&content).collect();
-            user_remappings
-                .extend(remappings_from_file.map_err::<Error, _>(|err| err.to_string().into())?);
-        }
-
+            .transpose()
+            .map_err(|err| err.to_string())?
+            .unwrap_or_default();
+        user_remappings.extend(read_file_remappings(self.root)?);
         user_remappings.extend(remappings);
         let mut authoritative_user_remappings = user_remappings.clone();
         for remapping in &mut authoritative_user_remappings {
@@ -316,20 +280,15 @@ impl RemappingsProvider<'_> {
                 .filter(|(_, _, kind)| *kind == NestedRemappingKind::PackageEntry)
                 .map(|(lib, remapping, _)| (lib.clone(), remapping.clone()))
                 .collect::<Vec<_>>();
-            let RemappingDiscovery { global, contextual } = auto_detected_remappings;
-            let mut global = global
-                .into_iter()
-                .map(|remapping| configured_auto_remapping(remapping, &configured_package_entries))
-                .collect::<Vec<_>>();
-            let mut contextual = contextual
-                .into_iter()
-                .map(|remapping| configured_auto_remapping(remapping, &configured_package_entries))
-                .collect::<Vec<_>>();
-            let safe_alias = |remapping: &Remapping| {
-                !["lib/", "src/", "contracts/"].contains(&remapping.name.as_str())
+            let configure = |mappings: Vec<Remapping>| {
+                mappings
+                    .into_iter()
+                    .map(|r| configured_auto_remapping(r, &configured_package_entries))
+                    .filter(|r| !["lib/", "src/", "contracts/"].contains(&r.name.as_str()))
+                    .collect::<Vec<_>>()
             };
-            global.retain(&safe_alias);
-            contextual.retain(safe_alias);
+            let global = configure(auto_detected_remappings.global);
+            let contextual = configure(auto_detected_remappings.contextual);
             // Dependencies commonly omit nested checkouts and use a hoisted installation. A
             // missing declared target must not shadow that discovered package within its owner.
             nested_foundry_remappings.retain(|(_, remapping, kind)| {
@@ -385,26 +344,10 @@ impl RemappingsProvider<'_> {
                 .chain(&global)
                 .filter(|remapping| remapping.context.is_none())
             {
-                insert_closest(
-                    &mut previous_globals,
-                    None,
-                    remapping.name.clone(),
-                    remapping.path.clone().into(),
-                );
+                insert_closest(&mut previous_globals, remapping.clone());
             }
             let mut previous_remappings = all_remappings.clone();
-            previous_remappings.extend(
-                previous_globals
-                    .into_values()
-                    .flat_map(|remappings| {
-                        remappings.into_iter().map(|(name, path)| Remapping {
-                            context: None,
-                            name,
-                            path: path.to_string_lossy().into(),
-                        })
-                    })
-                    .collect(),
-            );
+            previous_remappings.extend(previous_globals.into_iter().map(into_remapping).collect());
             let previous_globals = previous_remappings
                 .into_inner()
                 .into_iter()
@@ -480,12 +423,7 @@ impl RemappingsProvider<'_> {
                         contextual_remappings.push(refinement);
                     }
                 }
-                insert_closest(
-                    &mut lib_remappings,
-                    r.context.clone(),
-                    r.name.clone(),
-                    PathBuf::from(&r.path),
-                );
+                insert_closest(&mut lib_remappings, r.clone());
             }
             // The compiler names an owner's files imported from its own root after that root,
             // outside the owner's context, so it would not apply the owner's scoped aliases to
@@ -496,13 +434,11 @@ impl RemappingsProvider<'_> {
                 .chain(&contextual)
                 .chain(&contextual_remappings)
                 .cloned()
-                .chain(lib_remappings.iter().flat_map(|(context, mappings)| {
-                    mappings.iter().map(|(name, path)| Remapping {
-                        context: context.clone(),
-                        name: name.clone(),
-                        path: path.to_string_lossy().into(),
-                    })
-                }))
+                .chain(
+                    lib_remappings
+                        .iter()
+                        .map(|(key, path)| into_remapping((key.clone(), path.clone()))),
+                )
                 .collect::<Vec<_>>();
             let mut root_importing_libraries = None;
             for remapping in contextual
@@ -532,7 +468,7 @@ impl RemappingsProvider<'_> {
             }
             sort_by_context_specificity(&mut contextual_remappings);
             for r in global {
-                insert_closest(&mut lib_remappings, r.context, r.name, r.path.into());
+                insert_closest(&mut lib_remappings, r);
             }
 
             let explicit_remappings = all_remappings
@@ -554,18 +490,7 @@ impl RemappingsProvider<'_> {
                     generated_remappings.push(contextual);
                 }
             }
-            all_remappings.extend(
-                lib_remappings
-                    .into_iter()
-                    .flat_map(|(context, remappings)| {
-                        remappings.into_iter().map(move |(name, path)| Remapping {
-                            context: context.clone(),
-                            name,
-                            path: path.to_string_lossy().into(),
-                        })
-                    })
-                    .collect(),
-            );
+            all_remappings.extend(lib_remappings.into_iter().map(into_remapping).collect());
 
             warnings.extend(scoped_remapping_warnings(
                 scoped_remappings,
@@ -752,16 +677,17 @@ fn load_nested_config(root: &Path) -> Result<Option<CachedNestedConfig>, Error> 
     let src = config.src.clone();
     let libs = config.libs.clone();
     let remappings = config.sanitized().remappings.into_iter().map(Remapping::from).collect();
-    let remappings_file = root.join("remappings.txt");
-    let file_remappings = if remappings_file.is_file() {
-        let content = fs::read_to_string(remappings_file).map_err(|err| err.to_string())?;
-        remappings_from_newline(&content)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err::<Error, _>(|err| err.to_string().into())?
-    } else {
-        Vec::new()
-    };
+    let file_remappings = read_file_remappings(root)?;
     Ok(Some(CachedNestedConfig { src, libs, remappings, file_remappings }))
+}
+
+fn read_file_remappings(root: &Path) -> Result<Vec<Remapping>, Error> {
+    let path = root.join("remappings.txt");
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(path).map_err(|err| err.to_string())?;
+    remappings_from_newline(&content).map(|r| r.map_err(|err| err.to_string().into())).collect()
 }
 
 fn remapping_name_is_prefix(prefix: &str, name: &str) -> bool {
@@ -1195,35 +1121,26 @@ impl Provider for RemappingsProvider<'_> {
     fn data(&self) -> Result<Map<Profile, Dict>, Error> {
         let output = match &self.remappings {
             Ok(remappings) => self.get_remappings(remappings.clone()),
-            Err(err) => {
-                if let figment::error::Kind::MissingField(_) = err.kind {
-                    self.get_remappings(vec![])
-                } else {
-                    return Err(err.clone());
-                }
-            }
+            Err(err) if err.missing() => self.get_remappings(vec![]),
+            Err(err) => return Err(err.clone()),
         }?;
 
-        // turn the absolute remapping into a relative one by stripping the `root`
-        let remappings = output
-            .remappings
-            .into_iter()
-            .map(|r| relative_remapping_preserving_context_boundary(r, self.root).to_string())
-            .collect::<Vec<_>>();
-        let generated_remappings = output
-            .generated_contextual_remappings
-            .into_iter()
-            .map(|r| relative_remapping_preserving_context_boundary(r, self.root).to_string())
-            .collect::<Vec<_>>();
+        let relative = |mappings: Vec<Remapping>| {
+            mappings
+                .into_iter()
+                .map(|r| relative_remapping_preserving_context_boundary(r, self.root).to_string())
+                .collect::<Vec<_>>()
+                .into()
+        };
 
         Ok(Map::from([(
             Config::selected_profile(),
             Dict::from([
-                ("remappings".to_string(), figment::value::Value::from(remappings)),
+                ("remappings".to_string(), relative(output.remappings)),
                 ("__warnings".to_string(), figment::value::Value::serialize(output.warnings)?),
                 (
                     GENERATED_REMAPPINGS_KEY.to_string(),
-                    figment::value::Value::from(generated_remappings),
+                    relative(output.generated_contextual_remappings),
                 ),
             ]),
         )]))
@@ -1242,6 +1159,18 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
+    fn provider(root: &Path) -> RemappingsProvider<'_> {
+        RemappingsProvider {
+            auto_detect_remappings: true,
+            lib_paths: Cow::Owned(vec!["lib".into()]),
+            root,
+            remappings: Ok(Vec::new()),
+            project_paths: Vec::new(),
+            include_paths: Vec::new(),
+            warnings: Ok(Vec::new()),
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn nested_remappings_ignore_symlinks_back_to_the_project_root() {
@@ -1250,18 +1179,8 @@ mod tests {
         fs::create_dir(root.join("lib")).unwrap();
         fs::write(root.join(Config::FILE_NAME), "").unwrap();
         symlink(root, root.join("lib/self")).unwrap();
-        let libs = vec![PathBuf::from("lib")];
-        let provider = RemappingsProvider {
-            auto_detect_remappings: true,
-            lib_paths: Cow::Borrowed(&libs),
-            root,
-            remappings: Ok(vec![]),
-            project_paths: Vec::new(),
-            include_paths: Vec::new(),
-            warnings: Ok(Vec::new()),
-        };
 
-        assert!(provider.find_nested_foundry_remappings().unwrap().is_empty());
+        assert!(provider(root).find_nested_foundry_remappings().unwrap().is_empty());
     }
 
     #[cfg(unix)]
@@ -1281,19 +1200,9 @@ mod tests {
         .unwrap();
         symlink(&dependency, root.join("lib/dependency-alias")).unwrap();
         symlink(&root, dependency.join("lib/back")).unwrap();
-        let libs = vec![PathBuf::from("lib")];
-        let provider = RemappingsProvider {
-            auto_detect_remappings: true,
-            lib_paths: Cow::Borrowed(&libs),
-            root: &root,
-            remappings: Ok(vec![]),
-            project_paths: Vec::new(),
-            include_paths: Vec::new(),
-            warnings: Ok(Vec::new()),
-        };
 
         assert_eq!(
-            provider.find_nested_foundry_remappings().unwrap(),
+            provider(&root).find_nested_foundry_remappings().unwrap(),
             vec![(
                 root.join("lib/dependency-alias"),
                 Remapping {
@@ -1321,18 +1230,8 @@ mod tests {
         fs::write(nested.join(Config::FILE_NAME), "[profile.default]\nsrc = \"custom-source\"\n")
             .unwrap();
         symlink(&dependency, root.join("lib/a-dependency-alias")).unwrap();
-        let libs = vec![PathBuf::from("lib")];
-        let provider = RemappingsProvider {
-            auto_detect_remappings: true,
-            lib_paths: Cow::Borrowed(&libs),
-            root: &root,
-            remappings: Ok(vec![]),
-            project_paths: Vec::new(),
-            include_paths: Vec::new(),
-            warnings: Ok(Vec::new()),
-        };
 
-        assert!(provider.find_nested_foundry_remappings().unwrap().contains(&(
+        assert!(provider(&root).find_nested_foundry_remappings().unwrap().contains(&(
             nested.clone(),
             Remapping {
                 context: None,
@@ -1454,18 +1353,7 @@ mod tests {
             fs::write(dependency.join(Config::FILE_NAME), "[profile.default]\n").unwrap();
             fs::write(dependency.join("remappings.txt"), "pkg/=src/\n").unwrap();
         }
-        let libs = vec![PathBuf::from("lib")];
-        let provider = RemappingsProvider {
-            auto_detect_remappings: true,
-            lib_paths: Cow::Borrowed(&libs),
-            root: root.path(),
-            remappings: Ok(Vec::new()),
-            project_paths: Vec::new(),
-            include_paths: Vec::new(),
-            warnings: Ok(Vec::new()),
-        };
-
-        let dependencies = provider
+        let dependencies = provider(root.path())
             .find_nested_foundry_remappings()
             .unwrap()
             .into_iter()
@@ -2350,17 +2238,10 @@ mod tests {
                 .unwrap();
                 symlink(&package, project.join("lib").join(name)).unwrap();
             }
-            let provider = RemappingsProvider {
-                auto_detect_remappings: true,
-                lib_paths: Cow::Owned(vec!["lib".into()]),
-                root: &linked_root,
-                remappings: Ok(Vec::new()),
-                project_paths: Vec::new(),
-                include_paths: Vec::new(),
-                warnings: Ok(Vec::new()),
-            };
             assert_eq!(
-                Figment::from(provider).extract_inner::<Vec<String>>("remappings").unwrap(),
+                Figment::from(provider(&linked_root))
+                    .extract_inner::<Vec<String>>("remappings")
+                    .unwrap(),
                 [
                     "lib/a/:@priv/=lib/a/src/",
                     "lib/b/:@priv/=lib/b/src/",
