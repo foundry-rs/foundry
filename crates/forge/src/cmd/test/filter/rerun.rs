@@ -49,6 +49,18 @@ impl RerunPlan {
             && self.script_pattern.as_ref().is_none_or(|p| p.is_match(signature))
     }
 
+    pub(super) fn matches_test(&self, failure: &RerunFailure, name: &str, signature: &str) -> bool {
+        if failure.test == signature {
+            return true;
+        }
+        // Only the ABI can distinguish overloads in older script records.
+        // Ordinary failures still override --match-test.
+        failure.test == name
+            && self.script_pattern.as_ref().is_none_or(|pattern| {
+                !self.scripts.contains_key(&failure.contract) || pattern.is_match(signature)
+            })
+    }
+
     fn failures(&self) -> &[RerunFailure] {
         if self.scripts.is_empty() {
             return &self.ordinary;
@@ -73,9 +85,16 @@ impl RerunPlan {
     ) -> impl Iterator<Item = &RerunFailure> {
         let failures = self.failures();
         let by_contract = self.by_contract.get_or_init(|| {
-            (0..failures.len()).into_group_map_by(|&i| {
-                original_name(get_contract_name(&failures[i].contract)).to_owned()
-            })
+            let mut index = HashMap::<_, Vec<_>>::new();
+            // Allocate one name per adjacent suite, keeping all its failure indices.
+            let mut start = 0;
+            for group in failures.chunk_by(|a, b| a.contract == b.contract) {
+                let name = original_name(get_contract_name(&group[0].contract));
+                let end = start + group.len();
+                index.entry(name.to_owned()).or_default().extend(start..end);
+                start = end;
+            }
+            index
         });
         let name = original_name(get_contract_name(contract_id));
         by_contract.get(name).into_iter().flatten().map(move |&i| &failures[i])
@@ -167,10 +186,11 @@ impl ProjectPathsAwareFilter {
         pattern: Option<&regex::Regex>,
     ) {
         let mut plan = RerunPlan { script_pattern: pattern.cloned(), ..Default::default() };
+        let mut scripts = BTreeMap::<_, ScriptTarget>::new();
         // Forge writes failures in suite order. The map also merges nonadjacent records.
         for group in record.failures.chunk_by_mut(|a, b| a.contract == b.contract) {
             let mut failures = group.iter_mut().map(std::mem::take);
-            let mut failure = failures.next().unwrap();
+            let failure = failures.next().unwrap();
             let Some((source, suite)) = failure.contract.rsplit_once(':') else { continue };
             let source = Path::new(source);
             let saved = record.scripts.get(&failure.contract);
@@ -192,14 +212,16 @@ impl ProjectPathsAwareFilter {
                 .chain(failures.map(|f| f.test))
                 .filter(|test| !test.contains('(') || plan.matches_signature(self.args(), test));
             let Some(test) = tests.next() else { continue };
-            failure.test = test;
-            let others = tests.collect_vec();
-            let source = source_name(source, &self.paths.root);
-            let target = plan.scripts.entry(format!("{}:{suite}", source.display())).or_default();
-            target.tests.insert(failure.test);
-            target.tests.extend(others);
+            let contract = if source.is_relative() {
+                failure.contract
+            } else {
+                format!("{}:{suite}", source_name(source, &self.paths.root).display())
+            };
+            let target = scripts.entry(contract).or_default();
+            target.tests.insert(test);
+            target.tests.extend(tests);
         }
-        self.rerun_failures = Some(plan);
+        self.rerun_failures = Some(RerunPlan { scripts, ..plan });
     }
 
     pub(in crate::cmd) fn has_script_targets(&self) -> bool {

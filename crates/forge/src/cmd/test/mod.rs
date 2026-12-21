@@ -56,7 +56,7 @@ use foundry_compilers::{
         Language,
         multi::{MultiCompiler, MultiCompilerLanguage, MultiCompilerParser},
     },
-    utils::source_files_iter,
+    utils::{source_files_iter, source_name},
 };
 use foundry_config::{
     Config, InlineConfig, InvariantDepthMode, InvariantWorkers, figment,
@@ -1605,7 +1605,16 @@ impl TestArgs {
         test_filter: &ProjectPathsAwareFilter,
     ) -> Result<(BTreeSet<PathBuf>, ProjectCompileOutput)> {
         let mut project = config.create_project(config.cache, true)?;
-        let sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
+        let mut sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
+        // Script importers can be outside --match-path. Only explicit exclusions
+        // should remove source and fixture roots from a rerun listing.
+        let exclude = test_filter.args().path_pattern_inverse.as_ref().filter(|_| self.list);
+        let include = |path: &PathBuf| {
+            exclude.is_none_or(|glob| !glob.is_match(source_name(path, &config.root)))
+        };
+        if exclude.is_some() {
+            sources.retain(include);
+        }
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
         // incremental ABI compilation after edits.
         let output = compile_abi_project_cached(
@@ -1614,7 +1623,7 @@ impl TestArgs {
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
-                .source_order_fallback(TestInputs::roots(config))
+                .source_order_fallback(TestInputs::roots(config).filter(include))
                 .quiet(true),
         )?;
         if output.has_compiler_errors() {

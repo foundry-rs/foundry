@@ -564,7 +564,7 @@ impl TestFilter for ProjectPathsAwareFilter {
         }
         let Some(plan) = &self.rerun_failures else { return true };
         plan.failures_for_contract(contract_id).any(|failure| {
-            (failure.test == signature || failure.test == func.name)
+            plan.matches_test(failure, &func.name, &signature)
                 && self.matches_rerun_contract(&failure.contract, contract_id)
         })
     }

@@ -1067,6 +1067,52 @@ contract Second is Deploy {}
 "#]]);
 }
 
+#[forgetest]
+fn rerun_list_respects_explicit_exclusions_without_losing_importers(prj: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test("Fixture.sol", IMPORT_DEPLOY);
+    prj.add_source("Broken.sol", "contract Broken {");
+    prj.add_test("Broken.sol", "contract Broken {");
+    let record = r#"{"version":1,"failures":[
+        {"contract":"script/Deploy.s.sol:Deploy","test":"testDeploy()"}
+    ]}"#;
+    prj.create_file(FAILURES, record);
+    // The importer is outside --mp. Only nested test directories match */test/*.
+    rerun(
+        &prj,
+        &["--list", "--mp", "script/*", "--nmp", "{src/Broken.sol,test/Broken.sol,*/test/*}"],
+    )
+    .assert_json_stdout(r#"{"script/Deploy.s.sol":{"Deploy":["testDeploy"]}}"#);
+    assert_eq!(failures(&prj), record);
+}
+
+#[forgetest]
+fn rerun_filters_legacy_script_overloads_by_signature(prj: _) {
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"contract Deploy {
+            function testDeploy() public pure { revert(); }
+            function testDeploy(uint256) public pure {}
+        }"#,
+    );
+    prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
+    let record = r#"{"version":1,"failures":[
+        {"contract":"script/Deploy.s.sol:Deploy","test":"testDeploy"}
+    ]}"#;
+    prj.create_file(FAILURES, record);
+    let filter = ["--mt", r"^testDeploy\(uint256\)$"];
+    rerun(&prj, &filter)
+        .arg("--list")
+        .assert_json_stdout(r#"{"script/Deploy.s.sol":{"Deploy":["testDeploy"]}}"#);
+    assert_eq!(failures(&prj), record);
+    rerun(&prj, &filter).assert_json_stdout(
+        r#"{"script/Deploy.s.sol:Deploy":{
+            "test_results":{"testDeploy(uint256)":{"status":"Success","...":"{...}"}},
+            "...":"{...}"
+        }}"#,
+    );
+}
+
 #[forgetest_init]
 fn rerun_with_only_setup_failure_runs_failed_suite(prj: _, cmd: _) {
     prj.update_config(|config| config.test_pattern = Some(Regex::new(r"^test\w*").unwrap().into()));
