@@ -3508,6 +3508,52 @@ FNDA:0,Impl._hook
     );
 }
 
+// Two external functions with the same body can run as one block, which the entry of both selectors
+// reaches. Its hits are no function's own count.
+#[forgetest]
+fn functions_with_the_same_body_get_no_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "M.sol",
+        r#"
+contract M {
+    uint256 public t;
+    function g2() external { t = t + 7; }
+    function g3() external { t = t + 7; }
+}
+"#,
+    );
+    prj.add_test(
+        "M.t.sol",
+        r#"
+import "../src/M.sol";
+
+contract MTest {
+    function testRun() public {
+        M m = new M();
+        m.g2();
+        m.g2();
+        m.g3();
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/M.sol
+...
+FN:6,M.g2
+FNDA:0,M.g2
+...
+FN:7,M.g3
+FNDA:0,M.g3
+...
+"#]],
+    );
+}
+
 // An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
 // calls only when nothing else can run that function. Every `never` below is not compiled and its
 // function runs another way, so no arm may report hits, while the live control reports its own.
