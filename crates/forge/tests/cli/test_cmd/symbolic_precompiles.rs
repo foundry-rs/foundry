@@ -1004,13 +1004,22 @@ contract SymbolicSha256Known {
         assert(sha256(abi.encode(x)) != sha256(abi.encode(x, y)));
     }
 
-    // Pinning the input runs the precompile, whose recorded output must not free the earlier term.
+    // Pinning the input runs the precompile, whose output must keep fixing the earlier term even
+    // when a constant input already recorded it.
     function checkSha256PinnedKeepsEarlierTerm(uint256 a) public pure {
+        sha256(abi.encode(uint256(1)));
         bytes32 first = sha256(abi.encode(a));
         if (a == 1) {
             sha256(abi.encode(a));
             assert(uint256(first) != 0);
         }
+    }
+
+    // A hash the code compared with a known output keeps that value.
+    function checkSha256KnownKeepsValue(uint256 a) public pure {
+        bytes32 h = sha256(abi.encode(a));
+        require(h == sha256(abi.encode(uint256(1))));
+        assert(uint256(h) != 0);
     }
 }
 "#,
@@ -1020,7 +1029,8 @@ contract SymbolicSha256Known {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/SymbolicSha256Known.t.sol:SymbolicSha256Known
+Ran 4 tests for test/SymbolicSha256Known.t.sol:SymbolicSha256Known
+[PASS] checkSha256KnownKeepsValue(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSha256KnownPreimage(uint256) ([METRICS])
 [PASS] checkSha256KnownPreimageDiffers(uint256,uint256) ([METRICS])
 [PASS] checkSha256PinnedKeepsEarlierTerm(uint256) ([METRICS])

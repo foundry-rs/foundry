@@ -1595,8 +1595,7 @@ impl SymbolicExecutor {
                     .extend(ties.into_iter().filter(|equal| equal.as_const() != Some(true)));
             }
             // A symbolic SHA256 hash compared with the output of a constant input is decided by
-            // its input. A pinned symbolic input is left out: its tie above would reduce to the
-            // pin and leave the earlier term free.
+            // its input. Only constant inputs are recorded.
             if let Some((pinned, false)) = &pinned_input
                 && let Some(concrete) = &outcome
                 && precompile_number_for_spec(code_address, spec_id) == Some(2)

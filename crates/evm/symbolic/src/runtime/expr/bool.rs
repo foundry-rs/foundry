@@ -413,16 +413,18 @@ impl SymBoolExpr {
     /// Compares a symbolic Keccak or SHA256 hash with a hash of the same function whose preimage
     /// was computed during the run.
     ///
-    /// Assuming no collisions, the hashes are equal only when the inputs are equal.
+    /// Assuming no collisions, the hashes are equal only when the inputs are equal. A SHA256 hash
+    /// also keeps its value as two bounds, which this rewrite leaves alone, since the solver does
+    /// not tie the hash to its input otherwise.
     fn hash_eq_known_preimage(cx: &mut SymCx, hash: &SymExpr, known: &SymExpr) -> Option<Self> {
-        let known = known.as_const()?;
-        let (len, bytes, preimage) = match hash.kind() {
+        let value = known.as_const()?;
+        let (len, bytes, preimage, sha256) = match hash.kind() {
             SymExprKind::Keccak { len, bytes, .. } => {
-                (len.as_const()?, &bytes[..], cx.concrete_keccak_preimage(known)?)
+                (len.as_const()?, &bytes[..], cx.concrete_keccak_preimage(value)?, false)
             }
             // The first entry of a SHA256 hash is its input length.
             SymExprKind::Hash { algorithm: "sha256", bytes, .. } => {
-                (bytes[0].as_const()?, &bytes[1..], cx.concrete_sha256_preimage(known)?)
+                (bytes[0].as_const()?, &bytes[1..], cx.concrete_sha256_preimage(value)?, true)
             }
             _ => return None,
         };
@@ -431,7 +433,11 @@ impl SymBoolExpr {
             return Some(Self::constant(cx, false));
         }
         // `hash(a) == hash(b) => bytes(a) == bytes(b)`.
-        let conditions = Self::bytes_eq(cx, bytes.get(..preimage.len())?, &preimage);
+        let mut conditions = Self::bytes_eq(cx, bytes.get(..preimage.len())?, &preimage);
+        if sha256 {
+            conditions.push(Self::cmp(cx, SymCmpOp::Ule, known.clone(), hash.clone()));
+            conditions.push(Self::cmp(cx, SymCmpOp::Ule, hash.clone(), known.clone()));
+        }
         Some(Self::and(cx, conditions))
     }
 
