@@ -257,18 +257,20 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
         previous: &BTreeSet<PathBuf>,
         current: &BTreeSet<PathBuf>,
     ) -> bool {
-        if !current.is_subset(previous) {
-            return true;
-        }
         // Rewriting reads source units only to require a unique artifact path suffix and to avoid
-        // deploy helper path collisions. A removal affects neither unless the removed unit is a
-        // helper path or ends with another unit's path.
-        previous.difference(current).any(|removed| {
-            let mut suffix = removed.components();
-            is_deploy_helper_path(removed)
-                || std::iter::from_fn(|| suffix.next().map(|_| suffix.as_path()))
-                    .any(|suffix| !suffix.as_os_str().is_empty() && previous.contains(suffix))
-        })
+        // deploy helper path collisions. An added or removed unit affects neither unless it is a
+        // helper path or ends with another unit's path, in either context so that a rename is
+        // caught. An unchanged test cannot reference a new unit without an import change, which
+        // invalidates it anyway.
+        let is_relevant = |unit: &PathBuf| {
+            let mut suffix = unit.components();
+            is_deploy_helper_path(unit)
+                || std::iter::from_fn(|| suffix.next().map(|_| suffix.as_path())).any(|suffix| {
+                    !suffix.as_os_str().is_empty()
+                        && (previous.contains(suffix) || current.contains(suffix))
+                })
+        };
+        current.symmetric_difference(previous).any(is_relevant)
     }
 }
 

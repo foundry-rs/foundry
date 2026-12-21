@@ -5979,6 +5979,19 @@ No files changed, compilation skipped
 Script ran successfully.
 ...
 "#]]);
+
+    // An added test compiles alone without invalidating the cached script.
+    prj.add_test(
+        "U.t.sol",
+        r#"
+import {C3} from "../src/C3.sol";
+contract U { function test_x() external { new C3(); } }
+"#,
+    );
+    cmd.forge_fuse().arg("build").with_no_redact().assert_success().stdout_eq(str![[r#"
+Compiling 1 files with [..]
+...
+"#]]);
 }
 
 // <https://github.com/foundry-rs/foundry/issues/18716>
