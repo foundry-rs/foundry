@@ -3452,6 +3452,62 @@ FNDA:3,Impl._hook
     );
 }
 
+// A function of a left-out base that the optimizer merges with the override of a hook that it does
+// not call runs the override's code too, so the override reports no hits.
+#[forgetest]
+fn override_merged_with_a_function_that_does_not_call_it_lcov(prj: _, cmd: _) {
+    prj.add_lib(
+        "Base.sol",
+        r#"
+abstract contract Base {
+    uint256 public total;
+    function _hook() internal virtual;
+    function run1() external { _hook(); }
+    function run2() external { _hook(); }
+    function other() external { total += 1; }
+}
+"#,
+    );
+    prj.add_source(
+        "Impl.sol",
+        r#"
+import "../lib/Base.sol";
+
+contract Impl is Base {
+    function _hook() internal override { total += 1; }
+}
+"#,
+    );
+    prj.add_test(
+        "Impl.t.sol",
+        r#"
+import "../src/Impl.sol";
+
+contract ImplTest {
+    function testRun() public {
+        Impl impl = new Impl();
+        impl.run1();
+        impl.run2();
+        impl.run2();
+        impl.other();
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/Impl.sol
+...
+FN:7,Impl._hook
+FNDA:0,Impl._hook
+...
+"#]],
+    );
+}
+
 // An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
 // calls only when nothing else can run that function. Every `never` below is not compiled and its
 // function runs another way, so no arm may report hits, while the live control reports its own.

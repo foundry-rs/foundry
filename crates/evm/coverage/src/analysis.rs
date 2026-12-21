@@ -492,6 +492,30 @@ impl<'gcx> SourceVisitor<'gcx> {
         Some(callee_key(&self.function_location(function)?))
     }
 
+    /// Returns a key for a function with a body that references can reach. Functions of sources
+    /// that the report leaves out have no coverage items, so they take their key from the source
+    /// they are in.
+    fn reach_key(&self, function: &hir::Function<'_>) -> Option<FunctionKey> {
+        function.body?;
+        if let Some(key) = self.function_key(function) {
+            return Some(key);
+        }
+        let bytes = self.gcx.sess.source_map().span_to_source(function.span).ok()?.data;
+        Some((usize::MAX - function.source.index(), bytes.start as u32, bytes.end as u32))
+    }
+
+    /// Returns the name and [`Self::reach_key`] of every function with a body in the source.
+    fn reachable_functions(&self, source: hir::SourceId) -> Vec<(Arc<str>, FunctionKey)> {
+        let hir = &self.gcx.hir;
+        hir.function_ids()
+            .map(|id| hir.function(id))
+            .filter(|function| function.source == source)
+            .filter_map(|function| {
+                Some((Arc::from(function.name?.as_str()), self.reach_key(function)?))
+            })
+            .collect()
+    }
+
     /// Records the functions that a call by name can run, from the functions its callee names
     /// resolve to. An overloaded name resolves to every overload. A call of a contract that is
     /// dropped from the report, as a test's, only counts as a call to those functions.
@@ -550,7 +574,7 @@ impl<'gcx> SourceVisitor<'gcx> {
     /// stands for every function with that name.
     fn push_reference(&mut self, function: &hir::Function<'_>) {
         let caller = self.hir_function;
-        if let Some(key) = self.function_key(function) {
+        if let Some(key) = self.reach_key(function) {
             self.call_edges.push((caller, Reference::Function(key)));
         }
         if (function.virtual_ || function.body.is_none())
@@ -890,7 +914,7 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
     }
 
     fn visit_function(&mut self, func: &'gcx hir::Function<'gcx>) -> ControlFlow<Self::BreakValue> {
-        let key = self.function_key(func);
+        let key = self.reach_key(func);
         let previous = std::mem::replace(&mut self.hir_function, key);
         for modifier in func.modifiers {
             if let hir::ItemId::Function(id) = modifier.id {
@@ -1330,8 +1354,8 @@ pub struct SourceAnalysis {
     /// What each function can run through references, by [`callee_key`], or `None` for what
     /// references outside of any function and operator bindings run.
     call_edges: HashMap<Option<FunctionKey>, Vec<Reference>>,
-    /// The names of the external functions that sources left out of the report declare.
-    excluded_functions: FxHashSet<Arc<str>>,
+    /// The functions with a body that sources left out of the report declare, by name.
+    excluded_functions: HashMap<Arc<str>, Vec<FunctionKey>>,
     /// Source ID to `(offset, len)` into `all_items`.
     map: Vec<(u32, u32)>,
     /// Empty receive and fallback items keyed by coverage item ID.
@@ -1358,7 +1382,6 @@ impl SourceAnalysis {
     pub fn new(data: &SourceFiles, output: &ProjectCompileOutput) -> eyre::Result<Self> {
         let mut resolved_empty_special_functions = Vec::new();
         let mut excluded_counts = Vec::new();
-        let mut excluded_functions = FxHashSet::default();
         let mut sourced_items = output.parser().solc().compiler().enter(|compiler| {
             // Type checking resolves member accesses and overrides, which the walk counts by
             // function. Without it they count by name, which is coarser.
@@ -1385,21 +1408,6 @@ impl SourceAnalysis {
                 .source_ids()
                 .filter(|id| !hir_source_ids.contains_key(id))
                 .collect::<Vec<_>>();
-            // Their external functions are selectors of the reported contracts that inherit them.
-            let hir = &compiler.gcx().hir;
-            excluded_functions = hir
-                .function_ids()
-                .map(|id| hir.function(id))
-                .filter(|function| {
-                    excluded.contains(&function.source)
-                        && matches!(
-                            function.visibility,
-                            ast::Visibility::Public | ast::Visibility::External
-                        )
-                })
-                .filter_map(|function| function.name)
-                .map(|name| Arc::from(name.as_str()))
-                .collect();
             excluded_counts = excluded
                 .par_iter()
                 .map(|&hir_source_id| {
@@ -1410,7 +1418,14 @@ impl SourceAnalysis {
                         unique_calls.clone(),
                     );
                     visitor.resolve_function_calls(hir_source_id);
-                    (visitor.callee_calls, visitor.member_calls, visitor.value_refs)
+                    let functions = visitor.reachable_functions(hir_source_id);
+                    (
+                        visitor.callee_calls,
+                        visitor.member_calls,
+                        visitor.value_refs,
+                        visitor.call_edges,
+                        functions,
+                    )
                 })
                 .collect::<Vec<_>>();
             data.sources
@@ -1494,6 +1509,7 @@ impl SourceAnalysis {
         let mut member_calls = HashMap::<_, u32>::default();
         let mut value_refs = HashMap::<_, u32>::default();
         let mut call_edges = HashMap::<_, Vec<_>>::default();
+        let mut excluded_functions = HashMap::<Arc<str>, Vec<FunctionKey>>::default();
         let mut merge_counts = |calls: HashMap<_, (u32, Arc<str>)>,
                                 members: HashMap<_, u32>,
                                 refs: HashMap<_, u32>| {
@@ -1507,8 +1523,14 @@ impl SourceAnalysis {
                 *member_calls.entry(name).or_default() += count;
             }
         };
-        for (calls, members, refs) in excluded_counts {
+        for (calls, members, refs, edges, functions) in excluded_counts {
             merge_counts(calls, members, refs);
+            for (caller, reference) in edges {
+                call_edges.entry(caller).or_default().push(reference);
+            }
+            for (name, key) in functions {
+                excluded_functions.entry(name).or_default().push(key);
+            }
         }
         for (idx, items, hints, branches, calls, members, refs, edges) in sourced_items {
             merge_counts(calls, members, refs);
@@ -1582,8 +1604,8 @@ impl SourceAnalysis {
 
     /// Returns whether a function named `name` can run the function that holds `loc`, through
     /// calls, references to its value, and the modifiers that functions apply. An overloaded or
-    /// virtual name stands for every function with that name, and a name that a source left out
-    /// of the report declares reaches everything.
+    /// virtual name stands for every function with that name, and functions of sources that the
+    /// report leaves out take part with their references.
     pub(crate) fn function_reaches(&self, name: &str, loc: &SourceLocation) -> bool {
         let functions = |source: usize| {
             self.items_for_source(source as u32)
@@ -1600,17 +1622,15 @@ impl SourceAnalysis {
         else {
             return false;
         };
-        // The functions that a left-out source declares have no code to follow, so one that a
-        // reported contract inherits can run anything.
-        if self.excluded_functions.contains(name) {
-            return true;
-        }
         let mut named = HashMap::<&str, Vec<FunctionKey>>::default();
         for item in (0..self.map.len()).flat_map(functions) {
             if let CoverageItemKind::Function { name } = &item.kind {
                 let name = name.split('.').next().unwrap_or_default();
                 named.entry(name).or_default().push(callee_key(&item.loc));
             }
+        }
+        for (name, keys) in &self.excluded_functions {
+            named.entry(name).or_default().extend(keys);
         }
         let expand = |references: &[Reference], pending: &mut Vec<FunctionKey>| {
             for reference in references {
@@ -2120,6 +2140,35 @@ mod tests {
                 assert_eq!(reached, expected.contains(&name.as_str()), "{name} reaches {target}");
             }
         }
+    }
+
+    #[test]
+    fn left_out_functions_reach_through_their_references() {
+        let hook = CoverageItem {
+            kind: CoverageItemKind::Function { name: "_hook".into() },
+            loc: SourceLocation {
+                source_id: 0,
+                contract_name: "Impl".into(),
+                bytes: 0..10,
+                lines: 1..2,
+            },
+            anchor_loc: None,
+            hits: 0,
+        };
+        // Functions of a left-out base: `run` calls the abstract `_hook`, `other` does not.
+        let run = (usize::MAX, 0, 5);
+        let other = (usize::MAX, 10, 15);
+        let analysis = SourceAnalysis {
+            map: vec![(0, 1)],
+            all_items: vec![hook.clone()],
+            call_edges: [(Some(run), vec![Reference::Name("_hook".into())])].into_iter().collect(),
+            excluded_functions: [("run".into(), vec![run]), ("other".into(), vec![other])]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        assert!(analysis.function_reaches("run", &hook.loc));
+        assert!(!analysis.function_reaches("other", &hook.loc));
     }
 
     #[test]
