@@ -1644,6 +1644,12 @@ impl TestArgs {
         if test_filter.is_empty() {
             return Ok((src_files().chain(test_files()).collect(), InputVersions::new(), None));
         }
+        // Pruning inputs can drop a script suite's compiler suffix or move its importer to
+        // another compiler, so rerun script failures with the full test build.
+        if test_filter.reruns_scripts() {
+            let files = TestInputs::collect(config, test_filter, std::iter::empty()).files;
+            return Ok((files, InputVersions::new(), None));
+        }
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
 
