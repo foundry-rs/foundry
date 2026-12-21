@@ -23,7 +23,7 @@ use foundry_compilers::{
     artifacts::{BytecodeHash, CompactContractBytecode},
     compilers::ParsedSource,
     multi::{MultiCompilerLanguage, MultiCompilerParser},
-    utils::canonicalize,
+    utils::{canonicalize, source_name},
 };
 use foundry_config::Config;
 use foundry_evm::{
@@ -41,9 +41,11 @@ use foundry_evm::{
     utils::{apply_chain_and_block_specific_env_changes_for_chain, block_env_from_header},
 };
 use foundry_evm_networks::NetworkConfigs;
+use itertools::Itertools;
 use reqwest::Url;
 use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use yansi::Paint;
 
 #[cfg(all(test, feature = "monad"))]
@@ -134,6 +136,22 @@ pub fn build_project(
     }
 
     let mut output = compiler.compile(&project)?;
+
+    // A bare name must resolve to one source across both cached and newly compiled artifacts.
+    let name = &args.contract.name;
+    let paths = output
+        .artifacts_with_files()
+        .filter_map(|(path, contract, _)| (contract == name).then_some(path))
+        .collect::<BTreeSet<_>>();
+    if paths.len() > 1 {
+        let candidates = paths
+            .into_iter()
+            .map(|path| format!("{}:{name}", source_name(path, project.root()).display()))
+            .join("\n  ");
+        eyre::bail!(
+            "Multiple contracts found with the name `{name}`. Specify the full path.\n  {candidates}"
+        );
+    }
 
     let artifact = output
         .remove_contract(&args.contract)
@@ -606,6 +624,7 @@ mod tests {
     use super::*;
     use crate::verify::VerifierArgs;
     use alloy_json_abi::JsonAbi;
+    use clap::Parser;
     use foundry_cli::opts::EtherscanOpts;
     use foundry_compilers::PathStyle;
     use foundry_config::NamedChain;
@@ -758,6 +777,31 @@ contract Broken {
         let artifact = build_project(&args, &config).unwrap();
 
         assert!(artifact.bytecode.and_then(|bytecode| bytecode.into_bytes()).is_some());
+    }
+
+    #[test]
+    fn build_project_rejects_ambiguous_contract_names() {
+        let prj = TestProject::new("verify-bytecode-ambiguous", PathStyle::Dapptools);
+        prj.add_source("A", "contract Vault {}");
+        prj.add_source("B", "contract Vault {}");
+        let mut config = Config::with_root(prj.root()).sanitized();
+        config.solc = Some(SOLC_VERSION.into());
+        let mut args = VerifyBytecodeArgs::parse_from([
+            "verify-bytecode",
+            &Address::ZERO.to_string(),
+            "src/B.sol:Vault",
+        ]);
+
+        // Cache B first so the mixed and fully cached builds iterate in different orders.
+        build_project(&args, &config).unwrap();
+        args.contract = "Vault".parse().unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                build_project(&args, &config).unwrap_err().to_string(),
+                "Multiple contracts found with the name `Vault`. Specify the full path.\
+                 \n  src/A.sol:Vault\n  src/B.sol:Vault"
+            );
+        }
     }
 
     #[test]
