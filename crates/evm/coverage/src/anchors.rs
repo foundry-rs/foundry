@@ -686,7 +686,7 @@ impl<'a> AnchorIndex<'a> {
         };
         // The largest source element of each source is the whole contract.
         let mut contracts = FxHashMap::<i32, (u32, u32)>::default();
-        for element in self.source_map.iter() {
+        for element in self.source_map {
             let span = contracts.entry(element.index_i32()).or_default();
             if element.length() > span.1 {
                 *span = (element.offset(), element.length());
