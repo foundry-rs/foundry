@@ -493,6 +493,16 @@ contract TargetArtifactSelectors is Test {
         hello = new Hi();
     }
 
+    // The explicit selector must still win when Hi is both targeted and excluded.
+    function targetArtifacts() public pure returns (string[] memory targets) {
+        targets = new string[](1);
+        targets[0] = "Hi";
+    }
+
+    function excludeArtifacts() public pure returns (string[] memory) {
+        return targetArtifacts();
+    }
+
     function targetArtifactSelectors() public returns (FuzzArtifactSelector[] memory) {
         FuzzArtifactSelector[] memory targets = new FuzzArtifactSelector[](1);
         bytes4[] memory selectors = new bytes4[](1);
