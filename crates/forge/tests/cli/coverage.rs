@@ -3395,6 +3395,63 @@ BRDA:9,0,0,-
     );
 }
 
+// Two external functions of a left-out base that call the same hook run the override in a reported
+// contract, so the override keeps its hits when the optimizer merges both entries.
+#[forgetest]
+fn override_of_a_left_out_base_keeps_hits_lcov(prj: _, cmd: _) {
+    prj.add_lib(
+        "Base.sol",
+        r#"
+abstract contract Base {
+    uint256 public total;
+    function _hook() internal virtual;
+    function run1() external { _hook(); }
+    function run2() external { _hook(); }
+}
+"#,
+    );
+    prj.add_source(
+        "Impl.sol",
+        r#"
+import "../lib/Base.sol";
+
+contract Impl is Base {
+    function _hook() internal override { total += 1; }
+}
+"#,
+    );
+    prj.add_test(
+        "Impl.t.sol",
+        r#"
+import "../src/Impl.sol";
+
+contract ImplTest {
+    function testRun() public {
+        Impl impl = new Impl();
+        impl.run1();
+        impl.run2();
+        impl.run2();
+    }
+}
+"#,
+    );
+
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"])
+            .arg("--use")
+            .arg(&solar),
+        str![[r#"
+TN:
+SF:src/Impl.sol
+DA:7,3
+FN:7,Impl._hook
+FNDA:3,Impl._hook
+...
+"#]],
+    );
+}
+
 // An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
 // calls only when nothing else can run that function. Every `never` below is not compiled and its
 // function runs another way, so no arm may report hits, while the live control reports its own.

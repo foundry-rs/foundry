@@ -1330,6 +1330,8 @@ pub struct SourceAnalysis {
     /// What each function can run through references, by [`callee_key`], or `None` for what
     /// references outside of any function and operator bindings run.
     call_edges: HashMap<Option<FunctionKey>, Vec<Reference>>,
+    /// The names of the external functions that sources left out of the report declare.
+    excluded_functions: FxHashSet<Arc<str>>,
     /// Source ID to `(offset, len)` into `all_items`.
     map: Vec<(u32, u32)>,
     /// Empty receive and fallback items keyed by coverage item ID.
@@ -1356,6 +1358,7 @@ impl SourceAnalysis {
     pub fn new(data: &SourceFiles, output: &ProjectCompileOutput) -> eyre::Result<Self> {
         let mut resolved_empty_special_functions = Vec::new();
         let mut excluded_counts = Vec::new();
+        let mut excluded_functions = FxHashSet::default();
         let mut sourced_items = output.parser().solc().compiler().enter(|compiler| {
             // Type checking resolves member accesses and overrides, which the walk counts by
             // function. Without it they count by name, which is coarser.
@@ -1382,6 +1385,21 @@ impl SourceAnalysis {
                 .source_ids()
                 .filter(|id| !hir_source_ids.contains_key(id))
                 .collect::<Vec<_>>();
+            // Their external functions are selectors of the reported contracts that inherit them.
+            let hir = &compiler.gcx().hir;
+            excluded_functions = hir
+                .function_ids()
+                .map(|id| hir.function(id))
+                .filter(|function| {
+                    excluded.contains(&function.source)
+                        && matches!(
+                            function.visibility,
+                            ast::Visibility::Public | ast::Visibility::External
+                        )
+                })
+                .filter_map(|function| function.name)
+                .map(|name| Arc::from(name.as_str()))
+                .collect();
             excluded_counts = excluded
                 .par_iter()
                 .map(|&hir_source_id| {
@@ -1542,6 +1560,7 @@ impl SourceAnalysis {
             member_calls,
             value_refs,
             call_edges,
+            excluded_functions,
             empty_special_functions,
             contract_empty_special_functions,
         })
@@ -1563,7 +1582,8 @@ impl SourceAnalysis {
 
     /// Returns whether a function named `name` can run the function that holds `loc`, through
     /// calls, references to its value, and the modifiers that functions apply. An overloaded or
-    /// virtual name stands for every function with that name.
+    /// virtual name stands for every function with that name, and a name that a source left out
+    /// of the report declares reaches everything.
     pub(crate) fn function_reaches(&self, name: &str, loc: &SourceLocation) -> bool {
         let functions = |source: usize| {
             self.items_for_source(source as u32)
@@ -1580,6 +1600,11 @@ impl SourceAnalysis {
         else {
             return false;
         };
+        // The functions that a left-out source declares have no code to follow, so one that a
+        // reported contract inherits can run anything.
+        if self.excluded_functions.contains(name) {
+            return true;
+        }
         let mut named = HashMap::<&str, Vec<FunctionKey>>::default();
         for item in (0..self.map.len()).flat_map(functions) {
             if let CoverageItemKind::Function { name } = &item.kind {
