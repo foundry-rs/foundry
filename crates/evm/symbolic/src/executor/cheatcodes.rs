@@ -563,11 +563,18 @@ impl SymbolicExecutor {
 
         let mut failure_world = state.world.clone();
         failure_world.increment_nonce(executor, creator)?;
+        // Like Forge, an address collision fails the CREATE after the nonce bump, and the
+        // cheatcode reverts with no data.
         if failure_world.has_code_or_nonce(&mut self.cx, executor, created)? {
+            // Forge settles a `vm.expectRevert` against the failed CREATE.
+            if state.expected_revert.is_some() {
+                return Err(SymbolicError::Unsupported(
+                    "vm.expectRevert on a vm.deployCode address collision",
+                ));
+            }
             state.world = failure_world;
-            let zero = SymExpr::zero(&mut self.cx);
-            let return_data = SymReturnData::from_words(&mut self.cx, vec![zero]);
-            complete_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
+            let return_data = SymReturnData::empty(&mut self.cx);
+            revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
             return Ok(StepOutcome::Continue);
         }
 
