@@ -2130,6 +2130,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         if self.core.mapping_slots.is_some() {
             steps = steps.union(opcodes([op::SSTORE, op::KECCAK256]));
         }
+        // Symbolic setup recording reads the input of each 32- or 64-byte hash.
+        if self.core.record_symbolic_setup {
+            steps = steps.union(opcodes([op::KECCAK256]));
+        }
         // A log that fails `expectEmit` reverts its frame in the `step_end` of the instruction
         // that emitted it.
         if !self.expected_emits.is_empty() || self.pending_emit_failure.is_some() {
@@ -2283,7 +2287,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             self.check_mem_opcodes(interp, depth as u64);
         }
 
-        if self.core.mapping_slots.is_some() || !self.mapping_storage_store_hooks.is_empty() {
+        if self.core.mapping_slots.is_some()
+            || !self.mapping_storage_store_hooks.is_empty()
+            || self.core.record_symbolic_setup
+        {
             // `startMappingRecording`: record SSTORE.
             if let Some(mapping_slots) = &mut self.core.mapping_slots {
                 mapping_step(mapping_slots, interp);
@@ -2298,7 +2305,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             if mapping_hook_active {
                 mapping_step(&mut self.storage_hook_mapping_slots, interp);
             }
-            self.pending_mapping_hash = if self.core.mapping_slots.is_some() || mapping_hook_active
+            self.pending_mapping_hash = if self.core.mapping_slots.is_some()
+                || mapping_hook_active
+                || self.core.record_symbolic_setup
             {
                 capture_mapping_hash(interp)
             } else {
@@ -2401,6 +2410,17 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         {
             if let Some(mapping_slots) = &mut self.core.mapping_slots {
                 record_mapping_hash(mapping_slots, interp, pending);
+            }
+            // Symbolic tests compare hashed storage slots and values with the hashes setup made.
+            // A hash left out only leaves its slot unrecognized, so the recording is bounded.
+            if self.core.record_symbolic_setup
+                && let Some(hash) = interp.stack().peek(0)
+                && self.core.setup_keccak_preimages.len() < MAX_SETUP_KECCAK_PREIMAGES
+                && !self.core.setup_keccak_preimages.contains_key(&B256::from(hash))
+            {
+                let input =
+                    Bytes::copy_from_slice(interp.memory().slice(pending.offset, pending.size));
+                Arc::make_mut(&mut self.core.setup_keccak_preimages).insert(hash.into(), input);
             }
             // Storage hooks resolve only mapping entries, whose slots are 64-byte hashes.
             if pending.size == 0x40
@@ -2974,7 +2994,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
         input.code_address = input.destination;
 
-        if self.core.record_create2_deployments && input.kind == MessageKind::Create2 {
+        if self.core.record_symbolic_setup && input.kind == MessageKind::Create2 {
             Arc::make_mut(&mut self.core.create2_deployments).push(
                 input.destination,
                 input.caller,
@@ -3994,6 +4014,9 @@ const MEMORY_OPCODES: OpcodeSet = opcodes([
     op::RETURN,
     op::REVERT,
 ]);
+
+/// Most Keccak preimages recorded while a test contract that may run symbolically is set up.
+const MAX_SETUP_KECCAK_PREIMAGES: usize = 1 << 16;
 
 /// Returns true if the kind of account access is a call.
 const fn access_is_call(kind: crate::Vm::AccountAccessKind) -> bool {
