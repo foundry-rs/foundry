@@ -252,9 +252,10 @@ struct SelectorReach {
     block_of: Vec<usize>,
     /// The selectors that reach each block.
     selectors: Vec<Vec<[u8; 4]>>,
-    /// The selectors whose dispatcher checks jump to each block, with the program counter of the
-    /// `JUMPI` of the check.
-    direct: Vec<Vec<([u8; 4], u32)>>,
+    /// The program counter of the `JUMPI` of each selector's dispatcher check, when the
+    /// instruction after it is reached only by falling through, so that the taken executions are
+    /// the jump's minus that instruction's.
+    checks: FxHashMap<[u8; 4], u32>,
 }
 
 /// An anchor with the jumps whose taken executions do not count for it.
@@ -647,8 +648,8 @@ impl<'a> AnchorIndex<'a> {
 
     /// Returns the anchor, or fails when external functions that do not reach the function of
     /// `loc` enter its code, as [`Self::simple_unshared`] describes. The hits of such code count
-    /// when the code starts a block that those functions' dispatcher checks jump to, and the
-    /// anchor is in its straight line: the executions of these checks are not the function's.
+    /// without the most that those functions can add: the executions of their dispatcher checks
+    /// that jump. That is exact when they did not run.
     fn unshared(
         &self,
         anchor: ItemAnchor,
@@ -669,7 +670,7 @@ impl<'a> AnchorIndex<'a> {
         if self.selectors_reaching(ic).len() <= 1 || foreign.is_empty() {
             return Ok((anchor, vec![]));
         }
-        let entries = self.foreign_entries(ic, &foreign);
+        let entries = self.foreign_entries(&foreign);
         entries.map(|entries| (anchor, entries)).ok_or_else(|| {
             eyre::eyre!(
                 "the code of {loc} is shared by external functions that do not call its function"
@@ -677,48 +678,15 @@ impl<'a> AnchorIndex<'a> {
         })
     }
 
-    /// Returns whether the `JUMPI` at the instruction `ic` can only skip to a failure stub, as a
-    /// check of the call value does, so the code after it runs whenever the call goes on.
-    fn jumps_to_failure(&self, ic: usize) -> bool {
-        let Some(push) = ic.checked_sub(1) else { return false };
-        let Some(&pc) = self.pcs.get(push) else { return false };
-        let Some(&opcode) = self.bytecode.get(pc as usize) else { return false };
-        if !(opcode::PUSH1..=opcode::PUSH4).contains(&opcode) {
-            return false;
-        }
-        let len = (opcode - opcode::PUSH0) as usize;
-        let Some(immediate) = self.bytecode.get(pc as usize + 1..pc as usize + 1 + len) else {
-            return false;
-        };
-        let target = immediate.iter().fold(0usize, |acc, &byte| acc << 8 | byte as usize);
-        self.pcs
-            .binary_search(&(target as u32))
-            .is_ok_and(|ic| in_reverting_run(&self.reverting_runs, ic))
-    }
-
-    /// Returns the conditional jumps of the dispatcher checks of the `foreign` selectors when
-    /// every one of them jumps straight to the block of the instruction `ic`, which no jump or
-    /// fall-through other than a call of its function skips to.
-    fn foreign_entries(&self, ic: usize, foreign: &[[u8; 4]]) -> Option<Vec<(u32, bool)>> {
+    /// Returns the conditional jumps of the dispatcher checks of the `foreign` selectors, or
+    /// `None` when one of them has no check that counts its calls.
+    ///
+    /// A call of a foreign function enters a block at most once, so the executions of its check
+    /// that jump bound how often it ran the block, also when it reaches the block through a
+    /// conditional path.
+    fn foreign_entries(&self, foreign: &[[u8; 4]]) -> Option<Vec<(u32, bool)>> {
         let reach = self.selector_reach.get()?;
-        let block = reach.block_of[ic];
-        let start = self.block_start(ic).ok()?;
-        // The anchor must run on every entry of the block.
-        let start_ic = self.pcs.binary_search(&start).ok()?;
-        let straight = (start_ic..ic).all(|before| {
-            self.bytecode.get(self.pcs[before] as usize) != Some(&opcode::JUMPI)
-                || self.jumps_to_failure(before)
-        });
-        let entries = foreign
-            .iter()
-            .map(|selector| {
-                let &(_, jump) = reach.direct[block].iter().find(|(s, _)| s == selector)?;
-                // The fall-through of the check must only be reached by the check.
-                (self.bytecode.get(jump as usize + 1) != Some(&opcode::JUMPDEST))
-                    .then_some((jump, true))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        straight.then_some(entries)
+        foreign.iter().map(|selector| Some((*reach.checks.get(selector)?, true))).collect()
     }
 
     /// Returns the selectors of the external functions that can run the instruction `ic`.
@@ -758,7 +726,7 @@ impl<'a> AnchorIndex<'a> {
         let mut selectors = Vec::new();
         let mut successors = vec![Vec::new(); block_starts.len()];
         let mut reached = vec![Vec::<u32>::new(); block_starts.len()];
-        let mut direct = vec![Vec::new(); block_starts.len()];
+        let mut checks = FxHashMap::<[u8; 4], u32>::default();
         for &(target, push) in &self.jumps {
             let (Some(to), Some(&from)) = (block_at(target), block_of.get(push)) else { continue };
             let selector = self.selector_of(push, &contracts);
@@ -773,8 +741,10 @@ impl<'a> AnchorIndex<'a> {
                     }
                     let push_pc = self.pcs[push] as usize;
                     let jump = push_pc + (self.bytecode[push_pc] - opcode::PUSH0) as usize + 1;
-                    if self.bytecode.get(jump) == Some(&opcode::JUMPI) {
-                        direct[to].push((selector, jump as u32));
+                    if self.bytecode.get(jump) == Some(&opcode::JUMPI)
+                        && self.bytecode.get(jump + 1) != Some(&opcode::JUMPDEST)
+                    {
+                        checks.insert(selector, jump as u32);
                     }
                 }
                 None => successors[from].push(to),
@@ -803,7 +773,7 @@ impl<'a> AnchorIndex<'a> {
         }
         SelectorReach {
             block_of,
-            direct,
+            checks,
             selectors: reached
                 .into_iter()
                 .map(|ids| ids.into_iter().map(|id| selectors[id as usize]).collect())
