@@ -15,51 +15,35 @@ impl FromStr for SourceLocation {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let invalid_location = move || format!("{s} invalid source location");
-
-        let mut split = s.split(':');
-        let start = split
-            .next()
-            .ok_or_else(invalid_location)?
-            .parse::<isize>()
-            .map_err(|_| invalid_location())?;
-        let length = split
-            .next()
-            .ok_or_else(invalid_location)?
-            .parse::<isize>()
-            .map_err(|_| invalid_location())?;
-        let index = split
-            .next()
-            .ok_or_else(invalid_location)?
-            .parse::<isize>()
-            .map_err(|_| invalid_location())?;
-
-        let start = if start < 0 { None } else { Some(start as usize) };
-        let length = if length < 0 { None } else { Some(length as usize) };
-        let index = if index < 0 { None } else { Some(index as usize) };
-
-        Ok(Self { start, length, index })
+        let (start, length, index) = parse_location::<isize>(s)?;
+        Ok(Self { start: usize::try_from(start).ok(), length, index })
     }
+}
+
+// Only the full AST accepts a signed start offset.
+pub(super) fn parse_location<T: FromStr>(
+    s: &str,
+) -> Result<(T, Option<usize>, Option<usize>), String> {
+    let invalid = || format!("{s} invalid source location");
+    let mut fields = s.split(':');
+    let start = fields.next().and_then(|v| v.parse().ok()).ok_or_else(invalid)?;
+    let mut next = || {
+        let value = fields.next().and_then(|v| v.parse::<isize>().ok()).ok_or_else(invalid)?;
+        Ok::<_, String>(usize::try_from(value).ok())
+    };
+    Ok((start, next()?, next()?))
 }
 
 impl fmt::Display for SourceLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(start) = self.start {
-            start.fmt(f)?;
-        } else {
-            f.write_str("-1")?;
-        }
-        f.write_char(':')?;
-        if let Some(length) = self.length {
-            length.fmt(f)?;
-        } else {
-            f.write_str("-1")?;
-        }
-        f.write_char(':')?;
-        if let Some(index) = self.index {
-            index.fmt(f)?;
-        } else {
-            f.write_str("-1")?;
+        for (i, field) in [self.start, self.length, self.index].into_iter().enumerate() {
+            if i != 0 {
+                f.write_char(':')?;
+            }
+            match field {
+                Some(value) => value.fmt(f)?,
+                None => f.write_str("-1")?,
+            }
         }
         Ok(())
     }

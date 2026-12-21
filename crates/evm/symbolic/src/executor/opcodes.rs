@@ -227,6 +227,7 @@ impl SymbolicExecutor {
                 std::mem::take(&mut outcome.state.mapping_hook_keccak_preimages);
             parent.persistent_writes = std::mem::take(&mut outcome.state.persistent_writes);
             parent.storage_hook_active = false;
+            parent.reverter = outcome.state.reverter;
 
             match outcome.status {
                 CallStatus::Success => {
@@ -234,6 +235,9 @@ impl SymbolicExecutor {
                     parent.block = outcome.state.block;
                 }
                 CallStatus::Revert | CallStatus::ExceptionalHalt | CallStatus::Failure => {
+                    if outcome.status == CallStatus::Revert {
+                        parent.reverter.get_or_insert(hook.callback_target);
+                    }
                     parent.world.merge_replay_metadata_from(&outcome.state.world);
                     let start = state.persistent_writes.len();
                     parent.replay_persistent_writes(&mut self.cx, executor, start)?;
@@ -244,15 +248,11 @@ impl SymbolicExecutor {
             parents.push_back(parent);
         }
 
-        let Some(first) = self.pop_next_path(&mut parents) else {
-            return Ok(StepOutcome::AssumeRejected);
-        };
-        *state = first;
-        worklist.extend(parents);
-        Ok(if std::mem::take(&mut state.pending_storage_hook_revert) {
-            StepOutcome::Revert
-        } else {
-            StepOutcome::Continue
+        Ok(match self.resume_parent_paths(state, worklist, parents) {
+            StepOutcome::Continue if std::mem::take(&mut state.pending_storage_hook_revert) => {
+                StepOutcome::Revert
+            }
+            outcome => outcome,
         })
     }
 
@@ -1505,13 +1505,9 @@ impl SymbolicExecutor {
                     return Ok(outcome);
                 }
                 let offset = state.stack.pop()?;
-                if !self.symbolic_gas() && offset.contains_gasleft() {
-                    return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-                }
+                self.ensure_gas_modeled(&offset)?;
                 let size = state.stack.pop()?;
-                if !self.symbolic_gas() && size.contains_gasleft() {
-                    return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-                }
+                self.ensure_gas_modeled(&size)?;
                 let (data_len, data) = match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => (
                         SymExpr::constant(&mut self.cx, U256::from(size)),
@@ -1540,9 +1536,7 @@ impl SymbolicExecutor {
                 let mut log_topics = Vec::with_capacity(topics);
                 for _ in 0..topics {
                     let topic = state.stack.pop()?;
-                    if !self.symbolic_gas() && topic.contains_gasleft() {
-                        return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-                    }
+                    self.ensure_gas_modeled(&topic)?;
                     log_topics.push(topic);
                 }
                 return self.handle_log(
@@ -1607,9 +1601,8 @@ impl SymbolicExecutor {
         offset: &SymExpr,
         size: &SymExpr,
     ) -> Result<Option<StepOutcome>, SymbolicError> {
-        if !self.symbolic_gas() && (offset.contains_gasleft() || size.contains_gasleft()) {
-            return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
-        }
+        self.ensure_gas_modeled(offset)?;
+        self.ensure_gas_modeled(size)?;
         let return_data_len = state.return_data.len_word.clone();
         let offset_in_bounds = SymBoolExpr::cmp_word_expr(
             &mut self.cx,

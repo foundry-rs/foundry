@@ -182,6 +182,7 @@ struct MineDetailedTestHook {
 /// The entry point for executing eth api RPC call - The Eth RPC interface.
 ///
 /// This type is cheap to clone and can be used concurrently
+#[derive(Clone)]
 pub struct EthApi<N: Network> {
     /// The transaction pool
     pool: Arc<Pool<N::TxEnvelope>>,
@@ -217,29 +218,6 @@ pub struct EthApi<N: Network> {
     nonce_locks: Arc<RwLock<HashMap<Address, Arc<tokio::sync::Mutex<()>>>>>,
     #[cfg(test)]
     mine_detailed_test_hook: Option<Arc<MineDetailedTestHook>>,
-}
-
-impl<N: Network> Clone for EthApi<N> {
-    fn clone(&self) -> Self {
-        Self {
-            pool: self.pool.clone(),
-            pool_snapshots: self.pool_snapshots.clone(),
-            backend: self.backend.clone(),
-            is_mining: self.is_mining,
-            signers: self.signers.clone(),
-            fee_history_cache: self.fee_history_cache.clone(),
-            fee_history_limit: self.fee_history_limit,
-            miner: self.miner.clone(),
-            logger: self.logger.clone(),
-            filters: self.filters.clone(),
-            transaction_order: self.transaction_order.clone(),
-            net_listening: self.net_listening,
-            lifecycle: self.lifecycle.clone(),
-            nonce_locks: self.nonce_locks.clone(),
-            #[cfg(test)]
-            mine_detailed_test_hook: self.mine_detailed_test_hook.clone(),
-        }
-    }
 }
 
 // == impl EthApi<N: Network> generic methods ==
@@ -351,39 +329,44 @@ impl<N: Network> EthApi<N> {
     /// Enables or disables, based on the single boolean argument, the automatic mining of new
     /// blocks with each new transaction submitted to the network.
     ///
+    /// Interval mining, if enabled, keeps running.
+    ///
     /// Handler for ETH RPC call: `evm_setAutomine`
     pub async fn anvil_set_auto_mine(&self, enable_automine: bool) -> Result<()> {
         rpc_info!("evm_setAutomine");
-        if self.miner.is_auto_mine() {
-            if enable_automine {
-                return Ok(());
-            }
-            self.miner.set_mining_mode(MiningMode::None);
-        } else if enable_automine {
+        if self.miner.is_auto_mine() == enable_automine {
+            return Ok(());
+        }
+        let auto = if enable_automine {
             let listener = self.pool.add_ready_listener();
             let window = self.backend.node_config.read().await.transaction_coalescing_window;
-            let mode = MiningMode::instant(1_000, listener).with_coalescing_window(window);
-            self.miner.set_mining_mode(mode);
-        }
+            MiningMode::instant(1_000, listener).with_coalescing_window(window).into_parts().0
+        } else {
+            None
+        };
+        self.miner.update_mining_mode(|mode| MiningMode::from_parts(auto, mode.into_parts().1));
         Ok(())
     }
 
     /// Sets the mining behavior to interval with the given interval (seconds)
     ///
+    /// Interval mining replaces automine. An interval of zero only stops interval mining.
+    ///
     /// Handler for ETH RPC call: `evm_setIntervalMining`
     pub fn anvil_set_interval_mining(&self, secs: u64) -> Result<()> {
         rpc_info!("evm_setIntervalMining");
-        let mining_mode = if secs == 0 {
-            MiningMode::None
-        } else {
+        let interval = (secs != 0).then(|| {
             let block_time = Duration::from_secs(secs);
 
             // This ensures that memory limits are stricter in interval-mine mode
             self.backend.update_interval_mine_block_time(block_time);
 
-            MiningMode::FixedBlockTime(FixedBlockTimeMiner::new(block_time))
-        };
-        self.miner.set_mining_mode(mining_mode);
+            FixedBlockTimeMiner::new(block_time)
+        });
+        self.miner.update_mining_mode(|mode| {
+            let auto = if interval.is_none() { mode.into_parts().0 } else { None };
+            MiningMode::from_parts(auto, interval)
+        });
         Ok(())
     }
 
@@ -1257,12 +1240,7 @@ impl<N: Network> EthApi<N> {
     pub async fn block_transaction_count_by_hash(&self, hash: B256) -> Result<Option<U256>> {
         rpc_info!("eth_getBlockTransactionCountByHash");
         let block = self.backend.block_by_hash(hash).await?;
-        let txs = block.map(|b| match b.transactions() {
-            BlockTransactions::Full(txs) => U256::from(txs.len()),
-            BlockTransactions::Hashes(txs) => U256::from(txs.len()),
-            BlockTransactions::Uncle => U256::ZERO,
-        });
-        Ok(txs)
+        Ok(block.map(|b| U256::from(b.transactions().len())))
     }
 
     /// Returns the number of uncles in a block with given hash.
@@ -1912,6 +1890,16 @@ impl EthApi<FoundryNetwork> {
             }
         };
         Ok(block_request)
+    }
+
+    /// Pending requests and the fork block itself use local state.
+    fn pre_fork_block(
+        &self,
+        request: &BlockRequest<FoundryTxEnvelope>,
+    ) -> Option<(ClientFork, u64)> {
+        let BlockRequest::Number(number) = *request else { return None };
+        let fork = self.get_fork()?;
+        fork.predates_fork(number).then_some((fork, number))
     }
 
     /// Returns account information after replaying a block through a transaction index.
@@ -2944,11 +2932,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_getBalance");
         let block_request = self.block_request(block_number).await?;
 
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             return Ok(fork.get_balance(address, number).await?);
         }
 
@@ -2966,11 +2950,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_getAccount");
         let block_request = self.block_request(block_number).await?;
 
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             return Ok(fork.get_account(address, number.into()).await?);
         }
 
@@ -3025,11 +3005,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_getStorageAt");
         let block_request = self.block_request(block_number).await?;
 
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             return Ok(B256::from(
                 fork.storage_at(address, index, Some(BlockNumber::Number(number))).await?,
             ));
@@ -3061,11 +3037,7 @@ impl EthApi<FoundryNetwork> {
 
         let block_request = self.block_request(block_number).await?;
 
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             let mut result: HashMap<Address, Vec<B256>> = HashMap::default();
             for (address, slots) in requests {
                 let mut values = Vec::with_capacity(slots.len());
@@ -3282,12 +3254,7 @@ impl EthApi<FoundryNetwork> {
         }
 
         let block = self.backend.block_by_number(block_number).await?;
-        let txs = block.map(|b| match b.transactions() {
-            BlockTransactions::Full(txs) => U256::from(txs.len()),
-            BlockTransactions::Hashes(txs) => U256::from(txs.len()),
-            BlockTransactions::Uncle => U256::ZERO,
-        });
-        Ok(txs)
+        Ok(block.map(|b| U256::from(b.transactions().len())))
     }
 
     /// Returns the code at given address at given time (block number).
@@ -3296,11 +3263,7 @@ impl EthApi<FoundryNetwork> {
     pub async fn get_code(&self, address: Address, block_number: Option<BlockId>) -> Result<Bytes> {
         rpc_info!("eth_getCode");
         let block_request = self.block_request(block_number).await?;
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             return Ok(fork.get_code(address, number).await?);
         }
         self.backend.get_code(address, Some(block_request)).await
@@ -3735,11 +3698,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_call");
         ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             if overrides.has_state() || overrides.has_block() {
                 return Err(BlockchainError::EvmOverrideError(
                     "not available on past forked blocks".to_string(),
@@ -3828,10 +3787,7 @@ impl EthApi<FoundryNetwork> {
         }
 
         let block_request = self.block_request(Some(bundle.state_block_number.into())).await?;
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, _)) = self.pre_fork_block(&block_request) {
             return Ok(fork.call_bundle(bundle).await?);
         }
 
@@ -3911,11 +3867,7 @@ impl EthApi<FoundryNetwork> {
                 error => error,
             })?;
 
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             let block_id = match block_id {
                 Some(BlockId::Hash(hash)) => BlockId::Hash(hash),
                 _ => number.into(),
@@ -4005,11 +3957,7 @@ impl EthApi<FoundryNetwork> {
         let deadline = Instant::now() + REPLAY_TIMEOUT;
         ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             if state_override.is_some() {
                 return Err(BlockchainError::EvmOverrideError(
                     "not available on past forked blocks".to_string(),
@@ -4636,14 +4584,21 @@ impl EthApi<FoundryNetwork> {
             // unwind blocks this call already mined, and so an interval's time increase stays
             // paired with the block it was applied for.
             let _mining_guard = this.backend.lock_mining_owned().await;
+            let time = this.backend.time();
             // mine all the blocks
-            for _ in 0..blocks.saturating_to::<u64>() {
-                // If we have an interval, jump forwards in time to the "next" timestamp
-                let pending_increase =
-                    interval.map(|interval| this.backend.time().apply_time_increase(interval));
+            for index in 0..blocks.saturating_to::<u64>() {
+                // With an interval, the first block jumps forwards in time by it and later blocks
+                // follow their parent plus it, so time spent mining cannot widen a gap.
+                let pending_increase = interval.map(|interval| {
+                    if interval > 0 && index > 0 {
+                        time.apply_logical_time_increase(interval)
+                    } else {
+                        time.apply_time_increase(interval)
+                    }
+                });
                 if let Err(error) = this.mine_one_locked(pin_timestamp).await {
                     if let Some(pending) = pending_increase {
-                        this.backend.time().revert_time_increase(pending);
+                        time.revert_time_increase(pending);
                     }
                     return Err(error);
                 }
@@ -5400,11 +5355,7 @@ impl EthApi<FoundryNetwork> {
         overrides: EvmOverrides,
     ) -> Result<u128> {
         let block_request = self.block_request(block_number).await?;
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             if overrides.has_state() || overrides.has_block() {
                 return Err(BlockchainError::EvmOverrideError(
                     "not available on past forked blocks".to_string(),
@@ -5791,10 +5742,7 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<u64> {
         let block_request = self.block_request(block_number).await?;
 
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             return Ok(fork.get_nonce(address, number).await?);
         }
 

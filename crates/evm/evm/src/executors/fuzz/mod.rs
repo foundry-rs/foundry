@@ -42,10 +42,10 @@ use std::{
 mod frontier;
 mod input_to_state;
 mod types;
-pub use frontier::FuzzBranchFrontier;
 use frontier::FuzzBranchFrontierArtifact;
+pub use frontier::{FuzzBranchFrontier, comparison_result};
 pub(super) use frontier::{
-    FuzzFrontierRecorder, StatefulFuzzBranchFrontierArtifact, comparison_result, merge_frontiers,
+    FuzzFrontierRecorder, StatefulFuzzBranchFrontierArtifact, merge_frontiers,
     write_frontier_artifact,
 };
 pub(super) use input_to_state::input_to_state_patches;

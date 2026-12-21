@@ -272,104 +272,74 @@ fn initialize_tempo_genesis(
     test_accounts: &[Address],
     hardfork: FoundryHardfork,
 ) -> Result<bool, TempoPrecompileError> {
-    // Initialize base Tempo genesis (precompiles and tokens)
     let initialized = initialize_tempo_genesis_inner(ADMIN, SENDER, hardfork.into())?;
+    // A genesis that already has the tokens, such as one passed with `--init`, may lack the
+    // ones added later, such as OUSD.
+    let factory = TIP20Factory::new();
+    let mut tokens = Vec::with_capacity(FEE_TOKENS.len());
+    for token in FEE_TOKENS {
+        if factory.is_tip20(token)? {
+            tokens.push(token);
+        }
+    }
 
-    let mint_amount = TEST_ACCOUNT_FEE_TOKEN_BALANCE;
-
-    (|| -> Result<bool, TempoPrecompileError> {
-        // A genesis that already has the tokens, such as one passed with `--init`, may lack the
-        // ones added later, such as OUSD.
-        let factory = TIP20Factory::new();
-        let mut tokens = Vec::with_capacity(FEE_TOKENS.len());
-        for token in FEE_TOKENS {
-            if factory.is_tip20(token)? {
-                tokens.push(token);
+    let mint = |accounts: &[Address]| -> Result<(), TempoPrecompileError> {
+        for &address in &tokens {
+            let mut token = TIP20Token::from_address(address)?;
+            for &to in accounts {
+                token
+                    .mint(ADMIN, ITIP20::mintCall { to, amount: TEST_ACCOUNT_FEE_TOKEN_BALANCE })?;
             }
         }
+        Ok(())
+    };
+    mint(test_accounts)?;
 
-        // Mint fee tokens to test accounts
-        for &token_address in &tokens {
-            let mut token = TIP20Token::from_address(token_address)?;
-            for &account in test_accounts {
-                token.mint(ADMIN, ITIP20::mintCall { to: account, amount: mint_amount })?;
+    // Each test account authorizes its own secp256k1 key.
+    let mut keychain = AccountKeychain::new();
+    for &account in test_accounts {
+        // Seed tx_origin so ensure_admin_caller passes on T2+ (requires
+        // tx_origin != zero && tx_origin == msg_sender).
+        keychain.set_tx_origin(account)?;
+        // From T14 `authorize_key` reads the caller's account without loading it, as a
+        // transaction's sender is already warm; load it here the same way.
+        StorageCtx.with_account_info(account, |_| Ok(()))?;
+        keychain.authorize_key(
+            account,
+            account,
+            SignatureType::Secp256k1,
+            KeyRestrictions {
+                expiry: u64::MAX,     // never expires
+                enforceLimits: false, // no spending limits
+                limits: vec![],
+                allowAnyCalls: true,
+                allowedCalls: vec![],
+            },
+            None,
+        )?;
+    }
+
+    let mut fee_manager = TipFeeManager::new();
+    fee_manager.initialize()?;
+
+    let defaults = [ALPHA_USD_ADDRESS, BETA_USD_ADDRESS, THETA_USD_ADDRESS];
+    for (i, &account) in test_accounts.iter().enumerate() {
+        let token = defaults.get(i).copied().unwrap_or(PATH_USD_ADDRESS);
+        fee_manager.set_user_token(account, IFeeManager::setUserTokenCall { token })?;
+    }
+
+    // Fund both directions of each FeeAMM pair for fee swaps.
+    mint(&[TIP_FEE_MANAGER_ADDRESS])?;
+    let liquidity_amount = U256::from(10u64.pow(10));
+    for &user_token in &tokens {
+        for &validator_token in &tokens {
+            if user_token != validator_token {
+                fee_manager.mint(ADMIN, user_token, validator_token, liquidity_amount, ADMIN)?;
             }
         }
+    }
 
-        // Register secp256k1 keys for test accounts in the AccountKeychain
-        // This allows them to sign Tempo transactions using their private keys.
-        // The key ID is the account address itself (standard for secp256k1 keys).
-        let mut keychain = AccountKeychain::new();
-        for &account in test_accounts {
-            // Seed tx_origin so ensure_admin_caller passes on T2+ (requires
-            // tx_origin != zero && tx_origin == msg_sender).
-            keychain.set_tx_origin(account)?;
-            // From T14 `authorize_key` reads the caller's account without loading it, as a
-            // transaction's sender is already warm; load it here the same way.
-            StorageCtx.with_account_info(account, |_| Ok(()))?;
-            keychain.authorize_key(
-                account, // msg_sender (root account authorizes its own key)
-                account, // key ID = account address for secp256k1
-                SignatureType::Secp256k1,
-                KeyRestrictions {
-                    expiry: u64::MAX,     // never expires
-                    enforceLimits: false, // no spending limits
-                    limits: vec![],
-                    allowAnyCalls: true,
-                    allowedCalls: vec![],
-                },
-                None,
-            )?;
-        }
-
-        // Initialize TipFeeManager and set default fee tokens for test accounts
-        // Alice (0) -> AlphaUSD, Bob (1) -> BetaUSD, Charlie (2) -> ThetaUSD, others -> PathUSD
-        let mut fee_manager = TipFeeManager::new();
-        fee_manager.initialize()?;
-
-        for (i, &account) in test_accounts.iter().enumerate() {
-            let fee_token = match i {
-                0 => ALPHA_USD_ADDRESS, // Alice
-                1 => BETA_USD_ADDRESS,  // Bob
-                2 => THETA_USD_ADDRESS, // Charlie
-                _ => PATH_USD_ADDRESS,  // Everyone else
-            };
-            fee_manager
-                .set_user_token(account, IFeeManager::setUserTokenCall { token: fee_token })?;
-        }
-
-        // Mint fee tokens to the FeeManager contract for liquidity operations
-        for &token_address in &tokens {
-            let mut token = TIP20Token::from_address(token_address)?;
-            token.mint(
-                ADMIN,
-                ITIP20::mintCall { to: TIP_FEE_MANAGER_ADDRESS, amount: mint_amount },
-            )?;
-        }
-
-        // Mint pairwise FeeAMM liquidity for all fee token pairs (both directions)
-        // This enables EIP-1559/legacy transactions by allowing fee swaps between tokens
-        // Liquidity amount: 10^10 tokens (matching Tempo genesis)
-        let liquidity_amount = U256::from(10u64.pow(10));
-
-        // Create bidirectional liquidity pools between all fee tokens
-        // Pools are directional: user_token -> validator_token
-        for &user_token in &tokens {
-            for &validator_token in &tokens {
-                if user_token != validator_token {
-                    fee_manager.mint(
-                        ADMIN,
-                        user_token,
-                        validator_token,
-                        liquidity_amount,
-                        ADMIN,
-                    )?;
-                }
-            }
-        }
-
-        Ok(initialized)
-    })()
+    Ok(initialized)
 }
 
 /// Returns the name of a native precompile active at `hardfork`, using Tempo's execution lookup.

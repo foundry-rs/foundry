@@ -153,12 +153,7 @@ fn send_eip7702_auth_disclosure_declined(cmd: _) {
     .stdin("n\n")
     .assert_success()
     .stdout_eq(str![""])
-    .stderr_eq(str![[r#"
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+    .stderr_eq(format!("{EIP7702_PROMPT}Aborted.\n"));
 }
 
 #[casttest]
@@ -227,13 +222,9 @@ async fn batch_send_eip7702_auth_disclosure(cmd: _) {
         .stdin("n\n")
         .assert_success()
         .stdout_eq(str![""])
-        .stderr_eq(str![[r#"
-Building batch transaction with 1 call(s)...
-Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
-
-Continue anyway? [y/N] Aborted.
-
-"#]]);
+        .stderr_eq(format!(
+            "Building batch transaction with 1 call(s)...\n{EIP7702_PROMPT}Aborted.\n"
+        ));
 
     let (_api, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     cmd.cast_fuse()

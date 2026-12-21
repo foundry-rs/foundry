@@ -11,10 +11,10 @@ use crate::{
     progress::ScriptProgress,
     receipts::is_mined_receipt_for,
     recovery::recovery_exists,
-    sequence::{DelegatedResolution, ScriptSequenceKind, blocked_pending},
+    sequence::{DelegatedResolution, ScriptSequenceKind},
     session::{SignerScope, script_session_expected_sender_if_configured},
 };
-use alloy_network::{AnyNetwork, ReceiptResponse};
+use alloy_network::AnyNetwork;
 use alloy_primitives::{Address, B256, map::AddressHashSet};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
@@ -439,7 +439,10 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
                     .context("resolved transaction is not available from the recovery endpoint")?;
                 sequence.resolve_delegated_hash(attempt_id, hash, &transaction)?;
             }
-            let progress = ScriptProgress::default();
+            let progress = ScriptProgress::new(
+                self.script_config.config.transaction_timeout,
+                self.args.confirmations,
+            );
             // Every sequence is reconciled even after one fails, so a failing chain does not leave
             // the receipts of later chains unrecorded.
             let mut errors = Vec::new();
@@ -459,8 +462,7 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
                         if let Some(hash) =
                             sequence.signed_payload(index, operation).map(|s| s.hash)
                             && !deployment.pending.contains(&hash)
-                            && !deployment.reverted.contains(&hash)
-                            && !deployment.receipts.iter().any(|r| r.transaction_hash() == hash)
+                            && !deployment.is_completed(hash)
                             && let Some(receipt) = provider.get_transaction_receipt(hash).await?
                             && is_mined_receipt_for(&receipt, hash)
                         {
@@ -470,20 +472,10 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
                     if sequence.sequences()[index].pending.is_empty() {
                         return Ok(None);
                     }
-                    let (durable_hashes, replayable_hashes) = sequence.submission_hashes(index);
-                    let blocked = blocked_pending(sequence.sequences(), index);
+                    let hashes = sequence.pending_hashes(index);
+                    let deployment = &mut sequence.sequences_mut()[index];
                     Ok::<_, eyre::Report>(Some(
-                        progress
-                            .wait_for_pending(
-                                index,
-                                &mut sequence.sequences_mut()[index],
-                                &provider,
-                                self.script_config.config.transaction_timeout,
-                                self.args.confirmations,
-                                (&durable_hashes, &replayable_hashes),
-                                &blocked,
-                            )
-                            .await,
+                        progress.wait_for_pending(index, deployment, &provider, hashes).await,
                     ))
                 }
                 .await;
