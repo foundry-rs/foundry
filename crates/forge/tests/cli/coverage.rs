@@ -3554,6 +3554,59 @@ FNDA:0,M.g3
     );
 }
 
+// The statement, line and function items of code that two external functions with the same body run
+// as one block all report no hits, so the line summary agrees with the lines.
+#[forgetest]
+fn shared_code_has_no_hits_on_any_item_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "M.sol",
+        r#"
+contract M {
+    uint256 public t;
+    function g2() external { t = t + 7; }
+    function g3() external { t = t + 7; }
+}
+"#,
+    );
+    prj.add_test(
+        "M.t.sol",
+        r#"
+import "../src/M.sol";
+
+contract MTest {
+    function testRun() public {
+        M m = new M();
+        m.g2();
+        m.g2();
+        m.g3();
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/M.sol
+DA:6,0
+FN:6,M.g2
+FNDA:0,M.g2
+DA:7,0
+FN:7,M.g3
+FNDA:0,M.g3
+FNF:2
+FNH:0
+LF:2
+LH:0
+BRF:0
+BRH:0
+end_of_record
+
+"#]],
+    );
+}
+
 // An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
 // calls only when nothing else can run that function. Every `never` below is not compiled and its
 // function runs another way, so no arm may report hits, while the live control reports its own.
