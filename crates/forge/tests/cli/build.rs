@@ -325,16 +325,29 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
         .args(["test", "--list", "--json", "--match-path", "native/**"])
         .assert_json_stdout(listing);
 
-    // External tests under the script root have no native compiler job to recover.
+    // Only the external compiler has inputs. Falling back to the project would compile Excluded.
+    let excluded = prj.add_test("Excluded.t.sol", "contract Excluded {");
     prj.create_file(
         "cache/test-failures",
         r#"{"version":1,"failures":[
             {"contract":"native/src/lib.fe:Counter","test":"testExternalArtifactIsDeployable"}
         ]}"#,
     );
-    let mut rerun = prj.forge_command();
-    rerun.env("FOUNDRY_SCRIPT", "native");
-    rerun.args(["test", "--rerun", "--list", "--json"]).assert_json_stdout(listing);
+    let rerun = || {
+        let mut cmd = prj.forge_command();
+        cmd.env("FOUNDRY_SRC", "empty");
+        cmd.env("FOUNDRY_SCRIPT", "native");
+        cmd.args(["test", "--rerun", "--json", "--match-path", "native/**", "--mc", "^Counter$"]);
+        cmd
+    };
+    rerun().arg("--list").assert_json_stdout(listing);
+    rerun().assert_json_stdout(
+        r#"{"native/src/lib.fe:Counter":{
+        "test_results":{"testExternalArtifactIsDeployable()":{"status":"Success","...":"{...}"}},
+        "...":"{...}"
+    }}"#,
+    );
+    fs::remove_file(excluded).unwrap();
 
     cmd.forge_fuse()
         .args(["coverage", "--report", "lcov", "--match-contract", "^Counter$"])

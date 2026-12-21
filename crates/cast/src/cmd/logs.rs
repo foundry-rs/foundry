@@ -1,5 +1,4 @@
 use super::MAX_CONCURRENT_RPC_REQUESTS;
-use crate::args::encode_event_topic;
 use alloy_consensus::BlockHeader;
 use alloy_dyn_abi::{EventExt, Specifier};
 use alloy_ens::NameOrAddress;
@@ -304,7 +303,7 @@ fn event_topics(event: &Event, args: &[String]) -> Result<[Topic; 4]> {
         topics.push(if arg.is_empty() {
             Topic::default()
         } else {
-            Topic::from(encode_event_topic(&kind.coerce_str(arg)?))
+            Topic::from(kind.coerce_str(arg)?.encode_topic())
         });
     }
     topics.resize(4, Topic::default());

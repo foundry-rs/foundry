@@ -41,7 +41,7 @@ use std::{
 };
 
 pub use super::env::{BlobExcessGasAndPrice, BlockEnv, SpecId};
-pub use evm2::{AccountInfo, bytecode::Bytecode};
+pub use evm2::{AccountInfo, bytecode::Bytecode, constants::BLOCK_HASH_HISTORY};
 pub use foundry_evm_core::{backend::RevertStateSnapshotAction, state_snapshot::StateSnapshots};
 pub use foundry_fork_db::{DatabaseError, DatabaseResult};
 
@@ -53,9 +53,6 @@ pub type BlockchainDbMeta = foundry_fork_db::cache::BlockchainDbMeta<BlockEnv>;
 
 /// The RPC-backed fork cache handle.
 pub type SharedBackend<N> = foundry_fork_db::SharedBackend<N, BlockEnv>;
-
-/// Number of preceding block hashes available to the EVM's `BLOCKHASH` opcode.
-pub(crate) const BLOCKHASH_HISTORY: u64 = 256;
 
 /// Execution inputs needed to replay a locally stored Monad block faithfully.
 #[cfg(feature = "monad")]
@@ -96,7 +93,7 @@ impl<'de> Deserialize<'de> for ForkReplayedBlock {
 /// Inserts a block hash, discards entries outside the EVM-visible cache, and returns its head.
 pub(crate) fn cache_block_hash(block_hashes: &mut U256Map<B256>, number: U256, hash: B256) -> U256 {
     let head = block_hashes.keys().copied().max().map_or(number, |head| head.max(number));
-    let min_number = head.saturating_sub(U256::from(BLOCKHASH_HISTORY));
+    let min_number = head.saturating_sub(U256::from(BLOCK_HASH_HISTORY));
     block_hashes.retain(|cached, _| *cached >= min_number && *cached <= head);
     if number >= min_number {
         block_hashes.insert(number, hash);
