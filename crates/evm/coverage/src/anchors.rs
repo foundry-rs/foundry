@@ -735,7 +735,12 @@ impl<'a> AnchorIndex<'a> {
             }
             let push_pc = self.pcs[push] as usize;
             let jump = push_pc + (self.bytecode[push_pc] - opcode::PUSH0) as usize + 1;
-            if !(reach.span)(source, &bytes, loc)? {
+            if (reach.span)(source, &bytes, loc)? {
+                // A jump in code that other functions also run enters for them too.
+                if self.selectors_reaching(push + 1).iter().any(|&s| !(reach.selector)(s, loc)) {
+                    return None;
+                }
+            } else {
                 match self.bytecode.get(jump)? {
                     &opcode::JUMPI if self.bytecode.get(jump + 1) != Some(&opcode::JUMPDEST) => {
                         entries.push((jump as u32, true));
