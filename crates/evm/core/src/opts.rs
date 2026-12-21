@@ -813,20 +813,21 @@ impl EvmOpts {
         let cached_anvil = self.fork_endpoint.as_ref().is_some_and(|identity| {
             identity.endpoint == fork_url && identity.reported_hardfork.is_some()
         });
-        let chain_id = async {
-            provider.get_chain_id().await.wrap_err("failed to retrieve chain ID from fork endpoint")
-        };
         let (node_info, execution_chain_id) = if cached_anvil {
-            let node_info = node_info_probe.request(provider).await?;
-            let chain_id = match &node_info {
-                Some(node_info) => node_info.environment.chain_id,
-                None => chain_id.await?,
-            };
-            (node_info, chain_id)
+            // The cached identity makes the probe strict, so it returns node info or an error.
+            let node_info = node_info_probe
+                .request(provider)
+                .await?
+                .ok_or_eyre("cached Anvil fork endpoint returned no node info")?;
+            let chain_id = node_info.environment.chain_id;
+            (Some(node_info), chain_id)
         } else {
-            // Neither answer depends on the other, so both requests share one round trip.
-            let (node_info, chain_id) = tokio::join!(node_info_probe.request(provider), chain_id);
-            (node_info?, chain_id?)
+            // Neither answer depends on the other, so both requests share one round trip. A probe
+            // error still wins over a chain ID error, so only the probe stops the pair early.
+            let chain_id = async { eyre::Ok(provider.get_chain_id().await) };
+            let (node_info, chain_id) =
+                tokio::try_join!(node_info_probe.request(provider), chain_id)?;
+            (node_info, chain_id.wrap_err("failed to retrieve chain ID from fork endpoint")?)
         };
         Self::resolve_fork_endpoint_identity(
             provider,
