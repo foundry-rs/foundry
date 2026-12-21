@@ -957,6 +957,24 @@ Ran 1 test for script/Deploy.s.sol:Deploy[..]
 }
 
 #[forgetest]
+fn rerun_keeps_script_profile_suffix(prj: _, cmd: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    prj.add_test("Default.t.sol", IMPORT_DEPLOY);
+    prj.create_file(
+        "cache/test-failures",
+        r#"{"version":1,"failures":[{"contract":"script/Deploy.s.sol:Deploy.prod","test":"testDeploy"}]}"#,
+    );
+
+    // A build of only the prod importer would record `Deploy`, which also selects the default job.
+    for _ in 0..2 {
+        cmd.forge_fuse().args(["test", "--rerun", "--json"]).assert_json_stdout_with_status(
+            false,
+            r#"{"script/Deploy.s.sol:Deploy.prod":"{...}"}"#,
+        );
+    }
+}
+
+#[forgetest]
 fn filtered_tests_keep_inline_config_across_script_names(prj: _, cmd: _) {
     add_prod_deploy(
         &prj,
