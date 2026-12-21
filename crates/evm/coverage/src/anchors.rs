@@ -599,7 +599,11 @@ impl<'a> AnchorIndex<'a> {
                 .unwrap_or(lowest)
         });
         match entry {
-            Some(_) => ItemAnchor::from_instruction(entry, self.ic_pc_map, item_id, loc),
+            Some(_) => self.unshared(
+                ItemAnchor::from_instruction(entry, self.ic_pc_map, item_id, loc)?,
+                loc,
+                reaches,
+            ),
             None => self.simple_unshared(item_id, loc, reaches),
         }
     }
@@ -618,7 +622,17 @@ impl<'a> AnchorIndex<'a> {
         loc: &SourceLocation,
         reaches: &dyn Fn([u8; 4], &SourceLocation) -> bool,
     ) -> eyre::Result<ItemAnchor> {
-        let anchor = self.simple(item_id, loc)?;
+        self.unshared(self.simple(item_id, loc)?, loc, reaches)
+    }
+
+    /// Returns the anchor, or fails when external functions that do not reach the function of
+    /// `loc` enter its code, as [`Self::simple_unshared`] describes.
+    fn unshared(
+        &self,
+        anchor: ItemAnchor,
+        loc: &SourceLocation,
+        reaches: &dyn Fn([u8; 4], &SourceLocation) -> bool,
+    ) -> eyre::Result<ItemAnchor> {
         if let Ok(ic) = self.pcs.binary_search(&anchor.instruction)
             && let Ok(pc) = self.block_start(ic)
         {
