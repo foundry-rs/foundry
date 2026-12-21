@@ -43,18 +43,21 @@ def mean_of(value, key):
 
 
 def runs_overlap(base, candidate, key):
-    """Returns whether the median nightly run was no slower than the slowest stable run.
+    """Returns whether the median nightly run was no slower than the second-slowest stable run.
 
     The runner's speed can change between the stable and nightly runs, so a mean delta counts as
-    a regression only when the typical nightly run is slower than every stable run. Using the
-    nightly median rather than its fastest run keeps one outlier run from hiding a slowdown of
-    every other run. Results without run statistics never overlap.
+    a regression only when the typical nightly run is slower than the stable runs. Each side
+    ignores one outlier run, which would otherwise hide a slowdown of every other run: the
+    nightly side by using its median, the stable side by skipping its slowest run. Results
+    without run statistics never overlap.
     """
     if not isinstance(base, dict) or not isinstance(candidate, dict):
         return False
-    if "max" not in base or "median" not in candidate:
+    times = base.get("times")
+    if not isinstance(times, list) or not times or "median" not in candidate:
         return False
-    slowest = positive_number(base["max"], f"{key} stable max")
+    times = sorted(positive_number(time, f"{key} stable time") for time in times)
+    slowest = times[-2] if len(times) > 1 else times[0]
     median = positive_number(candidate["median"], f"{key} nightly median")
     return median <= slowest
 
