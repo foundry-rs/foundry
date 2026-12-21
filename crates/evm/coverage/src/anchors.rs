@@ -172,7 +172,7 @@ pub fn find_anchors(
                 }
                 CoverageItemKind::Function { .. } => index
                     .function(item_id, anchor_loc, &reaches)
-                    .map(|anchor| (anchor, None, vec![])),
+                    .map(|(anchor, entries)| (anchor, None, entries)),
                 _ => index
                     .simple_unshared(item_id, anchor_loc, &reaches)
                     .map(|anchor| (anchor, None, vec![])),
@@ -254,7 +254,13 @@ struct SelectorReach {
     block_of: Vec<usize>,
     /// The selectors that reach each block.
     selectors: Vec<Vec<[u8; 4]>>,
+    /// The selectors whose dispatcher checks jump to each block, with the program counter of the
+    /// `JUMPI` of the check.
+    direct: Vec<Vec<([u8; 4], u32)>>,
 }
+
+/// An anchor with the jumps whose taken executions do not count for it.
+type Anchored = (ItemAnchor, Vec<(u32, bool)>);
 
 impl<'a> AnchorIndex<'a> {
     fn new(bytecode: &'a [u8], source_map: &'a SourceMap, ic_pc_map: &'a IcPcMap) -> Self {
@@ -591,7 +597,7 @@ impl<'a> AnchorIndex<'a> {
         item_id: u32,
         loc: &SourceLocation,
         reaches: &dyn Fn([u8; 4], &SourceLocation) -> bool,
-    ) -> eyre::Result<ItemAnchor> {
+    ) -> eyre::Result<Anchored> {
         let source = loc.source_id as i32;
         let start = self
             .entries
@@ -637,26 +643,64 @@ impl<'a> AnchorIndex<'a> {
         item_id: u32,
         loc: &SourceLocation,
         reaches: &dyn Fn([u8; 4], &SourceLocation) -> bool,
-    ) -> eyre::Result<ItemAnchor> {
+    ) -> eyre::Result<Anchored> {
         self.unshared(self.simple(item_id, loc)?, loc, reaches)
     }
 
     /// Returns the anchor, or fails when external functions that do not reach the function of
-    /// `loc` enter its code, as [`Self::simple_unshared`] describes.
+    /// `loc` enter its code, as [`Self::simple_unshared`] describes. The hits of such code count
+    /// when the code starts a block that those functions' dispatcher checks jump to, and the
+    /// anchor is in its straight line: the executions of these checks are not the function's.
     fn unshared(
         &self,
         anchor: ItemAnchor,
         loc: &SourceLocation,
         reaches: &dyn Fn([u8; 4], &SourceLocation) -> bool,
-    ) -> eyre::Result<ItemAnchor> {
-        if let Ok(ic) = self.pcs.binary_search(&anchor.instruction) {
-            let selectors = self.selectors_reaching(ic);
-            ensure!(
-                selectors.len() <= 1 || selectors.iter().all(|&selector| reaches(selector, loc)),
-                "the code of {loc} is shared by external functions that do not call its function"
-            );
+    ) -> eyre::Result<Anchored> {
+        let Ok(ic) = self.pcs.binary_search(&anchor.instruction) else {
+            return Ok((anchor, vec![]));
+        };
+        let foreign = self
+            .selectors_reaching(ic)
+            .iter()
+            .copied()
+            .filter(|&selector| !reaches(selector, loc))
+            .collect::<Vec<_>>();
+        // A function with no one else's selector in its way keeps its hits, even when it is the
+        // only one that enters.
+        if self.selectors_reaching(ic).len() <= 1 || foreign.is_empty() {
+            return Ok((anchor, vec![]));
         }
-        Ok(anchor)
+        let entries = self.foreign_entries(ic, &foreign);
+        entries.map(|entries| (anchor, entries)).ok_or_else(|| {
+            eyre::eyre!(
+                "the code of {loc} is shared by external functions that do not call its function"
+            )
+        })
+    }
+
+    /// Returns the conditional jumps of the dispatcher checks of the `foreign` selectors when
+    /// every one of them jumps straight to the block of the instruction `ic`, which no jump or
+    /// fall-through other than a call of its function skips to.
+    fn foreign_entries(&self, ic: usize, foreign: &[[u8; 4]]) -> Option<Vec<(u32, bool)>> {
+        let reach = self.selector_reach.get()?;
+        let block = reach.block_of[ic];
+        let start = self.block_start(ic).ok()?;
+        // The anchor must run on every entry of the block.
+        let start_ic = self.pcs.binary_search(&start).ok()?;
+        let straight = (start_ic..ic).all(|before| {
+            !matches!(self.bytecode.get(self.pcs[before] as usize), Some(&opcode::JUMPI))
+        });
+        let entries = foreign
+            .iter()
+            .map(|selector| {
+                let &(_, jump) = reach.direct[block].iter().find(|(s, _)| s == selector)?;
+                // The fall-through of the check must only be reached by the check.
+                (self.bytecode.get(jump as usize + 1) != Some(&opcode::JUMPDEST))
+                    .then_some((jump, true))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        straight.then_some(entries)
     }
 
     /// Returns the selectors of the external functions that can run the instruction `ic`.
@@ -696,6 +740,7 @@ impl<'a> AnchorIndex<'a> {
         let mut selectors = Vec::new();
         let mut successors = vec![Vec::new(); block_starts.len()];
         let mut reached = vec![Vec::<u32>::new(); block_starts.len()];
+        let mut direct = vec![Vec::new(); block_starts.len()];
         for &(target, push) in &self.jumps {
             let (Some(to), Some(&from)) = (block_at(target), block_of.get(push)) else { continue };
             let selector = self.selector_of(push, &contracts);
@@ -707,6 +752,11 @@ impl<'a> AnchorIndex<'a> {
                     });
                     if !reached[to].contains(&id) {
                         reached[to].push(id);
+                    }
+                    let push_pc = self.pcs[push] as usize;
+                    let jump = push_pc + (self.bytecode[push_pc] - opcode::PUSH0) as usize + 1;
+                    if self.bytecode.get(jump) == Some(&opcode::JUMPI) {
+                        direct[to].push((selector, jump as u32));
                     }
                 }
                 None => successors[from].push(to),
@@ -735,6 +785,7 @@ impl<'a> AnchorIndex<'a> {
         }
         SelectorReach {
             block_of,
+            direct,
             selectors: reached
                 .into_iter()
                 .map(|ids| ids.into_iter().map(|id| selectors[id as usize]).collect())
@@ -2716,7 +2767,7 @@ mod tests {
             let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
             assert_eq!(index.simple(0, &loc).unwrap().instruction, 0);
             assert_eq!(
-                index.function(0, &loc, &|_, _| false).unwrap().instruction,
+                index.function(0, &loc, &|_, _| false).unwrap().0.instruction,
                 expected,
                 "{source_map:?}"
             );
@@ -2955,7 +3006,7 @@ mod tests {
             let source_map = sourcemap::parse(source_map).unwrap();
             let ic_pc_map = IcPcMap::new(&bytecode);
             let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
-            assert_eq!(index.function(0, &loc, &|_, _| false).unwrap().instruction, expected);
+            assert_eq!(index.function(0, &loc, &|_, _| false).unwrap().0.instruction, expected);
         }
 
         // An exact-span instruction that nothing jumps to is not an entry, as in an inlined
@@ -2964,7 +3015,7 @@ mod tests {
         let source_map = sourcemap::parse("15:5:0;;10:20:0;;").unwrap();
         let ic_pc_map = IcPcMap::new(&bytecode);
         let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
-        assert_eq!(index.function(0, &loc, &|_, _| false).unwrap().instruction, 0);
+        assert_eq!(index.function(0, &loc, &|_, _| false).unwrap().0.instruction, 0);
     }
 
     /// Returns the `(instruction, jump)` of the anchors for the paths of an `if` spanning bytes
