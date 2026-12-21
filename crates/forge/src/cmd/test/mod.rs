@@ -332,9 +332,9 @@ pub(super) struct TestInputs {
 impl TestInputs {
     /// Only source and test roots are direct inputs. Scripts enter through imports.
     fn roots(config: &Config) -> impl Iterator<Item = PathBuf> {
-        let extensions = MultiCompilerLanguage::FILE_EXTENSIONS;
-        source_files_iter(&config.src, extensions)
-            .chain(source_files_iter(&config.test, extensions))
+        [&config.src, &config.test]
+            .into_iter()
+            .flat_map(|root| source_files_iter(root, MultiCompilerLanguage::FILE_EXTENSIONS))
     }
 
     pub(super) fn collect(
@@ -1606,8 +1606,7 @@ impl TestArgs {
     ) -> Result<(BTreeSet<PathBuf>, ProjectCompileOutput)> {
         let mut project = config.create_project(config.cache, true)?;
         let mut sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
-        // Script importers can be outside --match-path. Only explicit exclusions
-        // should remove source and fixture roots from a rerun listing.
+        // Importers can be outside --match-path. Only explicit exclusions apply to them.
         let exclude = test_filter.args().path_pattern_inverse.as_ref().filter(|_| self.list);
         let include = |path: &PathBuf| {
             exclude.is_none_or(|glob| !glob.is_match(source_name(path, &config.root)))
@@ -1648,10 +1647,13 @@ impl TestArgs {
         test_filter: &mut ProjectPathsAwareFilter,
         symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
     ) -> Result<(BTreeSet<PathBuf>, InputVersions, Option<Arc<InlineConfig>>)> {
+        let src_files = || source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS);
+        let test_files = || source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS);
+
         // An empty filter doesn't filter out anything.
         // We can still optimize slightly by excluding scripts.
         if test_filter.is_empty() {
-            return Ok((TestInputs::roots(config).collect(), InputVersions::new(), None));
+            return Ok((src_files().chain(test_files()).collect(), InputVersions::new(), None));
         }
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
@@ -1830,8 +1832,7 @@ impl TestArgs {
         };
         let (output, selected_sources, inline_config) = if self.list && filter.has_script_targets()
         {
-            let (_, output) = self.compile_test_abis(&config, &filter)?;
-            (output, BTreeSet::new(), None)
+            (self.compile_test_abis(&config, &filter)?.1, BTreeSet::new(), None)
         } else if self.list {
             let compiler = compiler().external_artifacts(false);
             // Once all script targets are excluded, do not add standalone scripts back.
@@ -1862,7 +1863,13 @@ impl TestArgs {
                 let compiler = if filter.is_empty() {
                     compiler()
                 } else {
-                    compiler().source_order_fallback(TestInputs::roots(&config))
+                    compiler().source_order_fallback(
+                        source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
+                            .chain(source_files_iter(
+                                &config.test,
+                                MultiCompilerLanguage::FILE_EXTENSIONS,
+                            )),
+                    )
                 };
                 compiler.files(files.iter().cloned()).input_versions(&versions).compile(&project)
             };
@@ -3060,8 +3067,8 @@ impl TestArgs {
             filter.path_pattern = self.path.clone();
         }
         let mut filter = filter.merge_with_config(config);
-        if let Some(record) = rerun_failures {
-            filter.select_rerun_failures(record, self.filter.test_pattern.as_ref());
+        if let Some(failures) = rerun_failures {
+            filter.select_rerun_failures(failures, self.filter.test_pattern.as_ref());
         }
         Ok(filter)
     }

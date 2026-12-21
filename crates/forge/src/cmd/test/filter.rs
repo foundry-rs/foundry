@@ -6,6 +6,7 @@ use foundry_common::{
     TestFilter, TestFunctionKind,
     external_compiler::is_builtin_compiler_source,
     fs::{canonicalize_path, normalize_path},
+    get_contract_name,
 };
 use foundry_compilers::{
     ArtifactId, ArtifactOutput, ConfigurableArtifacts, FileFilter, ProjectCompileOutput,
@@ -24,14 +25,13 @@ use std::{
 };
 
 mod rerun;
-use rerun::RerunPlan;
 
 pub(super) use rerun::RerunFailures;
 
 pub(super) type InputVersions = HashMap<PathBuf, Version>;
 
 /// A failed test persisted for `forge test --rerun`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RerunFailure {
     /// The test suite identifier (`path:contract_name`).
     pub contract: String,
@@ -157,6 +157,9 @@ impl FilterArgs {
             args_filter: self,
             paths: config.project_paths(),
             rerun_failures: None,
+            rerun_by_contract: HashMap::new(),
+            first_script: 0,
+            script_pattern: None,
             selected_scripts: None,
             script_names: HashMap::new(),
             has_selection_override: config.has_test_selection_override(),
@@ -239,7 +242,12 @@ impl fmt::Display for FilterArgs {
 pub struct ProjectPathsAwareFilter {
     args_filter: FilterArgs,
     paths: ProjectPathsConfig,
-    rerun_failures: Option<RerunPlan>,
+    rerun_failures: Option<Vec<RerunFailure>>,
+    /// Group by bare contract name so absolute paths and shortened script IDs still match.
+    rerun_by_contract: HashMap<String, Vec<usize>>,
+    /// Sorted script pairs follow ordinary failures, which override --match-test.
+    first_script: usize,
+    script_pattern: Option<regex::Regex>,
     /// Scripts selected by contract name during discovery, before suffixes can change.
     selected_scripts: Option<Vec<SelectedScript>>,
     /// Artifact paths whose cached names lack compiler suffixes.
@@ -268,6 +276,26 @@ impl ProjectPathsAwareFilter {
     /// Returns the project paths.
     pub const fn paths(&self) -> &ProjectPathsConfig {
         &self.paths
+    }
+
+    /// Sets exact contract/test pairs persisted by `forge test --rerun`.
+    pub fn set_rerun_failures(&mut self, failures: Vec<RerunFailure>) {
+        self.rerun_by_contract.clear();
+        let mut start = 0;
+        for suite in failures.chunk_by(|a, b| a.contract == b.contract) {
+            let name = original_name(get_contract_name(&suite[0].contract));
+            let end = start + suite.len();
+            self.rerun_by_contract.entry(name.to_owned()).or_default().extend(start..end);
+            start = end;
+        }
+        self.first_script = failures.len();
+        self.script_pattern = None;
+        self.rerun_failures = Some(failures);
+    }
+
+    /// Returns exact contract/test pairs persisted by `forge test --rerun`.
+    pub fn rerun_failures(&self) -> Option<&[RerunFailure]> {
+        self.rerun_failures.as_deref()
     }
 
     pub(in crate::cmd) const fn is_rerun(&self) -> bool {
@@ -467,14 +495,14 @@ impl ProjectPathsAwareFilter {
             }
         }
 
-        let failure_path = Path::new(failure_path);
-        let contract_path = Path::new(contract_path);
-        // The runner and current failure records use project-relative paths.
-        if failure_path.is_relative() && contract_path.is_relative() {
-            return failure_path == contract_path;
+        // Current records and runner IDs are usually both project-relative.
+        let (failed, current) = (Path::new(failure_path), Path::new(contract_path));
+        if failed.is_relative() && current.is_relative() {
+            return failed == current;
         }
 
-        let normalize = |path: &Path| {
+        let normalize = |path: &str| {
+            let path = Path::new(path);
             if let Ok(path) = path.strip_prefix(&self.paths.root) {
                 return path.to_path_buf();
             }
@@ -562,9 +590,16 @@ impl TestFilter for ProjectPathsAwareFilter {
         if !kind.is_any_test() || !self.args_filter.matches_test(&signature) {
             return false;
         }
-        let Some(plan) = &self.rerun_failures else { return true };
-        plan.failures_for_contract(contract_id).any(|failure| {
-            plan.matches_test(failure, &func.name, &signature)
+        let Some(failures) = &self.rerun_failures else { return true };
+        let name = original_name(get_contract_name(contract_id));
+        let Some(indices) = self.rerun_by_contract.get(name) else { return false };
+        indices.iter().any(|&i| {
+            let failure = &failures[i];
+            // Resolve legacy script names against the ABI before accepting an overload.
+            (failure.test == signature
+                || (failure.test == func.name
+                    && (i < self.first_script
+                        || self.script_pattern.as_ref().is_none_or(|p| p.is_match(&signature)))))
                 && self.matches_rerun_contract(&failure.contract, contract_id)
         })
     }

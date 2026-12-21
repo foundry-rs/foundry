@@ -5,9 +5,7 @@ use foundry_compilers::{
     multi::MultiCompilerSettings,
 };
 use foundry_test_utils::{
-    TestCommand, TestProject,
-    snapbox::cmd::OutputAssert,
-    str,
+    TestProject, str,
     util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION, read_string},
 };
 use regex::Regex;
@@ -682,12 +680,8 @@ Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
 const IMPORT_DEPLOY: &str = r#"import "../script/Deploy.s.sol";"#;
 const FAILING_SCRIPT: &str = r#"pragma solidity ^0.8.0;
 contract Deploy { function testDeploy() public pure { revert("broken"); } }"#;
-const DEPLOY_FAILURE: &str = r#"{"script/Deploy.s.sol:Deploy": {
-    "test_results": {"testDeploy()": {"status":"Failure", "reason":"broken", "...":"{...}"}},
-    "...":"{...}"
-}}"#;
 const FAILING_TEST: &str = "contract Selected { function testOther() public pure { revert(); } }";
-pub(super) const SCRIPT_PROFILES: &str = r#"[profile.default]
+const SCRIPT_PROFILES: &str = r#"[profile.default]
 additional_compiler_profiles = [{ name = "prod", via_ir = true }]
 compilation_restrictions = [{ paths = "test/Prod*.sol", via_ir = true }]
 "#;
@@ -705,11 +699,15 @@ fn assert_script_job(prj: &TestProject, version: &str, profile: &str) {
     assert!(entry.contains(&version.parse().unwrap(), profile));
 }
 
-fn check_deploy(prj: &TestProject, args: &[&str]) -> OutputAssert {
+fn check_deploy(prj: &TestProject, args: &[&str]) {
+    let expected = r#"{"script/Deploy.s.sol:Deploy": {
+        "test_results": {"testDeploy()": {"status":"Failure", "reason":"broken", "...":"{...}"}},
+        "...":"{...}"
+    }}"#;
     prj.forge_command()
         .args(["test", "--json"])
         .args(args)
-        .assert_json_stdout_with_status(false, DEPLOY_FAILURE)
+        .assert_json_stdout_with_status(false, expected);
 }
 
 #[forgetest]
@@ -999,24 +997,16 @@ contract Deploy {
 }
 
 const FAILURES: &str = "cache/test-failures";
-
-fn failures(prj: &TestProject) -> String {
-    read_string(prj.root().join(FAILURES))
-}
-
-fn rerun(prj: &TestProject, args: &[&str]) -> TestCommand {
-    let mut cmd = prj.forge_command();
-    cmd.args(["test", "--rerun", "--json"]).args(args);
-    cmd
-}
+const LIST_RERUN: [&str; 4] = ["test", "--rerun", "--list", "--json"];
 
 #[forgetest]
 fn rerun_filters_before_checking_script_jobs(prj: _, cmd: _) {
     add_prod_deploy(&prj, FAILING_SCRIPT);
     prj.add_test("Selected.t.sol", FAILING_TEST);
     cmd.arg("test").assert_failure();
-    let original = failures(&prj);
-    rerun(&prj, &["--list"]).assert_json_stdout(str![[r#"
+    let file = prj.root().join(FAILURES);
+    let original = read_string(&file);
+    cmd.forge_fuse().args(LIST_RERUN).assert_json_stdout(str![[r#"
 {
   "script/Deploy.s.sol": {"Deploy": ["testDeploy"]},
   "test/Selected.t.sol": {"Selected": ["testOther"]}
@@ -1025,46 +1015,48 @@ fn rerun_filters_before_checking_script_jobs(prj: _, cmd: _) {
     // Listing ordinary failures must not compile unrelated standalone scripts.
     prj.add_script("Broken.s.sol", "contract Broken {");
     for filter in [["--mt", "^testMissing"], ["--mc", "^Selected$"]] {
-        rerun(&prj, &["--list"])
+        cmd.forge_fuse()
+            .args(LIST_RERUN)
             .args(filter)
             .assert_json_stdout(r#"{"test/Selected.t.sol":{"Selected":["testOther"]}}"#);
     }
-    assert_eq!(failures(&prj), original);
+    assert_eq!(read_string(file), original);
 }
 
 #[forgetest]
-fn rerun_selects_signatures_within_each_script_suite(prj: _) {
-    prj.add_script(
-        "Deploy.s.sol",
-        r#"
-contract Deploy {
-    function testDrop() public {}
-    function testKeep() public {}
-    function testMore() public {}
-    function testOther() public {}
-}
-contract Second is Deploy {}
-"#,
-    );
+fn rerun_selects_signatures_within_each_script_suite(prj: _, cmd: _) {
+    let script = r#"contract Deploy {
+        function testDrop() public {}
+        function testKeep() public {}
+        function testMore() public {}
+        function testOther() public {}
+    }
+    contract Second is Deploy {}"#;
+    prj.add_script("Deploy.s.sol", script);
     prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
-    prj.create_file(
-        FAILURES,
-        r#"{"version":1,"failures":[
+    let record = r#"{"version":1,"failures":[
         {"contract":"script/Deploy.s.sol:Deploy","test":"testDrop()"},
         {"contract":"script/Deploy.s.sol:Deploy","test":"testKeep()"},
         {"contract":"script/Deploy.s.sol:Deploy","test":"testMore()"},
         {"contract":"script/Deploy.s.sol:Second","test":"testKeep()"},
         {"contract":"script/Deploy.s.sol:Deploy","test":"testOther()"}
-    ]}"#,
-    );
-    rerun(&prj, &["--nmt", "testDrop", "--list"]).assert_json_stdout(str![[r#"
-{
-  "script/Deploy.s.sol": {
-    "Deploy": ["testKeep", "testMore", "testOther"],
-    "Second": ["testKeep"]
-  }
+    ]}"#;
+    prj.create_file(FAILURES, record);
+    let expected = r#"{"script/Deploy.s.sol":{
+        "Deploy":["testKeep","testMore","testOther"], "Second":["testKeep"]
+    }}"#;
+    cmd.args(LIST_RERUN).args(["--nmt", "testDrop"]).assert_json_stdout(expected);
 }
-"#]]);
+
+fn check_deploy_list(prj: &TestProject, test: &str, args: &[&str]) {
+    let failure = json!({"contract": "script/Deploy.s.sol:Deploy", "test": test});
+    let record = json!({"version": 1, "failures": [failure]}).to_string();
+    let file = prj.create_file(FAILURES, &record);
+    prj.forge_command()
+        .args(LIST_RERUN)
+        .args(args)
+        .assert_json_stdout(r#"{"script/Deploy.s.sol":{"Deploy":["testDeploy"]}}"#);
+    assert_eq!(read_string(file), record);
 }
 
 #[forgetest]
@@ -1073,39 +1065,22 @@ fn rerun_list_respects_explicit_exclusions_without_losing_importers(prj: _) {
     prj.add_test("Fixture.sol", IMPORT_DEPLOY);
     prj.add_source("Broken.sol", "contract Broken {");
     prj.add_test("Broken.sol", "contract Broken {");
-    let record = r#"{"version":1,"failures":[
-        {"contract":"script/Deploy.s.sol:Deploy","test":"testDeploy()"}
-    ]}"#;
-    prj.create_file(FAILURES, record);
     // The importer is outside --mp. Only nested test directories match */test/*.
-    rerun(
-        &prj,
-        &["--list", "--mp", "script/*", "--nmp", "{src/Broken.sol,test/Broken.sol,*/test/*}"],
-    )
-    .assert_json_stdout(r#"{"script/Deploy.s.sol":{"Deploy":["testDeploy"]}}"#);
-    assert_eq!(failures(&prj), record);
+    let exclude = "{src/Broken.sol,test/Broken.sol,*/test/*}";
+    check_deploy_list(&prj, "testDeploy()", &["--mp", "script/*", "--nmp", exclude]);
 }
 
 #[forgetest]
-fn rerun_filters_legacy_script_overloads_by_signature(prj: _) {
-    prj.add_script(
-        "Deploy.s.sol",
-        r#"contract Deploy {
-            function testDeploy() public pure { revert(); }
-            function testDeploy(uint256) public pure {}
-        }"#,
-    );
+fn rerun_filters_legacy_script_overloads_by_signature(prj: _, cmd: _) {
+    let script = r#"contract Deploy {
+        function testDeploy() public pure { revert(); }
+        function testDeploy(uint256) public pure {}
+    }"#;
+    prj.add_script("Deploy.s.sol", script);
     prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
-    let record = r#"{"version":1,"failures":[
-        {"contract":"script/Deploy.s.sol:Deploy","test":"testDeploy"}
-    ]}"#;
-    prj.create_file(FAILURES, record);
     let filter = ["--mt", r"^testDeploy\(uint256\)$"];
-    rerun(&prj, &filter)
-        .arg("--list")
-        .assert_json_stdout(r#"{"script/Deploy.s.sol":{"Deploy":["testDeploy"]}}"#);
-    assert_eq!(failures(&prj), record);
-    rerun(&prj, &filter).assert_json_stdout(
+    check_deploy_list(&prj, "testDeploy", &filter);
+    cmd.args(["test", "--rerun", "--json"]).args(filter).assert_json_stdout(
         r#"{"script/Deploy.s.sol:Deploy":{
             "test_results":{"testDeploy(uint256)":{"status":"Success","...":"{...}"}},
             "...":"{...}"
