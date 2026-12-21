@@ -2173,7 +2173,7 @@ impl TestArgs {
                 }
 
                 // Record failures once after merging all network passes, including successful runs.
-                persist_run_failures(&config_for_mutation, &outcome);
+                persist_run_failures(&config_for_mutation, &outcome, output, &filter);
 
                 if let Some(replay) = &execution.replay_symbolic_artifact {
                     let target = &replay.artifact.test;
@@ -3585,35 +3585,45 @@ fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
     output
 }
 
-/// Replace the last run failures, clearing the record when the run succeeds.
-fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
-    if outcome.failed() == 0 {
+/// Store the failed signatures and the build that produced each script.
+fn persist_run_failures(
+    config: &Config,
+    outcome: &TestOutcome,
+    output: &ProjectCompileOutput,
+    filter: &ProjectPathsAwareFilter,
+) {
+    if outcome.failures().next().is_none() {
         let _ = fs::remove_file(&config.test_failures_file);
-    } else if fs::create_file(&config.test_failures_file).is_ok() {
-        let failures = outcome
+    } else {
+        let mut record = RerunFailures::default();
+        record.failures = outcome
             .results
             .iter()
             .flat_map(|(contract, suite)| {
-                suite
+                let mut failed_tests = suite
                     .failures()
                     .flat_map(|(name, result)| rerun_filter_matches(name, result))
-                    .chain(suite.blocked_tests.iter().map(String::as_str))
-                    .map(move |test| {
-                        // Only rerun the failed symbolic overload.
+                    .peekable();
+                let script = (failed_tests.peek().is_some() || !suite.blocked_tests.is_empty())
+                    && filter.record_script(output, &mut record, contract);
+                failed_tests.chain(suite.blocked_tests.iter().map(String::as_str)).map(
+                    move |test| {
                         let kind = TestFunctionKind::classify(test, false, true);
-                        let test = if kind.is_symbolic_test() {
+                        // Scripts need signatures even for bare invariant predicates.
+                        let test = if script && kind.is_invariant_test() && !test.contains('(') {
+                            format!("{test}()")
+                        } else if script || kind.is_symbolic_test() {
                             test.to_owned()
                         } else {
                             test.split('(').next().unwrap_or(test).to_owned()
                         };
                         RerunFailure { contract: contract.clone(), test }
-                    })
+                    },
+                )
             })
-            .collect::<Vec<_>>();
+            .collect();
 
-        if let Ok(output) = serde_json::to_string(&RerunFailures { version: 1, failures }) {
-            let _ = fs::write(&config.test_failures_file, output);
-        }
+        let _ = fs::write_json_file(&config.test_failures_file, &record);
     }
 }
 

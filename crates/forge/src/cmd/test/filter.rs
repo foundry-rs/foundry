@@ -292,10 +292,11 @@ impl ProjectPathsAwareFilter {
 
     /// Script inputs outside both discovery roots are only built directly by coverage.
     fn script_only(&self, path: &Path) -> bool {
-        self.paths.is_script(path)
+        // Reject source and test inputs before a script path miss can query the filesystem.
+        !self.paths.root.join(path).starts_with(&self.paths.sources)
             && is_builtin_compiler_source(path)
             && !self.paths.is_test(path)
-            && !self.paths.root.join(path).starts_with(&self.paths.sources)
+            && self.paths.is_script(path)
     }
 
     /// Rerun paths can be absolute, and even excluded scripts can match a contract
