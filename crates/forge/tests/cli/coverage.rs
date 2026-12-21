@@ -3691,6 +3691,58 @@ FNDA:2,Helper._bump
     assert_lcov(cmd.forge_fuse().args(optimized).arg("--use").arg(&solar), expected);
 }
 
+// The optimizer merges the revert of the same error in several functions into one stub. Each
+// function's guard jumps to it, and the executions of the guards of the other functions are not
+// the revert of this function.
+#[forgetest]
+fn shared_revert_stub_counts_the_guards_of_one_function_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "G.sol",
+        r#"
+contract G {
+    error NotOwner();
+    address public owner = msg.sender;
+    uint256 public x;
+    function setA(uint256 v) external { if (msg.sender != owner) revert NotOwner(); x = v; }
+    function setB(uint256 v) external { if (msg.sender != owner) revert NotOwner(); x = v + 1; }
+}
+"#,
+    );
+    prj.add_test(
+        "G.t.sol",
+        r#"
+import "../src/G.sol";
+
+contract Caller {
+    function a(G g) external { try g.setA(1) {} catch {} }
+    function b(G g) external { try g.setB(1) {} catch {} }
+}
+
+contract GTest {
+    function testRun() public {
+        G g = new G();
+        Caller c = new Caller();
+        for (uint256 i; i < 4; i++) g.setA(1);
+        for (uint256 i; i < 2; i++) c.a(g);
+        for (uint256 i; i < 3; i++) c.b(g);
+    }
+}
+"#,
+    );
+
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/G.sol
+...
+BRDA:9,1,0,3
+...
+"#]],
+    );
+}
+
 // An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
 // calls only when nothing else can run that function. Every `never` below is not compiled and its
 // function runs another way, so no arm may report hits, while the live control reports its own.
