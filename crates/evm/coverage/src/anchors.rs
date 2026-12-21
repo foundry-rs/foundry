@@ -266,13 +266,16 @@ struct SelectorReach {
     contracts: FxHashMap<i32, (u32, u32)>,
 }
 
+/// Whether the function that holds a source range can run the function that holds a location.
+type SpanReach<'a> = dyn Fn(usize, &Range<u32>, &SourceLocation) -> Option<bool> + 'a;
+
 /// Which functions can run the function that holds some code.
 struct Reach<'a> {
     /// Whether the external function with the selector can run the function that holds `loc`.
     selector: &'a dyn Fn([u8; 4], &SourceLocation) -> bool,
     /// Whether the function that holds the source range can run the function that holds `loc`, or
     /// `None` when no function holds the range.
-    span: &'a dyn Fn(usize, &Range<u32>, &SourceLocation) -> Option<bool>,
+    span: &'a SpanReach<'a>,
 }
 
 /// An anchor with the jumps whose taken executions do not count for it.
@@ -737,7 +740,12 @@ impl<'a> AnchorIndex<'a> {
             }
             let push_pc = self.pcs[push] as usize;
             let jump = push_pc + (self.bytecode[push_pc] - opcode::PUSH0) as usize + 1;
-            if !(reach.span)(source, &bytes, loc)? {
+            if (reach.span)(source, &bytes, loc)? {
+                // A jump in code that other functions also run enters for them too.
+                if self.selectors_reaching(push + 1).iter().any(|&s| !(reach.selector)(s, loc)) {
+                    return None;
+                }
+            } else {
                 match self.bytecode.get(jump)? {
                     &opcode::JUMPI if self.bytecode.get(jump + 1) != Some(&opcode::JUMPDEST) => {
                         entries.push((jump as u32, true));
