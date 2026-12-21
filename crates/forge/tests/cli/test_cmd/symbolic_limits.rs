@@ -1,4 +1,4 @@
-use super::symbolic_helpers::assert_symbolic_witness;
+use super::symbolic_helpers::{assert_symbolic_witness, symbolic_test};
 use foundry_common::sh_eprintln;
 use foundry_test_utils::{forgetest_init, str};
 use std::env;
@@ -78,12 +78,7 @@ contract SymbolicLimitsCalldataBudget {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkCalldataBudget",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkCalldataBudget")))
     .failure()
     .stdout_eq(str![[r#"
 ...

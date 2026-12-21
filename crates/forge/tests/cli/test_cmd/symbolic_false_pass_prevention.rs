@@ -1,4 +1,6 @@
-use super::symbolic_helpers::{assert_symbolic_witness, json_test_result};
+use super::symbolic_helpers::{
+    assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_contract_json,
+};
 use anvil::{NodeConfig, spawn};
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 use serde_json::Value;
@@ -137,12 +139,7 @@ contract SymbolicFalsePassPrevention is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicFalsePassPrevention",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicFalsePassPrevention")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -202,7 +199,7 @@ contract MergedTernary is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "MergedTernary"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("MergedTernary")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -268,12 +265,7 @@ contract MergedShortCircuit is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "MergedShortCircuit",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("MergedShortCircuit")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -326,7 +318,7 @@ contract MergedToggleLoop is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "MergedToggleLoop"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("MergedToggleLoop")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -400,7 +392,7 @@ contract MergedTernaryKeys is Test {
     );
 
     let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-contract", "MergedTernaryKeys"])
+        .args(symbolic_contract_json("MergedTernaryKeys"))
         .assert_failure()
         .get_output()
         .stdout
@@ -480,7 +472,7 @@ contract MergedKeyReads is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "MergedKeyReads"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("MergedKeyReads")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -588,7 +580,7 @@ contract SymbolicUtf8Strings {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicUtf8Strings"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicUtf8Strings")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -945,7 +937,7 @@ contract SymbolicSetUpBroadcast is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicSetUpBroadcast"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicSetUpBroadcast")))
         .failure()
         .stdout_eq(str![[r#"
 ...

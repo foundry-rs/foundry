@@ -210,30 +210,10 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         | assertLe_3Call::SELECTOR
         | assertGe_2Call::SELECTOR
         | assertGe_3Call::SELECTOR
-        | assertEq_14Call::SELECTOR
-        | assertEq_15Call::SELECTOR
-        | assertEq_16Call::SELECTOR
-        | assertEq_17Call::SELECTOR
-        | assertEq_18Call::SELECTOR
-        | assertEq_19Call::SELECTOR
-        | assertEq_20Call::SELECTOR
-        | assertEq_21Call::SELECTOR
-        | assertEq_22Call::SELECTOR
-        | assertEq_23Call::SELECTOR
         | assertEq_24Call::SELECTOR
         | assertEq_25Call::SELECTOR
         | assertEq_26Call::SELECTOR
         | assertEq_27Call::SELECTOR
-        | assertNotEq_14Call::SELECTOR
-        | assertNotEq_15Call::SELECTOR
-        | assertNotEq_16Call::SELECTOR
-        | assertNotEq_17Call::SELECTOR
-        | assertNotEq_18Call::SELECTOR
-        | assertNotEq_19Call::SELECTOR
-        | assertNotEq_20Call::SELECTOR
-        | assertNotEq_21Call::SELECTOR
-        | assertNotEq_22Call::SELECTOR
-        | assertNotEq_23Call::SELECTOR
         | assertNotEq_24Call::SELECTOR
         | assertNotEq_25Call::SELECTOR
         | assertNotEq_26Call::SELECTOR
@@ -302,6 +282,7 @@ pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Optio
         expectEmit_5Call::SELECTOR | expectEmitAnonymous_1Call::SELECTOR => {
             Some(abi_static_input_size(6))
         }
+        _ if is_full_word_array_assertion(selector) => Some(abi_static_input_size(2)),
         _ => None,
     }
 }
@@ -456,6 +437,7 @@ pub(crate) fn revert_cheatcode_call(
 ) -> Result<(), SymbolicError> {
     state.first_failed_callee.get_or_insert(CHEATCODE_ADDRESS);
     state.first_reverted_callee.get_or_insert(CHEATCODE_ADDRESS);
+    state.reverter.get_or_insert(CHEATCODE_ADDRESS);
     if let Some(assumption) = &mut state.assume_no_revert_next_call {
         assumption.reverted_by.get_or_insert(CHEATCODE_ADDRESS);
     }

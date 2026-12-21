@@ -1,4 +1,7 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, json_test_result};
+use super::symbolic_helpers::{
+    assert_symbolic, assert_symbolic_witness, json_test_result, symbolic_contract,
+    symbolic_contract_json, symbolic_test,
+};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
 // MLOAD, MSTORE and MSIZE with symbolic offsets are modeled instead of reported as Stuck.
@@ -94,12 +97,7 @@ contract SymbolicMemoryEpochOrdering {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkSymbolicMload|checkConstrainedMstore|checkSymbolicMsize|checkLaterConcreteWriteWins)\\(",
-    ]))
+    let stdout = assert_symbolic(cmd.args(symbolic_test("^(checkSymbolicMload|checkConstrainedMstore|checkSymbolicMsize|checkLaterConcreteWriteWins)\\(")))
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -205,9 +203,8 @@ contract SymbolicOversizedMemoryOffset is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "check.*Oversized"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("check.*Oversized"))).success().stdout_eq(str![
+        [r#"
 ...
 Ran 3 tests for test/SymbolicOversizedMemoryOffset.t.sol:SymbolicOversizedMemoryOffset
 [PASS] checkConstrainedOversizedMemoryAccess(uint256) ([METRICS])
@@ -215,15 +212,11 @@ Ran 3 tests for test/SymbolicOversizedMemoryOffset.t.sol:SymbolicOversizedMemory
 [PASS] checkOversizedFixedMemoryAccesses() ([METRICS])
 Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]
+    ]);
 
     cmd.forge_fuse();
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMixedMemoryOffsetExploresValidSibling",
-    ]))
+    let stdout = assert_symbolic(cmd.args(symbolic_test("checkMixedMemoryOffsetExploresValidSibling")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -353,14 +346,9 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkOversizedVariableMemoryRanges",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkOversizedVariableMemoryRanges")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicOversizedMemoryRange.t.sol:SymbolicOversizedMemoryRange
 [PASS] checkOversizedVariableMemoryRanges() ([METRICS])
@@ -466,9 +454,8 @@ contract SymbolicMemoryLimit {
     cmd.args(["test", "--match-test", "checkMemoryLimitNestedCall"]).assert_success();
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkMemoryLimit"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkMemoryLimit"))).success().stdout_eq(str![
+        [r#"
 ...
 Ran 6 tests for test/SymbolicMemoryLimit.t.sol:SymbolicMemoryLimit
 [PASS] checkMemoryLimitCallInputExpansion() ([METRICS])
@@ -479,17 +466,13 @@ Ran 6 tests for test/SymbolicMemoryLimit.t.sol:SymbolicMemoryLimit
 [PASS] checkMemoryLimitSymbolicCallSize(bool) ([METRICS])
 Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]
+    ]);
 
     // Going past the memory limit halts, as in concrete execution, so it fails the test instead
     // of pruning the path.
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkTopLevelMemoryLimit",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkTopLevelMemoryLimit")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -520,12 +503,7 @@ contract SymbolicMstoreUnconstrained {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicMstore",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSymbolicMstore")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -559,12 +537,7 @@ contract SymbolicMstore8Unconstrained {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicMstore8",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSymbolicMstore8")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -619,14 +592,9 @@ contract SymbolicMsizeAfterRead {
     cmd.args(["test", "--match-test", "check.*ReadOnlyExpansion"]).assert_success();
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "check.*ReadOnlyExpansion",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("check.*ReadOnlyExpansion")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 2 tests for test/SymbolicMsizeAfterRead.t.sol:SymbolicMsizeAfterRead
 [PASS] checkReadOnlyExpansion() ([METRICS])
@@ -659,7 +627,7 @@ contract SymbolicMsizeAfterCopy {
     );
 
     let stdout =
-        assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkZeroLengthCopy"]))
+        assert_symbolic(cmd.args(symbolic_test("checkZeroLengthCopy")))
             .failure()
             .stdout_eq(str![[r#"
 ...
@@ -744,12 +712,9 @@ contract SymbolicSha3BoundedSize is Test {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
+    let stdout = assert_symbolic(cmd.args(symbolic_test(
         "^(checkSymbolicSha3|checkConstrainedSha3Size|checkBoundedSha3Size)\\(",
-    ]))
+    )))
     .success()
     .stdout_eq(
         str![[r#"
@@ -820,12 +785,9 @@ contract SymbolicLogSize is Test {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkSymbolicLogOffset|checkSymbolicLogSize)\\(",
-    ]))
+    let stdout = assert_symbolic(
+        cmd.args(symbolic_test("^(checkSymbolicLogOffset|checkSymbolicLogSize)\\(")),
+    )
     .success()
     .stdout_eq(
         str![[r#"
@@ -1009,12 +971,7 @@ contract SymbolicReturndataCopySize is Test {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkConstrainedReturndataCopy|checkSymbolicReturndataCopyOffset|checkSymbolicReturndataCopyDest|checkSymbolicReturndataCopySize)\\(",
-    ]))
+    let stdout = assert_symbolic(cmd.args(symbolic_test("^(checkConstrainedReturndataCopy|checkSymbolicReturndataCopyOffset|checkSymbolicReturndataCopyDest|checkSymbolicReturndataCopySize)\\(")))
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -1112,12 +1069,9 @@ contract SymbolicReturndataCopyOobOffset is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
+    assert_symbolic_witness(cmd.args(symbolic_test(
         "checkOutOfBoundsOffsetForcedZeroSizeReverts|checkOutOfBoundsClearsReturnData",
-    ]))
+    )))
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -1130,12 +1084,7 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
     // Copying past the return data halts, as in concrete execution, so it fails the test.
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkTopLevelOutOfBoundsOffset",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkTopLevelOutOfBoundsOffset")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1193,14 +1142,9 @@ contract SymbolicReturnRevertOffset {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicReturnRevertOffset",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicReturnRevertOffset")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 2 tests for test/SymbolicReturnRevertOffset.t.sol:SymbolicReturnRevertOffset
 [PASS] checkSymbolicReturnOffset(uint16,uint256) ([METRICS])
@@ -1208,8 +1152,8 @@ Ran 2 tests for test/SymbolicReturnRevertOffset.t.sol:SymbolicReturnRevertOffset
 Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic RETURN offset"), "{stdout}");
     assert!(!stdout.contains("symbolic REVERT offset"), "{stdout}");
@@ -1312,12 +1256,9 @@ contract SymbolicRevertSize {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
+    let stdout = assert_symbolic(cmd.args(symbolic_test(
         "^(checkSymbolicMcopy|checkSymbolicReturnSize|checkSymbolicRevertSize)\\(",
-    ]))
+    )))
     .success()
     .stdout_eq(
         str![[r#"
@@ -1365,9 +1306,7 @@ contract SymbolicKeccakChain {
 "#,
     );
 
-    cmd.args(["test", "--symbolic", "--match-test", "checkKeccakChain"])
-        .assert_success()
-        .stdout_eq(str![[r#"
+    cmd.args(symbolic_test("checkKeccakChain")).assert_success().stdout_eq(str![[r#"
 ...
 [PASS] checkKeccakChain(uint256) [..]
 ...
@@ -1431,14 +1370,8 @@ contract SymbolicByteLimits {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicByteLimits",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicByteLimits"))).success().stdout_eq(
+        str![[r#"
 ...
 Ran 3 tests for test/SymbolicByteLimits.t.sol:SymbolicByteLimits
 [PASS] checkCalldataloadFarPastEndIsZero(uint256) ([METRICS])
@@ -1446,7 +1379,8 @@ Ran 3 tests for test/SymbolicByteLimits.t.sol:SymbolicByteLimits
 [PASS] checkMstore8StoresLowByte() ([METRICS])
 Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]],
+    );
 }
 
 // Decoding a returned `bytes` of symbolic length loads its memory pointer byte by byte. Once the
@@ -1481,7 +1415,7 @@ contract SymbolicReturnedBytes {
     );
 
     let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicReturnedBytes"])
+        .args(symbolic_contract_json("SymbolicReturnedBytes"))
         .assert_success()
         .get_output()
         .stdout
@@ -1490,4 +1424,40 @@ contract SymbolicReturnedBytes {
     assert_eq!(result["symbolic"]["status"], "pass");
     let smt_queries = result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap();
     assert!(smt_queries <= 26, "expected at most 26 SMT queries, got {smt_queries}");
+}
+
+// An array whose length depends on the input moves the free memory pointer, so copying it reads
+// memory at a symbolic offset, whose byte expressions share subexpressions heavily. Each node
+// computes its known bytes and bit width once, so the run finishes instead of walking the shared
+// expressions exponentially.
+#[forgetest_init]
+fn symbolic_memory_symbolic_length_array_copy_finishes(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLengthArrayCopy.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicLengthArrayCopy is Test {
+    function checkArrayEq(uint8 n) public pure {
+        vm.assume(n < 2);
+        uint256[] memory actual = new uint256[](n);
+        uint256[] memory expected = new uint256[](1);
+        assertEq(actual, expected);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicLengthArrayCopy",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: assertion failed: [] != [0]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkArrayEq(uint8) ([METRICS])
+...
+"#]]);
 }
