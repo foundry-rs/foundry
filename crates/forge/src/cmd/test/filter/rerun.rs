@@ -6,7 +6,7 @@ use super::{
     input_importers, original_name, source_name, suite_name,
 };
 use eyre::Result;
-use foundry_common::{fs, sh_warn};
+use foundry_common::{fs, get_contract_name, sh_warn};
 use foundry_compilers::{
     ArtifactFile, Graph, Project,
     artifacts::{ConfigurableContractArtifact, Source},
@@ -17,6 +17,7 @@ use regex::Regex;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -40,6 +41,7 @@ pub(super) struct RerunPlan {
     scripts: BTreeMap<String, ScriptTarget>,
     script_pattern: Option<regex::Regex>,
     pairs: OnceLock<Vec<RerunFailure>>,
+    by_contract: OnceLock<HashMap<String, Vec<usize>>>,
     /// Standalone builds deferred until the next coverage rerun.
     deferred: RerunFailures,
 }
@@ -100,6 +102,18 @@ impl RerunPlan {
             }
             pairs
         })
+    }
+
+    /// Group by bare contract name so absolute and relative paths share a lookup.
+    fn ordinary_for_contract(&self, contract_id: &str) -> impl Iterator<Item = &RerunFailure> {
+        let failures = &self.ordinary;
+        let by_contract = self.by_contract.get_or_init(|| {
+            (0..failures.len()).into_group_map_by(|&i| {
+                original_name(get_contract_name(&failures[i].contract)).to_owned()
+            })
+        });
+        let name = original_name(get_contract_name(contract_id));
+        by_contract.get(name).into_iter().flatten().map(move |&i| &failures[i])
     }
 }
 
@@ -521,18 +535,18 @@ impl ProjectPathsAwareFilter {
     }
 
     /// Standalone coverage jobs may already own the shortened suite key.
-    pub(in crate::cmd::test) fn record_script(
+    pub(in crate::cmd::test) fn record_script<'a>(
         &self,
         output: &ProjectCompileOutput,
         record: &mut RerunFailures,
-        contract: &str,
-    ) -> Option<String> {
+        contract: &'a str,
+    ) -> Option<Cow<'a, str>> {
         let (source, suite) = contract.rsplit_once(':')?;
         let source = Path::new(source);
         if !self.script_only(source) {
             return None;
         }
-        let mut key = contract.to_owned();
+        let mut key = Cow::Borrowed(contract);
         let job = match self.rerun_failures.as_ref().and_then(|plan| plan.job(contract)) {
             Some(job) => job.clone(),
             None => match self.script_build(output, source, suite, None, ScriptPhase::Final) {
@@ -546,9 +560,9 @@ impl ProjectPathsAwareFilter {
             let name = original_name(suite);
             let name =
                 suite_name(name, job.job(), old.version != job.version, old.profile != job.profile);
-            key = format!("{}:{name}", source.display());
+            key = Cow::Owned(format!("{}:{name}", source.display()));
         }
-        record.scripts.insert(key.clone(), job);
+        record.scripts.insert(key.as_ref().to_owned(), job);
         Some(key)
     }
 
@@ -626,7 +640,7 @@ impl ProjectPathsAwareFilter {
         if let Some(target) = record.scripts.get(contract_id) {
             return target.tests.contains(signature);
         }
-        record.ordinary.iter().any(|failure| {
+        record.ordinary_for_contract(contract_id).any(|failure| {
             (failure.test == signature || failure.test == func.name)
                 && self.matches_rerun_contract(&failure.contract, contract_id)
         })

@@ -242,7 +242,7 @@ pub struct ProjectPathsAwareFilter {
     rerun_failures: Option<RerunPlan>,
     /// Scripts selected by contract name during discovery, before suffixes can change.
     selected_scripts: Option<Vec<SelectedScript>>,
-    /// Artifact paths whose file stems collide across independently cached jobs.
+    /// Artifact paths whose cached names lack compiler suffixes.
     script_names: HashMap<PathBuf, String>,
     /// Captured at selection time because tests can change the process environment.
     pub(super) has_selection_override: bool,
@@ -276,17 +276,19 @@ impl ProjectPathsAwareFilter {
 
     /// Script inputs outside both discovery roots are only built directly by coverage.
     fn script_only(&self, path: &Path) -> bool {
-        self.paths.is_script(path)
+        // Reject source and test inputs before a script path miss can query the filesystem.
+        !self.paths.root.join(path).starts_with(&self.paths.sources)
             && is_builtin_compiler_source(path)
             && !self.paths.is_test(path)
-            && !self.paths.root.join(path).starts_with(&self.paths.sources)
+            && self.paths.is_script(path)
     }
 
-    /// A discovery name may no longer match the final build's contract filter.
-    pub(super) fn has_filtered_scripts(&self) -> bool {
-        self.args().has_contract_filter()
-            && (self.has_script_targets()
-                || self.selected_scripts.as_ref().is_some_and(|s| !s.is_empty()))
+    /// Rerun paths can be absolute, and even excluded scripts can match a contract
+    /// pattern after a filtered build drops their suffix.
+    pub(super) fn needs_mutation_replay(&self, contracts: &DeployableContracts) -> bool {
+        self.is_rerun()
+            || (self.args().has_contract_filter()
+                && contracts.keys().any(|id| self.script_only(&id.source)))
     }
 
     /// Keep the discovery name even if a filtered build shortens the suite.
@@ -319,6 +321,7 @@ impl ProjectPathsAwareFilter {
         &mut self,
         output: &ProjectCompileOutput,
         inline: &mut Arc<InlineConfig>,
+        mutation: bool,
     ) -> Result<()> {
         let root = &self.paths.root;
         self.script_names.clear();
@@ -337,7 +340,11 @@ impl ProjectPathsAwareFilter {
                     continue;
                 }
                 let files = extra.iter().chain(cached);
-                if files.clone().map(|f| f.file.file_stem()).all_unique() {
+                // Direct inputs can omit their primary profile. For imports, a full build
+                // can cache `Deploy` alongside `Deploy.prod` from ABI discovery.
+                if output.graph().is_input_file(&path)
+                    && files.clone().map(|f| f.file.file_stem()).all_unique()
+                {
                     continue;
                 }
                 if !self.paths.is_script(&path) {
@@ -346,7 +353,8 @@ impl ProjectPathsAwareFilter {
                 let jobs = files
                     .filter(|file| {
                         let job = (&file.version, file.profile.as_str());
-                        self.selected_name(source, name, job).is_some()
+                        // A fresh mutation worker also emits suffixes for excluded jobs.
+                        (mutation || self.selected_name(source, name, job).is_some())
                             && input_importers(output.graph(), &path, job).next().is_some()
                     })
                     .collect_vec();
