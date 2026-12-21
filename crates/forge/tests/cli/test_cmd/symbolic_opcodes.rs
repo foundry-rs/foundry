@@ -918,6 +918,13 @@ fn symbolic_keccak_folded_literal_has_preimage(prj: _, cmd: _) {
         "SymbolicKeccakLiteral.t.sol",
         r#"
 contract SymbolicKeccakLiteral {
+    // Solc hashes the raw byte of an escape that is not UTF-8.
+    function checkEscapedLiteralHashImpliesInput(bytes memory s) public pure {
+        if (keccak256(s) == keccak256("\xff")) {
+            assert(s.length == 1 && s[0] == 0xff);
+        }
+    }
+
     function checkLiteralHashImpliesInput(string memory s) public pure {
         if (keccak256(bytes(s)) == keccak256("ab")) {
             assert(bytes(s)[0] == "a" && bytes(s)[1] == "b");
@@ -935,10 +942,11 @@ contract SymbolicKeccakLiteral {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicKeccakLiteral.t.sol:SymbolicKeccakLiteral
+Ran 3 tests for test/SymbolicKeccakLiteral.t.sol:SymbolicKeccakLiteral
+[PASS] checkEscapedLiteralHashImpliesInput(bytes) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLiteralHashFindsInput(string) ([METRICS])
 [PASS] checkLiteralHashImpliesInput(string) ([METRICS])
-Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
