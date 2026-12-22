@@ -165,13 +165,13 @@ impl SymBytes {
                 if offset >= *len {
                     SymExpr::zero(cx)
                 } else if let Some(base_offset) = base_offset.eval() {
-                    let Ok(base_offset) = usize::try_from(base_offset) else {
-                        return SymExpr::zero(cx);
-                    };
-                    let Some(offset) = base_offset.checked_add(offset) else {
-                        return SymExpr::zero(cx);
-                    };
-                    bytes.byte(cx, offset)
+                    match usize::try_from(base_offset)
+                        .ok()
+                        .and_then(|base| base.checked_add(offset))
+                    {
+                        Some(offset) => bytes.byte(cx, offset),
+                        None => SymExpr::zero(cx),
+                    }
                 } else {
                     bytes.byte_dynamic_with_delta(cx, base_offset, offset)
                 }
@@ -238,48 +238,24 @@ impl SymBytes {
                 Self::exprs(cx, bytes)
             }
             SymBytesKind::Word(word) if offset == 0 && len == 32 => Self::word(cx, word.clone()),
-            SymBytesKind::Word(_) | SymBytesKind::Sized { .. } => {
+            SymBytesKind::Slice { bytes, offset: base_offset, .. }
+                if let Some(offset) = concrete_offset(base_offset, offset) =>
+            {
+                bytes.slice_concrete(cx, offset, len)
+            }
+            SymBytesKind::Word(_) | SymBytesKind::Sized { .. } | SymBytesKind::Slice { .. } => {
                 let offset = SymExpr::constant(cx, U256::from(offset));
                 Self::slice_node(cx, self.clone(), offset, len)
             }
-            SymBytesKind::Slice { bytes, offset: base_offset, .. } => {
-                if let Some(base_offset) = base_offset.eval()
-                    && let Ok(base_offset) = usize::try_from(base_offset)
-                    && let Some(offset) = base_offset.checked_add(offset)
-                {
-                    bytes.slice_concrete(cx, offset, len)
-                } else {
-                    let offset = SymExpr::constant(cx, U256::from(offset));
-                    Self::slice_node(cx, self.clone(), offset, len)
-                }
-            }
             SymBytesKind::Concat(values) => {
-                let mut offset = offset;
-                let mut len = len;
+                let mut taken = 0;
                 let mut out = Vec::new();
-                for bytes in values {
-                    if len == 0 {
-                        break;
-                    }
-
-                    let bytes_len = bytes.len();
-                    if offset >= bytes_len {
-                        offset -= bytes_len;
-                        continue;
-                    }
-
-                    let take = (bytes_len - offset).min(len);
-                    if offset == 0 && take == bytes_len {
-                        out.push(bytes.clone());
-                    } else {
-                        out.push(bytes.slice_concrete(cx, offset, take));
-                    }
-                    len -= take;
-                    offset = 0;
+                for (bytes, offset, take) in concat_ranges(values, offset, len) {
+                    out.push(bytes.slice_concrete(cx, offset, take));
+                    taken += take;
                 }
-
-                if len != 0 {
-                    out.push(Self::concrete(cx, vec![0; len]));
+                if taken != len {
+                    out.push(Self::concrete(cx, vec![0; len - taken]));
                 }
                 Self::concat(cx, out)
             }
@@ -298,31 +274,14 @@ impl SymBytes {
             return word;
         }
 
-        match self.kind() {
-            SymBytesKind::Exprs(bytes) => {
-                let bytes = (0..32)
-                    .map(|idx| {
-                        bytes.get(offset + idx).cloned().unwrap_or_else(|| SymExpr::zero(cx))
-                    })
-                    .collect::<Vec<_>>();
-                SymExpr::from_bytes(cx, bytes)
-            }
-            SymBytesKind::Slice { bytes, offset: base_offset, len } => {
-                if offset.checked_add(32).is_some_and(|end| end <= *len)
-                    && let Some(base_offset) = base_offset.eval()
-                    && let Ok(base_offset) = usize::try_from(base_offset)
-                    && let Some(base_offset) = base_offset.checked_add(offset)
-                {
-                    return bytes.word_at(cx, base_offset);
-                }
-                let bytes = (0..32).map(|idx| self.byte(cx, offset + idx)).collect::<Vec<_>>();
-                SymExpr::from_bytes(cx, bytes)
-            }
-            _ => {
-                let bytes = (0..32).map(|idx| self.byte(cx, offset + idx)).collect::<Vec<_>>();
-                SymExpr::from_bytes(cx, bytes)
-            }
+        if let SymBytesKind::Slice { bytes, offset: base_offset, len } = self.kind()
+            && offset.checked_add(32).is_some_and(|end| end <= *len)
+            && let Some(base_offset) = concrete_offset(base_offset, offset)
+        {
+            return bytes.word_at(cx, base_offset);
         }
+        let bytes = (0..32).map(|idx| self.byte(cx, offset + idx)).collect::<Vec<_>>();
+        SymExpr::from_bytes(cx, bytes)
     }
 
     pub(crate) fn right_aligned_word(&self, cx: &mut SymCx, offset: usize, len: usize) -> SymExpr {
@@ -335,10 +294,7 @@ impl SymBytes {
             return word;
         }
 
-        let mut bytes = Vec::with_capacity(32);
-        for _ in 0..32 - len {
-            bytes.push(SymExpr::zero(cx));
-        }
+        let mut bytes = vec![SymExpr::zero(cx); 32 - len];
         bytes.extend((0..len).map(|idx| self.byte(cx, offset + idx)));
         SymExpr::from_bytes(cx, bytes)
     }
@@ -388,35 +344,17 @@ impl SymBytes {
                 if available == 0 {
                     return Some(SymExpr::zero(cx));
                 }
-                let base_offset =
-                    base_offset.eval().and_then(|offset| usize::try_from(offset).ok())?;
-                bytes.word_fragment_at(cx, base_offset.checked_add(offset)?, available, out_offset)
+                let offset = concrete_offset(base_offset, offset)?;
+                bytes.word_fragment_at(cx, offset, available, out_offset)
             }
             SymBytesKind::Concat(values) => {
-                let mut offset = offset;
                 let mut out_offset = out_offset;
-                let mut remaining = len;
                 let mut out = SymExpr::zero(cx);
-
-                for bytes in values {
-                    if remaining == 0 {
-                        break;
-                    }
-
-                    let bytes_len = bytes.len();
-                    if offset >= bytes_len {
-                        offset -= bytes_len;
-                        continue;
-                    }
-
-                    let take = (bytes_len - offset).min(remaining);
+                for (bytes, offset, take) in concat_ranges(values, offset, len) {
                     let fragment = bytes.word_fragment_at(cx, offset, take, out_offset)?;
                     out = SymExpr::binop(cx, SymBinOp::Or, out, fragment);
                     out_offset += take;
-                    remaining -= take;
-                    offset = 0;
                 }
-
                 Some(out)
             }
             SymBytesKind::Exprs(_) | SymBytesKind::Sized { .. } => None,
@@ -549,8 +487,8 @@ impl SymBytes {
     fn append_concrete_range(
         &self,
         cx: &mut SymCx,
-        mut offset: usize,
-        mut len: usize,
+        offset: usize,
+        len: usize,
         out: &mut Vec<u8>,
         reason: &'static str,
     ) -> Result<(), SymbolicError> {
@@ -560,16 +498,10 @@ impl SymBytes {
 
         match self.kind() {
             SymBytesKind::Concrete(bytes) => {
-                if offset >= bytes.len() {
-                    out.resize(out.len() + len, 0);
-                    return Ok(());
-                }
-
-                let take = (bytes.len() - offset).min(len);
-                out.extend_from_slice(&bytes[offset..offset + take]);
-                if len > take {
-                    out.resize(out.len() + len - take, 0);
-                }
+                let bytes = bytes.get(offset..).unwrap_or_default();
+                let take = bytes.len().min(len);
+                out.extend_from_slice(&bytes[..take]);
+                out.resize(out.len() + len - take, 0);
             }
             SymBytesKind::Exprs(bytes) => {
                 for idx in 0..len {
@@ -584,46 +516,22 @@ impl SymBytes {
                 }
             }
             SymBytesKind::Concat(values) => {
-                for bytes in values {
-                    if len == 0 {
-                        break;
-                    }
-
-                    let bytes_len = bytes.len();
-                    if offset >= bytes_len {
-                        offset -= bytes_len;
-                        continue;
-                    }
-
-                    let take = (bytes_len - offset).min(len);
+                let mut taken = 0;
+                for (bytes, offset, take) in concat_ranges(values, offset, len) {
                     bytes.append_concrete_range(cx, offset, take, out, reason)?;
-                    len -= take;
-                    offset = 0;
+                    taken += take;
                 }
-
-                if len != 0 {
-                    out.resize(out.len() + len, 0);
-                }
+                out.resize(out.len() + len - taken, 0);
             }
-            SymBytesKind::Slice { bytes, offset: base_offset, len: slice_len } => {
-                if offset >= *slice_len {
-                    out.resize(out.len() + len, 0);
-                    return Ok(());
-                }
-
+            SymBytesKind::Slice { len: slice_len, .. } if offset >= *slice_len => {
+                out.resize(out.len() + len, 0);
+            }
+            SymBytesKind::Slice { bytes, offset: base_offset, len: slice_len }
+                if let Some(base_offset) = concrete_offset(base_offset, offset) =>
+            {
                 let take = (*slice_len - offset).min(len);
-                if let Some(base_offset) = base_offset.eval()
-                    && let Ok(base_offset) = usize::try_from(base_offset)
-                    && let Some(offset) = base_offset.checked_add(offset)
-                {
-                    bytes.append_concrete_range(cx, offset, take, out, reason)?;
-                    if len > take {
-                        out.resize(out.len() + len - take, 0);
-                    }
-                } else {
-                    let bytes = self.slice_concrete(cx, offset, len).materialize(cx);
-                    out.extend(concrete_expr_bytes(&bytes, reason)?);
-                }
+                bytes.append_concrete_range(cx, base_offset, take, out, reason)?;
+                out.resize(out.len() + len - take, 0);
             }
             _ => {
                 let bytes = self.slice_concrete(cx, offset, len).materialize(cx);
@@ -632,4 +540,32 @@ impl SymBytes {
         }
         Ok(())
     }
+}
+
+/// Returns `base + offset` for a constant `base` that fits a `usize`.
+fn concrete_offset(base: &SymExpr, offset: usize) -> Option<usize> {
+    usize::try_from(base.eval()?).ok()?.checked_add(offset)
+}
+
+/// Returns each part of `values` that overlaps the `len` bytes at `offset`, with the offset and
+/// length of the overlap within the part.
+fn concat_ranges(
+    values: &[SymBytes],
+    mut offset: usize,
+    mut len: usize,
+) -> impl Iterator<Item = (&SymBytes, usize, usize)> {
+    values.iter().filter_map(move |bytes| {
+        if len == 0 {
+            return None;
+        }
+        let bytes_len = bytes.len();
+        if offset >= bytes_len {
+            offset -= bytes_len;
+            return None;
+        }
+        let range = (bytes, offset, (bytes_len - offset).min(len));
+        len -= range.2;
+        offset = 0;
+        Some(range)
+    })
 }

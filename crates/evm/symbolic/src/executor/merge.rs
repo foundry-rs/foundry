@@ -213,20 +213,17 @@ impl SymbolicExecutor {
     ) -> SymBoolExpr {
         let not_taken = taken.clone().not(&mut self.cx);
         // An arm often still holds the branch condition, which is fixed on that arm.
-        let taken_value = if taken_value == *taken {
-            SymBoolExpr::constant(&mut self.cx, true)
-        } else if taken_value == not_taken {
-            SymBoolExpr::constant(&mut self.cx, false)
-        } else {
-            taken_value
+        let mut fix = |value: SymBoolExpr, holds: &SymBoolExpr, fails: &SymBoolExpr| {
+            if value == *holds {
+                SymBoolExpr::constant(&mut self.cx, true)
+            } else if value == *fails {
+                SymBoolExpr::constant(&mut self.cx, false)
+            } else {
+                value
+            }
         };
-        let fallthrough_value = if fallthrough_value == not_taken {
-            SymBoolExpr::constant(&mut self.cx, true)
-        } else if fallthrough_value == *taken {
-            SymBoolExpr::constant(&mut self.cx, false)
-        } else {
-            fallthrough_value
-        };
+        let taken_value = fix(taken_value, taken, &not_taken);
+        let fallthrough_value = fix(fallthrough_value, &not_taken, taken);
         match (taken_value.as_const(), fallthrough_value.as_const()) {
             // `c ? true : b => c || b`.
             (Some(true), _) => {
@@ -278,50 +275,21 @@ impl SymbolicExecutor {
             opcode::BALANCE | opcode::EXTCODESIZE | opcode::EXTCODEHASH => {
                 self.stack_concrete_ite_split(state, 0, true)
             }
-            opcode::JUMPI => (!self.stack_word_is_zero(state, 1))
-                .then(|| self.stack_concrete_ite_split(state, 0, false))
-                .flatten(),
+            opcode::JUMPI => self.stack_ite_split_unless_zero(state, 1, &[0]),
             opcode::KECCAK256 | opcode::RETURN | opcode::REVERT => {
-                self.stack_concrete_ite_split(state, 1, false).or_else(|| {
-                    (!self.stack_word_is_zero(state, 1))
-                        .then(|| self.stack_concrete_ite_split(state, 0, false))
-                        .flatten()
-                })
+                self.stack_range_ite_split(state, 1, &[0])
             }
             opcode::LOG0..=opcode::LOG4 if !state.is_static => {
-                self.stack_concrete_ite_split(state, 1, false).or_else(|| {
-                    (!self.stack_word_is_zero(state, 1))
-                        .then(|| self.stack_concrete_ite_split(state, 0, false))
-                        .flatten()
-                })
+                self.stack_range_ite_split(state, 1, &[0])
             }
             opcode::MCOPY | opcode::CALLDATACOPY | opcode::CODECOPY | opcode::RETURNDATACOPY => {
-                self.stack_concrete_ite_split(state, 2, false).or_else(|| {
-                    if self.stack_word_is_zero(state, 2) {
-                        None
-                    } else {
-                        self.stack_concrete_ite_split(state, 0, false)
-                            .or_else(|| self.stack_concrete_ite_split(state, 1, false))
-                    }
-                })
+                self.stack_range_ite_split(state, 2, &[0, 1])
             }
             opcode::EXTCODECOPY => self
                 .stack_concrete_ite_split(state, 0, true)
-                .or_else(|| self.stack_concrete_ite_split(state, 3, false))
-                .or_else(|| {
-                    if self.stack_word_is_zero(state, 3) {
-                        None
-                    } else {
-                        self.stack_concrete_ite_split(state, 1, false)
-                            .or_else(|| self.stack_concrete_ite_split(state, 2, false))
-                    }
-                }),
+                .or_else(|| self.stack_range_ite_split(state, 3, &[1, 2])),
             opcode::CREATE | opcode::CREATE2 if !state.is_static => {
-                self.stack_concrete_ite_split(state, 2, false).or_else(|| {
-                    (!self.stack_word_is_zero(state, 2))
-                        .then(|| self.stack_concrete_ite_split(state, 1, false))
-                        .flatten()
-                })
+                self.stack_range_ite_split(state, 2, &[1])
             }
             opcode::CALL | opcode::CALLCODE => self
                 .stack_concrete_ite_split(state, 1, true)
@@ -340,32 +308,12 @@ impl SymbolicExecutor {
                             });
                     is_cheatcode.then(|| self.stack_concrete_ite_split(state, 2, false)).flatten()
                 })
-                .or_else(|| self.stack_concrete_ite_split(state, 4, false))
-                .or_else(|| {
-                    (!self.stack_word_is_zero(state, 4))
-                        .then(|| self.stack_concrete_ite_split(state, 3, false))
-                        .flatten()
-                })
-                .or_else(|| self.stack_concrete_ite_split(state, 6, false))
-                .or_else(|| {
-                    (!self.stack_word_is_zero(state, 6))
-                        .then(|| self.stack_concrete_ite_split(state, 5, false))
-                        .flatten()
-                }),
+                .or_else(|| self.stack_range_ite_split(state, 4, &[3]))
+                .or_else(|| self.stack_range_ite_split(state, 6, &[5])),
             opcode::DELEGATECALL | opcode::STATICCALL => self
                 .stack_concrete_ite_split(state, 1, true)
-                .or_else(|| self.stack_concrete_ite_split(state, 3, false))
-                .or_else(|| {
-                    (!self.stack_word_is_zero(state, 3))
-                        .then(|| self.stack_concrete_ite_split(state, 2, false))
-                        .flatten()
-                })
-                .or_else(|| self.stack_concrete_ite_split(state, 5, false))
-                .or_else(|| {
-                    (!self.stack_word_is_zero(state, 5))
-                        .then(|| self.stack_concrete_ite_split(state, 4, false))
-                        .flatten()
-                }),
+                .or_else(|| self.stack_range_ite_split(state, 3, &[2]))
+                .or_else(|| self.stack_range_ite_split(state, 5, &[4])),
             _ => None,
         };
         let Some(cond) = cond else { return false };
@@ -413,6 +361,31 @@ impl SymbolicExecutor {
         state.concrete_ite_split(&mut self.cx, &word)
     }
 
+    /// Splits the first stack word at `offsets` that needs it, unless the stack word at `guard`,
+    /// such as the size of a memory range, is zero.
+    fn stack_ite_split_unless_zero(
+        &mut self,
+        state: &PathState,
+        guard: usize,
+        offsets: &[usize],
+    ) -> Option<SymBoolExpr> {
+        if self.stack_word_is_zero(state, guard) {
+            return None;
+        }
+        offsets.iter().find_map(|&idx| self.stack_concrete_ite_split(state, idx, false))
+    }
+
+    /// Splits the size word at `size` of a memory range, or else one of its `offsets`.
+    fn stack_range_ite_split(
+        &mut self,
+        state: &PathState,
+        size: usize,
+        offsets: &[usize],
+    ) -> Option<SymBoolExpr> {
+        self.stack_concrete_ite_split(state, size, false)
+            .or_else(|| self.stack_ite_split_unless_zero(state, size, offsets))
+    }
+
     fn stack_word_is_zero(&mut self, state: &PathState, idx: usize) -> bool {
         state
             .stack
@@ -430,17 +403,12 @@ impl SymbolicExecutor {
     ) {
         let not_cond = cond.clone().not(&mut self.cx);
         let (true_seed_models, false_seed_models) = state.split_corpus_seed_models(&cond);
-        let op_pc = state.pc.saturating_sub(1);
-        let depth = state.depth.saturating_sub(1);
-        let branches = [(cond, true_seed_models), (not_cond, false_seed_models)];
-        for (branch_cond, seed_models) in branches {
-            let mut branch = state.clone();
-            branch.pc = op_pc;
-            branch.depth = depth;
-            branch.constraints.push(branch_cond);
-            branch.set_corpus_seed_models(seed_models);
-            branch.defer_feasibility_check();
-            worklist.push_back(branch);
+        for (cond, seed_models) in [(cond, true_seed_models), (not_cond, false_seed_models)] {
+            let mut forked = rerun_current_step(state);
+            forked.constraints.push(cond);
+            forked.set_corpus_seed_models(seed_models);
+            forked.defer_feasibility_check();
+            worklist.push_back(forked);
         }
     }
 
@@ -457,8 +425,6 @@ impl SymbolicExecutor {
         let addr_word = canonical.clone().address_operand(&mut self.cx);
         let (guaranteed_feasible, pairwise_distinct) =
             state.address_alias_fork_feasibility(&mut self.cx, &addr_word, &existing_words);
-        let op_pc = state.pc.saturating_sub(1);
-        let depth = state.depth.saturating_sub(1);
         let mut remaining_seed_models: Option<Vec<_>> = None;
         let mut distinct_neqs = Vec::with_capacity(existing_words.len());
 
@@ -472,9 +438,7 @@ impl SymbolicExecutor {
             };
             remaining_seed_models = Some(neq_seed_models);
 
-            let mut equal_state = state.clone();
-            equal_state.pc = op_pc;
-            equal_state.depth = depth;
+            let mut equal_state = rerun_current_step(state);
             if !pairwise_distinct {
                 equal_state.constraints.extend(distinct_neqs.iter().cloned());
             }
@@ -488,9 +452,7 @@ impl SymbolicExecutor {
             distinct_neqs.push(neq);
         }
 
-        let mut distinct_state = state.clone();
-        distinct_state.pc = op_pc;
-        distinct_state.depth = depth;
+        let mut distinct_state = rerun_current_step(state);
         distinct_state.constraints.extend(distinct_neqs);
         if let Some(models) = remaining_seed_models {
             distinct_state.set_corpus_seed_models(models);
@@ -504,8 +466,9 @@ impl SymbolicExecutor {
 
 /// Returns whether the handler of `op` touches nothing but the stack and the program counter
 /// while no branch target is pending, so the arms of a diamond can run it without forking. Jumps
-/// are checked separately.
-const fn is_pure_stack_opcode(op: u8) -> bool {
+/// are checked separately. `loop_merge::is_region_opcode` builds on this set, so changing it
+/// also changes which loop regions are scanned.
+pub(super) const fn is_pure_stack_opcode(op: u8) -> bool {
     matches!(
         op,
         opcode::PUSH0..=opcode::PUSH32
