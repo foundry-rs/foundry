@@ -1,4 +1,4 @@
-use super::assert_symbolic;
+use super::{assert_symbolic, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -23,7 +23,7 @@ contract MedusaAssertionParity {
     );
 
     // Magic constant is uniquely determined → snapshot the full output.
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkNoMagic"]))
+    assert_symbolic(cmd.args(symbolic_test("checkNoMagic")))
         .failure()
         .stdout_eq(str![[r#"
 ...
