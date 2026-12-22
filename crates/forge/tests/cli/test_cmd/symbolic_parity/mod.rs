@@ -10,7 +10,7 @@
 
 pub use crate::test_cmd::symbolic_helpers::{
     assert_relevant_lines, assert_symbolic, assert_symbolic_witness, json_test_result,
-    read_artifact_ref,
+    read_artifact_ref, symbolic_test, symbolic_test_json,
 };
 
 mod crytic;

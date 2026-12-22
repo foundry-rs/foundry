@@ -263,20 +263,19 @@ impl<N: Network> Backend<N> {
         if self.networks.is_tempo() && !self.is_fork() {
             let chain_id = self.evm_env.read().cfg_env.chain_id;
             let timestamp = self.genesis.timestamp;
-            let test_accounts: Vec<Address> = self.genesis.accounts.clone();
             let hardfork = self.tempo_hardfork();
             let mut db = self.db.write().await;
             crate::eth::backend::tempo::initialize_tempo_precompiles(
                 &mut **db,
                 &tempo_genesis_env(chain_id, timestamp, hardfork),
-                &test_accounts,
+                &self.genesis,
                 hardfork.into(),
             )
             .map_err(|e| {
                 tracing::error!(target: "backend", "failed to initialize Tempo precompiles: {e}");
                 DatabaseError::AnyRequest(Arc::new(eyre::eyre!("{e}")))
             })?;
-            trace!(target: "backend", "initialized Tempo precompiles and fee tokens for {} accounts", test_accounts.len());
+            trace!(target: "backend", "initialized Tempo precompiles and fee tokens for {} accounts", self.genesis.accounts.len());
         }
 
         trace!(target: "backend", "set genesis balances");
@@ -305,6 +304,21 @@ impl<N: Network> Backend<N> {
             if denim { base::prefetch_fork_system_state(&user) } else { JoinSet::new() };
         let is_tempo = self.is_tempo();
         let tempo_hardfork = TempoHardfork::from(hardfork);
+        // The zone contracts are checked below one at a time, so they are fetched alongside too.
+        let mut zone_reads = JoinSet::new();
+        if is_tempo && tempo_hardfork.is_t10() {
+            for address in [
+                ZONE_FACTORY_ADDRESS,
+                ZONE_PORTAL_IMPL_ADDRESS,
+                ZONE_VERIFIER_ADDRESS,
+                ZONE_MESSENGER_ADDRESS,
+            ] {
+                let user = user.clone();
+                zone_reads.spawn(async move {
+                    let _ = user.db().read().await.basic_ref(address);
+                });
+            }
+        }
         let mut genesis_accounts = JoinSet::new();
         for address in self.genesis.accounts.iter().copied() {
             let task_user = StagedForkDbUser {
@@ -345,12 +359,22 @@ impl<N: Network> Backend<N> {
         }
         #[cfg(feature = "base")]
         while base_reads.join_next().await.is_some() {}
+        while zone_reads.join_next().await.is_some() {}
         let mut db_guard = user.db().write().await;
         for (address, mut info) in account_infos {
             info.balance = self.genesis.balance;
             db_guard.insert_account(address, info);
         }
         self.genesis.apply_genesis_json_alloc(&mut **db_guard)?;
+        // The fork can run a later hardfork than the forked chain.
+        if is_tempo {
+            crate::eth::backend::tempo::install_fork_zone_contracts(
+                &mut **db_guard,
+                parent_env,
+                hardfork,
+            )
+            .map_err(tempo_db_err)?;
+        }
         // Tempo pays fees in TIP-20 tokens, so dev accounts also need fee tokens to transact.
         if is_tempo && fund_fee_tokens {
             crate::eth::backend::tempo::fund_fork_test_accounts(
@@ -520,7 +544,7 @@ impl<N: Network> Backend<N> {
             crate::eth::backend::tempo::initialize_tempo_precompiles(
                 db,
                 &tempo_genesis_env(chain_id, genesis.timestamp, hardfork),
-                &genesis.accounts,
+                genesis,
                 hardfork.into(),
             )
             .map_err(|err| DatabaseError::AnyRequest(Arc::new(eyre::eyre!("{err}"))))?;

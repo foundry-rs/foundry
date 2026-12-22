@@ -33,11 +33,8 @@ impl<T, M> HashConsed<T, M> {
     /// for distinct nodes with the same hash; structurally equal values share one node.
     #[inline]
     pub(in crate::runtime::expr) fn identity_cmp(&self, other: &Self) -> Ordering {
-        self.stable_hash_cmp(other).then_with(|| {
-            let left = Arc::as_ptr(&self.inner);
-            let right = Arc::as_ptr(&other.inner);
-            left.cmp(&right)
-        })
+        self.stable_hash_cmp(other)
+            .then_with(|| Arc::as_ptr(&self.inner).cmp(&Arc::as_ptr(&other.inner)))
     }
 
     #[inline]

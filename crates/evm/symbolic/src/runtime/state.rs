@@ -29,6 +29,33 @@ struct ConstraintFacts {
     upper_bounds: HashMap<SymExpr, U256>,
 }
 
+/// Caches and the shared visit budget of one bound analysis.
+struct BoundAnalysis {
+    upper: HashMap<SymExpr, Option<usize>>,
+    lower: HashMap<SymExpr, usize>,
+    ordering: HashMap<(SymExpr, SymExpr), bool>,
+    remaining: usize,
+}
+
+impl Default for BoundAnalysis {
+    fn default() -> Self {
+        Self {
+            upper: HashMap::default(),
+            lower: HashMap::default(),
+            ordering: HashMap::default(),
+            remaining: MAX_BOUND_ANALYSIS_VISITS,
+        }
+    }
+}
+
+/// Returns the tighter of two optional upper bounds.
+fn min_bound(left: Option<usize>, right: Option<usize>) -> Option<usize> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    }
+}
+
 #[derive(Default)]
 struct SimplifyCache {
     words: HashMap<SymExpr, SymExpr>,
@@ -36,47 +63,23 @@ struct SimplifyCache {
 }
 
 impl ConstraintFacts {
-    fn record_forced_expr(forced_exprs: &mut HashMap<SymExpr, U256>, expr: &SymExpr, value: U256) {
-        let mut cur_expr = expr;
-        let mut cur_val = value;
+    fn record_forced_expr(
+        forced_exprs: &mut HashMap<SymExpr, U256>,
+        mut expr: &SymExpr,
+        mut value: U256,
+    ) {
         loop {
-            forced_exprs.entry(cur_expr.clone()).or_insert(cur_val);
-            match cur_expr.kind() {
-                SymExprKind::BinOp(SymBinOp::Add, left, right) => {
-                    if let Some(c) = right.as_const() {
-                        cur_expr = left;
-                        cur_val = cur_val.wrapping_sub(c);
-                    } else if let Some(c) = left.as_const() {
-                        cur_expr = right;
-                        cur_val = cur_val.wrapping_sub(c);
-                    } else {
-                        break;
-                    }
-                }
-                SymExprKind::BinOp(SymBinOp::Sub, left, right) => {
-                    if let Some(c) = right.as_const() {
-                        cur_expr = left;
-                        cur_val = cur_val.wrapping_add(c);
-                    } else if let Some(c) = left.as_const() {
-                        cur_expr = right;
-                        cur_val = c.wrapping_sub(cur_val);
-                    } else {
-                        break;
-                    }
-                }
-                SymExprKind::BinOp(SymBinOp::Xor, left, right) => {
-                    if let Some(c) = right.as_const() {
-                        cur_expr = left;
-                        cur_val ^= c;
-                    } else if let Some(c) = left.as_const() {
-                        cur_expr = right;
-                        cur_val ^= c;
-                    } else {
-                        break;
-                    }
-                }
+            forced_exprs.entry(expr.clone()).or_insert(value);
+            let SymExprKind::BinOp(op, left, right) = expr.kind() else { break };
+            (expr, value) = match (op, right.as_const(), left.as_const()) {
+                (SymBinOp::Add, Some(c), _) => (left, value.wrapping_sub(c)),
+                (SymBinOp::Add, None, Some(c)) => (right, value.wrapping_sub(c)),
+                (SymBinOp::Sub, Some(c), _) => (left, value.wrapping_add(c)),
+                (SymBinOp::Sub, None, Some(c)) => (right, c.wrapping_sub(value)),
+                (SymBinOp::Xor, Some(c), _) => (left, value ^ c),
+                (SymBinOp::Xor, None, Some(c)) => (right, value ^ c),
                 _ => break,
-            }
+            };
         }
     }
 
@@ -108,12 +111,9 @@ impl ConstraintFacts {
                     }
                 }
                 SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
-                    if let Some(value) = right.as_const() {
-                        Self::record_forced_expr(&mut forced_exprs, left, value);
-                        record_upper_bound(&mut upper_bounds, left, value);
-                    } else if let Some(value) = left.as_const() {
-                        Self::record_forced_expr(&mut forced_exprs, right, value);
-                        record_upper_bound(&mut upper_bounds, right, value);
+                    if let Some((expr, value)) = eq_expr_const(constraint) {
+                        Self::record_forced_expr(&mut forced_exprs, expr, value);
+                        record_upper_bound(&mut upper_bounds, expr, value);
                     } else {
                         eq_pairs.push((left.clone(), right.clone()));
                         if let Some((source, mask)) =
@@ -140,74 +140,60 @@ impl ConstraintFacts {
                 SymBoolExprKind::Const(_) | SymBoolExprKind::Cmp(..) => {}
             }
         }
-        if !eq_pairs.is_empty() && !forced_exprs.is_empty() {
-            loop {
-                let mut progress = false;
-                for (left, right) in &eq_pairs {
-                    if let Some(&value) = forced_exprs.get(left)
-                        && !forced_exprs.contains_key(right)
-                    {
-                        forced_exprs.insert(right.clone(), value);
-                        progress = true;
-                    } else if let Some(&value) = forced_exprs.get(right)
-                        && !forced_exprs.contains_key(left)
-                    {
-                        forced_exprs.insert(left.clone(), value);
-                        progress = true;
-                    }
-                }
-                if !progress {
-                    break;
+        let mut progress = !forced_exprs.is_empty();
+        while progress {
+            progress = false;
+            for (left, right) in &eq_pairs {
+                if let Some(&value) = forced_exprs.get(left)
+                    && !forced_exprs.contains_key(right)
+                {
+                    forced_exprs.insert(right.clone(), value);
+                    progress = true;
+                } else if let Some(&value) = forced_exprs.get(right)
+                    && !forced_exprs.contains_key(left)
+                {
+                    forced_exprs.insert(left.clone(), value);
+                    progress = true;
                 }
             }
         }
+        let mut adj: HashMap<SymExpr, Vec<SymExpr>> = HashMap::default();
+        for (left, right) in eq_pairs {
+            adj.entry(left.clone()).or_default().push(right.clone());
+            adj.entry(right).or_default().push(left);
+        }
+        // Class ids are dense, so `next_class` continues past them for the `!=` operands.
         let mut eq_classes = HashMap::default();
-        if !eq_pairs.is_empty() {
-            let mut adj: HashMap<SymExpr, Vec<SymExpr>> = HashMap::default();
-            for (left, right) in eq_pairs {
-                adj.entry(left.clone()).or_default().push(right.clone());
-                adj.entry(right).or_default().push(left);
+        let mut next_class = 0usize;
+        for start in adj.keys() {
+            if eq_classes.contains_key(start) {
+                continue;
             }
-            let mut next_class = 0usize;
-            let mut stack = Vec::new();
-            let keys = adj.keys().cloned().collect::<Vec<_>>();
-            for start in keys {
-                if eq_classes.contains_key(&start) {
-                    continue;
-                }
-                let class_id = next_class;
-                next_class += 1;
-                eq_classes.insert(start.clone(), class_id);
-                stack.push(start);
-                while let Some(node) = stack.pop() {
-                    if let Some(neighbors) = adj.get(&node) {
-                        for neighbor in neighbors {
-                            if !eq_classes.contains_key(neighbor) {
-                                eq_classes.insert(neighbor.clone(), class_id);
-                                stack.push(neighbor.clone());
-                            }
-                        }
+            eq_classes.insert(start.clone(), next_class);
+            let mut stack = vec![start];
+            while let Some(node) = stack.pop() {
+                for neighbor in adj.get(node).into_iter().flatten() {
+                    if !eq_classes.contains_key(neighbor) {
+                        eq_classes.insert(neighbor.clone(), next_class);
+                        stack.push(neighbor);
                     }
                 }
             }
+            next_class += 1;
         }
-        let mut neq_classes = HashSet::default();
-        if !neq_pairs.is_empty() {
-            let mut next_class = eq_classes.values().copied().max().map_or(0, |max| max + 1);
-            for (left, right) in neq_pairs {
-                let cl = *eq_classes.entry(left).or_insert_with(|| {
-                    let id = next_class;
-                    next_class += 1;
-                    id
-                });
-                let cr = *eq_classes.entry(right).or_insert_with(|| {
-                    let id = next_class;
-                    next_class += 1;
-                    id
-                });
-                neq_classes.insert((cl.min(cr), cl.max(cr)));
-            }
-        }
+        let mut class_of = |expr: SymExpr| {
+            *eq_classes.entry(expr).or_insert_with(|| {
+                next_class += 1;
+                next_class - 1
+            })
+        };
+        let neq_classes = neq_pairs
+            .into_iter()
+            .map(|(left, right)| {
+                let (cl, cr) = (class_of(left), class_of(right));
+                (cl.min(cr), cl.max(cr))
+            })
+            .collect();
         Self { known_true, known_false, forced_exprs, eq_classes, neq_classes, upper_bounds }
     }
 
@@ -241,19 +227,19 @@ impl ConstraintFacts {
                 if let (Some(lv), Some(rv)) = (lv, rv) {
                     return Some(lv == rv);
                 }
-                if let (Some(&cl), Some(&cr)) =
-                    (self.eq_classes.get(left), self.eq_classes.get(right))
-                {
-                    if cl == cr {
-                        return Some(true);
-                    }
-                    if self.neq_classes.contains(&(cl.min(cr), cl.max(cr))) {
-                        return Some(false);
-                    }
-                }
-                None
+                self.class_eq(left, right)
             }
             SymBoolExprKind::Cmp(..) => None,
+        }
+    }
+
+    /// Returns whether `left` and `right` are in one equality class, or in classes known unequal.
+    fn class_eq(&self, left: &SymExpr, right: &SymExpr) -> Option<bool> {
+        let (&cl, &cr) = self.eq_classes.get(left).zip(self.eq_classes.get(right))?;
+        if cl == cr {
+            Some(true)
+        } else {
+            self.neq_classes.contains(&(cl.min(cr), cl.max(cr))).then_some(false)
         }
     }
 }
@@ -288,15 +274,13 @@ fn collect_forced_vars(
     }
     if !missing.is_empty() && !constraints.is_empty() {
         let facts = ConstraintFacts::collect(constraints);
-        if !facts.forced_exprs.is_empty() {
-            for (var, var_expr) in missing {
-                if let Some(&value) = facts.forced_exprs.get(&var_expr) {
-                    model.insert(var, value);
-                } else if let Some(value) = facts.forced_exprs.iter().find_map(|(expr, &value)| {
+        for (var, var_expr) in missing {
+            if let Some(value) = facts.forced_exprs.get(&var_expr).copied().or_else(|| {
+                facts.forced_exprs.iter().find_map(|(expr, &value)| {
                     expr.equality_forces_const(value, &var_expr, constraints)
-                }) {
-                    model.insert(var, value);
-                }
+                })
+            }) {
+                model.insert(var, value);
             }
         }
     }
@@ -309,18 +293,14 @@ fn is_tautological_uint160_bound(constraint: &SymBoolExpr, var: Symbol) -> bool 
     let mask160: U256 = (U256::ONE << 160) - U256::ONE;
     let two160: U256 = U256::ONE << 160;
     let is_var = |expr: &SymExpr| matches!(expr.kind(), SymExprKind::Var(v) if *v == var);
-    let is_full_160_masked_var = |expr: &SymExpr| match expr.kind() {
-        SymExprKind::BinOp(SymBinOp::And, left, right) => {
-            (is_var(left) && right.as_const().is_some_and(|m| m & mask160 == mask160))
-                || (is_var(right) && left.as_const().is_some_and(|m| m & mask160 == mask160))
-        }
-        _ => false,
+    let is_full_160_masked_var = |expr: &SymExpr| {
+        matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::And, left, right)
+            if is_var(left) && right.as_const().is_some_and(|m| m & mask160 == mask160))
     };
     let is_var_or_masked = |expr: &SymExpr| is_var(expr) || is_full_160_masked_var(expr);
     let is_zero_on_uint160 = |expr: &SymExpr| match expr.kind() {
         SymExprKind::BinOp(SymBinOp::And, left, right) => {
-            (is_var(left) && right.as_const().is_some_and(|m| (m & mask160) == U256::ZERO))
-                || (is_var(right) && left.as_const().is_some_and(|m| (m & mask160) == U256::ZERO))
+            is_var(left) && right.as_const().is_some_and(|m| (m & mask160) == U256::ZERO)
         }
         SymExprKind::BinOp(SymBinOp::Shr, value, shift) => {
             is_var_or_masked(value) && shift.as_const().is_some_and(|s| s >= U256::from(160))
@@ -351,9 +331,7 @@ fn is_tautological_uint160_bound(constraint: &SymBoolExpr, var: Symbol) -> bool 
         }
         SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
             (is_var(left) && is_full_160_masked_var(right))
-                || (is_var(right) && is_full_160_masked_var(left))
                 || (right.as_const() == Some(U256::ZERO) && is_zero_on_uint160(left))
-                || (left.as_const() == Some(U256::ZERO) && is_zero_on_uint160(right))
         }
         SymBoolExprKind::Not(_) | SymBoolExprKind::Cmp(..) => false,
     }
@@ -417,29 +395,23 @@ fn simplify_expr_cached(
         SymExprKind::BinOp(op, left, right) => {
             let left = simplify_expr_cached(cx, left, model, facts, cache);
             let right = simplify_expr_cached(cx, right, model, facts, cache);
-            if *op == SymBinOp::And {
-                if let Some(mask) = right.as_const()
-                    && mask_low_bits(mask).is_some()
-                    && facts.upper_bounds.get(&left).is_some_and(|ub| *ub <= mask)
-                {
-                    left
-                } else if let Some(mask) = left.as_const()
-                    && mask_low_bits(mask).is_some()
-                    && facts.upper_bounds.get(&right).is_some_and(|ub| *ub <= mask)
-                {
-                    right
-                } else {
-                    SymExpr::binop(cx, *op, left, right)
-                }
-            } else if *op == SymBinOp::Shr
-                && let Some(shift) = right.as_const()
-                && let Some(ub) = facts.upper_bounds.get(&left)
-                && (shift >= U256::from(256)
-                    || usize::try_from(shift).is_ok_and(|bits| (*ub >> bits).is_zero()))
-            {
-                SymExpr::zero(cx)
-            } else {
-                SymExpr::binop(cx, *op, left, right)
+            // Whether `mask` keeps the low bits and `value` is bounded below it.
+            let masked_noop = |value: &SymExpr, mask: &SymExpr| {
+                mask.as_const().is_some_and(|mask| {
+                    mask_low_bits(mask).is_some()
+                        && facts.upper_bounds.get(value).is_some_and(|ub| *ub <= mask)
+                })
+            };
+            let shifted_out =
+                right.as_const().zip(facts.upper_bounds.get(&left)).is_some_and(|(shift, ub)| {
+                    shift >= U256::from(256)
+                        || usize::try_from(shift).is_ok_and(|bits| (*ub >> bits).is_zero())
+                });
+            match op {
+                SymBinOp::And if masked_noop(&left, &right) => left,
+                SymBinOp::And if masked_noop(&right, &left) => right,
+                SymBinOp::Shr if shifted_out => SymExpr::zero(cx),
+                _ => SymExpr::binop(cx, *op, left, right),
             }
         }
         SymExprKind::TernOp(op, left, right, modulus) => {
@@ -449,28 +421,22 @@ fn simplify_expr_cached(
             SymExpr::ternop(cx, *op, left, right, modulus)
         }
         SymExprKind::Ite(condition, then_expr, else_expr) => {
-            if let Some(branch) = facts.eval_known_bool(condition) {
+            let known = facts.eval_known_bool(condition);
+            let condition = if known.is_some() {
+                condition.clone()
+            } else {
+                simplify_bool_cached(cx, condition, model, facts, cache)
+            };
+            if let Some(branch) = known.or_else(|| facts.eval_known_bool(&condition)) {
                 let chosen = if branch { then_expr } else { else_expr };
                 simplify_expr_cached(cx, chosen, model, facts, cache)
             } else {
-                let condition = simplify_bool_cached(cx, condition, model, facts, cache);
-                if let Some(branch) = facts.eval_known_bool(&condition) {
-                    let chosen = if branch { then_expr } else { else_expr };
-                    simplify_expr_cached(cx, chosen, model, facts, cache)
-                } else {
-                    let mut then_expr = simplify_expr_cached(cx, then_expr, model, facts, cache);
-                    if let Some((assumed_lhs, assumed_const)) = eq_expr_const(&condition) {
-                        then_expr = prune_ite_under_eq_const(
-                            cx,
-                            &then_expr,
-                            assumed_lhs,
-                            assumed_const,
-                            facts,
-                        );
-                    }
-                    let else_expr = simplify_expr_cached(cx, else_expr, model, facts, cache);
-                    SymExpr::ite(cx, condition, then_expr, else_expr)
+                let mut then_expr = simplify_expr_cached(cx, then_expr, model, facts, cache);
+                if let Some((lhs, value)) = eq_expr_const(&condition) {
+                    then_expr = prune_ite_under_eq_const(cx, &then_expr, lhs, value, facts);
                 }
+                let else_expr = simplify_expr_cached(cx, else_expr, model, facts, cache);
+                SymExpr::ite(cx, condition, then_expr, else_expr)
             }
         }
     };
@@ -479,16 +445,8 @@ fn simplify_expr_cached(
 }
 
 fn eq_expr_const(cond: &SymBoolExpr) -> Option<(&SymExpr, U256)> {
-    match cond.kind() {
-        SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
-            if let Some(value) = right.as_const() {
-                Some((left, value))
-            } else {
-                left.as_const().map(|value| (right, value))
-            }
-        }
-        _ => None,
-    }
+    let SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) = cond.kind() else { return None };
+    right.as_const().map(|value| (left, value))
 }
 
 /// Prunes nested `Ite` conditions of the form `other == const` along a spine under the local
@@ -504,21 +462,12 @@ fn prune_ite_under_eq_const(
         return expr.clone();
     };
     if let Some((inner_lhs, inner_const)) = eq_expr_const(cond) {
-        if inner_lhs == assumed_lhs
-            || facts
-                .eq_classes
-                .get(assumed_lhs)
-                .zip(facts.eq_classes.get(inner_lhs))
-                .is_some_and(|(ca, cb)| ca == cb)
-        {
+        let relation = facts.class_eq(assumed_lhs, inner_lhs);
+        if inner_lhs == assumed_lhs || relation == Some(true) {
             let chosen = if inner_const == assumed_const { inner_then } else { inner_else };
             return prune_ite_under_eq_const(cx, chosen, assumed_lhs, assumed_const, facts);
         }
-        if inner_const == assumed_const
-            && let Some((&ca, &cb)) =
-                facts.eq_classes.get(assumed_lhs).zip(facts.eq_classes.get(inner_lhs))
-            && facts.neq_classes.contains(&(ca.min(cb), ca.max(cb)))
-        {
+        if inner_const == assumed_const && relation == Some(false) {
             return prune_ite_under_eq_const(cx, inner_else, assumed_lhs, assumed_const, facts);
         }
     }
@@ -552,25 +501,17 @@ fn simplify_bool_cached(
             let inner = simplify_bool_cached(cx, inner, model, facts, cache);
             inner.not(cx)
         }
-        SymBoolExprKind::And(values) => {
+        SymBoolExprKind::And(values) => 'and: {
             let mut simplified = Vec::with_capacity(values.len());
-            let mut short_circuit = false;
             for value in values.iter() {
                 let value = simplify_bool_cached(cx, value, model, facts, cache);
                 match value.as_const() {
-                    Some(false) => {
-                        short_circuit = true;
-                        break;
-                    }
+                    Some(false) => break 'and SymBoolExpr::constant(cx, false),
                     Some(true) => {}
                     None => simplified.push(value),
                 }
             }
-            if short_circuit {
-                SymBoolExpr::constant(cx, false)
-            } else {
-                SymBoolExpr::and(cx, simplified)
-            }
+            SymBoolExpr::and(cx, simplified)
         }
         SymBoolExprKind::Cmp(op, left, right) => {
             let left = simplify_expr_cached(cx, left, model, facts, cache);
@@ -605,9 +546,26 @@ fn branch_resolves_to_concrete(
         return false;
     }
     let not_cond = cond.clone().not(cx);
-    [cond, not_cond].into_iter().all(|branch| {
+    branches_resolve_to_concrete(
+        cx,
+        constraints,
+        &simplified,
+        [cond, not_cond],
+        remaining_depth - 1,
+    )
+}
+
+/// Returns whether `expr` resolves to concrete words under `constraints` with each of `branches`.
+fn branches_resolve_to_concrete(
+    cx: &mut SymCx,
+    constraints: &mut Vec<SymBoolExpr>,
+    expr: &SymExpr,
+    branches: [SymBoolExpr; 2],
+    remaining_depth: usize,
+) -> bool {
+    branches.into_iter().all(|branch| {
         constraints.push(branch);
-        let ok = branch_resolves_to_concrete(cx, constraints, &simplified, remaining_depth - 1);
+        let ok = branch_resolves_to_concrete(cx, constraints, expr, remaining_depth);
         constraints.pop();
         ok
     })
@@ -1024,25 +982,12 @@ impl PathState {
     }
 
     pub(crate) fn upper_bound_usize(&self, _cx: &mut SymCx, expr: &SymExpr) -> Option<usize> {
-        let mut bounds = HashMap::default();
-        let mut ordering = HashMap::default();
-        let mut remaining = MAX_BOUND_ANALYSIS_VISITS;
-        self.expr_upper_bound_usize_cached(expr, &mut bounds, &mut ordering, &mut remaining)
+        self.expr_upper_bound_usize_cached(expr, &mut BoundAnalysis::default())
     }
 
     /// Returns a conservative lower bound for values representable as host memory offsets.
     pub(crate) fn lower_bound_usize(&self, expr: &SymExpr) -> usize {
-        let mut lower_bounds = HashMap::default();
-        let mut upper_bounds = HashMap::default();
-        let mut ordering = HashMap::default();
-        let mut remaining = MAX_BOUND_ANALYSIS_VISITS;
-        self.expr_lower_bound_usize(
-            expr,
-            &mut lower_bounds,
-            &mut upper_bounds,
-            &mut ordering,
-            &mut remaining,
-        )
+        self.expr_lower_bound_usize(expr, &mut BoundAnalysis::default())
     }
 
     pub(crate) fn constrained_word(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<U256> {
@@ -1153,32 +1098,19 @@ impl PathState {
         }
         let mut probe = self.constraints.clone();
         let not_cond = cond.clone().not(cx);
-        let both_concrete = [cond.clone(), not_cond.clone()].into_iter().all(|branch| {
-            probe.push(branch);
-            let ok = branch_resolves_to_concrete(
-                cx,
-                &mut probe,
-                &simplified,
-                MAX_CONCRETE_ITE_SPLIT_DEPTH - 1,
-            );
-            probe.pop();
-            ok
-        });
-        if both_concrete {
+        let branches = [cond.clone(), not_cond.clone()];
+        let depth = MAX_CONCRETE_ITE_SPLIT_DEPTH - 1;
+        if branches_resolve_to_concrete(cx, &mut probe, &simplified, branches, depth) {
             return Some(cond);
         }
-        if !cond.contains_keccak() {
-            let one_concrete = [cond.clone(), not_cond].into_iter().any(|branch| {
+        let one_concrete = !cond.contains_keccak()
+            && [cond.clone(), not_cond].into_iter().any(|branch| {
                 probe.push(branch);
                 let ok = !simplify_expr_with_constraints(cx, &probe, &simplified).has_eval_vars();
                 probe.pop();
                 ok
             });
-            if one_concrete {
-                return Some(cond);
-            }
-        }
-        None
+        one_concrete.then_some(cond)
     }
 
     pub(crate) fn split_corpus_seed_models(
@@ -1240,9 +1172,13 @@ impl PathState {
         self.next_symbol = self.next_symbol.max(check.next_symbol);
         self.svm_returns = std::mem::take(&mut check.svm_returns);
         self.world.merge_check_metadata_from(&check.world);
-        self.storage_load_hooks = std::mem::take(&mut check.storage_load_hooks);
-        self.storage_store_hooks = std::mem::take(&mut check.storage_store_hooks);
-        self.mapping_storage_store_hooks = std::mem::take(&mut check.mapping_storage_store_hooks);
+        self.take_storage_hooks(check);
+    }
+
+    fn take_storage_hooks(&mut self, other: &mut Self) {
+        self.storage_load_hooks = std::mem::take(&mut other.storage_load_hooks);
+        self.storage_store_hooks = std::mem::take(&mut other.storage_store_hooks);
+        self.mapping_storage_store_hooks = std::mem::take(&mut other.mapping_storage_store_hooks);
     }
 
     pub(crate) fn take_call_outcome_state(&mut self, child: &mut Self) {
@@ -1251,9 +1187,7 @@ impl PathState {
         self.next_symbol = child.next_symbol;
         self.svm_returns = std::mem::take(&mut child.svm_returns);
         self.inherit_branch_target_progress(child);
-        self.storage_load_hooks = std::mem::take(&mut child.storage_load_hooks);
-        self.storage_store_hooks = std::mem::take(&mut child.storage_store_hooks);
-        self.mapping_storage_store_hooks = std::mem::take(&mut child.mapping_storage_store_hooks);
+        self.take_storage_hooks(child);
         self.mapping_hook_keccak_preimages =
             std::mem::take(&mut child.mapping_hook_keccak_preimages);
         self.recorded_logs = child.recorded_logs.take();
@@ -1348,11 +1282,9 @@ impl PathState {
     fn expr_upper_bound_usize_cached(
         &self,
         expr: &SymExpr,
-        bounds: &mut HashMap<SymExpr, Option<usize>>,
-        ordering: &mut HashMap<(SymExpr, SymExpr), bool>,
-        remaining: &mut usize,
+        bounds: &mut BoundAnalysis,
     ) -> Option<usize> {
-        if let Some(bound) = bounds.get(expr) {
+        if let Some(bound) = bounds.upper.get(expr) {
             return *bound;
         }
         if let Some(value) = expr.as_const() {
@@ -1360,28 +1292,21 @@ impl PathState {
         }
 
         let constraint_bound = self.constraint_upper_bound_usize(expr);
-        let structural_bound = remaining.checked_sub(1).and_then(|next| {
-            *remaining = next;
+        let structural_bound = bounds.remaining.checked_sub(1).and_then(|next| {
+            bounds.remaining = next;
             match expr.kind() {
-                SymExprKind::Const(value) => usize::try_from(*value).ok(),
-                SymExprKind::Var(_)
-                | SymExprKind::GasLeft(_)
-                | SymExprKind::Keccak { .. }
-                | SymExprKind::Hash { .. } => None,
-                SymExprKind::Not(_) => None,
-                SymExprKind::TernOp(SymTernOp::MulDiv, _, _, _) => None,
+                SymExprKind::TernOp(SymTernOp::MulDiv, ..) => None,
                 SymExprKind::TernOp(_, _, _, modulus) => match modulus.as_const() {
                     Some(modulus) if modulus.is_zero() => Some(0),
                     Some(modulus) => usize::try_from(modulus - U256::ONE).ok(),
                     None => self
-                        .expr_upper_bound_usize_cached(modulus, bounds, ordering, remaining)
+                        .expr_upper_bound_usize_cached(modulus, bounds)
                         .and_then(|bound| bound.checked_sub(1)),
                 },
                 SymExprKind::Ite(condition, left, right) => {
-                    let left_bound =
-                        self.expr_upper_bound_usize_cached(left, bounds, ordering, remaining);
-                    let right_bound =
-                        self.expr_upper_bound_usize_cached(right, bounds, ordering, remaining);
+                    let left_bound = self.expr_upper_bound_usize_cached(left, bounds);
+                    let right_bound = self.expr_upper_bound_usize_cached(right, bounds);
+                    let remaining = &mut bounds.remaining;
                     match (left_bound, right_bound) {
                         (Some(left_bound), Some(right_bound)) => Some(left_bound.max(right_bound)),
                         (None, Some(right_bound)) => condition
@@ -1395,18 +1320,13 @@ impl PathState {
                 }
                 SymExprKind::BinOp(op, left, right) => match op {
                     SymBinOp::Add => self
-                        .expr_upper_bound_usize_cached(left, bounds, ordering, remaining)?
-                        .checked_add(
-                            self.expr_upper_bound_usize_cached(right, bounds, ordering, remaining)?,
-                        ),
+                        .expr_upper_bound_usize_cached(left, bounds)?
+                        .checked_add(self.expr_upper_bound_usize_cached(right, bounds)?),
                     SymBinOp::Mul => self
-                        .expr_upper_bound_usize_cached(left, bounds, ordering, remaining)?
-                        .checked_mul(
-                            self.expr_upper_bound_usize_cached(right, bounds, ordering, remaining)?,
-                        ),
+                        .expr_upper_bound_usize_cached(left, bounds)?
+                        .checked_mul(self.expr_upper_bound_usize_cached(right, bounds)?),
                     SymBinOp::UDiv => {
-                        let left =
-                            self.expr_upper_bound_usize_cached(left, bounds, ordering, remaining)?;
+                        let left = self.expr_upper_bound_usize_cached(left, bounds)?;
                         match right.as_const()? {
                             divisor if divisor.is_zero() => Some(0),
                             divisor => Some(left / usize::try_from(divisor).ok()?),
@@ -1415,21 +1335,11 @@ impl PathState {
                     SymBinOp::URem => match right.as_const() {
                         Some(divisor) if divisor.is_zero() => Some(0),
                         Some(divisor) => usize::try_from(divisor - U256::ONE).ok(),
-                        None => {
-                            self.expr_upper_bound_usize_cached(left, bounds, ordering, remaining)
-                        }
+                        None => self.expr_upper_bound_usize_cached(left, bounds),
                     },
                     SymBinOp::And => {
-                        let left_bound =
-                            self.expr_upper_bound_usize_cached(left, bounds, ordering, remaining);
-                        let right_bound =
-                            self.expr_upper_bound_usize_cached(right, bounds, ordering, remaining);
-                        match (left_bound, right_bound) {
-                            (Some(left_bound), Some(right_bound)) => {
-                                Some(left_bound.min(right_bound))
-                            }
-                            (bound @ Some(_), None) | (None, bound) => bound,
-                        }
+                        let left_bound = self.expr_upper_bound_usize_cached(left, bounds);
+                        min_bound(left_bound, self.expr_upper_bound_usize_cached(right, bounds))
                     }
                     SymBinOp::Shr => {
                         let shift = right.as_const()?;
@@ -1437,23 +1347,17 @@ impl PathState {
                             return Some(0);
                         }
                         let shift = usize::try_from(shift).ok()?;
-                        let shifted_bound = self
-                            .expr_upper_bound_usize_cached(left, bounds, ordering, remaining)
-                            .map(
-                                |left| {
-                                    if shift >= usize::BITS as usize { 0 } else { left >> shift }
-                                },
-                            );
+                        let shifted_bound =
+                            self.expr_upper_bound_usize_cached(left, bounds).map(|left| {
+                                if shift >= usize::BITS as usize { 0 } else { left >> shift }
+                            });
                         // Any word shifted right by `shift` is below `2^(256 - shift)`, which
-                        // bounds field extractions such as `(x << 48) >>
-                        // 232` whose operand has no bound.
+                        // bounds field extractions such as `(x << 48) >> 232` whose operand has
+                        // no bound.
                         let word_bound = shift
                             .checked_sub(256 - usize::BITS as usize)
                             .map(|excess| usize::MAX >> excess);
-                        match (shifted_bound, word_bound) {
-                            (Some(left), Some(right)) => Some(left.min(right)),
-                            (bound @ Some(_), None) | (None, bound) => bound,
-                        }
+                        min_bound(shifted_bound, word_bound)
                     }
                     SymBinOp::Sub => {
                         if let Some(difference) = left
@@ -1462,16 +1366,14 @@ impl PathState {
                         {
                             return Some(difference);
                         }
-                        let left_bound =
-                            self.expr_upper_bound_usize_cached(left, bounds, ordering, remaining)?;
-                        self.expressions_are_unsigned_ordered(right, left, ordering, remaining)
+                        let left_bound = self.expr_upper_bound_usize_cached(left, bounds)?;
+                        self.expressions_are_unsigned_ordered(right, left, bounds)
                             .then_some(left_bound)
                     }
                     SymBinOp::Shl => match right.as_const() {
                         Some(shift) if shift >= U256::from(256) => Some(0),
                         Some(shift) => usize::try_from(shift).ok().and_then(|shift| {
-                            let bound = self
-                                .expr_upper_bound_usize_cached(left, bounds, ordering, remaining)?;
+                            let bound = self.expr_upper_bound_usize_cached(left, bounds)?;
                             if bound == 0 {
                                 return Some(0);
                             }
@@ -1487,15 +1389,17 @@ impl PathState {
                     | SymBinOp::Sar
                     | SymBinOp::MulHigh => None,
                 },
+                SymExprKind::Const(_)
+                | SymExprKind::Var(_)
+                | SymExprKind::GasLeft(_)
+                | SymExprKind::Keccak { .. }
+                | SymExprKind::Hash { .. }
+                | SymExprKind::Not(_) => None,
             }
         });
 
-        let bound = match (constraint_bound, structural_bound) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (Some(bound), None) | (None, Some(bound)) => Some(bound),
-            (None, None) => None,
-        };
-        bounds.insert(expr.clone(), bound);
+        let bound = min_bound(constraint_bound, structural_bound);
+        bounds.upper.insert(expr.clone(), bound);
         bound
     }
 
@@ -1503,105 +1407,86 @@ impl PathState {
         &self,
         left: &SymExpr,
         right: &SymExpr,
-        ordering: &mut HashMap<(SymExpr, SymExpr), bool>,
-        remaining: &mut usize,
+        bounds: &mut BoundAnalysis,
     ) -> bool {
         if left == right {
             return true;
         }
         let key = (left.clone(), right.clone());
-        if let Some(ordered) = ordering.get(&key) {
+        if let Some(ordered) = bounds.ordering.get(&key) {
             return *ordered;
         }
-        let Some(next) = remaining.checked_sub(1) else { return false };
-        *remaining = next;
+        let Some(next) = bounds.remaining.checked_sub(1) else { return false };
+        bounds.remaining = next;
 
         let ordered = if let (Some(left), Some(right)) = (left.as_const(), right.as_const()) {
             left <= right
         } else if let SymExprKind::Ite(condition, then_value, else_value) = left.kind() {
-            let then_ordered = condition
-                .implies_unsigned_less_or_equal(true, then_value, right, remaining)
-                || self.expressions_are_unsigned_ordered(then_value, right, ordering, remaining);
-            let else_ordered = condition
-                .implies_unsigned_less_or_equal(false, else_value, right, remaining)
-                || self.expressions_are_unsigned_ordered(else_value, right, ordering, remaining);
+            let then_ordered = condition.implies_unsigned_less_or_equal(
+                true,
+                then_value,
+                right,
+                &mut bounds.remaining,
+            ) || self
+                .expressions_are_unsigned_ordered(then_value, right, bounds);
+            let else_ordered = condition.implies_unsigned_less_or_equal(
+                false,
+                else_value,
+                right,
+                &mut bounds.remaining,
+            ) || self
+                .expressions_are_unsigned_ordered(else_value, right, bounds);
             then_ordered && else_ordered
         } else if let SymExprKind::Ite(condition, then_value, else_value) = right.kind() {
-            let then_ordered = condition
-                .implies_unsigned_less_or_equal(true, left, then_value, remaining)
-                || self.expressions_are_unsigned_ordered(left, then_value, ordering, remaining);
-            let else_ordered = condition
-                .implies_unsigned_less_or_equal(false, left, else_value, remaining)
-                || self.expressions_are_unsigned_ordered(left, else_value, ordering, remaining);
+            let then_ordered = condition.implies_unsigned_less_or_equal(
+                true,
+                left,
+                then_value,
+                &mut bounds.remaining,
+            ) || self.expressions_are_unsigned_ordered(left, then_value, bounds);
+            let else_ordered = condition.implies_unsigned_less_or_equal(
+                false,
+                left,
+                else_value,
+                &mut bounds.remaining,
+            ) || self.expressions_are_unsigned_ordered(left, else_value, bounds);
             then_ordered && else_ordered
         } else {
             false
         };
-        ordering.insert(key, ordered);
+        bounds.ordering.insert(key, ordered);
         ordered
     }
 
-    fn expr_lower_bound_usize(
-        &self,
-        expr: &SymExpr,
-        lower_bounds: &mut HashMap<SymExpr, usize>,
-        upper_bounds: &mut HashMap<SymExpr, Option<usize>>,
-        ordering: &mut HashMap<(SymExpr, SymExpr), bool>,
-        remaining: &mut usize,
-    ) -> usize {
-        if let Some(bound) = lower_bounds.get(expr) {
+    fn expr_lower_bound_usize(&self, expr: &SymExpr, bounds: &mut BoundAnalysis) -> usize {
+        if let Some(bound) = bounds.lower.get(expr) {
             return *bound;
         }
         if let Some(value) = expr.as_const().and_then(|value| usize::try_from(value).ok()) {
             return value;
         }
-        let Some(next) = remaining.checked_sub(1) else {
+        let Some(next) = bounds.remaining.checked_sub(1) else {
             return 0;
         };
-        *remaining = next;
+        bounds.remaining = next;
 
         let bound = match expr.kind() {
-            SymExprKind::Const(value) => usize::try_from(*value).unwrap_or_default(),
-            SymExprKind::Ite(_, left, right) => {
-                let left = self.expr_lower_bound_usize(
-                    left,
-                    lower_bounds,
-                    upper_bounds,
-                    ordering,
-                    remaining,
-                );
-                let right = self.expr_lower_bound_usize(
-                    right,
-                    lower_bounds,
-                    upper_bounds,
-                    ordering,
-                    remaining,
-                );
-                left.min(right)
+            SymExprKind::Ite(_, left, right) | SymExprKind::BinOp(SymBinOp::Or, left, right) => {
+                let left_bound = self.expr_lower_bound_usize(left, bounds);
+                let right_bound = self.expr_lower_bound_usize(right, bounds);
+                if matches!(expr.kind(), SymExprKind::Ite(..)) {
+                    left_bound.min(right_bound)
+                } else {
+                    left_bound.max(right_bound)
+                }
             }
             SymExprKind::BinOp(SymBinOp::Add, left, right) => {
-                let no_wrap = self
-                    .expr_upper_bound_usize_cached(left, upper_bounds, ordering, remaining)
-                    .and_then(|left| {
-                        self.expr_upper_bound_usize_cached(right, upper_bounds, ordering, remaining)
-                            .and_then(|right| left.checked_add(right))
-                    })
-                    .is_some();
-                if no_wrap {
-                    let left = self.expr_lower_bound_usize(
-                        left,
-                        lower_bounds,
-                        upper_bounds,
-                        ordering,
-                        remaining,
-                    );
-                    let right = self.expr_lower_bound_usize(
-                        right,
-                        lower_bounds,
-                        upper_bounds,
-                        ordering,
-                        remaining,
-                    );
+                let no_wrap = self.expr_upper_bound_usize_cached(left, bounds).and_then(|left| {
+                    left.checked_add(self.expr_upper_bound_usize_cached(right, bounds)?)
+                });
+                if no_wrap.is_some() {
+                    let left = self.expr_lower_bound_usize(left, bounds);
+                    let right = self.expr_lower_bound_usize(right, bounds);
                     left.checked_add(right).unwrap_or_default()
                 } else {
                     0
@@ -1611,43 +1496,22 @@ impl PathState {
                 .constant_difference(right)
                 .and_then(|difference| usize::try_from(difference).ok())
                 .unwrap_or_default(),
-            SymExprKind::BinOp(SymBinOp::Or, left, right) => {
-                let left = self.expr_lower_bound_usize(
-                    left,
-                    lower_bounds,
-                    upper_bounds,
-                    ordering,
-                    remaining,
-                );
-                let right = self.expr_lower_bound_usize(
-                    right,
-                    lower_bounds,
-                    upper_bounds,
-                    ordering,
-                    remaining,
-                );
-                left.max(right)
-            }
-            SymExprKind::Var(_)
+            // A constant here does not fit `usize`.
+            SymExprKind::Const(_)
+            | SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
             | SymExprKind::Keccak { .. }
             | SymExprKind::Hash { .. }
             | SymExprKind::Not(_)
-            | SymExprKind::BinOp(_, _, _)
-            | SymExprKind::TernOp(_, _, _, _) => 0,
+            | SymExprKind::BinOp(..)
+            | SymExprKind::TernOp(..) => 0,
         };
-        lower_bounds.insert(expr.clone(), bound);
+        bounds.lower.insert(expr.clone(), bound);
         bound
     }
 
     pub(crate) fn constraint_upper_bound_usize(&self, expr: &SymExpr) -> Option<usize> {
-        let mut bound: Option<usize> = None;
-        for constraint in &self.constraints {
-            if let Some(candidate) = constraint.upper_bound_usize(expr) {
-                bound = Some(bound.map_or(candidate, |bound| bound.min(candidate)));
-            }
-        }
-        bound
+        self.constraints.iter().filter_map(|constraint| constraint.upper_bound_usize(expr)).min()
     }
 
     pub(crate) fn expect_constrained_usize(
@@ -1785,11 +1649,7 @@ impl PathState {
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
         let word = self.world.balance_word(cx, executor, address_expr)?;
-        Ok(if !self.needs_feasibility_check && word.contains_ite() {
-            simplify_expr_with_constraints(cx, &self.constraints, &word)
-        } else {
-            word
-        })
+        Ok(self.simplify_account_word(cx, word))
     }
 
     pub(crate) fn extcode_size_word(
@@ -1799,11 +1659,7 @@ impl PathState {
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
         let word = self.world.extcode_size_word(cx, executor, address_expr)?;
-        Ok(if !self.needs_feasibility_check && word.contains_ite() {
-            simplify_expr_with_constraints(cx, &self.constraints, &word)
-        } else {
-            word
-        })
+        Ok(self.simplify_account_word(cx, word))
     }
 
     pub(crate) fn extcode_hash_word(
@@ -1813,11 +1669,16 @@ impl PathState {
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
         let word = self.world.extcode_hash_word(cx, executor, address_expr)?;
-        Ok(if !self.needs_feasibility_check && word.contains_ite() {
+        Ok(self.simplify_account_word(cx, word))
+    }
+
+    /// Prunes the account selection of `word` under the path constraints of a feasible path.
+    fn simplify_account_word(&self, cx: &mut SymCx, word: SymExpr) -> SymExpr {
+        if !self.needs_feasibility_check && word.contains_ite() {
             simplify_expr_with_constraints(cx, &self.constraints, &word)
         } else {
             word
-        })
+        }
     }
 
     pub(crate) fn extcode_bytes_word(
@@ -2060,7 +1921,6 @@ impl PathState {
             SymExprKind::Var(var) => *var,
             SymExprKind::BinOp(SymBinOp::And, left, right) => match (left.kind(), right.kind()) {
                 (SymExprKind::Var(var), SymExprKind::Const(mask)) if *mask == mask160 => *var,
-                (SymExprKind::Const(mask), SymExprKind::Var(var)) if *mask == mask160 => *var,
                 _ => return (false, pairwise_distinct),
             },
             _ => return (false, pairwise_distinct),
@@ -2279,17 +2139,13 @@ impl PathState {
     }
 
     pub(crate) fn record_sload(&mut self, address: Address, slot: SymExpr) {
-        if let Some(record) = &mut self.access_record
-            && !record.stopped
-        {
+        if let Some(record) = self.access_record.as_mut().filter(|record| !record.stopped) {
             record.read(address, slot);
         }
     }
 
     pub(crate) fn record_sstore(&mut self, address: Address, slot: SymExpr) {
-        if let Some(record) = &mut self.access_record
-            && !record.stopped
-        {
+        if let Some(record) = self.access_record.as_mut().filter(|record| !record.stopped) {
             record.write(address, slot);
         }
     }
@@ -2559,11 +2415,10 @@ impl AccessRecord {
     }
 
     pub(crate) fn addresses(&self) -> Vec<Address> {
-        let mut addresses = HashSet::<Address>::default();
-        addresses.extend(self.reads.keys().copied());
-        addresses.extend(self.writes.keys().copied());
-        let mut addresses = addresses.into_iter().collect::<Vec<_>>();
+        let mut addresses =
+            self.reads.keys().chain(self.writes.keys()).copied().collect::<Vec<_>>();
         addresses.sort_unstable();
+        addresses.dedup();
         addresses
     }
 
@@ -2791,19 +2646,13 @@ impl ExpectedCall {
         data: SymBytes,
         count: Option<u64>,
     ) -> Self {
-        let (gas, min_gas) = if value.is_some_and(|value| !value.is_zero()) {
-            (
-                gas.map(|gas| gas.saturating_add(CALL_STIPEND.into())),
-                min_gas.map(|gas| gas.saturating_add(CALL_STIPEND.into())),
-            )
-        } else {
-            (gas, min_gas)
-        };
+        let stipend =
+            u64::from(if value.is_some_and(|value| !value.is_zero()) { CALL_STIPEND } else { 0 });
         Self {
             callee,
             value,
-            gas,
-            min_gas,
+            gas: gas.map(|gas| gas.saturating_add(stipend)),
+            min_gas: min_gas.map(|gas| gas.saturating_add(stipend)),
             data,
             expected: count.unwrap_or(1),
             observed: 0,
@@ -2823,16 +2672,12 @@ impl ExpectedCall {
         gas: &SymExpr,
         calldata: &SymBytes,
     ) -> Result<Option<SymBoolExpr>, SymbolicError> {
-        if !self.value.is_none_or(|expected| value.is_some_and(|value| expected == value))
+        if !self.value.is_none_or(|expected| value == Some(expected))
             || !self.gas_matches(gas, value)?
         {
             return Ok(None);
         }
-        let Some(data_condition) = calldata.prefix_condition(cx, &self.data) else {
-            return Ok(None);
-        };
-        let callee_condition = self.callee.address_match_condition(cx, callee);
-        Ok(Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition])))
+        Ok(call_match_condition(cx, &self.callee, callee, &self.data, calldata))
     }
 
     fn gas_matches(&self, gas: &SymExpr, value: Option<U256>) -> Result<bool, SymbolicError> {
@@ -2930,12 +2775,10 @@ impl CallMock {
         value: Option<U256>,
         calldata: &SymBytes,
     ) -> Option<SymBoolExpr> {
-        if !self.value.is_none_or(|expected| value.is_some_and(|value| expected == value)) {
+        if !self.value.is_none_or(|expected| value == Some(expected)) {
             return None;
         }
-        let data_condition = calldata.prefix_condition(cx, &self.data)?;
-        let callee_condition = self.callee.address_match_condition(cx, callee);
-        Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
+        call_match_condition(cx, &self.callee, callee, &self.data, calldata)
     }
 
     pub(crate) fn next_outcome(&mut self, cx: &mut SymCx) -> CallMockOutcome {
@@ -3011,10 +2854,22 @@ impl FunctionMock {
         callee: Address,
         calldata: &SymBytes,
     ) -> Option<SymBoolExpr> {
-        let data_condition = calldata.prefix_condition(cx, &self.data)?;
-        let callee_condition = self.callee.address_match_condition(cx, callee);
-        Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
+        call_match_condition(cx, &self.callee, callee, &self.data, calldata)
     }
+}
+
+/// Returns the condition for a call to `callee` with `calldata` to match the callee word `word`
+/// and to start with `data`.
+fn call_match_condition(
+    cx: &mut SymCx,
+    word: &SymExpr,
+    callee: Address,
+    data: &SymBytes,
+    calldata: &SymBytes,
+) -> Option<SymBoolExpr> {
+    let data_condition = calldata.prefix_condition(cx, data)?;
+    let callee_condition = word.address_match_condition(cx, callee);
+    Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3152,15 +3007,7 @@ impl ExpectedEmitChecks {
         memory: &SymMemory,
         args_offset: usize,
     ) -> Result<Self, SymbolicError> {
-        Ok(Self {
-            topics: [
-                true,
-                read_abi_bool_arg(cx, memory, args_offset, 0, "symbolic vm.expectEmit")?,
-                read_abi_bool_arg(cx, memory, args_offset, 1, "symbolic vm.expectEmit")?,
-                read_abi_bool_arg(cx, memory, args_offset, 2, "symbolic vm.expectEmit")?,
-            ],
-            data: read_abi_bool_arg(cx, memory, args_offset, 3, "symbolic vm.expectEmit")?,
-        })
+        Self::from_args(cx, memory, args_offset, false)
     }
 
     pub(crate) fn from_anonymous_args(
@@ -3168,15 +3015,25 @@ impl ExpectedEmitChecks {
         memory: &SymMemory,
         args_offset: usize,
     ) -> Result<Self, SymbolicError> {
-        Ok(Self {
-            topics: [
-                read_abi_bool_arg(cx, memory, args_offset, 0, "symbolic vm.expectEmitAnonymous")?,
-                read_abi_bool_arg(cx, memory, args_offset, 1, "symbolic vm.expectEmitAnonymous")?,
-                read_abi_bool_arg(cx, memory, args_offset, 2, "symbolic vm.expectEmitAnonymous")?,
-                read_abi_bool_arg(cx, memory, args_offset, 3, "symbolic vm.expectEmitAnonymous")?,
-            ],
-            data: read_abi_bool_arg(cx, memory, args_offset, 4, "symbolic vm.expectEmitAnonymous")?,
-        })
+        Self::from_args(cx, memory, args_offset, true)
+    }
+
+    /// Reads the check flags, which start at the first topic for an anonymous event and at the
+    /// second otherwise, as the first topic of a non-anonymous event is always checked.
+    fn from_args(
+        cx: &mut SymCx,
+        memory: &SymMemory,
+        args_offset: usize,
+        anonymous: bool,
+    ) -> Result<Self, SymbolicError> {
+        let reason =
+            if anonymous { "symbolic vm.expectEmitAnonymous" } else { "symbolic vm.expectEmit" };
+        let mut flags = [true; 5];
+        for (index, flag) in flags[usize::from(!anonymous)..].iter_mut().enumerate() {
+            *flag = read_abi_bool_arg(cx, memory, args_offset, index, reason)?;
+        }
+        let [topic0, topic1, topic2, topic3, data] = flags;
+        Ok(Self { topics: [topic0, topic1, topic2, topic3], data })
     }
 }
 
@@ -3897,21 +3754,9 @@ impl SymbolicWorld {
 
     /// Returns the alias of a symbolic address word: its own or one of an equivalent word.
     fn alias_entry(&self, expr: &SymExpr) -> Option<(&SymExpr, Address)> {
-        let canonical;
-        let lookup = if let Some(mapped) = self.symbolic_address_equivalences.get(expr) {
-            mapped
-        } else if let Some((_, mapped)) = self
-            .symbolic_address_equivalences
-            .iter()
-            .find(|(secondary, _)| expr.symbolic_address_equivalent(secondary))
-        {
-            canonical = mapped.clone();
-            &canonical
-        } else {
-            expr
-        };
+        let lookup = self.canonical_alias_word(expr);
         self.symbolic_address_aliases
-            .get_key_value(lookup)
+            .get_key_value(&lookup)
             .map(|(alias, address)| (alias, *address))
             .or_else(|| {
                 self.symbolic_address_aliases
@@ -4427,39 +4272,35 @@ impl SymbolicWorld {
         if self.created_accounts.contains(&address) {
             return Ok(SymExpr::zero(cx));
         }
-        if let Some(key) = concrete_key {
+        if let Some(key) = concrete_key.or_else(|| key.as_const()) {
             return executor
                 .backend
                 .storage(address, key)
                 .map(|value| SymExpr::constant(cx, value));
         }
-        if let Some(key) = key.as_const() {
-            executor.backend.storage(address, key).map(|value| SymExpr::constant(cx, value))
-        } else {
-            if let Some(value) = self.symbolic_key_base_reads.get(&(address, key.clone())) {
-                return Ok(value.clone());
-            }
-            // Unwritten slots are zero under zero-init and abstract otherwise, but the backend's
-            // cached slots, such as the slots `setUp` wrote, are known concrete state.
-            let value = if self.zero_init_symbolic_storage {
-                SymExpr::zero(cx)
-            } else {
-                let name = symbolic_storage_symbol(cx, address, key);
-                // Without a fork the backend holds all storage, so the slot holds zero, unless the
-                // account is a symbolic address's representative, which stands for another account.
-                if executor.active_fork_id.is_none()
-                    && self.symbolic_word_for_address(address).is_none()
-                {
-                    cx.record_unloaded_storage(name);
-                }
-                SymExpr::get_var(cx, name)
-            };
-            let value = self.select_cached_slots(cx, executor, address, key, value);
-            Arc::make_mut(&mut self.state)
-                .symbolic_key_base_reads
-                .insert((address, key.clone()), value.clone());
-            Ok(value)
+        if let Some(value) = self.symbolic_key_base_reads.get(&(address, key.clone())) {
+            return Ok(value.clone());
         }
+        // Unwritten slots are zero under zero-init and abstract otherwise, but the backend's
+        // cached slots, such as the slots `setUp` wrote, are known concrete state.
+        let value = if self.zero_init_symbolic_storage {
+            SymExpr::zero(cx)
+        } else {
+            let name = symbolic_storage_symbol(cx, address, key);
+            // Without a fork the backend holds all storage, so the slot holds zero, unless the
+            // account is a symbolic address's representative, which stands for another account.
+            if executor.active_fork_id.is_none()
+                && self.symbolic_word_for_address(address).is_none()
+            {
+                cx.record_unloaded_storage(name);
+            }
+            SymExpr::get_var(cx, name)
+        };
+        let value = self.select_cached_slots(cx, executor, address, key, value);
+        Arc::make_mut(&mut self.state)
+            .symbolic_key_base_reads
+            .insert((address, key.clone()), value.clone());
+        Ok(value)
     }
 
     /// Reads `key` of `address` where Forge may draw an arbitrary value for it, including the
@@ -4707,6 +4548,17 @@ impl SymbolicWorld {
         }
     }
 
+    /// Returns the guard of a record made where `condition` holds under the account guard, or
+    /// `None` where it never holds.
+    fn record_guard(&self, cx: &mut SymCx, condition: SymBoolExpr) -> Option<Option<SymBoolExpr>> {
+        let condition = self.under_account_guard(cx, condition);
+        match condition.as_const() {
+            Some(false) => None,
+            Some(true) => Some(None),
+            None => Some(Some(condition)),
+        }
+    }
+
     /// Records that a read of `key` of `address` saved its drawn `value` in the journal
     /// where `draws` holds, below the writes of this world.
     fn save_draw(
@@ -4717,11 +4569,7 @@ impl SymbolicWorld {
         value: SymExpr,
         draws: SymBoolExpr,
     ) {
-        let draws = self.under_account_guard(cx, draws);
-        if draws.as_const() == Some(false) {
-            return;
-        }
-        let guard = (draws.as_const() != Some(true)).then_some(draws);
+        let Some(guard) = self.record_guard(cx, draws) else { return };
         let save = StorageWrite { address, key, value, guard };
         if !self.drawn_slots.contains(&save) {
             Arc::make_mut(&mut self.state).drawn_slots.push(save);
@@ -4744,11 +4592,7 @@ impl SymbolicWorld {
 
     /// Records that Forge cached a drawn value for `key` of `owner` where `draws` holds.
     fn cache_draw(&mut self, cx: &mut SymCx, owner: Address, key: SymExpr, draws: SymBoolExpr) {
-        let draws = self.under_account_guard(cx, draws);
-        if draws.as_const() == Some(false) {
-            return;
-        }
-        let guard = (draws.as_const() != Some(true)).then_some(draws);
+        let Some(guard) = self.record_guard(cx, draws) else { return };
         let mark = StorageMark { address: owner, slot: Some(key), guard };
         if !self.cached_slots.contains(&mark) {
             Arc::make_mut(&mut self.state).cached_slots.push(mark);
@@ -5077,17 +4921,6 @@ impl SymbolicWorld {
         }
     }
 
-    pub(crate) fn backend_balance(
-        &self,
-        executor: &ExecutorView<'_>,
-        address: Address,
-    ) -> Result<U256, SymbolicError> {
-        executor
-            .backend
-            .basic(address)
-            .map(|account| account.map(|account| account.balance).unwrap_or_default())
-    }
-
     pub(crate) fn balance_word_for_address(
         &mut self,
         cx: &mut SymCx,
@@ -5104,7 +4937,9 @@ impl SymbolicWorld {
         if self.symbolic_accounts && !self.created_accounts.contains(&address) {
             return Ok(SymExpr::var(cx, &format!("balance_{address:?}")));
         }
-        Ok(SymExpr::constant(cx, self.backend_balance(executor, address)?))
+        let balance =
+            executor.backend.basic(address)?.map_or(U256::ZERO, |account| account.balance);
+        Ok(SymExpr::constant(cx, balance))
     }
 
     pub(crate) fn balance_word(
@@ -5165,16 +5000,13 @@ impl SymbolicWorld {
         address: Address,
     ) -> Result<u64, SymbolicError> {
         self.record_state_read(address);
-        if self.destroyed_accounts.contains(&address) {
-            return Ok(self.nonces.get(&address).copied().unwrap_or_default());
-        }
         if let Some(nonce) = self.nonces.get(&address) {
             return Ok(*nonce);
         }
-        executor
-            .backend
-            .basic(address)
-            .map(|account| account.map(|account| account.nonce).unwrap_or_default())
+        if self.destroyed_accounts.contains(&address) {
+            return Ok(0);
+        }
+        executor.backend.basic(address).map(|account| account.map_or(0, |account| account.nonce))
     }
 
     pub(crate) fn nonce_word(
@@ -5245,13 +5077,7 @@ impl SymbolicWorld {
         address: Address,
         beneficiary: Address,
     ) -> Result<(), SymbolicError> {
-        let balance = self.balance_word_for_address(cx, executor, address)?;
-        if beneficiary != address && !balance.as_const().is_some_and(|value| value.is_zero()) {
-            let beneficiary_balance = self.balance_word_for_address(cx, executor, beneficiary)?;
-            let beneficiary_balance =
-                SymMemory::saturating_add_word(cx, beneficiary_balance, balance);
-            self.set_balance_word(beneficiary, beneficiary_balance);
-        }
+        self.send_selfdestruct_balance(cx, executor, address, beneficiary)?;
         let zero = SymExpr::zero(cx);
         let state = Arc::make_mut(&mut self.state);
         state.balances.insert(address, zero);
@@ -5267,18 +5093,32 @@ impl SymbolicWorld {
         address: Address,
         beneficiary: Address,
     ) -> Result<(), SymbolicError> {
-        let balance = self.balance_word_for_address(cx, executor, address)?;
-        if beneficiary != address && !balance.as_const().is_some_and(|value| value.is_zero()) {
-            let beneficiary_balance = self.balance_word_for_address(cx, executor, beneficiary)?;
-            // Symbolic balances are treated as possibly non-zero, matching transfer's
-            // account-existence approximation.
-            let beneficiary_balance =
-                SymMemory::saturating_add_word(cx, beneficiary_balance, balance);
-            self.set_balance_word(beneficiary, beneficiary_balance);
+        if self.send_selfdestruct_balance(cx, executor, address, beneficiary)? {
             let zero = SymExpr::zero(cx);
             Arc::make_mut(&mut self.state).balances.insert(address, zero);
         }
         Ok(())
+    }
+
+    /// Adds the balance of a self-destructing `address` to `beneficiary`, returning whether it
+    /// may have sent any.
+    fn send_selfdestruct_balance(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        beneficiary: Address,
+    ) -> Result<bool, SymbolicError> {
+        let balance = self.balance_word_for_address(cx, executor, address)?;
+        if beneficiary == address || balance.as_const().is_some_and(|value| value.is_zero()) {
+            return Ok(false);
+        }
+        let beneficiary_balance = self.balance_word_for_address(cx, executor, beneficiary)?;
+        // Symbolic balances are treated as possibly non-zero, matching transfer's
+        // account-existence approximation.
+        let beneficiary_balance = SymMemory::saturating_add_word(cx, beneficiary_balance, balance);
+        self.set_balance_word(beneficiary, beneficiary_balance);
+        Ok(true)
     }
 
     pub(crate) fn extcode(
@@ -5837,7 +5677,7 @@ impl SymbolicBlock {
             return Ok(hash.clone());
         }
         let hash = executor.backend.block_hash(block_number)?;
-        Ok(SymExpr::constant(cx, U256::from_be_slice(hash.as_slice())))
+        Ok(SymExpr::constant(cx, hash.into()))
     }
 
     /// Returns the hash of a block as Forge's `vm.roll` reads it to fill EIP-2935 history: the
@@ -5853,7 +5693,7 @@ impl SymbolicBlock {
             return hash.clone();
         }
         let hash = executor.backend.block_hash(block_number).unwrap_or_default();
-        SymExpr::constant(cx, U256::from_be_slice(hash.as_slice()))
+        SymExpr::constant(cx, hash.into())
     }
 
     pub(crate) fn block_hash_word(

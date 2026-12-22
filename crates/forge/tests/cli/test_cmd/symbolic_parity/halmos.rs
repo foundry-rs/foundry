@@ -1,4 +1,4 @@
-use super::assert_symbolic;
+use super::{assert_symbolic, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -54,14 +54,14 @@ contract MiniVatLinear is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "invariant_debtEqualsUrn"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("invariant_debtEqualsUrn"))).success().stdout_eq(str![
+        [r#"
 ...
 Ran 1 test for test/MiniVatLinear.t.sol:MiniVatLinear
 [PASS] invariant_debtEqualsUrn() ([METRICS])
 ...
-"#]]);
+"#]
+    ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -127,5 +127,5 @@ contract MiniVatFundamental is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "invariant_dai"])).failure();
+    assert_symbolic(cmd.args(symbolic_test("invariant_dai"))).failure();
 }
