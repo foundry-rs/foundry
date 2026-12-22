@@ -3689,6 +3689,62 @@ FNDA:2,Helper._bump
     assert_lcov(cmd.forge_fuse().args(optimized).arg("--use").arg(&solar), expected);
 }
 
+// A library's ABI leaves out its functions that change state, and the selectors of functions with
+// struct parameters are not those of the ABI types. A helper that such functions call still runs
+// for all of them.
+#[forgetest]
+fn helper_called_by_library_functions_keeps_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Lib.sol",
+        r#"
+library Lib {
+    struct State { uint256 n; }
+    struct Params { uint256 v; }
+    function _add(State storage s, uint256 v) internal { s.n += v; }
+    function _double(uint256 v) internal pure returns (uint256) { return v * 2; }
+    function one(State storage s, Params memory p) external { _add(s, p.v); }
+    function two(State storage s, Params memory p) external { _add(s, p.v + 1); }
+    function three(Params memory p) external pure returns (uint256) { return _double(p.v); }
+    function four(Params memory p) external pure returns (uint256) { return _double(p.v + 1); }
+}
+"#,
+    );
+    prj.add_test(
+        "Lib.t.sol",
+        r#"
+import "../src/Lib.sol";
+
+contract LibTest {
+    Lib.State s;
+    function testRun() public {
+        Lib.one(s, Lib.Params(1));
+        Lib.two(s, Lib.Params(1));
+        Lib.two(s, Lib.Params(1));
+        Lib.three(Lib.Params(1));
+        Lib.four(Lib.Params(1));
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate"]),
+        str![[r#"
+TN:
+SF:src/Lib.sol
+...
+FNDA:3,Lib._add
+...
+FNDA:2,Lib._double
+...
+FNDA:1,Lib.one
+...
+FNDA:2,Lib.two
+...
+"#]],
+    );
+}
+
 // An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
 // calls only when nothing else can run that function. Every `never` below is not compiled and its
 // function runs another way, so no arm may report hits, while the live control reports its own.

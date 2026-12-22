@@ -11,7 +11,7 @@ use crate::coverage::{
 };
 use alloy_json_abi::StateMutability;
 use alloy_primitives::{
-    Address, B256, Bytes, U256, keccak256,
+    Address, B256, Bytes, Selector, U256, keccak256,
     map::{HashMap, HashSet},
 };
 use clap::{Parser, ValueHint};
@@ -25,7 +25,7 @@ use foundry_compilers::{
     Artifact, ArtifactId, Graph, Project, ProjectCompileOutput, ProjectPathsConfig,
     VYPER_EXTENSIONS,
     artifacts::{
-        CompactBytecode, CompactDeployedBytecode, Source,
+        CompactBytecode, CompactDeployedBytecode, ConfigurableContractArtifact, Source,
         sourcemap::{self, SourceMap},
     },
     buildinfo::SourceEdit,
@@ -805,18 +805,21 @@ impl ArtifactData {
     pub fn new(
         id: &ArtifactId,
         source_id: usize,
-        artifact: &impl Artifact,
+        artifact: &ConfigurableContractArtifact,
         source_edits: Option<&BTreeMap<u32, Vec<SourceEdit>>>,
     ) -> Option<Self> {
         let abi = artifact.get_abi();
-        let function_selectors = abi
-            .as_ref()
-            .map(|abi| {
-                abi.functions()
-                    .map(|function| (function.selector().into(), Arc::from(function.name.as_str())))
-                    .collect::<Vec<_>>()
+        // The ABI of a library leaves out functions that change state, and its struct parameters
+        // do not give the selectors that the compiler uses.
+        let function_selectors = artifact
+            .method_identifiers
+            .iter()
+            .flatten()
+            .filter_map(|(signature, selector)| {
+                let (name, _) = signature.split_once('(')?;
+                Some((selector.parse::<Selector>().ok()?.into(), Arc::from(name)))
             })
-            .unwrap_or_default();
+            .collect();
         let has_receive = abi.as_ref().is_some_and(|abi| abi.receive.is_some());
         let fallback_payable = abi
             .as_ref()
