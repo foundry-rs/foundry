@@ -1166,27 +1166,12 @@ impl SymExpr {
 
     fn xor_with_bool_select(cx: &mut SymCx, base: &Self, selector: &Self) -> Option<Self> {
         let SymExprKind::BinOp(SymBinOp::Mul, left, right) = selector.kind() else { return None };
-        let (condition_word, selected) = match left.kind() {
-            SymExprKind::BinOp(SymBinOp::Xor, delta_left, delta_right) if delta_left == base => {
-                (right, delta_right.clone())
-            }
-            SymExprKind::BinOp(SymBinOp::Xor, delta_left, delta_right) if delta_right == base => {
-                (right, delta_left.clone())
-            }
-            _ => match right.kind() {
-                SymExprKind::BinOp(SymBinOp::Xor, delta_left, delta_right)
-                    if delta_left == base =>
-                {
-                    (left, delta_right.clone())
-                }
-                SymExprKind::BinOp(SymBinOp::Xor, delta_left, delta_right)
-                    if delta_right == base =>
-                {
-                    (left, delta_left.clone())
-                }
-                _ => return None,
-            },
-        };
+        let (condition_word, selected) =
+            if let Some(selected) = Self::xor_with_shared_operand(base, left) {
+                (right, selected)
+            } else {
+                (left, Self::xor_with_shared_operand(base, right)?)
+            };
         let condition = condition_word.bitwise_bool_word_condition(cx)?;
         Some(Self::ite(cx, condition, selected, base.clone()))
     }
@@ -1669,15 +1654,7 @@ impl SymExpr {
     pub(crate) fn assign_model_value(&self, model: &mut SymbolicModel, value: U256) -> bool {
         match self.kind() {
             SymExprKind::Const(existing) => *existing == value,
-            SymExprKind::Var(var) => {
-                if let Some(existing) = model.get(var) {
-                    *existing == value
-                } else {
-                    model.insert(*var, value);
-                    true
-                }
-            }
-            SymExprKind::GasLeft(symbol) => {
+            SymExprKind::Var(symbol) | SymExprKind::GasLeft(symbol) => {
                 if let Some(existing) = model.get(symbol) {
                     *existing == value
                 } else {
@@ -1773,11 +1750,8 @@ impl SymExpr {
             {
                 Some(condition.clone())
             }
-            (Some(then_value), Some(else_value))
-                if then_value.is_zero() && else_value == U256::ONE =>
-            {
-                None
-            }
+            // Unlike `direct_bool_word_condition`, the inverted `ite(c, 0, 1)` is not matched:
+            // without a `SymCx` this cannot build `!c`.
             _ => None,
         }
     }
