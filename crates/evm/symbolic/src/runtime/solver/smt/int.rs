@@ -1,12 +1,13 @@
 //! Integer (`QF_NIA`) encoding of solver queries.
 //!
-//! Each 256-bit word becomes an `Int` in `[0, 2^256)`. Wrapping operators reduce `mod 2^256`,
-//! division and remainder by zero keep the SMT-LIB bit-vector results the bit-vector writer
-//! emits, and signed operators reinterpret words through `ite`. Arithmetic over sign-extended
-//! values, as Solidity emits for `intN`, is written over their signed values instead, where bounds
-//! show that it cannot wrap, so the solver never reads a sign back from a word. The integer query
-//! is therefore satisfiable exactly when the bit-vector query is, and a model of one is a model of
-//! the other.
+//! Each 256-bit word becomes an `Int` in `[0, 2^256)`. Wrapping operators reduce `mod 2^256`
+//! unless height-inductive unsigned bounds extracted from direct query assertions prove they
+//! cannot wrap, division and remainder by zero keep the SMT-LIB bit-vector results the bit-vector
+//! writer emits unless the divisor is provably nonzero, and signed operators reinterpret words
+//! through `ite`. Arithmetic over sign-extended values, as Solidity emits for `intN`, is written
+//! over their signed values instead, where bounds show that it cannot wrap, so the solver never
+//! reads a sign back from a word. The integer query is therefore satisfiable exactly when the
+//! bit-vector query is, and a model of one is a model of the other.
 //! Bitwise operators are encoded only when one operand is a constant mask or a `0`/`1` word;
 //! any other bitwise operator, and shifts by a symbolic amount, make the query unsupported, and
 //! it stays bit-vector only.
@@ -47,9 +48,11 @@ pub(in crate::runtime::solver) fn write_int_query(
     constraints: &[SymBoolExpr],
 ) -> Result<(), &'static str> {
     let plan = SmtCsePlan::new(constraints, HashMap::default());
+    let bounds = IntBounds::from_constraints(constraints);
     let writer = IntWriter {
         cx,
         plan: &plan,
+        bounds,
         next_let: Cell::new(0),
         signed_views: RefCell::new(HashMap::default()),
     };
@@ -97,8 +100,271 @@ const HALF: &str = "578960446186580977117854925043439539266349923328202820197287
 struct IntWriter<'a> {
     cx: &'a SymCx,
     plan: &'a SmtCsePlan,
+    bounds: IntBounds,
     next_let: Cell<usize>,
     signed_views: RefCell<HashMap<SymExpr, Option<SignedView>>>,
+}
+
+/// Height-inductive unsigned range and order facts extracted from direct query assertions.
+///
+/// Only direct comparisons on subexpressions are recorded (never inverted arithmetic), so every
+/// elided `mod 2^256` or zero-divisor guard depends strictly on lower-height subexpressions whose
+/// integer encodings already equal their 256-bit word values.
+struct IntBounds {
+    direct_bounds: HashMap<SymExpr, (U256, U256)>,
+    order_le: HashSet<(SymExpr, SymExpr)>,
+    intervals: RefCell<HashMap<SymExpr, (U256, U256)>>,
+}
+
+impl IntBounds {
+    fn from_constraints(constraints: &[SymBoolExpr]) -> Self {
+        let mut this = Self {
+            direct_bounds: HashMap::default(),
+            order_le: HashSet::default(),
+            intervals: RefCell::new(HashMap::default()),
+        };
+        for constraint in constraints {
+            this.record(constraint);
+        }
+        this
+    }
+
+    fn tighten(&mut self, expr: &SymExpr, lo: U256, hi: U256) {
+        let entry = self.direct_bounds.entry(expr.clone()).or_insert((U256::ZERO, U256::MAX));
+        entry.0 = entry.0.max(lo);
+        entry.1 = entry.1.min(hi);
+    }
+
+    fn record_unsigned_cmp(&mut self, op: SymCmpOp, left: &SymExpr, right: &SymExpr) {
+        match op {
+            SymCmpOp::Eq => {
+                if let Some(c) = right.as_const() {
+                    self.tighten(left, c, c);
+                } else if let Some(c) = left.as_const() {
+                    self.tighten(right, c, c);
+                }
+            }
+            SymCmpOp::Ult => {
+                self.order_le.insert((left.clone(), right.clone()));
+                if let Some(c) = right.as_const()
+                    && !c.is_zero()
+                {
+                    self.tighten(left, U256::ZERO, c - U256::ONE);
+                }
+                if let Some(c) = left.as_const()
+                    && c < U256::MAX
+                {
+                    self.tighten(right, c + U256::ONE, U256::MAX);
+                }
+            }
+            SymCmpOp::Ule => {
+                self.order_le.insert((left.clone(), right.clone()));
+                if let Some(c) = right.as_const() {
+                    self.tighten(left, U256::ZERO, c);
+                }
+                if let Some(c) = left.as_const() {
+                    self.tighten(right, c, U256::MAX);
+                }
+            }
+            SymCmpOp::Ugt => self.record_unsigned_cmp(SymCmpOp::Ult, right, left),
+            SymCmpOp::Uge => self.record_unsigned_cmp(SymCmpOp::Ule, right, left),
+            SymCmpOp::Slt | SymCmpOp::Sgt => {}
+        }
+    }
+
+    fn record(&mut self, constraint: &SymBoolExpr) {
+        match constraint.kind() {
+            SymBoolExprKind::And(items) => {
+                for item in items.iter() {
+                    self.record(item);
+                }
+            }
+            SymBoolExprKind::Cmp(op, left, right) => self.record_unsigned_cmp(*op, left, right),
+            SymBoolExprKind::Not(inner) => match inner.kind() {
+                SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => {
+                    self.record_unsigned_cmp(SymCmpOp::Uge, left, right);
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Ugt, left, right) => {
+                    self.record_unsigned_cmp(SymCmpOp::Ule, left, right);
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Ule, left, right) => {
+                    self.record_unsigned_cmp(SymCmpOp::Ugt, left, right);
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Uge, left, right) => {
+                    self.record_unsigned_cmp(SymCmpOp::Ult, left, right);
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
+                    if right.as_const().is_some_and(|c| c.is_zero()) {
+                        self.tighten(left, U256::ONE, U256::MAX);
+                    } else if left.as_const().is_some_and(|c| c.is_zero()) {
+                        self.tighten(right, U256::ONE, U256::MAX);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn is_min_of(expr: &SymExpr, a: &SymExpr) -> bool {
+        let SymExprKind::Ite(cond, then_e, else_e) = expr.kind() else { return false };
+        (then_e == a && IntWriter::not_cond_implies_ge(cond, a, else_e))
+            || (else_e == a && IntWriter::cond_implies_ge(cond, a, then_e))
+    }
+
+    fn sub_no_underflow(&self, left: &SymExpr, right: &SymExpr) -> bool {
+        if self.order_le.contains(&(right.clone(), left.clone())) || Self::is_min_of(right, left) {
+            return true;
+        }
+        let (l_min, _) = self.interval(left);
+        let (_, r_max) = self.interval(right);
+        l_min >= r_max
+    }
+
+    fn interval(&self, expr: &SymExpr) -> (U256, U256) {
+        if let Some(&cached) = self.intervals.borrow().get(expr) {
+            return cached;
+        }
+        let (mut lo, mut hi) = match expr.kind() {
+            SymExprKind::Const(v) => (*v, *v),
+            SymExprKind::Not(inner) => {
+                let (i_min, i_max) = self.interval(inner);
+                (U256::MAX - i_max, U256::MAX - i_min)
+            }
+            SymExprKind::BinOp(SymBinOp::And, left, right) => {
+                let (_, l_max) = self.interval(left);
+                let (_, r_max) = self.interval(right);
+                (U256::ZERO, l_max.min(r_max))
+            }
+            SymExprKind::BinOp(SymBinOp::Shr, left, right) => {
+                if let Some(shift) = right.as_const() {
+                    if shift >= U256::from(256) {
+                        (U256::ZERO, U256::ZERO)
+                    } else {
+                        let s = shift.to::<usize>();
+                        let (l_min, l_max) = self.interval(left);
+                        (l_min >> s, l_max >> s)
+                    }
+                } else {
+                    (U256::ZERO, U256::MAX)
+                }
+            }
+            SymExprKind::BinOp(SymBinOp::Shl, left, right) => {
+                if let Some(shift) = right.as_const() {
+                    if shift >= U256::from(256) {
+                        (U256::ZERO, U256::ZERO)
+                    } else {
+                        let s = shift.to::<usize>();
+                        let (l_min, l_max) = self.interval(left);
+                        if l_max.leading_zeros() >= s {
+                            (l_min << s, l_max << s)
+                        } else {
+                            (U256::ZERO, U256::MAX)
+                        }
+                    }
+                } else {
+                    (U256::ZERO, U256::MAX)
+                }
+            }
+            SymExprKind::BinOp(SymBinOp::UDiv, left, right) => {
+                let (l_min, l_max) = self.interval(left);
+                let (r_min, r_max) = self.interval(right);
+                if r_min.is_zero() {
+                    (U256::ZERO, U256::MAX)
+                } else {
+                    (l_min / r_max, l_max / r_min)
+                }
+            }
+            SymExprKind::BinOp(SymBinOp::URem, left, right) => {
+                let (_, l_max) = self.interval(left);
+                let (r_min, r_max) = self.interval(right);
+                if r_min.is_zero() {
+                    (U256::ZERO, l_max)
+                } else {
+                    (U256::ZERO, l_max.min(r_max - U256::ONE))
+                }
+            }
+            SymExprKind::BinOp(SymBinOp::Add, left, right) => {
+                let (l_min, l_max) = self.interval(left);
+                let (r_min, r_max) = self.interval(right);
+                if let Some(sum_max) = l_max.checked_add(r_max) {
+                    (l_min + r_min, sum_max)
+                } else {
+                    (U256::ZERO, U256::MAX)
+                }
+            }
+            SymExprKind::BinOp(SymBinOp::Sub, left, right) => {
+                if self.sub_no_underflow(left, right) {
+                    let (l_min, l_max) = self.interval(left);
+                    let (r_min, r_max) = self.interval(right);
+                    (l_min.saturating_sub(r_max), l_max.saturating_sub(r_min))
+                } else {
+                    (U256::ZERO, U256::MAX)
+                }
+            }
+            SymExprKind::BinOp(SymBinOp::Mul, left, right) => {
+                let (l_min, l_max) = self.interval(left);
+                let (r_min, r_max) = self.interval(right);
+                if let Some(prod_max) = l_max.checked_mul(r_max) {
+                    (l_min * r_min, prod_max)
+                } else {
+                    (U256::ZERO, U256::MAX)
+                }
+            }
+            SymExprKind::TernOp(SymTernOp::AddMod | SymTernOp::MulMod, _, _, modulus) => {
+                let (m_min, m_max) = self.interval(modulus);
+                if m_min.is_zero() {
+                    (U256::ZERO, U256::MAX)
+                } else {
+                    (U256::ZERO, m_max - U256::ONE)
+                }
+            }
+            SymExprKind::TernOp(SymTernOp::MulDiv, left, right, modulus) => {
+                let (m_min, m_max) = self.interval(modulus);
+                if m_min.is_zero() {
+                    (U256::ZERO, U256::MAX)
+                } else {
+                    let (l_min, l_max) = self.interval(left);
+                    let (r_min, r_max) = self.interval(right);
+                    if let Some(prod_max) = l_max.checked_mul(r_max) {
+                        ((l_min * r_min) / m_max, prod_max / m_min)
+                    } else {
+                        (U256::ZERO, U256::MAX)
+                    }
+                }
+            }
+            SymExprKind::Ite(cond, left, right) => {
+                let (l_min, l_max) = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = left.kind()
+                    && IntWriter::cond_implies_ge(cond, l, r)
+                {
+                    let (a_min, a_max) = self.interval(l);
+                    let (b_min, b_max) = self.interval(r);
+                    (a_min.saturating_sub(b_max), a_max.saturating_sub(b_min))
+                } else {
+                    self.interval(left)
+                };
+                let (r_min, r_max) = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = right.kind()
+                    && IntWriter::not_cond_implies_ge(cond, l, r)
+                {
+                    let (a_min, a_max) = self.interval(l);
+                    let (b_min, b_max) = self.interval(r);
+                    (a_min.saturating_sub(b_max), a_max.saturating_sub(b_min))
+                } else {
+                    self.interval(right)
+                };
+                (l_min.min(r_min), l_max.max(r_max))
+            }
+            _ => (U256::ZERO, U256::MAX),
+        };
+        if let Some(&(d_lo, d_hi)) = self.direct_bounds.get(expr) {
+            lo = lo.max(d_lo);
+            hi = hi.min(d_hi);
+        }
+        // Keep the interval valid if direct constraints are contradictory (UNSAT query).
+        let res = if lo <= hi { (lo, hi) } else { (U256::ZERO, U256::MAX) };
+        self.intervals.borrow_mut().insert(expr.clone(), res);
+        res
+    }
 }
 
 /// The two's-complement value of a word as an `Int` term.
@@ -142,50 +408,140 @@ impl IntWriter<'_> {
             SymExprKind::Not(value) => format!("(- {} {})", U256::MAX, self.expr(value)?),
             SymExprKind::BinOp(op, left, right) => self.binop(*op, left, right)?,
             SymExprKind::TernOp(op, left, right, modulus)
-                if modulus.as_const().is_some_and(|modulus| !modulus.is_zero()) =>
+                if !self.bounds.interval(modulus).0.is_zero() =>
             {
                 let (a, b, m) = (self.expr(left)?, self.expr(right)?, self.expr(modulus)?);
-                match op {
-                    SymTernOp::AddMod => format!("(mod (+ {a} {b}) {m})"),
-                    SymTernOp::MulMod => format!("(mod (* {a} {b}) {m})"),
-                    SymTernOp::MulDiv => format!("(mod (div (* {a} {b}) {m}) {WORD})"),
-                }
+                self.ternop_nonzero(*op, left, right, &a, &b, &m)
             }
             SymExprKind::TernOp(op, left, right, modulus) => {
                 let (a, b) = (self.expr(left)?, self.expr(right)?);
                 self.with_lets(&[modulus], |[m]| {
-                    let value = match op {
-                        SymTernOp::AddMod => format!("(mod (+ {a} {b}) {m})"),
-                        SymTernOp::MulMod => format!("(mod (* {a} {b}) {m})"),
-                        SymTernOp::MulDiv => format!("(mod (div (* {a} {b}) {m}) {WORD})"),
-                    };
+                    let value = self.ternop_nonzero(*op, left, right, &a, &b, &m);
                     Ok(format!("(ite (= {m} 0) 0 {value})"))
                 })?
             }
             SymExprKind::Ite(cond, left, right) => {
-                format!("(ite {} {} {})", self.bool(cond)?, self.expr(left)?, self.expr(right)?)
+                // `ite(x >= y, x - y, else)` and `ite(x < y, then, x - y)` never underflow in
+                // their guarded arm.
+                let then_term = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = left.kind()
+                    && !self.plan.expr_visits.get(left).is_some_and(|v| v.binding.is_some())
+                    && Self::cond_implies_ge(cond, l, r)
+                {
+                    format!("(- {} {})", self.expr(l)?, self.expr(r)?)
+                } else {
+                    self.expr(left)?
+                };
+                let else_term = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = right.kind()
+                    && !self.plan.expr_visits.get(right).is_some_and(|v| v.binding.is_some())
+                    && Self::not_cond_implies_ge(cond, l, r)
+                {
+                    format!("(- {} {})", self.expr(l)?, self.expr(r)?)
+                } else {
+                    self.expr(right)?
+                };
+                format!("(ite {} {} {})", self.bool(cond)?, then_term, else_term)
             }
         })
+    }
+
+    fn ternop_nonzero(
+        &self,
+        op: SymTernOp,
+        left: &SymExpr,
+        right: &SymExpr,
+        a: &str,
+        b: &str,
+        m: &str,
+    ) -> String {
+        match op {
+            SymTernOp::AddMod => format!("(mod (+ {a} {b}) {m})"),
+            SymTernOp::MulMod => format!("(mod (* {a} {b}) {m})"),
+            SymTernOp::MulDiv => {
+                let (_, l_max) = self.bounds.interval(left);
+                let (_, r_max) = self.bounds.interval(right);
+                if l_max.checked_mul(r_max).is_some() {
+                    format!("(div (* {a} {b}) {m})")
+                } else {
+                    format!("(mod (div (* {a} {b}) {m}) {WORD})")
+                }
+            }
+        }
+    }
+
+    fn cond_implies_ge(cond: &SymBoolExpr, left: &SymExpr, right: &SymExpr) -> bool {
+        match cond.kind() {
+            SymBoolExprKind::Cmp(SymCmpOp::Uge | SymCmpOp::Ugt, l, r) => l == left && r == right,
+            SymBoolExprKind::Cmp(SymCmpOp::Ule | SymCmpOp::Ult, l, r) => l == right && r == left,
+            SymBoolExprKind::Not(inner) => match inner.kind() {
+                SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, l, r) => {
+                    l == left && r == right
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Ugt | SymCmpOp::Uge, l, r) => {
+                    l == right && r == left
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn not_cond_implies_ge(cond: &SymBoolExpr, left: &SymExpr, right: &SymExpr) -> bool {
+        match cond.kind() {
+            SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, l, r) => l == left && r == right,
+            SymBoolExprKind::Cmp(SymCmpOp::Ugt | SymCmpOp::Uge, l, r) => l == right && r == left,
+            SymBoolExprKind::Not(inner) => Self::cond_implies_ge(inner, left, right),
+            _ => false,
+        }
     }
 
     fn binop(&self, op: SymBinOp, left: &SymExpr, right: &SymExpr) -> Result<String, &'static str> {
         Ok(match op {
             SymBinOp::Add => {
-                format!("(mod (+ {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
+                let (_, l_max) = self.bounds.interval(left);
+                let (_, r_max) = self.bounds.interval(right);
+                if l_max.checked_add(r_max).is_some() {
+                    format!("(+ {} {})", self.expr(left)?, self.expr(right)?)
+                } else if let Some(other) = (right.as_const() == Some(U256::MAX))
+                    .then_some(left)
+                    .or_else(|| (left.as_const() == Some(U256::MAX)).then_some(right))
+                {
+                    let (min, _) = self.bounds.interval(other);
+                    if min.is_zero() {
+                        self.with_lets(&[other], |[a]| {
+                            Ok(format!("(ite (= {a} 0) {} (- {a} 1))", U256::MAX))
+                        })?
+                    } else {
+                        format!("(- {} 1)", self.expr(other)?)
+                    }
+                } else {
+                    format!("(mod (+ {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
+                }
             }
             SymBinOp::Sub => {
-                format!("(mod (- {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
+                if self.bounds.sub_no_underflow(left, right) {
+                    format!("(- {} {})", self.expr(left)?, self.expr(right)?)
+                } else if right.as_const() == Some(U256::ONE) {
+                    self.with_lets(&[left], |[a]| {
+                        Ok(format!("(ite (= {a} 0) {} (- {a} 1))", U256::MAX))
+                    })?
+                } else {
+                    format!("(mod (- {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
+                }
             }
             SymBinOp::Mul => {
-                format!("(mod (* {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
+                let (_, l_max) = self.bounds.interval(left);
+                let (_, r_max) = self.bounds.interval(right);
+                if l_max.checked_mul(r_max).is_some() {
+                    format!("(* {} {})", self.expr(left)?, self.expr(right)?)
+                } else {
+                    format!("(mod (* {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
+                }
             }
             SymBinOp::MulHigh => {
                 format!("(div (* {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
             }
-            // A nonzero constant divisor needs no zero case.
-            SymBinOp::UDiv | SymBinOp::URem
-                if right.as_const().is_some_and(|divisor| !divisor.is_zero()) =>
-            {
+            // A proven nonzero divisor needs no zero case.
+            SymBinOp::UDiv | SymBinOp::URem if !self.bounds.interval(right).0.is_zero() => {
                 let func = if op == SymBinOp::UDiv { "div" } else { "mod" };
                 format!("({func} {} {})", self.expr(left)?, self.expr(right)?)
             }
@@ -257,9 +613,17 @@ impl IntWriter<'_> {
                         _ => "0".to_string(),
                     });
                 }
-                let factor = U256::ONE << usize::try_from(shift).expect("checked shift");
+                let shift_usize = usize::try_from(shift).expect("checked shift");
+                let factor = U256::ONE << shift_usize;
                 match op {
-                    SymBinOp::Shl => format!("(mod (* {x} {factor}) {WORD})"),
+                    SymBinOp::Shl => {
+                        let (_, l_max) = self.bounds.interval(left);
+                        if l_max.leading_zeros() >= shift_usize {
+                            format!("(* {x} {factor})")
+                        } else {
+                            format!("(mod (* {x} {factor}) {WORD})")
+                        }
+                    }
                     SymBinOp::Shr => format!("(div {x} {factor})"),
                     // Integer `div` floors for a positive divisor, as an arithmetic shift does.
                     _ => self.with_lets(&[left], |[x]| {
