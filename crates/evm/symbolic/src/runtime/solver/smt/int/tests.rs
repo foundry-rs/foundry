@@ -335,6 +335,24 @@ fn int_encoding_elides_non_wrapping_mods_and_matches_bit_vectors_with_symbolic_b
         })
         .expect("z3 runs");
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "unsat");
+
+    // Deep arithmetic chains must not overflow the stack when computing intervals.
+    let x = SymExpr::var(&mut cx, "deep_x");
+    let y = SymExpr::var(&mut cx, "deep_y");
+    let three = cx.mk_expr_kind(SymExprKind::Const(U256::from(3)));
+    let mut deep = x.clone();
+    for _ in 0..2_000 {
+        let prod = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Mul, deep, y.clone()));
+        let quot = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::UDiv, prod, three.clone()));
+        deep = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, quot, x.clone()));
+    }
+    let deep_bounds = IntBounds::from_constraints(&[]);
+    assert_eq!(deep_bounds.interval(&deep), (U256::ZERO, U256::MAX));
+    let bounded_deep = IntBounds::from_constraints(&[
+        cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ule, x, one.clone())),
+        cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ule, y, one)),
+    ]);
+    assert_eq!(bounded_deep.interval(&deep), (U256::ZERO, U256::ONE));
 }
 
 /// Evaluates every case under both encodings, in batches of z3 runs, and fails on any difference.

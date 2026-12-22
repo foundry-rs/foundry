@@ -173,36 +173,37 @@ impl IntBounds {
     }
 
     fn record(&mut self, constraint: &SymBoolExpr) {
-        match constraint.kind() {
-            SymBoolExprKind::And(items) => {
-                for item in items.iter() {
-                    self.record(item);
+        let mut stack = vec![constraint];
+        while let Some(current) = stack.pop() {
+            match current.kind() {
+                SymBoolExprKind::And(items) => stack.extend(items.iter()),
+                SymBoolExprKind::Cmp(op, left, right) => {
+                    self.record_unsigned_cmp(*op, left, right);
                 }
-            }
-            SymBoolExprKind::Cmp(op, left, right) => self.record_unsigned_cmp(*op, left, right),
-            SymBoolExprKind::Not(inner) => match inner.kind() {
-                SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => {
-                    self.record_unsigned_cmp(SymCmpOp::Uge, left, right);
-                }
-                SymBoolExprKind::Cmp(SymCmpOp::Ugt, left, right) => {
-                    self.record_unsigned_cmp(SymCmpOp::Ule, left, right);
-                }
-                SymBoolExprKind::Cmp(SymCmpOp::Ule, left, right) => {
-                    self.record_unsigned_cmp(SymCmpOp::Ugt, left, right);
-                }
-                SymBoolExprKind::Cmp(SymCmpOp::Uge, left, right) => {
-                    self.record_unsigned_cmp(SymCmpOp::Ult, left, right);
-                }
-                SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
-                    if right.as_const().is_some_and(|c| c.is_zero()) {
-                        self.tighten(left, U256::ONE, U256::MAX);
-                    } else if left.as_const().is_some_and(|c| c.is_zero()) {
-                        self.tighten(right, U256::ONE, U256::MAX);
+                SymBoolExprKind::Not(inner) => match inner.kind() {
+                    SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => {
+                        self.record_unsigned_cmp(SymCmpOp::Uge, left, right);
                     }
-                }
+                    SymBoolExprKind::Cmp(SymCmpOp::Ugt, left, right) => {
+                        self.record_unsigned_cmp(SymCmpOp::Ule, left, right);
+                    }
+                    SymBoolExprKind::Cmp(SymCmpOp::Ule, left, right) => {
+                        self.record_unsigned_cmp(SymCmpOp::Ugt, left, right);
+                    }
+                    SymBoolExprKind::Cmp(SymCmpOp::Uge, left, right) => {
+                        self.record_unsigned_cmp(SymCmpOp::Ult, left, right);
+                    }
+                    SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
+                        if right.as_const().is_some_and(|c| c.is_zero()) {
+                            self.tighten(left, U256::ONE, U256::MAX);
+                        } else if left.as_const().is_some_and(|c| c.is_zero()) {
+                            self.tighten(right, U256::ONE, U256::MAX);
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
-            },
-            _ => {}
+            }
         }
     }
 
@@ -221,19 +222,71 @@ impl IntBounds {
         l_min >= r_max
     }
 
-    fn interval(&self, expr: &SymExpr) -> (U256, U256) {
-        if let Some(&cached) = self.intervals.borrow().get(expr) {
-            return cached;
+    fn push_interval_children<'a>(expr: &'a SymExpr, stack: &mut Vec<(&'a SymExpr, bool)>) {
+        match expr.kind() {
+            SymExprKind::Not(inner) => stack.push((inner, false)),
+            SymExprKind::BinOp(
+                SymBinOp::And
+                | SymBinOp::UDiv
+                | SymBinOp::URem
+                | SymBinOp::Add
+                | SymBinOp::Sub
+                | SymBinOp::Mul,
+                left,
+                right,
+            ) => {
+                stack.push((right, false));
+                stack.push((left, false));
+            }
+            SymExprKind::BinOp(SymBinOp::Shr | SymBinOp::Shl, left, right)
+                if right.as_const().is_some_and(|shift| shift < U256::from(256)) =>
+            {
+                stack.push((left, false));
+            }
+            SymExprKind::TernOp(SymTernOp::AddMod | SymTernOp::MulMod, _, _, modulus) => {
+                stack.push((modulus, false));
+            }
+            SymExprKind::TernOp(SymTernOp::MulDiv, left, right, modulus) => {
+                stack.push((modulus, false));
+                stack.push((right, false));
+                stack.push((left, false));
+            }
+            SymExprKind::Ite(cond, left, right) => {
+                if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = right.kind()
+                    && IntWriter::not_cond_implies_ge(cond, l, r)
+                {
+                    stack.push((r, false));
+                    stack.push((l, false));
+                } else {
+                    stack.push((right, false));
+                }
+                if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = left.kind()
+                    && IntWriter::cond_implies_ge(cond, l, r)
+                {
+                    stack.push((r, false));
+                    stack.push((l, false));
+                } else {
+                    stack.push((left, false));
+                }
+            }
+            _ => {}
         }
+    }
+
+    fn cached_interval(&self, expr: &SymExpr) -> (U256, U256) {
+        self.intervals.borrow().get(expr).copied().unwrap_or((U256::ZERO, U256::MAX))
+    }
+
+    fn compute_interval_from_cached(&self, expr: &SymExpr) -> (U256, U256) {
         let (mut lo, mut hi) = match expr.kind() {
             SymExprKind::Const(v) => (*v, *v),
             SymExprKind::Not(inner) => {
-                let (i_min, i_max) = self.interval(inner);
+                let (i_min, i_max) = self.cached_interval(inner);
                 (U256::MAX - i_max, U256::MAX - i_min)
             }
             SymExprKind::BinOp(SymBinOp::And, left, right) => {
-                let (_, l_max) = self.interval(left);
-                let (_, r_max) = self.interval(right);
+                let (_, l_max) = self.cached_interval(left);
+                let (_, r_max) = self.cached_interval(right);
                 (U256::ZERO, l_max.min(r_max))
             }
             SymExprKind::BinOp(SymBinOp::Shr, left, right) => {
@@ -242,7 +295,7 @@ impl IntBounds {
                         (U256::ZERO, U256::ZERO)
                     } else {
                         let s = shift.to::<usize>();
-                        let (l_min, l_max) = self.interval(left);
+                        let (l_min, l_max) = self.cached_interval(left);
                         (l_min >> s, l_max >> s)
                     }
                 } else {
@@ -255,7 +308,7 @@ impl IntBounds {
                         (U256::ZERO, U256::ZERO)
                     } else {
                         let s = shift.to::<usize>();
-                        let (l_min, l_max) = self.interval(left);
+                        let (l_min, l_max) = self.cached_interval(left);
                         if l_max.leading_zeros() >= s {
                             (l_min << s, l_max << s)
                         } else {
@@ -267,8 +320,8 @@ impl IntBounds {
                 }
             }
             SymExprKind::BinOp(SymBinOp::UDiv, left, right) => {
-                let (l_min, l_max) = self.interval(left);
-                let (r_min, r_max) = self.interval(right);
+                let (l_min, l_max) = self.cached_interval(left);
+                let (r_min, r_max) = self.cached_interval(right);
                 if r_min.is_zero() {
                     (U256::ZERO, U256::MAX)
                 } else {
@@ -276,8 +329,8 @@ impl IntBounds {
                 }
             }
             SymExprKind::BinOp(SymBinOp::URem, left, right) => {
-                let (_, l_max) = self.interval(left);
-                let (r_min, r_max) = self.interval(right);
+                let (_, l_max) = self.cached_interval(left);
+                let (r_min, r_max) = self.cached_interval(right);
                 if r_min.is_zero() {
                     (U256::ZERO, l_max)
                 } else {
@@ -285,8 +338,8 @@ impl IntBounds {
                 }
             }
             SymExprKind::BinOp(SymBinOp::Add, left, right) => {
-                let (l_min, l_max) = self.interval(left);
-                let (r_min, r_max) = self.interval(right);
+                let (l_min, l_max) = self.cached_interval(left);
+                let (r_min, r_max) = self.cached_interval(right);
                 if let Some(sum_max) = l_max.checked_add(r_max) {
                     (l_min + r_min, sum_max)
                 } else {
@@ -294,17 +347,20 @@ impl IntBounds {
                 }
             }
             SymExprKind::BinOp(SymBinOp::Sub, left, right) => {
-                if self.sub_no_underflow(left, right) {
-                    let (l_min, l_max) = self.interval(left);
-                    let (r_min, r_max) = self.interval(right);
+                let (l_min, l_max) = self.cached_interval(left);
+                let (r_min, r_max) = self.cached_interval(right);
+                let no_underflow = l_min >= r_max
+                    || self.order_le.contains(&(right.clone(), left.clone()))
+                    || Self::is_min_of(right, left);
+                if no_underflow {
                     (l_min.saturating_sub(r_max), l_max.saturating_sub(r_min))
                 } else {
                     (U256::ZERO, U256::MAX)
                 }
             }
             SymExprKind::BinOp(SymBinOp::Mul, left, right) => {
-                let (l_min, l_max) = self.interval(left);
-                let (r_min, r_max) = self.interval(right);
+                let (l_min, l_max) = self.cached_interval(left);
+                let (r_min, r_max) = self.cached_interval(right);
                 if let Some(prod_max) = l_max.checked_mul(r_max) {
                     (l_min * r_min, prod_max)
                 } else {
@@ -312,7 +368,7 @@ impl IntBounds {
                 }
             }
             SymExprKind::TernOp(SymTernOp::AddMod | SymTernOp::MulMod, _, _, modulus) => {
-                let (m_min, m_max) = self.interval(modulus);
+                let (m_min, m_max) = self.cached_interval(modulus);
                 if m_min.is_zero() {
                     (U256::ZERO, U256::MAX)
                 } else {
@@ -320,12 +376,12 @@ impl IntBounds {
                 }
             }
             SymExprKind::TernOp(SymTernOp::MulDiv, left, right, modulus) => {
-                let (m_min, m_max) = self.interval(modulus);
+                let (m_min, m_max) = self.cached_interval(modulus);
                 if m_min.is_zero() {
                     (U256::ZERO, U256::MAX)
                 } else {
-                    let (l_min, l_max) = self.interval(left);
-                    let (r_min, r_max) = self.interval(right);
+                    let (l_min, l_max) = self.cached_interval(left);
+                    let (r_min, r_max) = self.cached_interval(right);
                     if let Some(prod_max) = l_max.checked_mul(r_max) {
                         ((l_min * r_min) / m_max, prod_max / m_min)
                     } else {
@@ -337,20 +393,20 @@ impl IntBounds {
                 let (l_min, l_max) = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = left.kind()
                     && IntWriter::cond_implies_ge(cond, l, r)
                 {
-                    let (a_min, a_max) = self.interval(l);
-                    let (b_min, b_max) = self.interval(r);
+                    let (a_min, a_max) = self.cached_interval(l);
+                    let (b_min, b_max) = self.cached_interval(r);
                     (a_min.saturating_sub(b_max), a_max.saturating_sub(b_min))
                 } else {
-                    self.interval(left)
+                    self.cached_interval(left)
                 };
                 let (r_min, r_max) = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = right.kind()
                     && IntWriter::not_cond_implies_ge(cond, l, r)
                 {
-                    let (a_min, a_max) = self.interval(l);
-                    let (b_min, b_max) = self.interval(r);
+                    let (a_min, a_max) = self.cached_interval(l);
+                    let (b_min, b_max) = self.cached_interval(r);
                     (a_min.saturating_sub(b_max), a_max.saturating_sub(b_min))
                 } else {
-                    self.interval(right)
+                    self.cached_interval(right)
                 };
                 (l_min.min(r_min), l_max.max(r_max))
             }
@@ -361,9 +417,27 @@ impl IntBounds {
             hi = hi.min(d_hi);
         }
         // Keep the interval valid if direct constraints are contradictory (UNSAT query).
-        let res = if lo <= hi { (lo, hi) } else { (U256::ZERO, U256::MAX) };
-        self.intervals.borrow_mut().insert(expr.clone(), res);
-        res
+        if lo <= hi { (lo, hi) } else { (U256::ZERO, U256::MAX) }
+    }
+
+    fn interval(&self, root: &SymExpr) -> (U256, U256) {
+        if let Some(&cached) = self.intervals.borrow().get(root) {
+            return cached;
+        }
+        let mut stack = vec![(root, false)];
+        while let Some((expr, visited)) = stack.pop() {
+            if self.intervals.borrow().contains_key(expr) {
+                continue;
+            }
+            if !visited {
+                stack.push((expr, true));
+                Self::push_interval_children(expr, &mut stack);
+                continue;
+            }
+            let res = self.compute_interval_from_cached(expr);
+            self.intervals.borrow_mut().insert(expr.clone(), res);
+        }
+        self.cached_interval(root)
     }
 }
 
