@@ -2102,15 +2102,13 @@ impl PathState {
     }
 
     /// Takes the caller, its word, and the origin for the next call or CREATE, which a prank
-    /// may set. A pranked word names its account only now, once the path fixed what it may.
+    /// may set. Callers resolve prank aliases via [`Self::resolve_prank_addresses`] first; this
+    /// only refreshes any slot that path constraints fixed afterwards.
     pub(crate) fn prank_for_next_call(
         &mut self,
         cx: &mut SymCx,
-        executor: &ExecutorView<'_>,
-        writes_caller: bool,
-        writes_origin: bool,
     ) -> (Address, SymExpr, Option<(Address, SymExpr)>) {
-        self.resolve_prank_addresses(cx, executor, writes_caller, writes_origin);
+        self.refresh_fixed_prank_addresses(cx);
         // Any root call ends an unused single-call prank at this depth, even when it was set by
         // another handler in the same invariant sequence.
         if self.call_depth == 0 {
@@ -2183,6 +2181,30 @@ impl PathState {
     /// state written to its representative account, such as the nonce an isolated call bumps,
     /// does not make that call report incomplete. A word that writes no account state takes no
     /// alias, so account reads and calls through it stay lazy.
+    fn refresh_fixed_prank_addresses(&mut self, cx: &mut SymCx) {
+        let mut prank = std::mem::take(&mut self.prank);
+        for slot in [
+            &mut prank.next_caller,
+            &mut prank.next_origin,
+            &mut prank.persistent_caller,
+            &mut prank.persistent_origin,
+        ] {
+            let Some((address, word)) = slot else { continue };
+            let resolved = self
+                .constrained_word(cx, word)
+                .or_else(|| {
+                    let addr = word.clone().address_operand(cx);
+                    self.constrained_word(cx, &addr)
+                })
+                .map(word_to_address)
+                .or_else(|| self.world.resolve_address(word));
+            if let Some(resolved) = resolved {
+                *address = resolved;
+            }
+        }
+        self.prank = prank;
+    }
+
     pub(crate) fn resolve_prank_addresses(
         &mut self,
         cx: &mut SymCx,

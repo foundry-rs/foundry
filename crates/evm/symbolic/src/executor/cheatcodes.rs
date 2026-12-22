@@ -573,8 +573,8 @@ impl SymbolicExecutor {
 
         // Like Forge, the CREATE applies and consumes a pending prank.
         let inherited_prank = state.callers();
-        let (creator, creator_word, pranked_origin) =
-            state.prank_for_next_call(&mut self.cx, executor, true, self.equivalence.is_some());
+        state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
+        let (creator, creator_word, pranked_origin) = state.prank_for_next_call(&mut self.cx);
         if creator != state.address
             && state.constrained_word(&mut self.cx, &creator_word).map(word_to_address)
                 != Some(creator)
@@ -932,6 +932,7 @@ impl SymbolicExecutor {
         executor: &ExecutorView<'_>,
         state: &mut PathState,
         kind: CallKind,
+        prank_writes: Option<(bool, bool)>,
     ) -> Result<Vec<(SymExpr, Vec<Address>)>, SymbolicError> {
         let Ok(target) = state.stack.peek(1).cloned() else { return Ok(Vec::new()) };
         let to = target.as_const().map(word_to_address);
@@ -974,13 +975,7 @@ impl SymbolicExecutor {
                         ));
                     }
                 }
-                let writes_caller = self.call_writes_pranked_caller(
-                    executor,
-                    state,
-                    kind,
-                    state.stack.peek(2).ok(),
-                );
-                let writes_origin = self.call_writes_pranked_origin(state, kind);
+                let (writes_caller, writes_origin) = prank_writes.unwrap_or((false, false));
                 return Ok(self.pranked_words(
                     executor,
                     state,
@@ -3832,7 +3827,7 @@ impl SymbolicExecutor {
 }
 
 /// Bounds the concrete accounts a cheatcode write through a free symbolic address forks over.
-const MAX_FREE_ADDRESS_ALIAS_CANDIDATES: usize = 32;
+pub(super) const MAX_FREE_ADDRESS_ALIAS_CANDIDATES: usize = 32;
 
 /// Returns the ABI of the project contract or interface named `name`, in source file `file` when
 /// given. Artifacts of one name with the same ABI, such as builds for several compiler versions,

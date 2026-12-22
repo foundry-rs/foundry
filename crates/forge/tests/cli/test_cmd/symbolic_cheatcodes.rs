@@ -11555,6 +11555,21 @@ contract SymbolicStartPrankStatefulFollowup is Test {
         assert(who.balance == before + 1);
     }
 
+    /// forge-config: default.isolate = false
+    function checkPrankSelfdestructAliasesExistingSymbolicNonceAccount(address a, address b)
+        public
+    {
+        Bomb bomb = new Bomb();
+        vm.deal(address(bomb), 1);
+        vm.assume(a != address(bomb) && a != address(this) && a != address(target) && a != address(fundedPeer));
+        vm.assume(b != address(bomb) && b != address(this) && b != address(target) && b != address(fundedPeer));
+        vm.assume(a.balance == 0);
+        vm.setNonce(a, 3);
+        vm.prank(b);
+        bomb.boom();
+        assert(a.balance == 0);
+    }
+
     function checkPrankCoinbaseForksContractCaller(address who) public {
         ConcreteSenderConsumer consumer = new ConcreteSenderConsumer();
         vm.prank(who);
@@ -11616,7 +11631,7 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 17 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+Ran 18 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesExpectCallOnCodelessAccount(address) ([METRICS])
@@ -11624,6 +11639,7 @@ Ran 17 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCoinbaseForksContractCaller(address) ([METRICS])
 [PASS] checkPrankCoinbaseTracksSymbolicAndConcreteUpdates(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCreateCalldataForksContractCaller(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankSelfdestructAliasesExistingSymbolicNonceAccount(address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankSelfdestructBeneficiaryFindsContractCaller(address) ([METRICS])
 [PASS] checkPrankSelfdestructCreditsBeneficiary(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankSelfdestructOriginFindsContractOrigin(address,address) ([METRICS])
@@ -11634,7 +11650,7 @@ Ran 17 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenValueCallAliasesFundedContract(address) ([METRICS])
 [PASS] checkStartPrankStatelessThenValueCallPreservesBalances(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStaticThenIsolatedCallBumpsConcreteNonce(address) ([METRICS])
-Suite result: FAILED. 3 passed; 14 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 15 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

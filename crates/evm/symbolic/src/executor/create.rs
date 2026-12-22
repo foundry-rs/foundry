@@ -142,8 +142,8 @@ impl SymbolicExecutor {
         // nonce derives the address and increments, and the account that pays the value. The
         // CREATE consumes the pending prank, so a later prank can replace it.
         let inherited_prank = state.callers();
-        let (creator, creator_word, pranked_origin) =
-            state.prank_for_next_call(&mut self.cx, executor, true, self.equivalence.is_some());
+        state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
+        let (creator, creator_word, pranked_origin) = state.prank_for_next_call(&mut self.cx);
         // The nonce and balance of a symbolic pranked creator would ignore the accounts it can
         // alias.
         if creator != state.address

@@ -1516,6 +1516,7 @@ impl SymbolicExecutor {
                 let spec_id = executor.spec_id;
                 // A fresh symbolic beneficiary slot never aliases an existing account, so the
                 // credit would ignore the balance the beneficiary already holds.
+                let beneficiary_pre_state = state.clone();
                 let beneficiary = state.stack.pop()?.address_operand(&mut self.cx);
                 let beneficiary = if let Some(word) =
                     state.constrained_word(&mut self.cx, &beneficiary)
@@ -1523,8 +1524,28 @@ impl SymbolicExecutor {
                     word_to_address(word)
                 } else if state.world.is_pranked_address(&beneficiary) {
                     // A pranked beneficiary already forked over every known concrete account
-                    // above, so the remaining branch resolves to its representative slot.
-                    state.alias_pranked_address(&mut self.cx, executor, beneficiary)
+                    // above; also record and fork any alias or ITE split against existing
+                    // symbolic address slots before resolving to its representative slot.
+                    self.cx.start_recording_concrete_ite_split();
+                    let address = state.alias_pranked_address(&mut self.cx, executor, beneficiary);
+                    let recorded_alias_split = self.cx.finish_recording_address_alias_split();
+                    let recorded_split = self.cx.finish_recording_concrete_ite_split();
+                    if let Some((canonical, existing_words)) = recorded_alias_split {
+                        self.fork_current_step_on_address_aliases(
+                            &beneficiary_pre_state,
+                            worklist,
+                            canonical,
+                            existing_words,
+                        );
+                        return Ok(StepOutcome::Forked);
+                    }
+                    if let Some(cond) = recorded_split
+                        && beneficiary_pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+                    {
+                        self.fork_current_step_on_condition(&beneficiary_pre_state, worklist, cond);
+                        return Ok(StepOutcome::Forked);
+                    }
+                    address
                 } else {
                     return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
                 };
