@@ -2,7 +2,6 @@
 
 use super::*;
 use tempo_precompiles::{
-    ZONE_FACTORY_ADDRESS,
     account_keychain::AccountKeychain,
     tip20::{ISSUER_ROLE, ITIP20},
 };
@@ -27,8 +26,9 @@ async fn test_tempo_genesis_with_own_token_issuer() {
             (token.quote_token.slot(), quote_token.into_word().into()),
             (token.transfer_policy_id.slot(), U256::from(ALLOW_ALL_POLICY_ID) << 160),
             (token.supply_cap.slot(), U256::from(u128::MAX)),
-            (token.total_supply.slot(), allocated_balance),
+            (token.total_supply.slot(), allocated_balance * U256::from(2)),
             (token.balances[allocated].slot(), allocated_balance),
+            (token.balances[TEMPO_ADMIN].slot(), allocated_balance),
         ]);
     }
     let fee_manager = TipFeeManager::new();
@@ -42,7 +42,6 @@ async fn test_tempo_genesis_with_own_token_issuer() {
             ALPHA_USD.into_word().into(),
         ),
         (ACCOUNT_KEYCHAIN_ADDRESS, key, U256::from(u64::MAX) << 8),
-        (ZONE_FACTORY_ADDRESS, U256::ZERO, U256::from(42)),
     ];
     for (address, slot, value) in kept {
         alloc.entry(address).or_default().insert(slot, value);
@@ -70,8 +69,9 @@ async fn test_tempo_genesis_with_own_token_issuer() {
             let balance = async |account| token.balanceOf(account).call().await.unwrap();
             assert_eq!(balance(issuer).await, U256::from(u64::MAX));
             assert_eq!(balance(allocated).await, allocated_balance);
+            assert_eq!(balance(TEMPO_ADMIN).await, allocated_balance);
         }
-        // The pair that the genesis lacks gets liquidity.
+        // The pair that the genesis lacks gets liquidity, without spending the admin's balance.
         let pools = IFeeManagerRpc::new(TIP_FEE_MANAGER_ADDRESS, &provider);
         let pool = pools.getPool(PATH_USD, ALPHA_USD).call().await.unwrap();
         assert_eq!(U256::from(pool.reserveValidatorToken), liquidity);

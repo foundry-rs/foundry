@@ -135,7 +135,8 @@ fn overlay_changes(
 /// proper fee token validation for transactions.
 ///
 /// Additionally, mints fee tokens to the genesis test accounts so they can
-/// send transactions in Tempo mode. State the genesis alloc sets explicitly is left as is.
+/// send transactions in Tempo mode. Test account balances, keys and fee tokens, and FeeAMM pools,
+/// that the genesis alloc sets explicitly are left as is.
 ///
 /// Installing genesis code sets nonce 1 for ordinary contracts, native precompiles and fee tokens.
 /// Reinitializing an existing genesis preserves nonces except for FeeManager, whose code is always
@@ -295,10 +296,6 @@ fn initialize_tempo_genesis(
         Ok(())
     };
     mint(&genesis.accounts)?;
-    if !initialized {
-        // The admin provides the liquidity below, but only holds the tokens created above.
-        mint(&[ADMIN])?;
-    }
 
     // Each test account authorizes its own secp256k1 key.
     let mut keychain = AccountKeychain::new();
@@ -352,6 +349,11 @@ fn initialize_tempo_genesis(
             if user_token != validator_token
                 && !genesis.allocates_storage(TIP_FEE_MANAGER_ADDRESS, slot)
             {
+                if !initialized {
+                    // The admin only holds the tokens created above.
+                    let mut token = TIP20Token::from_address(validator_token)?;
+                    mint_without_issuer(&mut token, ADMIN, liquidity_amount)?;
+                }
                 fee_manager.mint(ADMIN, user_token, validator_token, liquidity_amount, ADMIN)?;
             }
         }
