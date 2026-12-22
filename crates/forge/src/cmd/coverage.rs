@@ -561,8 +561,12 @@ impl CoverageArgs {
                 .par_iter()
                 .filter(|artifact| artifact.contract_id.build_id == *build_id)
                 .map(|artifact| {
-                    let creation_code_anchors = artifact.creation.find_anchors(&source_analysis);
-                    let deployed_code_anchors = artifact.deployed.find_anchors(&source_analysis);
+                    // Creation code has no dispatcher, so no selector enters it.
+                    let creation_code_anchors =
+                        artifact.creation.find_anchors(&source_analysis, &[]);
+                    let deployed_code_anchors = artifact
+                        .deployed
+                        .find_anchors(&source_analysis, &artifact.function_selectors);
                     (artifact.contract_id.clone(), (creation_code_anchors, deployed_code_anchors))
                 })
                 .collect_vec_list();
@@ -830,14 +834,12 @@ impl ArtifactData {
                 artifact
                     .get_bytecode()
                     .and_then(|bytecode| dummy_link_bytecode(bytecode.into_owned()))?,
-                function_selectors.clone(),
             ),
             deployed: BytecodeData::new(
                 to_original_source_map(artifact.get_source_map_deployed()?.ok()?, source_edits),
                 artifact
                     .get_deployed_bytecode()
                     .and_then(|bytecode| dummy_link_deployed_bytecode(bytecode.into_owned()))?,
-                function_selectors.clone(),
             ),
             function_selectors,
             has_receive,
@@ -913,27 +915,27 @@ pub struct BytecodeData {
     /// Since our line coverage inspector collects hit data using program counters, the anchors
     /// also need to be based on program counters.
     ic_pc_map: IcPcMap,
-    /// The selectors and names of the contract's external functions.
-    function_selectors: Vec<([u8; 4], Arc<str>)>,
 }
 
 impl BytecodeData {
-    fn new(
-        source_map: SourceMap,
-        bytecode: Bytes,
-        function_selectors: Vec<([u8; 4], Arc<str>)>,
-    ) -> Self {
+    fn new(source_map: SourceMap, bytecode: Bytes) -> Self {
         let ic_pc_map = IcPcMap::new(&bytecode);
-        Self { source_map, bytecode, ic_pc_map, function_selectors }
+        Self { source_map, bytecode, ic_pc_map }
     }
 
-    pub fn find_anchors(&self, source_analysis: &SourceAnalysis) -> ItemAnchors {
+    /// Finds the anchors of the code, which the external functions with the selectors and names
+    /// enter.
+    pub fn find_anchors(
+        &self,
+        source_analysis: &SourceAnalysis,
+        function_selectors: &[([u8; 4], Arc<str>)],
+    ) -> ItemAnchors {
         find_anchors(
             &self.bytecode,
             &self.source_map,
             &self.ic_pc_map,
             source_analysis,
-            &self.function_selectors,
+            function_selectors,
         )
     }
 }
