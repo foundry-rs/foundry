@@ -2580,6 +2580,87 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+#[forgetest_init]
+async fn tempo_native_value_local_and_fork(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", "[profile.default]"); // Remove the template's explicit balance.
+    prj.add_test(
+        "NativeValue.t.sol",
+        r#"import {TestBase} from "forge-std/Base.sol";
+
+contract Jar {
+    function pay() external returns (bool, bytes memory) {
+        return address(0xABCD).call{value: 1}("");
+    }
+}
+
+contract NativeValueTest is TestBase {
+    function test_tempo() external {
+        vm.assertEq(address(this).balance, 0);
+        vm.assertEq(msg.sender.balance, 0);
+        (bool ok, bytes memory data) = address(0xABCD).call{value: 1}("");
+        vm.assertFalse(ok);
+        vm.assertEq(data.length, 0);
+
+        Jar jar = new Jar();
+        (ok, data) = jar.pay();
+        vm.assertFalse(ok);
+        vm.assertEq(data.length, 0);
+
+        // Manual state overrides still work and can make a nested payment succeed.
+        vm.deal(address(jar), 5);
+        (ok,) = jar.pay();
+        vm.assertTrue(ok);
+        vm.assertEq(address(jar).balance, 4);
+        vm.deal(address(jar), 1);
+    }
+
+    /// forge-config: default.networks.network = "ethereum"
+    function test_ethereum() external {
+        vm.assertEq(address(this).balance, type(uint96).max);
+        vm.deal(address(this), 1);
+    }
+
+    function test_override() external {
+        vm.assertEq(address(this).balance, type(uint96).max);
+        vm.assertEq(msg.sender.balance, type(uint96).max);
+        vm.deal(address(this), 0);
+    }
+}
+"#,
+    );
+
+    let (_api, handle) = anvil::spawn(anvil::NodeConfig::test_tempo()).await;
+    for args in [
+        ["--network", "tempo", "--no-isolate"],
+        ["--fork-url", &handle.http_endpoint(), "--isolate"],
+    ] {
+        cmd.forge_fuse().args(["test", "--mt", "test_tempo"]).args(args).env("RUST_LOG", "error");
+        cmd.assert_success().stderr_eq(str![[r#"
+Warning: vm.deal set a native balance. Tempo has no native token, so payments from this balance may succeed only in tests. Use forge-std's deal(token, to, amount) for token payments.
+
+"#]]);
+    }
+
+    // The Ethereum pass keeps its own default and does not warn on a nonzero deal.
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--mt", "test_ethereum"])
+        .assert_success()
+        .stderr_eq(str![""]);
+    // Supplying the Ethereum default explicitly must override the Tempo default.
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--network",
+            "tempo",
+            "--mt",
+            "test_override",
+            "--initial-balance",
+            "0xffffffffffffffffffffffff",
+        ])
+        .assert_success()
+        .stderr_eq(str![""]);
+}
+
 // A fork switch inside a Tempo transaction keeps the fee token the transaction resolved, so it
 // still settles on the selected fork.
 #[forgetest_init]
