@@ -1452,11 +1452,11 @@ fn normalize_sat_constraints_with_congruence(
 }
 
 /// Removes independently satisfiable constraints over one uncoupled opaque hash symbol, returning
-/// any reusable `CongruencePlan` built for the surviving constraints.
+/// any `CongruencePlan` that stays valid for the surviving constraints.
 ///
 /// SMT treats symbolic hashes as uninterpreted bit-vector symbols coupled only by functional
 /// congruence axioms. If a constraint's only SMT symbol is a hash unused by other constraints and
-/// not coupled to another hash or recorded concrete preimage, a concrete witness proves that it
+/// not coupled to another hash, a concrete witness proves that it
 /// cannot affect conjunction satisfiability. The witness is discarded because hash values are not
 /// replayable inputs.
 fn remove_witnessed_isolated_hash_constraints(

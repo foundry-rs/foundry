@@ -2485,7 +2485,7 @@ impl SymExpr {
         &self,
         visitor: &mut impl FnMut(&Self) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        visit_unique(Some(self), None, visitor)
+        visit_unique(std::iter::once(self), std::iter::empty(), visitor)
     }
 
     /// Returns whether any node satisfies `visitor`, visiting each distinct node once.

@@ -784,7 +784,7 @@ impl SymBoolExpr {
         &self,
         visitor: &mut impl FnMut(&SymExpr) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        visit_unique(None, Some(self), visitor)
+        visit_unique(std::iter::empty(), std::iter::once(self), visitor)
     }
 
     /// Returns whether any word node satisfies `visitor`, visiting each distinct node once.
@@ -989,14 +989,6 @@ fn cmp_upper_bound_usize(
 /// Expressions are hash-consed DAGs, so each distinct node is visited once. A tree walk would
 /// revisit shared subexpressions, which grows exponentially along chains such as nested hashes.
 pub(crate) fn visit_unique<'a, B>(
-    word: Option<&'a SymExpr>,
-    condition: Option<&'a SymBoolExpr>,
-    visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
-) -> ControlFlow<B> {
-    visit_unique_many(word, condition, visitor)
-}
-
-pub(crate) fn visit_unique_many<'a, B>(
     words: impl IntoIterator<Item = &'a SymExpr>,
     conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
     mut visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,

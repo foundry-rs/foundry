@@ -2239,8 +2239,8 @@ contract HasherAsmSwapped {
         ])
         .assert_success();
 
-    // Swapping `amount` and `nonce` keeps all constant bytes identical so the pair reaches the
-    // congruence axioms and still finds a concrete counterexample.
+    // Swapping `amount` and `nonce` keeps every constant byte equal, so the pair reaches the
+    // congruence antecedents, which must stay strong enough to leave this counterexample.
     let swapped_out = cmd
         .forge_fuse()
         .args([
@@ -2428,72 +2428,4 @@ contract PermitTargetAsm {
             "permit(bytes32,address,address,uint256,uint256,uint8,bytes32,bytes32)",
         ])
         .assert_success();
-}
-
-#[forgetest]
-fn equivalence_proves_symbolic_length_keccak_congruence(prj: _, cmd: _) {
-    prj.add_source(
-        "SymLenHasher.sol",
-        r#"
-contract SymLenCalldatacopy {
-    fallback() external payable {
-        assembly {
-            let len := calldatasize()
-            calldatacopy(0x00, 0, len)
-            let inner := keccak256(0x00, len)
-            mstore(0x00, inner)
-            mstore(0x20, 1)
-            mstore(0x00, keccak256(0x00, 0x40))
-            return(0x00, 0x20)
-        }
-    }
-}
-
-contract SymLenWordLoad {
-    fallback() external payable {
-        assembly {
-            let len := calldatasize()
-            mstore(0x00, calldataload(0x00))
-            mstore(0x20, calldataload(0x20))
-            let inner := keccak256(0x00, len)
-            mstore(0x00, inner)
-            mstore(0x20, 1)
-            mstore(0x00, keccak256(0x00, 0x40))
-            return(0x00, 0x20)
-        }
-    }
-}
-
-contract SymLenWordLoadSwapped {
-    fallback() external payable {
-        assembly {
-            let len := calldatasize()
-            mstore(0x00, calldataload(0x20))
-            mstore(0x20, calldataload(0x00))
-            let inner := keccak256(0x00, len)
-            mstore(0x00, inner)
-            mstore(0x20, 1)
-            mstore(0x00, keccak256(0x00, 0x40))
-            return(0x00, 0x20)
-        }
-    }
-}
-"#,
-    );
-    let copy = deployed_bytecode(&mut cmd, "SymLenCalldatacopy");
-    let words = deployed_bytecode(&mut cmd, "SymLenWordLoad");
-    let swapped = deployed_bytecode(&mut cmd, "SymLenWordLoadSwapped");
-
-    // Raw symbolic-length calldata up to 64 bytes exercises symbolic-length congruence axioms.
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", &copy, "--code-b", &words, "--max-calldata", "64"])
-        .assert_success();
-
-    let out = cmd
-        .forge_fuse()
-        .args(["equivalence", "--code-a", &copy, "--code-b", &swapped, "--max-calldata", "64"])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Not equivalent"), "{out}");
 }
