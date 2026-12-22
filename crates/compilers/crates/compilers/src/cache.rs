@@ -1438,6 +1438,26 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         storage_paths: Option<Box<ProjectPathsConfig<C::Language>>>,
         preprocessor: Option<&dyn Preprocessor<C>>,
     ) -> Result<Self> {
+        Self::with_storage_impl(project, edges, storage_paths, preprocessor, false)
+    }
+
+    /// Creates a cache instance for an ABI-only compilation without a preprocessor that also
+    /// reads a cache written with one, see
+    /// [`crate::project::ProjectCompiler::reuse_preprocessed_abis`].
+    pub(crate) fn new_abi_only(
+        project: &'a Project<C, T>,
+        edges: GraphEdges<C::Parser>,
+    ) -> Result<Self> {
+        Self::with_storage_impl(project, edges, None, None, true)
+    }
+
+    fn with_storage_impl(
+        project: &'a Project<C, T>,
+        edges: GraphEdges<C::Parser>,
+        storage_paths: Option<Box<ProjectPathsConfig<C::Language>>>,
+        preprocessor: Option<&dyn Preprocessor<C>>,
+        abi_only: bool,
+    ) -> Result<Self> {
         let preprocessed = preprocessor.is_some();
         let current_source_units = if preprocessed {
             edges
@@ -1461,6 +1481,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             invalidate_cache: bool,
             preprocessor: Option<&dyn Preprocessor<C>>,
             current_source_units: &BTreeSet<PathBuf>,
+            abi_only: bool,
         ) -> (CompilerCache<C::Settings>, bool, BTreeSet<String>) {
             let preprocessed = preprocessor.is_some();
             let preprocessor_version = preprocessor.map_or(0, Preprocessor::cache_version);
@@ -1486,8 +1507,9 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             {
                 if !invalidate_cache
                     && cache.paths == paths
-                    && preprocessed == cache.preprocessed
-                    && preprocessor_version == cache.preprocessor_version
+                    && ((abi_only && cache.preprocessed)
+                        || (preprocessed == cache.preprocessed
+                            && preprocessor_version == cache.preprocessor_version))
                     // Compare the serialized compiler form: remapping serialization normalizes
                     // Windows separators and trailing slashes. Keep order significant.
                     && remappings
@@ -1507,7 +1529,9 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                     cache.preprocessor_source_units.extend(current_source_units.iter().cloned());
                     // Unchanged project paths and preprocessor policy. The source-unit context
                     // changed only if the preprocessor can produce different output for it.
-                    let context_changed = cache.preprocessor_source_units != previous_source_units
+                    // ABIs do not depend on the source-unit context.
+                    let context_changed = !abi_only
+                        && cache.preprocessor_source_units != previous_source_units
                         && preprocessor.is_none_or(|preprocessor| {
                             preprocessor.is_source_context_change_relevant(
                                 &previous_source_units,
@@ -1542,8 +1566,14 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             let invalidate_cache = !edges.unresolved_imports().is_empty();
 
             // read the cache file if it already exists
-            let (mut cache, source_context_changed, discarded_builds) =
-                get_cache(project, storage, invalidate_cache, preprocessor, &current_source_units);
+            let (mut cache, source_context_changed, discarded_builds) = get_cache(
+                project,
+                storage,
+                invalidate_cache,
+                preprocessor,
+                &current_source_units,
+                abi_only,
+            );
 
             cache.remove_missing_files();
 
