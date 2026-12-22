@@ -3304,3 +3304,102 @@ contract SymbolicHandlerUnmetExpectCall is Test {
     assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
+
+#[forgetest_init]
+fn symbolic_invariant_retries_deferred_nested_arithmetic(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+        config.symbolic.timeout = Some(5);
+    });
+
+    prj.add_test(
+        "SymbolicInvariantDeferredArithmetic.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicInvariantSquareTarget {
+    bool immutable skipSquare;
+    uint256 public total;
+
+    constructor(bool skipSquare_) {
+        skipSquare = skipSquare_;
+    }
+
+    function add(uint256 base) external {
+        // A square cannot equal two, but interval bounds alone cannot establish that.
+        require(base * base != 2);
+        if (skipSquare && base * base == 961) return;
+        total += base;
+    }
+}
+
+contract SymbolicInvariantSquareHandler {
+    SymbolicInvariantSquareTarget public target;
+    uint256 public ghost;
+
+    constructor(SymbolicInvariantSquareTarget target_) {
+        target = target_;
+    }
+
+    function add(uint256 base) external {
+        if (base == 0 || base >= 1_000) return;
+        target.add(base);
+        ghost += base;
+    }
+}
+
+abstract contract SymbolicInvariantDeferredBase is Test {
+    SymbolicInvariantSquareTarget target;
+    SymbolicInvariantSquareHandler handler;
+
+    function skipSquare() internal pure virtual returns (bool);
+
+    function setUp() public {
+        target = new SymbolicInvariantSquareTarget(skipSquare());
+        handler = new SymbolicInvariantSquareHandler(target);
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    function invariant_ghostMatchesTotal() public view {
+        assert(handler.ghost() == target.total());
+    }
+}
+
+contract SymbolicInvariantDeferredArithmetic is SymbolicInvariantDeferredBase {
+    function skipSquare() internal pure override returns (bool) {
+        return false;
+    }
+}
+
+contract SymbolicInvariantDeferredArithmeticBug is SymbolicInvariantDeferredBase {
+    function skipSquare() internal pure override returns (bool) {
+        return true;
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(symbolic_contract_json("^SymbolicInvariantDeferredArithmetic$"))
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_ghostMatchesTotal()");
+    assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
+    assert!(result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap() > 0);
+
+    // The branch the first pass deferred hides the bug.
+    let output = cmd
+        .forge_fuse()
+        .args(symbolic_contract_json("SymbolicInvariantDeferredArithmeticBug"))
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_ghostMatchesTotal()");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
