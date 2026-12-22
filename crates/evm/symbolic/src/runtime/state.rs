@@ -309,18 +309,14 @@ fn is_tautological_uint160_bound(constraint: &SymBoolExpr, var: Symbol) -> bool 
     let mask160: U256 = (U256::ONE << 160) - U256::ONE;
     let two160: U256 = U256::ONE << 160;
     let is_var = |expr: &SymExpr| matches!(expr.kind(), SymExprKind::Var(v) if *v == var);
-    let is_full_160_masked_var = |expr: &SymExpr| match expr.kind() {
-        SymExprKind::BinOp(SymBinOp::And, left, right) => {
-            (is_var(left) && right.as_const().is_some_and(|m| m & mask160 == mask160))
-                || (is_var(right) && left.as_const().is_some_and(|m| m & mask160 == mask160))
-        }
-        _ => false,
+    let is_full_160_masked_var = |expr: &SymExpr| {
+        matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::And, left, right)
+            if is_var(left) && right.as_const().is_some_and(|m| m & mask160 == mask160))
     };
     let is_var_or_masked = |expr: &SymExpr| is_var(expr) || is_full_160_masked_var(expr);
     let is_zero_on_uint160 = |expr: &SymExpr| match expr.kind() {
         SymExprKind::BinOp(SymBinOp::And, left, right) => {
-            (is_var(left) && right.as_const().is_some_and(|m| (m & mask160) == U256::ZERO))
-                || (is_var(right) && left.as_const().is_some_and(|m| (m & mask160) == U256::ZERO))
+            is_var(left) && right.as_const().is_some_and(|m| (m & mask160) == U256::ZERO)
         }
         SymExprKind::BinOp(SymBinOp::Shr, value, shift) => {
             is_var_or_masked(value) && shift.as_const().is_some_and(|s| s >= U256::from(160))
@@ -351,9 +347,7 @@ fn is_tautological_uint160_bound(constraint: &SymBoolExpr, var: Symbol) -> bool 
         }
         SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
             (is_var(left) && is_full_160_masked_var(right))
-                || (is_var(right) && is_full_160_masked_var(left))
                 || (right.as_const() == Some(U256::ZERO) && is_zero_on_uint160(left))
-                || (left.as_const() == Some(U256::ZERO) && is_zero_on_uint160(right))
         }
         SymBoolExprKind::Not(_) | SymBoolExprKind::Cmp(..) => false,
     }
@@ -481,11 +475,7 @@ fn simplify_expr_cached(
 fn eq_expr_const(cond: &SymBoolExpr) -> Option<(&SymExpr, U256)> {
     match cond.kind() {
         SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
-            if let Some(value) = right.as_const() {
-                Some((left, value))
-            } else {
-                left.as_const().map(|value| (right, value))
-            }
+            right.as_const().map(|value| (left, value))
         }
         _ => None,
     }
@@ -2060,7 +2050,6 @@ impl PathState {
             SymExprKind::Var(var) => *var,
             SymExprKind::BinOp(SymBinOp::And, left, right) => match (left.kind(), right.kind()) {
                 (SymExprKind::Var(var), SymExprKind::Const(mask)) if *mask == mask160 => *var,
-                (SymExprKind::Const(mask), SymExprKind::Var(var)) if *mask == mask160 => *var,
                 _ => return (false, pairwise_distinct),
             },
             _ => return (false, pairwise_distinct),
