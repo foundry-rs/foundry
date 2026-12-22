@@ -26,8 +26,8 @@ use foundry_common::{
     retry::Retry,
     shell,
     tempo::{
-        configurable_account::ConfigurableAccountSigner, estimate_sponsored_gas,
-        explain_fee_allowance_error, maybe_print_fee_token, resolve_and_set_fee_token,
+        TempoAccountSigner, estimate_sponsored_gas, explain_fee_allowance_error,
+        maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
 use foundry_compilers::{
@@ -167,17 +167,31 @@ impl CreateArgs {
             chain
         };
         let mut wallet = self.eth.wallet.clone();
-        if !chain.is_tempo() && !self.tx.tempo.is_tempo() {
+        let pq_key = self.tx.tempo.pq_key.is_some();
+        if pq_key || !chain.is_tempo() && !self.tx.tempo.is_tempo() {
             // Do not let a matching entry in the Tempo Accounts store change an ordinary Ethereum
-            // deployment into a Tempo transaction.
+            // deployment into a Tempo transaction, or sign instead of a post-quantum key.
             wallet.from = None;
         }
         let (mut signer, tempo_access_key) =
             foundry_common::tempo::maybe_signer(&wallet, Some(chain.id())).await?;
 
-        // A configurable account sender deploys with its owners' approvals.
+        // A post-quantum key signs for itself, and a configurable account sender deploys with its
+        // owners' approvals.
         let is_tempo = tempo_access_key.is_some() || self.tx.tempo.is_tempo() || chain.is_tempo();
-        let configurable_account = if !self.tx.tempo.configurable_accounts_supported(
+        let account_signer = if pq_key {
+            eyre::ensure!(
+                !self.unlocked && !self.browser.browser,
+                "--tempo.pq-key cannot be combined with --unlocked or --browser"
+            );
+            let signer =
+                self.tx.tempo.pq_account_signer(&self.load_config()?, &self.eth.wallet).await?;
+            let signer = signer.map(TempoAccountSigner::from);
+            if let Some(signer) = &signer {
+                signer.ensure_can_create()?;
+            }
+            signer
+        } else if !self.tx.tempo.configurable_accounts_supported(
             is_tempo,
             self.load_config_no_warnings()?.eth_rpc_curl,
         )? {
@@ -200,6 +214,7 @@ impl CreateArgs {
                      --tempo.owner, or keep them in the Tempo Accounts store.",
                 )
                 .await?
+                .map(Into::into)
         };
 
         // Never deploy from an account other than the one explicitly selected by the user. Unlocked
@@ -208,7 +223,7 @@ impl CreateArgs {
             .as_ref()
             .map(|signer| signer.address())
             .or_else(|| tempo_access_key.as_ref().map(|ak| ak.account()));
-        if configurable_account.is_none()
+        if account_signer.is_none()
             && !self.unlocked
             && !self.browser.browser
             && let Some(from) = self.eth.wallet.from
@@ -222,7 +237,7 @@ impl CreateArgs {
         }
 
         if is_tempo {
-            self.run_generic::<TempoNetwork>(signer, tempo_access_key, configurable_account).await
+            self.run_generic::<TempoNetwork>(signer, tempo_access_key, account_signer).await
         } else {
             self.run_generic::<Ethereum>(signer, None, None).await
         }
@@ -232,7 +247,7 @@ impl CreateArgs {
         mut self,
         pre_resolved_signer: Option<WalletSigner>,
         access_key: Option<TempoAccountsWallet>,
-        configurable_account: Option<ConfigurableAccountSigner>,
+        account_signer: Option<TempoAccountSigner>,
     ) -> Result<()>
     where
         N::TxEnvelope: From<Signed<N::UnsignedTx>>,
@@ -362,8 +377,8 @@ impl CreateArgs {
                 config.eip1559_fee_estimate,
             )
             .await
-        } else if let Some(account) = configurable_account {
-            let deployer_address = account.account();
+        } else if let Some(account) = account_signer {
+            let deployer_address = account.sender();
             self.deploy(
                 abi,
                 bin,
@@ -373,7 +388,7 @@ impl CreateArgs {
                 config.transaction_timeout,
                 id,
                 dry_run,
-                TempoSigner::ConfigurableAccount(account),
+                TempoSigner::Account(account),
                 None,
                 resolved_lane,
                 expires_at,
@@ -566,7 +581,7 @@ impl CreateArgs {
             TempoSigner::AccessKey(_) if deployer.tx.nonce_key().is_none() => {
                 deployer.tx.set_nonce_key(U256::ZERO);
             }
-            TempoSigner::ConfigurableAccount(account) => {
+            TempoSigner::Account(account) => {
                 account.prepare_request::<N>(&mut deployer.tx);
             }
             _ => {}
@@ -723,8 +738,8 @@ impl CreateArgs {
             TempoSigner::AccessKey(wallet) => {
                 Some(deployer.tx.clone().sign_with_tempo_wallet(wallet).await?)
             }
-            TempoSigner::ConfigurableAccount(account) => {
-                Some(deployer.tx.clone().sign_with_configurable_account(account).await?)
+            TempoSigner::Account(account) => {
+                Some(deployer.tx.clone().sign_with_tempo_account(account).await?)
             }
             TempoSigner::None => None,
         } {
@@ -880,8 +895,8 @@ enum TempoSigner {
     None,
     /// A Tempo access key.
     AccessKey(TempoAccountsWallet),
-    /// A configurable account's local owners.
-    ConfigurableAccount(ConfigurableAccountSigner),
+    /// A configurable account's local owners or a post-quantum key.
+    Account(TempoAccountSigner),
 }
 
 /// Waits for a deployment transaction's receipt and returns the deployed address with it.

@@ -26,8 +26,7 @@ use foundry_common::{
     fmt::{UIfmt, UIfmtReceiptExt},
     provider::ProviderBuilder,
     tempo::{
-        PATH_USD_ADDRESS, configurable_account::ConfigurableAccountSigner, maybe_print_fee_token,
-        resolve_and_set_fee_token,
+        PATH_USD_ADDRESS, TempoAccountSigner, maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
 use foundry_config::{Chain, Config};
@@ -175,15 +174,15 @@ impl SendTxArgs {
         self.run_generic_inner::<Ethereum>(signer, None, None, None, chain).await
     }
 
-    /// Sends hex-encoded calldata `data` to `to` from the Tempo configurable account that `account`
-    /// signs for, as `cast send` sends from one. The caller resolves `account`.
-    pub(crate) async fn send_as_configurable_account(
+    /// Sends hex-encoded calldata `data` to `to` from the Tempo account that `account` signs for,
+    /// as `cast send` sends from one. The caller resolves `account`.
+    pub(crate) async fn send_with_account_signer(
         to: Address,
         data: String,
         send_tx: SendTxOpts,
         tx: TransactionOpts,
         force: bool,
-        account: ConfigurableAccountSigner,
+        account: TempoAccountSigner,
     ) -> Result<()> {
         let args = Self {
             to: Some(NameOrAddress::Address(to)),
@@ -236,7 +235,7 @@ impl SendTxArgs {
         mut pre_resolved_signer: Option<WalletSigner>,
         mut access_key: Option<TempoAccountsWallet>,
         pre_resolved_browser: Option<BrowserSigner<N>>,
-        pre_resolved_account: Option<ConfigurableAccountSigner>,
+        pre_resolved_account: Option<TempoAccountSigner>,
         chain: Option<Chain>,
     ) -> Result<()>
     where
@@ -358,21 +357,18 @@ impl SendTxArgs {
             }
         }
 
-        // A configurable account sender signs with its owners, which the RPC, a browser wallet or
-        // an access key cannot do.
-        let (configurable_account, chain) = if let Some(account) = pre_resolved_account {
+        // A configurable account sender signs with its owners, and a post-quantum sender with its
+        // key, which the RPC, a browser wallet or an access key cannot do.
+        let (account_signer, chain) = if let Some(account) = pre_resolved_account {
             (Some(account), get_chain(chain, &provider).await?)
         } else if access_key.is_some() || externally_signed {
-            tempo::ensure_no_configurable_account(
-                &tx.tempo,
-                "--unlocked, --browser or an access key",
-            )?;
+            tempo::ensure_no_account_signer(&tx.tempo, "--unlocked, --browser or an access key")?;
             (None, get_chain(chain, &provider).await?)
         } else {
             // Detection does not depend on the chain, so a chain that is not known yet is
             // requested at the same time.
             tokio::try_join!(
-                tempo::resolve_configurable_account::<N>(
+                tempo::resolve_account_signer::<N>(
                     &tx.tempo,
                     &config,
                     &send_tx.eth.wallet,
@@ -381,6 +377,11 @@ impl SendTxArgs {
                 get_chain(chain, &provider),
             )?
         };
+        if let Some(account) = &account_signer
+            && code.is_some()
+        {
+            account.ensure_can_create()?;
+        }
 
         let mut builder = CastTxBuilder::for_chain(&provider, tx, &config, chain)
             .await?
@@ -394,7 +395,7 @@ impl SendTxArgs {
             builder = builder.with_fee_token_resolution();
         }
         apply_poll_interval(&provider, send_tx.poll_interval, chain.id());
-        if let Some(account) = &configurable_account {
+        if let Some(account) = &account_signer {
             account.prepare_request::<N>(builder.tx_mut());
         }
 
@@ -408,7 +409,7 @@ impl SendTxArgs {
                     return Ok(());
                 };
                 (tx, prepared.account())
-            } else if let Some(account) = &configurable_account {
+            } else if let Some(account) = &account_signer {
                 let Some(tx) =
                     confirm_and_build(builder, account.sender(), force, None, false).await?
                 else {
@@ -549,8 +550,8 @@ impl SendTxArgs {
                 cast_send_with_tempo_wallet(&provider, tx_request, &prepared, &fee_send_opts)
                     .await?;
             }
-        // Case 4: a Tempo configurable account signed by its local owners.
-        } else if let Some(account) = configurable_account {
+        // Case 4: a Tempo configurable account signed by its local owners, or a post-quantum key.
+        } else if let Some(account) = account_signer {
             let from = account.sender();
             let Some(mut tx_request) = confirm_and_build(builder, from, force, lane, false).await?
             else {
@@ -567,7 +568,7 @@ impl SendTxArgs {
                     |relay, tx| async move {
                         let relay =
                             AlloyProviderBuilder::<_, _, N>::default().connect_with(&relay).await?;
-                        cast_send_with_configurable_account(&relay, tx, account, send_opts).await
+                        cast_send_with_account_signer(&relay, tx, account, send_opts).await
                     },
                 )
                 .await?;
@@ -579,13 +580,8 @@ impl SendTxArgs {
                     from,
                 )
                 .await?;
-                cast_send_with_configurable_account(
-                    &provider,
-                    tx_request,
-                    &account,
-                    &fee_send_opts,
-                )
-                .await?;
+                cast_send_with_account_signer(&provider, tx_request, &account, &fee_send_opts)
+                    .await?;
             }
         // Case 5: a local signer.
         // If we cannot successfully instantiate a local signer, then we will assume we don't have
@@ -817,12 +813,12 @@ where
     opts.print_send_result(provider, tx_hash, receipt).await
 }
 
-/// Signs a prepared transaction as a Tempo configurable account with its owners' approvals and
+/// Signs a prepared transaction as a Tempo configurable account or with a post-quantum key and
 /// sends it as a raw transaction.
-pub(crate) async fn cast_send_with_configurable_account<N: Network, P: Provider<N>>(
+pub(crate) async fn cast_send_with_account_signer<N: Network, P: Provider<N>>(
     provider: &P,
     mut tx: N::TransactionRequest,
-    account: &ConfigurableAccountSigner,
+    account: &TempoAccountSigner,
     opts: &SendOptions,
 ) -> Result<B256>
 where
@@ -830,7 +826,7 @@ where
     N::ReceiptResponse: UIfmt + UIfmtReceiptExt,
 {
     opts.resolve_and_print_fee_token(provider, &mut tx).await?;
-    let raw_tx = tx.sign_with_configurable_account(account).await?;
+    let raw_tx = tx.sign_with_tempo_account(account).await?;
     let (tx_hash, receipt) = cast_send_raw(provider, &raw_tx, opts.sync).await?;
     opts.print_send_result(provider, tx_hash, receipt).await
 }

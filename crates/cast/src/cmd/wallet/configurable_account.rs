@@ -7,7 +7,7 @@ use crate::{
         keychain::{KeychainRootSigner, send_precompile_tx_with_root_signer},
         send::SendTxArgs,
     },
-    tempo::tempo_provider,
+    tempo::{ensure_no_pq_key, tempo_provider},
     tx::SendTxOpts,
 };
 use alloy_chains::Chain;
@@ -337,6 +337,7 @@ async fn update_config(command: OwnersSubcommand) -> Result<()> {
         !send_tx.browser.browser,
         "browser wallets cannot approve as a configurable account owner"
     );
+    ensure_no_pq_key(&tx.tempo, "cast wallet owners; pass owner keys with --tempo.owner")?;
     let (_, provider) = tempo_provider(&send_tx.eth)?;
     // The positional account is the sender. Resolve the wallet separately as an owner key.
     let mut wallet = send_tx.eth.wallet.clone();
@@ -408,13 +409,13 @@ async fn update_config(command: OwnersSubcommand) -> Result<()> {
          wallet assemble`, and `cast publish`"
     );
     let signer = ConfigurableAccountSigner::new(account, current, keys, &hint)?;
-    SendTxArgs::send_as_configurable_account(
+    SendTxArgs::send_with_account_signer(
         CONFIGURABLE_ACCOUNT_ADDRESS,
         calldata,
         send_tx,
         tx,
         force,
-        signer,
+        signer.into(),
     )
     .await
 }

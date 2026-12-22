@@ -4,16 +4,22 @@
 //! context, and carry their public key in the signature. A key's address is derived from its public
 //! key.
 
-use super::signer_env_var;
-use alloy_primitives::{Address, B256, Bytes, FixedBytes, hex};
+use super::{configurable_account::ca_error, signer_env_var};
+use crate::FoundryTransactionBuilder;
+use alloy_network::{Network, TransactionBuilder};
+use alloy_primitives::{Address, B256, Bytes, FixedBytes, U256, hex};
 use eyre::Result;
 use ml_dsa::{B32, MlDsa65};
 use slh_dsa::Shake128s;
-use std::{borrow::Cow, fmt};
-use tempo_alloy::rpc::PrimitiveSignatureType;
+use std::{borrow::Cow, fmt, sync::Arc};
+use tempo_alloy::rpc::{PrimitiveSignatureType, TempoTransactionRequest};
 use tempo_primitives::{
+    TempoTxEnvelope,
     crypto::{derive_ml_dsa_65_address, derive_slh_dsa_128s_address},
-    transaction::{MlDsa65Signature, PrimitiveSignature, SlhDsa128sSignature},
+    transaction::{
+        KeychainSignature, MlDsa65Signature, PrimitiveSignature, SignatureType,
+        SlhDsa128sSignature, TempoSignature,
+    },
 };
 
 /// The FIPS 204 and FIPS 205 context of every Tempo signature.
@@ -48,6 +54,15 @@ impl From<PqKeyType> for PrimitiveSignatureType {
         match key_type {
             PqKeyType::MlDsa65 => Self::MlDsa65,
             PqKeyType::SlhDsa128s => Self::SlhDsa128,
+        }
+    }
+}
+
+impl From<PqKeyType> for SignatureType {
+    fn from(key_type: PqKeyType) -> Self {
+        match key_type {
+            PqKeyType::MlDsa65 => Self::MlDsa65,
+            PqKeyType::SlhDsa128s => Self::SlhDsa128s,
         }
     }
 }
@@ -213,6 +228,79 @@ impl PqSigningKey {
     }
 }
 
+/// Signs Tempo transactions with a post-quantum key: from the key's own account, or, as an access
+/// key of another account, with keychain V2 signatures.
+#[derive(Clone, Debug)]
+pub struct PqAccountSigner {
+    key: Arc<PqSigningKey>,
+    address: Address,
+    /// The account that the key signs for as an access key, if any.
+    parent: Option<Address>,
+}
+
+impl PqAccountSigner {
+    /// Signs with `key` for `from`: as its access key, unless `from` is `None` or the key's own
+    /// address.
+    pub fn new(key: PqSigningKey, from: Option<Address>) -> Self {
+        let address = key.address();
+        Self { key: Arc::new(key), address, parent: from.filter(|from| *from != address) }
+    }
+
+    /// The transaction sender: the account the access key signs for, else the key's own account.
+    pub fn sender(&self) -> Address {
+        self.parent.unwrap_or(self.address)
+    }
+
+    /// The key's address when it signs as an access key, else `None`.
+    pub fn access_key(&self) -> Option<Address> {
+        self.parent.map(|_| self.address)
+    }
+
+    /// Makes `tx` a Tempo transaction from the sender, whose gas estimate models the key's
+    /// signature. Post-quantum signatures only sign Tempo (`0x76`) transactions.
+    pub fn prepare_request<N: Network>(&self, tx: &mut N::TransactionRequest)
+    where
+        N::TransactionRequest: FoundryTransactionBuilder<N>,
+    {
+        tx.set_from(self.sender());
+        if tx.nonce_key().is_none() {
+            tx.set_nonce_key(U256::ZERO);
+        }
+        tx.set_key_type(self.key.key_type().into());
+        if let Some(key) = self.access_key() {
+            tx.set_key_id(key);
+        }
+    }
+
+    /// Signs a filled request.
+    pub fn sign_request(&self, request: TempoTransactionRequest) -> Result<TempoTxEnvelope> {
+        if let Some(from) = request.from() {
+            eyre::ensure!(
+                from == self.sender(),
+                "transaction sender {from} is not {}, which the post-quantum key {} signs for",
+                self.sender(),
+                self.address
+            );
+        }
+        let tx = request.build_aa().map_err(ca_error)?;
+        let signature = self.sign_hash(&tx.signature_hash());
+        Ok(TempoTxEnvelope::AA(tx.into_signed(signature)))
+    }
+
+    /// Signs the transaction hash `hash`. As an access key, the key signs the keychain V2 hash
+    /// `keccak256(0x04 || hash || parent)` instead, and its signature is wrapped in a keychain
+    /// signature for the parent.
+    fn sign_hash(&self, hash: &B256) -> TempoSignature {
+        match self.parent {
+            Some(parent) => {
+                let signature = self.key.sign_hash(&KeychainSignature::signing_hash(*hash, parent));
+                TempoSignature::Keychain(KeychainSignature::new(parent, signature))
+            }
+            None => TempoSignature::Primitive(self.key.sign_hash(hash)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +394,26 @@ mod tests {
             PqSigningKey::from_uri("ml-dsa-65+env://FOUNDRY_UNSET_PQ_KEY").unwrap_err().to_string(),
             "environment variable named by env:// is not set"
         );
+    }
+
+    #[test]
+    fn account_signatures_recover_the_sender() {
+        let hash = B256::repeat_byte(0x42);
+        for key in keys() {
+            let address = key.address();
+            for from in [None, Some(address)] {
+                let signer = PqAccountSigner::new(key.clone(), from);
+                assert_eq!((signer.sender(), signer.access_key()), (address, None));
+                assert_eq!(signer.sign_hash(&hash).recover_signer(&hash).unwrap(), address);
+            }
+
+            let parent = Address::repeat_byte(0x11);
+            let signer = PqAccountSigner::new(key, Some(parent));
+            assert_eq!((signer.sender(), signer.access_key()), (parent, Some(address)));
+            let signature = signer.sign_hash(&hash);
+            assert_eq!(signature.recover_signer(&hash).unwrap(), parent);
+            assert_eq!(signature.as_keychain().unwrap().key_id(&hash).unwrap(), address);
+        }
     }
 
     #[test]

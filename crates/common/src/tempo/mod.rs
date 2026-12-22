@@ -32,6 +32,7 @@ use tempo_primitives::{
     transaction::{TEMPO_EXPIRING_NONCE_KEY, calc_gas_balance_spending},
 };
 
+mod account_signer;
 mod hardfork;
 mod keystore;
 mod lane;
@@ -42,6 +43,7 @@ mod session_policy;
 mod test_utils;
 mod tip20;
 
+pub use account_signer::TempoAccountSigner;
 pub(crate) use auth::is_known_tempo_endpoint;
 pub use auth::{AccessKeyOutcome, EnsureAccessKeyConfig, ensure_access_key};
 pub use hardfork::{

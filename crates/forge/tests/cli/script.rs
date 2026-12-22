@@ -7104,6 +7104,16 @@ Error: --sponsor-url is not supported by forge script; use --tempo.sponsor with 
 "#]]);
 }
 
+#[forgetest]
+fn script_rejects_post_quantum_key(cmd: _) {
+    cmd.args(["script", "script/Counter.s.sol", "--tempo.pq-key", "ml-dsa-65+env://KEY"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: --tempo.pq-key is not supported by forge script; use cast send, or --tempo.owner for a post-quantum owner of a configurable account
+
+"#]]);
+}
+
 #[forgetest_init]
 async fn script_batch_rejects_non_tempo_network(prj: _, cmd: _) {
     let script = prj.add_source(

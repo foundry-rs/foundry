@@ -51,6 +51,7 @@ impl SafeSendOpts {
         poll_interval: Option<u64>,
     ) -> Result<SafeSendResult> {
         let Self { rpc, wallet, tx } = self;
+        tempo::ensure_no_pq_key(&tx.tempo, "`cast safe create` or `cast safe execute`")?;
         let config = rpc.load_config()?;
         let eth = EthereumOpts { rpc: rpc.rpc, wallet: *wallet, ..Default::default() };
         let (network, _, signer, access_key) =

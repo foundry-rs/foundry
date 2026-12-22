@@ -145,14 +145,20 @@ impl EstimateArgs {
         tempo::ensure_configurable_account_is_from(&tx.tempo, wallet.from)?;
         let as_access_key = tx.tempo.configurable_access_key.is_some();
         let simulation_wallet = wallet.clone();
-        let (sender, is_browser, access_key) =
-            read_only_sender::<N>(&browser, wallet, &tx, chain_id).await?;
-        if is_browser {
-            tempo::ensure_no_configurable_account(&tx.tempo, "--browser")?;
-        }
+        let pq_signer = if browser.browser {
+            tempo::ensure_no_account_signer(&tx.tempo, "--browser")?;
+            None
+        } else {
+            tx.tempo.pq_account_signer(&config, &wallet).await?
+        };
+        let (sender, is_browser, access_key) = match &pq_signer {
+            // The key signs, not an access key that the Tempo Accounts store has for `--from`.
+            Some(signer) => (signer.sender().into(), false, None),
+            None => read_only_sender::<N>(&browser, wallet, &tx, chain_id).await?,
+        };
         // Like `cast send`, an access key signs for its root account and is estimated with its key.
         if let Some(access_key) = &access_key {
-            tempo::ensure_no_configurable_account(&tx.tempo, "an access key")?;
+            tempo::ensure_no_account_signer(&tx.tempo, "an access key")?;
             if tx.tempo.key_id.is_none() {
                 tx.tempo.key_id = access_key.key_id().ok();
             }
@@ -171,7 +177,11 @@ impl EstimateArgs {
             (_, None) => SenderKind::Signer(signer.as_deref().expect("an owned signer")),
         };
         // A configurable account sender is estimated with its owners' approvals.
-        let simulation = if is_browser || access_key.is_some() || sender.address().is_zero() {
+        let simulation = if is_browser
+            || access_key.is_some()
+            || pq_signer.is_some()
+            || sender.address().is_zero()
+        {
             None
         } else {
             tempo::configurable_account_simulation::<N>(
@@ -209,6 +219,9 @@ impl EstimateArgs {
             .with_code_sig_and_args(code, sig, args)
             .await?
             .raw();
+        if let Some(signer) = &pq_signer {
+            signer.prepare_request::<N>(builder.tx_mut());
+        }
         if let Some((account, simulation)) = simulation {
             // A configurable access key signs for the sender as its `keyId`.
             let from = if as_access_key {

@@ -99,6 +99,7 @@ impl PermitArgs {
             self.tx.tempo.session_id()?.is_none(),
             "Tempo sessions cannot sign ERC-2612 permits"
         );
+        tempo::ensure_no_pq_key(&self.tx.tempo, "ERC-2612 permits, which need an ECDSA signature")?;
         let config = self.send_tx.eth.load_config()?;
         let provider = get_provider(&config)?;
         let rpc_chain_id = provider.get_chain_id().await?;

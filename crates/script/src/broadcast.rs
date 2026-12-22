@@ -50,7 +50,7 @@ use foundry_common::{
     },
     shell,
     tempo::{
-        TempoSponsor, active_tempo_hardfork,
+        TempoAccountSigner, TempoSponsor, active_tempo_hardfork,
         configurable_account::{
             ConfigurableAccountSigner, detect_configurable_account, largest_quorum_spec,
             select_owners,
@@ -87,7 +87,7 @@ pub enum SendTransactionKind<'a, N: Network> {
     Browser(N::TransactionRequest, &'a BrowserSigner<N>),
     Signed(N::TxEnvelope),
     AccessKey(N::TransactionRequest, Box<TempoAccountsWallet>),
-    ConfigurableAccount(N::TransactionRequest, &'a ConfigurableAccountSigner),
+    ConfigurableAccount(N::TransactionRequest, &'a TempoAccountSigner),
     /// A configurable account transaction that is saved for its owners to approve, not sent.
     OfflineOwners(N::TransactionRequest, &'a OfflineOwners),
     PreparedRaw(Bytes, TxHash),
@@ -258,7 +258,7 @@ where
                 PreparedTransaction::Raw(payload, envelope.trie_hash())
             }
             Self::ConfigurableAccount(tx, account) => {
-                let payload = Bytes::from(tx.sign_with_configurable_account(account).await?);
+                let payload = Bytes::from(tx.sign_with_tempo_account(account).await?);
                 let envelope = N::TxEnvelope::decode_2718_exact(&payload)?;
                 PreparedTransaction::Raw(payload, envelope.trie_hash())
             }
@@ -742,7 +742,7 @@ pub enum SendTransactionsKind<N: Network> {
         eth_wallets: AddressHashMap<EthereumWallet>,
         browser: Option<BrowserSigner<N>>,
         access_keys: HashMap<SignerScope, TempoAccountsWallet>,
-        configurable_accounts: HashMap<SignerScope, ConfigurableAccountSigner>,
+        configurable_accounts: HashMap<SignerScope, TempoAccountSigner>,
         offline_owners: HashMap<SignerScope, OfflineOwners>,
     },
 }
@@ -1045,7 +1045,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             {
                                 configurable_accounts.insert(
                                     scope,
-                                    ConfigurableAccountSigner::new(account, config, keys, "")?,
+                                    ConfigurableAccountSigner::new(account, config, keys, "")?
+                                        .into(),
                                 );
                             } else {
                                 let quorum = largest_quorum_spec(&provider, account, &config).await;

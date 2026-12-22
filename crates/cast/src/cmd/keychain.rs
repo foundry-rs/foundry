@@ -7,8 +7,8 @@ use crate::{
         tempo_policy_args::{parse_period, parse_scope, parse_selector_bytes},
     },
     tempo::{
-        apply_fee_payment, print_expires, require_hardfork, resolve_configurable_account,
-        sponsor_hash, tempo_provider,
+        apply_fee_payment, ensure_no_account_signer, ensure_no_pq_key, print_expires,
+        require_hardfork, resolve_account_signer, sponsor_hash, tempo_provider,
     },
     tx::{CastTxBuilder, SendTxOpts, SenderKind, apply_poll_interval},
 };
@@ -3119,8 +3119,8 @@ async fn send_keychain_call(
 }
 
 /// Send calldata to the Tempo AccountKeychain precompile from the root account: a browser
-/// wallet, the wallet signer, or the Tempo configurable account it signs for as an owner, which
-/// is detected and sent as `cast send` does.
+/// wallet, the wallet signer, the Tempo configurable account it signs for as an owner, which is
+/// detected and sent as `cast send` does, or the `--tempo.pq-key` signer.
 pub(crate) async fn send_keychain_tx(
     calldata: Vec<u8>,
     tx_opts: TransactionOpts,
@@ -3129,9 +3129,14 @@ pub(crate) async fn send_keychain_tx(
     force: bool,
 ) -> Result<()> {
     let print_sponsor_hash = tx_opts.tempo.print_sponsor_hash;
-    let explicit = tx_opts.tempo.has_configurable_account_options();
+    let configurable = tx_opts.tempo.has_configurable_account_options();
+    let explicit = configurable || tx_opts.tempo.pq_key.is_some();
     let root_signer = if send_tx.browser.browser {
-        eyre::ensure!(!explicit, "browser wallets cannot approve as a configurable account owner");
+        eyre::ensure!(
+            !configurable,
+            "browser wallets cannot approve as a configurable account owner"
+        );
+        ensure_no_account_signer(&tx_opts.tempo, "--browser")?;
         tx_opts.tempo.ensure_browser_unsponsored(true)?;
         resolve_keychain_root_signer(send_tx, expected_from, print_sponsor_hash).await?
     } else {
@@ -3148,7 +3153,7 @@ pub(crate) async fn send_keychain_tx(
             );
             Ok(())
         };
-        if explicit {
+        if configurable {
             ensure_owners_sign()?;
         }
         // `--from` may name the configurable account, so its owner key is resolved without it.
@@ -3156,9 +3161,9 @@ pub(crate) async fn send_keychain_tx(
         if explicit {
             wallet.from = None;
         }
-        let mut signer = keychain_wallet_signer(&wallet, explicit).await?;
+        let mut signer = keychain_wallet_signer(&wallet, configurable).await?;
         let config = send_tx.eth.load_config()?;
-        if let Some(account) = resolve_configurable_account::<TempoNetwork>(
+        if let Some(account) = resolve_account_signer::<TempoNetwork>(
             &tx_opts.tempo,
             &config,
             &send_tx.eth.wallet,
@@ -3166,6 +3171,10 @@ pub(crate) async fn send_keychain_tx(
         )
         .await?
         {
+            eyre::ensure!(
+                account.access_key().is_none(),
+                "an access key cannot manage the keys of the account it signs for"
+            );
             let sender = ensure_keychain_sender(account.sender(), send_tx, expected_from);
             if explicit {
                 sender?;
@@ -3185,7 +3194,7 @@ pub(crate) async fn send_keychain_tx(
             } else {
                 tx_opts.tempo.configurable.linked_account(&send_tx.eth.wallet)?
             };
-            let sent = SendTxArgs::send_as_configurable_account(
+            let sent = SendTxArgs::send_with_account_signer(
                 ACCOUNT_KEYCHAIN_ADDRESS,
                 hex::encode_prefixed(&calldata),
                 send_tx.clone(),
@@ -3256,6 +3265,7 @@ pub(crate) async fn send_precompile_tx_with_root_signer(
     force: bool,
     before_submit: impl FnOnce() -> Result<()>,
 ) -> Result<KeychainTxOutcome> {
+    ensure_no_pq_key(&tx_opts.tempo, "this command, which signs with a wallet")?;
     if tx_opts.tempo.sponsor_url.is_some() {
         eyre::bail!(
             "--sponsor-url is not supported by cast keychain; use --tempo.sponsor with \

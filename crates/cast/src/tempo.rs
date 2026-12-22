@@ -22,6 +22,7 @@ use foundry_common::{
     provider::{ProviderBuilder, RetryProvider, fee::fill_transaction_gas_fees},
     shell,
     tempo::{
+        TempoAccountSigner,
         configurable_account::{ConfigurableAccountSigner, largest_quorum_spec},
         is_tempo_hardfork_active, maybe_print_fee_token, resolve_and_set_fee_token,
     },
@@ -172,10 +173,10 @@ pub(crate) async fn resolve_session_or_wallet_signer(
     wallet: &WalletOpts,
     chain_id: u64,
 ) -> Result<(Option<WalletSigner>, Option<TempoAccountsWallet>)> {
-    // `--from` names the parent of a configurable access key, whose own access key in the Tempo
-    // Accounts store must not sign instead.
+    // `--from` may name the parent of a configurable or post-quantum access key, whose own access
+    // key in the Tempo Accounts store must not sign instead.
     let mut store_wallet = wallet.clone();
-    if tempo.configurable_access_key.is_some() {
+    if tempo.configurable_access_key.is_some() || tempo.pq_key.is_some() {
         store_wallet.from = None;
     }
     let (signer, access_key) = match tempo.session_signer_for_wallet(wallet, chain_id)? {
@@ -398,12 +399,14 @@ pub(crate) async fn resolve_transaction_network_and_signer_with_config(
             access_key.account()
         );
     }
-    // `--from` names the parent of a configurable access key, which signs instead of its keys.
+    // `--from` may name the parent of a configurable or post-quantum access key, which signs
+    // instead of its keys.
     if !network.is_tempo()
         || signer.is_some()
         || access_key.is_some()
         || eth.wallet.from.is_none()
         || tempo.configurable_access_key.is_some()
+        || tempo.pq_key.is_some()
     {
         return Ok((network, chain, signer, access_key));
     }
@@ -435,13 +438,20 @@ const CAST_OWNERS_HINT: &str = "Pass the other owner keys with --tempo.owner, or
 pub(crate) const CAST_LOCAL_OWNERS_HINT: &str =
     "Pass the other owner keys with --tempo.owner, or keep them in the Tempo Accounts store.";
 
-/// Fails when Tempo configurable account options are given to a transaction signed by `signer`,
-/// such as `--unlocked`, which cannot sign for the account.
-pub(crate) fn ensure_no_configurable_account(tempo: &TempoOpts, signer: &str) -> Result<()> {
+/// Fails when Tempo configurable account options or a post-quantum key are given to a transaction
+/// signed by `signer`, such as `--unlocked`, which cannot sign for the account.
+pub(crate) fn ensure_no_account_signer(tempo: &TempoOpts, signer: &str) -> Result<()> {
     eyre::ensure!(
         !tempo.has_configurable_account_options(),
         "Tempo configurable accounts cannot be combined with {signer}"
     );
+    eyre::ensure!(tempo.pq_key.is_none(), "--tempo.pq-key cannot be combined with {signer}");
+    Ok(())
+}
+
+/// Fails when `--tempo.pq-key` is given to `command`, which only signs with a wallet.
+pub(crate) fn ensure_no_pq_key(tempo: &TempoOpts, command: &str) -> Result<()> {
+    eyre::ensure!(tempo.pq_key.is_none(), "--tempo.pq-key is not supported by {command}");
     Ok(())
 }
 
@@ -472,21 +482,29 @@ where
     tempo.configurable_accounts_supported(is_tempo, config.eth_rpc_curl)
 }
 
-/// Detects a Tempo configurable account sender and selects its local owners, taking `signer` when
-/// it is one of them.
+/// Resolves a Tempo sender that a wallet cannot sign for: the `--tempo.pq-key` signer, or a
+/// detected configurable account with its local owners, taking `signer` when it is one of them.
 ///
-/// The sender is `--tempo.configurable-account`, `--from`, the account linked to the signer's
-/// keystore when T14 is active, or the signer's address. Detection only runs on Tempo, and not in
-/// `--curl` mode, whose transport answers with placeholders.
-pub(crate) async fn resolve_configurable_account<N: Network>(
+/// A configurable account sender is `--tempo.configurable-account`, `--from`, the account linked to
+/// the signer's keystore when T14 is active, or the signer's address. Detection only runs on Tempo,
+/// and not in `--curl` mode, whose transport answers with placeholders.
+pub(crate) async fn resolve_account_signer<N: Network>(
     tempo: &TempoOpts,
     config: &Config,
     wallet: &WalletOpts,
     signer: &mut Option<WalletSigner>,
-) -> Result<Option<ConfigurableAccountSigner>>
+) -> Result<Option<TempoAccountSigner>>
 where
     N::TransactionRequest: FoundryTransactionBuilder<N>,
 {
+    if let Some(signer) = tempo.pq_account_signer(config, wallet).await? {
+        let sender = signer.sender();
+        match signer.access_key() {
+            None => sh_status!("Sending from post-quantum key {sender}")?,
+            Some(key) => sh_status!("Sending as {sender} with post-quantum access key {key}")?,
+        }
+        return Ok(Some(signer.into()));
+    }
     if !configurable_accounts_supported::<N>(tempo, config)? {
         return Ok(None);
     }
@@ -507,7 +525,7 @@ where
             )?;
         }
     }
-    Ok(account)
+    Ok(account.map(Into::into))
 }
 
 /// Returns the Tempo configurable account that sends for `sender`, which is `sender` itself or the
@@ -565,7 +583,8 @@ where
 /// Returns the sender of a read-only request (`cast call`, `cast access-list`) from `sender`, as
 /// `cast send` sends it: the configurable account `--tempo.configurable-account` names, or the one
 /// linked to the keystore of the sender's key once T14 is active. With
-/// `--tempo.configurable-access-key`, `sender` is the account it signs for and stays.
+/// `--tempo.configurable-access-key`, `sender` is the account it signs for and stays. With
+/// `--tempo.pq-key`, it is the key's account or the one it signs for.
 pub(crate) async fn read_only_configurable_account_sender<N: Network>(
     tempo: &TempoOpts,
     config: &Config,
@@ -579,8 +598,11 @@ where
 {
     // `--curl` stops at the lookup's first request, and these senders are not the account.
     if is_browser || config.eth_rpc_curl || wallet.tempo_access_key.is_some() {
-        ensure_no_configurable_account(tempo, "--browser, --curl or a Tempo access key")?;
+        ensure_no_account_signer(tempo, "--browser, --curl or a Tempo access key")?;
         return Ok(sender);
+    }
+    if let Some(signer) = tempo.pq_account_signer(config, wallet).await? {
+        return Ok(signer.sender().into());
     }
     ensure_configurable_account_is_from(tempo, wallet.from)?;
     // Other networks have no configurable accounts, so they never read the keystore's link.

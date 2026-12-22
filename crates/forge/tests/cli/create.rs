@@ -10,7 +10,10 @@ use alloy_primitives::{U256, hex};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use anvil::{NodeConfig, spawn};
-use foundry_common::tempo::ALPHA_USD_ADDRESS;
+use foundry_common::tempo::{
+    ALPHA_USD_ADDRESS,
+    pq::{PqKeyType, PqSigningKey},
+};
 use foundry_compilers::artifacts::{BytecodeHash, remappings::Remapping};
 use foundry_evm::hardfork::TempoHardfork;
 use foundry_test_utils::{
@@ -815,6 +818,67 @@ contract RevertingContract {
 Error: deployment transaction failed (receipt status 0): [..]
 
 "#]]);
+}
+
+/// `forge create --tempo.pq-key` deploys from a post-quantum key's own address. An access key of
+/// another account cannot deploy.
+#[forgetest_init]
+async fn create_from_tempo_post_quantum_key(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+    prj.update_config(|config| config.bytecode_hash = BytecodeHash::None);
+
+    let (api, handle) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let contract = format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}");
+    let fee_token = ALPHA_USD_ADDRESS.to_string();
+    let root = handle.dev_accounts().next().unwrap();
+
+    for key_type in [PqKeyType::MlDsa65, PqKeyType::SlhDsa128s] {
+        let key = PqSigningKey::random(key_type);
+        let address = key.address();
+        api.anvil_deal_tip20(address, ALPHA_USD_ADDRESS, U256::from(1_000_000_000_000u64))
+            .await
+            .unwrap();
+        let uri = format!("{key_type}://{}", key.private_key());
+        let args = [
+            "create",
+            contract.as_str(),
+            "--broadcast",
+            "--rpc-url",
+            &rpc,
+            "--tempo.fee-token",
+            &fee_token,
+            "--tempo.pq-key",
+            &uri,
+        ];
+
+        let stdout = cmd.forge_fuse().args(args).assert_success().get_output().stdout_lossy();
+        let block = provider.get_block_number().await.unwrap();
+        let receipt = provider.get_block_receipts(block.into()).await.unwrap().unwrap();
+        let receipt = receipt.last().unwrap();
+        assert!(receipt.status());
+        assert_eq!(receipt.from(), address);
+        let deployed = receipt.contract_address().expect("a deployment");
+        assert_data_eq!(
+            stdout,
+            format!("...\nDeployer: {address}\nDeployed to: {deployed}\nTransaction hash: [..]\n")
+        );
+        assert!(!provider.get_code_at(deployed).await.unwrap().is_empty());
+
+        cmd.forge_fuse().args(args).args(["--from", &root.to_string()]).assert_failure().stderr_eq(
+            format!(
+                "Error: {address} cannot deploy as an access key of {root}: Tempo access keys \
+                 cannot sign CREATE\n"
+            ),
+        );
+        cmd.forge_fuse()
+            .args(args)
+            .args(["--from", &root.to_string(), "--unlocked"])
+            .assert_failure()
+            .stderr_eq("Error: --tempo.pq-key cannot be combined with --unlocked or --browser\n");
+    }
 }
 
 /// `forge create` deploys from a 2-of-3 Tempo configurable account, signed by two local owners:
