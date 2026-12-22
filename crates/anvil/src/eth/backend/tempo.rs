@@ -140,7 +140,8 @@ fn overlay_changes(
 /// send transactions in Tempo mode. Test account balances, keys and fee tokens, and FeeAMM pools,
 /// that the genesis alloc sets explicitly are left as is.
 ///
-/// Zones can be created by the first test account, which owns the ZoneFactory.
+/// Zones can be created by the first test account, which owns the ZoneFactory unless the genesis
+/// alloc already has one.
 ///
 /// Installing genesis code sets nonce 1 for ordinary contracts, native precompiles and fee tokens.
 /// Reinitializing an existing genesis preserves nonces except for FeeManager, whose code is always
@@ -297,7 +298,7 @@ fn initialize_tempo_genesis(
     let initialized = initialize_tempo_genesis_inner(ADMIN, SENDER, hardfork.into())?;
     // Unlike the token admin, the factory owner needs a key: only it can create zones. The first
     // test account also administers Tempo's localnet genesis.
-    install_zone_contracts(test_accounts.first().copied().unwrap_or(ADMIN))?;
+    install_zone_contracts(genesis.accounts.first().copied().unwrap_or(ADMIN))?;
     // A genesis that already has the tokens, such as one passed with `--init`, may lack the
     // ones added later, such as OUSD.
     let factory = TIP20Factory::new();
