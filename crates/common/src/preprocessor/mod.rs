@@ -259,8 +259,8 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
     ) -> bool {
         // Rewriting reads source units only to require a unique artifact path suffix and to avoid
         // deploy helper path collisions. An added or removed unit affects neither unless it is a
-        // helper path or ends with the path of a previous unit, since a cached test can only
-        // depend on previous units. An unchanged test cannot reference a new unit without an
+        // helper path or ends with the path of another previous unit, since a cached test can
+        // only depend on previous units. An unchanged test cannot reference a new unit without an
         // import change, which invalidates it anyway.
         let is_relevant = |unit: &PathBuf| {
             let mut suffix = unit.components();

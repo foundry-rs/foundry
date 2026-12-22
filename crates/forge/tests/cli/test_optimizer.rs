@@ -6017,6 +6017,12 @@ contract U { function test_x() external { new C3(); } }
 Compiling 1 files with [..]
 ...
 "#]]);
+    cmd.forge_fuse().args(["script", "script/Deploy.s.sol"]);
+    cmd.assert_success().stdout_eq(str![[r#"
+No files changed, compilation skipped
+Script ran successfully.
+...
+"#]]);
 }
 
 // <https://github.com/foundry-rs/foundry/issues/18716>
