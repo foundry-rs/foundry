@@ -19,7 +19,9 @@ use foundry_common::{
     tempo::configurable_account::{abi_owners, parse_config, single_owner_account},
 };
 use foundry_evm::core::tempo::ALPHA_USD_ADDRESS;
-use foundry_test_utils::{TestCommand, assert_data_eq, util::OutputExt};
+use foundry_test_utils::{
+    TestCommand, assert_data_eq, rpc::spawn_rpc_proxy_recording_method, util::OutputExt,
+};
 use p256::ecdsa::{SigningKey, signature::Signer as _};
 use sha2::{Digest, Sha256};
 use std::{
@@ -1278,6 +1280,81 @@ Error: Tempo configurable accounts cannot be combined with --browser, --curl or 
 Error: Tempo configurable accounts cannot be combined with --raw-unsigned, --ethsign or a Tempo access key
 
 "#]]);
+}
+
+/// The chain ID of a local Tempo node does not identify it as Tempo, so commands that send from a
+/// linked keystore ask the node, as `cast wallet new` does, instead of silently using the key.
+// HOME does not override the default keystore directory on Windows.
+#[cfg(not(windows))]
+#[casttest]
+async fn tempo_t14_linked_keystore_detects_local_node(prj: _, cmd: _) {
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let provider = handle.http_provider();
+    let (rpc, probes) =
+        spawn_rpc_proxy_recording_method(handle.http_endpoint(), "tempo_forkSchedule").await;
+    let home = prj.root();
+    let password = home.join("password");
+    std::fs::write(&password, "secret").unwrap();
+
+    cmd.cast_fuse().env("HOME", home);
+    cmd.args(["wallet", "new", "linked", "--unsafe-password", "secret", "--rpc-url", &rpc]);
+    let stdout = cmd.assert_success().get_output().stdout_lossy();
+    let (account, owner) = stdout.trim().split_once('\t').unwrap();
+    let (account, owner) = (Address::from_str(account).unwrap(), Address::from_str(owner).unwrap());
+    for address in [account, owner] {
+        for token in [ALPHA_USD_ADDRESS, PATH_USD_ADDRESS] {
+            api.anvil_deal_tip20(address, token, U256::from(1_000_000_000_000u64)).await.unwrap();
+        }
+    }
+    // `sload(caller())`, so that the access list names the sender.
+    let target = Address::repeat_byte(0x73);
+    api.anvil_set_code(target, hex::decode("335400").unwrap().into()).await.unwrap();
+
+    let target = target.to_string();
+    let keystore = ["--account", "linked", "--password-file", password.to_str().unwrap()];
+    let mut run = |command: &str, rpc: &str, args: &[&str]| {
+        cmd.cast_fuse().env("HOME", home);
+        cmd.args([command, &target, "--rpc-url", rpc]).args(keystore).args(args);
+        let output = cmd.assert_success().get_output().clone();
+        (output.stdout_lossy(), output.stderr_lossy())
+    };
+
+    // `--chain` names the local chain as the RPC does.
+    let sending = format!("Sending as Tempo configurable account {account}\n");
+    for args in [&[][..], &["--chain", "31337"]] {
+        let (_, stderr) = run("send", &rpc, args);
+        assert!(stderr.starts_with(&sending), "{stderr}");
+        assert_eq!(last_receipt(&provider).await["from"], serde_json::json!(account));
+    }
+    let (_, stderr) = run("mktx", &rpc, &[]);
+    assert!(stderr.starts_with(&sending), "{stderr}");
+    let explicit = account.to_string();
+    let explicit = ["--tempo.configurable-account", explicit.as_str()];
+    for command in ["estimate", "access-list"] {
+        let detected = run(command, &rpc, &[]).0;
+        assert_eq!(detected, run(command, &rpc, &explicit).0);
+        assert_ne!(detected, run(command, &rpc, &["--eoa"]).0);
+    }
+
+    // The key itself sends without asking the node.
+    probes.lock().unwrap().clear();
+    run("send", &rpc, &["--eoa"]);
+    assert_eq!(last_receipt(&provider).await["from"], serde_json::json!(owner));
+    assert!(probes.lock().unwrap().is_empty());
+
+    // An Ethereum node with the same chain ID keeps sending from the key, even with an unreadable
+    // link.
+    let (eth_api, eth) = anvil::spawn(NodeConfig::test()).await;
+    eth_api.anvil_set_balance(owner, U256::from(10).pow(U256::from(18))).await.unwrap();
+    let link = home.join(".foundry/keystores/linked.tempo-account");
+    for unreadable in [false, true] {
+        if unreadable {
+            std::fs::write(&link, "not json").unwrap();
+        }
+        run("send", &eth.http_endpoint(), &[]);
+        assert_eq!(last_receipt(&eth.http_provider()).await["from"], serde_json::json!(owner));
+    }
 }
 
 /// `cast tempo zone deposit` from a configurable account approves the portal and calls its

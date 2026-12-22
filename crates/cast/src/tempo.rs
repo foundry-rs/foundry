@@ -15,18 +15,19 @@ use eyre::Result;
 use foundry_cli::{
     json::print_json_success,
     opts::{EthereumOpts, TempoOpts},
-    utils::{LoadConfig, get_chain},
+    utils::{LoadConfig, get_chain, get_provider},
 };
 use foundry_common::{
     FoundryTransactionBuilder,
     provider::{ProviderBuilder, RetryProvider, fee::fill_transaction_gas_fees},
     shell,
     tempo::{
+        active_tempo_hardfork,
         configurable_account::{ConfigurableAccountSigner, simulation_spec},
         is_tempo_hardfork_active, maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
-use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
+use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset, NamedChain};
 use foundry_evm_networks::NetworkVariant;
 use foundry_wallets::{WalletOpts, WalletSigner};
 use serde::Deserialize;
@@ -358,7 +359,7 @@ fn submitted_tempo_fee_token(request: &SerializedRequest) -> Option<Option<Addre
 ///
 /// Explicit signer options are resolved with `from` cleared so the store fallback is not consulted.
 /// The fallback is only enabled after selecting Tempo from transaction options, configuration,
-/// or the RPC chain.
+/// or the RPC (see [`resolve_sender_network`]).
 ///
 /// Also returns the chain when it is configured or was read from the RPC, so that callers do not
 /// request it again.
@@ -386,11 +387,9 @@ pub(crate) async fn resolve_transaction_network_and_signer_with_config(
     let mut explicit_wallet = eth.wallet.clone();
     explicit_wallet.from = None;
     let (signer, access_key) = foundry_common::tempo::maybe_signer(&explicit_wallet, None).await?;
-    let (network, chain) = crate::cmd::resolve_transaction_network_and_chain(
-        config,
-        requires_tempo || access_key.is_some(),
-    )
-    .await?;
+    let (network, chain) =
+        resolve_sender_network(config, requires_tempo || access_key.is_some(), tempo, &eth.wallet)
+            .await?;
     if let (Some(from), Some(access_key)) = (eth.wallet.from, &access_key) {
         eyre::ensure!(
             access_key.account() == from,
@@ -422,6 +421,36 @@ pub(crate) async fn resolve_transaction_network_and_signer_with_config(
         );
     }
     Ok((network, Some(chain), signer, access_key))
+}
+
+/// Resolves the network and chain like [`crate::cmd::resolve_transaction_network_and_chain`], for
+/// a transaction sent from `wallet`.
+///
+/// The chain ID of a local Tempo node such as Anvil does not identify it as Tempo. A keystore
+/// linked to a configurable account sends from another address there, so the RPC is asked whether
+/// it serves Tempo. Other wallets and known public chains cost no extra request.
+pub(crate) async fn resolve_sender_network(
+    config: &Config,
+    requires_tempo: bool,
+    tempo: &TempoOpts,
+    wallet: &WalletOpts,
+) -> Result<(NetworkVariant, Option<Chain>)> {
+    let (network, chain) =
+        crate::cmd::resolve_transaction_network_and_chain(config, requires_tempo).await?;
+    let is_local_or_unknown = chain.is_some_and(|chain| {
+        matches!(chain.named(), None | Some(NamedChain::Dev | NamedChain::AnvilHardhat))
+    });
+    if network == NetworkVariant::Ethereum
+        && is_local_or_unknown
+        && !config.networks.has_network_selection()
+        && !config.eth_rpc_curl
+        // An unreadable link only fails on Tempo.
+        && !matches!(tempo.configurable.linked_account(wallet), Ok(None))
+        && active_tempo_hardfork(&get_provider(config)?).await.is_ok()
+    {
+        return Ok((NetworkVariant::Tempo, chain));
+    }
+    Ok((network, chain))
 }
 
 /// How a Cast command tells the owners of a configurable account that are not local how to sign.
