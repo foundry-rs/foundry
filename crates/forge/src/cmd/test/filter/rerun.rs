@@ -1,11 +1,10 @@
 //! Recover failed script builds and bind them to the suites in each compilation.
 
 use super::{
-    ArtifactId, ArtifactOutput, ConfigurableArtifacts, FilterArgs, Function, ProjectCompileOutput,
+    ArtifactOutput, ConfigurableArtifacts, FilterArgs, Function, ProjectCompileOutput,
     ProjectPathsAwareFilter, RerunFailure, TestFilter, input_importers, original_name, source_name,
     suite_name,
 };
-use eyre::Result;
 use foundry_common::{fs, sh_warn};
 use foundry_compilers::{ArtifactFile, artifacts::ConfigurableContractArtifact};
 use foundry_config::Config;
@@ -25,7 +24,7 @@ pub(in crate::cmd::test) struct RerunFailures {
     pub failures: Vec<RerunFailure>,
     /// A filtered build may omit both suffixes from a script's suite name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    scripts: BTreeMap<String, ScriptArtifact>,
+    pub(super) scripts: BTreeMap<String, ScriptArtifact>,
 }
 
 type ScriptFile = ArtifactFile<ConfigurableContractArtifact>;
@@ -35,12 +34,15 @@ type ScriptFile = ArtifactFile<ConfigurableContractArtifact>;
 pub(super) struct ScriptArtifact {
     version: Version,
     profile: String,
-    /// Prefer an input known to build this script when a job has several importers.
+    /// The input that built this script when the failure was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) input: Option<PathBuf>,
+    input: Option<PathBuf>,
     /// Name matched during discovery if the final build dropped a suffix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selected_as: Option<String>,
+    /// Keep distinct record keys when different builds take turns using the bare name.
+    #[serde(skip)]
+    recorded_as: Option<String>,
 }
 
 impl ScriptArtifact {
@@ -70,7 +72,7 @@ fn script_files<'a>(
     path: &Path,
     root: &Path,
     suite: &str,
-) -> impl Iterator<Item = &'a ScriptFile> + Clone + use<'a> {
+) -> impl Iterator<Item = &'a ScriptFile> + use<'a> {
     let name = original_name(suite);
     let source = source_name(path, root);
     [output.compiled_artifacts(), output.cached_artifacts()]
@@ -104,74 +106,6 @@ impl FilterArgs {
 }
 
 impl ProjectPathsAwareFilter {
-    /// Filter saved suite names before a smaller build can drop their compiler suffixes.
-    pub(in crate::cmd::test) fn select_rerun_failures(
-        &mut self,
-        mut record: RerunFailures,
-        pattern: Option<&Regex>,
-    ) {
-        let mut failures = Vec::with_capacity(record.failures.len());
-        let mut scripts = Vec::new();
-        let mut jobs = BTreeMap::new();
-        // Forge records failures in suite order, so check the path once per group.
-        for group in record.failures.chunk_by_mut(|a, b| a.contract == b.contract) {
-            let contract = &group[0].contract;
-            let Some((source, suite)) = contract.rsplit_once(':') else { continue };
-            let source = Path::new(source);
-            let saved = record.scripts.get(contract);
-            let name = saved.and_then(|job| job.selected_as.as_deref()).unwrap_or(suite);
-            if !self.matches_contract(name) {
-                continue;
-            }
-            if !self.script_only(source) {
-                failures.extend(group.iter_mut().map(std::mem::take));
-            } else if self.matches_path(source) {
-                let relative = source.is_absolute().then(|| {
-                    format!("{}:{suite}", source_name(source, &self.paths.root).display())
-                });
-                let start = scripts.len();
-                for failure in group {
-                    let test = &failure.test;
-                    if !test.contains('(')
-                        || self.matches_test(test) && pattern.is_none_or(|p| p.is_match(test))
-                    {
-                        if let Some(id) = &relative {
-                            failure.contract.clone_from(id);
-                        }
-                        scripts.push(std::mem::take(failure));
-                    }
-                }
-                if let Some(job) = saved
-                    && let Some(first) = scripts.get(start)
-                {
-                    jobs.insert(first.contract.clone(), job.clone());
-                }
-            }
-        }
-        self.set_script_failures(failures, scripts, jobs);
-        self.script_pattern = pattern.cloned();
-    }
-
-    fn set_script_failures(
-        &mut self,
-        mut failures: Vec<RerunFailure>,
-        mut scripts: Vec<RerunFailure>,
-        jobs: BTreeMap<String, ScriptArtifact>,
-    ) {
-        // Merge nonadjacent script entries without reordering ordinary failures.
-        scripts.sort_unstable();
-        scripts.dedup();
-        let first_script = failures.len();
-        failures.extend(scripts);
-        self.set_rerun_failures(failures);
-        self.first_script = first_script;
-        self.script_jobs = jobs;
-    }
-
-    pub(in crate::cmd) fn has_script_targets(&self) -> bool {
-        self.rerun_failures().is_some_and(|pairs| self.first_script < pairs.len())
-    }
-
     fn script_name(&self, file: &ScriptFile) -> Option<String> {
         self.script_names
             .get(&file.file)
@@ -210,6 +144,7 @@ impl ProjectPathsAwareFilter {
                 profile: file.profile.clone(),
                 input: Some(best_input(job)?),
                 selected_as: (selected != suite).then(|| selected.to_owned()),
+                recorded_as: None,
             })
         });
         builds.at_most_one().ok().flatten()
@@ -221,98 +156,126 @@ impl ProjectPathsAwareFilter {
         output: &ProjectCompileOutput,
         record: &mut RerunFailures,
         contract: &str,
-    ) -> bool {
-        let Some((source, suite)) = contract.rsplit_once(':') else { return false };
+    ) -> Option<String> {
+        let (source, suite) = contract.rsplit_once(':')?;
         let source = Path::new(source);
         if !self.script_only(source) {
-            return false;
+            return None;
         }
-        let saved = self.script_jobs.get(contract);
+        let saved = self.rerun_failures.as_ref().and_then(|record| record.scripts.get(contract));
+        let key = saved.and_then(|job| job.recorded_as.as_deref()).unwrap_or(contract);
         if let Some(job) = self.script_build(output, source, suite, saved) {
-            record.scripts.insert(contract.to_owned(), job);
+            record.scripts.insert(key.to_owned(), job);
         }
-        true
+        Some(key.to_owned())
     }
 
-    /// Match failures against the current artifact names at discovery and after filtering.
-    pub(super) fn bind_script_jobs(&mut self, output: &ProjectCompileOutput) -> Result<()> {
-        if !self.has_script_targets() {
-            return Ok(());
+    /// Bind script failures once the full test build has resolved its suite names.
+    /// Keep excluded and unresolved failures separate from the runnable selection.
+    pub(in crate::cmd::test) fn bind_script_jobs(
+        &mut self,
+        output: &ProjectCompileOutput,
+        pattern: Option<&Regex>,
+    ) -> (RerunFailures, Vec<String>) {
+        let mut pending = RerunFailures::default();
+        let mut problems = Vec::new();
+        if self.rerun_scripts().next().is_none() {
+            return (pending, problems);
         }
-        let mut failures = self.rerun_failures.take().unwrap();
-        let scripts = &mut failures[self.first_script..];
-        let mut bound = Vec::with_capacity(scripts.len());
-        let mut jobs = BTreeMap::new();
+
+        let mut record = self.rerun_failures.take().unwrap();
+        let mut bound = RerunFailures::default();
         let root = &self.paths.root;
-        for group in scripts.chunk_by_mut(|a, b| a.contract == b.contract) {
+        let selected =
+            |test: &str| self.matches_test(test) && pattern.is_none_or(|p| p.is_match(test));
+        // Legacy records can contain non-adjacent failures for the same suite.
+        record.failures.sort_unstable();
+        record.failures.dedup();
+        for group in record.failures.chunk_by(|a, b| a.contract == b.contract) {
             let contract = &group[0].contract;
             let Some((source, suite)) = contract.rsplit_once(':') else { continue };
-            let saved = self.script_jobs.get(contract);
+            let source = Path::new(source);
+            if !self.script_only(source) {
+                bound.failures.extend_from_slice(group);
+                continue;
+            }
+
+            let saved = record.scripts.get(contract);
+            let name = saved.and_then(|job| job.selected_as.as_deref()).unwrap_or(suite);
+            let mut keep = |test: String| {
+                if let Some(job) = saved {
+                    pending.scripts.entry(contract.clone()).or_insert_with(|| job.clone());
+                }
+                pending.failures.push(RerunFailure { contract: contract.clone(), test });
+            };
+            let include = self.matches_path(source) && self.matches_contract(name);
+            let mut tests = Vec::new();
+            for failure in group {
+                if include && (!failure.test.contains('(') || selected(&failure.test)) {
+                    tests.push(&failure.test);
+                } else {
+                    keep(failure.test.clone());
+                }
+            }
+            if tests.is_empty() {
+                continue;
+            }
+
             let path = root.join(source);
             let builds = script_files(output, &path, root, suite).filter_map(|file| {
                 let job = (&file.version, file.profile.as_str());
-                let actual = self.script_name(file)?;
                 let matches = match saved {
                     Some(saved) => saved.job() == job,
-                    None => actual == suite || matches_legacy_job(suite, job),
+                    None => matches_legacy_job(suite, job),
                 };
                 if !matches {
                     return None;
                 }
-                let selected = self.selected_name(Path::new(source), suite, job)?;
                 input_importers(output.graph(), &path, job).next()?;
-                Some((actual, selected, file))
+                Some((self.script_name(file)?, file))
             });
-            let (actual, selected, file) = match builds.at_most_one() {
+            let (actual, file) = match builds.at_most_one() {
                 Ok(Some(build)) => build,
-                Err(_) => eyre::bail!(
-                    "Ambiguous script failure {contract}. Run the original test selection again to record the compiler version and profile."
-                ),
-                Ok(None) => {
-                    eyre::bail!("Cannot rerun {contract} without a matching build")
+                other => {
+                    problems.push(if other.is_err() {
+                        format!("Ambiguous script failure {contract}. Run the original test selection again to record the compiler version and profile.")
+                    } else {
+                        format!("Cannot rerun {contract} without a matching build")
+                    });
+                    tests.into_iter().cloned().for_each(keep);
+                    continue;
                 }
             };
-            let selected_as = saved
-                .and_then(|s| s.selected_as.clone())
-                .or_else(|| (selected != actual).then(|| selected.to_owned()));
-            let id = format!("{source}:{actual}");
-            let start = bound.len();
-            for failure in group {
-                if failure.test.contains('(') {
-                    failure.contract.clone_from(&id);
-                    bound.push(std::mem::take(failure));
+            let id = format!("{}:{actual}", source_name(source, root).display());
+            for test in tests {
+                if test.contains('(') {
+                    bound.failures.push(RerunFailure { contract: id.clone(), test: test.clone() });
                 } else if let Some(functions) =
-                    file.artifact.abi.as_ref().and_then(|abi| abi.function(&failure.test))
+                    file.artifact.abi.as_ref().and_then(|abi| abi.function(test))
                 {
-                    // Bare names in older records select only the requested overloads.
-                    for signature in functions.iter().map(Function::signature) {
-                        if self.matches_test(&signature)
-                            && self.script_pattern.as_ref().is_none_or(|p| p.is_match(&signature))
-                        {
-                            bound.push(RerunFailure { contract: id.clone(), test: signature });
+                    // Expand legacy names against the chosen build's overloads only.
+                    for test in functions.iter().map(Function::signature) {
+                        if selected(&test) {
+                            bound.failures.push(RerunFailure { contract: id.clone(), test });
+                        } else {
+                            keep(test);
                         }
                     }
                 }
             }
-            if bound.len() > start {
-                let job = ScriptArtifact {
+            let recorded_as = (id != *contract).then(|| contract.clone());
+            bound.scripts.insert(
+                id,
+                ScriptArtifact {
                     version: file.version.clone(),
                     profile: file.profile.clone(),
-                    input: saved.and_then(|s| s.input.clone()),
-                    selected_as,
-                };
-                jobs.insert(id, job);
-            }
+                    input: None,
+                    selected_as: saved.and_then(|job| job.selected_as.clone()),
+                    recorded_as,
+                },
+            );
         }
-        failures.truncate(self.first_script);
-        self.set_script_failures(failures, bound, jobs);
-        Ok(())
-    }
-
-    pub(super) fn saved_job(&self, id: &ArtifactId) -> Option<&ScriptArtifact> {
-        if self.script_jobs.is_empty() {
-            return None;
-        }
-        self.script_jobs.get(&id.identifier())
+        self.set_rerun_record(bound);
+        (pending, problems)
     }
 }

@@ -47,11 +47,6 @@ impl<'a> dyn TestFilter + 'a {
     pub fn matches_test_function_kind(&self, func: &Function, kind: TestFunctionKind) -> bool {
         kind.is_any_test() && self.matches_test(&func.signature())
     }
-
-    /// Returns `true` if the function is a test function that matches the given filter.
-    pub fn matches_test_function(&self, func: &Function) -> bool {
-        self.matches_test_function_kind(func, func.test_function_kind())
-    }
 }
 
 /// A test filter that filters out nothing.

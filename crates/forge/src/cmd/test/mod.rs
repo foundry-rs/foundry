@@ -330,11 +330,18 @@ pub(super) struct TestInputs {
 }
 
 impl TestInputs {
-    /// Only source and test roots are direct inputs. Scripts enter through imports.
-    fn roots(config: &Config) -> impl Iterator<Item = PathBuf> {
+    /// The full test build keeps potential importers unless explicitly excluded.
+    fn script_rerun_roots(
+        config: &Config,
+        filter: &ProjectPathsAwareFilter,
+    ) -> impl Iterator<Item = PathBuf> {
+        let exclude = filter.args().path_pattern_inverse.as_ref();
         [&config.src, &config.test]
             .into_iter()
             .flat_map(|root| source_files_iter(root, MultiCompilerLanguage::FILE_EXTENSIONS))
+            .filter(move |path| {
+                exclude.is_none_or(|glob| !glob.is_match(source_name(path, &config.root)))
+            })
     }
 
     pub(super) fn collect(
@@ -1605,15 +1612,7 @@ impl TestArgs {
         test_filter: &ProjectPathsAwareFilter,
     ) -> Result<(BTreeSet<PathBuf>, ProjectCompileOutput)> {
         let mut project = config.create_project(config.cache, true)?;
-        let mut sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
-        // Importers can be outside --match-path. Only explicit exclusions apply to them.
-        let exclude = test_filter.args().path_pattern_inverse.as_ref().filter(|_| self.list);
-        let include = |path: &PathBuf| {
-            exclude.is_none_or(|glob| !glob.is_match(source_name(path, &config.root)))
-        };
-        if exclude.is_some() {
-            sources.retain(include);
-        }
+        let sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
         // incremental ABI compilation after edits.
         let output = compile_abi_project_cached(
@@ -1622,7 +1621,11 @@ impl TestArgs {
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
-                .source_order_fallback(TestInputs::roots(config).filter(include))
+                .source_order_fallback(
+                    source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
+                        source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
+                    ),
+                )
                 .quiet(true),
         )?;
         if output.has_compiler_errors() {
@@ -1654,6 +1657,12 @@ impl TestArgs {
         // We can still optimize slightly by excluding scripts.
         if test_filter.is_empty() {
             return Ok((src_files().chain(test_files()).collect(), InputVersions::new(), None));
+        }
+        // Pruning inputs can drop a script suite's compiler suffix or move its importer to
+        // another compiler, so rerun script failures with the full test build.
+        if test_filter.reruns_scripts() {
+            let files = TestInputs::script_rerun_roots(config, test_filter).collect();
+            return Ok((files, InputVersions::new(), None));
         }
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
@@ -1830,18 +1839,16 @@ impl TestArgs {
                 .dynamic_test_linking(config.dynamic_test_linking)
                 .quiet(shell::is_json() || self.junit)
         };
-        let (output, selected_sources, inline_config) = if self.list && filter.has_script_targets()
-        {
-            (self.compile_test_abis(&config, &filter)?.1, BTreeSet::new(), None)
-        } else if self.list {
+        let (output, selected_sources, inline_config) = if self.list {
             let compiler = compiler().external_artifacts(false);
-            // Once all script targets are excluded, do not add standalone scripts back.
-            let compiler = if rerun {
-                compiler.files(TestInputs::roots(&config).filter(|path| filter.matches_path(path)))
-            } else if filter.args().path_pattern.is_some()
-                && config.extra_output.is_empty()
-                && config.extra_output_files.is_empty()
-                && !config.build_info
+            // A rerun must honor path exclusions even when no built-in file matches.
+            let compiler = if filter.reruns_scripts() {
+                compiler.files(TestInputs::script_rerun_roots(&config, &filter))
+            } else if rerun
+                || (filter.args().path_pattern.is_some()
+                    && config.extra_output.is_empty()
+                    && config.extra_output_files.is_empty()
+                    && !config.build_info)
             {
                 compiler.files(
                     project.paths.input_files_iter().filter(|path| filter.matches_path(path)),
@@ -2074,7 +2081,29 @@ impl TestArgs {
             &execution.inline_config,
             execution.replay_symbolic_artifact.as_ref(),
         );
+        let (pending, problems) =
+            resolved.bind_script_jobs(output, self.filter.test_pattern.as_ref());
         let filter = &resolved;
+        if !problems.is_empty() {
+            let runnable = matching_test_contracts(output, &config, &matcher, filter).any(
+                |(id, artifact, abi)| {
+                    matcher
+                        .matching_test_functions(filter, &id, abi, self.fuzz_only)
+                        .next()
+                        .is_some()
+                        && is_runnable_test_contract(output, &config, &id, artifact, abi)
+                },
+            );
+            if !runnable {
+                bail!("{}", problems.join("\n"));
+            }
+            for problem in problems {
+                sh_warn!(
+                    "{}. Keeping the failure for the next rerun.",
+                    problem.trim_end_matches('.')
+                )?;
+            }
+        }
         if self.list {
             return list_from_output(output, &config, &matcher, filter, self.fuzz_only);
         }
@@ -2188,7 +2217,7 @@ impl TestArgs {
                 }
 
                 // Record failures once after merging all network passes, including successful runs.
-                persist_run_failures(&config_for_mutation, &outcome, output, &filter);
+                persist_run_failures(&config_for_mutation, &outcome, output, &filter, pending);
 
                 if let Some(replay) = &execution.replay_symbolic_artifact {
                     let target = &replay.artifact.test;
@@ -3068,7 +3097,7 @@ impl TestArgs {
         }
         let mut filter = filter.merge_with_config(config);
         if let Some(failures) = rerun_failures {
-            filter.select_rerun_failures(failures, self.filter.test_pattern.as_ref());
+            filter.set_rerun_record(failures);
         }
         Ok(filter)
     }
@@ -3606,38 +3635,35 @@ fn persist_run_failures(
     outcome: &TestOutcome,
     output: &ProjectCompileOutput,
     filter: &ProjectPathsAwareFilter,
+    mut record: RerunFailures,
 ) {
-    if outcome.failures().next().is_none() {
+    for (contract, suite) in &outcome.results {
+        let mut tests = suite
+            .failures()
+            .flat_map(|(name, result)| rerun_filter_matches(name, result))
+            .chain(suite.blocked_tests.iter().map(String::as_str))
+            .peekable();
+        if tests.peek().is_none() {
+            continue;
+        }
+        let script = filter.record_script(output, &mut record, contract);
+        let contract = script.as_ref().unwrap_or(contract);
+        record.failures.extend(tests.map(|test| {
+            let kind = TestFunctionKind::classify(test, false, true);
+            // Scripts need signatures even for bare invariant predicates.
+            let test = if script.is_some() && kind.is_invariant_test() && !test.contains('(') {
+                format!("{test}()")
+            } else if script.is_some() || kind.is_symbolic_test() {
+                test.to_owned()
+            } else {
+                test.split('(').next().unwrap_or(test).to_owned()
+            };
+            RerunFailure { contract: contract.clone(), test }
+        }));
+    }
+    if record.failures.is_empty() {
         let _ = fs::remove_file(&config.test_failures_file);
     } else {
-        let mut record = RerunFailures::default();
-        record.failures = outcome
-            .results
-            .iter()
-            .flat_map(|(contract, suite)| {
-                let mut failed_tests = suite
-                    .failures()
-                    .flat_map(|(name, result)| rerun_filter_matches(name, result))
-                    .peekable();
-                let script = (failed_tests.peek().is_some() || !suite.blocked_tests.is_empty())
-                    && filter.record_script(output, &mut record, contract);
-                failed_tests.chain(suite.blocked_tests.iter().map(String::as_str)).map(
-                    move |test| {
-                        let kind = TestFunctionKind::classify(test, false, true);
-                        // Scripts need signatures even for bare invariant predicates.
-                        let test = if script && kind.is_invariant_test() && !test.contains('(') {
-                            format!("{test}()")
-                        } else if script || kind.is_symbolic_test() {
-                            test.to_owned()
-                        } else {
-                            test.split('(').next().unwrap_or(test).to_owned()
-                        };
-                        RerunFailure { contract: contract.clone(), test }
-                    },
-                )
-            })
-            .collect();
-
         let _ = fs::write_json_file(&config.test_failures_file, &record);
     }
 }

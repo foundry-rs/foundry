@@ -18,7 +18,7 @@ use itertools::Itertools;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -31,7 +31,7 @@ pub(super) use rerun::RerunFailures;
 pub(super) type InputVersions = HashMap<PathBuf, Version>;
 
 /// A failed test persisted for `forge test --rerun`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RerunFailure {
     /// The test suite identifier (`path:contract_name`).
     pub contract: String,
@@ -158,9 +158,6 @@ impl FilterArgs {
             paths: config.project_paths(),
             rerun_failures: None,
             rerun_by_contract: HashMap::new(),
-            first_script: 0,
-            script_pattern: None,
-            script_jobs: BTreeMap::new(),
             selected_scripts: None,
             script_names: HashMap::new(),
             has_selection_override: config.has_test_selection_override(),
@@ -243,14 +240,9 @@ impl fmt::Display for FilterArgs {
 pub struct ProjectPathsAwareFilter {
     args_filter: FilterArgs,
     paths: ProjectPathsConfig,
-    rerun_failures: Option<Vec<RerunFailure>>,
+    rerun_failures: Option<RerunFailures>,
     /// Group by bare contract name so absolute paths and shortened script IDs still match.
     rerun_by_contract: HashMap<String, Vec<usize>>,
-    /// Sorted script pairs follow ordinary failures, which override --match-test.
-    first_script: usize,
-    script_pattern: Option<regex::Regex>,
-    /// Saved compiler jobs keyed by the suite name in the current compilation.
-    script_jobs: BTreeMap<String, rerun::ScriptArtifact>,
     /// Scripts selected by contract name during discovery, before suffixes can change.
     selected_scripts: Option<Vec<SelectedScript>>,
     /// Artifact paths whose cached names lack compiler suffixes.
@@ -283,36 +275,46 @@ impl ProjectPathsAwareFilter {
 
     /// Sets exact contract/test pairs persisted by `forge test --rerun`.
     pub fn set_rerun_failures(&mut self, failures: Vec<RerunFailure>) {
-        self.rerun_by_contract.clear();
-        let mut start = 0;
-        for suite in failures.chunk_by(|a, b| a.contract == b.contract) {
-            let name = original_name(get_contract_name(&suite[0].contract));
-            let end = start + suite.len();
-            self.rerun_by_contract.entry(name.to_owned()).or_default().extend(start..end);
-            start = end;
-        }
-        self.first_script = failures.len();
-        self.script_pattern = None;
-        self.script_jobs.clear();
-        self.rerun_failures = Some(failures);
+        self.set_rerun_record(RerunFailures { failures, ..Default::default() });
+    }
+
+    pub(super) fn set_rerun_record(&mut self, record: RerunFailures) {
+        let failures = &record.failures;
+        self.rerun_by_contract = (0..failures.len()).into_group_map_by(|&i| {
+            original_name(get_contract_name(&failures[i].contract)).to_owned()
+        });
+        self.rerun_failures = Some(record);
     }
 
     /// Returns exact contract/test pairs persisted by `forge test --rerun`.
     pub fn rerun_failures(&self) -> Option<&[RerunFailure]> {
-        self.rerun_failures.as_deref()
+        self.rerun_failures.as_ref().map(|record| record.failures.as_slice())
     }
 
     pub(in crate::cmd) const fn is_rerun(&self) -> bool {
         self.rerun_failures.is_some()
     }
 
+    /// Imported scripts in the failure record, including ones excluded by path filters.
+    pub(super) fn rerun_scripts(&self) -> impl Iterator<Item = &Path> {
+        self.rerun_failures().into_iter().flatten().filter_map(|failure| {
+            let (path, _) = failure.contract.rsplit_once(':')?;
+            let path = Path::new(path);
+            self.script_only(path).then_some(path)
+        })
+    }
+
+    /// The importer of a selected script can be outside --match-path.
+    pub(super) fn reruns_scripts(&self) -> bool {
+        self.rerun_scripts().any(|path| self.matches_path(path))
+    }
+
     /// Script inputs outside both discovery roots are only built directly by coverage.
     fn script_only(&self, path: &Path) -> bool {
-        // Reject source and test inputs before a script path miss can query the filesystem.
-        !self.paths.root.join(path).starts_with(&self.paths.sources)
+        self.paths.is_script(path)
             && is_builtin_compiler_source(path)
             && !self.paths.is_test(path)
-            && self.paths.is_script(path)
+            && !self.paths.root.join(path).starts_with(&self.paths.sources)
     }
 
     /// Rerun paths can be absolute, and even excluded scripts can match a contract
@@ -348,7 +350,7 @@ impl ProjectPathsAwareFilter {
     }
 
     /// Separate builds can cache different jobs as `Deploy.json` in different directories.
-    /// Restore compiler suffixes before binding reruns and grouping results by suite name.
+    /// Restore the compiler suffixes before the runner groups results by suite name.
     pub(super) fn resolve_script_names(
         &mut self,
         output: &ProjectCompileOutput,
@@ -422,7 +424,7 @@ impl ProjectPathsAwareFilter {
                 }
             }
         }
-        self.bind_script_jobs(output)
+        Ok(())
     }
 
     pub(super) fn resolve_id(&self, mut id: ArtifactId) -> ArtifactId {
@@ -456,20 +458,17 @@ impl ProjectPathsAwareFilter {
             (!a.name.contains('.'), &a.source).cmp(&(!b.name.contains('.'), &b.source))
         });
         // A version suffix can come from a different profile. Only constrain versions
-        // for reruns or when a contract filter excluded another build within this profile.
+        // when the contract filter excluded another build within this profile.
         let excluded = excluded.iter().map(script_key).collect::<HashSet<_>>();
-        let by_contract = !self.is_rerun() && self.args().has_contract_filter();
-        self.selected_scripts = by_contract.then(|| Vec::with_capacity(targets.len()));
+        self.selected_scripts =
+            self.args().has_contract_filter().then(|| Vec::with_capacity(targets.len()));
         let mut versions = InputVersions::new();
         for id in targets {
-            let exact_version = self.is_rerun() || excluded.contains(&script_key(&id));
+            let exact_version = excluded.contains(&script_key(&id));
             let path = self.paths.root.join(&id.source);
             let job = (&id.version, id.profile.as_str());
-            let preferred = self.saved_job(&id).and_then(|job| job.input.as_deref());
-            let root = input_importers(graph, &path, job).min_by_key(|(path, depth)| {
-                let hinted = preferred.is_some_and(|p| p == source_name(path, &self.paths.root));
-                (!files.contains(*path), !hinted, *depth, *path)
-            });
+            let root = input_importers(graph, &path, job)
+                .min_by_key(|(path, depth)| (!files.contains(*path), *depth, *path));
             // An existing root can switch compilers after filtering. Pin it only if the
             // selected script would reject a different version.
             if let Some((root, _)) = root
@@ -494,13 +493,12 @@ impl ProjectPathsAwareFilter {
             return false;
         };
         if failure_name != contract_name {
-            return false;
-        }
-
-        // Current records and runner IDs are usually both project-relative.
-        let (failed, current) = (Path::new(failure_path), Path::new(contract_path));
-        if failed.is_relative() && current.is_relative() {
-            return failed == current;
+            // A filtered script build can drop a suffix. Keep two explicit suffixes distinct.
+            let shortened = failure_name == original_name(contract_name)
+                || contract_name == original_name(failure_name);
+            if !shortened || !self.paths.is_script(Path::new(contract_path)) {
+                return false;
+            }
         }
 
         let normalize = |path: &str| {
@@ -564,8 +562,11 @@ impl TestFilter for ProjectPathsAwareFilter {
 
     fn matches_artifact(&self, id: &ArtifactId) -> bool {
         let job = (&id.version, id.profile.as_str());
-        if self.has_script_targets() && self.script_only(&id.source) {
-            return self.saved_job(id).is_some_and(|saved| saved.job() == job);
+        if let Some(record) = &self.rerun_failures
+            && !record.scripts.is_empty()
+            && self.script_only(&id.source)
+        {
+            return record.scripts.get(&id.identifier()).is_some_and(|saved| saved.job() == job);
         }
         if self.selected_scripts.is_some() && self.script_only(&id.source) {
             return self.selected_name(&id.source, &id.name, job).is_some();
@@ -591,15 +592,11 @@ impl TestFilter for ProjectPathsAwareFilter {
         func: &Function,
         kind: TestFunctionKind,
     ) -> bool {
-        let is_test = kind.is_any_test();
-        if !is_test || self.is_empty() {
-            return is_test;
-        }
         let signature = func.signature();
-        if !self.matches_test(&signature) {
+        if !kind.is_any_test() || !self.args_filter.matches_test(&signature) {
             return false;
         }
-        let Some(failures) = &self.rerun_failures else { return true };
+        let Some(failures) = self.rerun_failures() else { return true };
         let name = original_name(get_contract_name(contract_id));
         let Some(indices) = self.rerun_by_contract.get(name) else { return false };
         indices.iter().any(|&i| {

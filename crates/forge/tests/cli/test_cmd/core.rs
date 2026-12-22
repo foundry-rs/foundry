@@ -761,8 +761,15 @@ fn filtered_tests_qualified_script_omits_unselected_importer(prj: _) {
     prj.forge_command()
         .args(LIST_RERUN)
         .assert_json_stdout(r#"{"script/Deploy.s.sol":{"Deploy.prod":["testDeploy"]}}"#);
-    check_deploy(&prj, &["--rerun", "--mc", r"^Deploy\.prod$"]);
-    check_deploy(&prj, &["--rerun", "--nmc", r"^Deploy$|\.default$"]);
+    // Reruns compile both inputs, so make the default importer buildable.
+    prj.add_test("Huge.t.sol", IMPORT_DEPLOY);
+    let prod = r#"{"script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
+    for filter in [["--mc", r"^Deploy\.prod$"], ["--nmc", r"^Deploy$|\.default$"]] {
+        prj.forge_command()
+            .args(["test", "--rerun", "--json"])
+            .args(filter)
+            .assert_json_stdout_with_status(false, prod);
+    }
     // A legacy record can only identify this job by its profile suffix.
     prj.clear();
     let legacy = |suite| legacy_script(&prj, suite, "testDeploy");
@@ -773,8 +780,9 @@ fn filtered_tests_qualified_script_omits_unselected_importer(prj: _) {
     let ambiguous = "Ambiguous script failure script/Deploy.s.sol:Deploy. Run the original test selection again to record the compiler version and profile.";
     rerun_error(&prj, ambiguous);
     legacy("Deploy.prod");
-    check_deploy(&prj, &["--rerun"]);
-    assert_script_job(&prj, SOLC_VERSION, "prod");
+    prj.forge_command()
+        .args(["test", "--rerun", "--json"])
+        .assert_json_stdout_with_status(false, prod);
 }
 
 #[forgetest]
@@ -986,6 +994,37 @@ Ran 1 test for script/Deploy.s.sol:Deploy[..]
 }
 
 #[forgetest]
+fn rerun_keeps_both_profiles_when_each_loses_its_suffix(prj: _, cmd: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    prj.add_test("Default.t.sol", IMPORT_DEPLOY);
+    let both = r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
+    cmd.args(["test", "--json"]).assert_json_stdout_with_status(false, both);
+    // Both jobs display as Deploy when built alone, but must keep distinct failure records.
+    for importer in ["test/Prod.t.sol", "test/Default.t.sol"] {
+        check_deploy(&prj, &["--rerun", "--no-cache", "--nmp", importer]);
+    }
+    cmd.arg("--rerun").assert_json_stdout_with_status(false, both);
+}
+
+#[forgetest]
+fn rerun_keeps_script_profile_suffix(prj: _, cmd: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    prj.add_test("Default.t.sol", IMPORT_DEPLOY);
+    prj.create_file(
+        "cache/test-failures",
+        r#"{"version":1,"failures":[{"contract":"script/Deploy.s.sol:Deploy.prod","test":"testDeploy"}]}"#,
+    );
+
+    // A build of only the prod importer would record `Deploy`, which also selects the default job.
+    for _ in 0..2 {
+        cmd.forge_fuse().args(["test", "--rerun", "--json"]).assert_json_stdout_with_status(
+            false,
+            r#"{"script/Deploy.s.sol:Deploy.prod":"{...}"}"#,
+        );
+    }
+}
+
+#[forgetest]
 fn filtered_tests_keep_inline_config_across_script_names(prj: _, cmd: _) {
     add_prod_deploy(
         &prj,
@@ -1060,6 +1099,60 @@ fn rerun_filters_before_checking_script_jobs(prj: _, cmd: _) {
 }
 
 #[forgetest]
+fn rerun_preserves_unresolved_scripts_and_runs_other_failures(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
+    prj.add_test("Selected.t.sol", FAILING_TEST);
+    cmd.arg("test").assert_failure();
+    let path = prj.root().join(FAILURES);
+    let original = read_string(&path);
+    let saved: Value = serde_json::from_str(&original).unwrap();
+    let missing = "Cannot rerun script/Deploy.s.sol:Deploy without a matching build";
+    let warning = format!("Warning: {missing}. Keeping the failure for the next rerun.\n");
+    let other = r#"{"test/Selected.t.sol:Selected":"{...}"}"#;
+
+    for (importer, version) in
+        [("contract Importer {}", SOLC_VERSION), (IMPORT_DEPLOY, OTHER_SOLC_VERSION)]
+    {
+        prj.create_file(FAILURES, &original);
+        prj.add_test("Importer.t.sol", &format!("pragma solidity ^0.8.0; {importer}"));
+        prj.update_config(|config| config.solc = Some(version.into()));
+        // A still-failing test and a subsequently passing one must both leave the script intact.
+        for (test, success) in
+            [(FAILING_TEST, false), ("contract Selected { function testOther() public {} }", true)]
+        {
+            prj.add_test("Selected.t.sol", &format!("pragma solidity ^0.8.0; {test}"));
+            cmd.forge_fuse()
+                .args(["test", "--rerun", "--json"])
+                .assert_json_stdout_with_status(success, other)
+                .stderr_eq(warning.clone());
+            let record: Value = foundry_common::fs::read_json_file(&path).unwrap();
+            assert_eq!(record["scripts"], saved["scripts"]);
+            assert_eq!(record["failures"].as_array().unwrap().len(), if success { 1 } else { 2 });
+            assert_eq!(
+                record["failures"][0],
+                json!({"contract":"script/Deploy.s.sol:Deploy","test":"testDeploy()"})
+            );
+        }
+        // With only the unresolved job left, fail without rewriting the file.
+        rerun_error(&prj, missing);
+    }
+}
+
+#[forgetest]
+fn rerun_keeps_script_failures_excluded_by_test_pattern(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
+    prj.add_test("Selected.t.sol", FAILING_TEST);
+    cmd.arg("test").assert_failure();
+    prj.add_test("Selected.t.sol", "contract Selected { function testOther() public {} }");
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--mt", "testOther", "--json"])
+        .assert_json_stdout(r#"{"test/Selected.t.sol:Selected":"{...}"}"#);
+    check_deploy(&prj, &["--rerun"]);
+}
+
+#[forgetest]
 fn rerun_selects_signatures_within_each_script_suite(prj: _, cmd: _) {
     let script = r#"contract Deploy {
         function testDrop() public {}
@@ -1096,14 +1189,15 @@ fn check_deploy_list(prj: &TestProject, test: &str, args: &[&str]) {
 }
 
 #[forgetest]
-fn rerun_list_respects_explicit_exclusions_without_losing_importers(prj: _) {
+fn rerun_respects_explicit_exclusions_without_losing_importers(prj: _) {
     prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
-    prj.add_test("Fixture.sol", IMPORT_DEPLOY);
+    prj.add_test("Fixture.t.sol", IMPORT_DEPLOY);
     prj.add_source("Broken.sol", "contract Broken {");
     prj.add_test("Broken.sol", "contract Broken {");
     // The importer is outside --mp. Only nested test directories match */test/*.
     let exclude = "{src/Broken.sol,test/Broken.sol,*/test/*}";
     check_deploy_list(&prj, "testDeploy()", &["--mp", "script/*", "--nmp", exclude]);
+    check_deploy(&prj, &["--rerun", "--mp", "script/*", "--nmp", exclude]);
 }
 
 #[forgetest]

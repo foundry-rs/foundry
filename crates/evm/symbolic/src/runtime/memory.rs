@@ -621,6 +621,116 @@ impl SymMemory {
         self.expand_to(cx, size);
     }
 
+    /// Zero-fills `[dest, dest + size)` in place over a guarded memory range.
+    ///
+    /// Callers must first guard `(dest, size)` so that whenever `size != 0`, `dest + size` fits
+    /// within host memory (`<= usize::MAX & !31`). Unwritten bytes in `SymMemory` already read as
+    /// zero, so only existing writes that can overlap `[dest, dest + size)` need their overlapping
+    /// bytes masked to zero.
+    pub(crate) fn zero_range(
+        &mut self,
+        cx: &mut SymCx,
+        dest: SymExpr,
+        size: SymExpr,
+        minimum_dest: usize,
+        maximum_dest: Option<usize>,
+        maximum_size: Option<usize>,
+    ) {
+        self.expand_range(cx, dest.clone(), size.clone());
+        if size.as_const().is_some_and(|size| size.is_zero()) || maximum_size == Some(0) {
+            return;
+        }
+
+        let host_max = usize::MAX & !31usize;
+        let maximum_end =
+            maximum_dest.zip(maximum_size).and_then(|(dest, size)| dest.checked_add(size));
+        let dest_has_gasleft = dest.contains_gasleft();
+
+        for write in &mut self.symbolic_writes {
+            let write_len = write.bytes.len();
+            if write_len == 0 {
+                continue;
+            }
+            if let Some(write_offset) = write.concrete_offset()
+                && write_offset.checked_add(write_len).is_some_and(|end| end <= minimum_dest)
+            {
+                continue;
+            }
+            if maximum_end.is_some_and(|end| write.minimum_offset >= end) {
+                continue;
+            }
+
+            // When `write.offset` and `dest` differ by a constant within host memory, every
+            // guarded `size > 0` model orders `write.offset + idx` and `dest` without wrapping.
+            if !dest_has_gasleft && !write.offset.contains_gasleft() {
+                if let Some(before) = dest.constant_difference(&write.offset)
+                    && let Ok(before) = usize::try_from(before)
+                    && before <= host_max
+                    && before >= write_len
+                {
+                    continue;
+                }
+                if let Some(after) = write.offset.constant_difference(&dest)
+                    && let Ok(after) = usize::try_from(after)
+                    && after <= host_max
+                {
+                    if maximum_size.is_some_and(|max_size| after >= max_size) {
+                        continue;
+                    }
+                    let zero = SymExpr::zero(cx);
+                    let mut changed = false;
+                    let bytes = (0..write_len)
+                        .map(|idx| {
+                            let existing = write.bytes.byte(cx, idx);
+                            if existing.as_const().is_some_and(|value| value.is_zero()) {
+                                return existing;
+                            }
+                            let Some(rel) = after.checked_add(idx) else {
+                                return existing;
+                            };
+                            if maximum_size.is_some_and(|max_size| rel >= max_size) {
+                                return existing;
+                            }
+                            let rel = SymExpr::constant(cx, U256::from(rel));
+                            let in_range = SymBoolExpr::cmp(cx, SymCmpOp::Ult, rel, size.clone());
+                            let updated =
+                                SymExpr::ite(cx, in_range, zero.clone(), existing.clone());
+                            changed |= updated != existing;
+                            updated
+                        })
+                        .collect::<Vec<_>>();
+                    if changed {
+                        write.bytes = SymBytes::exprs(cx, bytes);
+                    }
+                    continue;
+                }
+            }
+
+            let zero = SymExpr::zero(cx);
+            let mut changed = false;
+            let bytes = (0..write_len)
+                .map(|idx| {
+                    let existing = write.bytes.byte(cx, idx);
+                    if existing.as_const().is_some_and(|value| value.is_zero()) {
+                        return existing;
+                    }
+                    let addr = SymExpr::add_const(cx, write.offset.clone(), U256::from(idx));
+                    let at_or_after_dest =
+                        SymBoolExpr::cmp(cx, SymCmpOp::Uge, addr.clone(), dest.clone());
+                    let rel = SymExpr::binop(cx, SymBinOp::Sub, addr, dest.clone());
+                    let before_end = SymBoolExpr::cmp(cx, SymCmpOp::Ult, rel, size.clone());
+                    let in_range = SymBoolExpr::and(cx, vec![at_or_after_dest, before_end]);
+                    let updated = SymExpr::ite(cx, in_range, zero.clone(), existing.clone());
+                    changed |= updated != existing;
+                    updated
+                })
+                .collect::<Vec<_>>();
+            if changed {
+                write.bytes = SymBytes::exprs(cx, bytes);
+            }
+        }
+    }
+
     pub(crate) fn copy_bytes_size_offset(
         &mut self,
         cx: &mut SymCx,

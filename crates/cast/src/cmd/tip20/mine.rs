@@ -1,14 +1,17 @@
 use crate::{
     cmd::send::cast_send_raw,
     tempo,
-    tx::{CastTxSender, SendTxOpts, TxParams, apply_poll_interval, fill_transaction_gas_fees},
+    tx::{CastTxSender, SendTxOpts, TxParams, apply_poll_interval},
 };
 use alloy_network::EthereumWallet;
 use alloy_primitives::{Address, B256, keccak256};
 use alloy_signer::Signer;
 use eyre::Result;
 use foundry_cli::utils::get_chain;
-use foundry_common::{FoundryTransactionBuilder, provider::ProviderBuilder};
+use foundry_common::{
+    FoundryTransactionBuilder,
+    provider::{ProviderBuilder, fee::fill_transaction_gas_fees},
+};
 use foundry_evm::hardforks::latest_active_tempo_hardfork;
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use std::time::{Duration, Instant};
@@ -189,6 +192,7 @@ pub(crate) async fn register_virtual_master(
             chain.is_legacy(),
             false,
             config.eip1559_fee_estimate,
+            false,
         )
         .await?;
         tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(sender)).await?;
