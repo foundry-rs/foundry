@@ -356,7 +356,12 @@ impl SymbolicExecutor {
             let word_b_addr = word_b.clone().address_operand(&mut self.cx);
             let mut matched = None;
             for (idx, (addr_a, word_a)) in unmatched_a.iter().enumerate() {
-                if state_b.world.representative_holds_state(*addr_a) {
+                if state_b.world.representative_holds_state(*addr_a)
+                    || state_b.unknown_calls.iter().any(|call| {
+                        call.caller == *addr_a
+                            || call.caller_world.representative_holds_state(*addr_a)
+                    })
+                {
                     continue;
                 }
                 let word_a_addr = word_a.clone().address_operand(&mut self.cx);
@@ -373,6 +378,8 @@ impl SymbolicExecutor {
                 let (addr_a, _) = unmatched_a.remove(idx);
                 if state_a.world.balance_addresses().contains(&addr_a)
                     || state_b.world.balance_addresses().contains(&addr_b)
+                    || state_a.unknown_calls.iter().any(|call| call.caller == addr_a)
+                    || state_b.unknown_calls.iter().any(|call| call.caller == addr_b)
                 {
                     let bal_a = SymExpr::var(&mut self.cx, &format!("balance_{addr_a:?}"));
                     let bal_b = SymExpr::var(&mut self.cx, &format!("balance_{addr_b:?}"));
@@ -390,6 +397,9 @@ impl SymbolicExecutor {
                 for call in &mut state_b.unknown_calls {
                     if call.caller == addr_b {
                         call.caller = addr_a;
+                    }
+                    if call.caller_world.representative_holds_state(addr_b) {
+                        call.caller_world.settle_symbolic_address(&word_b, addr_b, Some(addr_a));
                     }
                 }
             }

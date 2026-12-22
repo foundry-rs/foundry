@@ -2012,9 +2012,25 @@ contract Child {
             value += 1;
         }
     }
+
+    function set(uint256 v) external {
+        value = v;
+    }
+
+    function touch(uint256) external {}
+
+    function ping() external view returns (uint256 v) {
+        assembly {
+            mstore(0, 0)
+            let ok := staticcall(gas(), 0x1234, 0, 0, 0, 32)
+            v := xor(ok, mload(0))
+        }
+    }
 }
 
 contract FactorySumSalt {
+    uint256 public observed;
+
     function deploy(uint256 x, uint256 y, uint256 v) external {
         uint256 s;
         unchecked {
@@ -2023,12 +2039,54 @@ contract FactorySumSalt {
         require(y == 0);
         new Child{salt: bytes32(s)}(v);
     }
+
+    function deployTouchPingReset(uint256 x, uint256 y) external {
+        uint256 s;
+        unchecked {
+            s = x + y;
+        }
+        require(y == 0);
+        Child child = new Child{salt: bytes32(s)}(0);
+        child.touch(1);
+        observed = child.ping();
+        child.set(0);
+    }
+
+    function deploySetPingReset(uint256 x, uint256 y) external {
+        uint256 s;
+        unchecked {
+            s = x + y;
+        }
+        require(y == 0);
+        Child child = new Child{salt: bytes32(s)}(0);
+        child.set(1);
+        observed = child.ping();
+        child.set(0);
+    }
 }
 
 contract FactoryDirectSalt {
+    uint256 public observed;
+
     function deploy(uint256 x, uint256 y, uint256 v) external {
         require(y == 0);
         new Child{salt: bytes32(x)}(v);
+    }
+
+    function deployTouchPingReset(uint256 x, uint256 y) external {
+        require(y == 0);
+        Child child = new Child{salt: bytes32(x)}(0);
+        child.set(1);
+        observed = child.ping();
+        child.set(0);
+    }
+
+    function deploySetPingReset(uint256 x, uint256 y) external {
+        require(y == 0);
+        Child child = new Child{salt: bytes32(x)}(0);
+        child.set(1);
+        observed = child.ping();
+        child.set(0);
     }
 }
 
@@ -2095,6 +2153,51 @@ Not equivalent: the contracts differ on calldata [..]
   code-a: returned [..]
   code-b: returned [..]
   storage slot 0x0 of [..]: code-a [..], code-b [..]
+Explored [..]
+
+"#]]);
+
+        // Negative control for `caller_world` settlement: side B writes `child.value = 1` before
+        // `child.ping()` (which staticcalls an unknown account that could observe `child`) and
+        // resets it to `0` afterwards, while side A leaves `child.value = 0` across `ping`.
+        // Settling `caller_world` keeps the two call snapshots distinct so this must not report
+        // equivalent.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &direct_salt,
+                "--sig",
+                "deployTouchPingReset(uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_failure()
+            .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code[..]
+
+"#]]);
+
+        // Matching positive control: when both sides write `child.value = 1` before `ping` and
+        // reset to `0` afterwards, settling `caller_world` and equating pre-state balances proves
+        // equivalence.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &direct_salt,
+                "--sig",
+                "deploySetPingReset(uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_success()
+            .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
 Explored [..]
 
 "#]]);
