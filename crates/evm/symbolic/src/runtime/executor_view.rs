@@ -1,4 +1,5 @@
 use super::*;
+use alloy_primitives::map::B256HashMap;
 use evm2::evm::AccountInfo;
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
@@ -277,5 +278,10 @@ impl<'a> ExecutorView<'a> {
     /// Returns the CREATE2 deployments setup made, as address, deployer, salt, and initcode.
     pub(crate) fn setup_create2_deployments(&self) -> &[(Address, Address, B256, Bytes)] {
         self.cheatcodes.map_or(&[], |cheats| &cheats.create2_deployments.deployments)
+    }
+
+    /// Returns the inputs of the 32- and 64-byte Keccak hashes setup computed, by hash.
+    pub(crate) fn setup_keccak_preimages(&self) -> Option<&B256HashMap<Bytes>> {
+        self.cheatcodes.map(|cheats| &*cheats.setup_keccak_preimages)
     }
 }

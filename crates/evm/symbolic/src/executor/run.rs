@@ -49,13 +49,21 @@ impl SymbolicExecutor {
         self.solver.set_deadline(self.deadline);
     }
 
-    /// Records the preimages of the CREATE2 deployments setup made, so a later CREATE2 address
-    /// compares with theirs.
-    fn record_setup_create2_preimages(&mut self, executor: &ExecutorView<'_>) {
+    /// Records the preimages of the CREATE2 deployments and Keccak hashes setup made, so a later
+    /// CREATE2 address compares with theirs and a storage slot setup hashed, such as a mapping
+    /// entry, compares with a symbolic one.
+    fn record_setup_preimages(&mut self, executor: &ExecutorView<'_>) {
         for (_, deployer, salt, initcode) in executor.setup_create2_deployments() {
             let salt = SymExpr::constant(&mut self.cx, (*salt).into());
             let deployer = SymExpr::constant(&mut self.cx, address_word(*deployer));
             concrete_initcode_create2_address_word(&mut self.cx, &deployer, salt, initcode);
+        }
+        for input in
+            executor.setup_keccak_preimages().into_iter().flat_map(|hashes| hashes.values())
+        {
+            let input = input.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)));
+            let input = input.collect::<Vec<_>>();
+            keccak_word(&mut self.cx, input);
         }
     }
 
@@ -268,7 +276,7 @@ impl SymbolicExecutor {
         self.reset_run_state(branch_candidates.is_some());
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
-        self.record_setup_create2_preimages(&input.executor);
+        self.record_setup_preimages(&input.executor);
         if let Err(err) = self.solver.check_available() {
             return SymbolicRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -363,7 +371,7 @@ impl SymbolicExecutor {
         self.reset_run_state(true);
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
-        self.record_setup_create2_preimages(&input.executor);
+        self.record_setup_preimages(&input.executor);
         if let Err(err) = self.solver.check_available() {
             return SymbolicInvariantRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -372,7 +380,28 @@ impl SymbolicExecutor {
             };
         }
 
-        match self.run_invariant_inner(input) {
+        // Like a stateless proof, drain the deferred branches when nested hard arithmetic was the
+        // only remaining limitation of a deterministic sequence search.
+        let mut result = self.run_invariant_inner(&input);
+        for mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
+            let retry_nested_deferred = self.stateless_retry_safe
+                && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
+                && matches!(
+                    &result,
+                    Ok(SymbolicInvariantRunResult::Incomplete {
+                        kind: SymbolicStopReason::Timeout,
+                        ..
+                    })
+                );
+            if !retry_nested_deferred {
+                break;
+            }
+            self.deferred_incomplete = None;
+            self.nested_deferred_mode = mode;
+            result = self.run_invariant_inner(&input);
+        }
+
+        match result {
             Ok(result) => result,
             Err(err) => SymbolicInvariantRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -394,7 +423,7 @@ impl SymbolicExecutor {
         self.reset_run_state(true);
         self.solver.clear_context_caches();
         self.cx = SymCx::new();
-        self.record_setup_create2_preimages(&input.executor);
+        self.record_setup_preimages(&input.executor);
         if let Err(error) = self.solver.check_available() {
             return SymbolicInvariantCandidateSearchResult {
                 candidates: Vec::new(),
@@ -933,7 +962,7 @@ impl SymbolicExecutor {
 
     pub(super) fn run_invariant_inner(
         &mut self,
-        input: SymbolicInvariantRunInput<'_>,
+        input: &SymbolicInvariantRunInput<'_>,
     ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
         if input.targets.is_empty() {
             return Err(SymbolicError::Unsupported("symbolic invariant has no targets"));
