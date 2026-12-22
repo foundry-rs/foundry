@@ -182,7 +182,7 @@ where
     evm.state_mut().account(&persistent).unwrap().set_balance(U256::from(6));
     evm.state_mut().commit_transaction();
 
-    // Reverting a snapshot taken on the fork restores every fork's state and the selection.
+    // Reverting a snapshot taken on the fork restores that fork's state and selects it.
     let on_fork = lifecycle.snapshot(&mut evm);
     lifecycle.select_fork(&mut evm, None, phase).unwrap();
     assert_eq!(slot(&mut evm), U256::from(8));

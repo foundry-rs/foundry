@@ -1,26 +1,24 @@
 use crate::utils::http_provider;
 use alloy_consensus::{SignableTransaction, transaction::TxEip7702};
-use alloy_network::{ReceiptResponse, TransactionBuilder, TxSignerSync};
-use alloy_primitives::{U256, address, bytes};
+use alloy_network::{ReceiptResponse, TransactionBuilder, TxSignerSync, eip2718::Encodable2718};
+use alloy_primitives::{Address, U256, address, bytes};
 use alloy_provider::{
     PendingTransactionConfig, Provider,
     ext::{TraceApi, TxPoolApi},
+    utils::Eip1559Estimation,
 };
 use alloy_rpc_types::{Authorization, TransactionRequest};
 use alloy_serde::WithOtherFields;
 use alloy_signer::{Signature, SignerSync};
 use alloy_signer_local::PrivateKeySigner;
 use anvil::{NodeConfig, spawn};
+use foundry_common::provider::RetryProvider;
 use foundry_evm_hardforks::EthereumHardfork;
 
-#[tokio::test(flavor = "multi_thread")]
-async fn can_send_eip7702_tx() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
-    let (_api, handle) = spawn(node_config).await;
-    let provider = http_provider(&handle.http_endpoint());
-
-    let wallets = handle.dev_wallets().collect::<Vec<_>>();
-
+async fn deploy_logger(
+    provider: &RetryProvider,
+    from: Address,
+) -> (Authorization, Eip1559Estimation) {
     // deploy simple contract forwarding calldata to LOG0
     // PUSH7(CALLDATASIZE PUSH0 PUSH0 CALLDATACOPY CALLDATASIZE PUSH0 LOG0) PUSH0 MSTORE PUSH1(7)
     // PUSH1(25) RETURN
@@ -28,7 +26,6 @@ async fn can_send_eip7702_tx() {
 
     let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
 
-    let from = wallets[0].address();
     let tx = TransactionRequest::default()
         .with_from(from)
         .into_create()
@@ -53,6 +50,19 @@ async fn can_send_eip7702_tx() {
         address: contract,
         nonce: provider.get_transaction_count(from).await.unwrap(),
     };
+    (authorization, eip1559_est)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn can_send_eip7702_tx() {
+    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
+    let (_api, handle) = spawn(node_config).await;
+    let provider = http_provider(&handle.http_endpoint());
+
+    let wallets = handle.dev_wallets().collect::<Vec<_>>();
+
+    let from = wallets[0].address();
+    let (authorization, eip1559_est) = deploy_logger(&provider, from).await;
     let signature = wallets[0].sign_hash_sync(&authorization.signature_hash()).unwrap();
     let authorization = authorization.into_signed(signature);
 
@@ -90,38 +100,8 @@ async fn can_send_eip7702_request() {
 
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
 
-    // deploy simple contract forwarding calldata to LOG0
-    // PUSH7(CALLDATASIZE PUSH0 PUSH0 CALLDATACOPY CALLDATASIZE PUSH0 LOG0) PUSH0 MSTORE PUSH1(7)
-    // PUSH1(25) RETURN
-    let logger_bytecode = bytes!("66365f5f37365fa05f5260076019f3");
-
-    let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
-
     let from = wallets[0].address();
-    let tx = TransactionRequest::default()
-        .with_from(from)
-        .into_create()
-        .with_nonce(0)
-        .with_max_fee_per_gas(eip1559_est.max_fee_per_gas)
-        .with_max_priority_fee_per_gas(eip1559_est.max_priority_fee_per_gas)
-        .with_input(logger_bytecode);
-
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
-
-    assert!(receipt.status());
-
-    let contract = receipt.contract_address.unwrap();
-    let authorization = Authorization {
-        chain_id: U256::from(31337u64),
-        address: contract,
-        nonce: provider.get_transaction_count(from).await.unwrap(),
-    };
+    let (authorization, eip1559_est) = deploy_logger(&provider, from).await;
     let signature = wallets[0].sign_hash_sync(&authorization.signature_hash()).unwrap();
     let authorization = authorization.into_signed(signature);
 
@@ -166,38 +146,8 @@ async fn eip7702_authorization_bypass() {
 
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
 
-    // deploy simple contract forwarding calldata to LOG0
-    // PUSH7(CALLDATASIZE PUSH0 PUSH0 CALLDATACOPY CALLDATASIZE PUSH0 LOG0) PUSH0 MSTORE PUSH1(7)
-    // PUSH1(25) RETURN
-    let logger_bytecode = bytes!("66365f5f37365fa05f5260076019f3");
-
-    let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
-
     let from = wallets[0].address();
-    let tx = TransactionRequest::default()
-        .with_from(from)
-        .into_create()
-        .with_nonce(0)
-        .with_max_fee_per_gas(eip1559_est.max_fee_per_gas)
-        .with_max_priority_fee_per_gas(eip1559_est.max_priority_fee_per_gas)
-        .with_input(logger_bytecode);
-
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
-
-    assert!(receipt.status());
-
-    let contract = receipt.contract_address.unwrap();
-    let authorization = Authorization {
-        chain_id: U256::from(31337u64),
-        address: contract,
-        nonce: provider.get_transaction_count(from).await.unwrap(),
-    };
+    let (authorization, eip1559_est) = deploy_logger(&provider, from).await;
     let fake_auth_sig = Signature::new(U256::ZERO, U256::ZERO, true);
     api.anvil_impersonate_signature(fake_auth_sig.as_bytes().into(), from).await.unwrap();
     let authorization = authorization.into_signed(fake_auth_sig);
@@ -400,4 +350,71 @@ async fn eip7702_authorizations_promote_queued_transactions() {
     api.mine_one().await.unwrap();
     assert!(provider.get_transaction_by_hash(hashes[0]).await.unwrap().is_none());
     assert!(provider.get_transaction_receipt(hashes[1]).await.unwrap().unwrap().status());
+}
+
+// A transaction whose gas limit does not cover its authorizations is rejected when sent, like one
+// below its calldata gas, instead of being dropped when the block runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_gas_limit_below_authorization_gas() {
+    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
+    let (_api, handle) = spawn(node_config).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let authority = PrivateKeySigner::random();
+    let authorization = Authorization {
+        chain_id: U256::from(31337u64),
+        address: address!("0x000000000000000000000000000000000000e3e3"),
+        nonce: 0,
+    };
+    let signature = authority.sign_hash_sync(&authorization.signature_hash()).unwrap();
+    let tx = TransactionRequest {
+        authorization_list: Some(vec![authorization.into_signed(signature)]),
+        ..Default::default()
+    }
+    .with_from(handle.dev_accounts().next().unwrap())
+    .with_to(address!("0x00000000000000000000000000000000000e1e1e"));
+
+    // 21000 for the transaction and 25000 for its authorization.
+    let err = provider
+        .send_transaction(WithOtherFields::new(tx.clone().with_gas_limit(45_999)))
+        .await
+        .unwrap_err();
+    let err = err.as_error_resp().unwrap();
+    assert_eq!(err.code, -32000);
+    assert_eq!(err.message, "intrinsic gas too low");
+    assert_eq!(provider.get_block_number().await.unwrap(), 0);
+
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(tx.with_gas_limit(46_000)))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert!(receipt.status());
+}
+
+// A transaction with an empty authorization list is invalid, so it is rejected when sent instead
+// of being dropped when the block runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_empty_authorization_list() {
+    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
+    let (_api, handle) = spawn(node_config).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let wallet = handle.dev_wallets().next().unwrap();
+    let fees = provider.estimate_eip1559_fees().await.unwrap();
+    let mut tx = TxEip7702 {
+        max_fee_per_gas: fees.max_fee_per_gas,
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+        gas_limit: 100_000,
+        chain_id: 31337,
+        to: address!("0x00000000000000000000000000000000000e1e1e"),
+        ..Default::default()
+    };
+    let signature = wallet.sign_transaction_sync(&mut tx).unwrap();
+
+    let err =
+        provider.send_raw_transaction(&tx.into_signed(signature).encoded_2718()).await.unwrap_err();
+    let err = err.as_error_resp().unwrap();
+    assert_eq!(err.code, -32003);
+    assert_eq!(err.message, "EIP-7702 authorization list is empty");
 }

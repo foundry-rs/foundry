@@ -71,7 +71,7 @@ impl Spinner {
     }
 
     pub fn tick(&mut self) {
-        if self.no_progress {
+        if self.no_progress || self.indicator.is_empty() {
             return;
         }
 
@@ -262,6 +262,14 @@ impl Reporter for SpinnerReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_indicator_skips_tick() {
+        let mut spinner = Spinner::with_indicator(&[], "Compiling");
+        spinner.no_progress = false;
+        spinner.tick();
+        assert_eq!(spinner.idx, 0);
+    }
 
     #[test]
     #[ignore]

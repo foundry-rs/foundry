@@ -19,10 +19,10 @@ use evm2::{
         MAX_CODE_SIZE, MAX_CODE_SIZE_AMSTERDAM, MAX_INITCODE_SIZE, MAX_INITCODE_SIZE_AMSTERDAM,
     },
 };
-use eyre::{OptionExt, Result};
+use eyre::{OptionExt, Result, WrapErr};
 use foundry_block_explorers::contract::Metadata;
 use foundry_compilers::{
-    Artifact, ConfigurableArtifacts, Project, ProjectBuilder, ProjectCompileOutput,
+    Artifact, ConfigurableArtifacts, Graph, Project, ProjectBuilder, ProjectCompileOutput,
     ProjectPathsConfig, SolcConfig,
     artifacts::{
         BytecodeObject, Contract, Error as SolcError, Metadata as SolcMetadata,
@@ -36,7 +36,7 @@ use foundry_compilers::{
     },
     error::SolcError as CompilerError,
     info::ContractInfo as CompilerContractInfo,
-    multi::{MultiCompiler, MultiCompilerError, MultiCompilerSettings},
+    multi::{MultiCompiler, MultiCompilerError, MultiCompilerParser, MultiCompilerSettings},
     project::Preprocessor,
     report::{BasicStdoutReporter, NoReporter, Report},
     solc::SolcSettings,
@@ -45,6 +45,7 @@ use foundry_config::{Config, INTERNAL_CALL_OUTPUT, providers::dependency_library
 use itertools::Itertools;
 use num_format::{Locale, ToFormattedString};
 use path_slash::PathExt;
+use semver::Version;
 use solar::{
     ast::{Arena, ContractKind, ItemKind},
     interface::{Session, source_map::FileName},
@@ -52,6 +53,7 @@ use solar::{
 };
 use std::{
     any::Any,
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Display,
     io::IsTerminal,
@@ -97,6 +99,12 @@ pub struct ProjectCompiler {
     /// Extra files to include, that are not necessarily in the project's source directory.
     files: Vec<PathBuf>,
 
+    /// Whether an empty file selection should compile no built-in sources.
+    allow_empty: bool,
+
+    /// Preferred compiler versions for selected input paths in this compilation.
+    input_versions: HashMap<PathBuf, Version>,
+
     /// Complete source roots to retry if filtering changed Solidity's inheritance ordering.
     source_order_fallback: Vec<PathBuf>,
 
@@ -111,6 +119,9 @@ pub struct ProjectCompiler {
 
     /// Whether ABI acquisition may consult the compiler-owned ABI cache.
     abi_cache: bool,
+
+    /// Whether ABI acquisition without dynamic test linking may reuse artifacts compiled with it.
+    reuse_preprocessed_abis: bool,
 
     /// External compiler configuration.
     external_compilers: Option<Config>,
@@ -141,11 +152,14 @@ impl ProjectCompiler {
             ignore_eip_3860: false,
             size_limits: ContractSizeLimits::default(),
             files: Vec::new(),
+            allow_empty: false,
+            input_versions: HashMap::new(),
             source_order_fallback: Vec::new(),
             selected_paths: Vec::new(),
             dynamic_test_linking: false,
             allow_linked_libraries: true,
             abi_cache: false,
+            reuse_preprocessed_abis: false,
             external_compilers: None,
             external_writes: true,
         }
@@ -208,6 +222,27 @@ impl ProjectCompiler {
         self
     }
 
+    /// Allow an explicitly empty built-in selection without falling back to all project files.
+    /// External compiler discovery is independent of this selection.
+    pub const fn allow_empty(mut self, yes: bool) -> Self {
+        self.allow_empty = yes;
+        self
+    }
+
+    /// Add compiler preferences for absolute input paths. Later entries override the same path.
+    ///
+    /// Compatible inputs can share a preferred version, which may require a download unless
+    /// offline. Relative paths and files included only as dependencies are ignored.
+    pub fn input_versions(
+        mut self,
+        versions: impl IntoIterator<Item = (impl Into<PathBuf>, impl Borrow<Version>)>,
+    ) -> Self {
+        self.input_versions.extend(
+            versions.into_iter().map(|(path, version)| (path.into(), version.borrow().clone())),
+        );
+        self
+    }
+
     /// Sets paths used by external adapters to select compiler-native build units.
     pub fn selected_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
         self.selected_paths.extend(paths);
@@ -253,6 +288,14 @@ impl ProjectCompiler {
         self
     }
 
+    /// Lets cached ABI acquisition without dynamic test linking reuse normal artifacts compiled
+    /// with it, whose functions are the same but which add helper contracts and can list stale
+    /// events and errors.
+    pub const fn reuse_preprocessed_abis(mut self) -> Self {
+        self.reuse_preprocessed_abis = true;
+        self
+    }
+
     /// Retries once with these roots if compilation fails because a base contract is defined
     /// after its derived contract. Removing roots can change traversal order in import cycles.
     pub fn source_order_fallback(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
@@ -279,6 +322,8 @@ impl ProjectCompiler {
         DynamicTestLinkingPreprocessor: Preprocessor<C>,
     {
         self.project_root = project.root().to_path_buf();
+        let explicit_selection =
+            self.allow_empty || !self.files.is_empty() || !self.selected_paths.is_empty();
 
         // TODO: Avoid using std::process::exit(0).
         // Replacing this with a return (e.g., Ok(ProjectCompileOutput::default())) would be more
@@ -286,13 +331,12 @@ impl ProjectCompiler {
         // breaks compatibility with downstream crates like `foundry-cli`. This would need a
         // broader refactor across the call chain. Leaving it as-is for now until a larger
         // refactor is feasible.
-        if !project.paths.has_input_files()
-            && self.files.is_empty()
-            && self.selected_paths.is_empty()
+        if !explicit_selection
             && self
                 .external_compilers
                 .as_ref()
                 .is_none_or(|config| config.external_compilers.is_empty())
+            && !project.paths.has_input_files()
         {
             sh_println!("Nothing to compile")?;
             std::process::exit(0);
@@ -301,10 +345,11 @@ impl ProjectCompiler {
         // Taking is fine since we don't need these in `compile_with`.
         let files = std::mem::take(&mut self.files);
         let fallback_files = std::mem::take(&mut self.source_order_fallback);
-        let explicit_selection = !files.is_empty() || !self.selected_paths.is_empty();
+        let input_versions = std::mem::take(&mut self.input_versions);
         let selected_paths = std::mem::take(&mut self.selected_paths);
         let preprocess = self.dynamic_test_linking;
         let abi_cache = self.abi_cache;
+        let reuse_preprocessed_abis = self.reuse_preprocessed_abis;
         let external_compilers = self.external_compilers.take();
         let external_writes = self.external_writes && !project.no_artifacts && !project.no_compile;
         self.compile_with(|| {
@@ -328,11 +373,17 @@ impl ProjectCompiler {
             let preprocessor = DynamicTestLinkingPreprocessor::default();
             let compile = |preprocess| -> Result<ProjectCompileOutput<C>> {
                 let compile_sources = |sources| {
-                    let mut compiler = foundry_compilers::project::ProjectCompiler::with_sources(
-                        project, sources,
-                    )?;
+                    let mut compiler =
+                        foundry_compilers::project::ProjectCompiler::with_sources_and_versions(
+                            project,
+                            sources,
+                            &input_versions,
+                        )?;
                     if preprocess {
                         compiler = compiler.with_preprocessor(preprocessor.clone());
+                    }
+                    if reuse_preprocessed_abis {
+                        compiler = compiler.reuse_preprocessed_abis();
                     }
                     if abi_cache { compiler.compile_abi_cached() } else { compiler.compile() }
                 };
@@ -366,7 +417,8 @@ impl ProjectCompiler {
             let mut output = output?;
             // A retry can only help if DTL changed the compiler input.
             if preprocessor.rewrote_sources()
-                && let Some(reason) = dynamic_test_linking_failure(&output.output().errors)
+                && let Some(reason) =
+                    dynamic_test_linking_failure(&output.output().errors, &preprocessor)
             {
                 sh_warn!(
                     "dynamic test linking failed ({reason}); retrying with native test linking. \
@@ -945,7 +997,8 @@ pub fn compile_target_abi(
     target_path: &Path,
     target_name: &str,
 ) -> Result<JsonAbi> {
-    let target_path = canonicalize_path(target_path)?;
+    let target_path = canonicalize_path(target_path)
+        .wrap_err_with(|| format!("could not resolve `{}`", target_path.display()))?;
     let output = compile_abi_project(
         project,
         ProjectCompiler::new().quiet(true).files([target_path.clone()]),
@@ -955,6 +1008,21 @@ pub fn compile_target_abi(
         .find(&target_path, target_name)
         .ok_or_eyre("failed to find target artifact when compiling for abi")?;
     artifact.abi.clone().ok_or_eyre("target artifact does not have an ABI")
+}
+
+/// Returns whether dynamic test linking leaves the target's bytecode native.
+///
+/// Dynamic test linking rewrites test sources (script sources keep native bytecode references),
+/// and a contract embeds the code of the sources it imports, so the target and all of its imports
+/// must be outside the test directory. Returns `false` when the target's imports cannot be
+/// resolved.
+pub fn dynamic_test_linking_keeps_native(project: &Project, target_path: &Path) -> bool {
+    Source::read_all([target_path.to_path_buf()])
+        .ok()
+        .and_then(|sources| {
+            Graph::<MultiCompilerParser>::resolve_sources(&project.paths, sources).ok()
+        })
+        .is_some_and(|graph| !graph.nodes.iter().any(|node| project.paths.is_test(node.path())))
 }
 
 /// Creates a [Project] from an Etherscan source.
@@ -1202,7 +1270,10 @@ fn push_linked_libraries_error<C: Compiler<CompilerContract = Contract>>(
 
 /// Recognizes only solc code-generation failures that DTL's source rewrites can introduce.
 /// Unrelated errors (including other languages) must not trigger a retry.
-fn dynamic_test_linking_failure<E: CompilationError>(errors: &[E]) -> Option<&'static str> {
+fn dynamic_test_linking_failure<E: CompilationError>(
+    errors: &[E],
+    preprocessor: &DynamicTestLinkingPreprocessor,
+) -> Option<&'static str> {
     let mut reason = None;
     for error in errors.iter().filter(|error| error.is_error()) {
         // CompilationError has no structured message/type accessors. Inspect the concrete solc
@@ -1219,7 +1290,17 @@ fn dynamic_test_linking_failure<E: CompilationError>(errors: &[E]) -> Option<&'s
         };
         reason = Some(match error.r#type.as_str() {
             "YulException" if error.message.contains("too deep in the stack") => "stack too deep",
-            "CompilerError" if error.message.contains("Stack too deep") => "stack too deep",
+            "CompilerError" if error.message.contains("Stack too deep") => {
+                // Legacy codegen compiles each function separately, so native linking fails the
+                // same way in a source that DTL did not change. A `YulException` can come from
+                // inlined or generated Yul in either pipeline, so it always retries.
+                if let Some(location) = &error.source_location
+                    && !preprocessor.rewrote_source(Path::new(&location.file))
+                {
+                    continue;
+                }
+                "stack too deep"
+            }
             "InternalCompilerError"
                 if error.message.contains("Tag too large for reserved space") =>
             {
@@ -1577,5 +1658,19 @@ mod tests {
             paths.remappings.push(Remapping::from_str(explicit).unwrap());
             assert_eq!(remapping_candidates(&paths, import, &file), BTreeMap::new());
         }
+    }
+
+    #[test]
+    fn input_versions_accumulate_across_calls() {
+        let a = PathBuf::from("A.sol");
+        let b = PathBuf::from("B.sol");
+        let old = Version::new(0, 8, 20);
+        let new = Version::new(0, 8, 25);
+        let first = HashMap::from([(a.clone(), old.clone()), (b.clone(), old.clone())]);
+        let compiler = ProjectCompiler::new()
+            .input_versions(&first)
+            .input_versions([(b.clone(), new.clone())]);
+
+        assert_eq!(compiler.input_versions, HashMap::from([(a, old), (b, new)]));
     }
 }

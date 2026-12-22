@@ -1,9 +1,9 @@
 use crate::{
     CallTrace, CallTraceArena, CallTraceNode, DecodedCallData, DecodedCallLog, DecodedCallTrace,
-    DecodedTraceStep,
+    DecodedTraceStep, TransientStorage,
     debug::DebugTraceIdentifier,
     erc8021,
-    identifier::{IdentifiedAddress, LocalTraceIdentifier, SignaturesIdentifier, TraceIdentifier},
+    identifier::{IdentifiedAddress, SignaturesIdentifier, TraceIdentifier},
 };
 use alloy_dyn_abi::{DynSolValue, EventExt, FunctionExt, JsonAbiExt};
 use alloy_json_abi::{Constructor, Error, Event, Function, JsonAbi};
@@ -136,12 +136,6 @@ impl CallTraceDecoderBuilder {
         self
     }
 
-    /// Add known contracts to the decoder from a `LocalTraceIdentifier`.
-    #[inline]
-    pub fn with_local_identifier_abis(self, identifier: &LocalTraceIdentifier<'_>) -> Self {
-        self.with_known_contracts(identifier.contracts())
-    }
-
     /// Sets the verbosity level of the decoder.
     #[inline]
     pub const fn with_verbosity(mut self, level: u8) -> Self {
@@ -163,13 +157,6 @@ impl CallTraceDecoderBuilder {
     #[inline]
     pub fn with_signature_identifier(mut self, identifier: SignaturesIdentifier) -> Self {
         self.decoder.signature_identifier = Some(identifier);
-        self
-    }
-
-    /// Sets the signature identifier for events and functions.
-    #[inline]
-    pub const fn with_label_disabled(mut self, disable_alias: bool) -> Self {
-        self.decoder.disable_labels = disable_alias;
         self
     }
 
@@ -197,13 +184,6 @@ impl CallTraceDecoderBuilder {
     #[inline]
     pub const fn with_hardfork(mut self, hardfork: Option<FoundryHardfork>) -> Self {
         self.decoder.hardfork = hardfork;
-        self
-    }
-
-    /// Hides addresses in trace parameters when a label is available.
-    #[inline]
-    pub const fn with_compact_labels(mut self, compact: bool) -> Self {
-        self.decoder.compact_labels = compact;
         self
     }
 
@@ -941,10 +921,6 @@ impl CallTraceDecoder {
         self.revert_decoder.push_error(error);
     }
 
-    pub const fn without_label(&mut self, disable: bool) {
-        self.disable_labels = disable;
-    }
-
     fn collect_identified_addresses(
         &mut self,
         mut addrs: Vec<IdentifiedAddress<'_>>,
@@ -1041,34 +1017,40 @@ impl CallTraceDecoder {
     /// Populates the traces with decoded data by mutating the
     /// [CallTrace] in place. See [CallTraceDecoder::decode_function] and
     /// [CallTraceDecoder::decode_event] for more details.
-    pub async fn populate_traces(&self, traces: &mut Vec<CallTraceNode>) {
+    pub async fn populate_traces(&self, traces: &mut [CallTraceNode]) {
+        self.populate_traces_with_transient(traces, &TransientStorage::new()).await;
+    }
+
+    pub(super) async fn populate_traces_with_transient(
+        &self,
+        traces: &mut [CallTraceNode],
+        transient_storage: &TransientStorage,
+    ) {
         for node in traces {
             if !self.opcodes.is_empty() {
-                for step in &mut node.trace.steps {
+                let mut accesses =
+                    transient_storage.get(&node.idx).into_iter().flatten().peekable();
+                for (step_idx, step) in node.trace.steps.iter_mut().enumerate() {
+                    let transient = accesses.next_if(|change| change.step_idx == step_idx);
                     if step.decoded().is_some() || !self.opcodes.contains(&step.op) {
                         continue;
                     }
-                    let res = match &step.storage_change {
-                        Some(change) if step.op == OpCode::SSTORE => {
-                            if let Some(had_value) = change.had_value {
-                                format!(
-                                    "[{}] {} {:#x}: {:#x} → {:#x}",
-                                    step.gas_cost, step.op, change.key, had_value, change.value
-                                )
-                            } else {
-                                format!(
-                                    "[{}] {} {:#x} → ({:#x})",
-                                    step.gas_cost, step.op, change.key, change.value
-                                )
-                            }
+                    let data = step
+                        .storage_change
+                        .as_ref()
+                        .map(|c| (c.key, c.had_value, c.value))
+                        .or_else(|| transient.map(|c| (c.key, c.had_value, c.value)));
+                    let op = step.op;
+                    let gas = step.gas_cost;
+                    let res = match data {
+                        Some((key, Some(before), value))
+                            if matches!(op, OpCode::SSTORE | OpCode::TSTORE) =>
+                        {
+                            format!("[{gas}] {op} {key:#x}: {before:#x} → {value:#x}")
                         }
-                        Some(change) => format!(
-                            "[{}] {} {:#x} → ({:#x})",
-                            step.gas_cost, step.op, change.key, change.value
-                        ),
-                        None => format!("[{}] {}", step.gas_cost, step.op),
+                        Some((key, _, value)) => format!("[{gas}] {op} {key:#x} → ({value:#x})"),
+                        None => format!("[{gas}] {op}"),
                     };
-
                     *step.decoded_mut() = DecodedTraceStep::Line(res);
                 }
             }
@@ -1311,6 +1293,14 @@ impl CallTraceDecoder {
         if let Some(redacted) = self.redact_cheatcode_secret_inputs(func, data) {
             return Some(redacted);
         }
+        let redact_document = |token: &str| {
+            if self.verbosity >= 5 {
+                return None;
+            }
+            let mut decoded = func.abi_decode_input(&data[SELECTOR_LEN..]).ok()?;
+            decoded[0] = DynSolValue::String(token.to_string());
+            Some(decoded.iter().map(format_token).collect())
+        };
         match func.name.as_str() {
             "expectRevert" => {
                 let decoded = data
@@ -1332,66 +1322,32 @@ impl CallTraceDecoder {
                         .collect(),
                 )
             }
-            "parseJson" |
-            "parseJsonUint" |
-            "parseJsonUintArray" |
-            "parseJsonInt" |
-            "parseJsonIntArray" |
-            "parseJsonString" |
-            "parseJsonStringArray" |
-            "parseJsonAddress" |
-            "parseJsonAddressArray" |
-            "parseJsonBool" |
-            "parseJsonBoolArray" |
-            "parseJsonBytes" |
-            "parseJsonBytesArray" |
-            "parseJsonBytes32" |
-            "parseJsonBytes32Array" |
-            "writeJson" |
-            // `keyExists` is being deprecated in favor of `keyExistsJson`. It will be removed in future versions.
-            "keyExists" |
-            "keyExistsJson" |
-            "serializeBool" |
-            "serializeUint" |
-            "serializeUintToHex" |
-            "serializeInt" |
-            "serializeAddress" |
-            "serializeBytes32" |
-            "serializeString" |
-            "serializeBytes" => {
-                if self.verbosity >= 5 {
-                    None
-                } else {
-                    let mut decoded = func.abi_decode_input(&data[SELECTOR_LEN..]).ok()?;
-                    let token = if func.name.as_str() == "parseJson" ||
-                        // `keyExists` is being deprecated in favor of `keyExistsJson`. It will be removed in future versions.
-                        func.name.as_str() == "keyExists" ||
-                        func.name.as_str() == "keyExistsJson"
-                    {
-                        "<JSON file>"
-                    } else {
-                        "<stringified JSON>"
-                    };
-                    decoded[0] = DynSolValue::String(token.to_string());
-                    Some(decoded.iter().map(format_token).collect())
-                }
-            }
-            s if s.contains("Toml") => {
-                if self.verbosity >= 5 {
-                    None
-                } else {
-                    let mut decoded = func.abi_decode_input(&data[SELECTOR_LEN..]).ok()?;
-                    let token = if func.name.as_str() == "parseToml" ||
-                        func.name.as_str() == "keyExistsToml"
-                    {
-                        "<TOML file>"
-                    } else {
-                        "<stringified TOML>"
-                    };
-                    decoded[0] = DynSolValue::String(token.to_string());
-                    Some(decoded.iter().map(format_token).collect())
-                }
-            }
+            "parseJson" | "keyExists" | "keyExistsJson" => redact_document("<JSON file>"),
+            "parseJsonUint"
+            | "parseJsonUintArray"
+            | "parseJsonInt"
+            | "parseJsonIntArray"
+            | "parseJsonString"
+            | "parseJsonStringArray"
+            | "parseJsonAddress"
+            | "parseJsonAddressArray"
+            | "parseJsonBool"
+            | "parseJsonBoolArray"
+            | "parseJsonBytes"
+            | "parseJsonBytesArray"
+            | "parseJsonBytes32"
+            | "parseJsonBytes32Array"
+            | "writeJson"
+            | "serializeBool"
+            | "serializeUint"
+            | "serializeUintToHex"
+            | "serializeInt"
+            | "serializeAddress"
+            | "serializeBytes32"
+            | "serializeString"
+            | "serializeBytes" => redact_document("<stringified JSON>"),
+            "parseToml" | "keyExistsToml" => redact_document("<TOML file>"),
+            s if s.contains("Toml") => redact_document("<stringified TOML>"),
             "sign" | "signCompact" => {
                 // Digest-only and signer-address overloads carry no key material.
                 let decoded = func.abi_decode_input(data.get(SELECTOR_LEN..)?).ok()?;
@@ -1413,28 +1369,26 @@ impl CallTraceDecoder {
     /// Returns `None` when the call carries no secret. This is the single source of truth for
     /// both the decoded arguments and [`Self::redact_raw_cheatcode_secrets`].
     fn redact_cheatcode_secret_inputs(&self, func: &Function, data: &[u8]) -> Option<Vec<String>> {
+        let first_type = func.inputs.first().map(|input| input.ty.as_str());
+        let redact_signing_key = |index: usize| {
+            // Fail closed rather than letting generic rendering expose undecodable key material.
+            let Ok(mut decoded) = func.abi_decode_input(&data[SELECTOR_LEN..]) else {
+                return Some(vec!["<redacted>".to_string()]);
+            };
+            decoded[index] = DynSolValue::String("<pk>".to_string());
+            if func.name == "signWithNonceUnsafe" {
+                // The raw ECDSA nonce and returned signature can reveal the private key.
+                decoded[2] = DynSolValue::String("<nonce>".to_string());
+            }
+            Some(decoded.iter().map(|value| self.format_value(value)).collect())
+        };
         match func.name.as_str() {
             "addr" | "createEd25519Key" | "createWallet" | "deriveKey" | "publicKeyEd25519"
-            | "publicKeyP256" | "rememberKey" | "rememberKeys" => {
-                // Redact private key in all cases
+            | "publicKeyP256" | "rememberKey" | "rememberKeys" => Some(vec!["<pk>".to_string()]),
+            "broadcast" | "startBroadcast" if first_type == Some("uint256") => {
                 Some(vec!["<pk>".to_string()])
             }
-            "broadcast" | "startBroadcast" => {
-                // Redact private key if defined
-                // broadcast(uint256) / startBroadcast(uint256)
-                func.inputs
-                    .first()
-                    .is_some_and(|input| input.ty == "uint256")
-                    .then(|| vec!["<pk>".to_string()])
-            }
-            "getNonce" => {
-                // Redact private key if defined
-                // getNonce(Wallet)
-                func.inputs
-                    .first()
-                    .is_some_and(|input| input.ty == "tuple")
-                    .then(|| vec!["<pk>".to_string()])
-            }
+            "getNonce" if first_type == Some("tuple") => Some(vec!["<pk>".to_string()]),
             "sign"
             | "signCompact"
             | "signP256"
@@ -1443,44 +1397,12 @@ impl CallTraceDecoder {
             | "signConfigurableAccount"
             | "signKeychainConfigurableAccount"
             | "signTypedData"
-                if !matches!(
-                    func.inputs.first().map(|input| input.ty.as_str()),
-                    Some("bytes32" | "address" | "string")
-                ) =>
+                if !matches!(first_type, Some("bytes32" | "address" | "string")) =>
             {
-                // Fail closed: when the arguments of a key-taking cheatcode cannot be
-                // decoded, redact everything instead of deferring to generic rendering.
-                let Ok(mut decoded) = func.abi_decode_input(&data[SELECTOR_LEN..]) else {
-                    return Some(vec!["<redacted>".to_string()]);
-                };
-
-                // Redact private key and replace in trace: the first parameter is a raw
-                // private key (uint256), a Wallet struct (tuple), or a list of owner keys
-                // (uint256[] or OwnerKey[]).
-                decoded[0] = DynSolValue::String("<pk>".to_string());
-                Some(decoded.iter().map(|value| self.format_value(value)).collect())
+                redact_signing_key(0)
             }
-            "signWithNonceUnsafe" => {
-                let Ok(mut decoded) = func.abi_decode_input(&data[SELECTOR_LEN..]) else {
-                    return Some(vec!["<redacted>".to_string()]);
-                };
-                // Redact private key and nonce and replace in trace for
-                // signWithNonceUnsafe(uint256 privateKey, bytes32 digest, uint256 nonce).
-                // The nonce is the raw ECDSA k value: together with the digest and the
-                // returned signature it allows recovering the private key.
-                decoded[0] = DynSolValue::String("<pk>".to_string());
-                decoded[2] = DynSolValue::String("<nonce>".to_string());
-                Some(decoded.iter().map(|value| self.format_value(value)).collect())
-            }
-            "signEd25519" => {
-                let Ok(mut decoded) = func.abi_decode_input(&data[SELECTOR_LEN..]) else {
-                    return Some(vec!["<redacted>".to_string()]);
-                };
-                // Redact private key and replace in trace for
-                // signEd25519(bytes namespace, bytes message, bytes32 privateKey)
-                decoded[2] = DynSolValue::String("<pk>".to_string());
-                Some(decoded.iter().map(|value| self.format_value(value)).collect())
-            }
+            "signWithNonceUnsafe" => redact_signing_key(0),
+            "signEd25519" => redact_signing_key(2),
             "signDelegation" | "signAndAttachDelegation" => {
                 let Ok(mut decoded) = func.abi_decode_input(&data[SELECTOR_LEN..]) else {
                     return Some(vec!["<redacted>".to_string()]);
@@ -3118,275 +3040,6 @@ mod tests {
                 .to_vec(),
                 Some(vec!["0x6e73".to_string(), "0x6d7367".to_string(), "\"<pk>\"".to_string()]),
             ),
-            (
-                // cast calldata "createFork(string)" "https://eth-mainnet.g.alchemy.com/v2/api_key"
-                "createFork(string)",
-                hex!(
-                    "
-                    31ba3498
-                    0000000000000000000000000000000000000000000000000000000000000020
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                    "
-                )
-                .to_vec(),
-                Some(vec!["\"<rpc url>\"".to_string()]),
-            ),
-            (
-                // cast calldata "createFork(string)" "wss://eth-mainnet.g.alchemy.com/v2/api_key"
-                "createFork(string)",
-                hex!(
-                    "
-                    31ba3498
-                    0000000000000000000000000000000000000000000000000000000000000020
-                    000000000000000000000000000000000000000000000000000000000000002a
-                    7773733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f6d2f
-                    76322f6170695f6b657900000000000000000000000000000000000000000000
-                    "
-                )
-                .to_vec(),
-                Some(vec!["\"<rpc url>\"".to_string()]),
-            ),
-            (
-                // cast calldata "createFork(string)" "mainnet"
-                "createFork(string)",
-                hex!(
-                    "
-                    31ba3498
-                    0000000000000000000000000000000000000000000000000000000000000020
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                    "
-                )
-                .to_vec(),
-                Some(vec!["\"mainnet\"".to_string()]),
-            ),
-            (
-                // cast calldata "createFork(string,uint256)" "https://eth-mainnet.g.alchemy.com/v2/api_key" 1
-                "createFork(string,uint256)",
-                hex!(
-                    "
-                    6ba3ba2b
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    0000000000000000000000000000000000000000000000000000000000000001
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec!["\"<rpc url>\"".to_string(), "1".to_string()]),
-            ),
-            (
-                // cast calldata "createFork(string,uint256)" "mainnet" 1
-                "createFork(string,uint256)",
-                hex!(
-                    "
-                    6ba3ba2b
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    0000000000000000000000000000000000000000000000000000000000000001
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec!["\"mainnet\"".to_string(), "1".to_string()]),
-            ),
-            (
-                // cast calldata "createFork(string,bytes32)" "https://eth-mainnet.g.alchemy.com/v2/api_key" 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                "createFork(string,bytes32)",
-                hex!(
-                    "
-                    7ca29682
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"<rpc url>\"".to_string(),
-                    "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                        .to_string(),
-                ]),
-            ),
-            (
-                // cast calldata "createFork(string,bytes32)" "mainnet"
-                // 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                "createFork(string,bytes32)",
-                hex!(
-                    "
-                    7ca29682
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"mainnet\"".to_string(),
-                    "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                        .to_string(),
-                ]),
-            ),
-            (
-                // cast calldata "createSelectFork(string)" "https://eth-mainnet.g.alchemy.com/v2/api_key"
-                "createSelectFork(string)",
-                hex!(
-                    "
-                    98680034
-                    0000000000000000000000000000000000000000000000000000000000000020
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                    "
-                )
-                .to_vec(),
-                Some(vec!["\"<rpc url>\"".to_string()]),
-            ),
-            (
-                // cast calldata "createSelectFork(string)" "mainnet"
-                "createSelectFork(string)",
-                hex!(
-                    "
-                    98680034
-                    0000000000000000000000000000000000000000000000000000000000000020
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                    "
-                )
-                .to_vec(),
-                Some(vec!["\"mainnet\"".to_string()]),
-            ),
-            (
-                // cast calldata "createSelectFork(string,uint256)" "https://eth-mainnet.g.alchemy.com/v2/api_key" 1
-                "createSelectFork(string,uint256)",
-                hex!(
-                    "
-                    71ee464d
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    0000000000000000000000000000000000000000000000000000000000000001
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec!["\"<rpc url>\"".to_string(), "1".to_string()]),
-            ),
-            (
-                // cast calldata "createSelectFork(string,uint256)" "mainnet" 1
-                "createSelectFork(string,uint256)",
-                hex!(
-                    "
-                    71ee464d
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    0000000000000000000000000000000000000000000000000000000000000001
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec!["\"mainnet\"".to_string(), "1".to_string()]),
-            ),
-            (
-                // cast calldata "createSelectFork(string,bytes32)" "https://eth-mainnet.g.alchemy.com/v2/api_key" 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                "createSelectFork(string,bytes32)",
-                hex!(
-                    "
-                    84d52b7a
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"<rpc url>\"".to_string(),
-                    "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                        .to_string(),
-                ]),
-            ),
-            (
-                // cast calldata "createSelectFork(string,bytes32)" "mainnet"
-                // 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                "createSelectFork(string,bytes32)",
-                hex!(
-                    "
-                    84d52b7a
-                    0000000000000000000000000000000000000000000000000000000000000040
-                    ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"mainnet\"".to_string(),
-                    "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-                        .to_string(),
-                ]),
-            ),
-            (
-                // cast calldata "rpc(string,string,string)" "https://eth-mainnet.g.alchemy.com/v2/api_key" "eth_getBalance" "[\"0x551e7784778ef8e048e495df49f2614f84a4f1dc\",\"0x0\"]"
-                "rpc(string,string,string)",
-                hex!(
-                    "
-                    0199a220
-                    0000000000000000000000000000000000000000000000000000000000000060
-                    00000000000000000000000000000000000000000000000000000000000000c0
-                    0000000000000000000000000000000000000000000000000000000000000100
-                    000000000000000000000000000000000000000000000000000000000000002c
-                    68747470733a2f2f6574682d6d61696e6e65742e672e616c6368656d792e636f
-                    6d2f76322f6170695f6b65790000000000000000000000000000000000000000
-                    000000000000000000000000000000000000000000000000000000000000000e
-                    6574685f67657442616c616e6365000000000000000000000000000000000000
-                    0000000000000000000000000000000000000000000000000000000000000034
-                    5b22307835353165373738343737386566386530343865343935646634396632
-                    363134663834613466316463222c22307830225d000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"<rpc url>\"".to_string(),
-                    "\"eth_getBalance\"".to_string(),
-                    "\"[\\\"0x551e7784778ef8e048e495df49f2614f84a4f1dc\\\",\\\"0x0\\\"]\""
-                        .to_string(),
-                ]),
-            ),
-            (
-                // cast calldata "rpc(string,string,string)" "mainnet" "eth_getBalance"
-                // "[\"0x551e7784778ef8e048e495df49f2614f84a4f1dc\",\"0x0\"]"
-                "rpc(string,string,string)",
-                hex!(
-                    "
-                    0199a220
-                    0000000000000000000000000000000000000000000000000000000000000060
-                    00000000000000000000000000000000000000000000000000000000000000a0
-                    00000000000000000000000000000000000000000000000000000000000000e0
-                    0000000000000000000000000000000000000000000000000000000000000007
-                    6d61696e6e657400000000000000000000000000000000000000000000000000
-                    000000000000000000000000000000000000000000000000000000000000000e
-                    6574685f67657442616c616e6365000000000000000000000000000000000000
-                    0000000000000000000000000000000000000000000000000000000000000034
-                    5b22307835353165373738343737386566386530343865343935646634396632
-                    363134663834613466316463222c22307830225d000000000000000000000000
-                "
-                )
-                .to_vec(),
-                Some(vec![
-                    "\"mainnet\"".to_string(),
-                    "\"eth_getBalance\"".to_string(),
-                    "\"[\\\"0x551e7784778ef8e048e495df49f2614f84a4f1dc\\\",\\\"0x0\\\"]\""
-                        .to_string(),
-                ]),
-            ),
         ];
 
         // [function_signature, expected]
@@ -3411,6 +3064,55 @@ mod tests {
             let function = Function::parse(function_signature).unwrap();
             let result = Some(decoder.decode_cheatcode_outputs(&function).unwrap_or_default());
             assert_eq!(result, expected, "Output case failed for: {function_signature}");
+        }
+    }
+
+    #[test]
+    fn redact_rpc_urls_but_keep_aliases() {
+        let decoder = CallTraceDecoder::new();
+        let check = |signature: &str, args: &[DynSolValue], expected: &[&str]| {
+            let function = Function::parse(signature).unwrap();
+            let data = function.abi_encode_input(args).unwrap();
+            let decoded = decoder.decode_cheatcode_inputs(&function, &data).unwrap();
+            assert_eq!(decoded, expected, "{signature}: {args:?}");
+        };
+        for (url, expected) in [
+            ("https://eth-mainnet.g.alchemy.com/v2/api_key", r#""<rpc url>""#),
+            ("wss://eth-mainnet.g.alchemy.com/v2/api_key", r#""<rpc url>""#),
+            ("mainnet", r#""mainnet""#),
+        ] {
+            let url = DynSolValue::String(url.to_string());
+            for name in ["createFork", "createSelectFork"] {
+                check(&format!("{name}(string)"), std::slice::from_ref(&url), &[expected]);
+                check(
+                    &format!("{name}(string,uint256)"),
+                    &[url.clone(), DynSolValue::Uint(U256::ONE, 256)],
+                    &[expected, "1"],
+                );
+                check(
+                    &format!("{name}(string,bytes32)"),
+                    &[url.clone(), DynSolValue::FixedBytes(B256::repeat_byte(0xff), 32)],
+                    &[
+                        expected,
+                        "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                    ],
+                );
+            }
+            check(
+                "rpc(string,string,string)",
+                &[
+                    url,
+                    DynSolValue::String("eth_getBalance".to_string()),
+                    DynSolValue::String(
+                        r#"["0x551e7784778ef8e048e495df49f2614f84a4f1dc","0x0"]"#.to_string(),
+                    ),
+                ],
+                &[
+                    expected,
+                    r#""eth_getBalance""#,
+                    r#""[\"0x551e7784778ef8e048e495df49f2614f84a4f1dc\",\"0x0\"]""#,
+                ],
+            );
         }
     }
 

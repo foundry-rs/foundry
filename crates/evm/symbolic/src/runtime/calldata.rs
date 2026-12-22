@@ -18,22 +18,21 @@ impl SymCalldata {
         Self { size: bytes.len(), size_word, bytes }
     }
 
+    pub(crate) const fn max_len(&self) -> usize {
+        self.size
+    }
+
     pub(crate) fn size_word(&self) -> SymExpr {
         self.size_word.clone()
     }
 
     pub(crate) fn load_word(&self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
         if let Some(offset) = offset.as_const() {
-            let Ok(offset) = usize::try_from(offset) else {
-                return SymExpr::zero(cx);
+            return match usize::try_from(offset) {
+                Ok(offset) => self.bytes.word_at(cx, offset),
+                Err(_) => SymExpr::zero(cx),
             };
-            self.bytes.word_at(cx, offset)
-        } else {
-            self.load_dynamic(cx, &offset)
         }
-    }
-
-    fn load_dynamic(&self, cx: &mut SymCx, offset: &SymExpr) -> SymExpr {
         let mut result = SymExpr::zero(cx);
         for candidate in (0..self.size).rev() {
             let candidate_expr = SymExpr::constant(cx, U256::from(candidate));
@@ -74,13 +73,6 @@ impl BoundedCopySize {
         }
     }
 
-    pub(crate) fn size_word(&self, cx: &mut SymCx) -> SymExpr {
-        match self {
-            Self::Concrete(size) => SymExpr::constant(cx, U256::from(*size)),
-            Self::Symbolic { size, .. } => size.clone(),
-        }
-    }
-
     pub(crate) fn parts(&self, cx: &mut SymCx) -> (SymExpr, usize, bool) {
         match self {
             Self::Concrete(size) => (SymExpr::constant(cx, U256::from(*size)), *size, false),
@@ -88,12 +80,14 @@ impl BoundedCopySize {
         }
     }
 
+    pub(crate) fn size_word(&self, cx: &mut SymCx) -> SymExpr {
+        self.parts(cx).0
+    }
+
     pub(crate) fn calldata(&self, cx: &mut SymCx, input: SymBytes) -> SymCalldata {
         match self {
             Self::Concrete(_) => SymCalldata::from_bytes(cx, input),
-            Self::Symbolic { size, .. } => {
-                SymCalldata { size: input.len(), size_word: size.clone(), bytes: input }
-            }
+            Self::Symbolic { size, .. } => SymCalldata::with_size_word(input, size.clone()),
         }
     }
 }

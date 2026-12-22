@@ -384,6 +384,8 @@ pub struct ProjectCompiler<
     sources: CompilerSources<'a, C::Language, C::Settings>,
     /// Optional preprocessor
     preprocessor: Option<Box<dyn Preprocessor<C>>>,
+    /// Whether ABI-only compilation without a preprocessor reuses a cache written with one.
+    reuse_preprocessed_abis: bool,
 }
 
 impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
@@ -401,25 +403,55 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     ///
     /// Multiple (`Solc` -> `Sources`) pairs can be compiled in parallel if the `Project` allows
     /// multiple `jobs`, see [`crate::Project::set_solc_jobs()`].
+    pub fn with_sources(project: &'a Project<C, T>, sources: Sources) -> Result<Self> {
+        Self::with_sources_and_versions(project, sources, &HashMap::new())
+    }
+
+    /// Like [`Self::with_sources`] with compiler preferences keyed by absolute input paths.
+    ///
+    /// A preference may trigger a download unless offline. See
+    /// [`Graph::into_sources_with_versions`] for how preferences affect grouping and which
+    /// entries are ignored.
     #[instrument(name = "ProjectCompiler::new", skip_all)]
-    pub fn with_sources(project: &'a Project<C, T>, mut sources: Sources) -> Result<Self> {
+    pub fn with_sources_and_versions(
+        project: &'a Project<C, T>,
+        mut sources: Sources,
+        versions: &HashMap<PathBuf, Version>,
+    ) -> Result<Self> {
         if let Some(filter) = &project.sparse_output {
             sources.retain(|f, _| filter.is_match(f))
         }
         let graph = Graph::resolve_sources(&project.paths, sources)?;
         let ResolvedSources { sources, primary_profiles, edges } =
-            graph.into_sources_by_version(project)?;
+            graph.into_sources_with_versions(project, versions)?;
 
         // With multiple jobs, different versions and profiles compile in parallel, and the
         // compiler can split one large input across processes.
         let sources =
             CompilerSources { jobs: (project.solc_jobs > 1).then_some(project.solc_jobs), sources };
 
-        Ok(Self { edges, primary_profiles, project, sources, preprocessor: None })
+        Ok(Self {
+            edges,
+            primary_profiles,
+            project,
+            sources,
+            preprocessor: None,
+            reuse_preprocessed_abis: false,
+        })
     }
 
     pub fn with_preprocessor(self, preprocessor: impl Preprocessor<C> + 'static) -> Self {
         Self { preprocessor: Some(Box::new(preprocessor)), ..self }
+    }
+
+    /// Lets [`Self::compile_abi_cached`] without a preprocessor reuse normal artifacts compiled
+    /// with one when every profile requests only ABIs.
+    ///
+    /// Only use this when the preprocessor keeps the functions of the contracts it rewrites and
+    /// the caller ignores the contracts it adds: invalidation follows the preprocessed cache, so
+    /// reused ABIs can also list stale events and errors.
+    pub fn reuse_preprocessed_abis(self) -> Self {
+        Self { reuse_preprocessed_abis: true, ..self }
     }
 
     /// Compiles all the sources of the `Project` in the appropriate mode
@@ -455,16 +487,26 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// Does basic preprocessing
     ///   - sets proper source unit names
     ///   - check cache
-    #[instrument(skip_all)]
     fn preprocess(self) -> Result<PreprocessedState<'a, T, C>> {
+        self.preprocess_with(false)
+    }
+
+    /// Like [`Self::preprocess`], but with `reuse_preprocessed_abis` a compilation without a
+    /// preprocessor also reads a cache written with one, see [`Self::reuse_preprocessed_abis`].
+    #[instrument(name = "preprocess", skip_all)]
+    fn preprocess_with(self, reuse_preprocessed_abis: bool) -> Result<PreprocessedState<'a, T, C>> {
         trace!("preprocessing");
-        let Self { edges, project, mut sources, primary_profiles, preprocessor } = self;
+        let Self { edges, project, mut sources, primary_profiles, preprocessor, .. } = self;
 
         // convert paths on windows to ensure consistency with the `CompilerOutput` `solc` emits,
         // which is unix style `/`
         sources.slash_paths();
 
-        let mut cache = ArtifactsCache::new(project, edges, preprocessor.as_deref())?;
+        let mut cache = if reuse_preprocessed_abis && preprocessor.is_none() {
+            ArtifactsCache::new_abi_only(project, edges)?
+        } else {
+            ArtifactsCache::new(project, edges, preprocessor.as_deref())?
+        };
         // retain and compile only dirty sources and all their imports
         sources.filter(&mut cache);
 
@@ -494,16 +536,38 @@ impl<'a, C: Compiler<CompilerContract = Contract>> ProjectCompiler<'a, Configura
         }
         let slash_paths = project.slash_paths;
         let preprocessed = self.preprocessor.is_some();
-        let state = self.preprocess()?;
+        let abi = OutputSelection::common_output_selection(["abi".to_string()]);
+        let mut abi_only = true;
+        let selections = project
+            .settings_profiles()
+            .map(|(name, settings)| {
+                let mut selections = Vec::new();
+                settings.clone().update_output_selection(|selection| {
+                    abi_only &= *selection == abi;
+                    selections.push(selection.clone());
+                });
+                (name, selections)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let reuse_preprocessed_abis = abi_only && self.reuse_preprocessed_abis;
+        let state = self.preprocess_with(reuse_preprocessed_abis)?;
         let mut output = if !project.cached
             || state.sources.sources.values().flatten().all(|(_, sources, _)| sources.is_empty())
         {
             state.compile()?.write_artifacts_if(false)?.write_cache()?
         } else {
             let PreprocessedState { mut sources, cache, primary_profiles, preprocessor } = state;
-            let normal_mocks = cache.mocks();
-            let normal_native_dependencies = cache.native_dependency_contexts();
-            let normal_source_units = cache.preprocessor_source_units();
+            // A reused preprocessed cache has preprocessor state that this compilation lacks.
+            let (normal_mocks, normal_native_dependencies, normal_source_units) =
+                if reuse_preprocessed_abis && !preprocessed {
+                    Default::default()
+                } else {
+                    (
+                        cache.mocks(),
+                        cache.native_dependency_contexts(),
+                        cache.preprocessor_source_units(),
+                    )
+                };
             let mut context = if preprocessed {
                 // Preprocessors can depend on the complete compiler job, including its source
                 // units. Separate storage keeps alternating filtered requests independent.
@@ -538,19 +602,6 @@ impl<'a, C: Compiler<CompilerContract = Contract>> ProjectCompiler<'a, Configura
             } else {
                 "default".to_string()
             };
-            let abi = OutputSelection::common_output_selection(["abi".to_string()]);
-            let mut abi_only = true;
-            let selections = project
-                .settings_profiles()
-                .map(|(name, settings)| {
-                    let mut selections = Vec::new();
-                    settings.clone().update_output_selection(|selection| {
-                        abi_only &= *selection == abi;
-                        selections.push(selection.clone());
-                    });
-                    (name, selections)
-                })
-                .collect::<BTreeMap<_, _>>();
             let values = &project.artifacts.additional_values;
             if !abi_only || *values != Default::default() {
                 context.push('.');
@@ -653,8 +704,9 @@ impl<'a, C: Compiler<CompilerContract = Contract>> ProjectCompiler<'a, Configura
                 None
             };
             let write = generation.is_some();
-            let mut state =
-                PreprocessedState { sources, cache, primary_profiles, preprocessor }.compile()?;
+            let mut state = PreprocessedState { sources, cache, primary_profiles, preprocessor }
+                .compile()?
+                .write_artifacts_if(write)?;
             // Keep classifications for secondary artifacts outside the preprocessed jobs.
             if !preserved_mocks.is_empty() {
                 let mut mocks = state.cache.mocks();
@@ -669,7 +721,7 @@ impl<'a, C: Compiler<CompilerContract = Contract>> ProjectCompiler<'a, Configura
                 );
                 state.cache.update_native_dependency_contexts(native_dependencies);
             }
-            let mut output = state.write_artifacts_if(write)?.write_cache()?;
+            let mut output = state.write_cache()?;
             if let Some(generation) = generation
                 && let Err(err) = store.publish(generation, project)
             {
@@ -727,7 +779,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         trace!("compiling");
         let PreprocessedState { sources, mut cache, primary_profiles, preprocessor } = self;
 
-        let mut output = sources.compile(&mut cache, preprocessor)?;
+        let (mut output, updates) = sources.compile(&mut cache, preprocessor)?;
 
         // source paths get stripped before handing them over to solc, so solc never uses absolute
         // paths, instead `--base-path <root dir>` is set. this way any metadata that's derived from
@@ -736,8 +788,15 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         // contracts again
         output.join_all(cache.project().root());
 
-        Ok(CompiledState { output, cache, primary_profiles })
+        Ok(CompiledState { output, cache, primary_profiles, updates })
     }
+}
+
+/// Cache changes for completed compiler jobs, including jobs that emitted no artifacts.
+#[derive(Debug, Default)]
+struct CacheUpdates<'a> {
+    recompiled: Vec<(Version, &'a str, Vec<PathBuf>)>,
+    dependencies: NativeDependencyUpdates,
 }
 
 /// Represents the state after `solc` was successfully invoked
@@ -746,6 +805,7 @@ struct CompiledState<'a, T: ArtifactOutput<CompilerContract = C::CompilerContrac
     output: AggregatedCompilerOutput<C>,
     cache: ArtifactsCache<'a, T, C>,
     primary_profiles: HashMap<PathBuf, &'a str>,
+    updates: CacheUpdates<'a>,
 }
 
 impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
@@ -761,8 +821,19 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         self.write_artifacts_if(write)
     }
 
-    fn write_artifacts_if(self, write: bool) -> Result<ArtifactsState<'a, T, C>> {
-        let CompiledState { output, cache, primary_profiles } = self;
+    fn write_artifacts_if(mut self, write: bool) -> Result<ArtifactsState<'a, T, C>> {
+        let updates = std::mem::take(&mut self.updates);
+        let mut state = self.write_outputs(write)?;
+        for (version, profile, files) in updates.recompiled {
+            state.cache.record_compilation(&version, profile, &files, &state.compiled_artifacts);
+        }
+        // Recompiled importers no longer keep old dependency observations alive.
+        state.cache.apply_native_dependency_updates(updates.dependencies);
+        Ok(state)
+    }
+
+    fn write_outputs(self, write: bool) -> Result<ArtifactsState<'a, T, C>> {
+        let CompiledState { output, cache, primary_profiles, .. } = self;
         let optional_storage =
             matches!(&cache, ArtifactsCache::Cached(inner) if inner.storage_paths.is_some());
 
@@ -945,7 +1016,7 @@ struct CompilerSources<'a, L, S> {
     jobs: Option<usize>,
 }
 
-impl<L: Language, S: CompilerSettings> CompilerSources<'_, L, S> {
+impl<'a, L: Language, S: CompilerSettings> CompilerSources<'a, L, S> {
     /// Converts all `\\` separators to `/`.
     ///
     /// This effectively ensures that `solc` can find imported files like `/src/Cheats.sol` in the
@@ -1000,7 +1071,7 @@ impl<L: Language, S: CompilerSettings> CompilerSources<'_, L, S> {
         self,
         cache: &mut ArtifactsCache<'_, T, C>,
         preprocessor: Option<Box<dyn Preprocessor<C>>>,
-    ) -> Result<AggregatedCompilerOutput<C>> {
+    ) -> Result<(AggregatedCompilerOutput<C>, CacheUpdates<'a>)> {
         let project = cache.project();
         let graph = cache.graph();
         let source_units = cache.preprocessor_source_units();
@@ -1047,14 +1118,13 @@ impl<L: Language, S: CompilerSettings> CompilerSources<'_, L, S> {
                 return Err(SolcError::StaleSources(stale.into_iter().collect()));
             }
             // Never build jobs, even if a stateful sparse filter would select sources on a rerun.
-            return Ok(AggregatedCompilerOutput::default());
+            return Ok(Default::default());
         }
 
         let mut jobs = Vec::new();
         let mut jobs_source_edits = Vec::new();
         for (language, versioned_sources) in self.sources {
             for (version, sources, (profile, opt_settings)) in versioned_sources {
-                let mut opt_settings = opt_settings.clone();
                 if sources.is_empty() {
                     // nothing to compile
                     trace!("skip {} for empty sources set", version);
@@ -1063,6 +1133,7 @@ impl<L: Language, S: CompilerSettings> CompilerSources<'_, L, S> {
 
                 // depending on the composition of the filtered sources, the output selection can be
                 // optimized
+                let mut opt_settings = opt_settings.clone();
                 let actually_dirty =
                     sparse_output.sparse_sources(&sources, &mut opt_settings, graph);
 
@@ -1125,16 +1196,6 @@ impl<L: Language, S: CompilerSettings> CompilerSources<'_, L, S> {
 
         // Update cache with mocks updated by preprocessors.
         cache.update_mocks(mocks);
-        // Recompiled artifacts do not keep old observations alive through importer contexts.
-        // Retire them before applying updates; the cache is only persisted on success.
-        if preprocessor.is_some() {
-            for (input, profile, actually_dirty) in &jobs {
-                for file in actually_dirty {
-                    cache.invalidate_artifacts(file, input.version(), profile);
-                }
-            }
-        }
-        cache.apply_native_dependency_updates(preprocessor_state.into_updates());
 
         // A cached build has no jobs. Do not spawn a thread pool for it.
         let results = match jobs_cnt {
@@ -1145,16 +1206,15 @@ impl<L: Language, S: CompilerSettings> CompilerSources<'_, L, S> {
         }?;
 
         let mut aggregated = AggregatedCompilerOutput::default();
+        let mut updates = CacheUpdates {
+            recompiled: Vec::with_capacity(if project.cached { results.len() } else { 0 }),
+            dependencies: preprocessor_state.into_updates(),
+        };
 
         for ((input, mut output, profile, actually_dirty), source_edits) in
             results.into_iter().zip(jobs_source_edits)
         {
             let version = input.version();
-
-            // Mark all files as seen by the compiler
-            for file in &actually_dirty {
-                cache.compiler_seen(file);
-            }
 
             let mut build_info = RawBuildInfo::new(&input, &output, project.build_info)?;
             build_info.build_context.source_edits = source_edits
@@ -1209,9 +1269,12 @@ impl<L: Language, S: CompilerSettings> CompilerSources<'_, L, S> {
             }
 
             aggregated.extend(version.clone(), build_info, profile, output);
+            if project.cached {
+                updates.recompiled.push((version.clone(), profile, actually_dirty));
+            }
         }
 
-        Ok(aggregated)
+        Ok((aggregated, updates))
     }
 }
 

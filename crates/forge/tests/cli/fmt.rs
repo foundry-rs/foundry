@@ -84,6 +84,45 @@ fn fmt_check_mode(prj: _, cmd: _) {
 }
 
 #[forgetest]
+fn fmt_check_separates_diff_groups(prj: _, cmd: _) {
+    prj.add_raw_source(
+        "Test.sol",
+        r#"contract Test {
+    uint256  a;
+    uint256 b;
+    uint256 c;
+    uint256 d;
+    uint256 e;
+    uint256 f;
+    uint256 g;
+    uint256 h;
+    uint256  i;
+}
+"#,
+    );
+
+    cmd.args(["fmt", "--check", "src/Test.sol"]).assert_code(1).stderr_eq("").stdout_eq(str![[
+        r#"
+Diff in src/Test.sol:
+1   1    | contract Test {
+2        |-    uint256  a;
+    2    |+    uint256 a;
+3   3    |     uint256 b;
+4   4    |     uint256 c;
+5   5    |     uint256 d;
+--------------------------------------------------------------------------------
+7   7    |     uint256 f;
+8   8    |     uint256 g;
+9   9    |     uint256 h;
+10       |-    uint256  i;
+    10   |+    uint256 i;
+11  11   | }
+
+"#
+    ]]);
+}
+
+#[forgetest]
 fn fmt_check_mode_stdin(cmd: _) {
     // Run fmt --check with well-formatted stdin input
     cmd.arg("fmt").arg("-").arg("--check");
@@ -196,6 +235,17 @@ tab_width = 6
             .contains("      function test(uint256 a, uint256 b)")
     );
     assert_eq!(std::fs::read_to_string(ignored).unwrap(), source);
+}
+
+#[forgetest]
+fn fmt_nearest_missing_file_names_path(cmd: _) {
+    cmd.args(["fmt", "--nearest", "src/Missing.sol"]).assert_failure().stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
 }
 
 #[forgetest]

@@ -47,6 +47,24 @@ class CompareBenchmarkThresholdsTests(unittest.TestCase):
         self.assertEqual(warning.returncode, 0)
         self.assertIn("Warning", warning.stdout)
 
+    def test_regression_alerts_only_when_runs_do_not_overlap(self):
+        rules = {"key": self.rule(1, 2)}
+        stable = {"key": {"mean": 100, "times": [96, 98, 100, 102, 104]}}
+        # One fast nightly run overlaps the stable runs, but the median nightly run does not.
+        slower = self.run_compare(stable, {"key": {"mean": 107, "median": 108, "min": 101}}, rules)
+        self.assertEqual(slower.returncode, 1)
+        self.assertIn("+7.00% ❌ Regression", slower.stdout)
+
+        overlapping = self.run_compare(stable, {"key": {"mean": 103, "median": 102}}, rules)
+        self.assertEqual(overlapping.returncode, 0)
+        self.assertIn("+3.00% ⚠️ Inconclusive, runs overlap |", overlapping.stdout)
+
+        # One slow stable run does not hide a nightly side that is slower on every run.
+        outlier = {"key": {"mean": 106, "times": [100, 100, 100, 100, 130]}}
+        uniform = self.run_compare(outlier, {"key": {"mean": 118, "median": 118}}, rules)
+        self.assertEqual(uniform.returncode, 1)
+        self.assertIn("+11.32% ❌ Regression", uniform.stdout)
+
     def test_advisory_and_uncalibrated_never_alert(self):
         advisory = self.run_compare(
             {"coverage": 100}, {"coverage": 120}, {"coverage": self.rule(5, 10, False)}

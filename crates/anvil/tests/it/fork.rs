@@ -1135,12 +1135,20 @@ async fn test_fork_transaction_hash_replay_applies_source_beacon_root() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_scroll_fork_transaction_hash_replay_skips_beacon_root() {
+async fn test_fork_transaction_hash_replay_without_beacon_root() {
     // Scroll's l2geth applies EIP-2935 but never EIP-4788, and its headers carry no beacon root.
-    // Canonical Ethereum headers that lack the root must still fail the replay.
+    // Polygon and Arbitrum have no beacon chain either. Chains that implement EIP-4788, such as
+    // Ethereum and Gnosis, must still fail the replay when the root is missing.
     const HISTORY_BUFFER_LENGTH: u64 = 8191;
-    let timestamp = EthereumHardfork::Prague.mainnet_activation_timestamp().unwrap() + 100;
-    for chain in [NamedChain::Scroll, NamedChain::Mainnet] {
+    // Arbitrum One activates Prague after Ethereum, so start after both to apply EIP-2935.
+    let timestamp = alloy_hardforks::arbitrum::mainnet::ARBITRUM_ONE_PRAGUE_TIMESTAMP + 100;
+    for chain in [
+        NamedChain::Scroll,
+        NamedChain::Polygon,
+        NamedChain::Arbitrum,
+        NamedChain::Mainnet,
+        NamedChain::Gnosis,
+    ] {
         let (origin_api, origin) = spawn(
             NodeConfig::test()
                 .with_chain_id(Some(chain as u64))
@@ -1197,9 +1205,9 @@ async fn test_scroll_fork_transaction_hash_replay_skips_beacon_root() {
             .with_hardfork(Some(EthereumHardfork::Prague.into()))
             .with_no_storage_caching(true)
             .with_no_mining(true);
-        if chain == NamedChain::Mainnet {
+        if matches!(chain, NamedChain::Mainnet | NamedChain::Gnosis) {
             let Err(error) = try_spawn(config).await else {
-                panic!("expected missing beacon root to fail the Ethereum replay")
+                panic!("expected missing beacon root to fail the {chain:?} replay")
             };
             assert!(format!("{error:?}").contains("missing parent beacon block root"), "{error:?}");
             continue;
@@ -5109,19 +5117,7 @@ async fn test_config_with_cancun_hardfork() {
         blob_base_cost: 0,
     };
 
-    // <= Cancun precompiles
-    let expected_precompiles = [
-        Address::with_last_byte(1),
-        Address::with_last_byte(2),
-        Address::with_last_byte(3),
-        Address::with_last_byte(4),
-        Address::with_last_byte(5),
-        Address::with_last_byte(6),
-        Address::with_last_byte(7),
-        Address::with_last_byte(8),
-        Address::with_last_byte(9),
-        Address::with_last_byte(0x0a),
-    ];
+    let expected_precompiles = (1..=0x0a).map(Address::with_last_byte).collect::<Vec<_>>();
 
     let expected_system_contracts = BTreeMap::from([(
         SystemContract::BeaconRoots,
@@ -5156,29 +5152,18 @@ async fn test_config_with_prague_hardfork_with_celo() {
         blob_base_cost: 0,
     };
 
-    // <= Prague + Celo precompiles
-    let expected_precompiles = [
-        Address::with_last_byte(1),
-        Address::with_last_byte(2),
-        Address::with_last_byte(3),
-        Address::with_last_byte(4),
-        Address::with_last_byte(5),
-        Address::with_last_byte(6),
-        Address::with_last_byte(7),
-        Address::with_last_byte(8),
-        Address::with_last_byte(9),
-        Address::with_last_byte(0x0a),
-        Address::with_last_byte(0x0b),
-        Address::with_last_byte(0x0c),
-        Address::with_last_byte(0x0d),
-        Address::with_last_byte(0x0e),
-        Address::with_last_byte(0x0f),
-        Address::with_last_byte(0x10),
-        Address::with_last_byte(0x11),
-        Address::with_last_byte(0xfd), // `celo transfer`
-    ];
+    let mut expected_precompiles = (1..=0x11).map(Address::with_last_byte).collect::<Vec<_>>();
+    expected_precompiles.push(Address::with_last_byte(0xfd)); // Celo transfer.
+    assert_hardfork_config(
+        &config,
+        &expected_blob_params,
+        &expected_precompiles,
+        &prague_system_contracts(),
+    );
+}
 
-    let expected_system_contracts = BTreeMap::from([
+fn prague_system_contracts() -> BTreeMap<SystemContract, Address> {
+    BTreeMap::from([
         (SystemContract::BeaconRoots, address!("000f3df6d732807ef1319fb7b8bb8522d0beac02")),
         (
             SystemContract::ConsolidationRequestPredeploy,
@@ -5190,14 +5175,13 @@ async fn test_config_with_prague_hardfork_with_celo() {
             SystemContract::WithdrawalRequestPredeploy,
             address!("00000961ef480eb55e80d19ad83579a64c007002"),
         ),
-    ]);
+    ])
+}
 
-    assert_hardfork_config(
-        &config,
-        &expected_blob_params,
-        &expected_precompiles,
-        &expected_system_contracts,
-    );
+fn osaka_precompiles() -> Vec<Address> {
+    let mut precompiles = (1..=0x11).map(Address::with_last_byte).collect::<Vec<_>>();
+    precompiles.push(address!("0000000000000000000000000000000000000100"));
+    precompiles
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5216,47 +5200,12 @@ async fn test_config_with_osaka_hardfork() {
         blob_base_cost: 8192,
     };
 
-    // <= Osaka precompiles
-    let expected_precompiles = [
-        Address::with_last_byte(1),
-        Address::with_last_byte(2),
-        Address::with_last_byte(3),
-        Address::with_last_byte(4),
-        Address::with_last_byte(5),
-        Address::with_last_byte(6),
-        Address::with_last_byte(7),
-        Address::with_last_byte(8),
-        Address::with_last_byte(9),
-        Address::with_last_byte(0x0a),
-        Address::with_last_byte(0x0b),
-        Address::with_last_byte(0x0c),
-        Address::with_last_byte(0x0d),
-        Address::with_last_byte(0x0e),
-        Address::with_last_byte(0x0f),
-        Address::with_last_byte(0x10),
-        Address::with_last_byte(0x11),
-        address!("0000000000000000000000000000000000000100"),
-    ];
-
-    let expected_system_contracts = BTreeMap::from([
-        (SystemContract::BeaconRoots, address!("000f3df6d732807ef1319fb7b8bb8522d0beac02")),
-        (
-            SystemContract::ConsolidationRequestPredeploy,
-            address!("0000bbddc7ce488642fb579f8b00f3a590007251"),
-        ),
-        (SystemContract::DepositContract, address!("00000000219ab540356cbb839cbe05303d7705fa")),
-        (SystemContract::HistoryStorage, address!("0000f90827f1c53a10cb7a02335b175320002935")),
-        (
-            SystemContract::WithdrawalRequestPredeploy,
-            address!("00000961ef480eb55e80d19ad83579a64c007002"),
-        ),
-    ]);
-
+    let expected_precompiles = osaka_precompiles();
     assert_hardfork_config(
         &config,
         &expected_blob_params,
         &expected_precompiles,
-        &expected_system_contracts,
+        &prague_system_contracts(),
     );
 }
 
@@ -5299,47 +5248,13 @@ async fn test_config_with_osaka_hardfork_with_precompile_factory() {
         blob_base_cost: 8192,
     };
 
-    // <= Osaka precompiles + custom precompile
-    let expected_precompiles = [
-        Address::with_last_byte(1),
-        Address::with_last_byte(2),
-        Address::with_last_byte(3),
-        Address::with_last_byte(4),
-        Address::with_last_byte(5),
-        Address::with_last_byte(6),
-        Address::with_last_byte(7),
-        Address::with_last_byte(8),
-        Address::with_last_byte(9),
-        Address::with_last_byte(0x0a),
-        Address::with_last_byte(0x0b),
-        Address::with_last_byte(0x0c),
-        Address::with_last_byte(0x0d),
-        Address::with_last_byte(0x0e),
-        Address::with_last_byte(0x0f),
-        Address::with_last_byte(0x10),
-        Address::with_last_byte(0x11),
-        Address::with_last_byte(0x71), // `custom_echo`
-        address!("0000000000000000000000000000000000000100"),
-    ];
-    let expected_system_contracts = BTreeMap::from([
-        (SystemContract::BeaconRoots, address!("000f3df6d732807ef1319fb7b8bb8522d0beac02")),
-        (
-            SystemContract::ConsolidationRequestPredeploy,
-            address!("0000bbddc7ce488642fb579f8b00f3a590007251"),
-        ),
-        (SystemContract::DepositContract, address!("00000000219ab540356cbb839cbe05303d7705fa")),
-        (SystemContract::HistoryStorage, address!("0000f90827f1c53a10cb7a02335b175320002935")),
-        (
-            SystemContract::WithdrawalRequestPredeploy,
-            address!("00000961ef480eb55e80d19ad83579a64c007002"),
-        ),
-    ]);
-
+    let mut expected_precompiles = osaka_precompiles();
+    expected_precompiles.push(Address::with_last_byte(0x71)); // Custom echo precompile.
     assert_hardfork_config(
         &config,
         &expected_blob_params,
         &expected_precompiles,
-        &expected_system_contracts,
+        &prague_system_contracts(),
     );
 }
 

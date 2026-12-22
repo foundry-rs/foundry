@@ -271,34 +271,18 @@ impl MultiWalletOpts {
         let mut pending = Vec::new();
         let mut signers: Vec<WalletSigner> = Vec::new();
 
-        if let Some(ledgers) = self.ledgers().await? {
-            signers.extend(ledgers);
-        }
-        if let Some(trezors) = self.trezors().await? {
-            signers.extend(trezors);
-        }
-        if let Some(aws_signers) = self.aws_signers().await? {
-            signers.extend(aws_signers);
-        }
-        if let Some(gcp_signer) = self.gcp_signers().await? {
-            signers.extend(gcp_signer);
-        }
-        if let Some(turnkey_signers) = self.turnkey_signers()? {
-            signers.extend(turnkey_signers);
-        }
-        if let Some(azure_signers) = self.azure_signers().await? {
-            signers.extend(azure_signers);
-        }
+        signers.extend(self.ledgers().await?.unwrap_or_default());
+        signers.extend(self.trezors().await?.unwrap_or_default());
+        signers.extend(self.aws_signers().await?.unwrap_or_default());
+        signers.extend(self.gcp_signers().await?.unwrap_or_default());
+        signers.extend(self.turnkey_signers()?.unwrap_or_default());
+        signers.extend(self.azure_signers().await?.unwrap_or_default());
         if let Some((pending_keystores, unlocked)) = self.keystores()? {
             pending.extend(pending_keystores);
             signers.extend(unlocked);
         }
-        if let Some(pks) = self.private_keys()? {
-            signers.extend(pks);
-        }
-        if let Some(mnemonics) = self.mnemonics()? {
-            signers.extend(mnemonics);
-        }
+        signers.extend(self.private_keys()?.unwrap_or_default());
+        signers.extend(self.mnemonics()?.unwrap_or_default());
         if self.interactive {
             pending.push(PendingSigner::Interactive);
         }
@@ -313,24 +297,13 @@ impl MultiWalletOpts {
     }
 
     pub fn private_keys(&self) -> Result<Option<Vec<WalletSigner>>> {
-        let mut pks = vec![];
-        if let Some(private_key) = &self.private_key {
-            pks.push(private_key);
-        }
-        if let Some(private_keys) = &self.private_keys {
-            for pk in private_keys {
-                pks.push(pk);
-            }
-        }
-        if pks.is_empty() {
-            Ok(None)
-        } else {
-            let wallets = pks
-                .into_iter()
-                .map(|pk| utils::create_private_key_signer(pk))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Some(wallets))
-        }
+        let wallets = self
+            .private_key
+            .iter()
+            .chain(self.private_keys.iter().flatten())
+            .map(|pk| utils::create_private_key_signer(pk))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((!wallets.is_empty()).then_some(wallets))
     }
 
     fn keystore_paths(&self) -> Result<Option<Vec<PathBuf>>> {
@@ -338,11 +311,7 @@ impl MultiWalletOpts {
             return Ok(Some(keystore_paths.iter().map(PathBuf::from).collect()));
         }
         if let Some(keystore_account_names) = &self.keystore_account_names {
-            // TODO: temporary replacement for `Config::foundry_keystores_dir` to not depend on
-            // `foundry-config` crate
-            let default_keystore_dir = dirs::home_dir()
-                .map(|p| p.join(".foundry").join("keystores"))
-                .ok_or_else(|| eyre::eyre!("Could not find the default keystore directory."))?;
+            let default_keystore_dir = utils::default_keystore_dir()?;
             return Ok(Some(
                 keystore_account_names
                     .iter()

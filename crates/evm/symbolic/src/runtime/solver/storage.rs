@@ -89,18 +89,9 @@ impl StorageConsistencyPlan {
             }
         }
 
-        let mut substitutions = HashMap::<Symbol, Symbol>::default();
-        for i in 0..all_reads.len() {
-            let rep = find_root(&mut parent, i);
-            if rep != i {
-                substitutions.insert(all_reads[i].symbol, all_reads[rep].symbol);
-            }
-        }
-
+        let mut substitutions = HashMap::default();
+        unify_reads(cx, &mut parent, &mut all_reads, &mut substitutions);
         if !substitutions.is_empty() {
-            for read in &mut all_reads {
-                read.key = substitute_symbols_in_word(cx, &read.key, &substitutions);
-            }
             // Substituting a storage symbol that appeared inside another read's key can make two
             // remaining keys syntactically identical.
             let mut merged_any = false;
@@ -112,16 +103,7 @@ impl StorageConsistencyPlan {
                 }
             }
             if merged_any {
-                substitutions.clear();
-                for i in 0..all_reads.len() {
-                    let rep = find_root(&mut parent, i);
-                    if rep != i {
-                        substitutions.insert(all_reads[i].symbol, all_reads[rep].symbol);
-                    }
-                }
-                for read in &mut all_reads {
-                    read.key = substitute_symbols_in_word(cx, &read.key, &substitutions);
-                }
+                unify_reads(cx, &mut parent, &mut all_reads, &mut substitutions);
             }
         }
 
@@ -166,7 +148,10 @@ impl StorageConsistencyPlan {
         }
         constraints
             .iter()
-            .map(|constraint| substitute_symbols_in_bool(cx, constraint, &self.substitutions))
+            .map(|constraint| {
+                constraint
+                    .fold_exprs(cx, &mut |cx, node| substitute_var(cx, node, &self.substitutions))
+            })
             .collect()
     }
 
@@ -202,17 +187,11 @@ impl StorageConsistencyPlan {
             let value = model.get(&read.symbol).copied().unwrap_or_default();
             by_slot.entry((read.address, slot)).or_default().push((idx, value));
         }
-        let mut conflicts = Vec::new();
-        for entries in by_slot.into_values() {
-            if entries.len() < 2 {
-                continue;
-            }
-            let first = entries[0].1;
-            if entries.iter().any(|(_, value)| *value != first) {
-                conflicts.push(StorageConflict { entries });
-            }
-        }
-        Ok(conflicts)
+        Ok(by_slot
+            .into_values()
+            .filter(|entries| entries.iter().any(|(_, value)| *value != entries[0].1))
+            .map(|entries| StorageConflict { entries })
+            .collect())
     }
 
     /// Returns whether `model` has no storage-read consistency conflicts for this plan.
@@ -228,16 +207,10 @@ impl StorageConsistencyPlan {
         model: &mut SymbolicModel,
     ) -> bool {
         self.expand_model(model);
-        if !eval_model_constraints(constraints, model) {
-            return false;
-        }
-        let Ok(conflicts) = self.find_conflicts(model) else {
-            return false;
-        };
-        if conflicts.is_empty() {
-            return true;
-        }
-        self.try_repair_model(constraints, &conflicts, model)
+        eval_model_constraints(constraints, model)
+            && self
+                .find_conflicts(model)
+                .is_ok_and(|conflicts| self.try_repair_model(constraints, &conflicts, model))
     }
 
     /// Attempts cheap Rust-side repair of storage conflicts either by separating colliding key
@@ -427,20 +400,12 @@ pub(super) fn model_storage_consistent(
         return true;
     }
     let mut by_slot = HashMap::<(Address, U256), U256>::default();
-    for read in &reads {
-        let Ok(slot) = read.key.eval_model(model) else {
-            return false;
-        };
+    reads.iter().all(|read| {
         let value = model.get(&read.symbol).copied().unwrap_or_default();
-        if let Some(&existing) = by_slot.get(&(read.address, slot)) {
-            if existing != value {
-                return false;
-            }
-        } else {
-            by_slot.insert((read.address, slot), value);
-        }
-    }
-    true
+        read.key
+            .eval_model(model)
+            .is_ok_and(|slot| *by_slot.entry((read.address, slot)).or_insert(value) == value)
+    })
 }
 
 /// Returns whether any syntactic group split in `groups` separates potentially-aliasing storage
@@ -493,18 +458,11 @@ pub(super) fn has_cross_group_storage_aliases(cx: &mut SymCx, groups: &[Vec<SymB
             if !may_alias[idx] {
                 continue;
             }
-            let mut key_vars = SymbolicVars::default();
-            read.key.collect_eval_vars(&mut key_vars);
-            let mut cursor = 0;
-            while cursor < key_vars.len() {
-                let var = key_vars[cursor];
-                cursor += 1;
-                if group_of_var.get(&var).is_some_and(|other| other != group_idx) {
-                    return true;
-                }
-                if let Some((_, nested_key)) = cx.storage_read(var) {
-                    nested_key.collect_eval_vars(&mut key_vars);
-                }
+            if key_vars(cx, &read.key)
+                .iter()
+                .any(|var| group_of_var.get(var).is_some_and(|other| other != group_idx))
+            {
+                return true;
             }
         }
     }
@@ -528,21 +486,12 @@ pub(super) fn link_aliasing_storage_groups(
     let mut read_entries = Vec::<(StorageRead, usize)>::new();
     let mut seen_symbols = HashSet::<Symbol>::default();
     for (index, constraint) in constraints.iter().enumerate() {
-        let mut pending = SymbolicVars::default();
-        constraint.collect_eval_vars(&mut pending);
-        let mut cursor = 0;
-        while cursor < pending.len() {
-            let symbol = pending[cursor];
-            cursor += 1;
-            let Some((address, key)) = cx.storage_read(symbol) else {
-                continue;
-            };
-            if !seen_symbols.insert(symbol) {
-                continue;
+        let mut vars = SymbolicVars::default();
+        constraint.collect_eval_vars(&mut vars);
+        for read in storage_reads(cx, vars) {
+            if seen_symbols.insert(read.symbol) {
+                read_entries.push((read, index));
             }
-            let key = key.clone();
-            key.collect_eval_vars(&mut pending);
-            read_entries.push((StorageRead { symbol, address, key }, index));
         }
     }
     if read_entries.len() < 2 {
@@ -576,17 +525,13 @@ pub(super) fn link_aliasing_storage_groups(
         if !may_alias[entry_idx] {
             continue;
         }
-        let mut key_vars = SymbolicVars::default();
-        read.key.collect_eval_vars(&mut key_vars);
-        let mut cursor = 0;
-        while cursor < key_vars.len() {
-            let var = key_vars[cursor];
-            cursor += 1;
+        // The recorded constraint may only reach the read through another read's key.
+        if let Some(&direct_idx) = first_with_var.get(&read.symbol) {
+            union_roots(parent, *constraint_idx, direct_idx);
+        }
+        for var in key_vars(cx, &read.key) {
             if let Some(&other_idx) = first_with_var.get(&var) {
                 union_roots(parent, *constraint_idx, other_idx);
-            }
-            if let Some((_, nested_key)) = cx.storage_read(var) {
-                nested_key.collect_eval_vars(&mut key_vars);
             }
         }
     }
@@ -596,51 +541,79 @@ fn collect_storage_reads(cx: &SymCx, constraints: &[SymBoolExpr]) -> Vec<Storage
     if !cx.has_storage_reads() {
         return Vec::new();
     }
-    let mut pending = SymbolicVars::default();
+    let mut vars = SymbolicVars::default();
     for constraint in constraints {
-        constraint.collect_eval_vars(&mut pending);
+        constraint.collect_eval_vars(&mut vars);
     }
-    let mut reads = Vec::new();
-    let mut cursor = 0;
-    while cursor < pending.len() {
-        let symbol = pending[cursor];
-        cursor += 1;
-        let Some((address, key)) = cx.storage_read(symbol) else {
-            continue;
-        };
-        key.collect_eval_vars(&mut pending);
-        reads.push(StorageRead { symbol, address, key: key.clone() });
-    }
-    reads
+    storage_reads(cx, vars)
 }
 
-fn substitute_symbols_in_word(
+/// Returns the storage reads among `vars` and, transitively, the variables of their keys.
+fn storage_reads(cx: &SymCx, mut vars: SymbolicVars) -> Vec<StorageRead> {
+    close_over_storage_keys(cx, &mut vars);
+    vars.into_iter()
+        .filter_map(|symbol| {
+            let (address, key) = cx.storage_read(symbol)?;
+            Some(StorageRead { symbol, address, key: key.clone() })
+        })
+        .collect()
+}
+
+/// Returns the variables of `key`, including those of the keys of nested storage reads.
+fn key_vars(cx: &SymCx, key: &SymExpr) -> SymbolicVars {
+    let mut vars = SymbolicVars::default();
+    key.collect_eval_vars(&mut vars);
+    close_over_storage_keys(cx, &mut vars);
+    vars
+}
+
+/// Appends the variables of the keys of the storage reads in `vars`, transitively.
+fn close_over_storage_keys(cx: &SymCx, vars: &mut SymbolicVars) {
+    let mut cursor = 0;
+    while cursor < vars.len() {
+        if let Some((_, key)) = cx.storage_read(vars[cursor]) {
+            key.collect_eval_vars(vars);
+        }
+        cursor += 1;
+    }
+}
+
+/// Maps each read that `parent` unified with another to its root read's symbol, and rewrites
+/// every key with that mapping when it is not empty.
+fn unify_reads(
     cx: &mut SymCx,
-    expr: &SymExpr,
+    parent: &mut [usize],
+    reads: &mut [StorageRead],
+    substitutions: &mut HashMap<Symbol, Symbol>,
+) {
+    substitutions.clear();
+    for i in 0..reads.len() {
+        let rep = find_root(parent, i);
+        if rep != i {
+            substitutions.insert(reads[i].symbol, reads[rep].symbol);
+        }
+    }
+    if !substitutions.is_empty() {
+        for read in reads {
+            read.key = read.key.fold(cx, &mut |cx, node| substitute_var(cx, node, substitutions));
+        }
+    }
+}
+
+fn substitute_var(
+    cx: &mut SymCx,
+    node: SymExpr,
     substitutions: &HashMap<Symbol, Symbol>,
 ) -> SymExpr {
-    expr.fold(cx, &mut |cx, node| match node.kind() {
+    match node.kind() {
         SymExprKind::Var(symbol) => {
             substitutions.get(symbol).map_or(node, |replacement| SymExpr::get_var(cx, *replacement))
         }
         _ => node,
-    })
+    }
 }
 
-fn substitute_symbols_in_bool(
-    cx: &mut SymCx,
-    expr: &SymBoolExpr,
-    substitutions: &HashMap<Symbol, Symbol>,
-) -> SymBoolExpr {
-    expr.fold_exprs(cx, &mut |cx, node| match node.kind() {
-        SymExprKind::Var(symbol) => {
-            substitutions.get(symbol).map_or(node, |replacement| SymExpr::get_var(cx, *replacement))
-        }
-        _ => node,
-    })
-}
-
-const fn find_root(parent: &mut [usize], mut index: usize) -> usize {
+pub(super) const fn find_root(parent: &mut [usize], mut index: usize) -> usize {
     while parent[index] != index {
         parent[index] = parent[parent[index]];
         index = parent[index];
@@ -648,7 +621,7 @@ const fn find_root(parent: &mut [usize], mut index: usize) -> usize {
     index
 }
 
-fn union_roots(parent: &mut [usize], left: usize, right: usize) {
+pub(super) fn union_roots(parent: &mut [usize], left: usize, right: usize) {
     let left = find_root(parent, left);
     let right = find_root(parent, right);
     parent[left.max(right)] = left.min(right);

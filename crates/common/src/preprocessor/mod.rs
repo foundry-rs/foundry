@@ -19,10 +19,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     ops::{ControlFlow, Range},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 mod data;
@@ -41,8 +38,8 @@ use deps::{ConstructorContext, PreprocessorDependencies, remove_bytecode_depende
 /// See <https://github.com/foundry-rs/foundry/pull/10010>.
 #[derive(Clone, Debug, Default)]
 pub struct DynamicTestLinkingPreprocessor {
-    /// Set when preprocessing changes any compiler input. Shared by clones.
-    rewrote_sources: Arc<AtomicBool>,
+    /// Source units that preprocessing changed or generated. Shared by clones.
+    rewritten_sources: Arc<Mutex<HashSet<PathBuf>>>,
     /// One warning per compiler job that disabled DTL; printed after a successful compile.
     /// Skipping the print when solc fails avoids duplicating solc's own diagnostics
     /// (see <https://github.com/foundry-rs/foundry/issues/17913>).
@@ -52,7 +49,12 @@ pub struct DynamicTestLinkingPreprocessor {
 impl DynamicTestLinkingPreprocessor {
     /// Returns whether preprocessing changed any compiler input.
     pub fn rewrote_sources(&self) -> bool {
-        self.rewrote_sources.load(Ordering::Relaxed)
+        self.rewritten_sources.lock().is_ok_and(|sources| !sources.is_empty())
+    }
+
+    /// Returns whether preprocessing changed or generated the given source unit.
+    pub fn rewrote_source(&self, source_unit: &Path) -> bool {
+        self.rewritten_sources.lock().is_ok_and(|sources| sources.contains(source_unit))
     }
 
     /// Takes the pending "dynamic test linking disabled" warnings.
@@ -226,8 +228,15 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
         } else {
             // Lets source locations reported by the compiler be mapped back to the files on disk.
             preprocessor_state.record_source_updates(&updates);
-            if input.input.sources != original_sources {
-                self.rewrote_sources.store(true, Ordering::Relaxed);
+            if let Ok(mut rewritten) = self.rewritten_sources.lock() {
+                rewritten.extend(
+                    input
+                        .input
+                        .sources
+                        .iter()
+                        .filter(|(path, source)| original_sources.get(*path) != Some(*source))
+                        .map(|(path, _)| path.clone()),
+                );
             }
         }
 
@@ -248,18 +257,18 @@ impl Preprocessor<SolcCompiler> for DynamicTestLinkingPreprocessor {
         previous: &BTreeSet<PathBuf>,
         current: &BTreeSet<PathBuf>,
     ) -> bool {
-        if !current.is_subset(previous) {
-            return true;
-        }
         // Rewriting reads source units only to require a unique artifact path suffix and to avoid
-        // deploy helper path collisions. A removal affects neither unless the removed unit is a
-        // helper path or ends with another unit's path.
-        previous.difference(current).any(|removed| {
-            let mut suffix = removed.components();
-            is_deploy_helper_path(removed)
+        // deploy helper path collisions. An added or removed unit affects neither unless it is a
+        // helper path or ends with the path of another previous unit, since a cached test can
+        // only depend on previous units. An unchanged test cannot reference a new unit without an
+        // import change, which invalidates it anyway.
+        let is_relevant = |unit: &PathBuf| {
+            let mut suffix = unit.components();
+            is_deploy_helper_path(unit)
                 || std::iter::from_fn(|| suffix.next().map(|_| suffix.as_path()))
                     .any(|suffix| !suffix.as_os_str().is_empty() && previous.contains(suffix))
-        })
+        };
+        current.symmetric_difference(previous).any(is_relevant)
     }
 }
 

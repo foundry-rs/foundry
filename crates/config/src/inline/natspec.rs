@@ -62,7 +62,7 @@ impl NatSpec {
 
             let used_solc = if !used_solar
                 && let Some(ast) = &artifact.ast
-                && let Some(node) = solc.contract_root_node(&ast.nodes, &contract)
+                && let Some(node) = solc.contract_root_node(&ast.nodes, contract_name)
             {
                 solc.parse(&mut natspecs, &contract, node, true);
                 true
@@ -310,7 +310,9 @@ fn push_halmos_array_lengths(values: &mut Vec<String>, value: &str) -> Result<()
                 "default.symbolic.dynamic_lengths = {{ {} }}",
                 lengths
                     .iter()
-                    .map(|(name, lengths)| format!("{name} = [{}]", lengths.iter().format(", ")))
+                    .map(|(name, lengths)| {
+                        format!("{} = [{}]", toml_string(name), lengths.iter().format(", "))
+                    })
                     .format(", ")
             ));
         }
@@ -350,6 +352,19 @@ fn parse_halmos_array_lengths(value: &str) -> Result<HalmosArrayLengths, String>
             let name = name.trim();
             if name.is_empty() {
                 return Err(format!("missing name in --array-lengths `{value}`"));
+            }
+            // Halmos names struct members `name.member`, which symbolic inputs cannot match yet.
+            if name.contains('.') {
+                return Err(format!(
+                    "struct member `{name}` in --array-lengths `{value}` is not supported"
+                ));
+            }
+            // Halmos names elements of an unnamed parameter `[i]`, which symbolic inputs cannot
+            // match.
+            if name.starts_with('[') {
+                return Err(format!(
+                    "unnamed parameter element `{name}` in --array-lengths `{value}` is not supported"
+                ));
             }
             named
                 .insert(name.to_string(), parse_halmos_lengths(lengths.trim(), "--array-lengths")?);
@@ -422,20 +437,12 @@ impl SolcParser {
         Self { _private: () }
     }
 
-    /// Given a list of nodes, find a "ContractDefinition" node that matches
-    /// the provided contract_id.
-    fn contract_root_node<'a>(&self, nodes: &'a [Node], contract_id: &str) -> Option<&'a Node> {
-        for n in nodes {
-            if n.node_type == NodeType::ContractDefinition {
-                let contract_data = &n.other;
-                if let Value::String(contract_name) = contract_data.get("name")?
-                    && contract_id.ends_with(contract_name)
-                {
-                    return Some(n);
-                }
-            }
-        }
-        None
+    /// Finds the contract definition with the requested name.
+    fn contract_root_node<'a>(&self, nodes: &'a [Node], contract_name: &str) -> Option<&'a Node> {
+        nodes.iter().find(|node| {
+            node.node_type == NodeType::ContractDefinition
+                && node.other.get("name").and_then(Value::as_str) == Some(contract_name)
+        })
     }
 
     /// Implements a DFS over a compiler output node and its children.
@@ -944,12 +951,14 @@ contract FuzzInlineConf is DSTest {
             contract: "dir/TestContract.t.sol:SymbolicContract".to_string(),
             function: Some("checkBytes".to_string()),
             line: "10:1".to_string(),
-            docs: "@custom:halmos --array-lengths values={2,4},data=8".to_string(),
+            docs: "@custom:halmos --array-lengths values={2,4},data=8,data[1]=3".to_string(),
         };
 
         assert_eq!(
             natspec.halmos_config_values().unwrap(),
-            vec!["default.symbolic.dynamic_lengths = { data = [8], values = [2, 4] }"]
+            vec![
+                r#"default.symbolic.dynamic_lengths = { "data" = [8], "data[1]" = [3], "values" = [2, 4] }"#
+            ]
         );
     }
 
@@ -1090,6 +1099,38 @@ contract FuzzInlineConf is DSTest {
     }
 
     #[test]
+    fn rejects_halmos_struct_member_array_lengths() {
+        let natspec = NatSpec {
+            contract: "dir/TestContract.t.sol:SymbolicContract".to_string(),
+            function: Some("checkBytes".to_string()),
+            line: "10:1".to_string(),
+            docs: "@custom:halmos --array-lengths s.c=5".to_string(),
+        };
+
+        let err = natspec.halmos_config_values().unwrap_err();
+
+        assert!(err.to_string().contains("invalid @custom:halmos annotation"));
+        assert!(err.to_string().contains("struct member `s.c` in --array-lengths `s.c=5`"));
+    }
+
+    #[test]
+    fn rejects_halmos_unnamed_parameter_element_array_lengths() {
+        let natspec = NatSpec {
+            contract: "dir/TestContract.t.sol:SymbolicContract".to_string(),
+            function: Some("checkBytes".to_string()),
+            line: "10:1".to_string(),
+            docs: "@custom:halmos --array-lengths [0]=3".to_string(),
+        };
+
+        let err = natspec.halmos_config_values().unwrap_err();
+
+        assert!(err.to_string().contains("invalid @custom:halmos annotation"));
+        assert!(
+            err.to_string().contains("unnamed parameter element `[0]` in --array-lengths `[0]=3`")
+        );
+    }
+
+    #[test]
     fn ignores_unsupported_halmos_flags_while_translating_supported_ones() {
         let natspec = NatSpec {
             contract: "dir/TestContract.t.sol:SymbolicContract".to_string(),
@@ -1134,5 +1175,18 @@ contract SymbolicHalmosLengths {
     fn split_halmos_args_rejects_unterminated_quote() {
         let err = split_halmos_args(r#"--width "unterm"#).unwrap_err();
         assert_eq!(err, "invalid shell quoting in @custom:halmos config");
+    }
+
+    #[test]
+    fn solc_matches_the_exact_contract_name() {
+        let nodes: Vec<Node> = serde_json::from_value(json!([
+            {"nodeType": "ContractDefinition", "name": "Test", "src": "0:10:0"},
+            {"nodeType": "ContractDefinition", "name": "TokenTest", "src": "11:20:0"}
+        ]))
+        .unwrap();
+        let parser = SolcParser::new();
+        let node = parser.contract_root_node(&nodes, "TokenTest").unwrap();
+        assert_eq!(node.other["name"], "TokenTest");
+        assert!(parser.contract_root_node(&nodes, "OtherTest").is_none());
     }
 }

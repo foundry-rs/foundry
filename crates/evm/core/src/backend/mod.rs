@@ -658,21 +658,21 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
     /// Reads a HyperEVM read precompile from the endpoint of the active fork, which answers from
     /// its latest HyperCore state whatever block the fork is at.
     ///
-    /// Returns `None` if the active fork has no endpoint, and `Ok(None)` if the precompile
-    /// rejects `input`. Outputs are kept for as long as the fork runs, see
-    /// [`SharedBackend::remote_call`].
+    /// Returns `None` without an active fork, and `Ok(None)` if the precompile rejects `input`.
+    /// Outputs are kept for as long as the fork runs, see [`SharedBackend::remote_call`].
     pub fn hyperevm_read_precompile(
         &self,
         address: Address,
         input: Bytes,
     ) -> Option<eyre::Result<Option<Bytes>>> {
-        let backend = self.shared_backend(self.active_fork_id()?).ok()?;
-        Some(match backend.remote_call(address, input) {
-            Ok(Ok(output)) => Ok(Some(output)),
-            Ok(Err(err)) if hyperevm::is_rejected_read(err.code, &err.message) => Ok(None),
-            Ok(Err(err)) => Err(eyre::eyre!("{err}")),
-            Err(err) => Err(err.into()),
-        })
+        let id = self.active_fork_id()?;
+        Some(self.shared_backend(id).and_then(
+            |backend| match backend.remote_call(address, input)? {
+                Ok(output) => Ok(Some(output)),
+                Err(err) if hyperevm::is_rejected_read(err.code, &err.message) => Ok(None),
+                Err(err) => Err(eyre::eyre!("{err}")),
+            },
+        ))
     }
 
     /// Returns the configuration the active fork was created with.
@@ -1274,7 +1274,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
 
     // ---- Snapshots ----
 
-    /// Captures the running context and every fork, and returns the snapshot ID.
+    /// Captures the running context and returns the snapshot ID.
     pub fn snapshot_state(&mut self, evm: &mut FoundryEvmFor<'_, FEN>) -> U256 {
         let id = self.lifecycle.snapshot(evm);
         trace!(target: "backend", "Created new snapshot {}", id);

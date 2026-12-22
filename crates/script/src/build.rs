@@ -11,15 +11,15 @@ use crate::{
     progress::ScriptProgress,
     receipts::is_mined_receipt_for,
     recovery::recovery_exists,
-    sequence::{DelegatedResolution, ScriptSequenceKind, blocked_pending},
+    sequence::{DelegatedResolution, ScriptSequenceKind},
     session::{SignerScope, script_session_expected_sender_if_configured},
 };
-use alloy_network::{AnyNetwork, ReceiptResponse};
+use alloy_network::AnyNetwork;
 use alloy_primitives::{Address, B256, map::AddressHashSet};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
 use alloy_signer::Signer;
-use eyre::{ContextCompat, OptionExt, Result};
+use eyre::{ContextCompat, OptionExt, Result, WrapErr};
 use forge_script_sequence::ScriptSequence;
 use foundry_cheatcodes::Wallets;
 use foundry_cli::{json::JsonMessage, opts::TempoOpts};
@@ -46,7 +46,7 @@ use foundry_evm::{
     core::evm::FoundryEvmNetwork,
     traces::{
         CallTraceDecoder,
-        debug::{ContractSources, lower_sources},
+        debug::{ContractSources, lower_sources, warn_removed_sources},
     },
 };
 use foundry_linking::Linker;
@@ -67,6 +67,9 @@ pub struct BuildData {
     pub output: ProjectCompileOutput,
     /// ID of target contract artifact.
     pub target: ArtifactId,
+    /// Whether to collect the contract sources, which only the debugger and internal call
+    /// decoding read.
+    pub collect_sources: bool,
 }
 
 impl BuildData {
@@ -174,7 +177,7 @@ pub struct LinkedBuildData {
     pub libraries: Libraries,
     /// Libraries that need to be deployed by sender before script execution.
     pub predeploy_libraries: ScriptPredeployLibraries,
-    /// Source files of the contracts. Used by debugger.
+    /// Source files of the contracts, empty unless the build data collects them.
     pub sources: ContractSources,
 }
 
@@ -184,12 +187,17 @@ impl LinkedBuildData {
         predeploy_libraries: ScriptPredeployLibraries,
         mut build_data: BuildData,
     ) -> Result<Self> {
-        lower_sources(&mut build_data.output);
-        let sources = ContractSources::from_project_output(
-            &build_data.output,
-            &build_data.project_root,
-            Some(&libraries),
-        )?;
+        let sources = if build_data.collect_sources {
+            lower_sources(&mut build_data.output);
+            ContractSources::from_project_output(
+                &build_data.output,
+                &build_data.project_root,
+                Some(&libraries),
+            )?
+        } else {
+            warn_removed_sources(&build_data.output)?;
+            ContractSources::default()
+        };
 
         let storage_layouts = namespaced_storage::project_storage_layouts(
             &mut build_data.output,
@@ -257,7 +265,7 @@ impl<FEN: FoundryEvmNetwork> PreprocessedState<FEN> {
             let contract = ContractInfo::from_str(&args.path)?;
             target_name = Some(contract.name.clone());
             if let Some(path) = contract.path {
-                canonicalize_path(path)?
+                canonicalize_path(&path).wrap_err_with(|| format!("could not resolve `{path}`"))?
             } else {
                 project.find_contract_path(contract.name.as_str())?
             }
@@ -331,12 +339,18 @@ impl<FEN: FoundryEvmNetwork> PreprocessedState<FEN> {
 
         let target = target_id.ok_or_eyre("Could not find target contract")?;
 
+        let collect_sources = args.debug || script_config.config.tracing.decode_internal;
         Ok(CompiledState {
             args,
             script_config,
             script_wallets,
             browser_wallet,
-            build_data: BuildData { output, target, project_root: project.root().to_path_buf() },
+            build_data: BuildData {
+                output,
+                target,
+                project_root: project.root().to_path_buf(),
+                collect_sources,
+            },
         })
     }
 }
@@ -425,7 +439,10 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
                     .context("resolved transaction is not available from the recovery endpoint")?;
                 sequence.resolve_delegated_hash(attempt_id, hash, &transaction)?;
             }
-            let progress = ScriptProgress::default();
+            let progress = ScriptProgress::new(
+                self.script_config.config.transaction_timeout,
+                self.args.confirmations,
+            );
             // Every sequence is reconciled even after one fails, so a failing chain does not leave
             // the receipts of later chains unrecorded.
             let mut errors = Vec::new();
@@ -445,8 +462,7 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
                         if let Some(hash) =
                             sequence.signed_payload(index, operation).map(|s| s.hash)
                             && !deployment.pending.contains(&hash)
-                            && !deployment.reverted.contains(&hash)
-                            && !deployment.receipts.iter().any(|r| r.transaction_hash() == hash)
+                            && !deployment.is_completed(hash)
                             && let Some(receipt) = provider.get_transaction_receipt(hash).await?
                             && is_mined_receipt_for(&receipt, hash)
                         {
@@ -456,20 +472,10 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
                     if sequence.sequences()[index].pending.is_empty() {
                         return Ok(None);
                     }
-                    let (durable_hashes, replayable_hashes) = sequence.submission_hashes(index);
-                    let blocked = blocked_pending(sequence.sequences(), index);
+                    let hashes = sequence.pending_hashes(index);
+                    let deployment = &mut sequence.sequences_mut()[index];
                     Ok::<_, eyre::Report>(Some(
-                        progress
-                            .wait_for_pending(
-                                index,
-                                &mut sequence.sequences_mut()[index],
-                                &provider,
-                                self.script_config.config.transaction_timeout,
-                                self.args.confirmations,
-                                (&durable_hashes, &replayable_hashes),
-                                &blocked,
-                            )
-                            .await,
+                        progress.wait_for_pending(index, deployment, &provider, hashes).await,
                     ))
                 }
                 .await;

@@ -821,9 +821,11 @@ impl CoverageItem {
                 let max_half = max_len / 2;
 
                 if src.len() > max_len {
-                    write!(f, "\"{}", src[..max_half].escape_debug())?;
+                    let head = src.floor_char_boundary(max_half);
+                    let tail = src.ceil_char_boundary(src.len() - max_half);
+                    write!(f, "\"{}", src[..head].escape_debug())?;
                     write!(f, "...")?;
-                    write!(f, "{}\"", src[src.len() - max_half..].escape_debug())?;
+                    write!(f, "{}\"", src[tail..].escape_debug())?;
                 } else {
                     write!(f, "{src:?}")?;
                 }

@@ -1,4 +1,4 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness};
+use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, symbolic_test};
 use foundry_common::sh_eprintln;
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 use std::env;
@@ -43,9 +43,7 @@ contract SymbolicConformanceBlock is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkBlock"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkBlock"))).success().stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicConformanceBlock.t.sol:SymbolicConformanceBlock
 [PASS] checkBlock(uint256,uint256,uint256) ([METRICS])
@@ -205,12 +203,7 @@ contract SymbolicConformanceHalmosFeatureMatrix is Test {
 "#,
     );
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkMatrixDynamicAbi|checkMatrixErc20SupplyAccounting|checkMatrixErc721ClearsApproval|checkMatrixCreateCalldataDispatch|checkMatrixEmptyUnknownTarget|checkMatrixRevertAll)\\(",
-    ]))
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("^(checkMatrixDynamicAbi|checkMatrixErc20SupplyAccounting|checkMatrixErc721ClearsApproval|checkMatrixCreateCalldataDispatch|checkMatrixEmptyUnknownTarget|checkMatrixRevertAll)\\(")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -260,12 +253,7 @@ contract SymbolicConformanceHalmosTotalPrice {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkBuggyTotal",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkBuggyTotal")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -280,14 +268,9 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("Stuck"), "{stdout}");
     assert!(!stdout.contains("RevertAll"), "{stdout}");
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkFixedTotal",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkFixedTotal")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicConformanceHalmosTotalPrice.t.sol:SymbolicConformanceHalmosTotalPrice
 [PASS] checkFixedTotal(uint96,uint32) ([METRICS])
@@ -329,22 +312,17 @@ contract SymbolicConformanceHalmosPowerOfTwo {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkPowerOfTwoLoop",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkPowerOfTwoLoop")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicConformanceHalmosPowerOfTwo.t.sol:SymbolicConformanceHalmosPowerOfTwo
 [PASS] checkPowerOfTwoLoop(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic loop bound exceeded"), "{stdout}");
 }
@@ -409,14 +387,9 @@ contract SymbolicConformanceHalmosVault is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkDepositPreservesSharePrice",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkDepositPreservesSharePrice")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicConformanceHalmosVault.t.sol:SymbolicConformanceHalmosVault
 [PASS] checkDepositPreservesSharePrice() ([METRICS])
@@ -424,12 +397,7 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    let stdout = assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMintCanDiluteSharePrice",
-    ]))
+    let stdout = assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkMintCanDiluteSharePrice")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -492,22 +460,17 @@ contract SymbolicConformanceHalmosForkSetup is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkEtchedStorageInvariant",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkEtchedStorageInvariant")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicConformanceHalmosForkSetup.t.sol:SymbolicConformanceHalmosForkSetup
 [PASS] checkEtchedStorageInvariant(address) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic vm.etch"), "{stdout}");
     assert!(!stdout.contains("symbolic SLOAD key"), "{stdout}");
@@ -580,12 +543,7 @@ contract SymbolicConformanceHalmosElection is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkCannotVoteTwiceWithAlternateSignature",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkCannotVoteTwiceWithAlternateSignature")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -697,32 +655,22 @@ contract SymbolicConformanceHalmosMulticaller {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMulticallReturndata",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkMulticallReturndata")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicConformanceHalmosMulticaller.t.sol:SymbolicConformanceHalmosMulticaller
 [PASS] checkMulticallReturndata(uint64,bytes) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("unsupported external CALL"), "{stdout}");
     assert!(!stdout.contains("Stuck"), "{stdout}");
 
-    let stdout = assert_symbolic(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMulticallFindsFailedCall",
-    ]))
+    let stdout = assert_symbolic(prj.forge_command().args(symbolic_test("checkMulticallFindsFailedCall")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -813,12 +761,7 @@ contract SymbolicConformanceHalmosReentrancy is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_vaultBacksAttackerAccounting",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("invariant_vaultBacksAttackerAccounting")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -866,15 +809,15 @@ contract SymbolicConformanceArithmetic {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkArithmetic"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkArithmetic"))).success().stdout_eq(str![
+        [r#"
 ...
 Ran 1 test for test/SymbolicConformanceArithmetic.t.sol:SymbolicConformanceArithmetic
 [PASS] checkArithmetic(uint256,int8,bytes32) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]
+    ]);
 }
 
 #[forgetest_init]
@@ -904,15 +847,15 @@ contract SymbolicConformanceDynamicAbi {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkDynamic"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkDynamic"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 1 test for test/SymbolicConformanceDynamicAbi.t.sol:SymbolicConformanceDynamicAbi
 [PASS] checkDynamic(bytes,string,uint256[],(bytes,uint256[])) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#
+    ]]);
 }
 
 #[forgetest_init]
@@ -951,7 +894,7 @@ contract SymbolicConformanceSelector {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkNoBackdoor"]))
+    assert_symbolic(cmd.args(symbolic_test("checkNoBackdoor")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1007,14 +950,9 @@ contract SymbolicConformanceErc20Invariant is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_totalSupplyConstant",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("invariant_totalSupplyConstant")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicConformanceErc20Invariant.t.sol:SymbolicConformanceErc20Invariant
 [PASS] invariant_totalSupplyConstant() ([METRICS])
@@ -1125,14 +1063,9 @@ contract SymbolicConformanceErc721Invariant is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_mintedOwnerIsNeverZero",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("invariant_mintedOwnerIsNeverZero")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicConformanceErc721Invariant.t.sol:SymbolicConformanceErc721Invariant
 [PASS] invariant_mintedOwnerIsNeverZero() ([METRICS])
@@ -1228,12 +1161,7 @@ contract SymbolicConformanceReentrancyInvariant is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_vaultBacksHandlerBalance",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("invariant_vaultBacksHandlerBalance")))
     .success()
     .stdout_eq(str![[r#"
 ...

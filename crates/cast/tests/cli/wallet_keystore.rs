@@ -960,7 +960,7 @@ Password for keystore `testAccount` was changed successfully. [ADDRESS]
 // HOME does not override the default keystore directory on Windows.
 #[cfg(not(windows))]
 #[casttest]
-fn wallet_list_turnkey_skips_local_accounts(prj: _, cmd: _) {
+fn wallet_list_remote_signers_skip_local_accounts(prj: _, cmd: _) {
     let keystores = prj.root().join(".foundry/keystores");
     fs::create_dir_all(&keystores).unwrap();
     fs::write(keystores.join("local-account"), "").unwrap();
@@ -995,6 +995,20 @@ Error: environment variable not found
 "#]],
             )
             .stderr_eq(str![""]);
+    } else {
+        cmd.assert_success().stdout_eq(str![""]).stderr_eq(str![""]);
+    }
+
+    cmd.cast_fuse();
+    cmd.env("HOME", prj.root());
+    cmd.unset_env("AZURE_KEY_VAULT_KEY_IDS");
+    cmd.unset_env("AZURE_KEY_VAULT_KEY_ID");
+    cmd.args(["wallet", "list", "--azure"]);
+    if cfg!(feature = "azure-key-vault") {
+        cmd.assert_failure().stdout_eq(str![""]).stderr_eq(str![[r#"
+Error: environment variable not found
+
+"#]]);
     } else {
         cmd.assert_success().stdout_eq(str![""]).stderr_eq(str![""]);
     }

@@ -446,6 +446,17 @@ contract Repros {
         uint16(value & 0xffff);
     }
 
+    function literalsAreSizeCheckedByCompiler() public pure {
+        bytes20(hex"498581ff718922c3f8e6a244956af099b2652b2b");
+        bytes4((hex"01020304"));
+        bytes32("short");
+    }
+
+    function convertedLiteralsUnsafe() public pure {
+        bytes4(bytes32("longer than four")); //~WARN: typecast can truncate values
+        bytes4(bytes(hex"0102030405")); //~WARN: typecast can truncate values
+    }
+
     function longDynamicBytesDoNotPanic() public pure {
         bytes memory stringToBytes = bytes("Initializable: contract is already initialized");
     }

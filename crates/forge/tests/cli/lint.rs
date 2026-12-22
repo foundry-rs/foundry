@@ -11,7 +11,7 @@ use std::fs;
 
 mod geiger;
 
-const SKIPPED_LINTS_WARNING: &str = "Warning: test and script files are only checked by `unsafe-cheatcode` and `environment-read-across-mutation`; all other lints are skipped for files under the configured `test` and `script` directories\n";
+const SKIPPED_LINTS_WARNING: &str = "Warning: test and script files are only checked by `unsafe-cheatcode`, `environment-read-across-mutation`, `nested-call-after-expect-revert`; all other lints are skipped for files under the configured `test` and `script` directories\n";
 
 const CONTRACT: &str = r#"
 // SPDX-License-Identifier: MIT
@@ -3148,4 +3148,15 @@ fn mark_lint_cache(prj: &TestProject) {
     let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
     entry["output"] = "replayed lint output\n".into();
     fs::write(&cache, serde_json::to_vec(&entry).unwrap()).unwrap();
+}
+
+#[forgetest]
+fn lint_missing_file_names_path(cmd: _) {
+    cmd.args(["lint", "src/Missing.sol"]).assert_failure().stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
 }
