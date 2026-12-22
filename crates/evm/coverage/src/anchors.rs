@@ -849,6 +849,19 @@ impl<'a> AnchorIndex<'a> {
                         && element.offset() + element.length() >= arm.bytes.end)
             })
         };
+        // The dispatcher's jumps are mapped to no source or to the whole contract, so one of them
+        // cannot tell the arm's run from the run of another function that the optimizer merged
+        // with it, which every selector's jump enters. A run is the arm's only when one jump
+        // enters it.
+        let entered_once = |pc: u32| {
+            let start = self.address_pushes.partition_point(|&(target, _)| target < pc);
+            self.address_pushes[start..]
+                .iter()
+                .take_while(|&&(target, _)| target == pc)
+                .filter(|&&(_, push)| enters(push))
+                .count()
+                <= 1
+        };
         let mut ic = first;
         loop {
             let pc = *self.pcs.get(ic)?;
@@ -858,6 +871,7 @@ impl<'a> AnchorIndex<'a> {
                     .iter()
                     .take_while(|&&(target, _)| target == pc)
                     .any(|&(_, push)| push >= ic || !enters(push))
+                    || !entered_once(pc)
                 {
                     return None;
                 }
@@ -872,6 +886,26 @@ impl<'a> AnchorIndex<'a> {
                     ic = prev
                 }
                 _ => break,
+            }
+        }
+        // A run that does not start a block sits in the straight line from the block's `JUMPDEST`,
+        // which the jumps of other functions can enter too.
+        for ic in (0..=first).rev() {
+            let pc = *self.pcs.get(ic)?;
+            match *self.bytecode.get(pc as usize)? {
+                opcode::JUMPDEST if !entered_once(pc) => return None,
+                opcode::JUMPDEST => break,
+                opcode::JUMP
+                | opcode::STOP
+                | opcode::RETURN
+                | opcode::REVERT
+                | opcode::INVALID
+                | opcode::SELFDESTRUCT
+                    if ic < first =>
+                {
+                    break;
+                }
+                _ => {}
             }
         }
         let anchor =
