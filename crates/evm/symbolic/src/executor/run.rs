@@ -372,7 +372,28 @@ impl SymbolicExecutor {
             };
         }
 
-        match self.run_invariant_inner(input) {
+        // Like a stateless proof, drain the deferred branches when nested hard arithmetic was the
+        // only remaining limitation of a deterministic sequence search.
+        let mut result = self.run_invariant_inner(&input);
+        for mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
+            let retry_nested_deferred = self.stateless_retry_safe
+                && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
+                && matches!(
+                    &result,
+                    Ok(SymbolicInvariantRunResult::Incomplete {
+                        kind: SymbolicStopReason::Timeout,
+                        ..
+                    })
+                );
+            if !retry_nested_deferred {
+                break;
+            }
+            self.deferred_incomplete = None;
+            self.nested_deferred_mode = mode;
+            result = self.run_invariant_inner(&input);
+        }
+
+        match result {
             Ok(result) => result,
             Err(err) => SymbolicInvariantRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -933,7 +954,7 @@ impl SymbolicExecutor {
 
     pub(super) fn run_invariant_inner(
         &mut self,
-        input: SymbolicInvariantRunInput<'_>,
+        input: &SymbolicInvariantRunInput<'_>,
     ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
         if input.targets.is_empty() {
             return Err(SymbolicError::Unsupported("symbolic invariant has no targets"));
