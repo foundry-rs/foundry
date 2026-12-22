@@ -3814,6 +3814,83 @@ LH:1
     );
 }
 
+// An arm of an `if` without code counts the edge of the `if`'s jump. When two functions run that
+// jump as one body, the edge counts both, so the arm reports no hits like the rest of the body.
+// The calls of `g2` are still its own, and so is an `if` that one function runs alone.
+#[forgetest]
+fn codeless_if_arm_in_shared_code_reports_no_hits_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "A.sol",
+        r#"
+contract A {
+    uint256 public x;
+    function g2(uint256 v) external {
+        if (v > 10) return;
+        x = v;
+    }
+    function g3(uint256 v) external {
+        if (v > 10) return;
+        x = v;
+    }
+    function own(uint256 v) external {
+        if (v > 20) return;
+        x = v + 1;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "A.t.sol",
+        r#"
+import "../src/A.sol";
+
+contract ATest {
+    function testRun() public {
+        A a = new A();
+        a.g2(1);
+        for (uint256 i; i < 3; i++) a.g3(20);
+        for (uint256 i; i < 2; i++) a.own(30);
+        a.own(1);
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/A.sol
+DA:6,1
+FN:6,A.g2
+FNDA:1,A.g2
+DA:7,0
+BRDA:7,0,0,-
+DA:8,0
+DA:10,0
+FN:10,A.g3
+FNDA:0,A.g3
+DA:11,0
+BRDA:11,1,0,-
+DA:12,0
+DA:14,3
+FN:14,A.own
+FNDA:3,A.own
+DA:15,3
+BRDA:15,2,0,2
+DA:16,1
+FNF:3
+FNH:2
+LF:9
+LH:4
+BRF:3
+BRH:1
+end_of_record
+
+"#]],
+    );
+}
+
 // A library's ABI leaves out its functions that change state, and the selectors of functions with
 // struct parameters are not those of the ABI types. A helper that such functions call still runs
 // for all of them.

@@ -117,7 +117,8 @@ pub fn find_anchors(
                         .if_edge(item_id, path_id, &item.loc, arms, &|callee| {
                             analysis.callee_calls(callee)
                         })
-                        .or_else(recover);
+                        .or_else(recover)
+                        .and_then(|found| check_shared(found).ok());
                 }
             }
             match item.kind {
