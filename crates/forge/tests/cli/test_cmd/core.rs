@@ -776,9 +776,6 @@ fn filtered_tests_qualified_script_omits_unselected_importer(prj: _) {
     legacy("Deploy.removed");
     let missing = "Cannot rerun script/Deploy.s.sol:Deploy.removed without a matching build";
     rerun_error(&prj, missing);
-    legacy("Deploy");
-    let ambiguous = "Ambiguous script failure script/Deploy.s.sol:Deploy. Run the original test selection again to record the compiler version and profile.";
-    rerun_error(&prj, ambiguous);
     legacy("Deploy.prod");
     prj.forge_command()
         .args(["test", "--rerun", "--json"])
@@ -1007,6 +1004,32 @@ fn rerun_keeps_both_profiles_when_each_loses_its_suffix(prj: _, cmd: _) {
 }
 
 #[forgetest]
+fn rerun_binds_legacy_script_to_matching_profiles(prj: _, cmd: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    prj.add_test("Default.t.sol", IMPORT_DEPLOY);
+    prj.update_config(|c| c.dynamic_test_linking = false);
+    let both = r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
+    let prod = r#"{"script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
+    for filter in [&[][..], &["--mc", r"^Deploy\.prod$"], &["--nmc", r"\.default$"]] {
+        legacy_script(&prj, "Deploy", "testDeploy");
+        cmd.forge_fuse()
+            .args(["test", "--rerun", "--json"])
+            .args(filter)
+            .assert_json_stdout_with_status(false, if filter.is_empty() { both } else { prod });
+        // The excluded build and the failing build must keep separate records.
+        cmd.forge_fuse()
+            .args(["test", "--rerun", "--json"])
+            .assert_json_stdout_with_status(false, both);
+    }
+    // Even the only remaining cached build can have a profile suffix.
+    legacy_script(&prj, "Deploy", "testDeploy");
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--json"])
+        .args(["--nmp", "test/Default.t.sol", "--mc", r"^Deploy\.prod$"])
+        .assert_json_stdout_with_status(false, prod);
+}
+
+#[forgetest]
 fn rerun_keeps_script_profile_suffix(prj: _, cmd: _) {
     add_prod_deploy(&prj, FAILING_SCRIPT);
     prj.add_test("Default.t.sol", IMPORT_DEPLOY);
@@ -1111,12 +1134,17 @@ fn rerun_preserves_unresolved_scripts_and_runs_other_failures(prj: _, cmd: _) {
     let warning = format!("Warning: {missing}. Keeping the failure for the next rerun.\n");
     let other = r#"{"test/Selected.t.sol:Selected":"{...}"}"#;
 
-    for (importer, version) in
-        [("contract Importer {}", SOLC_VERSION), (IMPORT_DEPLOY, OTHER_SOLC_VERSION)]
-    {
+    for (importer, version, scripts) in [
+        ("contract Importer {}", SOLC_VERSION, "script"),
+        (IMPORT_DEPLOY, OTHER_SOLC_VERSION, "script"),
+        ("contract Importer {}", SOLC_VERSION, "scripts"),
+    ] {
         prj.create_file(FAILURES, &original);
         prj.add_test("Importer.t.sol", &format!("pragma solidity ^0.8.0; {importer}"));
-        prj.update_config(|config| config.solc = Some(version.into()));
+        prj.update_config(|config| {
+            config.solc = Some(version.into());
+            config.script = scripts.into();
+        });
         // A still-failing test and a subsequently passing one must both leave the script intact.
         for (test, success) in
             [(FAILING_TEST, false), ("contract Selected { function testOther() public {} }", true)]
@@ -1137,6 +1165,37 @@ fn rerun_preserves_unresolved_scripts_and_runs_other_failures(prj: _, cmd: _) {
         // With only the unresolved job left, fail without rewriting the file.
         rerun_error(&prj, missing);
     }
+}
+
+#[forgetest]
+fn rerun_ignores_excluded_importer_after_source_order_retry(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test("helpers/Base.sol", r#"import "./Derived.sol"; contract Base {}"#);
+    prj.add_test("helpers/Derived.sol", r#"import "./Base.sol"; contract Derived is Base {}"#);
+    // Solc needs Anchor to compile this cycle, but it is excluded from the rerun.
+    prj.add_test("Anchor.t.sol", &format!(r#"{IMPORT_DEPLOY} import "./helpers/Derived.sol";"#));
+    prj.add_test("Selected.t.sol", FAILING_TEST);
+    cmd.arg("test").assert_failure();
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--no-cache", "--nmp", "test/Anchor.t.sol", "--json"])
+        .assert_json_stdout_with_status(false, r#"{"test/Selected.t.sol:Selected":"{...}"}"#);
+}
+
+#[forgetest]
+fn rerun_preserves_missing_script_when_only_abstract_test_remains(prj: _) {
+    // Before Solidity 0.6, an abstract contract needed no explicit modifier.
+    prj.add_test(
+        "Selected.t.sol",
+        "pragma solidity 0.5.17; contract Selected { function testOther() public; }",
+    );
+    prj.create_file(
+        FAILURES,
+        r#"{"version":1,"failures":[
+        {"contract":"script/Deploy.s.sol:Deploy","test":"testDeploy()"},
+        {"contract":"test/Selected.t.sol:Selected","test":"testOther"}
+    ]}"#,
+    );
+    rerun_error(&prj, "Cannot rerun script/Deploy.s.sol:Deploy without a matching build");
 }
 
 #[forgetest]

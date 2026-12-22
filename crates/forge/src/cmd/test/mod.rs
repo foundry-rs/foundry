@@ -56,7 +56,7 @@ use foundry_compilers::{
         Language,
         multi::{MultiCompiler, MultiCompilerLanguage, MultiCompilerParser},
     },
-    utils::{source_files_iter, source_name},
+    utils::source_files_iter,
 };
 use foundry_config::{
     Config, InlineConfig, InvariantDepthMode, InvariantWorkers, figment,
@@ -335,13 +335,10 @@ impl TestInputs {
         config: &Config,
         filter: &ProjectPathsAwareFilter,
     ) -> impl Iterator<Item = PathBuf> {
-        let exclude = filter.args().path_pattern_inverse.as_ref();
         [&config.src, &config.test]
             .into_iter()
             .flat_map(|root| source_files_iter(root, MultiCompilerLanguage::FILE_EXTENSIONS))
-            .filter(move |path| {
-                exclude.is_none_or(|glob| !glob.is_match(source_name(path, &config.root)))
-            })
+            .filter(move |path| filter.matches_script_input(path))
     }
 
     pub(super) fn collect(
@@ -2091,17 +2088,18 @@ impl TestArgs {
                         .matching_test_functions(filter, &id, abi, self.fuzz_only)
                         .next()
                         .is_some()
-                        && is_runnable_test_contract(output, &config, &id, artifact, abi)
+                        && if self.list {
+                            is_runnable_test_contract(output, &config, &id, artifact, abi)
+                        } else {
+                            has_creation_code(artifact)
+                        }
                 },
             );
             if !runnable {
                 bail!("{}", problems.join("\n"));
             }
             for problem in problems {
-                sh_warn!(
-                    "{}. Keeping the failure for the next rerun.",
-                    problem.trim_end_matches('.')
-                )?;
+                sh_warn!("{problem}. Keeping the failure for the next rerun.")?;
             }
         }
         if self.list {
@@ -3525,6 +3523,13 @@ fn list_from_output(
     Ok(TestOutcome::empty(None, false))
 }
 
+fn has_creation_code(artifact: &ConfigurableContractArtifact) -> bool {
+    artifact.get_bytecode_object().is_some_and(|object| match object.as_ref() {
+        BytecodeObject::Bytecode(bytecode) => !bytecode.is_empty(),
+        BytecodeObject::Unlinked(_) => true,
+    })
+}
+
 fn matching_fuzz_replay_targets(
     output: &ProjectCompileOutput,
     config: &Config,
@@ -3535,12 +3540,7 @@ fn matching_fuzz_replay_targets(
     let matcher = TestFunctionMatcher::new(config, inline_config, None);
     let mut targets = Vec::new();
     for (id, artifact, abi) in matching_test_contracts(output, config, &matcher, filter) {
-        let has_creation_code =
-            artifact.get_bytecode_object().is_some_and(|object| match object.as_ref() {
-                BytecodeObject::Bytecode(bytecode) => !bytecode.is_empty(),
-                BytecodeObject::Unlinked(_) => true,
-            });
-        if !has_creation_code {
+        if !has_creation_code(artifact) {
             continue;
         }
         let contract = id.identifier();

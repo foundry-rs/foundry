@@ -128,7 +128,8 @@ impl ProjectPathsAwareFilter {
             let (path, _) = inputs.min_by_key(|(p, depth)| (self.script_only(p), *depth, *p))?;
             Some(source_name(path, root).to_owned())
         };
-        // A bound job already identifies the build. Refresh its importer only on failure.
+        // The version and profile identify the build. Record its current importer even if
+        // the original input moved or stopped importing the script.
         if let Some(saved) = saved {
             return Some(ScriptArtifact { input: Some(best_input(saved.job())?), ..saved.clone() });
         }
@@ -170,6 +171,14 @@ impl ProjectPathsAwareFilter {
         Some(key.to_owned())
     }
 
+    /// A source-order retry can restore inputs excluded from the original compilation.
+    pub(in crate::cmd::test) fn matches_script_input(&self, input: &Path) -> bool {
+        self.args()
+            .path_pattern_inverse
+            .as_ref()
+            .is_none_or(|glob| !glob.is_match(source_name(input, &self.paths.root)))
+    }
+
     /// Bind script failures once the full test build has resolved its suite names.
     /// Keep excluded and unresolved failures separate from the runnable selection.
     pub(in crate::cmd::test) fn bind_script_jobs(
@@ -179,7 +188,11 @@ impl ProjectPathsAwareFilter {
     ) -> (RerunFailures, Vec<String>) {
         let mut pending = RerunFailures::default();
         let mut problems = Vec::new();
-        if self.rerun_scripts().next().is_none() {
+        if self
+            .rerun_failures
+            .as_ref()
+            .is_none_or(|record| record.scripts.is_empty() && self.rerun_scripts().next().is_none())
+        {
             return (pending, problems);
         }
 
@@ -194,33 +207,15 @@ impl ProjectPathsAwareFilter {
         for group in record.failures.chunk_by(|a, b| a.contract == b.contract) {
             let contract = &group[0].contract;
             let Some((source, suite)) = contract.rsplit_once(':') else { continue };
-            let source = Path::new(source);
-            if !self.script_only(source) {
+            let source = source_name(Path::new(source), root);
+            let saved = record.scripts.get(contract);
+            // A saved script can fall outside the current script directory.
+            if saved.is_none() && !self.script_only(source) {
                 bound.failures.extend_from_slice(group);
                 continue;
             }
 
-            let saved = record.scripts.get(contract);
             let name = saved.and_then(|job| job.selected_as.as_deref()).unwrap_or(suite);
-            let mut keep = |test: String| {
-                if let Some(job) = saved {
-                    pending.scripts.entry(contract.clone()).or_insert_with(|| job.clone());
-                }
-                pending.failures.push(RerunFailure { contract: contract.clone(), test });
-            };
-            let include = self.matches_path(source) && self.matches_contract(name);
-            let mut tests = Vec::new();
-            for failure in group {
-                if include && (!failure.test.contains('(') || selected(&failure.test)) {
-                    tests.push(&failure.test);
-                } else {
-                    keep(failure.test.clone());
-                }
-            }
-            if tests.is_empty() {
-                continue;
-            }
-
             let path = root.join(source);
             let builds = script_files(output, &path, root, suite).filter_map(|file| {
                 let job = (&file.version, file.profile.as_str());
@@ -231,49 +226,58 @@ impl ProjectPathsAwareFilter {
                 if !matches {
                     return None;
                 }
-                input_importers(output.graph(), &path, job).next()?;
+                input_importers(output.graph(), &path, job)
+                    .find(|(input, _)| self.matches_script_input(input))?;
                 Some((self.script_name(file)?, file))
             });
-            let (actual, file) = match builds.at_most_one() {
-                Ok(Some(build)) => build,
-                other => {
-                    problems.push(if other.is_err() {
-                        format!("Ambiguous script failure {contract}. Run the original test selection again to record the compiler version and profile.")
-                    } else {
-                        format!("Cannot rerun {contract} without a matching build")
-                    });
-                    tests.into_iter().cloned().for_each(keep);
-                    continue;
-                }
-            };
-            let id = format!("{}:{actual}", source_name(source, root).display());
-            for test in tests {
-                if test.contains('(') {
-                    bound.failures.push(RerunFailure { contract: id.clone(), test: test.clone() });
-                } else if let Some(functions) =
-                    file.artifact.abi.as_ref().and_then(|abi| abi.function(test))
+            let builds = builds.collect_vec();
+            if builds.is_empty() || !self.matches_path(source) {
+                if self.args().matches_path(source)
+                    && self.matches_contract(name)
+                    && group.iter().any(|f| !f.test.contains('(') || selected(&f.test))
                 {
-                    // Expand legacy names against the chosen build's overloads only.
-                    for test in functions.iter().map(Function::signature) {
-                        if selected(&test) {
-                            bound.failures.push(RerunFailure { contract: id.clone(), test });
-                        } else {
-                            keep(test);
-                        }
+                    problems.push(format!("Cannot rerun {contract} without a matching build"));
+                }
+                pending.failures.extend_from_slice(group);
+                if let Some(job) = saved {
+                    pending.scripts.insert(contract.clone(), job.clone());
+                }
+                continue;
+            }
+
+            // Split legacy failures by build. Even a single cached build can have a suffix.
+            let expand = saved.is_none() && (suite == original_name(suite) || builds.len() > 1);
+            for (actual, file) in builds {
+                let id = format!("{}:{actual}", source.display());
+                let (key, name) = if expand { (&id, actual.as_str()) } else { (contract, name) };
+                let include = self.matches_contract(name);
+                let job = ScriptArtifact {
+                    version: file.version.clone(),
+                    profile: file.profile.clone(),
+                    input: saved.and_then(|job| job.input.clone()),
+                    selected_as: saved.and_then(|job| job.selected_as.clone()),
+                    recorded_as: (id != *key).then(|| key.clone()),
+                };
+                let mut bind = |test: String| {
+                    let (record, key) = if include && selected(&test) {
+                        (&mut bound, &id)
+                    } else {
+                        (&mut pending, key)
+                    };
+                    record.scripts.entry(key.clone()).or_insert_with(|| job.clone());
+                    record.failures.push(RerunFailure { contract: key.clone(), test });
+                };
+                for failure in group {
+                    let test = &failure.test;
+                    if !include || test.contains('(') {
+                        bind(test.clone());
+                    } else if let Some(functions) =
+                        file.artifact.abi.as_ref().and_then(|abi| abi.function(test))
+                    {
+                        functions.iter().map(Function::signature).for_each(&mut bind);
                     }
                 }
             }
-            let recorded_as = (id != *contract).then(|| contract.clone());
-            bound.scripts.insert(
-                id,
-                ScriptArtifact {
-                    version: file.version.clone(),
-                    profile: file.profile.clone(),
-                    input: None,
-                    selected_as: saved.and_then(|job| job.selected_as.clone()),
-                    recorded_as,
-                },
-            );
         }
         self.set_rerun_record(bound);
         (pending, problems)
