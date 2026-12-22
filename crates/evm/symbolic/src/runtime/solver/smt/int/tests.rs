@@ -336,7 +336,7 @@ fn int_encoding_elides_non_wrapping_mods_and_matches_bit_vectors_with_symbolic_b
         .expect("z3 runs");
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "unsat");
 
-    // Deep arithmetic chains must not overflow the stack when computing intervals.
+    // Deep arithmetic chains must not overflow the stack in `IntBounds` or `write_int_query`.
     let x = SymExpr::var(&mut cx, "deep_x");
     let y = SymExpr::var(&mut cx, "deep_y");
     let three = cx.mk_expr_kind(SymExprKind::Const(U256::from(3)));
@@ -353,6 +353,15 @@ fn int_encoding_elides_non_wrapping_mods_and_matches_bit_vectors_with_symbolic_b
         cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ule, y, one)),
     ]);
     assert_eq!(bounded_deep.interval(&deep), (U256::ZERO, U256::ONE));
+    let deep_r = SymExpr::var(&mut cx, "deep_r");
+    let deep_eq = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, deep_r, deep));
+    let mut deep_vars = SymbolicVars::default();
+    deep_eq.collect_vars(&mut deep_vars);
+    let mut deep_out = String::new();
+    assert!(
+        write_int_query(&cx, &mut deep_out, &deep_vars, &[deep_eq]).is_err(),
+        "deep unshared chain should fall back to bit-vector encoding instead of overflowing stack"
+    );
 }
 
 /// Evaluates every case under both encodings, in batches of z3 runs, and fails on any difference.

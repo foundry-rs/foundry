@@ -54,6 +54,7 @@ pub(in crate::runtime::solver) fn write_int_query(
         plan: &plan,
         bounds,
         next_let: Cell::new(0),
+        depth: Cell::new(0),
         signed_views: RefCell::new(HashMap::default()),
     };
     let mut body = String::new();
@@ -97,11 +98,15 @@ const WORD: &str = "115792089237316195423570985008687907853269984665640564039457
 /// `2^255`.
 const HALF: &str = "57896044618658097711785492504343953926634992332820282019728792003956564819968";
 
+/// Maximum unshared recursion depth accepted by [`IntWriter`] before falling back to bit-vectors.
+const MAX_INT_EXPR_DEPTH: usize = 512;
+
 struct IntWriter<'a> {
     cx: &'a SymCx,
     plan: &'a SmtCsePlan,
     bounds: IntBounds,
     next_let: Cell<usize>,
+    depth: Cell<usize>,
     signed_views: RefCell<HashMap<SymExpr, Option<SignedView>>>,
 }
 
@@ -453,6 +458,20 @@ struct SignedView {
 }
 
 impl IntWriter<'_> {
+    fn with_depth<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let depth = self.depth.get();
+        if depth >= MAX_INT_EXPR_DEPTH {
+            return Err("expression depth exceeds integer encoding limit");
+        }
+        self.depth.set(depth + 1);
+        let res = f();
+        self.depth.set(depth);
+        res
+    }
+
     fn expr(&self, expr: &SymExpr) -> Result<String, &'static str> {
         if let Some(idx) = self.plan.expr_visits.get(expr).and_then(|visit| visit.binding) {
             return Ok(format!("__sym_expr_{idx}"));
@@ -461,60 +480,68 @@ impl IntWriter<'_> {
     }
 
     fn expr_kind(&self, expr: &SymExpr) -> Result<String, &'static str> {
-        if matches!(
-            expr.kind(),
-            SymExprKind::Ite(..)
-                | SymExprKind::BinOp(
-                    SymBinOp::Add | SymBinOp::Sub | SymBinOp::Mul | SymBinOp::SDiv | SymBinOp::SRem,
-                    ..
-                )
-        ) && let Some(view) = self.signed_view(expr)?
-            && view.sign_extended
-        {
-            return self.word_of_signed(&view);
-        }
-        Ok(match expr.kind() {
-            SymExprKind::Const(value) => value.to_string(),
-            SymExprKind::Var(symbol)
-            | SymExprKind::Keccak { name: symbol, .. }
-            | SymExprKind::Hash { name: symbol, .. } => self.cx.symbol_name(*symbol).to_string(),
-            SymExprKind::GasLeft(_) => return Err("gasleft"),
-            SymExprKind::Not(value) => format!("(- {} {})", U256::MAX, self.expr(value)?),
-            SymExprKind::BinOp(op, left, right) => self.binop(*op, left, right)?,
-            SymExprKind::TernOp(op, left, right, modulus)
-                if !self.bounds.interval(modulus).0.is_zero() =>
+        self.with_depth(|| {
+            if matches!(
+                expr.kind(),
+                SymExprKind::Ite(..)
+                    | SymExprKind::BinOp(
+                        SymBinOp::Add
+                            | SymBinOp::Sub
+                            | SymBinOp::Mul
+                            | SymBinOp::SDiv
+                            | SymBinOp::SRem,
+                        ..
+                    )
+            ) && let Some(view) = self.signed_view(expr)?
+                && view.sign_extended
             {
-                let (a, b, m) = (self.expr(left)?, self.expr(right)?, self.expr(modulus)?);
-                self.ternop_nonzero(*op, left, right, &a, &b, &m)
+                return self.word_of_signed(&view);
             }
-            SymExprKind::TernOp(op, left, right, modulus) => {
-                let (a, b) = (self.expr(left)?, self.expr(right)?);
-                self.with_lets(&[modulus], |[m]| {
-                    let value = self.ternop_nonzero(*op, left, right, &a, &b, &m);
-                    Ok(format!("(ite (= {m} 0) 0 {value})"))
-                })?
-            }
-            SymExprKind::Ite(cond, left, right) => {
-                // `ite(x >= y, x - y, else)` and `ite(x < y, then, x - y)` never underflow in
-                // their guarded arm.
-                let then_term = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = left.kind()
-                    && !self.plan.expr_visits.get(left).is_some_and(|v| v.binding.is_some())
-                    && Self::cond_implies_ge(cond, l, r)
+            Ok(match expr.kind() {
+                SymExprKind::Const(value) => value.to_string(),
+                SymExprKind::Var(symbol)
+                | SymExprKind::Keccak { name: symbol, .. }
+                | SymExprKind::Hash { name: symbol, .. } => {
+                    self.cx.symbol_name(*symbol).to_string()
+                }
+                SymExprKind::GasLeft(_) => return Err("gasleft"),
+                SymExprKind::Not(value) => format!("(- {} {})", U256::MAX, self.expr(value)?),
+                SymExprKind::BinOp(op, left, right) => self.binop(*op, left, right)?,
+                SymExprKind::TernOp(op, left, right, modulus)
+                    if !self.bounds.interval(modulus).0.is_zero() =>
                 {
-                    format!("(- {} {})", self.expr(l)?, self.expr(r)?)
-                } else {
-                    self.expr(left)?
-                };
-                let else_term = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = right.kind()
-                    && !self.plan.expr_visits.get(right).is_some_and(|v| v.binding.is_some())
-                    && Self::not_cond_implies_ge(cond, l, r)
-                {
-                    format!("(- {} {})", self.expr(l)?, self.expr(r)?)
-                } else {
-                    self.expr(right)?
-                };
-                format!("(ite {} {} {})", self.bool(cond)?, then_term, else_term)
-            }
+                    let (a, b, m) = (self.expr(left)?, self.expr(right)?, self.expr(modulus)?);
+                    self.ternop_nonzero(*op, left, right, &a, &b, &m)
+                }
+                SymExprKind::TernOp(op, left, right, modulus) => {
+                    let (a, b) = (self.expr(left)?, self.expr(right)?);
+                    self.with_lets(&[modulus], |[m]| {
+                        let value = self.ternop_nonzero(*op, left, right, &a, &b, &m);
+                        Ok(format!("(ite (= {m} 0) 0 {value})"))
+                    })?
+                }
+                SymExprKind::Ite(cond, left, right) => {
+                    // `ite(x >= y, x - y, else)` and `ite(x < y, then, x - y)` never underflow in
+                    // their guarded arm.
+                    let then_term = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = left.kind()
+                        && !self.plan.expr_visits.get(left).is_some_and(|v| v.binding.is_some())
+                        && Self::cond_implies_ge(cond, l, r)
+                    {
+                        format!("(- {} {})", self.expr(l)?, self.expr(r)?)
+                    } else {
+                        self.expr(left)?
+                    };
+                    let else_term = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = right.kind()
+                        && !self.plan.expr_visits.get(right).is_some_and(|v| v.binding.is_some())
+                        && Self::not_cond_implies_ge(cond, l, r)
+                    {
+                        format!("(- {} {})", self.expr(l)?, self.expr(r)?)
+                    } else {
+                        self.expr(right)?
+                    };
+                    format!("(ite {} {} {})", self.bool(cond)?, then_term, else_term)
+                }
+            })
         })
     }
 
@@ -716,46 +743,48 @@ impl IntWriter<'_> {
     }
 
     fn bool_kind(&self, expr: &SymBoolExpr) -> Result<String, &'static str> {
-        Ok(match expr.kind() {
-            SymBoolExprKind::Const(value) => value.to_string(),
-            SymBoolExprKind::Not(value) => format!("(not {})", self.bool(value)?),
-            SymBoolExprKind::And(values) => {
-                let mut out = String::from("(and");
-                for value in values.iter() {
-                    out.push(' ');
-                    out.push_str(&self.bool(value)?);
+        self.with_depth(|| {
+            Ok(match expr.kind() {
+                SymBoolExprKind::Const(value) => value.to_string(),
+                SymBoolExprKind::Not(value) => format!("(not {})", self.bool(value)?),
+                SymBoolExprKind::And(values) => {
+                    let mut out = String::from("(and");
+                    for value in values.iter() {
+                        out.push(' ');
+                        out.push_str(&self.bool(value)?);
+                    }
+                    out.push(')');
+                    out
                 }
-                out.push(')');
-                out
-            }
-            SymBoolExprKind::Cmp(
-                op @ (SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt),
-                left,
-                right,
-            ) if let Some(a) = self.signed_view(left)?
-                && let Some(b) = self.signed_view(right)?
-                && (a.sign_extended || b.sign_extended) =>
-            {
-                let func = match op {
-                    SymCmpOp::Eq => "=",
-                    SymCmpOp::Slt => "<",
-                    _ => ">",
-                };
-                format!("({func} {} {})", a.term, b.term)
-            }
-            SymBoolExprKind::Cmp(op, left, right) => {
-                let (a, b) = (self.expr(left)?, self.expr(right)?);
-                match op {
-                    SymCmpOp::Eq => format!("(= {a} {b})"),
-                    SymCmpOp::Ult => format!("(< {a} {b})"),
-                    SymCmpOp::Ugt => format!("(> {a} {b})"),
-                    SymCmpOp::Ule => format!("(<= {a} {b})"),
-                    SymCmpOp::Uge => format!("(>= {a} {b})"),
-                    // `a <s b` iff `a + 2^255 < b + 2^255` modulo `2^256`, a linear form.
-                    SymCmpOp::Slt => format!("(< {} {})", flip_sign(&a), flip_sign(&b)),
-                    SymCmpOp::Sgt => format!("(> {} {})", flip_sign(&a), flip_sign(&b)),
+                SymBoolExprKind::Cmp(
+                    op @ (SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt),
+                    left,
+                    right,
+                ) if let Some(a) = self.signed_view(left)?
+                    && let Some(b) = self.signed_view(right)?
+                    && (a.sign_extended || b.sign_extended) =>
+                {
+                    let func = match op {
+                        SymCmpOp::Eq => "=",
+                        SymCmpOp::Slt => "<",
+                        _ => ">",
+                    };
+                    format!("({func} {} {})", a.term, b.term)
                 }
-            }
+                SymBoolExprKind::Cmp(op, left, right) => {
+                    let (a, b) = (self.expr(left)?, self.expr(right)?);
+                    match op {
+                        SymCmpOp::Eq => format!("(= {a} {b})"),
+                        SymCmpOp::Ult => format!("(< {a} {b})"),
+                        SymCmpOp::Ugt => format!("(> {a} {b})"),
+                        SymCmpOp::Ule => format!("(<= {a} {b})"),
+                        SymCmpOp::Uge => format!("(>= {a} {b})"),
+                        // `a <s b` iff `a + 2^255 < b + 2^255` modulo `2^256`, a linear form.
+                        SymCmpOp::Slt => format!("(< {} {})", flip_sign(&a), flip_sign(&b)),
+                        SymCmpOp::Sgt => format!("(> {} {})", flip_sign(&a), flip_sign(&b)),
+                    }
+                }
+            })
         })
     }
 
@@ -799,27 +828,34 @@ impl IntWriter<'_> {
 
     /// Returns whether `expr` is always `0` or `1`.
     fn is_bit(&self, expr: &SymExpr) -> bool {
-        match expr.kind() {
-            SymExprKind::Const(value) => *value <= U256::ONE,
-            SymExprKind::Ite(_, left, right) => self.is_bit(left) && self.is_bit(right),
-            SymExprKind::BinOp(SymBinOp::And, _, mask) if mask.as_const() == Some(U256::ONE) => {
-                true
+        let mut stack = vec![expr];
+        let mut seen = HashSet::new();
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
             }
-            SymExprKind::BinOp(SymBinOp::Shr, _, shift) => {
-                shift.as_const() == Some(U256::from(255))
+            match current.kind() {
+                SymExprKind::Const(value) if *value <= U256::ONE => {}
+                SymExprKind::BinOp(SymBinOp::And, _, mask)
+                    if mask.as_const() == Some(U256::ONE) => {}
+                SymExprKind::BinOp(SymBinOp::Shr, _, shift)
+                    if shift.as_const() == Some(U256::from(255)) => {}
+                SymExprKind::Ite(_, left, right)
+                | SymExprKind::BinOp(SymBinOp::And | SymBinOp::Or | SymBinOp::Xor, left, right) => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                _ => return false,
             }
-            SymExprKind::BinOp(SymBinOp::And | SymBinOp::Or | SymBinOp::Xor, left, right) => {
-                self.is_bit(left) && self.is_bit(right)
-            }
-            _ => false,
         }
+        true
     }
 
     fn signed_view(&self, expr: &SymExpr) -> Result<Option<SignedView>, &'static str> {
         if let Some(view) = self.signed_views.borrow().get(expr) {
             return Ok(view.clone());
         }
-        let view = self.signed_view_kind(expr)?;
+        let view = self.with_depth(|| self.signed_view_kind(expr))?;
         self.signed_views.borrow_mut().insert(expr.clone(), view.clone());
         Ok(view)
     }
