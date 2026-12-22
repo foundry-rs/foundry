@@ -1,4 +1,4 @@
-use super::assert_symbolic_witness;
+use super::{assert_symbolic_witness, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -34,7 +34,7 @@ contract DevdacianRarelyFalse is Test {
 
     // Modular constraint with non-power-of-two offset uniquely solvable by SMT
     // (bv-urem over bounded n); fuzzers cannot stumble on it.
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkRarelyFalse"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkRarelyFalse")))
         .failure()
         .stdout_eq(str![[r#"
 ...
