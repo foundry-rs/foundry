@@ -3509,7 +3509,8 @@ FNDA:0,Impl._hook
 }
 
 // Two external functions with the same body can run as one block, which the entry of both selectors
-// reaches. Its hits are no function's own count.
+// reaches. Its hits are no function's own count, so its statement, line and function items all
+// report no hits, and the line summary agrees with the lines.
 #[forgetest]
 fn functions_with_the_same_body_get_no_calls_lcov(prj: _, cmd: _) {
     prj.add_source(
@@ -3543,22 +3544,29 @@ contract MTest {
         str![[r#"
 TN:
 SF:src/M.sol
-...
+DA:6,0
 FN:6,M.g2
 FNDA:0,M.g2
-...
+DA:7,0
 FN:7,M.g3
 FNDA:0,M.g3
-...
+FNF:2
+FNH:0
+LF:2
+LH:0
+BRF:0
+BRH:0
+end_of_record
+
 "#]],
     );
 }
 
-// Via-IR merges two external functions with the same loop into one. The loop's head runs several
-// times for each call, so the calls of the other function do not bound what it adds to the merged
-// entry, and neither function reports calls.
+// Via-IR merges two external functions with the same loop into one. The loop runs several times for
+// each call, so the calls of the other function do not bound what it adds to the merged code, and
+// neither the functions nor the loop's statements report hits.
 #[forgetest]
-fn shared_loop_gets_no_calls_lcov(prj: _, cmd: _) {
+fn shared_loop_has_no_hits_lcov(prj: _, cmd: _) {
     prj.add_source(
         "L.sol",
         r#"
@@ -3596,11 +3604,26 @@ contract LTest {
     assert_lcov(
         cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
         str![[r#"
-...
+TN:
+SF:src/L.sol
+DA:6,0
+FN:6,L.g2
 FNDA:0,L.g2
-...
+DA:7,0
+DA:8,0
+DA:11,0
+FN:11,L.g3
 FNDA:0,L.g3
-...
+DA:12,0
+DA:13,0
+FNF:2
+FNH:0
+LF:6
+LH:0
+BRF:0
+BRH:0
+end_of_record
+
 "#]],
     );
 }
@@ -3687,6 +3710,212 @@ FNDA:2,Helper._bump
     prj.update_config(|config| config.via_ir = false);
     let solar = prj.ensure_foundry_bin("solar");
     assert_lcov(cmd.forge_fuse().args(optimized).arg("--use").arg(&solar), expected);
+}
+
+// The optimizer merges the revert of the same error in several functions into one stub. Each
+// function's guard jumps to it, and the executions of the guards of the other functions are not
+// the revert of this function.
+#[forgetest]
+fn shared_revert_stub_counts_the_guards_of_one_function_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "G.sol",
+        r#"
+contract G {
+    error NotOwner();
+    address public owner = msg.sender;
+    uint256 public x;
+    function setA(uint256 v) external { if (msg.sender != owner) revert NotOwner(); x = v; }
+    function setB(uint256 v) external { if (msg.sender != owner) revert NotOwner(); x = v + 1; }
+}
+"#,
+    );
+    prj.add_test(
+        "G.t.sol",
+        r#"
+import "../src/G.sol";
+
+contract Caller {
+    function a(G g) external { try g.setA(1) {} catch {} }
+    function b(G g) external { try g.setB(1) {} catch {} }
+}
+
+contract GTest {
+    function testRun() public {
+        G g = new G();
+        Caller c = new Caller();
+        for (uint256 i; i < 4; i++) g.setA(1);
+        for (uint256 i; i < 2; i++) c.a(g);
+        for (uint256 i; i < 3; i++) c.b(g);
+    }
+}
+"#,
+    );
+
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/G.sol
+DA:8,6
+BRDA:8,0,0,2
+FN:8,G.setA
+FNDA:6,G.setA
+DA:9,3
+BRDA:9,1,0,3
+FN:9,G.setB
+FNDA:3,G.setB
+FNF:2
+FNH:2
+LF:2
+LH:2
+BRF:2
+BRH:2
+end_of_record
+...
+"#]],
+    );
+}
+
+// With the optimizer, `setA` and `setC` compile to one body that both run, so no count belongs to
+// either. Their lines, functions and branches report no hits together, and `setB` keeps its own.
+#[forgetest]
+fn identical_require_bodies_report_no_hits_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "R.sol",
+        r#"
+contract R {
+    uint256 public x;
+    function setA(uint256 v) external { require(v > 10, "small"); x = v; }
+    function setB(uint256 v) external { require(v > 11, "other"); x = v + 1; }
+    function setC(uint256 v) external { require(v > 10, "small"); x = v; }
+}
+"#,
+    );
+    prj.add_test(
+        "R.t.sol",
+        r#"
+import "../src/R.sol";
+
+contract RTest {
+    function testRun() public {
+        R r = new R();
+        r.setA(20);
+        r.setA(30);
+        r.setB(40);
+        r.setC(50);
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/R.sol
+DA:6,0
+BRDA:6,0,0,-
+BRDA:6,0,1,-
+FN:6,R.setA
+FNDA:0,R.setA
+DA:7,1
+BRDA:7,1,0,0
+BRDA:7,1,1,1
+FN:7,R.setB
+FNDA:1,R.setB
+DA:8,0
+BRDA:8,2,0,-
+BRDA:8,2,1,-
+FN:8,R.setC
+FNDA:0,R.setC
+FNF:3
+FNH:1
+LF:3
+LH:1
+BRF:6
+BRH:1
+end_of_record
+
+"#]],
+    );
+}
+
+// An arm of an `if` without code counts the edge of the `if`'s jump. When two functions run that
+// jump as one body, the edge counts both, so the arm reports no hits like the rest of the body.
+// The calls of `g2` are still its own, and so is an `if` that one function runs alone.
+#[forgetest]
+fn codeless_if_arm_in_shared_code_reports_no_hits_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "A.sol",
+        r#"
+contract A {
+    uint256 public x;
+    function g2(uint256 v) external {
+        if (v > 10) return;
+        x = v;
+    }
+    function g3(uint256 v) external {
+        if (v > 10) return;
+        x = v;
+    }
+    function own(uint256 v) external {
+        if (v > 20) return;
+        x = v + 1;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "A.t.sol",
+        r#"
+import "../src/A.sol";
+
+contract ATest {
+    function testRun() public {
+        A a = new A();
+        a.g2(1);
+        for (uint256 i; i < 3; i++) a.g3(20);
+        for (uint256 i; i < 2; i++) a.own(30);
+        a.own(1);
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/A.sol
+DA:6,1
+FN:6,A.g2
+FNDA:1,A.g2
+DA:7,0
+BRDA:7,0,0,-
+DA:8,0
+DA:10,0
+FN:10,A.g3
+FNDA:0,A.g3
+DA:11,0
+BRDA:11,1,0,-
+DA:12,0
+DA:14,3
+FN:14,A.own
+FNDA:3,A.own
+DA:15,3
+BRDA:15,2,0,2
+DA:16,1
+FNF:3
+FNH:2
+LF:9
+LH:4
+BRF:3
+BRH:1
+end_of_record
+
+"#]],
+    );
 }
 
 // A library's ABI leaves out its functions that change state, and the selectors of functions with
@@ -4283,6 +4512,13 @@ contract PointerCallers {
     function g1() external { function() internal f = a; f(); }
     function g2() external { function() internal f = a; f(); }
 }
+contract ModifierCallers {
+    uint256 public t;
+    modifier bump() { a(); _; }
+    function a() internal { t = 42; }
+    function g1() external bump {}
+    function g2() external bump {}
+}
 "#,
     );
     prj.add_test(
@@ -4305,6 +4541,9 @@ contract SharedTest {
         PointerCallers pointers = new PointerCallers();
         pointers.g1();
         pointers.g2();
+        ModifierCallers modifiers = new ModifierCallers();
+        modifiers.g1();
+        modifiers.g2();
         for (uint256 i = 0; i < 3; i++) {
             looped.live();
             equal.live();
@@ -4336,17 +4575,28 @@ BRDA:27,3,0,-
 ...
 FNDA:5,Merged.g2
 ...
+DA:34,2
+FN:34,Callers.a
 FNDA:2,Callers.a
 ...
+DA:42,2
+FN:42,Counters.inc
 FNDA:2,Counters.inc
 ...
+DA:52,2
+FN:52,PointerCallers.a
 FNDA:2,PointerCallers.a
+...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
 ...
 "#]],
     );
     // Via-IR and Solar anchor fewer of the live arms, but no arm that does not run may report
     // hits, also when the optimizer merges its function's code with another function's, and
-    // neither may the function: merged code counts for no function, so `g2` reports no calls.
+    // neither may its function or statements: merged code counts for no function, so `g2` reports
+    // no calls.
     prj.update_config(|config| config.via_ir = true);
     assert_lcov(
         cmd.forge_fuse().args(optimized),
@@ -4354,15 +4604,25 @@ FNDA:2,PointerCallers.a
 ...
 BRDA:20,2,0,-
 ...
+DA:26,0
+...
 FNDA:0,Merged.a
 ...
 BRDA:27,3,0,-
 ...
 FNDA:0,Merged.g2
 ...
+DA:34,2
+FN:34,Callers.a
 FNDA:2,Callers.a
 ...
+DA:42,2
+FN:42,Counters.inc
 FNDA:2,Counters.inc
+...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
 ...
 "#]],
     );
@@ -4378,11 +4638,21 @@ FNDA:0,Merged.a
 ...
 BRDA:27,3,0,-
 ...
+DA:34,2
+FN:34,Callers.a
 FNDA:2,Callers.a
 ...
+DA:42,2
+FN:42,Counters.inc
 FNDA:2,Counters.inc
 ...
+DA:52,2
+FN:52,PointerCallers.a
 FNDA:2,PointerCallers.a
+...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
 ...
 "#]],
     );
@@ -4805,6 +5075,54 @@ SF:src/AContract.sol
 ...
 FN:6,AContract.fallback
 FNDA:1,AContract.fallback
+...
+"#]],
+    );
+}
+
+// Test that two comparisons of a constant in a function, which the optimizer can merge into one
+// jump target, are not selector checks, so the statement after them keeps its hits.
+#[forgetest]
+fn constant_comparisons_are_not_selector_checks(prj: _, cmd: _) {
+    prj.insert_ds_test();
+    prj.add_source(
+        "AContract.sol",
+        r#"
+contract AContract {
+    uint256 public t = 0x12345678;
+    function f() external {
+        while (true) {
+            if (0x12345678 == t) break;
+            if (0x12131415 == t) break;
+            revert();
+        }
+        t = t + 1;
+    }
+}
+    "#,
+    );
+
+    prj.add_source(
+        "AContractTest.sol",
+        r#"
+import "./test.sol";
+import "./AContract.sol";
+
+contract AContractTest is DSTest {
+    function test_f() public {
+        new AContract().f();
+    }
+}
+    "#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/AContract.sol
+...
+DA:12,1
 ...
 "#]],
     );
