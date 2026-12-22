@@ -263,20 +263,19 @@ impl<N: Network> Backend<N> {
         if self.networks.is_tempo() && !self.is_fork() {
             let chain_id = self.evm_env.read().cfg_env.chain_id;
             let timestamp = self.genesis.timestamp;
-            let test_accounts: Vec<Address> = self.genesis.accounts.clone();
             let hardfork = self.tempo_hardfork();
             let mut db = self.db.write().await;
             crate::eth::backend::tempo::initialize_tempo_precompiles(
                 &mut **db,
                 &tempo_genesis_env(chain_id, timestamp, hardfork),
-                &test_accounts,
+                &self.genesis,
                 hardfork.into(),
             )
             .map_err(|e| {
                 tracing::error!(target: "backend", "failed to initialize Tempo precompiles: {e}");
                 DatabaseError::AnyRequest(Arc::new(eyre::eyre!("{e}")))
             })?;
-            trace!(target: "backend", "initialized Tempo precompiles and fee tokens for {} accounts", test_accounts.len());
+            trace!(target: "backend", "initialized Tempo precompiles and fee tokens for {} accounts", self.genesis.accounts.len());
         }
 
         trace!(target: "backend", "set genesis balances");
@@ -520,7 +519,7 @@ impl<N: Network> Backend<N> {
             crate::eth::backend::tempo::initialize_tempo_precompiles(
                 db,
                 &tempo_genesis_env(chain_id, genesis.timestamp, hardfork),
-                &genesis.accounts,
+                genesis,
                 hardfork.into(),
             )
             .map_err(|err| DatabaseError::AnyRequest(Arc::new(eyre::eyre!("{err}"))))?;
