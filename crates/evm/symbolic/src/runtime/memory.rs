@@ -1083,27 +1083,6 @@ impl SymCode {
         Self { bytes, jump_table, legacy: !bytecode.is_eip7702(), symbolic_jumpdests_from: None }
     }
 
-    pub(crate) fn from_memory_offset(
-        cx: &mut SymCx,
-        memory: &SymMemory,
-        offset: SymExpr,
-        size: usize,
-    ) -> Self {
-        let bytes = memory.read_bytes_offset(cx, offset, size);
-        Self::from_bytes(cx, bytes)
-    }
-
-    pub(crate) fn from_memory_symbolic_size(
-        cx: &mut SymCx,
-        memory: &SymMemory,
-        offset: SymExpr,
-        size: SymExpr,
-        max_size: usize,
-    ) -> Self {
-        let bytes = memory.read_bytes_symbolic_size(cx, offset, size, max_size);
-        Self::from_bytes(cx, bytes)
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.bytes.len()
     }

@@ -166,23 +166,14 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Continue);
         }
 
-        let initcode = match &size {
-            BoundedCopySize::Concrete(size) => {
-                if let Some(offset) = state.constrained_usize(&mut self.cx, &offset) {
-                    let bytes = state.memory.read_bytes(&mut self.cx, offset, *size);
-                    SymCode::from_bytes(&mut self.cx, bytes)
-                } else {
-                    SymCode::from_memory_offset(&mut self.cx, &state.memory, offset, *size)
-                }
-            }
-            BoundedCopySize::Symbolic { size, max_size } => SymCode::from_memory_symbolic_size(
-                &mut self.cx,
-                &state.memory,
-                offset,
-                size.clone(),
-                *max_size,
-            ),
+        let bytes = if let BoundedCopySize::Concrete(len) = &size
+            && let Some(offset) = state.constrained_usize(&mut self.cx, &offset)
+        {
+            state.memory.read_bytes(&mut self.cx, offset, *len)
+        } else {
+            size.read_from_memory(&mut self.cx, &state.memory, offset)
         };
+        let initcode = SymCode::from_bytes(&mut self.cx, bytes);
         let nonce = state.world.nonce(executor, creator)?;
         if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
             return Ok(StepOutcome::Continue);
