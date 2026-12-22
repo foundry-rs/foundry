@@ -4,7 +4,7 @@ use crate::{
     abi::SimpleStorage,
     utils::{http_provider_with_signer, ws_provider_with_signer},
 };
-use alloy_network::EthereumWallet;
+use alloy_network::{EthereumWallet, TransactionBuilder};
 use alloy_primitives::{Address, B256, bytes, map::B256HashSet};
 use alloy_provider::Provider;
 use alloy_rpc_types::{BlockId, BlockNumberOrTag, Filter, FilteredParams, Log, TransactionRequest};
@@ -12,6 +12,7 @@ use alloy_serde::WithOtherFields;
 use anvil::{NodeConfig, pubsub::filter_logs, spawn};
 use anvil_core::types::ReorgOptions;
 use futures::StreamExt;
+use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_past_events() {
@@ -340,4 +341,40 @@ async fn get_logs_reversed_block_range_returns_error() {
         err.to_string().contains("invalid block range params"),
         "expected `invalid block range params` in error, got: {err}"
     );
+}
+
+// Like geth, `topics: [null]` requires a first topic, so it skips LOG0 logs.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_logs_null_first_topic_skips_log0() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+
+    // PUSH0 PUSH0 LOG0, then PUSH1 0x01 PUSH0 PUSH0 LOG1, then STOP.
+    let code = bytes!("5f5fa060015f5fa100");
+    let tx = TransactionRequest::default().from(sender).with_deploy_code(code);
+    let receipt = provider
+        .send_transaction(WithOtherFields::new(tx))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    assert_eq!(receipt.inner.inner.logs().len(), 2);
+
+    let all = provider
+        .raw_request::<_, Vec<Log>>("eth_getLogs".into(), (json!({ "fromBlock": "0x0" }),))
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+
+    let logs = provider
+        .raw_request::<_, Vec<Log>>(
+            "eth_getLogs".into(),
+            (json!({ "fromBlock": "0x0", "topics": [null] }),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].topics(), [B256::with_last_byte(1)]);
 }
