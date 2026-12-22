@@ -30,6 +30,30 @@ impl SymExpr {
         }
     }
 
+    /// Like [`Self::select_storage_write`] for a slot the backend cached, but a slot that may be
+    /// a mapping entry folded from a key the run did not recognize stays a possible alias, as
+    /// zero-init storage needs to keep the entries `setUp` wrote. For a key built on a symbolic
+    /// hash, adds to `unaliased` the condition that the key does not name the slot, which a
+    /// counterexample that replays usually meets, while a raw key naming the slot is a real alias.
+    pub(crate) fn select_cached_storage_slot(
+        self,
+        cx: &mut SymCx,
+        slot: Self,
+        value: Self,
+        base: Self,
+        unaliased: &mut Vec<SymBoolExpr>,
+    ) -> Self {
+        if value != base && is_unresolved_slot(cx, &slot, &self) {
+            let hashed = self.contains_keccak();
+            let condition = SymBoolExpr::eq(cx, self, slot);
+            if hashed {
+                unaliased.push(condition.clone().not(cx));
+            }
+            return Self::ite(cx, condition, value, base);
+        }
+        self.select_storage_write(cx, slot, value, base)
+    }
+
     pub(crate) fn storage_key_eq(&self, cx: &mut SymCx, write_key: &Self) -> SymBoolExpr {
         if let (Some(read), Some(write)) = (self.as_const(), write_key.as_const()) {
             return SymBoolExpr::constant(cx, read == write);
@@ -292,10 +316,14 @@ fn is_near_chain_root(cx: &mut SymCx, slot: U256, entry: &SymExpr) -> bool {
 
 /// Returns whether `slot` is a constant that may be a folded mapping entry `keccak(..) + offset`
 /// with no recorded hash base, other than near the root of the chain of `entry`. Below `2^128`
-/// that needs a hash with 128 leading zero or one bits.
+/// that needs a hash with 128 leading zero or one bits. An ERC-7201 namespace member is a fixed
+/// slot: its root derives from `keccak(keccak(id) - 1)`, so a folded `keccak(key . slot)` entry
+/// landing on it would require a near-collision with the namespace hash, which the hash
+/// assumptions already exclude.
 fn is_unresolved_slot(cx: &mut SymCx, slot: &SymExpr, entry: &SymExpr) -> bool {
     let Some(slot) = slot.as_const() else { return false };
     slot >= U256::ONE << 128
+        && !cx.is_namespace_slot(slot)
         && cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_none()
         && !is_near_chain_root(cx, slot, entry)
 }
@@ -1466,21 +1494,11 @@ impl SymExpr {
                     return None;
                 }
                 let index = 31 - shift / 8;
-                let source = byte.extracted_unshifted_byte_source(index)?;
+                let source = byte.extracted_byte_source(index)?;
                 Some((source, index))
             }
-            _ => self.extracted_unshifted_byte_source(31).map(|source| (source, 31)),
+            _ => self.extracted_byte_source(31).map(|source| (source, 31)),
         }
-    }
-
-    fn extracted_unshifted_byte_source(&self, index: usize) -> Option<Self> {
-        let expr = self.strip_low_byte_mask();
-        if index == 31 {
-            return Some(expr.clone());
-        }
-        let SymExprKind::BinOp(SymBinOp::Shr, source, shift) = expr.kind() else { return None };
-        let shift = shift.as_const()?;
-        (shift == U256::from((31 - index) * 8)).then(|| source.clone())
     }
 
     fn rebuild_from_shifted_word_fragments(terms: &[&Self]) -> Option<Self> {
@@ -2790,7 +2808,7 @@ pub(crate) fn create2_address_word(
         // Concrete bytes padded up to a symbolic size's bound are not the bytes hashed.
         Ok(initcode) if size.is_none() => {
             let word = concrete_initcode_create2_address_word(cx, &deployer, salt, &initcode);
-            let address = state.world.symbolic_address_slot(word.clone());
+            let address = state.world.create2_symbolic_address_slot(word.clone());
             Ok((word, address))
         }
         Ok(_) | Err(SymbolicError::Unsupported("symbolic CREATE2 initcode")) => {
@@ -2811,7 +2829,7 @@ pub(crate) fn create2_address_word(
                 let init_code_hash = keccak_word(cx, initcode_bytes);
                 create2_hash_address_word(cx, &deployer, salt, &init_code_hash)
             };
-            let address = state.world.symbolic_address_slot(word.clone());
+            let address = state.world.create2_symbolic_address_slot(word.clone());
             Ok((word, address))
         }
         Err(err) => Err(err),

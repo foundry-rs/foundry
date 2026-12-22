@@ -1,5 +1,6 @@
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness,
+    assert_symbolic, assert_symbolic_engine_witness, assert_symbolic_witness, symbolic_contract,
+    symbolic_test,
 };
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
@@ -40,21 +41,16 @@ contract SymbolicInvalidInitcode {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicInvalidInitcode",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicInvalidInitcode"))).success().stdout_eq(
+        str![[r#"
 ...
 Ran 2 tests for test/SymbolicInvalidInitcode.t.sol:SymbolicInvalidInitcode
 [PASS] checkInvalidInitcode() ([METRICS])
 [PASS] checkTruncatedPushRuntimeStops() ([METRICS])
 Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]],
+    );
 }
 
 #[forgetest_init]
@@ -222,19 +218,15 @@ contract Deployer {
 "#,
     );
 
-    cmd.args(["test", "--symbolic", "--match-test", "checkRuntimeCodeLimit"]).assert_success();
+    cmd.args(symbolic_test("checkRuntimeCodeLimit")).assert_success();
 
     cmd.forge_fuse();
-    cmd.args(["test", "--symbolic", "--match-test", "checkExpectRevertRuntimeCodeLimit"])
-        .assert_success();
+    cmd.args(symbolic_test("checkExpectRevertRuntimeCodeLimit")).assert_success();
 
     cmd.forge_fuse();
-    cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
+    cmd.args(symbolic_test(
         "checkDeployCodeRuntimeCodeLimit|checkDeployCodeInitcodeLimit|checkCreateInitcodeLimit",
-    ])
+    ))
     .assert_success();
 
     // A symbolic initcode size that may exceed the limit reports incomplete, also when the
@@ -274,8 +266,7 @@ Ran 2 tests for test/SymbolicCreateCodeLimit.t.sol:SymbolicCreateCodeLimit
 
     prj.update_config(|config| config.code_size_limit = Some(24_575));
     cmd.forge_fuse();
-    cmd.args(["test", "--symbolic", "--match-test", "checkConfiguredRuntimeCodeLimit"])
-        .assert_success();
+    cmd.args(symbolic_test("checkConfiguredRuntimeCodeLimit")).assert_success();
 }
 
 #[forgetest_init]
@@ -299,7 +290,7 @@ contract SymbolicCreate {
     );
 
     let stdout =
-        assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkCreate"]))
+        assert_symbolic_witness(cmd.args(symbolic_test("checkCreate")))
             .failure()
             .stdout_eq(str![[r#"
 ...
@@ -679,31 +670,22 @@ contract DeployCodeCaller {
 "#,
     );
 
-    cmd.args(["test", "--symbolic", "--match-test", "checkRejectedPrefix"]).assert_success();
+    cmd.args(symbolic_test("checkRejectedPrefix")).assert_success();
 
     cmd.forge_fuse();
-    cmd.args(["test", "--symbolic", "--match-test", "checkRejectedPrefixPreservesWarp"])
-        .assert_success();
+    cmd.args(symbolic_test("checkRejectedPrefixPreservesWarp")).assert_success();
 
     cmd.forge_fuse();
-    cmd.args(["test", "--symbolic", "--match-test", "checkRejectedPrefixPreservesMockProgress"])
-        .assert_success();
+    cmd.args(symbolic_test("checkRejectedPrefixPreservesMockProgress")).assert_success();
 
     cmd.forge_fuse();
-    cmd.args(["test", "--symbolic", "--match-test", "checkRejectedPrefixExpectedCallsAndRevert"])
-        .assert_success();
+    cmd.args(symbolic_test("checkRejectedPrefixExpectedCallsAndRevert")).assert_success();
 
     cmd.forge_fuse();
-    cmd.args(["test", "--symbolic", "--match-test", "checkDeployCodeRejectedPrefix"])
-        .assert_success();
+    cmd.args(symbolic_test("checkDeployCodeRejectedPrefix")).assert_success();
 
     cmd.forge_fuse();
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMismatchedExpectRevertOnDeployCode|checkOverlappingExpectRevertOnDeployCode|checkSymbolicMismatchInCaller|checkAssumeNoRevertMiss|checkHaltAfterRejectedDeployCodeInCaller",
-    ]))
+    assert_symbolic(cmd.args(symbolic_test("checkMismatchedExpectRevertOnDeployCode|checkOverlappingExpectRevertOnDeployCode|checkSymbolicMismatchInCaller|checkAssumeNoRevertMiss|checkHaltAfterRejectedDeployCodeInCaller")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -717,8 +699,7 @@ contract DeployCodeCaller {
 "#]]);
 
     cmd.forge_fuse();
-    cmd.args(["test", "--symbolic", "--match-test", "checkAdjacentPrefixStillAllowed"])
-        .assert_success();
+    cmd.args(symbolic_test("checkAdjacentPrefixStillAllowed")).assert_success();
 
     cmd.forge_fuse();
     cmd.args([
@@ -851,12 +832,7 @@ contract SymbolicCreate2SelfAddress {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkCreateConstructorArg|checkCreateInitcodeOffset|checkCreateInitcodeSize|checkCreate2ConstructorArg|checkCreate2SelfAddress)\\(",
-    ]))
+    let stdout = assert_symbolic(cmd.args(symbolic_test("^(checkCreateConstructorArg|checkCreateInitcodeOffset|checkCreateInitcodeSize|checkCreate2ConstructorArg|checkCreate2SelfAddress)\\(")))
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -989,7 +965,7 @@ contract SymbolicCreate2 {
     );
 
     let stdout =
-        assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkCreate2"]))
+        assert_symbolic_witness(cmd.args(symbolic_test("checkCreate2")))
             .failure()
             .stdout_eq(str![[r#"
 ...
@@ -1419,27 +1395,22 @@ contract BeforeTestSetupDeploy {
 
     // Addresses that setUp derives from keys hash their public keys, so a CREATE2 address with a
     // symbolic salt is distinct from them.
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SetUpCreate2"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_contract("SetUpCreate2"))).success().stdout_eq(str![
+        [r#"
 ...
 [PASS] checkCreate2(bytes32) ([METRICS])
 ...
 [PASS] checkCreate2(bytes32) ([METRICS])
 ...
-"#]]);
+"#]
+    ]);
 
     // A CREATE2 that may land on an account `setUp` created with CREATE2 collides with it, through
     // the salt or constructor arguments.
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SetUpDeployCollision",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_contract("SetUpDeployCollision")))
+        .failure()
+        .stdout_eq(str![[r#"
 ...
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkArgsCollide(uint256) ([METRICS])
 [PASS] checkOtherSalt(bytes32) ([METRICS])
@@ -1465,12 +1436,7 @@ contract BeforeTestSetupDeploy {
 
     // A `beforeTestSetup` deployment collides only in the test it was made for.
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "BeforeTestSetupDeploy",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("BeforeTestSetupDeploy")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1480,7 +1446,7 @@ contract BeforeTestSetupDeploy {
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCreate2Preimage"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCreate2Preimage")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1691,12 +1657,7 @@ Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     // A `beforeTestSetup` deployment collides only in the test it was made for.
-    assert_symbolic_witness(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicCreate2Hook",
-    ]))
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicCreate2Hook")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1734,9 +1695,7 @@ contract MaskTest {
 
     // When the addresses match, the mask is all ones and the deployment collides with setup.
     // Without a replayable witness the result must stay incomplete.
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkMask"]))
-        .failure()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkMask"))).failure().stdout_eq(str![[r#"
 ...
 [FAIL: incomplete symbolic execution [..]] checkMask(uint256,address) ([METRICS])
 ...
@@ -1847,29 +1806,19 @@ contract SymbolicImmutableCreateTarget {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkCreateExpectation",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkCreateExpectation"))).success().stdout_eq(
+        str![[r#"
 ...
 Ran 1 test for test/SymbolicExpectCreate.t.sol:SymbolicExpectCreate
 [PASS] checkCreateExpectation(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]],
+    );
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkCreate2Expectation",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkCreate2Expectation")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicExpectCreate.t.sol:SymbolicExpectCreate
 [PASS] checkCreate2Expectation(uint256) ([METRICS])
@@ -1877,12 +1826,9 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicCreateExpectation",
-    ]))
+    assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("checkSymbolicCreateExpectation")),
+    )
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -1892,12 +1838,7 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMismatchedSymbolicCreateExpectation",
-    ]))
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkMismatchedSymbolicCreateExpectation")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1907,12 +1848,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMissingCreateExpectation",
-    ]))
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkMissingCreateExpectation")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1923,12 +1859,9 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     // Like Forge, creates inside a constructor or a call that later halts still count.
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test(
         "check(HaltedCall|Constructor|UnrelatedConstructor)CreateExpectation",
-    ]))
+    )))
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -1940,12 +1873,7 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkUnrelatedConstructorMissingCreateExpectation",
-    ]))
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("checkUnrelatedConstructorMissingCreateExpectation")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2053,12 +1981,7 @@ contract SymbolicCreateNonceLimit is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkCreate2Collision|checkCreateFailureNonce|checkCreateRevertData|checkCreateNonceLimit)\\(",
-    ]))
+    assert_symbolic(cmd.args(symbolic_test("^(checkCreate2Collision|checkCreateFailureNonce|checkCreateRevertData|checkCreateNonceLimit)\\(")))
     .success()
     .stdout_eq(
         str![[r#"
@@ -2164,14 +2087,10 @@ contract SymbolicComputeCreateAddresses is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicComputeCreateAddresses",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout =
+        assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicComputeCreateAddresses")))
+            .success()
+            .stdout_eq(str![[r#"
 ...
 Ran 7 tests for test/SymbolicComputeCreateAddresses.t.sol:SymbolicComputeCreateAddresses
 [PASS] checkComputeCreate2Address(uint256) ([METRICS])
@@ -2184,8 +2103,8 @@ Ran 7 tests for test/SymbolicComputeCreateAddresses.t.sol:SymbolicComputeCreateA
 Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+            .get_output()
+            .stdout_lossy();
 
     assert!(
         stdout
@@ -2246,14 +2165,9 @@ contract SymbolicNonceCheatcodes is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicNonceCheatcodes",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicNonceCheatcodes")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 3 tests for test/SymbolicNonceCheatcodes.t.sol:SymbolicNonceCheatcodes
 [PASS] checkConstructorCreateBumpsNonce(uint256) ([METRICS])
@@ -2281,12 +2195,7 @@ contract SymbolicSetNonceRejectsDecrement is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSetNonceRejectsDecrement",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkSetNonceRejectsDecrement")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2415,12 +2324,7 @@ contract SymbolicCreate2SymbolicValue is Test {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkCreateValue|checkCreateSymbolicValue|checkCreateInsufficientValue|checkCreate2SymbolicValue)\\(",
-    ]))
+    let stdout = assert_symbolic(cmd.args(symbolic_test("^(checkCreateValue|checkCreateSymbolicValue|checkCreateInsufficientValue|checkCreate2SymbolicValue)\\(")))
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -2479,15 +2383,15 @@ contract SymbolicStaticCreate {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkStaticCreate"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkStaticCreate"))).success().stdout_eq(
+        str![[r#"
 ...
 Ran 1 test for test/SymbolicStaticCreate.t.sol:SymbolicStaticCreate
 [PASS] checkStaticCreate() ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]],
+    );
 }
 
 // CREATE whose constructor returns a symbolic-length runtime image must fail
@@ -2519,12 +2423,7 @@ contract SymbolicCreateRuntimeLen {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkCreateSymbolicRuntimeLen",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkCreateSymbolicRuntimeLen")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2619,12 +2518,7 @@ contract SymbolicCreate2Factory is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicCreate2Factory",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCreate2Factory")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2636,6 +2530,169 @@ Ran 6 tests for test/SymbolicCreate2Factory.t.sol:SymbolicCreate2Factory
 [PASS] checkPrankedContract(bytes32) ([METRICS])
 [PASS] checkStartPrankedContract(bytes32) ([METRICS])
 Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// `vm.deployCode` takes symbolic constructor args and, like Forge, sends `value` to the
+// constructor. A creator that cannot pay reverts the cheatcode with no data and no nonce bump.
+#[forgetest_init]
+fn symbolic_deploy_code_symbolic_args_and_value(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicDeployCodeArgs.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Box {
+    uint256 public x;
+    uint256 public paid;
+
+    constructor(uint256 x_) payable {
+        x = x_;
+        paid = msg.value;
+    }
+}
+
+contract Empty {
+    constructor() payable {}
+}
+
+contract SymbolicDeployCodeArgs is Test {
+    string constant BOX = "SymbolicDeployCodeArgs.t.sol:Box";
+
+    function checkSymbolicArgs(uint256 x) public {
+        assert(Box(vm.deployCode(BOX, abi.encode(x))).x() == x);
+    }
+
+    function checkSymbolicArgsCounterexample(uint256 x) public {
+        assert(Box(vm.deployCode(BOX, abi.encode(x))).x() != 42);
+    }
+
+    // Forge rejects an artifact length past the input, which must not be read.
+    function checkHugeArtifactLength(uint256 value) public {
+        bytes memory data = abi.encodeWithSignature("deployCode(string,uint256)", BOX, value);
+        assembly {
+            mstore(add(data, 100), shl(63, 1))
+        }
+        (bool ok,) = address(vm).call(data);
+        assert(ok);
+    }
+
+    // Forge rejects an input that ends inside the constructor args.
+    function checkTruncatedArgs(uint256 x) public {
+        bytes memory data = abi.encodeWithSignature("deployCode(string,bytes)", BOX, abi.encode(x));
+        assembly {
+            mstore(data, sub(mload(data), 1))
+        }
+        (bool ok,) = address(vm).call(data);
+        assert(ok);
+    }
+
+    function checkValue(uint256 value) public {
+        vm.deal(address(this), 100);
+        uint64 nonce = vm.getNonce(address(this));
+        try vm.deployCode(BOX, abi.encode(uint256(1)), value) returns (address created) {
+            assert(value <= 100);
+            assert(created.balance == value && Box(created).paid() == value);
+            assert(address(this).balance == 100 - value);
+            assert(vm.getNonce(address(this)) == nonce + 1);
+        } catch (bytes memory err) {
+            assert(value > 100 && err.length == 0);
+            assert(vm.getNonce(address(this)) == nonce);
+        }
+    }
+
+    function checkValueNoArgs() public {
+        vm.deal(address(this), 1);
+        assert(vm.deployCode("SymbolicDeployCodeArgs.t.sol:Empty", 1).balance == 1);
+    }
+
+    // The pranked sender pays, and a reverting constructor gets its value back.
+    function checkPrankedPayerAndRevert(uint256 value) public {
+        address payer = address(0xBEEF);
+        vm.deal(payer, 100);
+        vm.assume(value <= 100);
+        vm.prank(payer);
+        address created = vm.deployCode("SymbolicDeployCodeArgs.t.sol:Empty", value);
+        assert(created.balance == value && payer.balance == 100 - value);
+        vm.deal(address(this), 100);
+        try vm.deployCode("SymbolicDeployCodeArgs.t.sol:Reverting", value) returns (address) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature("Error(string)", "no")));
+        }
+        assert(address(this).balance == 100);
+    }
+}
+
+contract Reverting {
+    constructor() payable {
+        revert("no");
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicDeployCodeArgs")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkHugeArtifactLength(uint256) ([METRICS])
+[PASS] checkPrankedPayerAndRevert(uint256) ([METRICS])
+[PASS] checkSymbolicArgs(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicArgsCounterexample(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkTruncatedArgs(uint256) ([METRICS])
+[PASS] checkValue(uint256) ([METRICS])
+[PASS] checkValueNoArgs() ([METRICS])
+Suite result: FAILED. 4 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Like Forge, `vm.deployCode` at an address that already has code reverts with no data and keeps
+// the nonce bump.
+#[forgetest_init]
+fn symbolic_deploy_code_collision_reverts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicDeployCodeCollision.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Planted {}
+
+contract SymbolicDeployCodeCollision is Test {
+    function plant() internal returns (uint64 nonce) {
+        nonce = vm.getNonce(address(this));
+        vm.etch(vm.computeCreateAddress(address(this), nonce), hex"00");
+    }
+
+    function checkCaughtCollision() public {
+        uint64 nonce = plant();
+        try vm.deployCode("SymbolicDeployCodeCollision.t.sol:Planted") returns (address) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(err.length == 0);
+        }
+        assert(vm.getNonce(address(this)) == nonce + 1);
+    }
+
+    function checkUncaughtCollision() public {
+        plant();
+        vm.deployCode("SymbolicDeployCodeCollision.t.sol:Planted");
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicDeployCodeCollision")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicDeployCodeCollision.t.sol:SymbolicDeployCodeCollision
+[PASS] checkCaughtCollision() ([METRICS])
+[FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkUncaughtCollision() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

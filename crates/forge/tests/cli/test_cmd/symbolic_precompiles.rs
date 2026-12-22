@@ -1,4 +1,6 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness};
+use super::symbolic_helpers::{
+    assert_symbolic, assert_symbolic_witness, symbolic_contract, symbolic_test,
+};
 use foundry_test_utils::{forgetest_init, str, util::OutputExt};
 
 #[forgetest_init]
@@ -96,14 +98,9 @@ contract SymbolicPrecompiles is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicPrecompiles",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPrecompiles")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 7 tests for test/SymbolicPrecompiles.t.sol:SymbolicPrecompiles
 [PASS] checkBlake2fPrecompile(uint256) ([METRICS])
@@ -175,14 +172,9 @@ contract SymbolicPrecompileInput {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicPrecompileInput",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPrecompileInput")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 4 tests for test/SymbolicPrecompileInput.t.sol:SymbolicPrecompileInput
 [PASS] checkPinnedHashInput(uint256) ([METRICS])
@@ -192,8 +184,8 @@ Ran 4 tests for test/SymbolicPrecompileInput.t.sol:SymbolicPrecompileInput
 Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic precompile input"), "{stdout}");
 }
@@ -252,9 +244,7 @@ contract EcrecoverReturnData {
 [PASS] testFuzzConformance(bytes32,uint8,bytes32,bytes32) (runs: 16, [..])
 ...
 "#]]);
-    assert_symbolic(cmd.forge_fuse().args(["test", "--symbolic", "--match-test", "check"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.forge_fuse().args(symbolic_test("check"))).success().stdout_eq(str![[r#"
 ...
 [PASS] checkInvalidRecoveryId(bytes32,bytes32,bytes32) ([METRICS])
 [PASS] checkRecoveryOutput(bytes32,uint8,bytes32,bytes32) ([METRICS])
@@ -284,22 +274,17 @@ contract SymbolicIdentityPrecompileInput is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicIdentity",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSymbolicIdentity")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicIdentityPrecompileInput.t.sol:SymbolicIdentityPrecompileInput
 [PASS] checkSymbolicIdentity(bytes) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic precompile input"), "{stdout}");
 }
@@ -410,12 +395,7 @@ contract SymbolicModexpOsakaLimit {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicAdvancedPrecompileInput",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicAdvancedPrecompileInput")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -436,14 +416,9 @@ Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic precompile input"), "{stdout}");
     assert!(!stdout.contains("symbolic precompile length header"), "{stdout}");
 
-    assert_symbolic_witness(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicModexpOsakaLimit",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicModexpOsakaLimit")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 [PASS] checkSymbolicModexpLengthLimit(uint256) ([METRICS])
 ...
@@ -511,14 +486,10 @@ contract SymbolicPrecompileInputSize is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicPrecompileInputSize",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout =
+        assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPrecompileInputSize")))
+            .success()
+            .stdout_eq(str![[r#"
 ...
 Ran 2 tests for test/SymbolicPrecompileInputSize.t.sol:SymbolicPrecompileInputSize
 [PASS] checkSymbolicIdentityInputSize(uint256) ([METRICS])
@@ -526,8 +497,8 @@ Ran 2 tests for test/SymbolicPrecompileInputSize.t.sol:SymbolicPrecompileInputSi
 Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+            .get_output()
+            .stdout_lossy();
 
     assert!(!stdout.contains("symbolic precompile CALL input size"), "{stdout}");
 }
@@ -667,12 +638,7 @@ contract SymbolicKzgPrecompileInput is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicKzgPrecompileInput",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicKzgPrecompileInput")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -719,12 +685,7 @@ contract SymbolicKzgInvalidLength {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicKzgInvalidLength",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicKzgInvalidLength")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -928,7 +889,7 @@ contract SymbolicKzgResidual {
     );
 
     let stdout = cmd
-        .args(["test", "--symbolic", "--match-contract", "SymbolicKzgResidual"])
+        .args(symbolic_contract("SymbolicKzgResidual"))
         .assert_failure()
         .get_output()
         .stdout_lossy();
@@ -1013,12 +974,7 @@ contract SymbolicNestedSha256 {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicNestedSha256",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicNestedSha256")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1026,6 +982,58 @@ Ran 3 tests for test/SymbolicNestedSha256.t.sol:SymbolicNestedSha256
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNestedSha256EqualOnEqualInputs(bytes32,bytes32) ([METRICS])
 [PASS] checkNestedSha256Injective(bytes32,bytes32) ([METRICS])
 [PASS] checkSha256OverKeccakInjective(bytes32,bytes32) ([METRICS])
+...
+"#]]);
+}
+
+// A symbolic sha256 compared with one the run computed from concrete input is decided by its
+// input, like Keccak.
+#[forgetest_init]
+fn symbolic_sha256_known_preimage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSha256Known.t.sol",
+        r#"
+contract SymbolicSha256Known {
+    function checkSha256KnownPreimage(uint256 x) public pure {
+        assert(sha256(abi.encode(x)) != sha256(abi.encode(uint256(42))));
+    }
+
+    function checkSha256KnownPreimageDiffers(uint256 x, uint256 y) public pure {
+        bytes32 known = sha256(abi.encode(uint256(42)));
+        assert(x == 42 || sha256(abi.encode(x)) != known);
+        assert(sha256(abi.encode(x)) != sha256(abi.encode(x, y)));
+    }
+
+    // Pinning the input runs the precompile, whose output must keep fixing the earlier term even
+    // when a constant input already recorded it.
+    function checkSha256PinnedKeepsEarlierTerm(uint256 a) public pure {
+        sha256(abi.encode(uint256(1)));
+        bytes32 first = sha256(abi.encode(a));
+        if (a == 1) {
+            sha256(abi.encode(a));
+            assert(uint256(first) != 0);
+        }
+    }
+
+    // A hash the code compared with a known output keeps that value.
+    function checkSha256KnownKeepsValue(uint256 a) public pure {
+        bytes32 h = sha256(abi.encode(a));
+        require(h == sha256(abi.encode(uint256(1))));
+        assert(uint256(h) != 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicSha256Known")))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicSha256Known.t.sol:SymbolicSha256Known
+[PASS] checkSha256KnownKeepsValue(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSha256KnownPreimage(uint256) ([METRICS])
+[PASS] checkSha256KnownPreimageDiffers(uint256,uint256) ([METRICS])
+[PASS] checkSha256PinnedKeepsEarlierTerm(uint256) ([METRICS])
 ...
 "#]]);
 }

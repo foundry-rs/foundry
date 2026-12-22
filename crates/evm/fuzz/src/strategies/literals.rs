@@ -414,7 +414,12 @@ impl<'ast> ast::Visit<'ast> for LiteralsCollector {
                     self.insert_bytes(Bytes::copy_from_slice(sym.as_byte_str()));
                 }
                 ast::LitKind::Str(_, sym, _) => {
-                    let s = String::from_utf8_lossy(sym.as_byte_str()).into_owned();
+                    let raw = sym.as_byte_str();
+                    let s = String::from_utf8_lossy(raw).into_owned();
+                    // Escapes such as `"\xff"` may not form UTF-8; keep the raw bytes solc hashes.
+                    if s.as_bytes() != raw {
+                        self.insert_bytes(Bytes::copy_from_slice(raw));
+                    }
                     // For strings, also store the hashed version.
                     self.insert_word(DynSolType::FixedBytes(32), keccak256(s.as_bytes()));
                     // And the right-padded version if it fits.

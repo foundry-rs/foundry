@@ -216,6 +216,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             };
             let out = values.map(strip_0x).collect::<String>();
             eyre::ensure!(hex::check_raw(&out), "invalid hex data: {out}");
+            eyre::ensure!(out.len().is_multiple_of(2), "odd number of digits: {out}");
             print_scalar(format!("0x{out}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::FromBin) => {
@@ -1482,6 +1483,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         CastSubcommand::Misc(MiscSubcommand::TxPool { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Erc20Token { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Erc4626 { command }) => command.run().await?,
+        CastSubcommand::Misc(MiscSubcommand::Erc721 { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Tip20Token { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::ReceivePolicy { command }) => command.run().await?,
         CastSubcommand::Misc(MiscSubcommand::Tip403 { command }) => command.run().await?,

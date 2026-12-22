@@ -60,7 +60,32 @@ impl SymbolicExecutor {
         }
         // The fork may have fixed a word.
         state.settle_fixed_addresses(&mut self.cx, executor)?;
+        if !is_cheatcode_call && state.prank.has_active() {
+            let prank_pre_state = state.clone();
+            self.cx.start_recording_concrete_ite_split();
+            state.resolve_prank_addresses(&mut self.cx, executor);
+            let recorded_alias_split = self.cx.finish_recording_address_alias_split();
+            let recorded_split = self.cx.finish_recording_concrete_ite_split();
+            if let Some((canonical, existing_words)) = recorded_alias_split {
+                self.fork_current_step_on_address_aliases(
+                    &prank_pre_state,
+                    worklist,
+                    canonical,
+                    existing_words,
+                );
+                return Ok(StepOutcome::Forked);
+            }
+            if let Some(cond) = recorded_split
+                && prank_pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+            {
+                self.fork_current_step_on_condition(&prank_pre_state, worklist, cond);
+                return Ok(StepOutcome::Forked);
+            }
+        }
         let cheatcode_pre_state = is_cheatcode_call.then(|| state.clone());
+        let symbolic_call_pre_state = (!is_cheatcode_call
+            && state.world.has_symbolic_address_aliases())
+        .then(|| state.clone());
 
         let has_value = matches!(kind, CallKind::Call | CallKind::CallCode);
         let in_offset_idx = if has_value { 3 } else { 2 };
@@ -266,8 +291,19 @@ impl SymbolicExecutor {
         }
 
         self.call_symbolic_target(
-            executor, state, worklist, used_paths, kind, target, value, gas, in_offset, in_size,
-            out_offset, out_size,
+            executor,
+            state,
+            worklist,
+            used_paths,
+            kind,
+            target,
+            symbolic_call_pre_state.as_ref(),
+            value,
+            gas,
+            in_offset,
+            in_size,
+            out_offset,
+            out_size,
         )
     }
 
@@ -525,32 +561,20 @@ impl SymbolicExecutor {
         callee: Address,
         calldata: &SymBytes,
     ) -> Result<Option<Address>, SymbolicError> {
-        for idx in (0..state.function_mocks.len()).rev() {
-            if state.function_mocks[idx].calldata_len() != calldata.len() {
-                continue;
-            }
-            let Some(condition) =
-                state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
-            else {
-                continue;
-            };
-            if let Some(constraints) = self.constraints_for_condition(state, condition)? {
-                state.constraints = constraints;
-                return Ok(Some(state.function_mocks[idx].target()));
-            }
-        }
-        for idx in (0..state.function_mocks.len()).rev() {
-            if state.function_mocks[idx].calldata_len() != 4 {
-                continue;
-            }
-            let Some(condition) =
-                state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
-            else {
-                continue;
-            };
-            if let Some(constraints) = self.constraints_for_condition(state, condition)? {
-                state.constraints = constraints;
-                return Ok(Some(state.function_mocks[idx].target()));
+        for calldata_len in [calldata.len(), 4] {
+            for idx in (0..state.function_mocks.len()).rev() {
+                if state.function_mocks[idx].calldata_len() != calldata_len {
+                    continue;
+                }
+                let Some(condition) =
+                    state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
+                else {
+                    continue;
+                };
+                if let Some(constraints) = self.constraints_for_condition(state, condition)? {
+                    state.constraints = constraints;
+                    return Ok(Some(state.function_mocks[idx].target()));
+                }
             }
         }
         Ok(None)
@@ -702,6 +726,7 @@ impl SymbolicExecutor {
         let assumed_revert = status == CallStatus::Revert && assumption.is_some();
         if status == CallStatus::Revert {
             state.first_reverted_callee.get_or_insert(reverter);
+            state.reverter.get_or_insert(reverter);
         }
         if let Some(assumption) = &assumption
             && assumed_revert
@@ -1226,6 +1251,8 @@ impl SymbolicExecutor {
                         used_paths,
                         selector,
                         concrete_in_offset,
+                        &in_size_word,
+                        in_size,
                         out_offset.clone(),
                         &out_size,
                     )?
@@ -1360,7 +1387,24 @@ impl SymbolicExecutor {
                 state.stack.push(SymExpr::one(&mut self.cx))?;
                 Ok(StepOutcome::Continue)
             })();
+            let recorded_alias_split = self.cx.finish_recording_address_alias_split();
             let mut recorded_split = self.cx.finish_recording_concrete_ite_split();
+            if let Some((canonical, existing_words)) = recorded_alias_split
+                && let Some(pre_state) = cheatcode_pre_state
+            {
+                self.deferred_incomplete = prev_deferred;
+                self.deadline = prev_deadline;
+                self.solver.set_deadline(prev_deadline);
+                self.stateless_retry_safe = prev_stateless_retry_safe;
+                worklist.truncate(prev_worklist_len);
+                self.fork_current_step_on_address_aliases(
+                    pre_state,
+                    worklist,
+                    canonical,
+                    existing_words,
+                );
+                return Ok(StepOutcome::Forked);
+            }
             if recorded_split.is_none()
                 && matches!(result, Err(SymbolicError::Unsupported(_)))
                 && let Some(pre_state) = cheatcode_pre_state
@@ -1605,6 +1649,23 @@ impl SymbolicExecutor {
                     .constraints
                     .extend(ties.into_iter().filter(|equal| equal.as_const() != Some(true)));
             }
+            // A symbolic SHA256 hash compared with the output of a constant input is decided by
+            // its input. Only constant inputs are recorded.
+            if let Some((pinned, false)) = &pinned_input
+                && let Some(concrete) = &outcome
+                && precompile_number_for_spec(code_address, spec_id) == Some(2)
+            {
+                let hash = concrete.bytes.word_at(&mut self.cx, 0);
+                if let Some(hash) = hash.as_const()
+                    && !self.cx.has_concrete_sha256_preimage(hash)
+                {
+                    let preimage = pinned
+                        .iter()
+                        .map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)))
+                        .collect();
+                    self.cx.record_concrete_sha256_preimage(hash, preimage);
+                }
+            }
             return self.apply_precompile_outcome(
                 executor,
                 state,
@@ -1626,8 +1687,9 @@ impl SymbolicExecutor {
         if self.equivalence.is_some()
             && state.world.is_unknown_account(&mut self.cx, executor, code_address)?
         {
-            let target =
-                target_word.unwrap_or_else(|| SymExpr::constant(&mut self.cx, address_word(to)));
+            let target = target_word
+                .or_else(|| state.world.symbolic_word_for_address(to))
+                .unwrap_or_else(|| SymExpr::constant(&mut self.cx, address_word(to)));
             let input_len = in_size.size_word(&mut self.cx);
             return self.call_unknown_code(
                 executor,
@@ -1748,6 +1810,7 @@ impl SymbolicExecutor {
                 (!matches!(outcome.status, CallStatus::Success)).then_some(outcome.state.address);
             if matches!(outcome.status, CallStatus::Revert) {
                 outcome.state.first_reverted_callee.get_or_insert(outcome.state.address);
+                outcome.state.reverter.get_or_insert(outcome.state.address);
             }
             match self.join_call_outcome(
                 executor,
@@ -2126,6 +2189,7 @@ impl SymbolicExecutor {
         used_paths: usize,
         kind: CallKind,
         target: SymExpr,
+        symbolic_call_pre_state: Option<&PathState>,
         value: SymExpr,
         gas: SymExpr,
         in_offset: SymExpr,
@@ -2201,7 +2265,27 @@ impl SymbolicExecutor {
                 outcome = Some(StepOutcome::Continue);
             } else if self.equivalence.is_some() {
                 // A target that is none of the known contracts is unknown code.
-                let to = branch.world.symbolic_address_slot(target.clone());
+                self.cx.start_recording_concrete_ite_split();
+                let to = branch.symbolic_address_slot(&mut self.cx, target.clone());
+                let recorded_alias_split = self.cx.finish_recording_address_alias_split();
+                let recorded_split = self.cx.finish_recording_concrete_ite_split();
+                if let (Some(pre_state), Some((canonical, existing_words))) =
+                    (symbolic_call_pre_state, recorded_alias_split)
+                {
+                    self.fork_current_step_on_address_aliases(
+                        pre_state,
+                        worklist,
+                        canonical,
+                        existing_words,
+                    );
+                    return Ok(StepOutcome::Forked);
+                }
+                if let (Some(pre_state), Some(cond)) = (symbolic_call_pre_state, recorded_split)
+                    && pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+                {
+                    self.fork_current_step_on_condition(pre_state, worklist, cond);
+                    return Ok(StepOutcome::Forked);
+                }
                 if matches!(kind, CallKind::Call) {
                     outcome = self.prepare_value_transfer(
                         executor,
@@ -2242,7 +2326,28 @@ impl SymbolicExecutor {
                             "symbolic vm.expectRevert reverter on symbolic CALL target",
                         ));
                     }
-                    branch.world.symbolic_address_slot(target)
+                    self.cx.start_recording_concrete_ite_split();
+                    let to = branch.symbolic_address_slot(&mut self.cx, target);
+                    let recorded_alias_split = self.cx.finish_recording_address_alias_split();
+                    let recorded_split = self.cx.finish_recording_concrete_ite_split();
+                    if let (Some(pre_state), Some((canonical, existing_words))) =
+                        (symbolic_call_pre_state, recorded_alias_split)
+                    {
+                        self.fork_current_step_on_address_aliases(
+                            pre_state,
+                            worklist,
+                            canonical,
+                            existing_words,
+                        );
+                        return Ok(StepOutcome::Forked);
+                    }
+                    if let (Some(pre_state), Some(cond)) = (symbolic_call_pre_state, recorded_split)
+                        && pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+                    {
+                        self.fork_current_step_on_condition(pre_state, worklist, cond);
+                        return Ok(StepOutcome::Forked);
+                    }
+                    to
                 } else {
                     branch.address
                 };

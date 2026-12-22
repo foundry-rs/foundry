@@ -12,6 +12,7 @@ use crate::cmd::{
     create2::Create2Args,
     creation_code::CreationCodeArgs,
     erc20::Erc20Subcommand,
+    erc721::Erc721Subcommand,
     erc4626::Erc4626Subcommand,
     estimate::EstimateArgs,
     events::EventsArgs,
@@ -1485,6 +1486,13 @@ pub enum MiscSubcommand {
     Erc4626 {
         #[command(subcommand)]
         command: Erc4626Subcommand,
+    },
+
+    /// ERC-721 non-fungible token operations.
+    #[command(name = "erc721")]
+    Erc721 {
+        #[command(subcommand)]
+        command: Erc721Subcommand,
     },
 
     /// TIP-20 token operations (Tempo).

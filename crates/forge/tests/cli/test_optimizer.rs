@@ -7,6 +7,7 @@ use foundry_compilers::artifacts::{
 };
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
 use foundry_test_utils::util::OutputExt;
+use itertools::Itertools;
 use std::fs;
 
 #[cfg(unix)]
@@ -5623,6 +5624,35 @@ Error: Compiler run failed:
 Error: Yul exception:Variable _8 is 1 too deep in the stack.
 
 "#]]);
+    let located = |kind, message, file| {
+        let mut error = error(kind, message);
+        error["sourceLocation"] = serde_json::json!({ "file": file, "start": 0, "end": 1 });
+        error
+    };
+    let untouched = located("CompilerError", "Stack too deep.", "test/Empty.t.sol");
+    for errors in [
+        // One failure that native linking shares does not hide another that DTL may have caused.
+        vec![untouched, located("CompilerError", "Stack too deep.", "test/Deploy.t.sol")],
+        // The IR pipeline can inline rewritten code into an untouched source.
+        vec![located(
+            "YulException",
+            "Variable _8 is 1 too deep in the stack.",
+            "test/Empty.t.sol",
+        )],
+    ] {
+        fs::write(
+            solc.with_extension("error"),
+            serde_json::to_vec(&serde_json::json!({"errors": errors})).unwrap(),
+        )
+        .unwrap();
+        cmd.forge_fuse().args(["build", "--force"]).assert_failure().stderr_eq(str![[r#"
+Warning: dynamic test linking failed (stack too deep); retrying with native test linking. Use --no-dynamic-test-linking to skip the failed attempt.
+Error: Compiler run failed:
+...
+"#]]);
+    }
+
+    stack_error();
     // Explicit opt-out never retries, even for a recognized diagnostic.
     cmd.forge_fuse()
         .args(["build", "--force", "--no-dynamic-test-linking"])
@@ -5636,6 +5666,71 @@ Error: Yul exception:Variable _8 is 1 too deep in the stack.
 Error: Compiler run failed:
 Error: Yul exception:Variable _8 is 1 too deep in the stack.
 
+"#]]);
+}
+
+// Solc reports the source of a legacy codegen stack error, so only a rewritten source retries.
+#[forgetest]
+fn preprocess_codegen_fallback_skips_untouched_sources(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.dynamic_test_linking = true;
+        config.lint.lint_on_build = false;
+    });
+    let locals = |count| (0..count).map(|i| format!("uint256 v{i} = {i};")).join(" ");
+    prj.add_source("Impl.sol", "contract Impl { constructor(uint256) {} }");
+
+    // `new Impl(v0)` can still reach `v0`, but the cheatcode call that replaces it cannot.
+    prj.add_test(
+        "Deploy.t.sol",
+        &format!(
+            r#"
+import "../src/Impl.sol";
+contract DeployTest {{
+    function test_deploy() public {{
+        {}
+        new Impl(v0);
+    }}
+}}
+"#,
+            locals(14)
+        ),
+    );
+    cmd.args(["build", "--force"]).assert_success().stderr_eq(str![[r#"
+Warning: dynamic test linking failed (stack too deep); retrying with native test linking. Use --no-dynamic-test-linking to skip the failed attempt.
+
+"#]]);
+
+    prj.add_test(
+        "Deploy.t.sol",
+        r#"
+import "../src/Impl.sol";
+contract DeployTest {
+    function test_deploy() public {
+        new Impl(1);
+    }
+}
+"#,
+    );
+    prj.add_source(
+        "Deep.sol",
+        &format!(
+            "contract Deep {{ function deep() public pure returns (uint256) {{ {} return v0; }} }}",
+            locals(17)
+        ),
+    );
+    cmd.forge_fuse()
+        .args(["build", "--force"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+
+"#]])
+        .stderr_eq(str![[r#"
+Error: Compiler run failed:
+Error: Compiler error ([..]): Stack too deep. [..]
+ [FILE]:3:[..]
+...
 "#]]);
 }
 
@@ -5878,6 +5973,50 @@ contract T { function test_x() external { new C2(); } }
     cmd.arg("build").assert_success();
 
     fs::remove_file(prj.root().join("test/T.t.sol")).unwrap();
+    cmd.forge_fuse().args(["script", "script/Deploy.s.sol"]);
+    cmd.assert_success().stdout_eq(str![[r#"
+No files changed, compilation skipped
+Script ran successfully.
+...
+"#]]);
+}
+
+#[forgetest]
+fn preprocess_added_test_keeps_script_cache(prj: _, cmd: _) {
+    for i in 1..=3 {
+        prj.add_source(
+            &format!("C{i}.sol"),
+            &format!("contract C{i} {{ uint256 public x = {i}; }}"),
+        );
+    }
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"
+import {C1} from "../src/C1.sol";
+contract Deploy { function run() external { new C1(); } }
+"#,
+    );
+    prj.add_test(
+        "T.t.sol",
+        r#"
+import {C2} from "../src/C2.sol";
+contract T { function test_x() external { new C2(); } }
+"#,
+    );
+    cmd.arg("build").assert_success();
+
+    // Only the added test compiles; the cached test and script stay valid.
+    prj.add_test(
+        "U.t.sol",
+        r#"
+import {C3} from "../src/C3.sol";
+contract U { function test_x() external { new C3(); } }
+"#,
+    );
+    cmd.forge_fuse().arg("build").with_no_redact().assert_success().stdout_eq(str![[r#"
+Compiling 1 files with [..]
+...
+"#]]);
     cmd.forge_fuse().args(["script", "script/Deploy.s.sol"]);
     cmd.assert_success().stdout_eq(str![[r#"
 No files changed, compilation skipped

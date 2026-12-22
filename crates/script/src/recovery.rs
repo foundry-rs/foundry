@@ -4,7 +4,7 @@ use crate::{
 };
 use alloy_consensus::{Transaction, transaction::SignerRecoverable};
 use alloy_eips::eip2718::{Decodable2718, Encodable2718};
-use alloy_network::{Network, ReceiptResponse, TransactionBuilder, TransactionResponse};
+use alloy_network::{Network, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256};
 use eyre::{ContextCompat, Result, WrapErr, bail};
 use forge_script_sequence::{DRY_RUN_DIR, ScriptSequence, TransactionWithMetadata, now};
@@ -1017,15 +1017,10 @@ where
 {
     let incomplete = |data: &SequenceData<N>| {
         data.sequences().iter().any(|sequence| {
-            sequence.transactions.iter().any(|tx| {
-                !tx.hash.is_some_and(|hash| {
-                    sequence.reverted.contains(&hash)
-                        || sequence
-                            .receipts
-                            .iter()
-                            .any(|receipt| receipt.transaction_hash() == hash)
-                })
-            })
+            sequence
+                .transactions
+                .iter()
+                .any(|tx| tx.hash.is_none_or(|hash| !sequence.is_completed(hash)))
         })
     };
     let (data, attempted) = if snapshot.exists() {

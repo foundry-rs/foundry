@@ -1,4 +1,5 @@
 use super::*;
+use foundry_evm::executors::should_ignore_revert;
 use std::cmp::Reverse;
 
 impl SymbolicExecutor {
@@ -21,6 +22,7 @@ impl SymbolicExecutor {
             stateless_retry_safe: true,
             folded_slots: FoldedSlots::default(),
             equivalence: None,
+            equivalence_side_a_calls: None,
             loop_merge: LoopMerge::default(),
             unwritten_storage_counterexample: None,
         }
@@ -41,6 +43,7 @@ impl SymbolicExecutor {
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
+        self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
         self.deadline = if use_wall_clock_deadline { self.timeout_deadline() } else { None };
         self.solver.set_deadline(self.deadline);
@@ -184,9 +187,10 @@ impl SymbolicExecutor {
     /// Unsupported opcodes, unsupported ABI types, missing solver support, and resource
     /// limit exhaustion are reported as [`SymbolicRunResult::Incomplete`].
     ///
-    /// Ordinary Solidity `require` reverts prune the current path. Assertion failures,
-    /// forge-std assertion reverts, and DSTest failure signals are reported as
-    /// counterexample candidates when the failing path is satisfiable.
+    /// Ordinary Solidity `require` reverts prune the current path, except in fuzz tests, which
+    /// fail on a revert as in a fuzz campaign. Assertion failures, forge-std assertion reverts,
+    /// and DSTest failure signals are reported as counterexample candidates when the failing
+    /// path is satisfiable.
     pub fn run(&mut self, input: SymbolicRunInput<'_>) -> SymbolicRunResult {
         self.execute_run(input, None)
     }
@@ -281,11 +285,7 @@ impl SymbolicExecutor {
                     return self.retry_with_merged_loop_exits(&input, err, completed_paths);
                 }
                 Err(err) => {
-                    return SymbolicRunResult::Incomplete {
-                        kind: err.stop_reason(),
-                        reason: err.to_string(),
-                        stats: self.stats_with_paths(completed_paths),
-                    };
+                    return self.incomplete_with_paths(&err, completed_paths);
                 }
             };
 
@@ -309,11 +309,7 @@ impl SymbolicExecutor {
             }
 
             if let Err(err) = self.check_timeout() {
-                return SymbolicRunResult::Incomplete {
-                    kind: err.stop_reason(),
-                    reason: err.to_string(),
-                    stats: self.stats_with_paths(completed_paths),
-                };
+                return self.incomplete_with_paths(&err, completed_paths);
             }
 
             self.deferred_incomplete = None;
@@ -321,11 +317,7 @@ impl SymbolicExecutor {
             result = match self.run_inner(&input, None, &mut completed_paths) {
                 Ok(result) => result,
                 Err(err) => {
-                    return SymbolicRunResult::Incomplete {
-                        kind: err.stop_reason(),
-                        reason: err.to_string(),
-                        stats: self.stats_with_paths(completed_paths),
-                    };
+                    return self.incomplete_with_paths(&err, completed_paths);
                 }
             };
         }
@@ -491,6 +483,10 @@ impl SymbolicExecutor {
                 return Err(SymbolicError::PathLimit(path_limit));
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
+                // A fuzz test fails on a revert, which this path does not attribute to a reverter.
+                if input.fuzz_fail_on_revert.is_some() {
+                    self.defer_incomplete("symbolic fuzz test revert in a storage hook");
+                }
                 self.collect_branch_candidate(
                     branch_candidates.as_deref_mut(),
                     input.function,
@@ -552,6 +548,10 @@ impl SymbolicExecutor {
                     {
                         StepOutcome::Failure
                     }
+                    // A fuzz test fails when it reverts.
+                    StepOutcome::Revert if input.fuzz_fail_on_revert.is_some() => {
+                        StepOutcome::Failure
+                    }
                     outcome => outcome,
                 };
                 match outcome {
@@ -574,6 +574,19 @@ impl SymbolicExecutor {
                                 pending_skips.clear();
                             }
                         }
+                        break;
+                    }
+                    // Like a fuzz campaign, a fuzz test passes however it ends once
+                    // `fail_on_revert` ignores its reverter.
+                    StepOutcome::Halt
+                    | StepOutcome::ExceptionalHalt
+                    | StepOutcome::Failure
+                    | StepOutcome::Revert
+                        if fuzz_reverter_ignored(input, &state) =>
+                    {
+                        *completed_paths += 1;
+                        normal_paths += 1;
+                        pending_skips.clear();
                         break;
                     }
                     StepOutcome::Revert => {
@@ -957,14 +970,12 @@ impl SymbolicExecutor {
             &mut completed_paths,
         )? {
             if outcome.failed {
-                let (sequence, storage) =
-                    self.materialize_sequence(&initial.steps, &outcome.state, true)?;
-                return Ok(SymbolicInvariantRunResult::Counterexample {
-                    kind: SymbolicInvariantCounterexampleKind::Predicate,
-                    sequence,
-                    storage,
-                    stats: self.stats_with_paths(completed_paths),
-                });
+                return self.invariant_counterexample(
+                    SymbolicInvariantCounterexampleKind::Predicate,
+                    &initial.steps,
+                    &outcome.state,
+                    completed_paths,
+                );
             }
         }
 
@@ -1014,32 +1025,20 @@ impl SymbolicExecutor {
 
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
-                                        let (sequence, storage) = self.materialize_sequence(
+                                        return self.invariant_counterexample(
+                                            SymbolicInvariantCounterexampleKind::Handler,
                                             &steps,
                                             &outcome.state,
-                                            true,
-                                        )?;
-                                        return Ok(SymbolicInvariantRunResult::Counterexample {
-                                            kind: SymbolicInvariantCounterexampleKind::Handler,
-                                            sequence,
-                                            storage,
-                                            stats: self.stats_with_paths(completed_paths),
-                                        });
+                                            completed_paths,
+                                        );
                                     }
                                     CallStatus::Revert | CallStatus::ExceptionalHalt => {
                                         if input.fail_on_revert {
-                                            let (sequence, storage) = self.materialize_sequence(
+                                            return self.invariant_counterexample(
+                                                SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
                                                 &outcome.state,
-                                                true,
-                                            )?;
-                                            return Ok(
-                                                SymbolicInvariantRunResult::Counterexample {
-                                                    kind: SymbolicInvariantCounterexampleKind::Predicate,
-                                                    sequence,
-                                                    storage,
-                                                    stats: self.stats_with_paths(completed_paths),
-                                                },
+                                                completed_paths,
                                             );
                                         }
                                         // A reverted top-level call cannot change persistent
@@ -1069,17 +1068,12 @@ impl SymbolicExecutor {
                                         &mut completed_paths,
                                     )? {
                                         if invariant_outcome.failed {
-                                            let (sequence, storage) = self.materialize_sequence(
+                                            return self.invariant_counterexample(
+                                                SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
                                                 &invariant_outcome.state,
-                                                true,
-                                            )?;
-                                            return Ok(SymbolicInvariantRunResult::Counterexample {
-                                                kind: SymbolicInvariantCounterexampleKind::Predicate,
-                                                sequence,
-                                                storage,
-                                                stats: self.stats_with_paths(completed_paths),
-                                            });
+                                                completed_paths,
+                                            );
                                         }
                                         let mut state = post_state.clone();
                                         state.take_noncommitting_check_state(
@@ -1128,6 +1122,19 @@ impl SymbolicExecutor {
         stats.paths = paths;
         stats
     }
+
+    /// Returns the incomplete result for a run that `err` stopped after `paths` completed paths.
+    pub(super) fn incomplete_with_paths(
+        &self,
+        err: &SymbolicError,
+        paths: usize,
+    ) -> SymbolicRunResult {
+        SymbolicRunResult::Incomplete {
+            kind: err.stop_reason(),
+            reason: err.to_string(),
+            stats: self.stats_with_paths(paths),
+        }
+    }
 }
 
 fn order_roots_by_corpus_seed_count(roots: &mut [PathState], order: SymbolicExplorationOrder) {
@@ -1155,4 +1162,17 @@ const fn symbolic_invariant_should_check(
 ) -> bool {
     sequence_len == depth
         || (check_interval != 0 && sequence_len.is_multiple_of(check_interval as usize))
+}
+
+/// Returns whether Forge's `fail_on_revert` rule ignores the first reverting callee of the fuzz
+/// test of `input` on `state`, which makes the test pass.
+fn fuzz_reverter_ignored(input: &SymbolicRunInput<'_>, state: &PathState) -> bool {
+    input.fuzz_fail_on_revert.is_some_and(|fail_on_revert| {
+        should_ignore_revert(
+            fail_on_revert,
+            input.target,
+            Some(state.reverter.unwrap_or(input.target)),
+            input.executor.extra_cheatcode_addresses,
+        )
+    })
 }

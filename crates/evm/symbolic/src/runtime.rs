@@ -77,6 +77,9 @@ pub struct SymbolicRunInput<'a> {
     pub corpus_seeds: Vec<SymbolicConcreteInput>,
     /// Optional comparison site whose opposite branch should be solved.
     pub branch_target: Option<SymbolicBranchTarget>,
+    /// The `fuzz.fail_on_revert` setting of a fuzz test run symbolically, under which a revert
+    /// fails the test as in a fuzz campaign. `None` prunes reverting paths, as `check*` tests do.
+    pub fuzz_fail_on_revert: Option<bool>,
 }
 
 /// Error returned by the internal symbolic executor.

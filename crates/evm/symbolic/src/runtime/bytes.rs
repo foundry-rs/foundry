@@ -299,14 +299,6 @@ impl SymBytes {
         }
 
         match self.kind() {
-            SymBytesKind::Concrete(bytes) => {
-                let mut word = [0u8; 32];
-                if offset < bytes.len() {
-                    let take = (bytes.len() - offset).min(32);
-                    word[..take].copy_from_slice(&bytes[offset..offset + take]);
-                }
-                SymExpr::constant(cx, U256::from_be_bytes(word))
-            }
             SymBytesKind::Exprs(bytes) => {
                 let bytes = (0..32)
                     .map(|idx| {
@@ -315,8 +307,6 @@ impl SymBytes {
                     .collect::<Vec<_>>();
                 SymExpr::from_bytes(cx, bytes)
             }
-            SymBytesKind::Word(word) if offset == 0 => word.clone(),
-            SymBytesKind::Word(_) if offset >= 32 => SymExpr::zero(cx),
             SymBytesKind::Slice { bytes, offset: base_offset, len } => {
                 if offset.checked_add(32).is_some_and(|end| end <= *len)
                     && let Some(base_offset) = base_offset.eval()
@@ -351,6 +341,18 @@ impl SymBytes {
         }
         bytes.extend((0..len).map(|idx| self.byte(cx, offset + idx)));
         SymExpr::from_bytes(cx, bytes)
+    }
+
+    pub(crate) fn try_word_fragment_at(
+        &self,
+        cx: &mut SymCx,
+        offset: usize,
+        len: usize,
+    ) -> Option<SymExpr> {
+        if offset >= self.len() {
+            return Some(SymExpr::zero(cx));
+        }
+        self.word_fragment_at(cx, offset, len, 0)
     }
 
     fn word_fragment_at(

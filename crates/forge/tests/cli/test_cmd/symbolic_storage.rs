@@ -7,6 +7,7 @@ use foundry_test_utils::{
 
 use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref,
+    symbolic_contract, symbolic_contract_json, symbolic_test, symbolic_test_json,
 };
 
 #[forgetest_init]
@@ -27,7 +28,7 @@ contract SymbolicMappingStorage {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkMapping"]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkMapping")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -60,22 +61,17 @@ contract SymbolicNestedMappingStorage {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkNestedMapping",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkNestedMapping")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicNestedMappingStorage.t.sol:SymbolicNestedMappingStorage
 [PASS] checkNestedMapping(address,address,uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic SHA3"), "{stdout}");
 }
@@ -96,18 +92,17 @@ contract SymbolicVmStoreLoadSlot is Test {
 "#,
     );
 
-    let stdout =
-        assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkStoreLoad"]))
-            .success()
-            .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkStoreLoad")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicVmStoreLoadSlot.t.sol:SymbolicVmStoreLoadSlot
 [PASS] checkStoreLoad(bytes32,bytes32) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-            .get_output()
-            .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic vm.store slot"), "{stdout}");
     assert!(!stdout.contains("symbolic vm.load slot"), "{stdout}");
@@ -136,22 +131,17 @@ contract SymbolicMappingDynamicArrayStorage is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkMappingArray",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkMappingArray")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicMappingDynamicArrayStorage.t.sol:SymbolicMappingDynamicArrayStorage
 [PASS] checkMappingArray(address,uint256,uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic SHA3"), "{stdout}");
     assert!(!stdout.contains("symbolic SSTORE key"), "{stdout}");
@@ -184,15 +174,15 @@ contract SymbolicPackedStorage {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkPacked"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("checkPacked"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 1 test for test/SymbolicPackedStorage.t.sol:SymbolicPackedStorage
 [PASS] checkPacked(uint128,uint128,bool,address) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#
+    ]]);
 }
 
 #[forgetest_init]
@@ -216,22 +206,17 @@ contract SymbolicErc20Storage {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkErc20Storage",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkErc20Storage")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicErc20Storage.t.sol:SymbolicErc20Storage
 [PASS] checkErc20Storage(address,address,uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic SHA3"), "{stdout}");
     assert!(!stdout.contains("symbolic SSTORE key"), "{stdout}");
@@ -272,14 +257,14 @@ contract SymbolicErc20TransferFromStorage {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkTransferFromStorage"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("checkTransferFromStorage"))).success().stdout_eq(str![
+        [r#"
 ...
 Ran 1 test for test/SymbolicErc20TransferFromStorage.t.sol:SymbolicErc20TransferFromStorage
 [PASS] checkTransferFromStorage(address,address,address,uint96,uint96,uint96) ([METRICS])
 ...
-"#]]);
+"#]
+    ]);
 }
 
 #[forgetest_init]
@@ -316,22 +301,17 @@ contract SymbolicSvmStorageHelpers {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSvmStorageHelpers",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSvmStorageHelpers")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicSvmStorageHelpers.t.sol:SymbolicSvmStorageHelpers
 [PASS] checkSvmStorageHelpers(bytes32,bytes32) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic Halmos compatibility cheatcode"), "{stdout}");
 }
@@ -595,7 +575,7 @@ contract SymbolicFixedKeys {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicFixedKeys"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicFixedKeys")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -623,7 +603,7 @@ Suite result: FAILED. 11 passed; 5 failed; 0 skipped; [ELAPSED]
     // Reads of the restored state differ from the reads before it, so the counterexamples replay.
     let output = cmd
         .forge_fuse()
-        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicFixedKeys"])
+        .args(symbolic_contract_json("SymbolicFixedKeys"))
         .assert_failure()
         .get_output()
         .stdout
@@ -774,7 +754,7 @@ contract SymbolicLoadSaves {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicLoadSaves$"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicLoadSaves$")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1235,7 +1215,7 @@ contract SymbolicCopyReadsCopyHook {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReads$"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReads$")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1265,12 +1245,7 @@ Suite result: FAILED. 4 passed; 16 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicCopyReadsOverwrite",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsOverwrite")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1281,7 +1256,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsBackend"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsBackend")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1292,7 +1267,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsHook$"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsHook$")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1306,7 +1281,7 @@ Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsSetUpCopyStore$"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsSetUpCopyStore$")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1317,14 +1292,9 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicCopyReadsSetUpDraw$",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsSetUpDraw$")))
+        .failure()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsSetUpDraw
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadOfSetUpDraw() ([METRICS])
@@ -1333,7 +1303,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsSetUpStore$"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsSetUpStore$")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1346,7 +1316,7 @@ Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCopyReadsCopyHook$"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsCopyHook$")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1385,12 +1355,7 @@ contract SymbolicGenericStorage {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicGenericStorage",
-    ]))
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicGenericStorage")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1547,7 +1512,7 @@ contract SymbolicEqualKeys {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicEqualKeys"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicEqualKeys")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1570,7 +1535,7 @@ Suite result: FAILED. 6 passed; 4 failed; 0 skipped; [ELAPSED]
     // that storage and replays from it.
     let output = cmd
         .forge_fuse()
-        .args(["test", "--symbolic", "--json", "--match-test", "checkSenderKeyGenericWrong"])
+        .args(symbolic_test_json("checkSenderKeyGenericWrong"))
         .assert_failure()
         .get_output()
         .stdout
@@ -1825,7 +1790,7 @@ contract SymbolicRestoredStorage {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicRestoredStorage"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicRestoredStorage")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -1854,7 +1819,7 @@ Suite result: FAILED. 7 passed; 11 failed; 0 skipped; [ELAPSED]
 
     let output = cmd
         .forge_fuse()
-        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicRestoredStorage"])
+        .args(symbolic_contract_json("SymbolicRestoredStorage"))
         .assert_failure()
         .get_output()
         .stdout
@@ -2041,7 +2006,7 @@ contract SymbolicStorageDrawRules {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicStorageDrawRules"]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicStorageDrawRules")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -2070,7 +2035,7 @@ Suite result: FAILED. 6 passed; 12 failed; 0 skipped; [ELAPSED]
 
     let output = cmd
         .forge_fuse()
-        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicStorageDrawRules"])
+        .args(symbolic_contract_json("SymbolicStorageDrawRules"))
         .assert_failure()
         .get_output()
         .stdout
@@ -2159,12 +2124,7 @@ contract SymbolicSLoadUnwrittenMapping {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicSLoadUnwrittenMapping",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicSLoadUnwrittenMapping")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2293,12 +2253,7 @@ contract SymbolicStorageLayoutAlias {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicStorageLayoutAlias",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicStorageLayoutAlias")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2440,7 +2395,7 @@ contract DelegatingProxy {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicKeccakPreimage"]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicKeccakPreimage")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -2496,7 +2451,7 @@ contract SymbolicCustomLayout {
 }
 "#,
     );
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicCustomLayout"]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicCustomLayout")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -2584,7 +2539,14 @@ contract NamespacedToken {
 }
 
 contract SymbolicNamespacedToken is Test {
+    // Nested mapping on the test contract: without skipping globally registered ERC-7201 slots in
+    // `resolve_nested`, pushing `CONFIG_LOCATION` here via `vm.load` would search this mapping
+    // across all 600 literals.
+    mapping(uint256 => mapping(uint256 => uint256)) internal records;
     NamespacedToken token;
+
+    bytes32 private constant CONFIG_LOCATION =
+        0xad5f12b6f2da3f140fa73432525af77e82ef6cf189251aab860ba0f4444fa300;
 
     function setUp() public {
         token = new NamespacedToken();
@@ -2592,6 +2554,7 @@ contract SymbolicNamespacedToken is Test {
     }
 
     function checkTransferKeepsOthers(address from, address to, address other, uint256 value) public {
+        vm.load(address(token), CONFIG_LOCATION);
         require(!token.isPaused());
         require(from != to && other != from && other != to);
         uint256 supply = token.totalSupply();
@@ -2619,21 +2582,16 @@ contract SymbolicNamespacedToken is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicNamespacedToken",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicNamespacedToken"))).failure().stdout_eq(
+        str![[r#"
 ...
 Ran 2 tests for test/SymbolicNamespacedToken.t.sol:SymbolicNamespacedToken
 [PASS] checkTransferKeepsOthers(address,address,address,uint256) ([METRICS])
 [FAIL: [..]; counterexample: [..]] checkTransferKeepsReceiver(address,address,uint256) ([METRICS])
 Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]],
+    );
 }
 
 // Every call through an EIP-1967 proxy reads the implementation slot, and a UUPS implementation
@@ -2727,15 +2685,15 @@ contract SymbolicProxiedToken is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicProxiedToken"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicProxiedToken"))).success().stdout_eq(str![
+        [r#"
 ...
 Ran 1 test for test/SymbolicProxiedToken.t.sol:SymbolicProxiedToken
 [PASS] checkTransferKeepsOthers(address,address,address,uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]
+    ]);
 }
 
 // Each solver model takes the `assert(false)` branch with a nonzero unwritten balance, but the
@@ -2884,12 +2842,7 @@ contract SymbolicReplayMemoryLimit {
 "#,
     );
 
-    assert_symbolic(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicReplayMemoryLimit",
-    ]))
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicReplayMemoryLimit")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2973,12 +2926,7 @@ contract SymbolicNonHashConstantSlot {{
         ),
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicNonHashConstantSlot",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicNonHashConstantSlot")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -3480,7 +3428,7 @@ contract SymbolicStructMemberRoots {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicStructMemberRoots"]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicStructMemberRoots")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -3569,7 +3517,7 @@ contract SymbolicNestedFixedRoot {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicNestedFixedRoot"]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicNestedFixedRoot")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -3578,6 +3526,81 @@ Ran 3 tests for test/SymbolicNestedFixedRoot.t.sol:SymbolicNestedFixedRoot
 [PASS] checkNamespacedTagKeepsInner(uint256,uint256,uint256,uint256,uint32) ([METRICS])
 [PASS] checkSlotZeroTagKeepsInner(uint256,uint256,uint256,uint256,uint32) ([METRICS])
 Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// A member of an ERC-7201 namespace, `flags.enabled` at `root + 1`, is a fixed slot even though no
+// hash base is recorded for it, so inside a preimage it does not compare as a word equality with
+// the struct member `keccak(id, otherRoot) + 1` of another namespace. As a word equality the solver
+// could pick a model with equal words, which replay rejects, leaving the run incomplete.
+#[forgetest_init]
+fn symbolic_erc7201_member_is_a_fixed_slot_in_mapping_preimages(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNamespaceMember.t.sol",
+        r#"
+contract Registry {
+    /// @custom:storage-location erc7201:example.flags
+    struct Flags {
+        uint256 count;
+        mapping(address => uint256) enabled;
+    }
+
+    /// @custom:storage-location erc7201:example.sets
+    struct Sets {
+        mapping(uint256 => Group) groups;
+    }
+
+    struct Group {
+        uint256 config;
+        mapping(address => uint256) members;
+    }
+
+    function flags() private pure returns (Flags storage $) {
+        assembly { $.slot := 0xf4cc006d3b0cc7d2df1f7bb0238b9114ccbeff2400ef6dbab03a813ed1111f00 }
+    }
+
+    function sets() private pure returns (Sets storage $) {
+        assembly { $.slot := 0xa934e078aaabc3c818fe03a5ad5ad4713489d130a918d2dcbe314d7d10c44e00 }
+    }
+
+    function setEnabled(address account, uint256 value) external {
+        flags().enabled[account] = value;
+    }
+
+    function enabled(address account) external view returns (uint256) {
+        return flags().enabled[account];
+    }
+
+    function setMember(uint256 id, address account, uint256 value) external {
+        sets().groups[id].members[account] = value;
+    }
+}
+
+contract SymbolicNamespaceMember {
+    Registry registry = new Registry();
+
+    function checkMemberWriteKeepsFlag(address account, uint256 id, address member, uint256 a, uint256 b) public {
+        registry.setEnabled(account, a);
+        registry.setMember(id, member, b);
+        assert(registry.enabled(account) == a);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicNamespaceMember",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicNamespaceMember.t.sol:SymbolicNamespaceMember
+[PASS] checkMemberWriteKeepsFlag(address,uint256,address,uint256,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -3624,7 +3647,7 @@ contract SymbolicFoldedNestedRoot {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicFoldedNestedRoot"]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicFoldedNestedRoot")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -3758,12 +3781,7 @@ contract SymbolicFoldedNestedMapping is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicFoldedNestedMapping",
-    ]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicFoldedNestedMapping")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -3968,12 +3986,7 @@ contract SymbolicBudgetSafeMappingRoots {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicBudgetSafeMappingRoots",
-    ]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicBudgetSafeMappingRoots")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -4012,7 +4025,10 @@ LITERALS        return 0;
         r#"
 contract ThreeLevelAndDiamond {
     mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
-    bytes32 private constant DIAMOND_SLOT = keccak256("diamond.standard.diamond.storage");
+    // `keccak256("diamond.standard.diamond.storage")`, not spelled as a literal so the root search
+    // runs.
+    bytes32 private constant DIAMOND_SLOT =
+        0xc8fcad8db84d3cc18b4c41d551ea0ee66dd599cde068d998e57d5e09332c131c;
     uint256 private constant OUTER = 7;
     uint256 private constant INNER = 9;
     // `values[OUTER][INNER]`, as the optimizer folds it.
@@ -4071,7 +4087,7 @@ contract SymbolicRootSearchBudget {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "SymbolicRootSearchBudget"]))
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicRootSearchBudget")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -4138,12 +4154,7 @@ contract SymbolicKeptStorageReplay {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicKeptStorageReplay",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicKeptStorageReplay")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -4359,7 +4370,7 @@ contract SymbolicSeedBudget {
     // satisfiability queries and the model query.
     let output = cmd
         .forge_fuse()
-        .args(["test", "--symbolic", "--json", "--match-test", "checkZeroValue"])
+        .args(symbolic_test_json("checkZeroValue"))
         .assert_failure()
         .get_output()
         .stdout
@@ -4402,7 +4413,7 @@ contract SymbolicShortBytesStorage {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkUri"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkUri")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -4410,6 +4421,154 @@ Ran 2 tests for test/SymbolicShortBytesStorage.t.sol:SymbolicShortBytesStorage
 [PASS] checkUriRoundTrip(string) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUriWitness(string) ([METRICS])
 Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Under zero-init, a symbolic key may still name an entry `setUp` wrote at a key the run did not
+// recognize, so a property that entry breaks is not proven, while a counterexample that replays is
+// still preferred and a property it keeps still passes.
+#[forgetest_init]
+fn symbolic_zero_init_keeps_setup_mapping_entries(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicZeroInitSetupEntries.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ZeroInitToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+    uint256 public totalSupply;
+
+    constructor() {
+        allowance[address(0xA11CE)][address(0xB0B)] = 1;
+    }
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+        totalSupply += amount;
+    }
+
+    function approveFixed() external {
+        allowance[address(this)][msg.sender] = 5;
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicZeroInitSetupEntries is Test {
+    ZeroInitToken token;
+
+    function setUp() public {
+        token = new ZeroInitToken();
+        token.mint(makeAddr("alice"), 100);
+    }
+
+    function checkSetupBalance(address account) public view {
+        assert(token.balanceOf(account) == 0);
+    }
+
+    function checkConstructorAllowance(address owner, address spender) public view {
+        assert(token.allowance(owner, spender) == 0);
+    }
+
+    function checkBalanceWithinSupply(address account) public view {
+        assert(token.balanceOf(account) <= token.totalSupply());
+    }
+
+    function checkRunAllowance(address owner, address spender) public {
+        token.approveFixed();
+        assert(token.allowance(owner, spender) == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicZeroInitSetupEntries",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicZeroInitSetupEntries.t.sol:SymbolicZeroInitSetupEntries
+[PASS] checkBalanceWithinSupply(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkConstructorAllowance(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRunAllowance(address,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkSetupBalance(address) ([METRICS])
+Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Under zero-init, arbitrary storage reads of a `setUp` mapping entry prefer a hashed key that
+// does not alias it, while a raw key may still name its slot.
+#[forgetest_init]
+fn symbolic_zero_init_arbitrary_storage_prefers_replayable_keys(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicZeroInitArbitraryEntries.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ArbitraryBalances {
+    mapping(address => uint256) public balances;
+
+    function setBalance(address who, uint256 amount) external {
+        balances[who] = amount;
+    }
+
+    function rawLoad(uint256 slot) external view returns (uint256 value) {
+        assembly {
+            value := sload(slot)
+        }
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicZeroInitArbitraryEntries is Test {
+    // The slot of `balances[makeAddr("alice")]`.
+    uint256 constant ALICE_SLOT =
+        0xd3751b735d9edcdf3462f9493be94138f68ee6a5bfd2c14f7e1a7b0b58f11cca;
+
+    ArbitraryBalances source;
+    ArbitraryBalances copy;
+
+    function setUp() public {
+        source = new ArbitraryBalances();
+        copy = new ArbitraryBalances();
+        vm.setArbitraryStorage(address(source));
+        source.setBalance(makeAddr("alice"), 100);
+        vm.copyStorage(address(source), address(copy));
+    }
+
+    function checkMappingEntry(address account) public view {
+        uint256 balance = source.balances(account);
+        assert(balance % 50 != 0 || balance == 0 || balance > 100);
+    }
+
+    function checkRawSlot(uint256 slot) public view {
+        vm.assume(slot >= ALICE_SLOT && slot <= ALICE_SLOT + 1);
+        uint256 balance = copy.rawLoad(slot);
+        assert(balance % 50 != 0 || balance == 0 || balance > 100);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicZeroInitArbitraryEntries",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicZeroInitArbitraryEntries.t.sol:SymbolicZeroInitArbitraryEntries
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMappingEntry(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRawSlot(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
