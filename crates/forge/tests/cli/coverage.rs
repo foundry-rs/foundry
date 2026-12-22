@@ -3745,6 +3745,70 @@ FNDA:2,Lib.two
     );
 }
 
+// A function pointer in storage runs in functions that do not name its function, and via-IR runs it
+// through static jumps from each of them. The function keeps the calls through the pointer.
+#[forgetest]
+fn function_called_through_a_stored_pointer_keeps_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Pointer.sol",
+        r#"
+library Lib {
+    function c() internal { require(msg.sender != address(0), "zero"); require(block.number < 1e18, "late"); }
+}
+contract Pointer {
+    uint256 public t;
+    function() internal p;
+    constructor() { p = a; }
+    function a() internal { t += 1; }
+    function b() internal { t += 2; }
+    function setB() external { p = b; }
+    function setC() external { p = Lib.c; }
+    function g1() external { p(); }
+    function g2() external { p(); t += 5; }
+}
+"#,
+    );
+    prj.add_test(
+        "Pointer.t.sol",
+        r#"
+import "../src/Pointer.sol";
+
+contract PointerTest {
+    function testRun() public {
+        Pointer p = new Pointer();
+        p.g1();
+        p.g2();
+        p.g2();
+        p.setB();
+        p.g1();
+        p.g2();
+        p.setC();
+        p.g1();
+        p.g1();
+        p.g2();
+        p.g2();
+    }
+}
+"#,
+    );
+
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/Pointer.sol
+...
+FNDA:4,Lib.c
+...
+FNDA:3,Pointer.a
+...
+FNDA:2,Pointer.b
+...
+"#]],
+    );
+}
+
 // An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
 // calls only when nothing else can run that function. Every `never` below is not compiled and its
 // function runs another way, so no arm may report hits, while the live control reports its own.

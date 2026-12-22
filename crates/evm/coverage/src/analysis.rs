@@ -61,10 +61,11 @@ struct SourceVisitor<'gcx> {
     /// How many references to each function are not the callee of a call, such as a function
     /// pointer's value, by [`callee_key`]. The pointer can run the function from elsewhere.
     value_refs: HashMap<(usize, u32, u32), u32>,
-    /// The spans of the callees that are bare names of calls, which `callee_calls` counts.
-    callee_idents: FxHashSet<Span>,
+    /// The spans of the callees of calls, which are not values. `callee_calls` counts those that
+    /// are bare names.
+    callee_spans: FxHashSet<Span>,
     /// What each function can run through references, by the [`callee_key`] of the function
-    /// that holds them, or `None` for references outside of any function.
+    /// that holds them, or `None` for function values and references outside of any function.
     call_edges: HashMap<Option<FunctionKey>, Vec<Reference>>,
     /// The function that the HIR walk is in, when it has a body.
     hir_function: Option<FunctionKey>,
@@ -239,7 +240,7 @@ impl<'gcx> SourceVisitor<'gcx> {
             callee_calls: Default::default(),
             member_calls: Default::default(),
             value_refs: Default::default(),
-            callee_idents: Default::default(),
+            callee_spans: Default::default(),
             call_edges: Default::default(),
             hir_function: None,
             revert_guards: Default::default(),
@@ -530,7 +531,7 @@ impl<'gcx> SourceVisitor<'gcx> {
             *self.member_calls.entry(Arc::from(name.as_str())).or_default() += 1;
         }
         for function in &functions {
-            self.push_reference(function);
+            self.push_reference(self.hir_function, function);
         }
         let callees = functions
             .into_iter()
@@ -562,11 +563,11 @@ impl<'gcx> SourceVisitor<'gcx> {
         }
     }
 
-    /// Records that the function in the walk references `function`, as a call, a value or a
-    /// modifier. A virtual function, and one without a body, can run as an override, so its name
-    /// stands for every function with that name.
-    fn push_reference(&mut self, function: &hir::Function<'_>) {
-        let caller = self.hir_function;
+    /// Records that `caller` references `function`, as a call, a value or a modifier. The value of
+    /// an internal function can be stored and run by any function, so it has no caller. A virtual
+    /// function, and one without a body, can run as an override, so its name stands for every
+    /// function with that name.
+    fn push_reference(&mut self, caller: Option<FunctionKey>, function: &hir::Function<'_>) {
         let key = self.reach_key(function);
         let edges = self.call_edges.entry(caller).or_default();
         if let Some(key) = key {
@@ -894,7 +895,7 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
         let previous = std::mem::replace(&mut self.hir_function, key);
         for modifier in func.modifiers {
             if let hir::ItemId::Function(id) = modifier.id {
-                self.push_reference(self.gcx.hir.function(id));
+                self.push_reference(key, self.gcx.hir.function(id));
             }
         }
         let result = self.walk_function(func);
@@ -918,7 +919,13 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
                         if let Some(key) = self.function_key(function) {
                             *self.value_refs.entry(key).or_default() += 1;
                         }
-                        self.push_reference(function);
+                        let is_value = !self.callee_spans.contains(&expr.span)
+                            && matches!(
+                                function.visibility,
+                                ast::Visibility::Internal | ast::Visibility::Private
+                            );
+                        let caller = if is_value { None } else { self.hir_function };
+                        self.push_reference(caller, function);
                     }
                     Some(_) if !is_super => {}
                     _ => {
@@ -928,14 +935,14 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
                     }
                 }
             }
-            hir::ExprKind::Ident(res) if !self.callee_idents.contains(&expr.span) => {
+            hir::ExprKind::Ident(res) if !self.callee_spans.contains(&expr.span) => {
                 for res in *res {
                     if let hir::Res::Item(hir::ItemId::Function(id)) = res {
                         let function = self.gcx.hir.function(*id);
                         if let Some(key) = self.function_key(function) {
                             *self.value_refs.entry(key).or_default() += 1;
                         }
-                        self.push_reference(function);
+                        self.push_reference(None, function);
                     }
                 }
             }
@@ -989,9 +996,7 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
                 }
                 self.contract_name = prev;
             }
-            if matches!(lhs.peel_parens().kind, hir::ExprKind::Ident(_)) {
-                self.callee_idents.insert(lhs.peel_parens().span);
-            }
+            self.callee_spans.insert(lhs.peel_parens().span);
             self.push_callees(expr, lhs, record);
         }
         self.walk_expr(expr)
@@ -1328,7 +1333,7 @@ pub struct SourceAnalysis {
     /// How many references to each function are not the callee of a call, by [`callee_key`].
     value_refs: HashMap<(usize, u32, u32), u32>,
     /// What each function can run through references, by [`callee_key`], or `None` for what
-    /// references outside of any function and operator bindings run.
+    /// function values, references outside of any function and operator bindings run.
     call_edges: HashMap<Option<FunctionKey>, Vec<Reference>>,
     /// The functions with a body, by name, also those without items, such as a test contract's.
     functions: HashMap<Arc<str>, Vec<FunctionKey>>,
@@ -2091,11 +2096,14 @@ mod tests {
                 using L for S;
                 S s;
                 uint256 public t;
+                function() internal p;
                 function target() internal { t += 1; }
+                function pointed() internal { t += 3; }
                 modifier m() { target(); _; }
                 function none() external { t += 2; }
                 function viaCall() external { target(); }
-                function viaPointer() external { function() internal p = target; p(); }
+                function setPointer() external { p = pointed; }
+                function viaPointer() external { p(); }
                 function viaModifier() external m {}
                 function viaLibrary() external { L.wrap(s); }
                 function viaBound() external { s.wrap(); }
@@ -2112,7 +2120,9 @@ mod tests {
         let functions =
             ["none", "viaCall", "viaPointer", "viaModifier", "viaLibrary", "viaBound", "run"];
         for (target, expected) in [
-            ("target", vec!["viaCall", "viaPointer", "viaModifier"]),
+            ("target", vec!["viaCall", "viaModifier"]),
+            // Any function can run a stored value.
+            ("pointed", functions.to_vec()),
             ("shared", vec!["viaLibrary", "viaBound"]),
             ("hook", vec!["run"]),
         ] {
