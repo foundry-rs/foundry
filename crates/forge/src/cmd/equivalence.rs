@@ -13,7 +13,7 @@ use foundry_common::{sh_println, shell};
 use foundry_config::{Config, FoundryHardfork, SymbolicStorageLayout};
 use foundry_evm::{
     backend::Backend,
-    constants::{CALLER, TEST_CONTRACT_ADDRESS},
+    constants::{CALLER, CHEATCODE_ADDRESS, TEST_CONTRACT_ADDRESS},
     core::evm::{EthEvmNetwork, EvmFactoryFor},
     executors::{Executor, ExecutorBuilder},
     opts::{EvmOpts, ExecutionSpecContext, resolve_execution_spec},
@@ -155,10 +155,14 @@ impl EquivalenceArgs {
             None,
         );
         let backend = Backend::<EthEvmNetwork>::spawn(None, evm_env)?;
+        // Leave `LogCollector` disabled: `RawCallResult.logs` reads committed `LOG0..LOG4` events
+        // directly from `evm2`, without intercepting `HARDHAT_CONSOLE_ADDRESS` calls.
         let mut executor = ExecutorBuilder::<EthEvmNetwork>::new()
-            .inspectors(|stack| stack.logs(false))
             .gas_limit(evm_opts.gas_limit())
             .build(evm_env, tx_env, backend, evm_opts.networks);
+        // `Executor::new` seeds a stub contract at the cheatcode address; clear it so concrete
+        // replay treats that address as an ordinary external account.
+        executor.set_code(CHEATCODE_ADDRESS, Bytecode::default())?;
         executor.set_code(TEST_CONTRACT_ADDRESS, Bytecode::new_raw(code_a.clone()))?;
 
         let result = SymbolicExecutor::new(symbolic).run_equivalence(SymbolicEquivalenceInput {

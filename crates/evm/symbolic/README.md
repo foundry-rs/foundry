@@ -791,7 +791,10 @@ The model matches hevm's:
   onward (unbounded before Spurious Dragon). The sender and origin exclude the
   contracts' own account and active precompiles, and `tx.origin` excludes
   accounts with invalid deployed code under EIP-3607 (empty code before Prague;
-  empty or a 23-byte EIP-7702 delegation designator from Prague onward). The
+  empty or a 23-byte EIP-7702 delegation designator from Prague onward).
+  Foundry's harness addresses (`vm`, `svm` and Hardhat `console`) are ordinary
+  unknown accounts rather than intercepted, and top-frame reverts carrying
+  Foundry's `assume`/`skip` magic bytes are compared as ordinary reverts. The
   contracts run at one fixed address, so an address read from calldata can be
   their own, where each sees its own code.
 - Each code reads its own unconstrained `GAS`.

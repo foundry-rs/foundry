@@ -331,17 +331,18 @@ impl SymbolicExecutor {
             opcode::CALL | opcode::CALLCODE => self
                 .stack_concrete_ite_split(state, 1, true)
                 .or_else(|| {
-                    let is_cheatcode = state
-                        .stack
-                        .peek(1)
-                        .ok()
-                        .and_then(|word| {
-                            let target = word.clone().address_operand(&mut self.cx);
-                            state.constrained_word(&mut self.cx, &target).map(word_to_address)
-                        })
-                        .is_some_and(|to| {
-                            to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS
-                        });
+                    let is_cheatcode = self.equivalence.is_none()
+                        && state
+                            .stack
+                            .peek(1)
+                            .ok()
+                            .and_then(|word| {
+                                let target = word.clone().address_operand(&mut self.cx);
+                                state.constrained_word(&mut self.cx, &target).map(word_to_address)
+                            })
+                            .is_some_and(|to| {
+                                to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS
+                            });
                     is_cheatcode.then(|| self.stack_concrete_ite_split(state, 2, false)).flatten()
                 })
                 .or_else(|| self.stack_concrete_ite_split(state, 4, false))

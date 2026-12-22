@@ -196,7 +196,7 @@ impl SymbolicExecutor {
     /// account read through it sees that account. A word whose alias holds state stands for the
     /// account and stays symbolic, as does a word another stateful alias may name, which only the
     /// symbolic read sees; that read is unsupported when the word's own alias would hide the
-    /// account. A cheatcode address still has to be named concretely.
+    /// account. Outside equivalence mode, a cheatcode address still has to be named concretely.
     pub(super) fn fixed_address_word(
         &mut self,
         state: &PathState,
@@ -210,7 +210,9 @@ impl SymbolicExecutor {
         // Only the low 160 bits name the account.
         let address = word_to_address(value);
         let value = address_word(address);
-        if [CHEATCODE_ADDRESS, SYMBOLIC_VM_COMPAT_ADDRESS].contains(&address) {
+        if self.equivalence.is_none()
+            && [CHEATCODE_ADDRESS, SYMBOLIC_VM_COMPAT_ADDRESS].contains(&address)
+        {
             return Ok(expr);
         }
         let names_address = state
