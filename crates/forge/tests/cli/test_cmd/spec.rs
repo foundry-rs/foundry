@@ -2484,6 +2484,102 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// The local Tempo genesis has the zone contracts of the suite's hardfork, and the test contract
+// owns the ZoneFactory.
+#[forgetest_init]
+fn test_tempo_zone_contracts(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.solc = Some(OTHER_SOLC_VERSION.into());
+    });
+    prj.add_test(
+        "TempoZone.t.sol",
+        r#"
+pragma solidity >=0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+
+interface IZoneFactory {
+    struct CreateZoneParams {
+        address initialToken;
+        bool accessMode;
+        bool gatewayMode;
+        address[] allowedAccounts;
+        address[] zoneGateways;
+        address admin;
+        address[] sequencers;
+        uint8 threshold;
+        string rpcUrl;
+    }
+
+    function createZone(CreateZoneParams calldata params) external returns (uint32 zoneId, address portal);
+}
+
+interface IZonePortal {
+    function zoneId() external view returns (uint32);
+    function paused() external view returns (bool);
+    function isTokenEnabled(address token) external view returns (bool);
+    function depositCount() external view returns (uint64);
+}
+
+interface ITIP20 {
+    function balanceOf(address account) external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
+}
+
+abstract contract TempoZoneBase is Test {
+    IZoneFactory constant FACTORY = IZoneFactory(0x5aF2000000000000000000000000000000000000);
+    address constant PORTAL_IMPL = 0x5AD1000000000000000000000000000000000000;
+    ITIP20 constant PATH_USD = ITIP20(0x20C0000000000000000000000000000000000000);
+}
+
+/// forge-config: default.hardfork = "tempo:T15"
+contract TempoZoneTest is TempoZoneBase {
+    function test_create_zone_and_deposit() public {
+        IZoneFactory.CreateZoneParams memory params;
+        params.initialToken = address(PATH_USD);
+        params.admin = address(this);
+        params.sequencers = new address[](1);
+        params.sequencers[0] = address(this);
+        params.threshold = 1;
+        (uint32 zoneId, address portal) = FACTORY.createZone(params);
+
+        assertEq(zoneId, 1);
+        assertEq(IZonePortal(portal).zoneId(), zoneId);
+        assertFalse(IZonePortal(portal).paused());
+        assertTrue(IZonePortal(portal).isTokenEnabled(address(PATH_USD)));
+
+        // A TIP-1094 deposit address of zone 1.
+        PATH_USD.transfer(0x00000001fCFCFCfcFCFcFcfCfC01000000000000, 1e6);
+        assertEq(IZonePortal(portal).depositCount(), 1);
+        assertEq(PATH_USD.balanceOf(portal), 1e6);
+    }
+}
+
+/// forge-config: default.hardfork = "tempo:T9"
+contract TempoBeforeZonesTest is TempoZoneBase {
+    function test_no_zone_contracts() public view {
+        assertEq(address(FACTORY).code.length, 0);
+        assertEq(PORTAL_IMPL.code.length, 0);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "-j1", "--network", "tempo", "--mc", "TempoZoneTest|TempoBeforeZonesTest"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/TempoZone.t.sol:TempoBeforeZonesTest
+[PASS] test_no_zone_contracts() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/TempoZone.t.sol:TempoZoneTest
+[PASS] test_create_zone_and_deposit() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // A fork switch inside a Tempo transaction keeps the fee token the transaction resolved, so it
 // still settles on the selected fork.
 #[forgetest_init]

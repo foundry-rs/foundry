@@ -2,7 +2,7 @@
 //!
 //! When running in Tempo mode, Anvil needs to set up Tempo-specific precompiles
 //! and fee tokens (PathUSD, AlphaUSD, BetaUSD, ThetaUSD, OUSD) to enable proper
-//! transaction validation.
+//! transaction validation. It also installs the zone contracts of the hardfork.
 //!
 //! Tempo precompile storage runs on a Tempo evm2 EVM over Anvil's `Db`, using the shared
 //! initialization logic from `foundry-evm-core`; the changed state is written back to the `Db`.
@@ -23,11 +23,13 @@ use foundry_evm_core::{
     backend::DatabaseResult,
     tempo::{
         ALPHA_USD_ADDRESS, BETA_USD_ADDRESS, OUSD_ADDRESS, PATH_USD_ADDRESS, THETA_USD_ADDRESS,
-        active_tempo_precompile_addresses, initialize_tempo_genesis_inner, tempo_genesis_contracts,
+        active_tempo_precompile_addresses, initialize_tempo_genesis_inner, install_zone_contracts,
+        tempo_genesis_contracts,
     },
 };
 use foundry_evm_hardforks::FoundryHardfork;
 use std::collections::{BTreeMap, BTreeSet};
+use tempo_contracts::precompiles::INITIAL_FACTORY_OWNER;
 use tempo_evm::TempoStateAccess;
 use tempo_hardfork::TempoHardfork;
 use tempo_precompiles::{
@@ -137,6 +139,8 @@ fn overlay_changes(
 /// Additionally, mints fee tokens to the provided test accounts so they can
 /// send transactions in Tempo mode.
 ///
+/// Zones can be created by the first test account, which owns the ZoneFactory.
+///
 /// Installing genesis code sets nonce 1 for ordinary contracts, native precompiles and fee tokens.
 /// Reinitializing an existing genesis preserves nonces except for FeeManager, whose code is always
 /// installed.
@@ -233,6 +237,21 @@ pub fn fund_fork_test_accounts(
     })
 }
 
+/// Installs the zone contracts of a hardfork that the forked chain has not activated yet.
+///
+/// A ZoneFactory that the chain already has keeps its owner and zones.
+pub fn install_fork_zone_contracts(
+    db: &mut dyn Db,
+    env: &EvmEnv,
+    hardfork: FoundryHardfork,
+) -> Result<(), BlockchainError> {
+    with_tempo_storage(db, env, hardfork, || {
+        install_zone_contracts(INITIAL_FACTORY_OWNER).map_err(|err| {
+            BlockchainError::Message(format!("failed to install Tempo zone contracts: {err}"))
+        })
+    })
+}
+
 /// Mints each deployed testnet faucet token to `account`, like `tempo_fundAddress` on Moderato.
 ///
 /// Must run within a [`StorageCtx`] scope. Tokens the chain lacks, such as OUSD on a fork of an
@@ -273,6 +292,9 @@ fn initialize_tempo_genesis(
     hardfork: FoundryHardfork,
 ) -> Result<bool, TempoPrecompileError> {
     let initialized = initialize_tempo_genesis_inner(ADMIN, SENDER, hardfork.into())?;
+    // Unlike the token admin, the factory owner needs a key: only it can create zones. The first
+    // test account also administers Tempo's localnet genesis.
+    install_zone_contracts(test_accounts.first().copied().unwrap_or(ADMIN))?;
     // A genesis that already has the tokens, such as one passed with `--init`, may lack the
     // ones added later, such as OUSD.
     let factory = TIP20Factory::new();

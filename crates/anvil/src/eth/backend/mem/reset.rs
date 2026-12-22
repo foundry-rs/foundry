@@ -345,12 +345,22 @@ impl<N: Network> Backend<N> {
         }
         #[cfg(feature = "base")]
         while base_reads.join_next().await.is_some() {}
+        // Only an explicit hardfork can be ahead of the forked chain.
+        let has_hardfork_override = self.node_config.read().await.hardfork.is_some();
         let mut db_guard = user.db().write().await;
         for (address, mut info) in account_infos {
             info.balance = self.genesis.balance;
             db_guard.insert_account(address, info);
         }
         self.genesis.apply_genesis_json_alloc(&mut **db_guard)?;
+        if is_tempo && has_hardfork_override {
+            crate::eth::backend::tempo::install_fork_zone_contracts(
+                &mut **db_guard,
+                parent_env,
+                hardfork,
+            )
+            .map_err(tempo_db_err)?;
+        }
         // Tempo pays fees in TIP-20 tokens, so dev accounts also need fee tokens to transact.
         if is_tempo && fund_fee_tokens {
             crate::eth::backend::tempo::fund_fork_test_accounts(
