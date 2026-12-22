@@ -604,6 +604,73 @@ Error: equivalence check incomplete (Stuck): unsupported symbolic execution feat
 }
 
 #[forgetest]
+fn equivalence_links_aliasing_reads_first_reached_through_another_key(prj: _, cmd: _) {
+    prj.add_source(
+        "Registry.sol",
+        r#"
+abstract contract Registry {
+    mapping(address => uint256) idOf;
+    mapping(uint256 => uint256) dataOf;
+
+    function load(uint256 raw) internal view returns (uint256 again) {
+        uint256 id = idOf[address(uint160(raw))];
+        // Reaches `id` through the key of another read before constraining it directly.
+        require(dataOf[id] > 5);
+        require(id != 0);
+        assembly {
+            mstore(0, raw)
+            mstore(32, idOf.slot)
+            again := sload(keccak256(0, 64))
+        }
+    }
+}
+
+contract Clean is Registry {
+    function probe(uint256 raw) external view returns (bool) {
+        require(raw < 2 ** 160);
+        return load(raw) == 0;
+    }
+}
+
+contract CleanFalse is Registry {
+    function probe(uint256 raw) external view returns (bool) {
+        require(raw < 2 ** 160);
+        load(raw);
+        return false;
+    }
+}
+
+contract Dirty is Registry {
+    function probe(uint256 raw) external view returns (bool) {
+        return load(raw) == 0;
+    }
+}
+
+contract DirtyFalse is Registry {
+    function probe(uint256 raw) external view returns (bool) {
+        load(raw);
+        return false;
+    }
+}
+"#,
+    );
+    let mut check = |a: &str, b: &str| {
+        let (a, b) = (deployed_bytecode(&mut cmd, a), deployed_bytecode(&mut cmd, b));
+        cmd.forge_fuse()
+            .args(["equivalence", "--code-a", &a, "--code-b", &b, "--sig", "probe(uint256)"])
+            .assert()
+            .get_output()
+            .clone()
+    };
+    // Both reads load the same slot, which is not zero.
+    let out = check("Clean", "CleanFalse");
+    assert!(out.status.success(), "{}", out.stderr_lossy());
+    // With dirty upper bits, the raw word addresses another slot.
+    let out = check("Dirty", "DirtyFalse").stdout_lossy();
+    assert!(out.contains("Not equivalent: the contracts differ on calldata 0x"), "{out}");
+}
+
+#[forgetest]
 fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
     // Returns `extcodesize(calldataload(0)) == 5`.
     let size_is_five = "0x5f353b6005145f5260205ff3";
