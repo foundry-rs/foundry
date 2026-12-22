@@ -668,7 +668,7 @@ impl<'ast> State<'_, 'ast> {
                 }
                 self.s.cbox(self.ind);
             }
-            _ => {
+            BlockFormat::Regular => {
                 self.print_word("{");
                 self.s.cbox(self.ind);
                 if !self.handle_span(self.cursor.span(block_lo), false) {
