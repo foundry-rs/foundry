@@ -83,6 +83,11 @@ pub fn find_anchors(
                 return None;
             }
             let anchor_loc = item.anchor_loc.as_ref().unwrap_or(&item.loc);
+            // A function checks its own entry for shared code.
+            let unshared = |found| match item.kind {
+                CoverageItemKind::Function { .. } => Ok(found),
+                _ => index.edge_unshared(found, anchor_loc, &reach),
+            };
             let recover = || {
                 let hints = analysis.anchor_hints(item_id)?;
                 if let Some(guard) = &hints.revert_guard
@@ -159,18 +164,10 @@ pub fn find_anchors(
                 CoverageItemKind::Function { .. } => index
                     .function(item_id, anchor_loc, &reach)
                     .map(|(anchor, entries)| (anchor, None, entries)),
-                _ => index
-                    .simple_unshared(item_id, anchor_loc, &reach)
-                    .map(|(anchor, entries)| (anchor, None, entries)),
+                _ => index.simple(item_id, anchor_loc).map(|anchor| (anchor, None, vec![])),
             }
-            .or_else(|error| recover().ok_or(error))
-            .and_then(|found| {
-                if matches!(item.kind, CoverageItemKind::Branch { .. }) {
-                    index.branch_unshared(found, anchor_loc, &reach)
-                } else {
-                    Ok(found)
-                }
-            })
+            .and_then(&unshared)
+            .or_else(|error| recover().ok_or(error).and_then(&unshared))
             .inspect_err(|err| warn!(%item, %err, "could not find anchor"))
             .ok()
         })
@@ -653,23 +650,25 @@ impl<'a> AnchorIndex<'a> {
         })
     }
 
-    /// Applies [`Self::unshared`] to a branch path. A path that counts a taken edge counts the
-    /// executions of its jump, which cannot be told apart when other functions run the jump's
-    /// code, so it gets no count. Any other path counts without the entries of those functions.
-    fn branch_unshared(
+    /// Applies [`Self::unshared`] to the anchor of an item. An anchor that counts a taken edge
+    /// counts the executions of its jump, which cannot be told apart when other functions run the
+    /// jump's code, so it gets no count. Any other anchor counts without the entries of those
+    /// functions.
+    fn edge_unshared(
         &self,
-        (anchor, jump, mut entries): EdgeAnchor,
+        found: EdgeAnchor,
         loc: &SourceLocation,
         reach: &Reach<'_>,
     ) -> eyre::Result<EdgeAnchor> {
-        if let Some(jump) = jump {
-            let at_jump = ItemAnchor { instruction: jump, item_id: anchor.item_id };
+        if let (anchor, Some(jump), _) = &found {
+            let at_jump = ItemAnchor { instruction: *jump, item_id: anchor.item_id };
             ensure!(
                 self.unshared(at_jump, loc, reach)?.1.is_empty(),
                 "the branch of {loc} is shared"
             );
-            return Ok((anchor, Some(jump), entries));
+            return Ok(found);
         }
+        let (anchor, _, mut entries) = found;
         let (anchor, shared) = self.unshared(anchor, loc, reach)?;
         // The path may already count without the entries of foreign functions.
         for entry in shared {

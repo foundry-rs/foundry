@@ -3509,55 +3509,10 @@ FNDA:0,Impl._hook
 }
 
 // Two external functions with the same body can run as one block, which the entry of both selectors
-// reaches. Its hits are no function's own count.
+// reaches. Its hits are no function's own count, so its statement, line and function items all
+// report no hits, and the line summary agrees with the lines.
 #[forgetest]
 fn functions_with_the_same_body_get_no_calls_lcov(prj: _, cmd: _) {
-    prj.add_source(
-        "M.sol",
-        r#"
-contract M {
-    uint256 public t;
-    function g2() external { t = t + 7; }
-    function g3() external { t = t + 7; }
-}
-"#,
-    );
-    prj.add_test(
-        "M.t.sol",
-        r#"
-import "../src/M.sol";
-
-contract MTest {
-    function testRun() public {
-        M m = new M();
-        m.g2();
-        m.g2();
-        m.g3();
-    }
-}
-"#,
-    );
-
-    assert_lcov(
-        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
-        str![[r#"
-TN:
-SF:src/M.sol
-...
-FN:6,M.g2
-FNDA:0,M.g2
-...
-FN:7,M.g3
-FNDA:0,M.g3
-...
-"#]],
-    );
-}
-
-// The statement, line and function items of code that two external functions with the same body run
-// as one block all report no hits, so the line summary agrees with the lines.
-#[forgetest]
-fn shared_code_has_no_hits_on_any_item_lcov(prj: _, cmd: _) {
     prj.add_source(
         "M.sol",
         r#"
@@ -3607,11 +3562,11 @@ end_of_record
     );
 }
 
-// Via-IR merges two external functions with the same loop into one. The loop's head runs several
-// times for each call, so the calls of the other function do not bound what it adds to the merged
-// entry, and neither function reports calls.
+// Via-IR merges two external functions with the same loop into one. The loop runs several times for
+// each call, so the calls of the other function do not bound what it adds to the merged code, and
+// neither the functions nor the loop's statements report hits.
 #[forgetest]
-fn shared_loop_gets_no_calls_lcov(prj: _, cmd: _) {
+fn shared_loop_has_no_hits_lcov(prj: _, cmd: _) {
     prj.add_source(
         "L.sol",
         r#"
@@ -3649,11 +3604,26 @@ contract LTest {
     assert_lcov(
         cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
         str![[r#"
-...
+TN:
+SF:src/L.sol
+DA:6,0
+FN:6,L.g2
 FNDA:0,L.g2
-...
+DA:7,0
+DA:8,0
+DA:11,0
+FN:11,L.g3
 FNDA:0,L.g3
-...
+DA:12,0
+DA:13,0
+FNF:2
+FNH:0
+LF:6
+LH:0
+BRF:0
+BRH:0
+end_of_record
+
 "#]],
     );
 }
