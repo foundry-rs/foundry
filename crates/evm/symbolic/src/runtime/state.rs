@@ -309,11 +309,9 @@ fn is_tautological_uint160_bound(constraint: &SymBoolExpr, var: Symbol) -> bool 
     let mask160: U256 = (U256::ONE << 160) - U256::ONE;
     let two160: U256 = U256::ONE << 160;
     let is_var = |expr: &SymExpr| matches!(expr.kind(), SymExprKind::Var(v) if *v == var);
-    let is_full_160_masked_var = |expr: &SymExpr| match expr.kind() {
-        SymExprKind::BinOp(SymBinOp::And, left, right) => {
-            is_var(left) && right.as_const().is_some_and(|m| m & mask160 == mask160)
-        }
-        _ => false,
+    let is_full_160_masked_var = |expr: &SymExpr| {
+        matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::And, left, right)
+            if is_var(left) && right.as_const().is_some_and(|m| m & mask160 == mask160))
     };
     let is_var_or_masked = |expr: &SymExpr| is_var(expr) || is_full_160_masked_var(expr);
     let is_zero_on_uint160 = |expr: &SymExpr| match expr.kind() {
