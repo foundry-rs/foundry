@@ -3814,6 +3814,127 @@ LH:1
     );
 }
 
+// A library's ABI leaves out its functions that change state, and the selectors of functions with
+// struct parameters are not those of the ABI types. A helper that such functions call still runs
+// for all of them.
+#[forgetest]
+fn helper_called_by_library_functions_keeps_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Lib.sol",
+        r#"
+library Lib {
+    struct State { uint256 n; }
+    struct Params { uint256 v; }
+    function _add(State storage s, uint256 v) internal { s.n += v; }
+    function _double(uint256 v) internal pure returns (uint256) { return v * 2; }
+    function one(State storage s, Params memory p) external { _add(s, p.v); }
+    function two(State storage s, Params memory p) external { _add(s, p.v + 1); }
+    function three(Params memory p) external pure returns (uint256) { return _double(p.v); }
+    function four(Params memory p) external pure returns (uint256) { return _double(p.v + 1); }
+}
+"#,
+    );
+    prj.add_test(
+        "Lib.t.sol",
+        r#"
+import "../src/Lib.sol";
+
+contract LibTest {
+    Lib.State s;
+    function testRun() public {
+        Lib.one(s, Lib.Params(1));
+        Lib.two(s, Lib.Params(1));
+        Lib.two(s, Lib.Params(1));
+        Lib.three(Lib.Params(1));
+        Lib.four(Lib.Params(1));
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate"]),
+        str![[r#"
+TN:
+SF:src/Lib.sol
+...
+FNDA:3,Lib._add
+...
+FNDA:2,Lib._double
+...
+FNDA:1,Lib.one
+...
+FNDA:2,Lib.two
+...
+"#]],
+    );
+}
+
+// A function pointer in storage runs in functions that do not name its function, and via-IR runs it
+// through static jumps from each of them. The function keeps the calls through the pointer.
+#[forgetest]
+fn function_called_through_a_stored_pointer_keeps_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Pointer.sol",
+        r#"
+library Lib {
+    struct S { uint256 n; uint256 m; }
+    function c() internal { S storage s; assembly { s.slot := 9 } s.n += 1; s.m += 2; }
+}
+contract Pointer {
+    uint256 public t;
+    function() internal p;
+    constructor() { p = a; }
+    function a() internal { t += 1; }
+    function b() internal { t += 2; }
+    function setB() external { p = b; }
+    function setC() external { p = Lib.c; }
+    function g1() external { p(); }
+    function g2() external { p(); t += 5; }
+}
+"#,
+    );
+    prj.add_test(
+        "Pointer.t.sol",
+        r#"
+import "../src/Pointer.sol";
+
+contract PointerTest {
+    function testRun() public {
+        Pointer p = new Pointer();
+        p.g1();
+        p.g2();
+        p.g2();
+        p.setB();
+        p.g1();
+        p.g2();
+        p.setC();
+        p.g1();
+        p.g1();
+        p.g2();
+        p.g2();
+    }
+}
+"#,
+    );
+
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/Pointer.sol
+...
+FNDA:4,Lib.c
+...
+FNDA:3,Pointer.a
+...
+FNDA:2,Pointer.b
+...
+"#]],
+    );
+}
+
 // An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
 // calls only when nothing else can run that function. Every `never` below is not compiled and its
 // function runs another way, so no arm may report hits, while the live control reports its own.
