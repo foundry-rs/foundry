@@ -5981,6 +5981,50 @@ Script ran successfully.
 "#]]);
 }
 
+#[forgetest]
+fn preprocess_added_test_keeps_script_cache(prj: _, cmd: _) {
+    for i in 1..=3 {
+        prj.add_source(
+            &format!("C{i}.sol"),
+            &format!("contract C{i} {{ uint256 public x = {i}; }}"),
+        );
+    }
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"
+import {C1} from "../src/C1.sol";
+contract Deploy { function run() external { new C1(); } }
+"#,
+    );
+    prj.add_test(
+        "T.t.sol",
+        r#"
+import {C2} from "../src/C2.sol";
+contract T { function test_x() external { new C2(); } }
+"#,
+    );
+    cmd.arg("build").assert_success();
+
+    // Only the added test compiles; the cached test and script stay valid.
+    prj.add_test(
+        "U.t.sol",
+        r#"
+import {C3} from "../src/C3.sol";
+contract U { function test_x() external { new C3(); } }
+"#,
+    );
+    cmd.forge_fuse().arg("build").with_no_redact().assert_success().stdout_eq(str![[r#"
+Compiling 1 files with [..]
+...
+"#]]);
+    cmd.forge_fuse().args(["script", "script/Deploy.s.sol"]);
+    cmd.assert_success().stdout_eq(str![[r#"
+No files changed, compilation skipped
+Script ran successfully.
+...
+"#]]);
+}
+
 // <https://github.com/foundry-rs/foundry/issues/18716>
 // A reverting constructor satisfies `expectRevert` without ending the test early.
 #[forgetest_init]
