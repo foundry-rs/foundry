@@ -2627,7 +2627,6 @@ impl SymBoolExpr {
                         left.normalize_eq_zero_for_solver(cx).map(|value| value.not(cx))
                     }
                 }
-                SymBoolExprKind::Cmp(SymCmpOp::Eq, ..) => None,
                 SymBoolExprKind::Cmp(op, left, right) => {
                     Self::normalize_add_overflow_cmp(cx, *op, left, right)
                         .map(|value| value.not(cx))
@@ -2638,7 +2637,6 @@ impl SymBoolExpr {
                 }
                 _ => None,
             },
-            SymBoolExprKind::Cmp(SymCmpOp::Eq, ..) => None,
             SymBoolExprKind::Cmp(op, left, right) => {
                 Self::normalize_add_overflow_cmp(cx, *op, left, right)
                     .or_else(|| Self::normalize_udiv_cmp(cx, *op, left, right))
