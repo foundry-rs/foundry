@@ -2238,6 +2238,36 @@ impl PathState {
         address
     }
 
+    /// Returns the account the path already fixes the pranked `word` to.
+    fn fixed_prank_address(&self, cx: &mut SymCx, word: &SymExpr) -> Option<Address> {
+        self.constrained_word(cx, word)
+            .or_else(|| {
+                let addr = word.clone().address_operand(cx);
+                self.constrained_word(cx, &addr)
+            })
+            .map(word_to_address)
+            .or_else(|| self.world.resolve_address(word))
+    }
+
+    /// Points each pranked caller and origin at the account the path fixed its word to since it
+    /// was resolved.
+    fn refresh_fixed_prank_addresses(&mut self, cx: &mut SymCx) {
+        let mut prank = std::mem::take(&mut self.prank);
+        for slot in [
+            &mut prank.next_caller,
+            &mut prank.next_origin,
+            &mut prank.persistent_caller,
+            &mut prank.persistent_origin,
+        ] {
+            if let Some((address, word)) = slot
+                && let Some(fixed) = self.fixed_prank_address(cx, word)
+            {
+                *address = fixed;
+            }
+        }
+        self.prank = prank;
+    }
+
     /// Resolves the pranked caller and origin accounts from their words again, so a word the
     /// path fixed after the prank, such as one the pranked call forked, names its account.
     ///
@@ -2247,30 +2277,6 @@ impl PathState {
     /// state written to its representative account, such as the nonce an isolated call bumps,
     /// does not make that call report incomplete. A word that writes no account state takes no
     /// alias, so account reads and calls through it stay lazy.
-    fn refresh_fixed_prank_addresses(&mut self, cx: &mut SymCx) {
-        let mut prank = std::mem::take(&mut self.prank);
-        for slot in [
-            &mut prank.next_caller,
-            &mut prank.next_origin,
-            &mut prank.persistent_caller,
-            &mut prank.persistent_origin,
-        ] {
-            let Some((address, word)) = slot else { continue };
-            let resolved = self
-                .constrained_word(cx, word)
-                .or_else(|| {
-                    let addr = word.clone().address_operand(cx);
-                    self.constrained_word(cx, &addr)
-                })
-                .map(word_to_address)
-                .or_else(|| self.world.resolve_address(word));
-            if let Some(resolved) = resolved {
-                *address = resolved;
-            }
-        }
-        self.prank = prank;
-    }
-
     pub(crate) fn resolve_prank_addresses(
         &mut self,
         cx: &mut SymCx,
@@ -2288,19 +2294,11 @@ impl PathState {
             let Some((address, word)) = slot else { continue };
             if writes_account {
                 *address = self.alias_pranked_address(cx, executor, word.clone());
+            } else if let Some(fixed) = self.fixed_prank_address(cx, word) {
+                *address = fixed;
             } else {
-                let resolved = self
-                    .constrained_word(cx, word)
-                    .or_else(|| {
-                        let addr = word.clone().address_operand(cx);
-                        self.constrained_word(cx, &addr)
-                    })
-                    .map(word_to_address)
-                    .or_else(|| self.world.resolve_address(word));
-                if resolved.is_none() {
-                    self.world.record_pranked_address(word.clone());
-                }
-                *address = resolved.unwrap_or_else(|| word.representative_symbolic_address());
+                self.world.record_pranked_address(word.clone());
+                *address = word.representative_symbolic_address();
             }
         }
         self.prank = prank;

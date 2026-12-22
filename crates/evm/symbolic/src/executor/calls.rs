@@ -24,11 +24,8 @@ impl SymbolicExecutor {
                 })
                 .is_some_and(|to| to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS);
         let prank_writes = (!is_cheatcode_call && state.prank.has_active()).then(|| {
-            let value = matches!(kind, CallKind::Call | CallKind::CallCode)
-                .then(|| state.stack.peek(2).ok().cloned())
-                .flatten();
             (
-                self.call_writes_pranked_caller(executor, state, kind, value.as_ref()),
+                self.call_writes_pranked_caller(executor, state, kind),
                 self.call_writes_pranked_origin(state, kind),
             )
         });

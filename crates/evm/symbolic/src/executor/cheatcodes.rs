@@ -1262,30 +1262,20 @@ impl SymbolicExecutor {
         words
     }
 
-    /// Returns whether a non-cheatcode call needs an aliased pranked caller account.
+    /// Returns whether a non-cheatcode call needs an aliased pranked caller account: whenever
+    /// it needs the origin, or when it bumps the caller's nonce or may send value from the stack.
     pub(super) fn call_writes_pranked_caller(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &PathState,
         kind: CallKind,
-        value: Option<&SymExpr>,
     ) -> bool {
-        let has_call_hooks = !state.expected_calls.is_empty() || !state.function_mocks.is_empty();
-        match kind {
-            CallKind::Call | CallKind::CallCode => {
-                self.equivalence.is_some()
-                    || has_call_hooks
-                    || (matches!(kind, CallKind::Call)
-                        && state.starts_isolated_transaction(executor))
-                    || value.is_some_and(|value| {
-                        state
-                            .constrained_word(&mut self.cx, value)
-                            .is_none_or(|word| !word.is_zero())
-                    })
-            }
-            CallKind::StaticCall => self.equivalence.is_some() || has_call_hooks,
-            CallKind::DelegateCall => false,
-        }
+        self.call_writes_pranked_origin(state, kind)
+            || (matches!(kind, CallKind::Call) && state.starts_isolated_transaction(executor))
+            || (matches!(kind, CallKind::Call | CallKind::CallCode)
+                && state.stack.peek(2).is_ok_and(|value| {
+                    state.constrained_word(&mut self.cx, value).is_none_or(|word| !word.is_zero())
+                }))
     }
 
     /// Returns whether a non-cheatcode call needs an aliased pranked origin account.
