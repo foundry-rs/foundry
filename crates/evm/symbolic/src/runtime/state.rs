@@ -12,7 +12,7 @@ use foundry_evm::{
     },
     inspectors::cheatcodes::{Error, ExpectedCallType, StorageHook, expect_revert_mismatch},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_BOUND_ANALYSIS_VISITS: usize = 256;
 

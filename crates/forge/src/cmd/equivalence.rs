@@ -474,19 +474,10 @@ fn prepare_replay(
     for (account, nonce) in &env.nonces {
         executor.set_account_nonce(*account, *nonce)?;
     }
-    let spec_id = executor.spec_id();
     for (account, code) in &env.code {
-        let bytecode = Bytecode::new_raw(code.clone());
-        if *account == env.origin && !is_valid_origin_code(spec_id, &bytecode) {
-            bail!(
-                "equivalence check incomplete (Error): the solver's counterexample {calldata} did \
-                 not replay concretely; tx.origin {} has deployed code invalid for the selected \
-                 hardfork",
-                env.origin
-            );
-        }
-        executor.set_code(*account, bytecode)?;
+        executor.set_code(*account, Bytecode::new_raw(code.clone()))?;
     }
+    let spec_id = executor.spec_id();
     if executor
         .backend()
         .basic(env.origin)?
@@ -654,7 +645,7 @@ fn env_json(env: &SymbolicEquivalenceEnv) -> serde_json::Value {
         out["code_sizes"] = json!(code_sizes);
     }
     if !env.nonces.is_empty() {
-        out["nonces"] = json!(env.nonces);
+        out["nonces"] = json!(env.nonces.iter().copied().collect::<BTreeMap<_, _>>());
     }
     out
 }

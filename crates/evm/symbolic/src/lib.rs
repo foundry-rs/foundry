@@ -39,7 +39,7 @@ use foundry_evm::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     fmt::{self, Write as _},
     io::Write,
     ops::{ControlFlow, Deref, DerefMut},
@@ -506,7 +506,7 @@ pub struct SymbolicEquivalenceEnv {
     pub code: Vec<(Address, Bytes)>,
     /// Non-zero starting nonces of accounts whose `EXTCODEHASH` the counterexample constrained
     /// to be non-empty without code or balance.
-    pub nonces: BTreeMap<Address, u64>,
+    pub nonces: Vec<(Address, u64)>,
 }
 
 /// Outcome of a symbolic equivalence check.
