@@ -1038,10 +1038,40 @@ contract HasherAsm {
         }
     }
 }
+
+contract HasherAsmSwapped {
+    bytes32 internal constant TYPEHASH =
+        keccak256("Order(address maker,address taker,uint256 amount,uint256 nonce)");
+
+    function digest(
+        bytes32 domain,
+        address,
+        address,
+        uint256 amount,
+        uint256 nonce
+    ) external pure returns (bytes32 out) {
+        bytes32 typehash = TYPEHASH;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, typehash)
+            mstore(add(ptr, 0x20), calldataload(0x24))
+            mstore(add(ptr, 0x40), calldataload(0x44))
+            mstore(add(ptr, 0x60), nonce)
+            mstore(add(ptr, 0x80), amount)
+            let structHash := keccak256(ptr, 0xa0)
+
+            mstore(ptr, 0x1901)
+            mstore(add(ptr, 0x20), domain)
+            mstore(add(ptr, 0x40), structHash)
+            out := keccak256(add(ptr, 0x1e), 0x42)
+        }
+    }
+}
 "#,
     );
     let sol = deployed_bytecode(&mut cmd, "HasherSol");
     let asm = deployed_bytecode(&mut cmd, "HasherAsm");
+    let swapped = deployed_bytecode(&mut cmd, "HasherAsmSwapped");
 
     cmd.forge_fuse()
         .args([
@@ -1054,6 +1084,24 @@ contract HasherAsm {
             "digest(bytes32,address,address,uint256,uint256)",
         ])
         .assert_success();
+
+    // Swapping `amount` and `nonce` keeps all constant bytes identical so the pair reaches the
+    // congruence axioms and still finds a concrete counterexample.
+    let swapped_out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sol,
+            "--code-b",
+            &swapped,
+            "--sig",
+            "digest(bytes32,address,address,uint256,uint256)",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(swapped_out.contains("Not equivalent"), "{swapped_out}");
 
     cmd.forge_fuse()
         .args([
@@ -1226,4 +1274,72 @@ contract PermitTargetAsm {
             "permit(bytes32,address,address,uint256,uint256,uint8,bytes32,bytes32)",
         ])
         .assert_success();
+}
+
+#[forgetest]
+fn equivalence_proves_symbolic_length_keccak_congruence(prj: _, cmd: _) {
+    prj.add_source(
+        "SymLenHasher.sol",
+        r#"
+contract SymLenCalldatacopy {
+    fallback() external payable {
+        assembly {
+            let len := calldatasize()
+            calldatacopy(0x00, 0, len)
+            let inner := keccak256(0x00, len)
+            mstore(0x00, inner)
+            mstore(0x20, 1)
+            mstore(0x00, keccak256(0x00, 0x40))
+            return(0x00, 0x20)
+        }
+    }
+}
+
+contract SymLenWordLoad {
+    fallback() external payable {
+        assembly {
+            let len := calldatasize()
+            mstore(0x00, calldataload(0x00))
+            mstore(0x20, calldataload(0x20))
+            let inner := keccak256(0x00, len)
+            mstore(0x00, inner)
+            mstore(0x20, 1)
+            mstore(0x00, keccak256(0x00, 0x40))
+            return(0x00, 0x20)
+        }
+    }
+}
+
+contract SymLenWordLoadSwapped {
+    fallback() external payable {
+        assembly {
+            let len := calldatasize()
+            mstore(0x00, calldataload(0x20))
+            mstore(0x20, calldataload(0x00))
+            let inner := keccak256(0x00, len)
+            mstore(0x00, inner)
+            mstore(0x20, 1)
+            mstore(0x00, keccak256(0x00, 0x40))
+            return(0x00, 0x20)
+        }
+    }
+}
+"#,
+    );
+    let copy = deployed_bytecode(&mut cmd, "SymLenCalldatacopy");
+    let words = deployed_bytecode(&mut cmd, "SymLenWordLoad");
+    let swapped = deployed_bytecode(&mut cmd, "SymLenWordLoadSwapped");
+
+    // Raw symbolic-length calldata up to 64 bytes exercises symbolic-length congruence axioms.
+    cmd.forge_fuse()
+        .args(["equivalence", "--code-a", &copy, "--code-b", &words, "--max-calldata", "64"])
+        .assert_success();
+
+    let out = cmd
+        .forge_fuse()
+        .args(["equivalence", "--code-a", &copy, "--code-b", &swapped, "--max-calldata", "64"])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Not equivalent"), "{out}");
 }

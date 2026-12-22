@@ -1491,8 +1491,7 @@ fn remove_witnessed_isolated_hash_constraints(
     }
 
     let plan = CongruencePlan::new(&constraints);
-    let coupled = plan.coupled_hash_symbols(cx, &constraints);
-    let original_len = constraints.len();
+    let coupled = plan.coupled_hash_symbols();
     let filtered = constraints
         .into_iter()
         .zip(hash_candidates)
@@ -1514,8 +1513,9 @@ fn remove_witnessed_isolated_hash_constraints(
             (!removable).then_some(constraint)
         })
         .collect::<Vec<_>>();
-    let reusable_plan = (filtered.len() == original_len).then_some(plan);
-    (filtered, reusable_plan)
+    // Pruning only removes single-symbol constraints for uncoupled hashes, so every pair in
+    // `plan` stays valid for `filtered` without rebuilding it.
+    (filtered, Some(plan))
 }
 
 /// Collects variables as the SMT writer sees them, stopping at opaque hash leaves.
