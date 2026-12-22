@@ -863,6 +863,7 @@ fn symbolic_retries_deferred_nested_arithmetic(prj: _, cmd: _) {
 interface Vm {
     function assume(bool condition) external pure;
     function unixTime() external returns (uint256);
+    function deployCode(string calldata artifact, bytes calldata args) external returns (address);
 }
 
 contract SymbolicConversionTarget {
@@ -908,6 +909,17 @@ contract SymbolicDeferredExternalCall {
     }
 
     /// forge-config: default.symbolic.timeout = 5
+    function checkDeployCodeConversion(uint256 base, uint256 coefficient) external {
+        vm.assume(base > 0 && base < 1_000);
+        vm.assume(coefficient >= 10 && coefficient <= 100);
+        address created = vm.deployCode(
+            "SymbolicDeferredExternalCall.t.sol:SymbolicCreatedConversion",
+            abi.encode(base, coefficient)
+        );
+        assert(SymbolicCreatedConversion(created).value() > 0);
+    }
+
+    /// forge-config: default.symbolic.timeout = 5
     function checkNondeterministicExternalConversion(uint256 base, uint256 coefficient) external {
         vm.unixTime();
         vm.assume(base > 0 && base < 1_000);
@@ -928,6 +940,7 @@ contract SymbolicDeferredExternalCall {
     for (test, signature) in [
         ("checkExternalConversion", "checkExternalConversion(uint256,uint256)"),
         ("checkCreatedConversion", "checkCreatedConversion(uint256,uint256)"),
+        ("checkDeployCodeConversion", "checkDeployCodeConversion(uint256,uint256)"),
     ] {
         let output = cmd
             .forge_fuse()
