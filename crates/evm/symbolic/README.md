@@ -786,7 +786,10 @@ The model matches hevm's:
 - The sender, the origin, the call value (unless `--value` fixes it), the
   block number, timestamp, prevrandao, gas limit, base fee, chain ID and
   coinbase, the gas price, and the balances, code sizes and code hashes of
-  accounts without known code are symbolic. The contracts run at one fixed
+  accounts without known code are symbolic. Foundry's harness addresses (`vm`,
+  `svm` and Hardhat `console`) are ordinary unknown accounts rather than
+  intercepted, and top-frame reverts carrying Foundry's `assume`/`skip` magic
+  bytes are compared as ordinary reverts. The contracts run at one fixed
   address, so an address read from calldata can be their own, where each sees
   its own code.
 - Each code reads its own unconstrained `GAS`.

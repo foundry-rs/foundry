@@ -1410,3 +1410,584 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
 
 "#]]);
 }
+
+#[forgetest]
+fn equivalence_proves_generic_call_forwarders(prj: _, cmd: _) {
+    prj.add_source(
+        "Forwarders.sol",
+        r#"
+contract Executor {
+    function execute(address target, uint256 value, bytes calldata data)
+        external
+        payable
+        returns (bool ok)
+    {
+        (ok,) = target.call{value: value}(data);
+        if (!ok) {
+            assembly {
+                returndatacopy(0, 0, returndatasize())
+                revert(0, returndatasize())
+            }
+        }
+    }
+
+    function relay(address target, bytes calldata data) external returns (bool ok) {
+        (ok,) = target.call(data);
+    }
+}
+
+contract Forwarder {
+    function execute(address target, uint256 value, bytes calldata data)
+        external
+        payable
+        returns (bool)
+    {
+        bytes memory payload = data;
+        bool ok;
+        assembly {
+            ok := call(gas(), target, value, add(payload, 0x20), mload(payload), 0, 0)
+            if iszero(ok) {
+                let size := returndatasize()
+                returndatacopy(0, 0, size)
+                revert(0, size)
+            }
+        }
+        return ok;
+    }
+
+    function relay(address target, bytes calldata data) external returns (bool ok) {
+        assembly {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, data.offset, data.length)
+            ok := call(gas(), target, 0, ptr, data.length, 0, 0)
+        }
+    }
+}
+"#,
+    );
+    let executor = deployed_bytecode(&mut cmd, "Executor");
+    let forwarder = deployed_bytecode(&mut cmd, "Forwarder");
+
+    for sig in ["execute(address,uint256,bytes)", "relay(address,bytes)"] {
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &executor,
+                "--code-b",
+                &forwarder,
+                "--sig",
+                sig,
+                "--promise-no-reent",
+            ])
+            .assert_success()
+            .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+    }
+}
+
+#[forgetest]
+fn equivalence_treats_cheatcode_addresses_as_ordinary_external_accounts(prj: _, cmd: _) {
+    prj.add_source(
+        "CheatcodeTargets.sol",
+        r#"
+contract DirectExecutor {
+    address constant VM = 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D;
+    address constant SVM = 0xF3993A62377BCd56AE39D773740A5390411E8BC9;
+    address constant CONSOLE = 0x000000000000000000636F6e736F6c652e6c6f67;
+
+    function forwardVm(uint256 value, bytes calldata data) external payable returns (bool ok) {
+        (ok,) = VM.call{value: value}(data);
+    }
+
+    function forwardSvm(uint256 value, bytes calldata data) external payable returns (bool ok) {
+        (ok,) = SVM.call{value: value}(data);
+    }
+
+    function forwardConsole(uint256 value, bytes calldata data) external payable returns (bool ok) {
+        (ok,) = CONSOLE.call{value: value}(data);
+    }
+
+    function delegateVm(bytes calldata data) external returns (bool ok) {
+        (ok,) = VM.delegatecall(data);
+    }
+
+    function warpAndRead() external returns (uint256) {
+        (bool ok,) = VM.call(abi.encodeWithSignature("warp(uint256)", 123));
+        require(ok);
+        return block.timestamp;
+    }
+
+    function execute(address target, uint256 value, bytes calldata data) external payable {
+        require(target != address(this));
+        require(value <= address(this).balance);
+        (bool ok,) = target.call{value: value}(data);
+        require(ok);
+    }
+
+    function checkSender() external payable returns (uint256) {
+        return 1;
+    }
+
+    function checkVmBalance(address target) external view returns (uint256) {
+        require(target == VM);
+        return target.balance;
+    }
+
+    function staticVm(bytes calldata data) external view returns (bool ok) {
+        (ok,) = VM.staticcall(data);
+    }
+
+    function checkVmCodeHash(address target) external view returns (bytes32 hash) {
+        require(target == VM);
+        assembly {
+            hash := extcodehash(target)
+        }
+    }
+
+    function checkSvmCode() external view returns (uint256) {
+        return SVM.code.length;
+    }
+
+    function callConsoleBadSelector() external returns (uint256) {
+        (bool ok,) = CONSOLE.call(hex"deadbeef");
+        return ok ? 1 : 0;
+    }
+
+    function callConsoleLog() external returns (uint256) {
+        (bool ok,) = CONSOLE.call(abi.encodeWithSignature("log(string)", "hi"));
+        return ok ? 1 : 0;
+    }
+}
+
+contract DirectRelay {
+    address constant VM = 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D;
+    address constant SVM = 0xF3993A62377BCd56AE39D773740A5390411E8BC9;
+    address constant CONSOLE = 0x000000000000000000636F6e736F6c652e6c6f67;
+
+    function forwardVm(uint256 value, bytes calldata data) external payable returns (bool ok) {
+        assembly {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, data.offset, data.length)
+            ok := call(gas(), VM, value, ptr, data.length, 0, 0)
+        }
+    }
+
+    function forwardSvm(uint256 value, bytes calldata data) external payable returns (bool ok) {
+        assembly {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, data.offset, data.length)
+            ok := call(gas(), SVM, value, ptr, data.length, 0, 0)
+        }
+    }
+
+    function forwardConsole(uint256 value, bytes calldata data) external payable returns (bool ok) {
+        assembly {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, data.offset, data.length)
+            ok := call(gas(), CONSOLE, value, ptr, data.length, 0, 0)
+        }
+    }
+
+    function delegateVm(bytes calldata data) external returns (bool ok) {
+        assembly {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, data.offset, data.length)
+            ok := delegatecall(gas(), VM, ptr, data.length, 0, 0)
+        }
+    }
+
+    function warpAndRead() external returns (uint256) {
+        (bool ok,) = VM.call(abi.encodeWithSignature("warp(uint256)", 123));
+        require(ok);
+        return 123;
+    }
+
+    function execute(address target, uint256 value, bytes calldata data) external payable {
+        require(target != address(this));
+        require(value <= address(this).balance);
+        if (target == VM && target.code.length == 0) {
+            revert("blocked");
+        }
+        (bool ok,) = target.call{value: value}(data);
+        require(ok);
+    }
+
+    function checkSender() external payable returns (uint256) {
+        if (tx.origin == msg.sender && msg.sender.balance > 10 && msg.sender == VM) {
+            return 2;
+        }
+        return 1;
+    }
+
+    function checkVmBalance(address target) external pure returns (uint256) {
+        require(target == VM);
+        return 1;
+    }
+
+    function staticVm(bytes calldata data) external view returns (bool ok) {
+        assembly {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, data.offset, data.length)
+            ok := staticcall(gas(), VM, ptr, data.length, 0, 0)
+        }
+    }
+
+    function checkVmCodeHash(address target) external pure returns (bytes32) {
+        require(target == VM);
+        return 0xb0450508e5a2349057c3b4c9c84524d62be4bb17e565dbe2df34725a26872291;
+    }
+
+    function checkSvmCode() external pure returns (uint256) {
+        return 1;
+    }
+
+    function callConsoleBadSelector() external returns (uint256) {
+        (bool ok,) = CONSOLE.call(hex"deadbeef");
+        return ok ? 2 : 0;
+    }
+
+    function callConsoleLog() external returns (uint256) {
+        (bool ok,) = CONSOLE.call(abi.encodeWithSignature("log(string)", "bye"));
+        return ok ? 1 : 0;
+    }
+}
+
+contract RevertedSubframeLogA {
+    event E();
+
+    function g() external {
+        emit E();
+        revert();
+    }
+
+    function f() external {
+        try this.g() {} catch {}
+    }
+}
+
+contract EmittedLogB {
+    event E();
+
+    function g() external {
+        emit E();
+        revert();
+    }
+
+    function f() external {
+        emit E();
+    }
+}
+"#,
+    );
+    let executor = deployed_bytecode(&mut cmd, "DirectExecutor");
+    let relay = deployed_bytecode(&mut cmd, "DirectRelay");
+    let reverted_log_a = deployed_bytecode(&mut cmd, "RevertedSubframeLogA");
+    let emitted_log_b = deployed_bytecode(&mut cmd, "EmittedLogB");
+
+    // Without `--promise-no-reent`, a state-changing CALL to `CHEATCODE_ADDRESS` stops as an
+    // unknown external call rather than dispatching a cheatcode.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "forwardVm(uint256,bytes)",
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: CALL into unknown code, which may re-enter (pass --promise-no-reent)
+
+"#]]);
+
+    // A `DELEGATECALL` to `CHEATCODE_ADDRESS` stops as unknown external code instead of running the
+    // one-byte cheatcode stub.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "delegateVm(bytes)",
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: DELEGATECALL or CALLCODE into unknown code
+
+"#]]);
+
+    // With `--promise-no-reent`, direct calls with symbolic value and calldata to
+    // `CHEATCODE_ADDRESS`, `SYMBOLIC_VM_COMPAT_ADDRESS`, and `HARDHAT_CONSOLE_ADDRESS` are
+    // abstracted identically.
+    for sig in
+        ["forwardVm(uint256,bytes)", "forwardSvm(uint256,bytes)", "forwardConsole(uint256,bytes)"]
+    {
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &executor,
+                "--code-b",
+                &relay,
+                "--sig",
+                sig,
+                "--promise-no-reent",
+            ])
+            .assert_success()
+            .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+    }
+
+    // Calling `CHEATCODE_ADDRESS` with a Foundry cheatcode selector (`warp(uint256)`) does not
+    // mutate the symbolic block environment, and replays concretely as an ordinary empty-account
+    // call.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "warpAndRead()",
+            "--promise-no-reent",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+  args:   ()
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: returned 0x[..]
+  code-b: returned 0x000000000000000000000000000000000000000000000000000000000000007b
+Explored [..]
+
+"#]]);
+
+    // Diverging only when `target == CHEATCODE_ADDRESS && target.code.length == 0` finds the exact
+    // counterexample and replays concretely with `CHEATCODE_ADDRESS` having empty code.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "execute(address,uint256,bytes)",
+            "--promise-no-reent",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+  args:   (0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, [..])
+  sender [..], value [..], block [..], timestamp [..]
+  code-a: returned no data
+  code-b: reverted with 0x08c379a000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000007626c6f636b656400000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // `CHEATCODE_ADDRESS` can hold a nonzero balance and act as `msg.sender` in a counterexample
+    // without triggering EIP-3607 caller-with-code rejection during concrete replay.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "checkSender()",
+            "--value",
+            "1",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+  args:   ()
+  sender 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, value 1, block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000002
+Explored [..]
+
+"#]]);
+
+    // `BALANCE` on `CHEATCODE_ADDRESS` is symbolic and replays concretely as zero on the unfunded
+    // empty account.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "checkVmBalance(address)",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+  args:   (0x7109709ECfa91a80626fF3989D68f67F5b1DD12D)
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+
+    // A `STATICCALL` to `CHEATCODE_ADDRESS` is abstracted as an ordinary read-only external call
+    // without needing `--promise-no-reent`.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "staticVm(bytes)",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+    // `EXTCODEHASH` on `CHEATCODE_ADDRESS` is symbolic rather than `CHEATCODE_CONTRACT_HASH`, and
+    // replays concretely as zero on the empty account.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "checkVmCodeHash(address)",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+  args:   (0x7109709ECfa91a80626fF3989D68f67F5b1DD12D)
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0xb0450508e5a2349057c3b4c9c84524d62be4bb17e565dbe2df34725a26872291
+Explored [..]
+
+"#]]);
+
+    // `SYMBOLIC_VM_COMPAT_ADDRESS` does not expose a synthetic one-byte `EXTCODESIZE` in
+    // equivalence mode, and replays concretely with empty code.
+    cmd.forge_fuse()
+        .args(["equivalence", "--code-a", &executor, "--code-b", &relay, "--sig", "checkSvmCode()"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+  args:   ()
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+
+    // `HARDHAT_CONSOLE_ADDRESS` is not intercepted in symbolic execution or concrete replay: an
+    // undecodable selector (`0xdeadbeef`) replays as an ordinary call to an empty external account
+    // without reverting, and distinct `console.log` payloads neither short-circuit as `Equivalent`
+    // symbolically nor emit synthetic `LogCollector` console events during concrete replay.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "callConsoleBadSelector()",
+            "--promise-no-reent",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+  args:   ()
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000002
+Explored [..]
+
+"#]]);
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &executor,
+            "--code-b",
+            &relay,
+            "--sig",
+            "callConsoleLog()",
+            "--promise-no-reent",
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS[..]
+
+"#]]);
+
+    // Concrete replay drops logs emitted inside reverted subframes (`try this.g() {} catch {}`),
+    // matching symbolic execution rather than `LogCollector`'s unfiltered capture.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &reverted_log_a,
+            "--code-b",
+            &emitted_log_b,
+            "--sig",
+            "f()",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+  args:   ()
+  sender [..], value [..], block [..], timestamp [..]
+  code-a: returned no data
+  code-b: returned no data
+  code-a logs:
+    (none)
+  code-b logs:
+    [..] topics [0x92bbf6e823a631f3c8e09b1c8df90f378fb56f7fbc9701827e1ff8aad7f6a028] data 0x
+Explored [..]
+
+"#]]);
+
+    // Top-frame reverts carrying Forge's `MAGIC_ASSUME` (`FOUNDRY::ASSUME`) or `MAGIC_SKIP`
+    // (`FOUNDRY::SKIP`) magic bytes are ordinary reverts in equivalence mode, not discarded runs.
+    for (magic_revert, expected_hex) in [
+        ("0x6e464f554e4452593a3a415353554d455f52600f6011fd", "0x464f554e4452593a3a415353554d45"),
+        ("0x6c464f554e4452593a3a534b49505f52600d6013fd", "0x464f554e4452593a3a534b4950"),
+    ] {
+        let out = cmd
+            .forge_fuse()
+            .args(["equivalence", "--code-a", magic_revert, "--code-b", "0x00"])
+            .assert_failure()
+            .get_output()
+            .stdout_lossy();
+        assert!(out.contains("Not equivalent:"), "unexpected stdout: {out}");
+        assert!(
+            out.contains(&format!("code-a: reverted with {expected_hex}")),
+            "expected {expected_hex} in stdout: {out}"
+        );
+    }
+}
