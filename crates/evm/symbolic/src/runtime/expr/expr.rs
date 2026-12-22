@@ -316,10 +316,14 @@ fn is_near_chain_root(cx: &mut SymCx, slot: U256, entry: &SymExpr) -> bool {
 
 /// Returns whether `slot` is a constant that may be a folded mapping entry `keccak(..) + offset`
 /// with no recorded hash base, other than near the root of the chain of `entry`. Below `2^128`
-/// that needs a hash with 128 leading zero or one bits.
+/// that needs a hash with 128 leading zero or one bits. An ERC-7201 namespace member is a fixed
+/// slot: its root derives from `keccak(keccak(id) - 1)`, so a folded `keccak(key . slot)` entry
+/// landing on it would require a near-collision with the namespace hash, which the hash
+/// assumptions already exclude.
 fn is_unresolved_slot(cx: &mut SymCx, slot: &SymExpr, entry: &SymExpr) -> bool {
     let Some(slot) = slot.as_const() else { return false };
     slot >= U256::ONE << 128
+        && !cx.is_namespace_slot(slot)
         && cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_none()
         && !is_near_chain_root(cx, slot, entry)
 }
@@ -2804,7 +2808,7 @@ pub(crate) fn create2_address_word(
         // Concrete bytes padded up to a symbolic size's bound are not the bytes hashed.
         Ok(initcode) if size.is_none() => {
             let word = concrete_initcode_create2_address_word(cx, &deployer, salt, &initcode);
-            let address = state.world.symbolic_address_slot(word.clone());
+            let address = state.world.create2_symbolic_address_slot(word.clone());
             Ok((word, address))
         }
         Ok(_) | Err(SymbolicError::Unsupported("symbolic CREATE2 initcode")) => {
@@ -2825,7 +2829,7 @@ pub(crate) fn create2_address_word(
                 let init_code_hash = keccak_word(cx, initcode_bytes);
                 create2_hash_address_word(cx, &deployer, salt, &init_code_hash)
             };
-            let address = state.world.symbolic_address_slot(word.clone());
+            let address = state.world.create2_symbolic_address_slot(word.clone());
             Ok((word, address))
         }
         Err(err) => Err(err),

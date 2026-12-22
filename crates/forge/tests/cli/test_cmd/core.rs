@@ -10,7 +10,6 @@ use foundry_test_utils::{
 };
 use regex::Regex;
 use serde_json::{Value, json};
-use std::path::Path;
 
 #[forgetest_init]
 fn failing_test_after_failed_setup(prj: _, cmd: _) {
@@ -936,14 +935,6 @@ fn filtered_tests_separately_cached_script_profiles(prj: _, cmd: _) {
     check_deploy(&prj, &["--mc", r"^Deploy\.default$"]);
     check_deploy(&prj, &["--mc", r"^Deploy\.prod$"]);
 
-    let saved: Value =
-        foundry_common::fs::read_json_file(&prj.root().join("cache/test-failures")).unwrap();
-    let script = &saved["scripts"]["script/Deploy.s.sol:Deploy"];
-    assert_eq!(script["profile"], "prod");
-    assert_eq!(script["input"].as_str().map(Path::new), Some(Path::new("test/Prod.t.sol")));
-    assert_eq!(script["selected_as"], "Deploy.prod");
-    assert_eq!(script["version"], SOLC_VERSION);
-    assert_eq!(saved["failures"][0]["test"], "testDeploy()");
     // The filtered run saved the failure as Deploy, without a profile suffix.
     prj.forge_command().args(["test", "--rerun"]).assert_code(1).stdout_eq(str![[r#"
 ...
@@ -963,6 +954,24 @@ Ran 1 test for script/Deploy.s.sol:Deploy[..]
             false,
             r#"{"script/Deploy.s.sol:Deploy":"{...}","test/Default.t.sol:Selected":"{...}"}"#,
         );
+}
+
+#[forgetest]
+fn rerun_keeps_script_profile_suffix(prj: _, cmd: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    prj.add_test("Default.t.sol", IMPORT_DEPLOY);
+    prj.create_file(
+        "cache/test-failures",
+        r#"{"version":1,"failures":[{"contract":"script/Deploy.s.sol:Deploy.prod","test":"testDeploy"}]}"#,
+    );
+
+    // A build of only the prod importer would record `Deploy`, which also selects the default job.
+    for _ in 0..2 {
+        cmd.forge_fuse().args(["test", "--rerun", "--json"]).assert_json_stdout_with_status(
+            false,
+            r#"{"script/Deploy.s.sol:Deploy.prod":"{...}"}"#,
+        );
+    }
 }
 
 #[forgetest]

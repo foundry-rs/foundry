@@ -770,6 +770,25 @@ impl EvmOpts {
         );
     }
 
+    /// Reuses `execution_chain_id`, discovered by an earlier fork of the configured endpoint that
+    /// found no Anvil node info, as this fork's cached identity.
+    ///
+    /// Identity checks of this fork then send no requests, as described by
+    /// [`Self::discovered_non_anvil_chain_id`]. An identity that is already cached or expected is
+    /// kept.
+    pub(crate) fn reuse_non_anvil_endpoint(&mut self, execution_chain_id: ChainId) {
+        if self.fork_endpoint.is_some() || self.expected_fork_endpoint.is_some() {
+            return;
+        }
+        let Some(endpoint) = self.fork_url.as_deref() else { return };
+        self.fork_endpoint = Self::non_anvil_fork_endpoint_identity(
+            endpoint,
+            execution_chain_id,
+            Some(self.endpoint_network_fallback()),
+        )
+        .ok();
+    }
+
     /// Returns the identity of the configured fork endpoint, inspecting it only when necessary.
     ///
     /// A cached discovery that found no Anvil identity is returned without new requests. Anvil
@@ -813,14 +832,21 @@ impl EvmOpts {
         let cached_anvil = self.fork_endpoint.as_ref().is_some_and(|identity| {
             identity.endpoint == fork_url && identity.reported_hardfork.is_some()
         });
-        let node_info = node_info_probe.request(provider).await?;
-        let execution_chain_id = if cached_anvil && let Some(node_info) = &node_info {
-            node_info.environment.chain_id
+        let (node_info, execution_chain_id) = if cached_anvil {
+            // The cached identity makes the probe strict, so it returns node info or an error.
+            let node_info = node_info_probe
+                .request(provider)
+                .await?
+                .ok_or_eyre("cached Anvil fork endpoint returned no node info")?;
+            let chain_id = node_info.environment.chain_id;
+            (Some(node_info), chain_id)
         } else {
-            provider
-                .get_chain_id()
-                .await
-                .wrap_err("failed to retrieve chain ID from fork endpoint")?
+            // Neither answer depends on the other, so both requests share one round trip. A probe
+            // error still wins over a chain ID error, so only the probe stops the pair early.
+            let chain_id = async { eyre::Ok(provider.get_chain_id().await) };
+            let (node_info, chain_id) =
+                tokio::try_join!(node_info_probe.request(provider), chain_id)?;
+            (node_info, chain_id.wrap_err("failed to retrieve chain ID from fork endpoint")?)
         };
         Self::resolve_fork_endpoint_identity(
             provider,

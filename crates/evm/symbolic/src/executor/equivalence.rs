@@ -133,6 +133,7 @@ impl SymbolicExecutor {
         });
         let mut completed_paths = 0;
         let result = self.run_equivalence_inner(&input, &mut completed_paths);
+        self.equivalence_side_a_calls = None;
         let reads_gas = self.equivalence.take().is_some_and(|mode| mode.reads_gas);
         match result {
             Ok(Some(counterexample)) => SymbolicEquivalenceResult::Counterexample {
@@ -204,16 +205,21 @@ impl SymbolicExecutor {
                 worklist: VecDeque::from([root_a]),
                 deferred_worklist: VecDeque::new(),
             };
-            while let Some(outcome_a) =
+            while let Some(outcome_a) = {
+                self.equivalence_side_a_calls = None;
                 self.execute_sequence_call_next(&input.executor, &mut side_a, completed_paths)?
-            {
+            } {
                 let end_a = self.equivalence_end(&outcome_a);
                 let state_a = outcome_a.state;
 
                 // B starts from the same pre-state, constrained to A's path, and its fresh
-                // symbols come after A's.
+                // symbols come after A's. When B reaches an unknown call whose inputs and ordinal
+                // match one of A's calls, B reuses A's result symbols directly so branches that
+                // contradict A's path are pruned immediately.
                 let mut root_b = self.equivalence_root(input, &env, calldata.clone(), &code_b)?;
                 root_b.take_noncommitting_check_state(&mut state_a.clone());
+                self.equivalence_side_a_calls = (!state_a.unknown_calls.is_empty())
+                    .then(|| Arc::from(state_a.unknown_calls.as_slice()));
                 let mut side_b = SequenceCall {
                     code: code_b.clone(),
                     worklist: VecDeque::from([root_b]),
@@ -298,6 +304,7 @@ impl SymbolicExecutor {
                         Err(err) => return Err(err),
                     }
                 }
+                self.equivalence_side_a_calls = None;
             }
         }
         Ok(None)
@@ -361,6 +368,10 @@ impl SymbolicExecutor {
         let cx = &mut self.cx;
         let mut root = PathState::new(cx, input.address, input.sender, U256::ZERO, calldata, false);
         root.apply_executor_env(cx, &input.executor)?;
+        // Equivalence mode runs without forks or cheatcodes, so Foundry's default persistent
+        // accounts (`CHEATCODE_ADDRESS`, `DEFAULT_CREATE2_DEPLOYER`, `CALLER`) are ordinary
+        // accounts and must not block alias settlement.
+        root.persistent_accounts.clear();
         root.world.set_storage_layout(self.config.storage_layout);
         root.world.clear_transaction_scoped_state(cx);
         root.world.install_code(input.address, code.clone());
@@ -539,40 +550,82 @@ impl SymbolicExecutor {
         };
         let opcode = if changes_state { opcode::CALL } else { opcode::STATICCALL };
         let max = mode.max_returndata;
-        let cx = &mut self.cx;
-        let world =
-            state.unknown_world.clone().unwrap_or_else(|| SymExpr::var(cx, "unknown_world_0"));
-        let caller_balance = state.world.balance_word_for_address(cx, executor, caller)?;
+        let world = state
+            .unknown_world
+            .clone()
+            .unwrap_or_else(|| SymExpr::var(&mut self.cx, "unknown_world_0"));
+        let caller_balance =
+            state.world.balance_word_for_address(&mut self.cx, executor, caller)?;
         let caller_world = state.world.clone();
 
-        let success = state.fresh_word(cx, "unknown_call_success");
-        state.constraints.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &success, U256::ONE));
-        let output_len = state.fresh_word(cx, "unknown_call_output_len");
-        state.constraints.push(SymBoolExpr::cmp_word_const(
-            cx,
-            SymCmpOp::Ule,
-            &output_len,
-            U256::from(max),
-        ));
-        let words = (0..max.div_ceil(32))
-            .map(|_| {
-                let word = state.fresh_word(cx, "unknown_call_output");
-                SymBytes::word(cx, word)
-            })
-            .collect::<Vec<_>>();
-        let output = SymBytes::concat(cx, words).slice_concrete(cx, 0, max);
-        let output = SymBytes::sized(cx, output, output_len.clone(), max);
+        let pending_inputs = UnknownCallInputs {
+            opcode,
+            caller,
+            world: &world,
+            target: &target,
+            value: &value,
+            input_len: &input_len,
+            input: &input,
+            caller_world: &caller_world,
+            caller_balance: &caller_balance,
+        };
+        let ordinal = self.unknown_call_ordinal(executor, &state.unknown_calls, &pending_inputs)?;
+        let matched_a =
+            self.matching_side_a_unknown_call(executor, state, &pending_inputs, &ordinal)?;
+
+        let cx = &mut self.cx;
+        let (success, output_len, output, raw_world_after, raw_ether_in) =
+            if let Some(prior) = matched_a {
+                debug_assert_eq!(prior.world_after.is_some(), changes_state);
+                debug_assert_eq!(prior.ether_in.is_some(), changes_state);
+                (prior.success, prior.output_len, prior.output, prior.world_after, prior.ether_in)
+            } else {
+                let success = state.fresh_word(cx, "unknown_call_success");
+                state.constraints.push(SymBoolExpr::cmp_word_const(
+                    cx,
+                    SymCmpOp::Ule,
+                    &success,
+                    U256::ONE,
+                ));
+                let output_len = state.fresh_word(cx, "unknown_call_output_len");
+                state.constraints.push(SymBoolExpr::cmp_word_const(
+                    cx,
+                    SymCmpOp::Ule,
+                    &output_len,
+                    U256::from(max),
+                ));
+                let words = (0..max.div_ceil(32))
+                    .map(|_| {
+                        let word = state.fresh_word(cx, "unknown_call_output");
+                        SymBytes::word(cx, word)
+                    })
+                    .collect::<Vec<_>>();
+                let output = SymBytes::concat(cx, words).slice_concrete(cx, 0, max);
+                let output = SymBytes::sized(cx, output, output_len.clone(), max);
+                let (world_after, ether_in) = if changes_state {
+                    (
+                        Some(state.fresh_word(cx, "unknown_world")),
+                        Some(state.fresh_word(cx, "unknown_call_ether_in")),
+                    )
+                } else {
+                    (None, None)
+                };
+                (success, output_len, output, world_after, ether_in)
+            };
 
         let (world_after, ether_in) = if changes_state {
-            let world_after = state.fresh_word(cx, "unknown_world");
-            let ether_in = state.fresh_word(cx, "unknown_call_ether_in");
+            let world_after = raw_world_after.expect("state-changing call has world_after");
+            let ether_in = raw_ether_in.expect("state-changing call has ether_in");
             // The callee gets the value if the call succeeds, and may send the caller ether
             // without running the caller's code, such as by self-destructing.
             let moved = SymExpr::binop(cx, SymBinOp::Mul, value.clone(), success.clone());
             let left = SymExpr::binop(cx, SymBinOp::Sub, caller_balance.clone(), moved.clone());
             let max_value = SymExpr::constant(cx, U256::MAX);
             let room = SymExpr::binop(cx, SymBinOp::Sub, max_value, left.clone());
-            state.constraints.push(SymBoolExpr::cmp(cx, SymCmpOp::Ule, ether_in.clone(), room));
+            let ether_fits = SymBoolExpr::cmp(cx, SymCmpOp::Ule, ether_in.clone(), room);
+            if !state.constraints.contains(&ether_fits) {
+                state.constraints.push(ether_fits);
+            }
             if to != caller {
                 let callee = state.world.balance_word_for_address(cx, executor, to)?;
                 let callee = SymExpr::binop(cx, SymBinOp::Add, callee, moved);
@@ -595,6 +648,7 @@ impl SymbolicExecutor {
             input,
             caller_world,
             caller_balance,
+            ordinal,
             success: success.clone(),
             output_len: output_len.clone(),
             output: output.clone(),
@@ -608,6 +662,58 @@ impl SymbolicExecutor {
         Ok(StepOutcome::Continue)
     }
 
+    /// Finds a call on side A's current path whose inputs and ordinal are guaranteed equal to the
+    /// pending call on side B, allowing side B to reuse its result symbols directly.
+    fn matching_side_a_unknown_call(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        inputs: &UnknownCallInputs<'_>,
+        ordinal: &SymExpr,
+    ) -> Result<Option<UnknownCall>, SymbolicError> {
+        let Some(calls_a) = self.equivalence_side_a_calls.clone() else {
+            return Ok(None);
+        };
+        let preferred = state.unknown_calls.len();
+        let order = (preferred < calls_a.len())
+            .then_some(preferred)
+            .into_iter()
+            .chain((0..calls_a.len()).filter(move |&idx| idx != preferred));
+
+        let mut candidates = Vec::new();
+        for idx in order {
+            let prior = &calls_a[idx];
+            if prior.opcode != inputs.opcode || prior.caller != inputs.caller {
+                continue;
+            }
+            let same_ordinal =
+                SymBoolExpr::eq(&mut self.cx, prior.ordinal.clone(), ordinal.clone());
+            if same_ordinal.as_const() == Some(false) {
+                continue;
+            }
+            let same_inputs = self.unknown_inputs_equal_parts(
+                executor,
+                &UnknownCallInputs::from_call(prior),
+                inputs,
+            )?;
+            if same_inputs.as_const() == Some(false) {
+                continue;
+            }
+            let same_call = SymBoolExpr::and(&mut self.cx, vec![same_inputs, same_ordinal]);
+            match same_call.as_const() {
+                Some(true) => return Ok(Some(prior.clone())),
+                Some(false) => {}
+                None => candidates.push((idx, same_call)),
+            }
+        }
+        for (idx, same_call) in candidates {
+            if state.constrained_bool(&mut self.cx, &same_call) == Some(true) {
+                return Ok(Some(calls_a[idx].clone()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Returns the constraints that make unknown code one fixed function: the n-th call of A and
     /// the n-th call of B with the same inputs get the same answer.
     fn unknown_call_axioms(
@@ -619,17 +725,22 @@ impl SymbolicExecutor {
         if calls_a.is_empty() || calls_b.is_empty() {
             return Ok(Vec::new());
         }
-        let ordinals_a = self.unknown_call_ordinals(executor, calls_a)?;
-        let ordinals_b = self.unknown_call_ordinals(executor, calls_b)?;
         let mut axioms = Vec::new();
-        for (a, ordinal_a) in calls_a.iter().zip(&ordinals_a) {
-            for (b, ordinal_b) in calls_b.iter().zip(&ordinals_b) {
+        for a in calls_a {
+            for b in calls_b {
+                if unknown_outputs_identical(a, b) {
+                    continue;
+                }
+                let same_ordinal =
+                    SymBoolExpr::eq(&mut self.cx, a.ordinal.clone(), b.ordinal.clone());
+                if same_ordinal.as_const() == Some(false) {
+                    continue;
+                }
                 let same_inputs = self.unknown_inputs_equal(executor, a, b)?;
                 if same_inputs.as_const() == Some(false) {
                     continue;
                 }
                 let cx = &mut self.cx;
-                let same_ordinal = SymBoolExpr::eq(cx, ordinal_a.clone(), ordinal_b.clone());
                 let same = SymBoolExpr::and(cx, vec![same_inputs, same_ordinal]);
                 // Bytes past the returned length are never read, so the answers may as well
                 // agree on them too, which keeps this cheap.
@@ -645,36 +756,43 @@ impl SymbolicExecutor {
                     outputs.push(SymBoolExpr::eq(cx, left.clone(), right.clone()));
                 }
                 let outputs = SymBoolExpr::and(cx, outputs);
+                if outputs.as_const() == Some(true) {
+                    continue;
+                }
                 let differs = same.not(cx);
-                axioms.push(SymBoolExpr::or(cx, vec![differs, outputs]));
+                let axiom = SymBoolExpr::or(cx, vec![differs, outputs]);
+                if axiom.as_const() != Some(true) {
+                    axioms.push(axiom);
+                }
             }
         }
         Ok(axioms)
     }
 
-    /// Returns, for each call, how many earlier calls of the same program had the same inputs.
-    fn unknown_call_ordinals(
+    /// Returns how many calls in `earlier_calls` had the same inputs as `inputs`.
+    fn unknown_call_ordinal(
         &mut self,
         executor: &ExecutorView<'_>,
-        calls: &[UnknownCall],
-    ) -> Result<Vec<SymExpr>, SymbolicError> {
-        let mut ordinals = Vec::with_capacity(calls.len());
-        for (idx, call) in calls.iter().enumerate() {
-            let mut ordinal = SymExpr::zero(&mut self.cx);
-            for earlier in &calls[..idx] {
-                let same = self.unknown_inputs_equal(executor, earlier, call)?;
-                if same.as_const() == Some(false) {
-                    continue;
-                }
-                let cx = &mut self.cx;
-                let one = SymExpr::one(cx);
-                let zero = SymExpr::zero(cx);
-                let count = SymExpr::ite(cx, same, one, zero);
-                ordinal = SymExpr::binop(cx, SymBinOp::Add, ordinal, count);
+        earlier_calls: &[UnknownCall],
+        inputs: &UnknownCallInputs<'_>,
+    ) -> Result<SymExpr, SymbolicError> {
+        let mut ordinal = SymExpr::zero(&mut self.cx);
+        for earlier in earlier_calls {
+            let same = self.unknown_inputs_equal_parts(
+                executor,
+                &UnknownCallInputs::from_call(earlier),
+                inputs,
+            )?;
+            if same.as_const() == Some(false) {
+                continue;
             }
-            ordinals.push(ordinal);
+            let cx = &mut self.cx;
+            let one = SymExpr::one(cx);
+            let zero = SymExpr::zero(cx);
+            let count = SymExpr::ite(cx, same, one, zero);
+            ordinal = SymExpr::binop(cx, SymBinOp::Add, ordinal, count);
         }
-        Ok(ordinals)
+        Ok(ordinal)
     }
 
     /// Returns the condition under which two calls into unknown code have the same inputs,
@@ -685,17 +803,44 @@ impl SymbolicExecutor {
         a: &UnknownCall,
         b: &UnknownCall,
     ) -> Result<SymBoolExpr, SymbolicError> {
+        self.unknown_inputs_equal_parts(
+            executor,
+            &UnknownCallInputs::from_call(a),
+            &UnknownCallInputs::from_call(b),
+        )
+    }
+
+    fn unknown_inputs_equal_parts(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        a: &UnknownCallInputs<'_>,
+        b: &UnknownCallInputs<'_>,
+    ) -> Result<SymBoolExpr, SymbolicError> {
         if a.opcode != b.opcode || a.caller != b.caller {
             return Ok(SymBoolExpr::constant(&mut self.cx, false));
         }
-        let cx = &mut self.cx;
-        let mut same = vec![
-            SymBoolExpr::eq(cx, a.world.clone(), b.world.clone()),
-            SymBoolExpr::eq(cx, a.target.clone(), b.target.clone()),
-            SymBoolExpr::eq(cx, a.value.clone(), b.value.clone()),
-            SymBoolExpr::eq(cx, a.caller_balance.clone(), b.caller_balance.clone()),
-            bytes_mismatch(cx, (&a.input_len, &a.input), (&b.input_len, &b.input)).not(cx),
-        ];
+        let mut same = Vec::new();
+        for (left, right) in [
+            (a.world, b.world),
+            (a.target, b.target),
+            (a.value, b.value),
+            (a.caller_balance, b.caller_balance),
+            (a.input_len, b.input_len),
+        ] {
+            let eq = SymBoolExpr::eq(&mut self.cx, left.clone(), right.clone());
+            if eq.as_const() == Some(false) {
+                return Ok(eq);
+            }
+            same.push(eq);
+        }
+        let same_bytes =
+            bytes_mismatch(&mut self.cx, (a.input_len, a.input), (b.input_len, b.input))
+                .not(&mut self.cx);
+        if same_bytes.as_const() == Some(false) {
+            return Ok(same_bytes);
+        }
+        same.push(same_bytes);
+
         let mut world_a = a.caller_world.clone();
         let mut world_b = b.caller_world.clone();
         for key in union(world_a.storage_write_keys(a.caller), world_b.storage_write_keys(b.caller))
@@ -703,7 +848,11 @@ impl SymbolicExecutor {
             let concrete = key.as_const();
             let left = world_a.sload(&mut self.cx, executor, a.caller, key.clone(), concrete)?;
             let right = world_b.sload(&mut self.cx, executor, b.caller, key, concrete)?;
-            same.push(SymBoolExpr::eq(&mut self.cx, left, right));
+            let eq = SymBoolExpr::eq(&mut self.cx, left, right);
+            if eq.as_const() == Some(false) {
+                return Ok(eq);
+            }
+            same.push(eq);
         }
         Ok(SymBoolExpr::and(&mut self.cx, same))
     }
@@ -776,6 +925,42 @@ impl SymbolicExecutor {
     }
 }
 
+struct UnknownCallInputs<'a> {
+    opcode: u8,
+    caller: Address,
+    world: &'a SymExpr,
+    target: &'a SymExpr,
+    value: &'a SymExpr,
+    input_len: &'a SymExpr,
+    input: &'a SymBytes,
+    caller_world: &'a SymbolicWorld,
+    caller_balance: &'a SymExpr,
+}
+
+impl<'a> UnknownCallInputs<'a> {
+    const fn from_call(call: &'a UnknownCall) -> Self {
+        Self {
+            opcode: call.opcode,
+            caller: call.caller,
+            world: &call.world,
+            target: &call.target,
+            value: &call.value,
+            input_len: &call.input_len,
+            input: &call.input,
+            caller_world: &call.caller_world,
+            caller_balance: &call.caller_balance,
+        }
+    }
+}
+
+fn unknown_outputs_identical(a: &UnknownCall, b: &UnknownCall) -> bool {
+    a.success == b.success
+        && a.output_len == b.output_len
+        && a.output == b.output
+        && a.world_after == b.world_after
+        && a.ether_in == b.ether_in
+}
+
 /// Appends the items of `right` missing from `left`, keeping first-seen order.
 fn union<T: PartialEq>(mut left: Vec<T>, right: Vec<T>) -> Vec<T> {
     for item in right {
@@ -792,6 +977,17 @@ fn bytes_mismatch(
     (len_a, a): (&SymExpr, &SymBytes),
     (len_b, b): (&SymExpr, &SymBytes),
 ) -> SymBoolExpr {
+    if len_a == len_b && a == b {
+        return SymBoolExpr::constant(cx, false);
+    }
+    if let (Some(la), Some(lb)) = (len_a.as_const(), len_b.as_const()) {
+        if la != lb {
+            return SymBoolExpr::constant(cx, true);
+        }
+        if let Ok(len) = usize::try_from(la) {
+            return concrete_len_bytes_mismatch(cx, len, a, b);
+        }
+    }
     let mut diffs = vec![SymBoolExpr::eq(cx, len_a.clone(), len_b.clone()).not(cx)];
     for idx in 0..a.len().max(b.len()) {
         let left = a.byte(cx, idx);
@@ -804,6 +1000,61 @@ fn bytes_mismatch(
         diffs.push(SymBoolExpr::and(cx, vec![in_range, differ]));
     }
     SymBoolExpr::or(cx, diffs)
+}
+
+/// Compares `len` bytes of `a` and `b` using word-sized chunks wherever both buffers expose word
+/// fragments (including 4-byte selector prefixes followed by 32-byte ABI words).
+fn concrete_len_bytes_mismatch(
+    cx: &mut SymCx,
+    len: usize,
+    a: &SymBytes,
+    b: &SymBytes,
+) -> SymBoolExpr {
+    let max_cap = a.len().max(b.len());
+    let limit = len.min(max_cap);
+    if limit == 0 {
+        return SymBoolExpr::constant(cx, false);
+    }
+    let mut diffs = Vec::new();
+    let mut offset = if limit >= 4 && len % 32 == 4 {
+        push_chunk_mismatch(cx, a, b, 0, 4, &mut diffs);
+        4
+    } else {
+        0
+    };
+    while offset < limit {
+        let chunk = (limit - offset).min(32);
+        push_chunk_mismatch(cx, a, b, offset, chunk, &mut diffs);
+        offset += chunk;
+    }
+    SymBoolExpr::or(cx, diffs)
+}
+
+fn push_chunk_mismatch(
+    cx: &mut SymCx,
+    a: &SymBytes,
+    b: &SymBytes,
+    offset: usize,
+    chunk: usize,
+    diffs: &mut Vec<SymBoolExpr>,
+) {
+    if let (Some(left), Some(right)) =
+        (a.try_word_fragment_at(cx, offset, chunk), b.try_word_fragment_at(cx, offset, chunk))
+    {
+        let differ = SymBoolExpr::eq(cx, left, right).not(cx);
+        if differ.as_const() != Some(false) {
+            diffs.push(differ);
+        }
+        return;
+    }
+    for idx in offset..offset + chunk {
+        let left = a.byte(cx, idx);
+        let right = b.byte(cx, idx);
+        let differ = SymBoolExpr::eq(cx, left, right).not(cx);
+        if differ.as_const() != Some(false) {
+            diffs.push(differ);
+        }
+    }
 }
 
 /// Returns the condition under which the words two buffers were cut from are all equal, which

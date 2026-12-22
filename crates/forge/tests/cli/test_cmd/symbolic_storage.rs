@@ -2539,7 +2539,14 @@ contract NamespacedToken {
 }
 
 contract SymbolicNamespacedToken is Test {
+    // Nested mapping on the test contract: without skipping globally registered ERC-7201 slots in
+    // `resolve_nested`, pushing `CONFIG_LOCATION` here via `vm.load` would search this mapping
+    // across all 600 literals.
+    mapping(uint256 => mapping(uint256 => uint256)) internal records;
     NamespacedToken token;
+
+    bytes32 private constant CONFIG_LOCATION =
+        0xad5f12b6f2da3f140fa73432525af77e82ef6cf189251aab860ba0f4444fa300;
 
     function setUp() public {
         token = new NamespacedToken();
@@ -2547,6 +2554,7 @@ contract SymbolicNamespacedToken is Test {
     }
 
     function checkTransferKeepsOthers(address from, address to, address other, uint256 value) public {
+        vm.load(address(token), CONFIG_LOCATION);
         require(!token.isPaused());
         require(from != to && other != from && other != to);
         uint256 supply = token.totalSupply();
@@ -3522,6 +3530,81 @@ Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// A member of an ERC-7201 namespace, `flags.enabled` at `root + 1`, is a fixed slot even though no
+// hash base is recorded for it, so inside a preimage it does not compare as a word equality with
+// the struct member `keccak(id, otherRoot) + 1` of another namespace. As a word equality the solver
+// could pick a model with equal words, which replay rejects, leaving the run incomplete.
+#[forgetest_init]
+fn symbolic_erc7201_member_is_a_fixed_slot_in_mapping_preimages(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNamespaceMember.t.sol",
+        r#"
+contract Registry {
+    /// @custom:storage-location erc7201:example.flags
+    struct Flags {
+        uint256 count;
+        mapping(address => uint256) enabled;
+    }
+
+    /// @custom:storage-location erc7201:example.sets
+    struct Sets {
+        mapping(uint256 => Group) groups;
+    }
+
+    struct Group {
+        uint256 config;
+        mapping(address => uint256) members;
+    }
+
+    function flags() private pure returns (Flags storage $) {
+        assembly { $.slot := 0xf4cc006d3b0cc7d2df1f7bb0238b9114ccbeff2400ef6dbab03a813ed1111f00 }
+    }
+
+    function sets() private pure returns (Sets storage $) {
+        assembly { $.slot := 0xa934e078aaabc3c818fe03a5ad5ad4713489d130a918d2dcbe314d7d10c44e00 }
+    }
+
+    function setEnabled(address account, uint256 value) external {
+        flags().enabled[account] = value;
+    }
+
+    function enabled(address account) external view returns (uint256) {
+        return flags().enabled[account];
+    }
+
+    function setMember(uint256 id, address account, uint256 value) external {
+        sets().groups[id].members[account] = value;
+    }
+}
+
+contract SymbolicNamespaceMember {
+    Registry registry = new Registry();
+
+    function checkMemberWriteKeepsFlag(address account, uint256 id, address member, uint256 a, uint256 b) public {
+        registry.setEnabled(account, a);
+        registry.setMember(id, member, b);
+        assert(registry.enabled(account) == a);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicNamespaceMember",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicNamespaceMember.t.sol:SymbolicNamespaceMember
+[PASS] checkMemberWriteKeepsFlag(address,uint256,address,uint256,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // The optimizer folds the inner mapping root of `cells[7][9]` into a constant. Compared inside a
 // preimage with the symbolic root of `cells[k1][k2]`, it may be that entry, so it stays a word
 // equality instead of a fixed slot and the write through `k1 = 7, k2 = 9` still aliases.
@@ -3942,7 +4025,10 @@ LITERALS        return 0;
         r#"
 contract ThreeLevelAndDiamond {
     mapping(uint256 => mapping(uint256 => mapping(uint256 => uint256))) values;
-    bytes32 private constant DIAMOND_SLOT = keccak256("diamond.standard.diamond.storage");
+    // `keccak256("diamond.standard.diamond.storage")`, not spelled as a literal so the root search
+    // runs.
+    bytes32 private constant DIAMOND_SLOT =
+        0xc8fcad8db84d3cc18b4c41d551ea0ee66dd599cde068d998e57d5e09332c131c;
     uint256 private constant OUTER = 7;
     uint256 private constant INNER = 9;
     // `values[OUTER][INNER]`, as the optimizer folds it.

@@ -13,9 +13,14 @@
 //! `values[7][9][id]` is at the folded `values[7][9]`, with a write two levels deeper, and only the
 //! match is recorded. A registered preimage is a real one, so this adds no unsoundness; constants
 //! that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. The EIP-1967
-//! proxy slots are never searched, and each contract skips its own ERC-7201 namespace members. An
-//! explicit Solidity layout base can be chosen to coincide with a folded mapping entry and must
-//! still be searched.
+//! proxy slots and registered ERC-7201 namespace members are never searched, even when another
+//! contract's bytecode also pushes the constant. Registered ERC-7201 namespace members are also
+//! treated as fixed slots in mapping-preimage comparisons, where an unresolved large constant
+//! otherwise stays a word equality. An explicit Solidity layout base can be chosen to coincide
+//! with a folded mapping entry and must still be searched.
+//!
+//! Solc also folds `keccak256` of a string or hex literal, so the hashes of the source's string and
+//! hex literals are recorded too.
 
 use super::*;
 use foundry_common::{
@@ -24,6 +29,7 @@ use foundry_common::{
     slot_identifier::{ENCODING_INPLACE, ENCODING_MAPPING},
 };
 use foundry_compilers::artifacts::{Storage, StorageLayout, StorageType};
+use foundry_evm::fuzz::strategies::LiteralMaps;
 
 const MAX_NESTED_MAPPING_HASHES: usize = 1 << 18;
 
@@ -58,8 +64,6 @@ struct FoldedContract {
     layout: Arc<StorageLayout>,
     keys: Vec<U256>,
     constants: HashSet<U256>,
-    /// Fixed storage slots occupied by ERC-7201 namespace members.
-    namespace_slots: HashSet<U256>,
 }
 
 impl FoldedSlots {
@@ -71,6 +75,9 @@ impl FoldedSlots {
         deadline: Option<Instant>,
     ) -> Self {
         let mut folded = Self::default();
+        if let Some(literals) = executor.literals {
+            record_literal_hashes(cx, literals.get(), deadline);
+        }
         let Some(known_contracts) = executor.known_contracts else { return folded };
         let literals = executor
             .literals
@@ -105,6 +112,8 @@ impl FoldedSlots {
                 );
                 first_level_keys.sort_unstable();
                 first_level_keys.dedup();
+                let namespace_slots = namespace_slots(layout);
+                cx.record_namespace_slots(namespace_slots.iter().copied());
                 for entry in &layout.storage {
                     if let Ok(slot) = entry.slot.parse::<U256>()
                         && !walk_mapping_slots(
@@ -123,17 +132,11 @@ impl FoldedSlots {
                         return folded;
                     }
                 }
-                let namespace_slots = namespace_slots(layout);
                 folded.has_three_level_mapping |= layout
                     .storage
                     .iter()
                     .any(|entry| has_nested_mapping(layout, &entry.storage_type, 3));
-                folded.contracts.push(FoldedContract {
-                    layout: layout.clone(),
-                    keys,
-                    constants,
-                    namespace_slots,
-                });
+                folded.contracts.push(FoldedContract { layout: layout.clone(), keys, constants });
             }
         }
         folded
@@ -166,6 +169,7 @@ impl FoldedSlots {
         if high.is_zero()
             || high == U256::MAX >> 128
             || is_eip1967_slot(slot)
+            || cx.is_namespace_slot(slot)
             || self.searched.contains(&slot)
             || (mapping_root && self.searched_roots.contains(&slot))
             || cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_some()
@@ -178,11 +182,7 @@ impl FoldedSlots {
             (&mut self.nested_hashes, MAX_NESTED_MAPPING_HASHES)
         };
         let mut found = false;
-        'search: for contract in self
-            .contracts
-            .iter()
-            .filter(|c| c.constants.contains(&slot) && !c.namespace_slots.contains(&slot))
-        {
+        'search: for contract in self.contracts.iter().filter(|c| c.constants.contains(&slot)) {
             for entry in &contract.layout.storage {
                 let Ok(root) = entry.slot.parse::<U256>() else { continue };
                 if mapping_root && !has_nested_mapping(&contract.layout, &entry.storage_type, 3) {
@@ -357,7 +357,7 @@ fn record_mapping_preimage(cx: &mut SymCx, key: U256, slot: U256) -> U256 {
     hash
 }
 
-fn record_preimage_bytes(cx: &mut SymCx, hash: U256, bytes: &[u8; 64]) {
+fn record_preimage_bytes(cx: &mut SymCx, hash: U256, bytes: &[u8]) {
     let preimage = bytes.iter().map(|&byte| SymExpr::constant(cx, U256::from(byte))).collect();
     cx.record_concrete_keccak_preimage(hash, preimage);
 }
@@ -377,5 +377,17 @@ fn has_nested_mapping(layout: &StorageLayout, type_id: &str, depth: usize) -> bo
         members.iter().any(|member| has_nested_mapping(layout, &member.storage_type, depth))
     } else {
         false
+    }
+}
+
+/// Records the hashes of the source's string and hex literals, which solc folds into constants for
+/// `keccak256("...")`, so a symbolic hash compares with them by its input.
+fn record_literal_hashes(cx: &mut SymCx, literals: &LiteralMaps, deadline: Option<Instant>) {
+    let strings = literals.strings.iter().map(String::as_bytes);
+    for bytes in strings.chain(literals.bytes.iter().map(|bytes| bytes.as_ref())) {
+        if past_deadline(deadline) {
+            return;
+        }
+        record_preimage_bytes(cx, keccak256(bytes).into(), bytes);
     }
 }

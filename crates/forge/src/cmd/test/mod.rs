@@ -1644,6 +1644,12 @@ impl TestArgs {
         if test_filter.is_empty() {
             return Ok((src_files().chain(test_files()).collect(), InputVersions::new(), None));
         }
+        // Pruning inputs can drop a script suite's compiler suffix or move its importer to
+        // another compiler, so rerun script failures with the full test build.
+        if test_filter.reruns_scripts() {
+            let files = TestInputs::collect(config, test_filter, std::iter::empty()).files;
+            return Ok((files, InputVersions::new(), None));
+        }
 
         let (sources, output) = self.compile_test_abis(config, test_filter)?;
 
@@ -2173,7 +2179,7 @@ impl TestArgs {
                 }
 
                 // Record failures once after merging all network passes, including successful runs.
-                persist_run_failures(&config_for_mutation, &outcome, output, &filter);
+                persist_run_failures(&config_for_mutation, &outcome);
 
                 if let Some(replay) = &execution.replay_symbolic_artifact {
                     let target = &replay.artifact.test;
@@ -3585,45 +3591,35 @@ fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
     output
 }
 
-/// Store the failed signatures and the build that produced each script.
-fn persist_run_failures(
-    config: &Config,
-    outcome: &TestOutcome,
-    output: &ProjectCompileOutput,
-    filter: &ProjectPathsAwareFilter,
-) {
-    if outcome.failures().next().is_none() {
+/// Replace the last run failures, clearing the record when the run succeeds.
+fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
+    if outcome.failed() == 0 {
         let _ = fs::remove_file(&config.test_failures_file);
-    } else {
-        let mut record = RerunFailures::default();
-        record.failures = outcome
+    } else if fs::create_file(&config.test_failures_file).is_ok() {
+        let failures = outcome
             .results
             .iter()
             .flat_map(|(contract, suite)| {
-                let mut failed_tests = suite
+                suite
                     .failures()
                     .flat_map(|(name, result)| rerun_filter_matches(name, result))
-                    .peekable();
-                let script = (failed_tests.peek().is_some() || !suite.blocked_tests.is_empty())
-                    && filter.record_script(output, &mut record, contract);
-                failed_tests.chain(suite.blocked_tests.iter().map(String::as_str)).map(
-                    move |test| {
+                    .chain(suite.blocked_tests.iter().map(String::as_str))
+                    .map(move |test| {
+                        // Only rerun the failed symbolic overload.
                         let kind = TestFunctionKind::classify(test, false, true);
-                        // Scripts need signatures even for bare invariant predicates.
-                        let test = if script && kind.is_invariant_test() && !test.contains('(') {
-                            format!("{test}()")
-                        } else if script || kind.is_symbolic_test() {
+                        let test = if kind.is_symbolic_test() {
                             test.to_owned()
                         } else {
                             test.split('(').next().unwrap_or(test).to_owned()
                         };
                         RerunFailure { contract: contract.clone(), test }
-                    },
-                )
+                    })
             })
-            .collect();
+            .collect::<Vec<_>>();
 
-        let _ = fs::write_json_file(&config.test_failures_file, &record);
+        if let Ok(output) = serde_json::to_string(&RerunFailures { version: 1, failures }) {
+            let _ = fs::write(&config.test_failures_file, output);
+        }
     }
 }
 
