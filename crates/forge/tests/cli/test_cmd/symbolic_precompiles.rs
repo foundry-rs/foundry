@@ -1,8 +1,20 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness};
-use foundry_test_utils::{forgetest_init, str, util::OutputExt};
+use super::symbolic_helpers::{assert_symbolic_witness, symbolic_test};
+use foundry_test_utils::{forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt};
 
+/// Asserts that the output contains each suite block, in any order of the suites.
+fn assert_suites(mut output: OutputAssert, suites: &[&str]) -> OutputAssert {
+    for suite in suites {
+        output = output.stdout_eq(format!("...\n{suite}...\n"));
+    }
+    output
+}
+
+// Precompiles run on concrete inputs and accept symbolic inputs, sizes, and payloads, and the
+// ecrecover checks agree with a fuzz run over the same properties. Witnesses that a precompile
+// only rejects on some inputs, and hash collisions that exist, are reported as counterexamples,
+// while a KZG residual that is not modeled leaves the test incomplete.
 #[forgetest_init]
-fn symbolic_precompiles_execute_concrete_inputs(prj: _, cmd: _) {
+fn symbolic_precompiles_accept_inputs(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicPrecompiles.t.sol",
         r#"
@@ -95,31 +107,6 @@ contract SymbolicPrecompiles is Test {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicPrecompiles",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 7 tests for test/SymbolicPrecompiles.t.sol:SymbolicPrecompiles
-[PASS] checkBlake2fPrecompile(uint256) ([METRICS])
-[PASS] checkBn254Precompiles(uint256) ([METRICS])
-[PASS] checkEcrecoverPrecompile(uint256) ([METRICS])
-[PASS] checkHashPrecompiles(uint256) ([METRICS])
-[PASS] checkIdentityPrecompile(uint256) ([METRICS])
-[PASS] checkKzgPointEvaluationPrecompile(uint256) ([METRICS])
-[PASS] checkModexpPrecompile(uint256) ([METRICS])
-Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_hash_precompiles_accept_symbolic_input(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicPrecompileInput.t.sol",
         r#"
@@ -174,32 +161,6 @@ contract SymbolicPrecompileInput {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicPrecompileInput",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 4 tests for test/SymbolicPrecompileInput.t.sol:SymbolicPrecompileInput
-[PASS] checkPinnedHashInput(uint256) ([METRICS])
-[PASS] checkPinnedHashMatchesEarlierCall(uint256) ([METRICS])
-[PASS] checkSymbolicEcrecoverDeterminism(bytes32,uint8,bytes32,bytes32) ([METRICS])
-[PASS] checkSymbolicHashDeterminism(bytes) ([METRICS])
-Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic precompile input"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_ecrecover_return_data_conformance(prj: _, cmd: _) {
     prj.add_test(
         "EcrecoverReturnData.t.sol",
         r#"
@@ -244,27 +205,6 @@ contract EcrecoverReturnData {
 }
 "#,
     );
-
-    cmd.args(["test", "--match-test", "testFuzzConformance", "--fuzz-runs", "16"])
-        .assert_success()
-        .stdout_eq(str![[r#"
-...
-[PASS] testFuzzConformance(bytes32,uint8,bytes32,bytes32) (runs: 16, [..])
-...
-"#]]);
-    assert_symbolic(cmd.forge_fuse().args(["test", "--symbolic", "--match-test", "check"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-[PASS] checkInvalidRecoveryId(bytes32,bytes32,bytes32) ([METRICS])
-[PASS] checkRecoveryOutput(bytes32,uint8,bytes32,bytes32) ([METRICS])
-[PASS] checkZeroScalarRecoversNothing(bytes32,bytes32,bytes32) ([METRICS])
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_identity_precompile_accepts_symbolic_input(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicIdentityPrecompileInput.t.sol",
         r#"
@@ -283,29 +223,6 @@ contract SymbolicIdentityPrecompileInput is Test {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicIdentity",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicIdentityPrecompileInput.t.sol:SymbolicIdentityPrecompileInput
-[PASS] checkSymbolicIdentity(bytes) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic precompile input"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_advanced_precompiles_accept_symbolic_payloads(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicAdvancedPrecompileInput.t.sol",
         r#"
@@ -409,49 +326,6 @@ contract SymbolicModexpOsakaLimit {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicAdvancedPrecompileInput",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 7 tests for test/SymbolicAdvancedPrecompileInput.t.sol:SymbolicAdvancedPrecompileInput
-[PASS] checkBlake2fOutOfGas(uint256) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBlake2fZeroRoundsCollide(bytes32,bytes32) ([METRICS])
-[PASS] checkModexpHugeExponentLength() ([METRICS])
-[PASS] checkModexpOutOfGas(uint256) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkModexpOutputsMayCollide(uint256) ([METRICS])
-[PASS] checkSymbolicBlake2f(bytes1) ([METRICS])
-[PASS] checkSymbolicModexp(bytes1) ([METRICS])
-Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic precompile input"), "{stdout}");
-    assert!(!stdout.contains("symbolic precompile length header"), "{stdout}");
-
-    assert_symbolic_witness(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicModexpOsakaLimit",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-[PASS] checkSymbolicModexpLengthLimit(uint256) ([METRICS])
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_precompiles_accept_symbolic_input_size(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicPrecompileInputSize.t.sol",
         r#"
@@ -510,30 +384,6 @@ contract SymbolicPrecompileInputSize is Test {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicPrecompileInputSize",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicPrecompileInputSize.t.sol:SymbolicPrecompileInputSize
-[PASS] checkSymbolicIdentityInputSize(uint256) ([METRICS])
-[PASS] checkSymbolicShaInputSize(uint256) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic precompile CALL input size"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_kzg_precompile_models_symbolic_witnesses(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicKzgPrecompileInput.t.sol",
         r#"
@@ -666,35 +516,6 @@ contract SymbolicKzgPrecompileInput is Test {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicKzgPrecompileInput",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 7 tests for test/SymbolicKzgPrecompileInput.t.sol:SymbolicKzgPrecompileInput
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKzgCommitmentMismatchReturnsCounterexample(bytes32,bytes16) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKzgInvalidWitnessReturnsCounterexample(bytes32) ([METRICS])
-[PASS] checkSymbolicKzgKnownVersionMismatchFails(bytes32) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKzgProofInvalidWitnessReturnsCounterexample(bytes32,bytes16) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKzgSuccessWitnessReturnsCounterexample(bytes32,bytes32,bytes32,bytes32,bytes16,bytes32,bytes16) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKzgVersionedHashMismatchReturnsCounterexample(bytes31) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (10000)] checkTaikoStylePackedBytes1ArrayKzgCallReturnsCounterexample(uint256) ([METRICS])
-Suite result: FAILED. 1 passed; 6 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic KZG point-evaluation precompile"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_kzg_precompile_explores_invalid_symbolic_length(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicKzgInvalidLength.t.sol",
         r#"
@@ -718,25 +539,180 @@ contract SymbolicKzgInvalidLength {
 }
 "#,
     );
+    prj.add_test(
+        "SymbolicKzgResidual.t.sol",
+        r#"
+contract SymbolicKzgResidual {
+    function checkUnmodeledKzgResidual(bytes32 z) public {
+        bytes memory input = abi.encodePacked(
+            hex"01e798154708fe7789429634053cbf9f99b619f9f084048927333fce637f549b",
+            z,
+            hex"1522a4a7f34e1ea350ae07c29c96c7e79655aa926122e95fe69fcbd932ca49e9",
+            hex"8f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca25f26936857bc3a7c2539ea8ec3a952b7",
+            hex"a62ad71d14c5719385c0686f1871430475bf3a00f0aa3f7b8dd99a9abc2160744faf0070725e00b60ad9a026a15b1a8c"
+        );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicKzgInvalidLength",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
+        address(0x0a).staticcall(input);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicNestedSha256.t.sol",
+        r#"
+contract SymbolicNestedSha256 {
+    function nested(bytes32 x) internal pure returns (bytes32) {
+        return sha256(abi.encode(sha256(abi.encode(x))));
+    }
+
+    function checkNestedSha256Injective(bytes32 a, bytes32 b) public pure {
+        if (nested(a) == nested(b)) assert(a == b);
+    }
+
+    function checkNestedSha256EqualOnEqualInputs(bytes32 a, bytes32 b) public pure {
+        assert(nested(a) != nested(b));
+    }
+
+    function checkSha256OverKeccakInjective(bytes32 a, bytes32 b) public pure {
+        bytes32 left = sha256(abi.encode(keccak256(abi.encode(a))));
+        bytes32 right = sha256(abi.encode(keccak256(abi.encode(b))));
+        if (left == right) assert(a == b);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicSha256Known.t.sol",
+        r#"
+contract SymbolicSha256Known {
+    function checkSha256KnownPreimage(uint256 x) public pure {
+        assert(sha256(abi.encode(x)) != sha256(abi.encode(uint256(42))));
+    }
+
+    function checkSha256KnownPreimageDiffers(uint256 x, uint256 y) public pure {
+        bytes32 known = sha256(abi.encode(uint256(42)));
+        assert(x == 42 || sha256(abi.encode(x)) != known);
+        assert(sha256(abi.encode(x)) != sha256(abi.encode(x, y)));
+    }
+
+    // Pinning the input runs the precompile, whose output must keep fixing the earlier term even
+    // when a constant input already recorded it.
+    function checkSha256PinnedKeepsEarlierTerm(uint256 a) public pure {
+        sha256(abi.encode(uint256(1)));
+        bytes32 first = sha256(abi.encode(a));
+        if (a == 1) {
+            sha256(abi.encode(a));
+            assert(uint256(first) != 0);
+        }
+    }
+
+    // A hash the code compared with a known output keeps that value.
+    function checkSha256KnownKeepsValue(uint256 a) public pure {
+        bytes32 h = sha256(abi.encode(a));
+        require(h == sha256(abi.encode(uint256(1))));
+        assert(uint256(h) != 0);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--match-test", "testFuzzConformance", "--fuzz-runs", "16"])
+        .assert_success()
+        .stdout_eq(str![[r#"
 ...
-Ran 1 test for test/SymbolicKzgInvalidLength.t.sol:SymbolicKzgInvalidLength
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkKzgInvalidLengthIsNotDropped(uint8) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] testFuzzConformance(bytes32,uint8,bytes32,bytes32) (runs: 16, [..])
 ...
 "#]]);
+
+    let stdout = assert_suites(
+        assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("^check"))).failure(),
+        &[
+            r#"Ran 7 tests for test/SymbolicPrecompiles.t.sol:SymbolicPrecompiles
+[PASS] checkBlake2fPrecompile(uint256) ([METRICS])
+[PASS] checkBn254Precompiles(uint256) ([METRICS])
+[PASS] checkEcrecoverPrecompile(uint256) ([METRICS])
+[PASS] checkHashPrecompiles(uint256) ([METRICS])
+[PASS] checkIdentityPrecompile(uint256) ([METRICS])
+[PASS] checkKzgPointEvaluationPrecompile(uint256) ([METRICS])
+[PASS] checkModexpPrecompile(uint256) ([METRICS])
+Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 4 tests for test/SymbolicPrecompileInput.t.sol:SymbolicPrecompileInput
+[PASS] checkPinnedHashInput(uint256) ([METRICS])
+[PASS] checkPinnedHashMatchesEarlierCall(uint256) ([METRICS])
+[PASS] checkSymbolicEcrecoverDeterminism(bytes32,uint8,bytes32,bytes32) ([METRICS])
+[PASS] checkSymbolicHashDeterminism(bytes) ([METRICS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"[PASS] checkInvalidRecoveryId(bytes32,bytes32,bytes32) ([METRICS])
+[PASS] checkRecoveryOutput(bytes32,uint8,bytes32,bytes32) ([METRICS])
+[PASS] checkZeroScalarRecoversNothing(bytes32,bytes32,bytes32) ([METRICS])
+"#,
+            r#"Ran 1 test for test/SymbolicIdentityPrecompileInput.t.sol:SymbolicIdentityPrecompileInput
+[PASS] checkSymbolicIdentity(bytes) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 7 tests for test/SymbolicAdvancedPrecompileInput.t.sol:SymbolicAdvancedPrecompileInput
+[PASS] checkBlake2fOutOfGas(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBlake2fZeroRoundsCollide(bytes32,bytes32) ([METRICS])
+[PASS] checkModexpHugeExponentLength() ([METRICS])
+[PASS] checkModexpOutOfGas(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkModexpOutputsMayCollide(uint256) ([METRICS])
+[PASS] checkSymbolicBlake2f(bytes1) ([METRICS])
+[PASS] checkSymbolicModexp(bytes1) ([METRICS])
+Suite result: FAILED. 5 passed; 2 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"[PASS] checkSymbolicModexpLengthLimit(uint256) ([METRICS])
+"#,
+            r#"Ran 2 tests for test/SymbolicPrecompileInputSize.t.sol:SymbolicPrecompileInputSize
+[PASS] checkSymbolicIdentityInputSize(uint256) ([METRICS])
+[PASS] checkSymbolicShaInputSize(uint256) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 7 tests for test/SymbolicKzgPrecompileInput.t.sol:SymbolicKzgPrecompileInput
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKzgCommitmentMismatchReturnsCounterexample(bytes32,bytes16) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKzgInvalidWitnessReturnsCounterexample(bytes32) ([METRICS])
+[PASS] checkSymbolicKzgKnownVersionMismatchFails(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKzgProofInvalidWitnessReturnsCounterexample(bytes32,bytes16) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKzgSuccessWitnessReturnsCounterexample(bytes32,bytes32,bytes32,bytes32,bytes16,bytes32,bytes16) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicKzgVersionedHashMismatchReturnsCounterexample(bytes31) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (10000)] checkTaikoStylePackedBytes1ArrayKzgCallReturnsCounterexample(uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 6 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicKzgInvalidLength.t.sol:SymbolicKzgInvalidLength
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkKzgInvalidLengthIsNotDropped(uint8) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 3 tests for test/SymbolicNestedSha256.t.sol:SymbolicNestedSha256
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNestedSha256EqualOnEqualInputs(bytes32,bytes32) ([METRICS])
+[PASS] checkNestedSha256Injective(bytes32,bytes32) ([METRICS])
+[PASS] checkSha256OverKeccakInjective(bytes32,bytes32) ([METRICS])
+"#,
+            r#"Ran 4 tests for test/SymbolicSha256Known.t.sol:SymbolicSha256Known
+[PASS] checkSha256KnownKeepsValue(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSha256KnownPreimage(uint256) ([METRICS])
+[PASS] checkSha256KnownPreimageDiffers(uint256,uint256) ([METRICS])
+[PASS] checkSha256PinnedKeepsEarlierTerm(uint256) ([METRICS])
+"#,
+        ],
+    )
+    .get_output()
+    .stdout_lossy();
+    let residual = stdout
+        .lines()
+        .find(|line| line.starts_with("[FAIL: ") && line.contains("checkUnmodeledKzgResidual"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(
+        residual.contains("symbolic KZG point-evaluation precompile residual not modeled"),
+        "{stdout}"
+    );
 }
 
+// Precompiles follow the active spec: the KZG address is an empty account before Cancun, and from
+// Osaka the BLS12-381 and P256 precompiles are active, while account code and code hashes stay
+// observable at precompile addresses.
 #[forgetest_init]
-fn symbolic_kzg_precompile_inactive_before_cancun(prj: _, cmd: _) {
+fn symbolic_precompiles_follow_active_spec(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicPreCancunKzg.t.sol",
         r#"
@@ -761,27 +737,6 @@ contract SymbolicPreCancunKzg {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--evm-version",
-        "shanghai",
-        "--match-contract",
-        "SymbolicPreCancunKzg",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicPreCancunKzg.t.sol:SymbolicPreCancunKzg
-[PASS] checkAddress0aIsEmptyAccountBeforeCancun(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_precompile_codehash_matches_account_state(prj: _, cmd: _) {
     prj.add_test(
         "PrecompileAccounts.t.sol",
         r#"
@@ -846,16 +801,60 @@ contract PrecompileAccounts is Test {
 }
 "#,
     );
+    prj.add_test(
+        "SymbolicOsakaPrecompiles.t.sol",
+        r#"
+contract SymbolicOsakaPrecompiles {
+    function checkBlsAndP256Precompiles(uint256) public {
+        // BLS12-381 G1ADD rejects empty input instead of acting as an empty account.
+        (bool blsOk, bytes memory blsOut) = address(0x0b).staticcall("");
+        assert(!blsOk);
+        assert(blsOut.length == 0);
 
-    cmd.args([
+        // P256VERIFY returns no output for an invalid signature.
+        (bool p256Ok, bytes memory p256Out) = address(0x100).staticcall(new bytes(160));
+        assert(p256Ok);
+        assert(p256Out.length == 0);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkSymbolicTargetIncludesBlsPrecompiles(address target) public {
+        // Every address in this range is a precompile or an empty account.
+        if (uint160(target) <= 0x0a || uint160(target) > 0x100) return;
+        (bool ok,) = target.call("");
+        assert(ok);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
         "test",
-        "--json",
+        "--symbolic",
         "--evm-version",
-        "osaka",
-        "--match-test",
-        "testPrecompileAccounts",
-    ])
-    .assert_json_stdout(str![[r#"
+        "shanghai",
+        "--match-contract",
+        "SymbolicPreCancunKzg",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicPreCancunKzg.t.sol:SymbolicPreCancunKzg
+[PASS] checkAddress0aIsEmptyAccountBeforeCancun(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--json",
+            "--evm-version",
+            "osaka",
+            "--match-test",
+            "testPrecompileAccounts",
+        ])
+        .assert_json_stdout(str![[r#"
 {
   "test/PrecompileAccounts.t.sol:PrecompileAccounts": {
     "test_results": {
@@ -904,71 +903,8 @@ contract PrecompileAccounts is Test {
   }
 }
 "#]]);
-}
 
-#[forgetest_init]
-fn symbolic_kzg_precompile_residual_reports_incomplete(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicKzgResidual.t.sol",
-        r#"
-contract SymbolicKzgResidual {
-    function checkUnmodeledKzgResidual(bytes32 z) public {
-        bytes memory input = abi.encodePacked(
-            hex"01e798154708fe7789429634053cbf9f99b619f9f084048927333fce637f549b",
-            z,
-            hex"1522a4a7f34e1ea350ae07c29c96c7e79655aa926122e95fe69fcbd932ca49e9",
-            hex"8f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca25f26936857bc3a7c2539ea8ec3a952b7",
-            hex"a62ad71d14c5719385c0686f1871430475bf3a00f0aa3f7b8dd99a9abc2160744faf0070725e00b60ad9a026a15b1a8c"
-        );
-
-        address(0x0a).staticcall(input);
-    }
-}
-"#,
-    );
-
-    let stdout = cmd
-        .args(["test", "--symbolic", "--match-contract", "SymbolicKzgResidual"])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-
-    assert!(
-        stdout.contains("symbolic KZG point-evaluation precompile residual not modeled"),
-        "{stdout}"
-    );
-}
-
-#[forgetest_init]
-fn symbolic_precompiles_follow_active_spec(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicOsakaPrecompiles.t.sol",
-        r#"
-contract SymbolicOsakaPrecompiles {
-    function checkBlsAndP256Precompiles(uint256) public {
-        // BLS12-381 G1ADD rejects empty input instead of acting as an empty account.
-        (bool blsOk, bytes memory blsOut) = address(0x0b).staticcall("");
-        assert(!blsOk);
-        assert(blsOut.length == 0);
-
-        // P256VERIFY returns no output for an invalid signature.
-        (bool p256Ok, bytes memory p256Out) = address(0x100).staticcall(new bytes(160));
-        assert(p256Ok);
-        assert(p256Out.length == 0);
-    }
-
-    /// forge-config: default.symbolic.symbolic_call_targets = true
-    function checkSymbolicTargetIncludesBlsPrecompiles(address target) public {
-        // Every address in this range is a precompile or an empty account.
-        if (uint160(target) <= 0x0a || uint160(target) > 0x100) return;
-        (bool ok,) = target.call("");
-        assert(ok);
-    }
-}
-"#,
-    );
-
-    assert_symbolic_witness(cmd.args([
+    assert_symbolic_witness(cmd.forge_fuse().args([
         "test",
         "--symbolic",
         "--evm-version",

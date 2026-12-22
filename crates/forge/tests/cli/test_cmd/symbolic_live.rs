@@ -1,6 +1,7 @@
 use super::symbolic_helpers::json_test_result;
-use foundry_config::InvariantDepthMode;
-use foundry_test_utils::forgetest_init;
+use foundry_config::{Config, InvariantDepthMode};
+use foundry_test_utils::{TestCommand, forgetest_init};
+use serde_json::Value;
 
 // Two wide arithmetic gates keep this regression outside ordinary random input coverage.
 // The second gate is only visible after replaying a candidate for the first gate.
@@ -95,22 +96,11 @@ fn symbolic_live_two_step(prj: _, cmd: _) {
 fn symbolic_live_solves_delayed_calls(prj: _, cmd: _) {
     prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
     prj.update_config(|config| {
-        config.invariant.runs = u32::MAX;
-        config.invariant.timeout = Some(10);
-        config.invariant.depth = 2;
+        live_config(config, 2);
         config.invariant.max_time_delay = Some(3600);
         config.invariant.max_block_delay = Some(300);
-        config.invariant.dictionary.dictionary_weight = 0;
-        config.symbolic.live = true;
-        config.symbolic.timeout = Some(10);
     });
-    let output = cmd
-        .args(["test", "--json", "--threads", "1", "--fuzz-seed", "0x1234"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_a()");
+    let result = failing_live_campaign(&mut cmd, "1");
     assert_eq!(result["invariant_failures"][0]["name"], "invariant_z", "{result}");
     assert!(result["symbolic_live"]["scheduled"].as_u64().unwrap() >= 2, "{result}");
     assert!(result["symbolic_live"]["solver_queries"].as_u64().unwrap() > 0, "{result}");
@@ -120,23 +110,12 @@ fn symbolic_live_solves_delayed_calls(prj: _, cmd: _) {
 fn symbolic_live_parallel_random_depth(prj: _, cmd: _) {
     prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
     prj.update_config(|config| {
-        config.invariant.runs = u32::MAX;
-        config.invariant.timeout = Some(10);
-        config.invariant.depth = 2;
+        live_config(config, 2);
         config.invariant.min_depth = 1;
         config.invariant.depth_mode = InvariantDepthMode::Random;
         config.invariant.check_interval = 2;
-        config.invariant.dictionary.dictionary_weight = 0;
-        config.symbolic.live = true;
-        config.symbolic.timeout = Some(10);
     });
-    let output = cmd
-        .args(["test", "--json", "--threads", "2", "--fuzz-seed", "0x1234"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_a()");
+    let result = failing_live_campaign(&mut cmd, "2");
     assert_eq!(result["invariant_failures"][0]["name"], "invariant_z");
     assert_eq!(
         result["invariant_failures"][0]["counterexample"]["Sequence"][1].as_array().unwrap().len(),
@@ -149,11 +128,8 @@ fn symbolic_live_parallel_random_depth(prj: _, cmd: _) {
 fn symbolic_live_one_second_budget(prj: _, cmd: _) {
     prj.add_test("LiveTwoStep.t.sol", TWO_STEP);
     prj.update_config(|config| {
-        config.invariant.runs = u32::MAX;
+        live_config(config, 2);
         config.invariant.timeout = Some(3);
-        config.invariant.depth = 2;
-        config.invariant.dictionary.dictionary_weight = 0;
-        config.symbolic.live = true;
         config.symbolic.timeout = Some(1);
     });
     let output = cmd
@@ -185,20 +161,9 @@ fn symbolic_live_wide_target(prj: _, cmd: _) {
     );
     prj.add_test("LiveWide.t.sol", &source);
     prj.update_config(|config| {
-        config.invariant.runs = u32::MAX;
-        config.invariant.timeout = Some(10);
-        config.invariant.depth = 100;
-        config.invariant.dictionary.dictionary_weight = 0;
-        config.symbolic.live = true;
-        config.symbolic.timeout = Some(10);
+        live_config(config, 100);
     });
-    let output = cmd
-        .args(["test", "--json", "--threads", "1", "--fuzz-seed", "0x1234"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_a()");
+    let result = failing_live_campaign(&mut cmd, "1");
     assert_eq!(result["invariant_failures"][0]["name"], "invariant_z", "{result}");
     assert!(result["symbolic_live"]["scheduled"].as_u64().unwrap() >= 2, "{result}");
 }
@@ -234,22 +199,11 @@ fn symbolic_live_retries_shared_gate(prj: _, cmd: _) {
     assert!(source.contains("stage++") && source.contains("stage(), 3"));
     prj.add_test("LiveSharedGate.t.sol", &source);
     prj.update_config(|config| {
-        config.invariant.runs = u32::MAX;
-        config.invariant.timeout = Some(10);
-        config.invariant.depth = 3;
+        live_config(config, 3);
         config.invariant.min_depth = 1;
         config.invariant.depth_mode = InvariantDepthMode::Random;
-        config.invariant.dictionary.dictionary_weight = 0;
-        config.symbolic.live = true;
-        config.symbolic.timeout = Some(10);
     });
-    let output = cmd
-        .args(["test", "--json", "--threads", "1", "--fuzz-seed", "0x1234"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_a()");
+    let result = failing_live_campaign(&mut cmd, "1");
     assert_eq!(result["invariant_failures"][0]["name"], "invariant_z", "{result}");
     assert_eq!(
         result["invariant_failures"][0]["counterexample"]["Sequence"][1].as_array().unwrap().len(),
@@ -310,4 +264,26 @@ contract LiveStoragePreference is Test {
     let result = json_test_result(&output, "invariant_stage()");
     let queries = result["symbolic_live"]["solver_queries"].as_u64().unwrap();
     assert!(queries <= 18, "{result}");
+}
+
+/// Configures an unbounded live campaign of `depth` calls with 10 s fuzz and solver budgets.
+const fn live_config(config: &mut Config, depth: u32) {
+    config.invariant.runs = u32::MAX;
+    config.invariant.timeout = Some(10);
+    config.invariant.depth = depth;
+    config.invariant.dictionary.dictionary_weight = 0;
+    config.symbolic.live = true;
+    config.symbolic.timeout = Some(10);
+}
+
+/// Runs the seeded campaign on `threads` threads, requires it to fail, and returns the
+/// `invariant_a()` result.
+fn failing_live_campaign(cmd: &mut TestCommand, threads: &str) -> Value {
+    let output = cmd
+        .args(["test", "--json", "--threads", threads, "--fuzz-seed", "0x1234"])
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    json_test_result(&output, "invariant_a()")
 }

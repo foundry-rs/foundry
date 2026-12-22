@@ -194,11 +194,6 @@ impl Fuzzer {
         self
     }
 
-    /// Enables or disables sub-call buffering on an existing inspector.
-    pub const fn set_call_recording(&mut self, record_calls: bool) {
-        self.record_calls = record_calls;
-    }
-
     /// Returns the buffered sub-calls observed since the last drain.
     pub fn take_observed_calls(&mut self) -> Vec<ObservedCall> {
         std::mem::take(&mut self.observed_calls)

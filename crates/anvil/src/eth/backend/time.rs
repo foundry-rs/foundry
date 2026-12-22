@@ -8,10 +8,27 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Manages block time
+/// Wall clock used for genesis and block timestamps.
+pub trait ClockSource: std::fmt::Debug + Send + Sync {
+    /// Returns the elapsed time since the Unix epoch.
+    fn duration_since_unix_epoch(&self) -> Duration;
+}
+
+/// Reads the system wall clock.
+#[derive(Debug)]
+pub struct SystemClock;
+
+impl ClockSource for SystemClock {
+    fn duration_since_unix_epoch(&self) -> Duration {
+        duration_since_unix_epoch()
+    }
+}
+
+/// Manages block time.
 #[derive(Clone, Debug)]
 pub struct TimeManager {
     state: Arc<RwLock<TimeState>>,
+    clock: Arc<dyn ClockSource>,
 }
 
 /// Timestamp controls that must be read and committed atomically.
@@ -30,6 +47,9 @@ struct TimeState {
     allow_equal_once: bool,
     /// Lets blocks without an explicit timestamp share their parent's timestamp.
     allow_equal_timestamps: bool,
+    /// Makes the next block on the default path follow its parent plus the pending increases
+    /// instead of the wall clock.
+    logical_next: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,7 +88,11 @@ pub(crate) struct PendingTimeIncrease {
 
 impl TimeManager {
     pub fn new(start_timestamp: u64) -> Self {
-        let time_manager = Self { state: Default::default() };
+        Self::with_clock(start_timestamp, Arc::new(SystemClock))
+    }
+
+    pub(crate) fn with_clock(start_timestamp: u64, clock: Arc<dyn ClockSource>) -> Self {
+        let time_manager = Self { state: Default::default(), clock };
         time_manager.reset(start_timestamp);
         time_manager
     }
@@ -82,7 +106,7 @@ impl TimeManager {
     /// Resets to the given timestamp like [`Self::reset`], but lets later blocks follow the wall
     /// clock when the timestamp is behind it.
     pub(crate) fn reset_to_wall_clock(&self, start_timestamp: u64) {
-        let now = duration_since_unix_epoch().as_secs() as i128;
+        let now = self.clock.duration_since_unix_epoch().as_secs() as i128;
         let offset = (start_timestamp as i128 - now).max(0);
         self.reset_timestamp(start_timestamp, true, Some(offset), None, 0, false);
     }
@@ -125,11 +149,12 @@ impl TimeManager {
         time_increase: u64,
         allow_equal_once: bool,
     ) {
-        let current = duration_since_unix_epoch();
+        let current = self.clock.duration_since_unix_epoch();
         let mut state = self.state.write();
         state.last_timestamp = start_timestamp;
         state.time_increase = time_increase;
         state.allow_equal_once = allow_equal_once;
+        state.logical_next = false;
         if mark_new_head {
             state.last_block_wall_time = current.as_millis().try_into().unwrap_or(u64::MAX);
         }
@@ -166,7 +191,7 @@ impl TimeManager {
     /// Records that a new latest block was created.
     pub(crate) fn mark_block_created(&self) {
         self.state.write().last_block_wall_time =
-            duration_since_unix_epoch().as_millis().try_into().unwrap_or(u64::MAX);
+            self.clock.duration_since_unix_epoch().as_millis().try_into().unwrap_or(u64::MAX);
     }
 
     /// Adds the given `offset` to the already tracked offset and returns the result
@@ -188,7 +213,18 @@ impl TimeManager {
 
     /// Applies a temporary increase that can be rolled back if mining fails.
     pub(crate) fn apply_time_increase(&self, seconds: u64) -> PendingTimeIncrease {
+        self.apply_increase(seconds, false)
+    }
+
+    /// Like [`Self::apply_time_increase`], but the next block also ignores wall-clock progress,
+    /// so the time spent mining a run of blocks cannot widen the gaps between them.
+    pub(crate) fn apply_logical_time_increase(&self, seconds: u64) -> PendingTimeIncrease {
+        self.apply_increase(seconds, true)
+    }
+
+    fn apply_increase(&self, seconds: u64, logical: bool) -> PendingTimeIncrease {
         let mut state = self.state.write();
+        state.logical_next |= logical;
         state.offset = state.offset.saturating_add(seconds as i128);
         state.time_increase = state.time_increase.saturating_add(seconds);
         PendingTimeIncrease { seconds, offset_reset_generation: state.offset_reset_generation }
@@ -197,6 +233,7 @@ impl TimeManager {
     /// Reverts a temporary increase unless an absolute time reset superseded it.
     pub(crate) fn revert_time_increase(&self, pending: PendingTimeIncrease) {
         let mut state = self.state.write();
+        state.logical_next = false;
         if state.offset_reset_generation == pending.offset_reset_generation {
             state.offset = state.offset.saturating_sub(pending.seconds as i128);
             state.time_increase = state.time_increase.saturating_sub(pending.seconds);
@@ -266,8 +303,13 @@ impl TimeManager {
             // A burst of blocks within one wall-clock second leaves `last_timestamp` ahead of
             // `wall + offset`; keep a pending explicit increase on top of the logical clock so the
             // monotonicity clamp below does not swallow it.
-            let wall = current.saturating_add(state.offset) as u64;
-            (wall.max(last_timestamp.saturating_add(state.time_increase)), false)
+            let logical = last_timestamp.saturating_add(state.time_increase);
+            if state.logical_next {
+                (logical, false)
+            } else {
+                let wall = current.saturating_add(state.offset) as u64;
+                (wall.max(logical), false)
+            }
         };
         // Equal timestamps are only allowed when explicitly requested (exact override, an
         // interval, a zero-interval mine such as `anvil_mine(n, 0)`, or the first block after
@@ -315,7 +357,7 @@ impl TimeManager {
         schedule: Option<(u64, u64)>,
         pin_timestamp: bool,
     ) -> PendingBlockTimestamp {
-        let current = duration_since_unix_epoch().as_secs() as i128;
+        let current = self.clock.duration_since_unix_epoch().as_secs() as i128;
         let state = self.state.read();
         let (timestamp, exact_generation, next_offset) =
             if let Some((increment, minimum)) = schedule {
@@ -367,6 +409,7 @@ impl TimeManager {
             state.time_increase = state.time_increase.saturating_sub(pending.time_increase);
             state.last_timestamp = pending.timestamp;
             state.allow_equal_once = false;
+            state.logical_next = false;
         }
     }
 
@@ -379,7 +422,7 @@ impl TimeManager {
 
     /// Returns `now + offset` without the next-block monotonicity floor.
     pub(crate) fn current_wall_timestamp(&self) -> u64 {
-        let current = duration_since_unix_epoch().as_secs() as i128;
+        let current = self.clock.duration_since_unix_epoch().as_secs() as i128;
         current.saturating_add(self.state.read().offset) as u64
     }
 
@@ -407,6 +450,84 @@ pub fn duration_since_unix_epoch() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{NodeConfig, spawn};
+    use alloy_consensus::BlockHeader;
+    use alloy_primitives::U256;
+
+    #[derive(Debug)]
+    struct ManualClock(Arc<RwLock<Duration>>);
+
+    impl ClockSource for ManualClock {
+        fn duration_since_unix_epoch(&self) -> Duration {
+            *self.0.read()
+        }
+    }
+
+    #[tokio::test]
+    async fn injected_clock_drives_genesis_and_mining() {
+        let now = Arc::new(RwLock::new(Duration::from_secs(1_800_000_000)));
+        let config = NodeConfig::test().with_clock(ManualClock(now.clone()));
+        let start = config.get_genesis_timestamp();
+        assert_eq!(start, now.read().as_secs());
+        let (api, _handle) = spawn(config).await;
+        *now.write() += Duration::from_secs(30);
+        api.backend.mine_block(Vec::new()).await.unwrap();
+        assert_eq!(api.backend.evm_env().read().block_env.timestamp, U256::from(start + 30));
+    }
+
+    // Time spent mining a run of blocks with an interval does not widen the gaps between them.
+    #[tokio::test]
+    async fn mine_interval_ignores_elapsed_time() {
+        #[derive(Debug)]
+        struct TickingClock(Arc<RwLock<Duration>>);
+
+        impl ClockSource for TickingClock {
+            fn duration_since_unix_epoch(&self) -> Duration {
+                let mut now = self.0.write();
+                *now += Duration::from_secs(1);
+                *now
+            }
+        }
+
+        // A persistent block timestamp interval adds to each gap.
+        for (persistent_interval, gap) in [(None, 12), (Some(5), 17)] {
+            let now = Arc::new(RwLock::new(Duration::from_secs(1_800_000_000)));
+            let (api, _handle) = spawn(NodeConfig::test().with_clock(TickingClock(now))).await;
+            if let Some(interval) = persistent_interval {
+                api.backend.time().set_block_timestamp_interval(interval);
+            }
+            api.anvil_mine(Some(U256::from(4)), Some(U256::from(12))).await.unwrap();
+            let timestamps = (1..=4)
+                .map(|number| api.backend.get_block(number).unwrap().header.timestamp())
+                .collect::<Vec<_>>();
+            let gaps = timestamps.windows(2).map(|pair| pair[1] - pair[0]).collect::<Vec<_>>();
+            assert_eq!(gaps, [gap; 3], "{timestamps:?}");
+        }
+    }
+
+    // A logical increase ignores wall-clock progress but keeps a concurrent explicit increase, an
+    // exact timestamp, and the Base schedule's whole-second carry.
+    #[test]
+    fn logical_time_increase_keeps_other_controls() {
+        let now = Arc::new(RwLock::new(Duration::from_secs(1_000)));
+        let time = TimeManager::with_clock(1_000, Arc::new(ManualClock(now.clone())));
+
+        time.apply_logical_time_increase(12);
+        *now.write() += Duration::from_secs(5);
+        assert_eq!(time.next_timestamp(), 1_012);
+
+        // RPCs that land while the previous block of the run is mining.
+        time.increase_time(3);
+        time.apply_logical_time_increase(12);
+        assert_eq!(time.next_timestamp(), 1_027);
+
+        time.set_next_block_timestamp(2_000).unwrap();
+        time.apply_logical_time_increase(12);
+        assert_eq!(time.next_timestamp(), 2_000);
+
+        time.apply_logical_time_increase(12);
+        assert_eq!(time.prepare_next_timestamp_with_increment(1, 0).timestamp, 2_013);
+    }
 
     #[test]
     fn out_of_range_block_time_saturates() {

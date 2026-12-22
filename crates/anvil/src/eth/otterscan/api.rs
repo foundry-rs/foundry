@@ -529,12 +529,15 @@ impl EthApi<FoundryNetwork> {
 
 /// Returns the internal ETH transfers, contract creations, and self-destructs of a traced
 /// transaction.
+///
+/// Like Erigon, this omits the transaction's own top-level call or creation.
 fn ots_internal_operations(traces: Vec<CallTraceNode>) -> Vec<InternalOperation> {
     traces
         .into_iter()
         .filter_map(|node| {
             let r#type = match node.trace.kind {
                 _ if node.is_selfdestruct() => OperationType::OpSelfDestruct,
+                _ if node.parent.is_none() => return None,
                 CallKind::Call if !node.trace.value.is_zero() => OperationType::OpTransfer,
                 CallKind::Create => OperationType::OpCreate,
                 CallKind::Create2 => OperationType::OpCreate2,

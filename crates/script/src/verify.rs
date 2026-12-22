@@ -945,6 +945,7 @@ mod tests {
                 project_root: dir.path().into(),
                 output: config.project().unwrap().compile().unwrap(),
                 target,
+                collect_sources: false,
             },
         )
         .unwrap();

@@ -19,6 +19,9 @@ mod run;
 
 pub(crate) use loop_merge::LoopMerge;
 
+const LEGACY_FAILED_UNMODELED: &str =
+    "legacy_assertions failed() touches state Forge does not give it";
+
 #[derive(Debug)]
 struct CallOutcome {
     status: CallStatus,
@@ -50,12 +53,6 @@ enum JoinedCallOutcome {
     Failure(PathState),
 }
 
-#[derive(Clone, Copy)]
-enum CallPathKind {
-    External,
-    Sequence,
-}
-
 enum CallPathBudget<'a> {
     /// A top-level sequence step; each completed path increments the shared counter.
     Sequence(&'a mut usize),
@@ -65,11 +62,8 @@ enum CallPathBudget<'a> {
 }
 
 impl CallPathBudget<'_> {
-    const fn kind(&self) -> CallPathKind {
-        match self {
-            Self::Sequence(_) => CallPathKind::Sequence,
-            Self::External(_) => CallPathKind::External,
-        }
+    const fn is_sequence(&self) -> bool {
+        matches!(self, Self::Sequence(_))
     }
 
     const fn used_paths(&self, outcomes_len: usize) -> usize {
@@ -92,12 +86,6 @@ impl CallPathBudget<'_> {
         }
         Ok(())
     }
-}
-
-enum CallPathOpcode {
-    Execute(u8),
-    Halt,
-    Discard,
 }
 
 pub(super) struct FeasiblePath {
@@ -150,12 +138,7 @@ impl SymbolicExecutor {
         loop {
             while let Some(mut state) = self.pop_next_path(paths) {
                 if state.take_deferred_feasibility_check() {
-                    let replayable_storage = state.world.replay_storage_symbols();
-                    match self.solver.branch_feasibility_with_replayable_storage(
-                        &mut self.cx,
-                        &state.constraints,
-                        &replayable_storage,
-                    ) {
+                    match self.branch_feasibility_with_state(&state) {
                         Ok(BranchFeasibility::Sat) => {}
                         Ok(BranchFeasibility::Unsat) => continue,
                         Ok(BranchFeasibility::NeedsSolver) => {
@@ -180,21 +163,11 @@ impl SymbolicExecutor {
             let Some(state) = self.pop_next_path(deferred_paths) else {
                 return Ok(None);
             };
-            if self.deadline.is_none() {
-                self.deadline = self
-                    .config
-                    .timeout
-                    .filter(|seconds| *seconds > 0)
-                    .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()));
-                self.solver.set_deadline(self.deadline);
-            }
+            self.start_timeout_if_unset();
             self.check_timeout()?;
             trace!("escalating deferred hard arithmetic branch to SMT solver");
-            match self.is_sat_with_state(&state, &state.constraints) {
-                Ok(true) => return Ok(Some(FeasiblePath { state, from_deferred: true })),
-                Ok(false) => {}
-                Err(SymbolicError::SolverUnknown) => self.defer_solver_unknown(),
-                Err(err) => return Err(err),
+            if self.branch_is_sat_or_defer(&state, &state.constraints)? {
+                return Ok(Some(FeasiblePath { state, from_deferred: true }));
             }
         }
     }
@@ -332,7 +305,7 @@ impl SymbolicExecutor {
             }
             parent.assume_no_revert_next_call = Some(child_assumption);
         }
-        if !matches!(outcome.status, CallStatus::Success) {
+        if outcome.status != CallStatus::Success {
             parent.discard_failed_call_logs(
                 state.recorded_logs.as_ref().map_or(0, Vec::len),
                 state.recorded_logs_generation,
@@ -347,20 +320,19 @@ impl SymbolicExecutor {
                 executor,
                 state.persistent_writes.len(),
             )?;
-        }
-        // Like Forge, the parent keeps the queue changes a failed call made. Changes to count 0
-        // expectations, such as declaring, filling, or dropping one, stay unsupported.
-        if !matches!(outcome.status, CallStatus::Success)
-            && outcome
+            // Like Forge, the parent keeps the queue changes a failed call made. Changes to count
+            // 0 expectations, such as declaring, filling, or dropping one, stay unsupported.
+            if outcome
                 .state
                 .expected_emits
                 .iter()
                 .filter(|expected| expected.is_forbidden())
                 .ne(state.expected_emits.iter().filter(|expected| expected.is_forbidden()))
-        {
-            return Err(SymbolicError::Unsupported(
-                "symbolic vm.expectEmit count 0 across a failed call",
-            ));
+            {
+                return Err(SymbolicError::Unsupported(
+                    "symbolic vm.expectEmit count 0 across a failed call",
+                ));
+            }
         }
 
         // Like Forge, a revert under `vm.assumeNoRevert` skips `vm.expectRevert`, and a matching
@@ -395,43 +367,31 @@ impl SymbolicExecutor {
 
         if let Some(mut expected) = parent.expected_revert.clone() {
             // Like Forge, a call that succeeds under `vm.expectRevert` keeps its state, but the
-            // caller sees a `CheatcodeError` revert. A revert with the wrong reason fails the path.
-            if matches!(outcome.status, CallStatus::Success) && !executor.internal_expect_revert {
-                parent.expected_revert = None;
+            // caller sees a `CheatcodeError` revert, except in internal expect-revert mode, which
+            // leaves the expectation pending for a later revert. A revert with the wrong reason
+            // fails the path.
+            if outcome.status == CallStatus::Success {
+                let unmet_expected_revert = (!executor.internal_expect_revert).then(|| {
+                    parent.expected_revert = None;
+                    "next call did not revert as expected"
+                });
                 return Ok(JoinedCallOutcome::Success {
                     parent,
                     child: outcome.state,
-                    unmet_expected_revert: Some("next call did not revert as expected"),
+                    unmet_expected_revert,
                 });
             }
-            match outcome.status {
-                // Like Forge's internal expect-revert mode, a call that succeeds leaves the
-                // expectation pending for a later revert.
-                CallStatus::Success => {
-                    return Ok(JoinedCallOutcome::Success {
-                        parent,
-                        child: outcome.state,
-                        unmet_expected_revert: None,
-                    });
-                }
-                CallStatus::Revert | CallStatus::ExceptionalHalt | CallStatus::Failure => {
-                    let reverter = expected.reverted_by(failed_callee, parent.first_failed_callee);
-                    if !self.expected_revert_matches(
-                        &mut parent,
-                        &expected,
-                        reverter,
-                        &outcome.state.frame.return_data,
-                    )? {
-                        return Ok(JoinedCallOutcome::Failure(parent));
-                    }
-                    if expected.consume_one() {
-                        parent.expected_revert = None;
-                    } else {
-                        parent.expected_revert = Some(expected);
-                    }
-                    return Ok(JoinedCallOutcome::ExpectedRevert(parent));
-                }
+            let reverter = expected.reverted_by(failed_callee, parent.first_failed_callee);
+            if !self.expected_revert_matches(
+                &mut parent,
+                &expected,
+                reverter,
+                &outcome.state.frame.return_data,
+            )? {
+                return Ok(JoinedCallOutcome::Failure(parent));
             }
+            parent.expected_revert = (!expected.consume_one()).then_some(expected);
+            return Ok(JoinedCallOutcome::ExpectedRevert(parent));
         }
 
         Ok(match outcome.status {
@@ -468,40 +428,33 @@ impl SymbolicExecutor {
         deferred_worklist: &mut VecDeque<PathState>,
         mut budget: CallPathBudget<'_>,
     ) -> Result<Vec<CallOutcome>, SymbolicError> {
-        let kind = budget.kind();
         let mut outcomes = Vec::new();
         let mut outcomes_before_deferred = None;
         let path_limit = self.config.path_width() as usize;
         let depth_limit = self.config.execution_depth() as usize;
+        let sequence = budget.is_sequence();
+        let deferred_mode =
+            if sequence { DeferredPathMode::Drain } else { self.nested_deferred_mode };
+        let yields = deferred_mode == DeferredPathMode::Yield;
 
         loop {
             // Let callers inspect a completed outcome before spending the remaining budget on a
             // deferred sibling. A later proof pass reconstructs and drains all nested paths.
-            if matches!(kind, CallPathKind::Sequence) && !outcomes.is_empty() {
+            if sequence && !outcomes.is_empty() {
                 break;
             }
-            if matches!(kind, CallPathKind::External)
-                && matches!(self.nested_deferred_mode, DeferredPathMode::Yield)
-                && outcomes_before_deferred.is_some_and(|count| outcomes.len() > count)
-            {
+            if yields && outcomes_before_deferred.is_some_and(|count| outcomes.len() > count) {
                 if !worklist.is_empty() || !deferred_worklist.is_empty() {
                     self.defer_hard_arithmetic();
                 }
                 break;
             }
-            let deferred_mode = match kind {
-                CallPathKind::Sequence => DeferredPathMode::Drain,
-                CallPathKind::External => self.nested_deferred_mode,
-            };
             let Some(next) =
                 self.pop_next_feasible_path(worklist, deferred_worklist, deferred_mode)?
             else {
                 break;
             };
-            if next.from_deferred
-                && matches!(kind, CallPathKind::External)
-                && matches!(deferred_mode, DeferredPathMode::Yield)
-            {
+            if next.from_deferred && yields {
                 outcomes_before_deferred = Some(outcomes.len());
             }
             let mut state = next.state;
@@ -514,11 +467,11 @@ impl SymbolicExecutor {
                 continue;
             }
             let completed_paths = budget.used_paths(outcomes.len());
-            let _path_span = matches!(kind, CallPathKind::Sequence).then(|| {
+            let _path_span = sequence.then(|| {
                 trace_span!("symbolic_path", completed_paths, worklist_size = worklist.len())
                     .entered()
             });
-            if matches!(kind, CallPathKind::Sequence) {
+            if sequence {
                 trace!(completed_paths, worklist_size = worklist.len(), "exploring symbolic path");
             }
 
@@ -529,14 +482,12 @@ impl SymbolicExecutor {
                 }
                 state.depth += 1;
 
-                let op = match kind {
-                    CallPathKind::Sequence => match code.opcode(&mut self.cx, state.pc)? {
-                        Some(op) => CallPathOpcode::Execute(op),
-                        None => CallPathOpcode::Halt,
-                    },
-                    CallPathKind::External => match code.guarded_opcode(&mut self.cx, state.pc)? {
-                        GuardedOpcode::End => CallPathOpcode::Halt,
-                        GuardedOpcode::Concrete(op) => CallPathOpcode::Execute(op),
+                let op = if sequence {
+                    code.opcode(&mut self.cx, state.pc)?
+                } else {
+                    match code.guarded_opcode(&mut self.cx, state.pc)? {
+                        GuardedOpcode::End => None,
+                        GuardedOpcode::Concrete(op) => Some(op),
                         GuardedOpcode::SymbolicSize { condition, opcode } => {
                             let mut in_bounds_constraints = state.constraints.clone();
                             in_bounds_constraints.push(condition.clone());
@@ -551,77 +502,73 @@ impl SymbolicExecutor {
                                 halted.constraints = out_of_bounds_constraints;
                                 halted.return_data = SymReturnData::empty(&mut self.cx);
                                 let status =
-                                    self.successful_call_status(executor, kind, &mut halted)?;
+                                    self.successful_call_status(executor, sequence, &mut halted)?;
                                 outcomes.push(CallOutcome { status, state: halted });
                             }
 
-                            if in_bounds_sat {
-                                state.constraints = in_bounds_constraints;
-                                CallPathOpcode::Execute(opcode)
-                            } else {
-                                CallPathOpcode::Discard
+                            if !in_bounds_sat {
+                                break;
                             }
+                            state.constraints = in_bounds_constraints;
+                            Some(opcode)
                         }
-                    },
-                };
-                let op = match op {
-                    CallPathOpcode::Execute(op) => op,
-                    CallPathOpcode::Halt => {
-                        if !self.completed_path_is_feasible(&mut state, StepOutcome::Halt)? {
-                            break;
-                        }
-                        budget.record_completion(outcomes.len(), path_limit)?;
-                        // Running past the end of code stops like STOP, with no output.
-                        state.return_data = SymReturnData::empty(&mut self.cx);
-                        let status = self.successful_call_status(executor, kind, &mut state)?;
-                        outcomes.push(CallOutcome { status, state });
-                        break;
                     }
-                    CallPathOpcode::Discard => break,
                 };
-
-                let _step_span = matches!(kind, CallPathKind::Sequence)
-                    .then(|| trace_span!("symbolic_step", pc = state.pc, op).entered());
-                let outcome = self.step(
-                    executor,
-                    code,
-                    &mut state,
-                    &mut *worklist,
-                    budget.used_paths(outcomes.len()),
-                    op,
-                )?;
+                let outcome = match op {
+                    Some(op) => {
+                        let _step_span = sequence
+                            .then(|| trace_span!("symbolic_step", pc = state.pc, op).entered());
+                        self.step(
+                            executor,
+                            code,
+                            &mut state,
+                            &mut *worklist,
+                            budget.used_paths(outcomes.len()),
+                            op,
+                        )?
+                    }
+                    None => StepOutcome::Halt,
+                };
                 if !self.completed_path_is_feasible(&mut state, outcome)? {
                     break;
                 }
                 match outcome {
                     StepOutcome::Continue => {}
-                    StepOutcome::Halt => {
+                    StepOutcome::Halt
+                    | StepOutcome::Revert
+                    | StepOutcome::ExceptionalHalt
+                    | StepOutcome::Failure => {
                         budget.record_completion(outcomes.len(), path_limit)?;
-                        let status = self.successful_call_status(executor, kind, &mut state)?;
+                        let status = match outcome {
+                            StepOutcome::Halt => {
+                                // Running past the end of code stops like STOP, with no output.
+                                if op.is_none() {
+                                    state.return_data = SymReturnData::empty(&mut self.cx);
+                                }
+                                self.successful_call_status(executor, sequence, &mut state)?
+                            }
+                            StepOutcome::Revert => {
+                                Self::failed_call_status(sequence, &state, CallStatus::Revert)
+                            }
+                            StepOutcome::ExceptionalHalt => {
+                                // An exceptional halt returns no output.
+                                state.return_data = SymReturnData::empty(&mut self.cx);
+                                Self::failed_call_status(
+                                    sequence,
+                                    &state,
+                                    CallStatus::ExceptionalHalt,
+                                )
+                            }
+                            _ => CallStatus::Failure,
+                        };
                         outcomes.push(CallOutcome { status, state });
-                        break;
-                    }
-                    StepOutcome::Revert => {
-                        budget.record_completion(outcomes.len(), path_limit)?;
-                        let status = Self::failed_call_status(kind, &state, CallStatus::Revert);
-                        outcomes.push(CallOutcome { status, state });
-                        break;
-                    }
-                    StepOutcome::ExceptionalHalt => {
-                        budget.record_completion(outcomes.len(), path_limit)?;
-                        // An exceptional halt returns no output.
-                        state.return_data = SymReturnData::empty(&mut self.cx);
-                        let status =
-                            Self::failed_call_status(kind, &state, CallStatus::ExceptionalHalt);
-                        outcomes.push(CallOutcome { status, state });
-                        break;
-                    }
-                    StepOutcome::Failure => {
-                        budget.record_completion(outcomes.len(), path_limit)?;
-                        outcomes.push(CallOutcome { status: CallStatus::Failure, state });
                         break;
                     }
                     StepOutcome::AssumeRejected | StepOutcome::Skipped | StepOutcome::Forked => {
+                        // A discarded path can still have read state unavailable to `failed()`.
+                        if state.world.legacy_failed_unmodeled {
+                            return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+                        }
                         break;
                     }
                 }
@@ -634,37 +581,49 @@ impl SymbolicExecutor {
     /// Like Forge, a sequence call that reverts still fails if an assertion failed in it or it
     /// restored away a failure with `vm.revertToState`.
     const fn failed_call_status(
-        kind: CallPathKind,
+        sequence: bool,
         state: &PathState,
         status: CallStatus,
     ) -> CallStatus {
-        if matches!(kind, CallPathKind::Sequence)
-            && (state.assertion_failed || state.state_snapshot_failure)
-        {
+        if sequence && (state.assertion_failed || state.state_snapshot_failure) {
             CallStatus::Failure
         } else {
             status
         }
     }
 
-    /// Like Forge, a sequence call fails if an expectation is unmet, an assertion failed, or the
-    /// global fail slot is set.
+    /// Like Forge, a sequence call fails if an assertion failed or the global fail slot is set,
+    /// and Forge's cheatcode inspector reverts one that leaves an expectation unmet.
     fn successful_call_status(
         &mut self,
         executor: &ExecutorView<'_>,
-        kind: CallPathKind,
+        sequence: bool,
         state: &mut PathState,
     ) -> Result<CallStatus, SymbolicError> {
-        if matches!(kind, CallPathKind::External)
-            || (state.expectations_satisfied()
-                && !state.assertion_failed
-                && !self.global_fail_slot_set(executor, state)?)
+        if self.equivalence.is_some()
+            || !sequence
+            // Forge decodes any normal return from `failed()`, even after a caught assertion.
+            || state.world.in_legacy_failed_call()
         {
             Ok(CallStatus::Success)
-        } else {
+        } else if state.assertion_failed || self.global_fail_slot_set(executor, state)? {
             Ok(CallStatus::Failure)
+        } else if !state.expectations_satisfied() {
+            // Forge's inspector takes a pending `vm.expectRevert` off as the call ends.
+            state.expected_revert = None;
+            Ok(Self::failed_call_status(sequence, state, CallStatus::Revert))
+        } else {
+            Ok(CallStatus::Success)
         }
     }
+}
+
+/// Returns a copy of `state` that runs the opcode it just stepped past again.
+fn rerun_current_step(state: &PathState) -> PathState {
+    let mut rerun = state.clone();
+    rerun.pc = rerun.pc.saturating_sub(1);
+    rerun.depth = rerun.depth.saturating_sub(1);
+    rerun
 }
 
 /// Forge keeps a prank that a returning frame left active, which sends a later CREATE2 at that

@@ -57,6 +57,7 @@ mod expected_emit;
 mod external_storage;
 
 mod fs;
+pub use fs::get_artifact_code;
 
 mod inspector;
 pub use inspector::CheatcodeAnalysis;

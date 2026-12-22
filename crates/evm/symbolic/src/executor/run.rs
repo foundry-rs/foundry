@@ -1,4 +1,5 @@
 use super::*;
+use foundry_evm::executors::should_ignore_revert;
 use std::cmp::Reverse;
 
 impl SymbolicExecutor {
@@ -21,6 +22,7 @@ impl SymbolicExecutor {
             stateless_retry_safe: true,
             folded_slots: FoldedSlots::default(),
             equivalence: None,
+            equivalence_side_a_calls: None,
             loop_merge: LoopMerge::default(),
             unwritten_storage_counterexample: None,
         }
@@ -41,26 +43,45 @@ impl SymbolicExecutor {
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
+        self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
-        self.deadline = if use_wall_clock_deadline {
-            self.config
-                .timeout
-                .filter(|seconds| *seconds > 0)
-                .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()))
-        } else {
-            None
-        };
+        self.deadline = if use_wall_clock_deadline { self.timeout_deadline() } else { None };
         self.solver.set_deadline(self.deadline);
     }
 
-    /// Records the preimages of the CREATE2 deployments setup made, so a later CREATE2 address
-    /// compares with theirs.
-    fn record_setup_create2_preimages(&mut self, executor: &ExecutorView<'_>) {
+    /// Resets the state of a new run against `executor` and checks that the solver is available.
+    fn begin_run(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        use_wall_clock_deadline: bool,
+    ) -> Result<(), SymbolicError> {
+        self.reset_run_state(use_wall_clock_deadline);
+        self.solver.clear_context_caches();
+        self.cx = SymCx::new();
+        // Record the preimages of the CREATE2 deployments and Keccak hashes setup made, so a
+        // later CREATE2 address compares with theirs and a storage slot setup hashed, such as a
+        // mapping entry, compares with a symbolic one.
         for (_, deployer, salt, initcode) in executor.setup_create2_deployments() {
             let salt = SymExpr::constant(&mut self.cx, (*salt).into());
             let deployer = SymExpr::constant(&mut self.cx, address_word(*deployer));
             concrete_initcode_create2_address_word(&mut self.cx, &deployer, salt, initcode);
         }
+        for input in
+            executor.setup_keccak_preimages().into_iter().flat_map(|hashes| hashes.values())
+        {
+            let input = input.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)));
+            let input = input.collect::<Vec<_>>();
+            keccak_word(&mut self.cx, input);
+        }
+        self.solver.check_available()
+    }
+
+    /// Returns the deadline one configured timeout from now, if a timeout is configured.
+    pub(super) fn timeout_deadline(&self) -> Option<Instant> {
+        self.config
+            .timeout
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()))
     }
 
     pub(super) fn check_timeout(&self) -> Result<(), SymbolicError> {
@@ -74,11 +95,16 @@ impl SymbolicExecutor {
 
     /// Defers an incomplete result until all counterexample-producing modeled paths are explored.
     pub(super) fn defer_incomplete(&mut self, reason: &'static str) {
+        self.defer_over_hard_arithmetic(DeferredIncomplete::Unsupported(reason));
+    }
+
+    /// Defers `reason` unless a reason other than hard arithmetic is already deferred.
+    fn defer_over_hard_arithmetic(&mut self, reason: DeferredIncomplete) {
         if self
             .deferred_incomplete
             .is_none_or(|reason| reason == DeferredIncomplete::HardArithmetic)
         {
-            self.deferred_incomplete = Some(DeferredIncomplete::Unsupported(reason));
+            self.deferred_incomplete = Some(reason);
         }
     }
 
@@ -88,19 +114,9 @@ impl SymbolicExecutor {
     /// for counterexamples that remains is bounded by one timeout, which started when the solver
     /// first left the query undecided.
     pub(super) fn defer_solver_unknown(&mut self) {
-        if self
-            .deferred_incomplete
-            .is_none_or(|reason| reason == DeferredIncomplete::HardArithmetic)
-        {
-            self.deferred_incomplete = Some(DeferredIncomplete::SolverUnknown);
-        }
+        self.defer_over_hard_arithmetic(DeferredIncomplete::SolverUnknown);
         if self.deadline.is_none() {
-            self.deadline = self.solver.unknown_deadline().or_else(|| {
-                self.config
-                    .timeout
-                    .filter(|seconds| *seconds > 0)
-                    .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()))
-            });
+            self.deadline = self.solver.unknown_deadline().or_else(|| self.timeout_deadline());
             self.solver.set_deadline(self.deadline);
         }
     }
@@ -117,6 +133,35 @@ impl SymbolicExecutor {
     ) -> Result<bool, SymbolicError> {
         let replayable_storage = state.world.replay_storage_symbols();
         self.solver.is_sat_with_replayable_storage(&mut self.cx, constraints, &replayable_storage)
+    }
+
+    /// Returns the branch feasibility of `state`'s constraints.
+    pub(super) fn branch_feasibility_with_state(
+        &mut self,
+        state: &PathState,
+    ) -> Result<BranchFeasibility, SymbolicError> {
+        let replayable_storage = state.world.replay_storage_symbols();
+        self.solver.branch_feasibility_with_replayable_storage(
+            &mut self.cx,
+            &state.constraints,
+            &replayable_storage,
+        )
+    }
+
+    /// Starts one configured timeout unless a deadline is already set.
+    pub(super) fn start_timeout_if_unset(&mut self) {
+        if self.deadline.is_none() {
+            self.deadline = self.timeout_deadline();
+            self.solver.set_deadline(self.deadline);
+        }
+    }
+
+    /// Whether a deterministic run that timed out with nested hard arithmetic as its only
+    /// remaining limitation retries with the deferred branches drained.
+    const fn retries_nested_deferred(&self, timed_out: bool) -> bool {
+        self.stateless_retry_safe
+            && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
+            && timed_out
     }
 
     /// Checks branch feasibility, recording solver-unknown as an incomplete proof path.
@@ -162,19 +207,19 @@ impl SymbolicExecutor {
 
     /// Returns any deferred incomplete reason.
     pub(super) fn deferred_incomplete(&self) -> Option<(SymbolicStopReason, String)> {
-        match self.deferred_incomplete? {
-            DeferredIncomplete::Unsupported(reason) => Some((
+        Some(match self.deferred_incomplete? {
+            DeferredIncomplete::Unsupported(reason) => (
                 SymbolicStopReason::Stuck,
                 format!("unsupported symbolic execution feature: {reason}"),
-            )),
+            ),
             DeferredIncomplete::SolverUnknown => {
-                Some((SymbolicStopReason::Timeout, "solver returned unknown".to_string()))
+                (SymbolicStopReason::Timeout, "solver returned unknown".to_string())
             }
-            DeferredIncomplete::HardArithmetic => Some((
+            DeferredIncomplete::HardArithmetic => (
                 SymbolicStopReason::Timeout,
                 "nested hard arithmetic branch requires deferred SMT solving".to_string(),
-            )),
-        }
+            ),
+        })
     }
 
     /// Executes one function symbolically against an already-deployed test contract.
@@ -188,9 +233,10 @@ impl SymbolicExecutor {
     /// Unsupported opcodes, unsupported ABI types, missing solver support, and resource
     /// limit exhaustion are reported as [`SymbolicRunResult::Incomplete`].
     ///
-    /// Ordinary Solidity `require` reverts prune the current path. Assertion failures,
-    /// forge-std assertion reverts, and DSTest failure signals are reported as
-    /// counterexample candidates when the failing path is satisfiable.
+    /// Ordinary Solidity `require` reverts prune the current path, except in fuzz tests, which
+    /// fail on a revert as in a fuzz campaign. Assertion failures, forge-std assertion reverts,
+    /// and DSTest failure signals are reported as counterexample candidates when the failing
+    /// path is satisfiable.
     pub fn run(&mut self, input: SymbolicRunInput<'_>) -> SymbolicRunResult {
         self.execute_run(input, None)
     }
@@ -265,11 +311,7 @@ impl SymbolicExecutor {
         input: SymbolicRunInput<'_>,
         mut branch_candidates: Option<&mut Vec<SymbolicConcreteInput>>,
     ) -> SymbolicRunResult {
-        self.reset_run_state(branch_candidates.is_some());
-        self.solver.clear_context_caches();
-        self.cx = SymCx::new();
-        self.record_setup_create2_preimages(&input.executor);
-        if let Err(err) = self.solver.check_available() {
+        if let Err(err) = self.begin_run(&input.executor, branch_candidates.is_some()) {
             return SymbolicRunResult::Incomplete {
                 kind: err.stop_reason(),
                 reason: err.to_string(),
@@ -278,82 +320,42 @@ impl SymbolicExecutor {
         }
 
         let mut completed_paths = 0;
-        let first =
+        let mut result =
             match self.run_inner(&input, branch_candidates.as_deref_mut(), &mut completed_paths) {
                 Ok(result) => result,
                 Err(err) if err.is_path_limit() && branch_candidates.is_none() => {
                     return self.retry_with_merged_loop_exits(&input, err, completed_paths);
                 }
-                Err(err) => {
-                    return SymbolicRunResult::Incomplete {
-                        kind: err.stop_reason(),
-                        reason: err.to_string(),
-                        stats: self.stats_with_paths(completed_paths),
-                    };
-                }
+                Err(err) => return self.incomplete_with_paths(&err, completed_paths),
             };
 
-        // Preserve the cheap-path priority of the first pass. Only a deterministic stateless
-        // proof retries after nested hard arithmetic was its remaining limitation.
-        let retry_nested_deferred = branch_candidates.is_none()
-            && self.stateless_retry_safe
-            && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
-            && matches!(
-                &first,
+        if branch_candidates.is_some() {
+            return result;
+        }
+
+        // Preserve the cheap-path priority of the first pass, then drain what it deferred. Only a
+        // deterministic stateless proof retries after nested hard arithmetic was its remaining
+        // limitation.
+        for mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
+            if !self.retries_nested_deferred(matches!(
+                &result,
                 SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
-            );
-        if !retry_nested_deferred {
-            return first;
-        }
-
-        if let Err(err) = self.check_timeout() {
-            return SymbolicRunResult::Incomplete {
-                kind: err.stop_reason(),
-                reason: err.to_string(),
-                stats: self.stats_with_paths(completed_paths),
-            };
-        }
-
-        self.deferred_incomplete = None;
-        self.nested_deferred_mode = DeferredPathMode::Yield;
-        let prioritized = match self.run_inner(&input, None, &mut completed_paths) {
-            Ok(result) => result,
-            Err(err) => {
-                return SymbolicRunResult::Incomplete {
-                    kind: err.stop_reason(),
-                    reason: err.to_string(),
-                    stats: self.stats_with_paths(completed_paths),
-                };
+            )) {
+                return result;
             }
-        };
-        let drain_nested_deferred = self.stateless_retry_safe
-            && matches!(self.deferred_incomplete, Some(DeferredIncomplete::HardArithmetic))
-            && matches!(
-                &prioritized,
-                SymbolicRunResult::Incomplete { kind: SymbolicStopReason::Timeout, .. }
-            );
-        if !drain_nested_deferred {
-            return prioritized;
-        }
 
-        if let Err(err) = self.check_timeout() {
-            return SymbolicRunResult::Incomplete {
-                kind: err.stop_reason(),
-                reason: err.to_string(),
-                stats: self.stats_with_paths(completed_paths),
+            if let Err(err) = self.check_timeout() {
+                return self.incomplete_with_paths(&err, completed_paths);
+            }
+
+            self.deferred_incomplete = None;
+            self.nested_deferred_mode = mode;
+            result = match self.run_inner(&input, None, &mut completed_paths) {
+                Ok(result) => result,
+                Err(err) => return self.incomplete_with_paths(&err, completed_paths),
             };
         }
-
-        self.deferred_incomplete = None;
-        self.nested_deferred_mode = DeferredPathMode::Drain;
-        match self.run_inner(&input, None, &mut completed_paths) {
-            Ok(result) => result,
-            Err(err) => SymbolicRunResult::Incomplete {
-                kind: err.stop_reason(),
-                reason: err.to_string(),
-                stats: self.stats_with_paths(completed_paths),
-            },
-        }
+        result
     }
 
     /// Returns corpus seed indexes that can be modeled by at least one symbolic calldata variant.
@@ -366,17 +368,13 @@ impl SymbolicExecutor {
         let variants = SymbolicCalldata::variants(function, config, &mut cx)?;
         let mut modeled = vec![false; corpus_seeds.len()];
         for calldata in &variants {
-            for (idx, seed) in corpus_seeds.iter().enumerate() {
-                if !modeled[idx] && calldata.seed_model(&mut cx, seed).is_some() {
-                    modeled[idx] = true;
+            for (seed, modeled) in corpus_seeds.iter().zip(&mut modeled) {
+                if !*modeled {
+                    *modeled = calldata.seed_model(&mut cx, seed).is_some();
                 }
             }
         }
-        Ok(modeled
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, modeled)| modeled.then_some(idx))
-            .collect())
+        Ok((0..modeled.len()).filter(|&idx| modeled[idx]).collect())
     }
 
     /// Executes a bounded symbolic invariant call sequence.
@@ -392,11 +390,7 @@ impl SymbolicExecutor {
         &mut self,
         input: SymbolicInvariantRunInput<'_>,
     ) -> SymbolicInvariantRunResult {
-        self.reset_run_state(true);
-        self.solver.clear_context_caches();
-        self.cx = SymCx::new();
-        self.record_setup_create2_preimages(&input.executor);
-        if let Err(err) = self.solver.check_available() {
+        if let Err(err) = self.begin_run(&input.executor, true) {
             return SymbolicInvariantRunResult::Incomplete {
                 kind: err.stop_reason(),
                 reason: err.to_string(),
@@ -404,7 +398,25 @@ impl SymbolicExecutor {
             };
         }
 
-        match self.run_invariant_inner(input) {
+        // Like a stateless proof, drain the deferred branches when nested hard arithmetic was the
+        // only remaining limitation of a deterministic sequence search.
+        let mut result = self.run_invariant_inner(&input);
+        for mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
+            if !self.retries_nested_deferred(matches!(
+                &result,
+                Ok(SymbolicInvariantRunResult::Incomplete {
+                    kind: SymbolicStopReason::Timeout,
+                    ..
+                })
+            )) {
+                break;
+            }
+            self.deferred_incomplete = None;
+            self.nested_deferred_mode = mode;
+            result = self.run_invariant_inner(&input);
+        }
+
+        match result {
             Ok(result) => result,
             Err(err) => SymbolicInvariantRunResult::Incomplete {
                 kind: err.stop_reason(),
@@ -423,11 +435,7 @@ impl SymbolicExecutor {
         &mut self,
         input: SymbolicInvariantCandidateInput<'_>,
     ) -> SymbolicInvariantCandidateSearchResult {
-        self.reset_run_state(true);
-        self.solver.clear_context_caches();
-        self.cx = SymCx::new();
-        self.record_setup_create2_preimages(&input.executor);
-        if let Err(error) = self.solver.check_available() {
+        if let Err(error) = self.begin_run(&input.executor, true) {
             return SymbolicInvariantCandidateSearchResult {
                 candidates: Vec::new(),
                 limitation: Some(error.into()),
@@ -461,8 +469,7 @@ impl SymbolicExecutor {
         let account = input
             .executor
             .backend
-            .basic(input.target)
-            .map_err(|err| SymbolicError::Backend(err.to_string()))?
+            .basic(input.target)?
             .ok_or(SymbolicError::MissingAccount(input.target))?;
         let bytecode = account.code.ok_or(SymbolicError::MissingCode(input.target))?;
         let code = SymCode::from_bytecode(&mut self.cx, &bytecode);
@@ -516,6 +523,10 @@ impl SymbolicExecutor {
                 return Err(SymbolicError::PathLimit(path_limit));
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
+                // A fuzz test fails on a revert, which this path does not attribute to a reverter.
+                if input.fuzz_fail_on_revert.is_some() {
+                    self.defer_incomplete("symbolic fuzz test revert in a storage hook");
+                }
                 self.collect_branch_candidate(
                     branch_candidates.as_deref_mut(),
                     input.function,
@@ -569,10 +580,16 @@ impl SymbolicExecutor {
                     break;
                 }
                 let outcome = match outcome {
-                    // Like Forge, a test that ends with the global fail slot set has failed.
+                    // Like Forge, a test that ends with the global fail slot set has failed, and
+                    // so has one whose `failed()` reports a failure under `legacy_assertions`.
                     StepOutcome::Halt
-                        if self.global_fail_slot_set(&input.executor, &mut state)? =>
+                        if self.global_fail_slot_set(&input.executor, &mut state)?
+                            || self.legacy_failed(&input.executor, &mut state)? =>
                     {
+                        StepOutcome::Failure
+                    }
+                    // A fuzz test fails when it reverts.
+                    StepOutcome::Revert if input.fuzz_fail_on_revert.is_some() => {
                         StepOutcome::Failure
                     }
                     outcome => outcome,
@@ -599,6 +616,19 @@ impl SymbolicExecutor {
                         }
                         break;
                     }
+                    // Like a fuzz campaign, a fuzz test passes however it ends once
+                    // `fail_on_revert` ignores its reverter.
+                    StepOutcome::Halt
+                    | StepOutcome::ExceptionalHalt
+                    | StepOutcome::Failure
+                    | StepOutcome::Revert
+                        if fuzz_reverter_ignored(input, &state) =>
+                    {
+                        *completed_paths += 1;
+                        normal_paths += 1;
+                        pending_skips.clear();
+                        break;
+                    }
                     StepOutcome::Revert => {
                         self.collect_branch_candidate(
                             branch_candidates.as_deref_mut(),
@@ -621,11 +651,10 @@ impl SymbolicExecutor {
                             && state.can_materialize_seed()
                             && success_input.as_ref().is_none_or(|(depth, _)| state.depth > *depth)
                         {
-                            let input = match candidate {
-                                Some(input) => Some(input),
-                                None => {
-                                    self.root_input_unless_invalid_keccak(input.function, &state)?
-                                }
+                            let input = if candidate.is_some() {
+                                candidate
+                            } else {
+                                self.root_input_unless_invalid_keccak(input.function, &state)?
                             };
                             if let Some(input) = input {
                                 success_input = Some((state.depth, input));
@@ -681,14 +710,11 @@ impl SymbolicExecutor {
                                     || executor
                                         .arbitrary_storage_targets
                                         .iter()
-                                        .map(|(target, _)| target)
-                                        .chain(
-                                            executor
-                                                .arbitrary_storage_copies
-                                                .iter()
-                                                .map(|(target, _)| target),
-                                        )
-                                        .any(|target| *target == assignment.address)
+                                        .any(|(target, _)| *target == assignment.address)
+                                    || executor
+                                        .arbitrary_storage_copies
+                                        .iter()
+                                        .any(|(target, _)| *target == assignment.address)
                             })
                             .collect();
                         let needs_unwritten_storage =
@@ -793,13 +819,11 @@ impl SymbolicExecutor {
         function: &Function,
         state: &PathState,
     ) -> Result<Option<SymbolicConcreteInput>, SymbolicError> {
-        let Some(candidates) = candidates else {
+        let Some(candidates) =
+            candidates.filter(|_| state.satisfies_branch_target() && state.can_materialize_seed())
+        else {
             return Ok(None);
         };
-        if !state.satisfies_branch_target() || !state.can_materialize_seed() {
-            return Ok(None);
-        }
-
         let input = self.root_input_unless_invalid_keccak(function, state)?;
         candidates.extend(input.clone());
         Ok(input)
@@ -829,16 +853,14 @@ impl SymbolicExecutor {
         counterexample: bool,
     ) -> Result<SymbolicModel, SymbolicError> {
         let replayable_storage = state.world.replay_storage_symbols();
-        let model = if state.witness_preferences.is_empty() {
-            None
-        } else {
+        let model = (!state.witness_preferences.is_empty()).then(|| {
             let mut constraints = state.constraints.clone();
             constraints.extend(state.witness_preferences.iter().cloned());
             self.solver
                 .model_with_replayable_storage(&mut self.cx, &constraints, &replayable_storage)
                 .ok()
-        };
-        let (model, preferences) = match model {
+        });
+        let (model, preferences) = match model.flatten() {
             Some(model) => (model, state.witness_preferences.as_slice()),
             None => (
                 self.solver.model_with_replayable_storage(
@@ -870,20 +892,15 @@ impl SymbolicExecutor {
                 SymBoolExpr::eq(&mut self.cx, value, zero.clone())
             })
             .collect::<Vec<_>>();
-        let mut constraints = state.constraints.clone();
-        constraints.extend_from_slice(preferences);
-        constraints.extend_from_slice(&pins);
-        if let Ok(model) = self.solver.model_with_replayable_storage(
-            &mut self.cx,
-            &constraints,
-            &replayable_storage,
-        ) {
-            return Ok(model);
-        }
         // Zero storage matters more than a witness preference, since replay reads zero there.
+        let mut retries = vec![preferences];
         if !preferences.is_empty() {
+            retries.push(&[]);
+        }
+        for preferences in retries {
             let mut constraints = state.constraints.clone();
-            constraints.extend(pins);
+            constraints.extend_from_slice(preferences);
+            constraints.extend_from_slice(&pins);
             if let Ok(model) = self.solver.model_with_replayable_storage(
                 &mut self.cx,
                 &constraints,
@@ -943,7 +960,7 @@ impl SymbolicExecutor {
 
     pub(super) fn run_invariant_inner(
         &mut self,
-        input: SymbolicInvariantRunInput<'_>,
+        input: &SymbolicInvariantRunInput<'_>,
     ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
         if input.targets.is_empty() {
             return Err(SymbolicError::Unsupported("symbolic invariant has no targets"));
@@ -955,9 +972,8 @@ impl SymbolicExecutor {
         if senders.is_empty() {
             return Err(SymbolicError::Unsupported("symbolic invariant senders are excluded"));
         }
-        let after_invariant_for = |steps_len: usize| {
-            (steps_len == input.depth).then_some(input.after_invariant).flatten()
-        };
+        let after_invariant_for =
+            |steps_len: usize| input.after_invariant.filter(|_| steps_len == input.depth);
         let mut completed_paths = 0usize;
         let mut initial_state = PathState::empty(
             &mut self.cx,
@@ -980,14 +996,12 @@ impl SymbolicExecutor {
             &mut completed_paths,
         )? {
             if outcome.failed {
-                let (sequence, storage) =
-                    self.materialize_sequence(&initial.steps, &outcome.state, true)?;
-                return Ok(SymbolicInvariantRunResult::Counterexample {
-                    kind: SymbolicInvariantCounterexampleKind::Predicate,
-                    sequence,
-                    storage,
-                    stats: self.stats_with_paths(completed_paths),
-                });
+                return self.invariant_counterexample(
+                    SymbolicInvariantCounterexampleKind::Predicate,
+                    &initial.steps,
+                    &outcome.state,
+                    completed_paths,
+                );
             }
         }
 
@@ -1037,32 +1051,20 @@ impl SymbolicExecutor {
 
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
-                                        let (sequence, storage) = self.materialize_sequence(
+                                        return self.invariant_counterexample(
+                                            SymbolicInvariantCounterexampleKind::Handler,
                                             &steps,
                                             &outcome.state,
-                                            true,
-                                        )?;
-                                        return Ok(SymbolicInvariantRunResult::Counterexample {
-                                            kind: SymbolicInvariantCounterexampleKind::Handler,
-                                            sequence,
-                                            storage,
-                                            stats: self.stats_with_paths(completed_paths),
-                                        });
+                                            completed_paths,
+                                        );
                                     }
                                     CallStatus::Revert | CallStatus::ExceptionalHalt => {
                                         if input.fail_on_revert {
-                                            let (sequence, storage) = self.materialize_sequence(
+                                            return self.invariant_counterexample(
+                                                SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
                                                 &outcome.state,
-                                                true,
-                                            )?;
-                                            return Ok(
-                                                SymbolicInvariantRunResult::Counterexample {
-                                                    kind: SymbolicInvariantCounterexampleKind::Predicate,
-                                                    sequence,
-                                                    storage,
-                                                    stats: self.stats_with_paths(completed_paths),
-                                                },
+                                                completed_paths,
                                             );
                                         }
                                         // A reverted top-level call cannot change persistent
@@ -1092,17 +1094,12 @@ impl SymbolicExecutor {
                                         &mut completed_paths,
                                     )? {
                                         if invariant_outcome.failed {
-                                            let (sequence, storage) = self.materialize_sequence(
+                                            return self.invariant_counterexample(
+                                                SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
                                                 &invariant_outcome.state,
-                                                true,
-                                            )?;
-                                            return Ok(SymbolicInvariantRunResult::Counterexample {
-                                                kind: SymbolicInvariantCounterexampleKind::Predicate,
-                                                sequence,
-                                                storage,
-                                                stats: self.stats_with_paths(completed_paths),
-                                            });
+                                                completed_paths,
+                                            );
                                         }
                                         let mut state = post_state.clone();
                                         state.take_noncommitting_check_state(
@@ -1151,6 +1148,19 @@ impl SymbolicExecutor {
         stats.paths = paths;
         stats
     }
+
+    /// Returns the incomplete result for a run that `err` stopped after `paths` completed paths.
+    pub(super) fn incomplete_with_paths(
+        &self,
+        err: &SymbolicError,
+        paths: usize,
+    ) -> SymbolicRunResult {
+        SymbolicRunResult::Incomplete {
+            kind: err.stop_reason(),
+            reason: err.to_string(),
+            stats: self.stats_with_paths(paths),
+        }
+    }
 }
 
 fn order_roots_by_corpus_seed_count(roots: &mut [PathState], order: SymbolicExplorationOrder) {
@@ -1178,4 +1188,17 @@ const fn symbolic_invariant_should_check(
 ) -> bool {
     sequence_len == depth
         || (check_interval != 0 && sequence_len.is_multiple_of(check_interval as usize))
+}
+
+/// Returns whether Forge's `fail_on_revert` rule ignores the first reverting callee of the fuzz
+/// test of `input` on `state`, which makes the test pass.
+fn fuzz_reverter_ignored(input: &SymbolicRunInput<'_>, state: &PathState) -> bool {
+    input.fuzz_fail_on_revert.is_some_and(|fail_on_revert| {
+        should_ignore_revert(
+            fail_on_revert,
+            input.target,
+            Some(state.reverter.unwrap_or(input.target)),
+            input.executor.extra_cheatcode_addresses,
+        )
+    })
 }

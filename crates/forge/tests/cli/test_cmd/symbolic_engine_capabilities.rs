@@ -1,14 +1,22 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness};
-use foundry_test_utils::{forgetest_init, str};
+use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, symbolic_contract};
+use foundry_test_utils::{forgetest_init, snapbox::cmd::OutputAssert, str};
 
-// ---------------------------------------------------------------------------
-// Classic DAO-style reentrancy.
-// ---------------------------------------------------------------------------
-// Vault that updates state AFTER the external call. An Attacker contract
-// reenters `withdraw` from its `receive` function and drains more than its
-// deposit. The symbolic engine must follow the cross-contract call stack.
+/// Asserts that the output contains each suite block, in any order of the suites.
+fn assert_suites(mut output: OutputAssert, suites: &[&str]) -> OutputAssert {
+    for suite in suites {
+        output = output.stdout_eq(format!("...\n{suite}...\n"));
+    }
+    output
+}
+
+// Small proofs and bug finds across opcodes, cross-contract calls, cheatcodes, call isolation, and
+// the merging of pure branch diamonds.
 #[forgetest_init]
-fn reentrancy_dao_classic(prj: _, cmd: _) {
+fn symbolic_engine_capabilities(prj: _, cmd: _) {
+    // Classic DAO-style reentrancy.
+    // Vault that updates state AFTER the external call. An Attacker contract
+    // reenters `withdraw` from its `receive` function and drains more than its
+    // deposit. The symbolic engine must follow the cross-contract call stack.
     prj.add_test(
         "ReentrancyDao.t.sol",
         r#"
@@ -65,31 +73,10 @@ contract ReentrancyDao is Test {
 }
 "#,
     );
-
-    // No symbolic args — fully deterministic.
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkVaultCannotBeDrained"]))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/ReentrancyDao.t.sol:ReentrancyDao
-[FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkVaultCannotBeDrained() ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --rerun` to retry only the 1 failed test
-
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// tx.origin auth bypass.
-// ---------------------------------------------------------------------------
-// A contract gates a sensitive action on `tx.origin == owner` instead of
-// `msg.sender == owner`. Any intermediary contract called by the owner can
-// trigger the action — symbolic execution must find that path.
-#[forgetest_init]
-fn tx_origin_auth_bypass(prj: _, cmd: _) {
+    // tx.origin auth bypass.
+    // A contract gates a sensitive action on `tx.origin == owner` instead of
+    // `msg.sender == owner`. Any intermediary contract called by the owner can
+    // trigger the action — symbolic execution must find that path.
     prj.add_test(
         "TxOriginBypass.t.sol",
         r#"
@@ -136,36 +123,11 @@ contract TxOriginBypass is Test {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkOnlyOwnerCanTrigger",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/TxOriginBypass.t.sol:TxOriginBypass
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOnlyOwnerCanTrigger(address,address) ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --rerun` to retry only the 1 failed test
-
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// ecrecover basic modeling — does the engine support symbolic ecrecover?
-// ---------------------------------------------------------------------------
-// Asks the solver to produce a signature that recovers to a specific address.
-// If the engine models ecrecover symbolically, it should find a witness; if it
-// abstracts it, this test will instead Stuck. Either way, the assertion is
-// designed so a correct symbolic ecrecover produces a [FAIL] counterexample.
-#[forgetest_init]
-fn ecrecover_basic_modeling(prj: _, cmd: _) {
+    // ecrecover basic modeling — does the engine support symbolic ecrecover?
+    // Asks the solver to produce a signature that recovers to a specific address.
+    // If the engine models ecrecover symbolically, it should find a witness; if it
+    // abstracts it, this test will instead Stuck. Either way, the assertion is
+    // designed so a correct symbolic ecrecover produces a [FAIL] counterexample.
     prj.add_test(
         "EcrecoverBasic.t.sol",
         r#"
@@ -180,147 +142,12 @@ contract EcrecoverBasic {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkEcrecoverNeverHitsZero",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/EcrecoverBasic.t.sol:EcrecoverBasic
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkEcrecoverNeverHitsZero(bytes32,uint8,bytes32,bytes32) ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --rerun` to retry only the 1 failed test
-
-"#]]);
-}
-
-// A model that only holds symbolically, here an opaque `ecrecover` result, can replay into a
-// `require` that the concrete inputs fail before the assertion. Symbolic execution prunes that
-// revert, so the replay does not confirm a counterexample, whether the test frame then fails by an
-// assertion, an invalid opcode, a forbidden emit, or the fail slot. A `vm.expectRevert` or
-// `vm.expectEmit` failure inside a call still confirms one when the test then reverts on the caught
-// failure.
-#[forgetest_init]
-fn ecrecover_replay_revert_is_not_counterexample(prj: _, cmd: _) {
-    prj.add_test(
-        "EcrecoverReplayRevert.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract Verifier {
-    function verify(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who) external pure {
-        require(who != address(0) && ecrecover(h, v, r, s) == who, "bad signature");
-    }
-}
-
-contract Store {
-    event Set(uint256 value);
-
-    function noop() external {}
-}
-
-contract Picky {
-    function f(uint256 x) external pure {
-        if (x == 5) revert("other");
-        revert("expected");
-    }
-}
-
-contract EcrecoverReplayRevert is Test {
-    event E(uint256 value);
-
-    Verifier verifier;
-    Picky picky;
-    Store store;
-
-    function setUp() public {
-        verifier = new Verifier();
-        picky = new Picky();
-        store = new Store();
-    }
-
-    function checkAssertAfterSignature(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who)
-        public
-        view
-    {
-        verifier.verify(h, v, r, s, who);
-        assert(false);
-    }
-
-    function checkInvalidAfterSignature(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who)
-        public
-        view
-    {
-        verifier.verify(h, v, r, s, who);
-        assembly {
-            invalid()
-        }
-    }
-
-    /// forge-config: default.assertions_revert = false
-    function checkSoftAssertAfterSignature(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who)
-        public
-    {
-        verifier.verify(h, v, r, s, who);
-        vm.assertTrue(false);
-    }
-
-    function checkForbiddenEmitAfterSignature(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who)
-        public
-    {
-        verifier.verify(h, v, r, s, who);
-        vm.expectEmit(uint64(0));
-        emit E(1);
-        emit E(1);
-    }
-
-    function checkCaughtExpectRevertMismatch(uint256 x) public {
-        vm.expectRevert(bytes("expected"));
-        (bool ok,) = address(picky).call(abi.encodeCall(Picky.f, (x)));
-        require(ok);
-    }
-
-    function checkCaughtExpectEmitMismatch(uint256 v) public {
-        vm.expectEmit();
-        emit Store.Set(v);
-        (bool ok,) = address(store).call(abi.encodeCall(Store.noop, ()));
-        require(ok);
-    }
-}
-"#,
-    );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "EcrecoverReplayRevert"]))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkAssertAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
-[FAIL: EvmError: Revert; counterexample: 		[SENDER] [SENDER] calldata=0xac0d95b00000000000000000000000000000000000000000000000000000000000000000 args=[0]] checkCaughtExpectEmitMismatch(uint256) ([METRICS])
-[FAIL: EvmError: Revert; counterexample: 		[SENDER] [SENDER] calldata=0x9454522d0000000000000000000000000000000000000000000000000000000000000005 args=[5]] checkCaughtExpectRevertMismatch(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkForbiddenEmitAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkInvalidAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkSoftAssertAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// Solady-style `min`/`max` identities — linear small-library proof.
-// ---------------------------------------------------------------------------
-// Asserts that a ternary-based `min`/`max` over uint256 satisfies the
-// expected ordering identities for all symbolic inputs. Linear/bitwise-only
-// so Z3 proves it instantly. We deliberately avoid `mulDiv`-style nonlinear
-// equivalence, which causes Z3 to return `unknown` even on uint8 inputs —
-// that's a separate engine/solver capability to track.
-#[forgetest_init]
-fn solady_min_max_identities_pass(prj: _, cmd: _) {
+    // Solady-style `min`/`max` identities — linear small-library proof.
+    // Asserts that a ternary-based `min`/`max` over uint256 satisfies the
+    // expected ordering identities for all symbolic inputs. Linear/bitwise-only
+    // so Z3 proves it instantly. We deliberately avoid `mulDiv`-style nonlinear
+    // equivalence, which causes Z3 to return `unknown` even on uint8 inputs —
+    // that's a separate engine/solver capability to track.
     prj.add_test(
         "SoladyMinMax.t.sol",
         r#"
@@ -348,25 +175,10 @@ contract SoladyMinMax {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkMinMaxIdentities"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SoladyMinMax.t.sol:SoladyMinMax
-[PASS] checkMinMaxIdentities(uint256,uint256) ([METRICS])
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// EVM word-ring distributivity — nonlinear proof without overflow assumptions.
-// ---------------------------------------------------------------------------
-// Addition and multiplication form a ring modulo 2^256. This identity must hold even when any
-// intermediate operation wraps; proving it exercises exact nonlinear algebra rather than an
-// unbounded-integer approximation.
-#[forgetest_init]
-fn word_ring_distributivity_passes(prj: _, cmd: _) {
+    // EVM word-ring distributivity — nonlinear proof without overflow assumptions.
+    // Addition and multiplication form a ring modulo 2^256. This identity must hold even when any
+    // intermediate operation wraps; proving it exercises exact nonlinear algebra rather than an
+    // unbounded-integer approximation.
     prj.add_test(
         "WordRingDistributivity.t.sol",
         r#"
@@ -381,25 +193,10 @@ contract WordRingDistributivity is Test {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkDistributivity"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/WordRingDistributivity.t.sol:WordRingDistributivity
-[PASS] checkDistributivity(uint256,uint256,uint256) ([METRICS])
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// Cancun transient storage (TLOAD / TSTORE).
-// ---------------------------------------------------------------------------
-// Verifies symbolic semantics: `TSTORE` is visible within a transaction but
-// invisible across calls' state (in this minimal harness we just round-trip
-// within one external call).
-#[forgetest_init]
-fn cancun_transient_storage(prj: _, cmd: _) {
+    // Cancun transient storage (TLOAD / TSTORE).
+    // Verifies symbolic semantics: `TSTORE` is visible within a transaction but
+    // invisible across calls' state (in this minimal harness we just round-trip
+    // within one external call).
     prj.add_test(
         "CancunTransient.t.sol",
         r#"
@@ -417,23 +214,10 @@ contract CancunTransient {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkTloadAfterTstore"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/CancunTransient.t.sol:CancunTransient
-[PASS] checkTloadAfterTstore(uint256) ([METRICS])
-...
-"#]]);
-}
-
-// With call isolation, each CALL or CREATE made by the test runs as its own
-// transaction: it starts with empty transient storage, its transient writes end
-// with it, and a CALL increments the test's nonce even when it fails. A
-// STATICCALL is not isolated. Without isolation, every check passes.
-#[forgetest_init]
-fn symbolic_isolated_calls_are_transactions(prj: _, cmd: _) {
+    // With call isolation, each CALL or CREATE made by the test runs as its own
+    // transaction: it starts with empty transient storage, its transient writes end
+    // with it, and a CALL increments the test's nonce even when it fails. A
+    // STATICCALL is not isolated. Without isolation, every check passes.
     prj.add_test(
         "SymbolicIsolation.t.sol",
         r#"
@@ -551,59 +335,9 @@ contract SymbolicIsolation is IsolationChecks {}
 contract SymbolicNoIsolation is IsolationChecks {}
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "^SymbolicIsolation$",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 8 tests for test/SymbolicIsolation.t.sol:SymbolicIsolation
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCallKeepsNonce() ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCalleeSeesTestTransient() ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCalleeTransientPersists() ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkConstructorSeesTestTransient() ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRevertingCallKeepsNonce() ([METRICS])
-[PASS] checkStaticCallSeesTestTransient() ([METRICS])
-[PASS] checkTestTransientSurvivesCall() ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnderfundedCallKeepsNonce() ([METRICS])
-Suite result: FAILED. 2 passed; 6 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-
-    assert_symbolic(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicNoIsolation",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 8 tests for test/SymbolicIsolation.t.sol:SymbolicNoIsolation
-[PASS] checkCallKeepsNonce() ([METRICS])
-[PASS] checkCalleeSeesTestTransient() ([METRICS])
-[PASS] checkCalleeTransientPersists() ([METRICS])
-[PASS] checkConstructorSeesTestTransient() ([METRICS])
-[PASS] checkRevertingCallKeepsNonce() ([METRICS])
-[PASS] checkStaticCallSeesTestTransient() ([METRICS])
-[PASS] checkTestTransientSurvivesCall() ([METRICS])
-[PASS] checkUnderfundedCallKeepsNonce() ([METRICS])
-Suite result: ok. 8 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// Shanghai PUSH0 opcode.
-// ---------------------------------------------------------------------------
-// Trivial sanity check that a contract using `PUSH0` is executable under the
-// symbolic engine.
-#[forgetest_init]
-fn push0_shanghai(prj: _, cmd: _) {
+    // Shanghai PUSH0 opcode.
+    // Trivial sanity check that a contract using `PUSH0` is executable under the
+    // symbolic engine.
     prj.add_test(
         "Push0Shanghai.t.sol",
         r#"
@@ -619,26 +353,11 @@ contract Push0Shanghai {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkZeroIsZero"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/Push0Shanghai.t.sol:Push0Shanghai
-[PASS] checkZeroIsZero() ([METRICS])
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// Byteswap involution — small-library bitwise proof.
-// ---------------------------------------------------------------------------
-// `swap(swap(x)) == x` for uint16, exercising shift + or composition under
-// symbolic uint16. Linear/bitwise, so Z3 proves instantly. Replacement for
-// the originally-proposed Solady log2 bit-hack, which is nonlinear and times
-// out the solver in the same way mulDiv equivalence does.
-#[forgetest_init]
-fn byteswap_uint16_involution_passes(prj: _, cmd: _) {
+    // Byteswap involution — small-library bitwise proof.
+    // `swap(swap(x)) == x` for uint16, exercising shift + or composition under
+    // symbolic uint16. Linear/bitwise, so Z3 proves instantly. Replacement for
+    // the originally-proposed Solady log2 bit-hack, which is nonlinear and times
+    // out the solver in the same way mulDiv equivalence does.
     prj.add_test(
         "ByteswapInvolution.t.sol",
         r#"
@@ -653,24 +372,9 @@ contract ByteswapInvolution {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkInvolution"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/ByteswapInvolution.t.sol:ByteswapInvolution
-[PASS] checkInvolution(uint16) ([METRICS])
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// Cancun MCOPY — symbolic memory copy.
-// ---------------------------------------------------------------------------
-// Verifies that MCOPY (Cancun-era memory-to-memory copy opcode) round-trips
-// a symbolic word through scratch memory correctly.
-#[forgetest_init]
-fn mcopy_cancun_roundtrip(prj: _, cmd: _) {
+    // Cancun MCOPY — symbolic memory copy.
+    // Verifies that MCOPY (Cancun-era memory-to-memory copy opcode) round-trips
+    // a symbolic word through scratch memory correctly.
     prj.add_test(
         "McopyCancun.t.sol",
         r#"
@@ -689,25 +393,10 @@ contract McopyCancun {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkMcopyRoundtrip"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/McopyCancun.t.sol:McopyCancun
-[PASS] checkMcopyRoundtrip(bytes32) ([METRICS])
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// Cancun BLOBHASH / BLOBBASEFEE — opcode accessibility.
-// ---------------------------------------------------------------------------
-// Sanity check that both Cancun blob opcodes execute under symbolic
-// execution. We don't assert specific values (those depend on context);
-// only that they're not rejected as unsupported.
-#[forgetest_init]
-fn cancun_blob_opcodes_accessible(prj: _, cmd: _) {
+    // Cancun BLOBHASH / BLOBBASEFEE — opcode accessibility.
+    // Sanity check that both Cancun blob opcodes execute under symbolic
+    // execution. We don't assert specific values (those depend on context);
+    // only that they're not rejected as unsupported.
     prj.add_test(
         "CancunBlobOps.t.sol",
         r#"
@@ -738,23 +427,7 @@ contract CancunBlobOps {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkBlob"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/CancunBlobOps.t.sol:CancunBlobOps
-[PASS] checkBlobHashPastListIsZero() ([METRICS])
-[PASS] checkBlobOpcodes() ([METRICS])
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// Istanbul CHAINID / SELFBALANCE — opcode accessibility.
-// ---------------------------------------------------------------------------
-#[forgetest_init]
-fn istanbul_chainid_selfbalance(prj: _, cmd: _) {
+    // Istanbul CHAINID / SELFBALANCE — opcode accessibility.
     prj.add_test(
         "IstanbulOps.t.sol",
         r#"
@@ -773,25 +446,10 @@ contract IstanbulOps {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkChainIdAndSelfBalance"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/IstanbulOps.t.sol:IstanbulOps
-[PASS] checkChainIdAndSelfBalance() ([METRICS])
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// SDIV signed-overflow corner case — `MIN_INT256 / -1` returns `MIN_INT256`.
-// ---------------------------------------------------------------------------
-// Per EVM spec, signed division has no real overflow: dividing the most-
-// negative int256 by -1 wraps back to itself. Symbolic engine must model
-// this exactly.
-#[forgetest_init]
-fn sdiv_min_int_overflow_semantics(prj: _, cmd: _) {
+    // SDIV signed-overflow corner case — `MIN_INT256 / -1` returns `MIN_INT256`.
+    // Per EVM spec, signed division has no real overflow: dividing the most-
+    // negative int256 by -1 wraps back to itself. Symbolic engine must model
+    // this exactly.
     prj.add_test(
         "SdivMinInt.t.sol",
         r#"
@@ -809,26 +467,11 @@ contract SdivMinInt {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkSdivMinByNegOne"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SdivMinInt.t.sol:SdivMinInt
-[PASS] checkSdivMinByNegOne() ([METRICS])
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// EXP small bounded — engine handles modular exponentiation.
-// ---------------------------------------------------------------------------
-// We deliberately keep base and exponent both bounded so the engine can
-// concretely unroll. This is the smallest non-trivial EXP check that won't
-// time out the solver (full nonlinear EXP equivalence is out of scope, the
-// same way mulDiv equivalence is).
-#[forgetest_init]
-fn exp_small_bounded(prj: _, cmd: _) {
+    // EXP small bounded — engine handles modular exponentiation.
+    // We deliberately keep base and exponent both bounded so the engine can
+    // concretely unroll. This is the smallest non-trivial EXP check that won't
+    // time out the solver (full nonlinear EXP equivalence is out of scope, the
+    // same way mulDiv equivalence is).
     prj.add_test(
         "ExpSmallBounded.t.sol",
         r#"
@@ -847,22 +490,7 @@ contract ExpSmallBounded is Test {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkExpSmall"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/ExpSmallBounded.t.sol:ExpSmallBounded
-[PASS] checkExpSmall(uint8) ([METRICS])
-...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// Pranked CALL value transfers debit the effective caller.
-// ---------------------------------------------------------------------------
-#[forgetest_init]
-fn pranked_value_transfer_roundtrip(prj: _, cmd: _) {
+    // Pranked CALL value transfers debit the effective caller.
     prj.add_test(
         "PrankedValueTransfer.t.sol",
         r#"
@@ -905,24 +533,6 @@ contract PrankedValueTransfer is Test {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkDepositWithdrawRoundtrip",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/PrankedValueTransfer.t.sol:PrankedValueTransfer
-[PASS] checkDepositWithdrawRoundtrip(uint96) ([METRICS])
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn pranked_self_value_transfer(prj: _, cmd: _) {
     prj.add_test(
         "PrankedSelfValueTransfer.t.sol",
         r#"
@@ -943,27 +553,10 @@ contract PrankedSelfValueTransfer is Test {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSelfTransferPreservesBalance",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/PrankedSelfValueTransfer.t.sol:PrankedSelfValueTransfer
-[PASS] checkSelfTransferPreservesBalance(uint96) ([METRICS])
-...
-"#]]);
-}
-
-// Short-circuit operators and ternaries compile into forward branches whose arms only compute
-// stack words. A role check that runs a few of them per lookup multiplies the paths of every call
-// that checks several roles, so the executor merges such branches instead of forking on them.
-#[forgetest_init]
-fn merges_pure_branch_diamonds_in_role_checks(prj: _, cmd: _) {
+    // Short-circuit operators and ternaries compile into forward branches whose arms only compute
+    // stack words. A role check that runs a few of them per lookup multiplies the paths of every
+    // call that checks several roles, so the executor merges such branches instead of forking on
+    // them.
     prj.add_test(
         "RoleManager.t.sol",
         r#"
@@ -1092,25 +685,10 @@ contract RoleManagerTest is Test {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "RoleManagerTest"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 3 tests for test/RoleManager.t.sol:RoleManagerTest
-[PASS] checkGuardianCancels(address,address,address,bytes4) ([METRICS])
-[PASS] checkParentGuardianCancels(address,address,address,bytes4) ([METRICS])
-[PASS] checkUnauthorizedCancelReverts(address,address,address,bytes4) ([METRICS])
-...
-"#]]);
-}
-
-// A ternary whose arms are distinct constants keeps forking, so a value that is concrete on every
-// path, such as an allocation size, stays concrete, also when the constants are `0` and `1`, and so
-// does a ternary on the remaining gas, which a model cannot assign. A ternary over words does not
-// fork, also when it runs in a loop.
-#[forgetest_init]
-fn constant_ternary_stays_concrete(prj: _, cmd: _) {
+    // A ternary whose arms are distinct constants keeps forking, so a value that is concrete on
+    // every path, such as an allocation size, stays concrete, also when the constants are `0` and
+    // `1`, and so does a ternary on the remaining gas, which a model cannot assign. A ternary over
+    // words does not fork, also when it runs in a loop.
     prj.add_test(
         "ConstantTernary.t.sol",
         r#"
@@ -1146,26 +724,10 @@ contract ConstantTernary is Test {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "ConstantTernary"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 4 tests for test/ConstantTernary.t.sol:ConstantTernary
-[PASS] checkConstantTernaryLength(bool) ([METRICS])
-[PASS] checkGasTernary(uint256,uint256) ([METRICS])
-[PASS] checkTernaryInLoop(uint256,uint8,uint8) ([METRICS])
-[PASS] checkZeroOneTernaryLength(uint256) ([METRICS])
-...
-"#]]);
-}
-
-// A ternary forks when the path constraints already decide what a fork would see. Arms that
-// earlier checks fixed to constants stay concrete for an opcode that needs a concrete operand,
-// and an arm that a fixed condition rules out does not count against the depth limit, which here
-// leaves room for the arm that runs but not for the longer one.
-#[forgetest_init]
-fn constrained_ternary_forks(prj: _, cmd: _) {
+    // A ternary forks when the path constraints already decide what a fork would see. Arms that
+    // earlier checks fixed to constants stay concrete for an opcode that needs a concrete operand,
+    // and an arm that a fixed condition rules out does not count against the depth limit, which
+    // here leaves room for the arm that runs but not for the longer one.
     prj.add_test(
         "ConstrainedTernary.t.sol",
         r#"
@@ -1188,24 +750,10 @@ contract ConstrainedTernary {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "ConstrainedTernary"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/ConstrainedTernary.t.sol:ConstrainedTernary
-[PASS] checkConstrainedTernaryIndex(bool,uint256,uint256) ([METRICS])
-[PASS] checkUnreachableArmDepth(uint256,uint256) ([METRICS])
-...
-"#]]);
-}
-
-// A merged ternary whose operands become fixed only after the merge, or under its own branch
-// condition, splits on its condition when it reaches an opcode or cheatcode that needs or benefits
-// from a concrete operand, such as `BLOBHASH`, a storage key, a memory allocation length,
-// `svm.createBytes`/`svm.createString`, or `vm.mockCall`/`vm.mockCallRevert`.
-#[forgetest_init]
-fn post_merge_constrained_ternary_splits(prj: _, cmd: _) {
+    // A merged ternary whose operands become fixed only after the merge, or under its own branch
+    // condition, splits on its condition when it reaches an opcode or cheatcode that needs or
+    // benefits from a concrete operand, such as `BLOBHASH`, a storage key, a memory allocation
+    // length, `svm.createBytes`/`svm.createString`, or `vm.mockCall`/`vm.mockCallRevert`.
     prj.add_test(
         "PostMergeTernary.t.sol",
         r#"
@@ -1294,12 +842,198 @@ contract PostMergeTernary is Test {
 }
 "#,
     );
+    // A model that only holds symbolically, here an opaque `ecrecover` result, can replay into a
+    // `require` that the concrete inputs fail before the assertion. Symbolic execution prunes that
+    // revert, so the replay does not confirm a counterexample, whether the test frame then fails by
+    // an assertion, an invalid opcode, a forbidden emit, or the fail slot. A `vm.expectRevert` or
+    // `vm.expectEmit` failure inside a call still confirms one when the test then reverts on the
+    // caught failure.
+    prj.add_test(
+        "EcrecoverReplayRevert.t.sol",
+        r#"
+import "forge-std/Test.sol";
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-contract", "PostMergeTernary"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 9 tests for test/PostMergeTernary.t.sol:PostMergeTernary
+contract Verifier {
+    function verify(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who) external pure {
+        require(who != address(0) && ecrecover(h, v, r, s) == who, "bad signature");
+    }
+}
+
+contract Store {
+    event Set(uint256 value);
+
+    function noop() external {}
+}
+
+contract Picky {
+    function f(uint256 x) external pure {
+        if (x == 5) revert("other");
+        revert("expected");
+    }
+}
+
+contract EcrecoverReplayRevert is Test {
+    event E(uint256 value);
+
+    Verifier verifier;
+    Picky picky;
+    Store store;
+
+    function setUp() public {
+        verifier = new Verifier();
+        picky = new Picky();
+        store = new Store();
+    }
+
+    function checkAssertAfterSignature(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who)
+        public
+        view
+    {
+        verifier.verify(h, v, r, s, who);
+        assert(false);
+    }
+
+    function checkInvalidAfterSignature(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who)
+        public
+        view
+    {
+        verifier.verify(h, v, r, s, who);
+        assembly {
+            invalid()
+        }
+    }
+
+    /// forge-config: default.assertions_revert = false
+    function checkSoftAssertAfterSignature(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who)
+        public
+    {
+        verifier.verify(h, v, r, s, who);
+        vm.assertTrue(false);
+    }
+
+    function checkForbiddenEmitAfterSignature(bytes32 h, uint8 v, bytes32 r, bytes32 s, address who)
+        public
+    {
+        verifier.verify(h, v, r, s, who);
+        vm.expectEmit(uint64(0));
+        emit E(1);
+        emit E(1);
+    }
+
+    function checkCaughtExpectRevertMismatch(uint256 x) public {
+        vm.expectRevert(bytes("expected"));
+        (bool ok,) = address(picky).call(abi.encodeCall(Picky.f, (x)));
+        require(ok);
+    }
+
+    function checkCaughtExpectEmitMismatch(uint256 v) public {
+        vm.expectEmit();
+        emit Store.Set(v);
+        (bool ok,) = address(store).call(abi.encodeCall(Store.noop, ()));
+        require(ok);
+    }
+}
+"#,
+    );
+
+    assert_suites(
+        assert_symbolic_witness(cmd.args([
+            "test",
+            "--symbolic",
+            "--match-test",
+            "^check",
+            "--no-match-contract",
+            "EcrecoverReplayRevert",
+        ]))
+        .failure(),
+        &[
+            r#"Ran 1 test for test/ReentrancyDao.t.sol:ReentrancyDao
+[FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkVaultCannotBeDrained() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/TxOriginBypass.t.sol:TxOriginBypass
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOnlyOwnerCanTrigger(address,address) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/EcrecoverBasic.t.sol:EcrecoverBasic
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkEcrecoverNeverHitsZero(bytes32,uint8,bytes32,bytes32) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SoladyMinMax.t.sol:SoladyMinMax
+[PASS] checkMinMaxIdentities(uint256,uint256) ([METRICS])
+"#,
+            r#"Ran 1 test for test/WordRingDistributivity.t.sol:WordRingDistributivity
+[PASS] checkDistributivity(uint256,uint256,uint256) ([METRICS])
+"#,
+            r#"Ran 1 test for test/CancunTransient.t.sol:CancunTransient
+[PASS] checkTloadAfterTstore(uint256) ([METRICS])
+"#,
+            r#"Ran 8 tests for test/SymbolicIsolation.t.sol:SymbolicIsolation
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCallKeepsNonce() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCalleeSeesTestTransient() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCalleeTransientPersists() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkConstructorSeesTestTransient() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRevertingCallKeepsNonce() ([METRICS])
+[PASS] checkStaticCallSeesTestTransient() ([METRICS])
+[PASS] checkTestTransientSurvivesCall() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnderfundedCallKeepsNonce() ([METRICS])
+Suite result: FAILED. 2 passed; 6 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 8 tests for test/SymbolicIsolation.t.sol:SymbolicNoIsolation
+[PASS] checkCallKeepsNonce() ([METRICS])
+[PASS] checkCalleeSeesTestTransient() ([METRICS])
+[PASS] checkCalleeTransientPersists() ([METRICS])
+[PASS] checkConstructorSeesTestTransient() ([METRICS])
+[PASS] checkRevertingCallKeepsNonce() ([METRICS])
+[PASS] checkStaticCallSeesTestTransient() ([METRICS])
+[PASS] checkTestTransientSurvivesCall() ([METRICS])
+[PASS] checkUnderfundedCallKeepsNonce() ([METRICS])
+Suite result: ok. 8 passed; 0 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/Push0Shanghai.t.sol:Push0Shanghai
+[PASS] checkZeroIsZero() ([METRICS])
+"#,
+            r#"Ran 1 test for test/ByteswapInvolution.t.sol:ByteswapInvolution
+[PASS] checkInvolution(uint16) ([METRICS])
+"#,
+            r#"Ran 1 test for test/McopyCancun.t.sol:McopyCancun
+[PASS] checkMcopyRoundtrip(bytes32) ([METRICS])
+"#,
+            r#"Ran 2 tests for test/CancunBlobOps.t.sol:CancunBlobOps
+[PASS] checkBlobHashPastListIsZero() ([METRICS])
+[PASS] checkBlobOpcodes() ([METRICS])
+"#,
+            r#"Ran 1 test for test/IstanbulOps.t.sol:IstanbulOps
+[PASS] checkChainIdAndSelfBalance() ([METRICS])
+"#,
+            r#"Ran 1 test for test/SdivMinInt.t.sol:SdivMinInt
+[PASS] checkSdivMinByNegOne() ([METRICS])
+"#,
+            r#"Ran 1 test for test/ExpSmallBounded.t.sol:ExpSmallBounded
+[PASS] checkExpSmall(uint8) ([METRICS])
+"#,
+            r#"Ran 1 test for test/PrankedValueTransfer.t.sol:PrankedValueTransfer
+[PASS] checkDepositWithdrawRoundtrip(uint96) ([METRICS])
+"#,
+            r#"Ran 1 test for test/PrankedSelfValueTransfer.t.sol:PrankedSelfValueTransfer
+[PASS] checkSelfTransferPreservesBalance(uint96) ([METRICS])
+"#,
+            r#"Ran 3 tests for test/RoleManager.t.sol:RoleManagerTest
+[PASS] checkGuardianCancels(address,address,address,bytes4) ([METRICS])
+[PASS] checkParentGuardianCancels(address,address,address,bytes4) ([METRICS])
+[PASS] checkUnauthorizedCancelReverts(address,address,address,bytes4) ([METRICS])
+"#,
+            r#"Ran 4 tests for test/ConstantTernary.t.sol:ConstantTernary
+[PASS] checkConstantTernaryLength(bool) ([METRICS])
+[PASS] checkGasTernary(uint256,uint256) ([METRICS])
+[PASS] checkTernaryInLoop(uint256,uint8,uint8) ([METRICS])
+[PASS] checkZeroOneTernaryLength(uint256) ([METRICS])
+"#,
+            r#"Ran 2 tests for test/ConstrainedTernary.t.sol:ConstrainedTernary
+[PASS] checkConstrainedTernaryIndex(bool,uint256,uint256) ([METRICS])
+[PASS] checkUnreachableArmDepth(uint256,uint256) ([METRICS])
+"#,
+            r#"Ran 9 tests for test/PostMergeTernary.t.sol:PostMergeTernary
 [PASS] checkPostMergeMockCallCallee(bool,address,address) ([METRICS])
 [PASS] checkPostMergeMockCallRevertCallee(bool,address,address) ([METRICS])
 [PASS] checkPostMergeSvmCreateBytesLength(bool,uint256,uint256) ([METRICS])
@@ -1309,22 +1043,36 @@ Ran 9 tests for test/PostMergeTernary.t.sol:PostMergeTernary
 [PASS] checkPostMergeTernaryStorageKey(bool,address,address) ([METRICS])
 [PASS] checkPostMergeZeroConditionIndex(uint256,uint256) ([METRICS])
 [PASS] checkSingleConstantArmKeyBeforeBranch(uint256,address) ([METRICS])
+"#,
+        ],
+    );
+
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("EcrecoverReplayRevert")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkAssertAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
+[FAIL: EvmError: Revert; counterexample: 		[SENDER] [SENDER] calldata=0xac0d95b00000000000000000000000000000000000000000000000000000000000000000 args=[0]] checkCaughtExpectEmitMismatch(uint256) ([METRICS])
+[FAIL: EvmError: Revert; counterexample: 		[SENDER] [SENDER] calldata=0x9454522d0000000000000000000000000000000000000000000000000000000000000005 args=[5]] checkCaughtExpectRevertMismatch(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkForbiddenEmitAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkInvalidAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: reverted outside the modeled failure] checkSoftAssertAfterSignature(bytes32,uint8,bytes32,bytes32,address) ([METRICS])
 ...
 "#]]);
 }
 
-// ---------------------------------------------------------------------------
 // Paths that leave a pure loop through its exit are merged.
-// ---------------------------------------------------------------------------
-// Each digit loop forks once per iteration count, so two of them exceed a 64-path budget. A run
-// that exceeds the budget runs once more with the loop exits merged into one path whose stack
-// selects each iteration's words by its branch conditions, while the reverting iterations stay
-// separate paths. Merging must keep the verdicts of forking: true properties pass and false ones
-// keep a replayed counterexample, also over the packed word a callee stores and over a quotient
-// whose folded divisor exceeds every word. A loop bound or a loop body that writes storage keeps
-// forking, and a loop that would iterate too often for one region forks within one more timeout.
 #[forgetest_init]
 fn loop_exit_merge(prj: _, cmd: _) {
+    // Paths that leave a pure loop through its exit are merged.
+    // Each digit loop forks once per iteration count, so two of them exceed a 64-path budget. A run
+    // that exceeds the budget runs once more with the loop exits merged into one path whose stack
+    // selects each iteration's words by its branch conditions, while the reverting iterations stay
+    // separate paths. Merging must keep the verdicts of forking: true properties pass and false
+    // ones keep a replayed counterexample, also over the packed word a callee stores and over a
+    // quotient whose folded divisor exceeds every word. A loop bound or a loop body that writes
+    // storage keeps forking, and a loop that would iterate too often for one region forks within
+    // one more timeout.
     prj.add_test(
         "SymbolicLoopExits.t.sol",
         r#"
@@ -1468,39 +1216,9 @@ contract SymbolicLoopExits {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--symbolic-width",
-        "64",
-        "--match-contract",
-        "SymbolicLoopExits",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 10 tests for test/SymbolicLoopExits.t.sol:SymbolicLoopExits
-[PASS] checkBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkBoundedLoopBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBuggyBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
-[PASS] checkChunksAtMostThree(uint64,uint64,uint256) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkChunksNeverThree(uint64,uint64,uint256) ([METRICS])
-[PASS] checkCoefficientFits(uint256,uint64,uint64) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (64)] checkCountDown(uint16,uint16) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkCountedBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPackedWordUnreachable(uint256,uint64,uint64) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkScaleNeverFour(uint256,uint64,uint64) ([METRICS])
-Suite result: FAILED. 3 passed; 7 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-// A loop stays eligible for merging after a state that leaves it on one path only, here a call
-// whose argument allows no iteration, so the two calls after it still merge. A loop whose last
-// JUMPI falls off the end of the code is a pure loop like one that a STOP follows.
-#[forgetest_init]
-fn loop_exit_merge_contexts(prj: _, cmd: _) {
+    // A loop stays eligible for merging after a state that leaves it on one path only, here a call
+    // whose argument allows no iteration, so the two calls after it still merge. A loop whose last
+    // JUMPI falls off the end of the code is a pure loop like one that a STOP follows.
     prj.add_test(
         "SymbolicLoopContexts.t.sol",
         r#"
@@ -1539,30 +1257,8 @@ contract SymbolicLoopContexts is Test {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--symbolic-width",
-        "5",
-        "--match-contract",
-        "SymbolicLoopContexts",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicLoopContexts.t.sol:SymbolicLoopContexts
-[PASS] checkDigitsAfterSingleExit(uint8,uint8,uint8) ([METRICS])
-[PASS] checkLoopsBeforeCodeEnd(uint8,uint8) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-// The first pass exceeds the path budget inside the callee before it completes a path, and the
-// second pass fails on its first path, which the reported path count includes.
-#[forgetest_init]
-fn loop_exit_merge_counterexample_paths(prj: _, cmd: _) {
+    // The first pass exceeds the path budget inside the callee before it completes a path, and the
+    // second pass fails on its first path, which the reported path count includes.
     prj.add_test(
         "SymbolicLoopPaths.t.sol",
         r#"
@@ -1590,8 +1286,52 @@ contract SymbolicLoopPaths {
 "#,
     );
 
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--symbolic-width",
+        "64",
+        "--match-contract",
+        "SymbolicLoopExits",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 10 tests for test/SymbolicLoopExits.t.sol:SymbolicLoopExits
+[PASS] checkBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkBoundedLoopBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBuggyBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[PASS] checkChunksAtMostThree(uint64,uint64,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkChunksNeverThree(uint64,uint64,uint256) ([METRICS])
+[PASS] checkCoefficientFits(uint256,uint64,uint64) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (64)] checkCountDown(uint16,uint16) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkCountedBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPackedWordUnreachable(uint256,uint64,uint64) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkScaleNeverFour(uint256,uint64,uint64) ([METRICS])
+Suite result: FAILED. 3 passed; 7 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--symbolic-width",
+        "5",
+        "--match-contract",
+        "SymbolicLoopContexts",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicLoopContexts.t.sol:SymbolicLoopContexts
+[PASS] checkDigitsAfterSingleExit(uint8,uint8,uint8) ([METRICS])
+[PASS] checkLoopsBeforeCodeEnd(uint8,uint8) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
     // Unlike `[METRICS]`, the redaction of the solver metrics keeps the path count.
-    cmd.args(["test", "--symbolic", "--symbolic-width", "3", "--match-contract", "SymbolicLoopPaths"])
+    cmd.forge_fuse().args(["test", "--symbolic", "--symbolic-width", "3", "--match-contract", "SymbolicLoopPaths"])
         .assert_with(&[
             ("[SOLVER_METRICS]", r"queries: \d+(?:, smt: \d+, sat: \d+ \(\d+ cached\), models: \d+ \(\d+ cached\), hard-arith: \d+, solver: \d+ms)?"),
             ("[SENDER]", r"(?:sender=|addr=(?:\[[^\]]+\])?)0x[0-9a-fA-F]{40}"),

@@ -56,7 +56,7 @@ impl GenesisConfig {
     /// Converts a [`GenesisAccount`] to an [`AccountInfo`]
     fn genesis_to_account_info(&self, acc: &GenesisAccount) -> AccountInfo {
         let GenesisAccount { code, balance, nonce, .. } = acc.clone();
-        let code = code.map(Bytecode::new_raw);
+        let code = code.map(Bytecode::from_stored);
         AccountInfo::new(
             balance,
             nonce.unwrap_or_default(),

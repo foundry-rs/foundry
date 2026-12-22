@@ -1,9 +1,12 @@
 use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_engine, assert_symbolic_engine_witness,
-    assert_symbolic_witness, json_test_result, read_artifact_ref,
+    assert_symbolic_witness, json_test_result, read_artifact_ref, symbolic_contract,
+    symbolic_contract_json, symbolic_test, symbolic_test_json,
 };
 use alloy_primitives::address;
-use foundry_test_utils::{forgetest_init, str, util::OutputExt};
+use foundry_test_utils::{TestCommand, forgetest_init, str, util::OutputExt};
+use serde_json::Value;
+use std::ffi::OsStr;
 
 #[forgetest_init]
 fn symbolic_invariant_runs_before_fuzz_campaign(prj: _, cmd: _) {
@@ -40,14 +43,9 @@ contract SymbolicInvariantRuns is Test {
 "#,
     );
 
-    assert_symbolic_engine_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_counterStaysZero",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
+    assert_symbolic_engine_witness(cmd.args(symbolic_test("invariant_counterStaysZero")))
+        .failure()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicInvariantRuns.t.sol:SymbolicInvariantRuns
 [FAIL: assertion failed: 1 != 0]
@@ -95,19 +93,7 @@ contract SymbolicInvariantBoolReturn is Test {
 "#,
     );
 
-    let output = cmd
-        .args([
-            "test",
-            "--symbolic",
-            "--json",
-            "--match-test",
-            "invariant_alwaysFalseButNeverAsserts",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_alwaysFalseButNeverAsserts()");
+    let result = invariant_result(&mut cmd, "invariant_alwaysFalseButNeverAsserts", true);
     assert_eq!(result["status"], "Success");
     assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
 }
@@ -150,13 +136,7 @@ contract SymbolicInvariantSafeRunsFuzz is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_countBelowTwo"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_countBelowTwo()");
+    let result = invariant_result(&mut cmd, "invariant_countBelowTwo", false);
     assert_eq!(result["status"], "Failure");
     assert_eq!(result["symbolic"]["status"], "pass");
     assert_eq!(result["kind"]["Invariant"]["runs"], 1);
@@ -214,13 +194,7 @@ contract SymbolicInvariantSetupStorage is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_notHit"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_notHit()");
+    let result = invariant_result(&mut cmd, "invariant_notHit", false);
     assert_eq!(result["status"], "Failure");
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
 
@@ -349,13 +323,7 @@ contract SymbolicSecondaryStorage is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_secondary"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_secondary()");
+    let result = invariant_result(&mut cmd, "invariant_secondary", false);
     let artifact_ref = &result["invariant_failures"][0]["artifact"];
     let original_artifact = read_artifact_ref(artifact_ref);
     assert_eq!(original_artifact["invariant_failure"]["kind"], "predicate");
@@ -376,7 +344,7 @@ contract SymbolicSecondaryStorage is Test {
     for _ in 0..2 {
         let output = cmd
             .forge_fuse()
-            .args(["test", "--symbolic", "--json", "--match-test", "invariant_"])
+            .args(symbolic_test_json("invariant_"))
             .assert_failure()
             .get_output()
             .stdout
@@ -438,13 +406,7 @@ contract SymbolicPredicateArtifactOrigin is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_notHit"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_notHit()");
+    let result = invariant_result(&mut cmd, "invariant_notHit", false);
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
     let artifact_path = result["invariant_failures"][0]["artifact"]["path"]
         .as_str()
@@ -459,14 +421,12 @@ contract SymbolicPredicateArtifactOrigin is Test {
         .remove("site");
     std::fs::write(&artifact_path, serde_json::to_vec_pretty(&missing_site_artifact).unwrap())
         .unwrap();
-    let missing_site_output = cmd
-        .forge_fuse()
-        .args(["test", "--json", "--replay-symbolic-artifact", &artifact_path])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let missing_site_result = json_test_result(&missing_site_output, "invariant_notHit()");
+    let missing_site_result = json_result(
+        &mut cmd,
+        ["test", "--json", "--replay-symbolic-artifact", &artifact_path],
+        false,
+        "invariant_notHit()",
+    );
     assert!(
         missing_site_result["reason"]
             .as_str()
@@ -507,14 +467,12 @@ contract SymbolicPredicateArtifactOrigin is Test {
     )
     .unwrap();
 
-    let replay_output = cmd
-        .forge_fuse()
-        .args(["test", "--json", "--replay-symbolic-artifact", &artifact_path])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let replay_result = json_test_result(&replay_output, "invariant_notHit()");
+    let replay_result = json_result(
+        &mut cmd,
+        ["test", "--json", "--replay-symbolic-artifact", &artifact_path],
+        false,
+        "invariant_notHit()",
+    );
     assert!(
         replay_result["reason"]
             .as_str()
@@ -590,13 +548,7 @@ contract SymbolicInvariantHandlerFailure is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_ok"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_ok()");
+    let result = invariant_result(&mut cmd, "invariant_ok", false);
     assert_eq!(result["status"], "Failure");
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
     assert!(result["kind"].get("Invariant").is_some());
@@ -638,14 +590,8 @@ contract SymbolicInvariantHandlerFailure is Test {
     assert_eq!(artifact["storage"].as_array().expect("storage assignments").len(), 1);
     assert_eq!(artifact["storage"][0]["value"], "0x2a");
 
-    let rerun_output = cmd
-        .forge_fuse()
-        .args(["test", "--json", "--rerun"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let rerun_result = json_test_result(&rerun_output, "invariant_ok()");
+    let rerun_result =
+        json_result(&mut cmd, ["test", "--json", "--rerun"], false, "invariant_ok()");
     assert!(
         rerun_result
             .get("invariant_failures")
@@ -658,14 +604,12 @@ contract SymbolicInvariantHandlerFailure is Test {
     assert_eq!(rerun_handler_failures.len(), 1);
     assert_eq!(rerun_handler_failures[0]["kind"], "handler");
 
-    let replay_output = cmd
-        .forge_fuse()
-        .args(["test", "--json", "--replay-symbolic-artifact", &artifact_path])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let replay_result = json_test_result(&replay_output, "invariant_ok()");
+    let replay_result = json_result(
+        &mut cmd,
+        ["test", "--json", "--replay-symbolic-artifact", &artifact_path],
+        false,
+        "invariant_ok()",
+    );
     assert!(
         replay_result
             .get("invariant_failures")
@@ -698,14 +642,12 @@ contract SymbolicInvariantHandlerFailure is Test {
         serde_json::Value::String(format!("{:#x}", alloy_primitives::keccak256(identity)));
     std::fs::write(&artifact_path, serde_json::to_vec_pretty(&legacy_artifact).unwrap()).unwrap();
 
-    let legacy_replay_output = cmd
-        .forge_fuse()
-        .args(["test", "--json", "--replay-symbolic-artifact", &artifact_path])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let legacy_replay_result = json_test_result(&legacy_replay_output, "invariant_ok()");
+    let legacy_replay_result = json_result(
+        &mut cmd,
+        ["test", "--json", "--replay-symbolic-artifact", &artifact_path],
+        false,
+        "invariant_ok()",
+    );
     let legacy_handler_failures = legacy_replay_result["invariant_handler_failures"]
         .as_array()
         .expect("legacy handler failures");
@@ -724,14 +666,12 @@ contract SymbolicInvariantHandlerFailure is Test {
     legacy_artifact["invariant_failure"]["fingerprint"] =
         serde_json::Value::String(format!("{:#x}", alloy_primitives::keccak256(identity)));
     std::fs::write(&artifact_path, serde_json::to_vec_pretty(&legacy_artifact).unwrap()).unwrap();
-    let unrelated_output = cmd
-        .forge_fuse()
-        .args(["test", "--json", "--replay-symbolic-artifact", &artifact_path])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let unrelated_result = json_test_result(&unrelated_output, "invariant_ok()");
+    let unrelated_result = json_result(
+        &mut cmd,
+        ["test", "--json", "--replay-symbolic-artifact", &artifact_path],
+        false,
+        "invariant_ok()",
+    );
     assert!(
         unrelated_result["reason"].as_str().unwrap().contains("different handler failure site"),
         "{unrelated_result}"
@@ -780,16 +720,10 @@ contract SymbolicInvariantMultiPredicate is Test {
 "#,
     );
 
-    cmd.args([
-        "test",
-        "--symbolic",
-        "--json",
-        "--match-contract",
-        "SymbolicInvariantMultiPredicate",
-    ])
-    .assert_json_stdout_with_status(
-        false,
-        str![[r#"
+    cmd.args(symbolic_contract_json("SymbolicInvariantMultiPredicate"))
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
 {
   "test/SymbolicInvariantMultiPredicate.t.sol:SymbolicInvariantMultiPredicate": {
     "test_results": {
@@ -813,7 +747,7 @@ contract SymbolicInvariantMultiPredicate is Test {
   }
 }
 "#]],
-    );
+        );
 }
 
 #[forgetest_init]
@@ -870,14 +804,9 @@ contract SymbolicInvariantCopiedStorage is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_engine_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_notHit",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_engine_witness(cmd.args(symbolic_test("invariant_notHit")))
+        .failure()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicInvariantCopiedStorage.t.sol:SymbolicInvariantCopiedStorage
 [FAIL: hit]
@@ -887,8 +816,8 @@ Ran 1 test for test/SymbolicInvariantCopiedStorage.t.sol:SymbolicInvariantCopied
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]])
-    .get_output()
-    .stdout_lossy();
+        .get_output()
+        .stdout_lossy();
 
     assert!(!stdout.contains("symbolic invariant counterexample did not replay"), "{stdout}");
 }
@@ -1044,17 +973,11 @@ contract SymbolicInvariantInitialState is Test {
 "#,
     );
 
-    let output = assert_symbolic_engine(cmd.args([
-        "test",
-        "--symbolic",
-        "--json",
-        "--match-test",
-        "invariant_xIsOne",
-    ]))
-    .failure()
-    .get_output()
-    .stdout
-    .clone();
+    let output = assert_symbolic_engine(cmd.args(symbolic_test_json("invariant_xIsOne")))
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
     let result = json_test_result(&output, "invariant_xIsOne()");
     assert_eq!(result["status"], "Failure");
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
@@ -1108,13 +1031,7 @@ contract SymbolicAfterInvariantTerminal is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_ok"])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_ok()");
+    let result = invariant_result(&mut cmd, "invariant_ok", true);
     assert_eq!(result["status"], "Success");
     assert_eq!(result["symbolic"]["status"], "pass");
 }
@@ -1241,13 +1158,7 @@ contract SymbolicInvariantStorageHookRegistration is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_hookReplacementPersists"])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_hookReplacementPersists()");
+    let result = invariant_result(&mut cmd, "invariant_hookReplacementPersists", true);
     assert_eq!(result["status"], "Success");
     assert_eq!(result["symbolic"]["status"], "pass");
 }
@@ -1294,13 +1205,7 @@ contract SymbolicExcludedFallbackSender is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_notBroken"])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_notBroken()");
+    let result = invariant_result(&mut cmd, "invariant_notBroken", true);
     assert_eq!(result["status"], "Success");
     assert_eq!(result["symbolic"]["status"], "incomplete");
 }
@@ -1344,13 +1249,7 @@ contract SymbolicInvariantReplayMismatch is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_notHit"])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_notHit()");
+    let result = invariant_result(&mut cmd, "invariant_notHit", true);
     assert_eq!(result["status"], "Success");
     assert_eq!(result["symbolic"]["status"], "incomplete");
     assert_eq!(result["symbolic"]["replay"]["status"], "mismatch");
@@ -1395,13 +1294,7 @@ contract SymbolicInvariantIncompleteRunsFuzz is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_countBelowTwo"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_countBelowTwo()");
+    let result = invariant_result(&mut cmd, "invariant_countBelowTwo", false);
     assert_eq!(result["status"], "Failure");
     assert_eq!(result["symbolic"]["status"], "incomplete");
     assert_eq!(result["symbolic"]["incomplete"]["kind"], "stuck");
@@ -1453,14 +1346,9 @@ contract SymbolicTransientStorageInvariant is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_transientClearsBetweenSteps",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("invariant_transientClearsBetweenSteps")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicTransientStorageInvariant.t.sol:SymbolicTransientStorageInvariant
 [PASS] invariant_transientClearsBetweenSteps() ([METRICS])
@@ -1508,14 +1396,9 @@ contract SymbolicRevertBranchInvariant is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_counterStaysZero",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("invariant_counterStaysZero")))
+        .failure()
+        .stdout_eq(str![[r#"
 ...
 Failing tests:
 Encountered 1 failing test in test/SymbolicRevertBranchInvariant.t.sol:SymbolicRevertBranchInvariant
@@ -1579,13 +1462,7 @@ contract SymbolicTerminalRevertInvariant is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_neverBroken"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_neverBroken()");
+    let result = invariant_result(&mut cmd, "invariant_neverBroken", false);
     assert_eq!(result["status"], "Failure");
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
 }
@@ -1638,13 +1515,7 @@ contract SymbolicRevertedCheatcodeEffects is Test {
     );
 
     // Concrete confirmation must preserve the mock installed by the reverted handler call.
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_notBroken"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_notBroken()");
+    let result = invariant_result(&mut cmd, "invariant_notBroken", false);
     assert_eq!(result["status"], "Failure");
     assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
@@ -1694,13 +1565,7 @@ contract SymbolicRevertedHandlerLogs is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_noRevertedLogs"])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_noRevertedLogs()");
+    let result = invariant_result(&mut cmd, "invariant_noRevertedLogs", true);
     assert_eq!(result["status"], "Success", "{result}");
     assert_eq!(result["symbolic"]["status"], "pass", "{result}");
 }
@@ -2019,12 +1884,7 @@ contract SymbolicConsumedPrankInvariant is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicSetupMappingStorageInvariant",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicSetupMappingStorageInvariant")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2047,12 +1907,9 @@ Tip: Run `forge test --rerun` to retry only the 2 failed tests
 
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_prankEndsWithHandlerCall",
-    ]))
+    assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("invariant_prankEndsWithHandlerCall")),
+    )
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2071,12 +1928,7 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_prankStaysWithHandler",
-    ]))
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("invariant_prankStaysWithHandler")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2096,12 +1948,9 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_stoppedPrankStaysStopped",
-    ]))
+    assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("invariant_stoppedPrankStaysStopped")),
+    )
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2122,12 +1971,7 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_revertedPrankStaysWithHandler",
-    ]))
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("invariant_revertedPrankStaysWithHandler")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2147,12 +1991,7 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 
 "#]]);
 
-    assert_symbolic_witness(prj.forge_command().args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_oneShotPrankEndsAfterOtherHandlerCalls",
-    ]))
+    assert_symbolic_witness(prj.forge_command().args(symbolic_test("invariant_oneShotPrankEndsAfterOtherHandlerCalls")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2228,19 +2067,7 @@ contract SymbolicCreatedStorageInvariant is Test {
 "#,
     );
 
-    let output = cmd
-        .args([
-            "test",
-            "--symbolic",
-            "--json",
-            "--match-test",
-            "invariant_noImpossibleCreatedStorage",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_noImpossibleCreatedStorage()");
+    let result = invariant_result(&mut cmd, "invariant_noImpossibleCreatedStorage", true);
     assert_eq!(result["status"], "Success");
     assert_eq!(result["symbolic"]["status"], "pass");
 }
@@ -2290,13 +2117,7 @@ contract SymbolicMappingAliasInvariant is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_notAccepted"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_notAccepted()");
+    let result = invariant_result(&mut cmd, "invariant_notAccepted", false);
     assert_eq!(result["status"], "Failure");
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
 }
@@ -2368,12 +2189,7 @@ contract SymbolicInvariantHardArithmetic is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_notBorrowed",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("invariant_notBorrowed")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2458,14 +2274,9 @@ contract SymbolicOverlayCodeInvariant is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_counterAlwaysReturnsZero",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("invariant_counterAlwaysReturnsZero")))
+        .failure()
+        .stdout_eq(str![[r#"
 ...
 Failing tests:
 Encountered 1 failing test in test/SymbolicOverlayCodeInvariant.t.sol:SymbolicOverlayCodeInvariant
@@ -2551,7 +2362,7 @@ contract AfterPredicateAssumption is PredicateAssumptionBase {
 "#,
     );
 
-    cmd.args(["test", "--symbolic", "--json", "--match-test", "invariant_condition"])
+    cmd.args(symbolic_test_json("invariant_condition"))
         .assert_json_stdout_with_status(
             false,
             str![[r#"
@@ -2691,8 +2502,7 @@ contract SymbolicHandlerAssumptions is Test {
 "#,
     );
 
-    cmd.args(["test", "--symbolic", "--json", "--match-test", "invariant_condition"])
-        .assert_json_stdout(str![[r#"
+    cmd.args(symbolic_test_json("invariant_condition")).assert_json_stdout(str![[r#"
 {
   "test/SymbolicHandlerAssumptions.t.sol:SymbolicHandlerAssumptions": {
     "test_results": {
@@ -2802,13 +2612,12 @@ contract SymbolicStoredSlotReplay is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicStoredSlotReplay"])
-        .assert_success()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_ok()");
+    let result = json_result(
+        &mut cmd,
+        symbolic_contract_json("SymbolicStoredSlotReplay"),
+        true,
+        "invariant_ok()",
+    );
     assert_eq!(result["symbolic"]["status"], "pass", "{result}");
     assert_eq!(result["symbolic"]["replay"]["status"], "not_required", "{result}");
 }
@@ -2864,10 +2673,9 @@ contract AfterInvariantExpectsPredicateState is AfterInvariantStateBase {
 "#,
     );
 
-    cmd.args(["test", "--symbolic", "--json", "--match-test", "invariant_marks"])
-        .assert_json_stdout_with_status(
-            false,
-            str![[r#"
+    cmd.args(symbolic_test_json("invariant_marks")).assert_json_stdout_with_status(
+        false,
+        str![[r#"
 {
   "test/SymbolicAfterInvariantState.t.sol:AfterInvariantSeesHandlerState": {
     "test_results": {
@@ -2901,7 +2709,7 @@ contract AfterInvariantExpectsPredicateState is AfterInvariantStateBase {
   }
 }
 "#]],
-        );
+    );
 }
 
 // An unmet `vm.expectRevert` bubbled out of a handler is a handler revert, not a failure, as in
@@ -2949,10 +2757,9 @@ contract SymbolicHandlerUnmetExpectRevert is Test {
 "#,
     );
 
-    cmd.args(["test", "--symbolic", "--json", "--match-test", "invariant_holds"])
-        .assert_json_stdout_with_status(
-            true,
-            str![[r#"
+    cmd.args(symbolic_test_json("invariant_holds")).assert_json_stdout_with_status(
+        true,
+        str![[r#"
 {
   "test/SymbolicHandlerUnmetExpectRevert.t.sol:SymbolicHandlerUnmetExpectRevert": {
     "test_results": {
@@ -2969,7 +2776,7 @@ contract SymbolicHandlerUnmetExpectRevert is Test {
   }
 }
 "#]],
-        );
+    );
 }
 
 #[forgetest_init]
@@ -3010,10 +2817,9 @@ contract SymbolicSuite is Test {
 "#,
     );
 
-    cmd.args(["test", "--symbolic", "--json", "--match-contract", "SymbolicSuite"])
-        .assert_json_stdout_with_status(
-            false,
-            str![[r#"
+    cmd.args(symbolic_contract_json("SymbolicSuite")).assert_json_stdout_with_status(
+        false,
+        str![[r#"
 {
   "test/SymbolicSuite.t.sol:SymbolicSuite": {
     "test_results": {
@@ -3037,7 +2843,7 @@ contract SymbolicSuite is Test {
   }
 }
 "#]],
-        );
+    );
 }
 
 #[forgetest_init]
@@ -3224,9 +3030,7 @@ contract SymbolicHostReads is Test {
 "#,
     );
 
-    cmd.args(["test", "--symbolic", "--match-test", "invariant_flagUnset"])
-        .assert_failure()
-        .stdout_eq(str![[r#"
+    cmd.args(symbolic_test("invariant_flagUnset")).assert_failure().stdout_eq(str![[r#"
 ...
 [FAIL: assertion failed]
 	[Sequence] (original: 1, shrunk: 1)
@@ -3279,16 +3083,222 @@ contract SymbolicShrinkDeadline is Test {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--fuzz-seed", "1"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    let result = json_test_result(&output, "invariant_notBroken()");
+    let result = json_result(
+        &mut cmd,
+        ["test", "--symbolic", "--json", "--fuzz-seed", "1"],
+        false,
+        "invariant_notBroken()",
+    );
     let failure = &result["invariant_failures"][0];
     let accepted = failure["minimization"]["accepted"].as_u64();
     assert!(accepted.is_some_and(|accepted| accepted > 0), "{result}");
     // The stalled candidate must not replace a failure confirmed before the deadline.
     assert_ne!(failure["counterexample"]["Sequence"][1][0]["args"], "1001", "{result}");
+}
+
+// A `vm.skip(true)` in a handler reverts the call, as in concrete invariant campaigns, so it fails
+// an invariant under `fail_on_revert` instead of discarding the sequence.
+#[forgetest_init]
+fn symbolic_invariant_handler_skip_is_revert(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.invariant.fail_on_revert = true;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicHandlerSkip.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SkipHandler is Test {
+    function skipIt() external {
+        vm.skip(true);
+    }
+}
+
+contract SymbolicHandlerSkip is Test {
+    SkipHandler handler;
+
+    function setUp() public {
+        handler = new SkipHandler();
+        targetContract(address(handler));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_holds() public pure {}
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_holds", false);
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
+// A handler call that leaves `vm.expectCall` unmet is a revert, as in concrete invariant campaigns
+// without `fail_on_revert`, so the campaign goes on to find the real counterexample.
+#[forgetest_init]
+fn symbolic_invariant_handler_unmet_expect_call_is_revert(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicHandlerUnmetExpectCall.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ExpectTarget {
+    function ping() external {}
+}
+
+contract ExpectHandler is Test {
+    ExpectTarget public target = new ExpectTarget();
+    uint256 public count;
+
+    function expectPing() external {
+        vm.expectCall(address(target), abi.encodeCall(ExpectTarget.ping, ()));
+    }
+
+    // Targets run in name order, so this one runs after the handler that leaves the expectation.
+    function zBump() external {
+        count++;
+    }
+}
+
+contract SymbolicHandlerUnmetExpectCall is Test {
+    ExpectHandler handler;
+
+    function setUp() public {
+        handler = new ExpectHandler();
+        targetContract(address(handler));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_countZero() public view {
+        assertEq(handler.count(), 0);
+    }
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_countZero", false);
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
+#[forgetest_init]
+fn symbolic_invariant_retries_deferred_nested_arithmetic(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+        config.symbolic.timeout = Some(5);
+    });
+
+    prj.add_test(
+        "SymbolicInvariantDeferredArithmetic.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicInvariantSquareTarget {
+    bool immutable skipSquare;
+    uint256 public total;
+
+    constructor(bool skipSquare_) {
+        skipSquare = skipSquare_;
+    }
+
+    function add(uint256 base) external {
+        // A square cannot equal two, but interval bounds alone cannot establish that.
+        require(base * base != 2);
+        if (skipSquare && base * base == 961) return;
+        total += base;
+    }
+}
+
+contract SymbolicInvariantSquareHandler {
+    SymbolicInvariantSquareTarget public target;
+    uint256 public ghost;
+
+    constructor(SymbolicInvariantSquareTarget target_) {
+        target = target_;
+    }
+
+    function add(uint256 base) external {
+        if (base == 0 || base >= 1_000) return;
+        target.add(base);
+        ghost += base;
+    }
+}
+
+abstract contract SymbolicInvariantDeferredBase is Test {
+    SymbolicInvariantSquareTarget target;
+    SymbolicInvariantSquareHandler handler;
+
+    function skipSquare() internal pure virtual returns (bool);
+
+    function setUp() public {
+        target = new SymbolicInvariantSquareTarget(skipSquare());
+        handler = new SymbolicInvariantSquareHandler(target);
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    function invariant_ghostMatchesTotal() public view {
+        assert(handler.ghost() == target.total());
+    }
+}
+
+contract SymbolicInvariantDeferredArithmetic is SymbolicInvariantDeferredBase {
+    function skipSquare() internal pure override returns (bool) {
+        return false;
+    }
+}
+
+contract SymbolicInvariantDeferredArithmeticBug is SymbolicInvariantDeferredBase {
+    function skipSquare() internal pure override returns (bool) {
+        return true;
+    }
+}
+"#,
+    );
+
+    let result = json_result(
+        &mut cmd,
+        symbolic_contract_json("^SymbolicInvariantDeferredArithmetic$"),
+        true,
+        "invariant_ghostMatchesTotal()",
+    );
+    assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
+    assert!(result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap() > 0);
+
+    // The branch the first pass deferred hides the bug.
+    let result = json_result(
+        &mut cmd,
+        symbolic_contract_json("SymbolicInvariantDeferredArithmeticBug"),
+        false,
+        "invariant_ghostMatchesTotal()",
+    );
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
+/// Runs `args`, asserts whether Forge succeeds, and returns the JSON result of `signature`.
+#[track_caller]
+fn json_result<I, A>(cmd: &mut TestCommand, args: I, success: bool, signature: &str) -> Value
+where
+    I: IntoIterator<Item = A>,
+    A: AsRef<OsStr>,
+{
+    cmd.forge_fuse().args(args);
+    let assert = if success { cmd.assert_success() } else { cmd.assert_failure() };
+    json_test_result(&assert.get_output().stdout, signature)
+}
+
+/// Runs the symbolic JSON test `name` and returns its result.
+#[track_caller]
+fn invariant_result(cmd: &mut TestCommand, name: &str, success: bool) -> Value {
+    json_result(cmd, symbolic_test_json(name), success, &format!("{name}()"))
 }

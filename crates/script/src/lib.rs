@@ -219,7 +219,7 @@ pub struct ScriptArgs {
     /// Send via `eth_sendTransaction` using the `--sender` argument as sender.
     #[arg(
         long,
-        conflicts_with_all = &["private_key", "private_keys", "ledger", "trezor", "aws", "gcp", "turnkey", "browser"],
+        conflicts_with_all = &["private_key", "private_keys", "ledger", "trezor", "aws", "gcp", "turnkey", "azure", "browser"],
     )]
     pub unlocked: bool,
 
@@ -1537,7 +1537,7 @@ async fn prepare_script_source(
     Ok(())
 }
 
-const fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequirements {
+fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequirements {
     TraceRequirements::none()
         .with_calls(true)
         .with_debug_recording(debug)
@@ -1547,6 +1547,7 @@ const fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequire
         } else {
             InternalTraceMode::None
         })
+        .with_state_diff_all_steps(shell::is_json())
 }
 
 /// Returns the error of a script call that failed, coded as an RPC failure when a cheatcode's
@@ -2148,6 +2149,7 @@ mod tests {
                     arena,
                     ignored: Default::default(),
                     diagnostics: Default::default(),
+                    transient_storage: Default::default(),
                     debug_steps: None,
                 },
             )],
@@ -2191,6 +2193,7 @@ mod tests {
                     arena,
                     ignored: Default::default(),
                     diagnostics: Default::default(),
+                    transient_storage: Default::default(),
                     debug_steps: None,
                 },
             )],

@@ -1117,13 +1117,13 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
     }
 
     /// Enables returning retained storage observations from committing setup calls, and, with
-    /// `record_create2_deployments`, recording the CREATE2 deployments that symbolic execution
-    /// compares its CREATE2 addresses with. Disable this before running tests so campaigns do not
-    /// copy setup-only metadata.
-    pub fn set_collect_setup_storage(&mut self, enabled: bool, record_create2_deployments: bool) {
+    /// `record_symbolic_setup`, recording the CREATE2 deployments and Keccak preimages that
+    /// symbolic execution compares its CREATE2 addresses and hashes with. Disable this before
+    /// running tests so campaigns do not copy setup-only metadata.
+    pub fn set_collect_setup_storage(&mut self, enabled: bool, record_symbolic_setup: bool) {
         self.collect_setup_storage = enabled;
         if let Some(cheats) = self.inspector_mut().cheatcodes.as_deref_mut() {
-            cheats.core.record_create2_deployments = enabled && record_create2_deployments;
+            cheats.core.record_symbolic_setup = enabled && record_symbolic_setup;
         }
     }
 }
@@ -2871,10 +2871,10 @@ mod tests {
         assert!(!result.reverted);
     }
 
-    #[test]
-    fn campaign_deadline_interrupts_active_evm_execution() {
-        const GAS_LIMIT: u64 = 1 << 24;
-        let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(GAS_LIMIT));
+    const DEADLINE_GAS_LIMIT: u64 = 1 << 24;
+
+    fn assert_campaign_deadline(code: &'static [u8]) -> RawCallResult {
+        let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(DEADLINE_GAS_LIMIT));
         let cancellation = EvmExecutionCancellation::campaign(
             EarlyExit::new(false),
             Arc::new(AtomicBool::new(false)),
@@ -2883,42 +2883,28 @@ mod tests {
         executor.inspector_mut().set_execution_cancellation(cancellation);
 
         let target = Address::repeat_byte(0x11);
-        executor
-            .set_code(target, Bytecode::new_raw(Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56])))
-            .unwrap();
+        executor.set_code(target, Bytecode::new_raw(Bytes::from_static(code))).unwrap();
 
         let result = executor.transact_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
         assert!(result.execution_cancelled);
         assert!(!result.reverted);
         assert_eq!(result.exit_reason, Some(InstrStop::Stop));
-        assert!(result.gas_used < GAS_LIMIT, "execution ran out of gas instead of timing out");
+        result
+    }
+
+    #[test]
+    fn campaign_deadline_interrupts_active_evm_execution() {
+        let result = assert_campaign_deadline(&[0x5b, 0x60, 0x00, 0x56]);
+        assert!(
+            result.gas_used < DEADLINE_GAS_LIMIT,
+            "execution ran out of gas instead of timing out"
+        );
     }
 
     #[test]
     fn campaign_deadline_is_polled_at_calls() {
-        let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(1 << 24));
-        let cancellation = EvmExecutionCancellation::campaign(
-            EarlyExit::new(false),
-            Arc::new(AtomicBool::new(false)),
-            Some(Instant::now()),
-        );
-        executor.inspector_mut().set_execution_cancellation(cancellation);
-
-        let target = Address::repeat_byte(0x11);
         // PUSH0 x5; ADDRESS; GAS; CALL; STOP calls itself without a jump until the call stops.
-        executor
-            .set_code(
-                target,
-                Bytecode::new_raw(Bytes::from_static(&[
-                    0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00,
-                ])),
-            )
-            .unwrap();
-
-        let result = executor.transact_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
-        assert!(result.execution_cancelled);
-        assert!(!result.reverted);
-        assert_eq!(result.exit_reason, Some(InstrStop::Stop));
+        assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
     }
 
     #[test]

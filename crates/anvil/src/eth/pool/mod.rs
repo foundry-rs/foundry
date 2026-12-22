@@ -28,6 +28,7 @@
 
 use crate::{
     eth::{
+        backend::executor::is_expired,
         error::PoolError,
         fees::FeeManager,
         pool::transactions::{
@@ -38,9 +39,13 @@ use crate::{
     mem::storage::MinedBlockOutcome,
 };
 use alloy_consensus::Transaction;
-use alloy_primitives::{Address, TxHash, map::AddressMap};
+use alloy_primitives::{
+    Address, TxHash, U256,
+    map::{AddressMap, HashSet},
+};
 use alloy_rpc_types::txpool::TxpoolStatus;
 use anvil_core::eth::transaction::PendingTransaction;
+use foundry_primitives::FoundryTxEnvelope;
 use futures::channel::mpsc::{Receiver, Sender, channel};
 use parking_lot::{Mutex, RwLock};
 use std::{cmp::Ordering, collections::VecDeque, fmt, sync::Arc, time::Duration};
@@ -126,6 +131,34 @@ impl<T> Pool<T> {
     /// Returns an iterator that yields all transactions that are currently ready
     pub fn ready_transactions(&self) -> TransactionsIterator<T> {
         self.inner.read().ready_transactions(self.base_fee())
+    }
+
+    /// Returns the ready transactions that can pay the next block's fees, in mining order.
+    ///
+    /// A transaction whose fee cap is below the next block's base fee or blob base fee waits in
+    /// the pool for a lower one, like its sender's later transactions.
+    pub fn mineable_transactions(&self) -> impl Iterator<Item = Arc<PoolTransaction<T>>>
+    where
+        T: Transaction,
+    {
+        let base_fee = self.base_fee() as u128;
+        let blob_base_fee = self.fees.as_ref().map_or(0, FeeManager::base_fee_per_blob_gas);
+        let mut underpriced = HashSet::<TxMarker>::default();
+        self.ready_transactions().filter(move |tx| {
+            let transaction = &tx.pending_transaction.transaction;
+            #[cfg(any(feature = "base", feature = "optimism"))]
+            if transaction.ty() == DEPOSIT_TX_TYPE_ID {
+                return true;
+            }
+            if transaction.max_fee_per_gas() < base_fee
+                || transaction.max_fee_per_blob_gas().is_some_and(|fee| fee < blob_base_fee)
+                || tx.requires.iter().any(|marker| underpriced.contains(marker))
+            {
+                underpriced.extend(tx.provides.iter().cloned());
+                return false;
+            }
+            true
+        })
     }
 
     /// Returns all transactions that are not ready to be included in a block yet
@@ -289,7 +322,8 @@ impl<T: Transaction + Clone> Pool<T> {
     ///
     /// Returns after how long mining should select the ready transactions again, if at all: right
     /// away when the block left some behind, e.g. because it hit `max_transactions` or ran out of
-    /// gas, and after [`NOT_YET_VALID_RETRY_DELAY`] when it skipped not-yet-valid transactions.
+    /// gas, or priced out a transaction that can pay the next block, and after
+    /// [`NOT_YET_VALID_RETRY_DELAY`] when it skipped not-yet-valid transactions.
     pub fn on_mined_block(&self, outcome: MinedBlockOutcome<T>) -> Option<Duration> {
         let MinedBlockOutcome {
             block_number,
@@ -298,6 +332,9 @@ impl<T: Transaction + Clone> Pool<T> {
             invalid,
             not_yet_valid,
             account_nonces,
+            base_fee,
+            blob_base_fee,
+            ..
         } = outcome;
         // Requiring txs to leave the pool keeps this retry from mining empty blocks for txs that
         // can never be included. Not-yet-valid txs and their dependents are retried after a delay
@@ -321,8 +358,24 @@ impl<T: Transaction + Clone> Pool<T> {
             // Let time advance, or the fork recover, before the next attempt.
             return Some(NOT_YET_VALID_RETRY_DELAY);
         }
-        (made_progress && !self.inner.read().ready_transactions.is_empty())
-            .then_some(Duration::ZERO)
+        // A transaction priced out of this block that can pay the next one is retried too. It
+        // can't loop on empty blocks: the next block either includes it or still doesn't price
+        // it out.
+        let mut mineable = self.mineable_transactions();
+        let retry = if made_progress {
+            mineable.next().is_some()
+        } else {
+            mineable.any(|tx| {
+                let transaction = &tx.pending_transaction.transaction;
+                #[cfg(any(feature = "base", feature = "optimism"))]
+                if transaction.ty() == DEPOSIT_TX_TYPE_ID {
+                    return false;
+                }
+                transaction.max_fee_per_gas() < base_fee as u128
+                    || transaction.max_fee_per_blob_gas().is_some_and(|fee| fee < blob_base_fee)
+            })
+        };
+        retry.then_some(Duration::ZERO)
     }
 
     /// Removes ready transactions for the given iterator of identifying markers.
@@ -342,10 +395,13 @@ impl<T: Transaction + Clone> Pool<T> {
         res
     }
 
-    /// Drops queued transactions below the given account nonces and promotes those at them.
+    /// Drops transactions below the given account nonces and promotes those at them.
     ///
     /// Nonces can move without a pool transaction, e.g. through EIP-7702 or `anvil_setNonce`.
     pub fn prune_account_nonces(&self, nonces: &AddressMap<u64>) {
+        if nonces.is_empty() {
+            return;
+        }
         let res = self.inner.write().prune_account_nonces(nonces);
         for tx in &res.promoted {
             self.notify_ready(tx);
@@ -393,6 +449,29 @@ impl<T: Transaction + Clone> Pool<T> {
                 .collect()
         };
         self.remove_invalid(hashes)
+    }
+}
+
+impl Pool<FoundryTxEnvelope> {
+    /// Adds the ready transactions that expired by the mined block to its invalid ones. A block
+    /// skips a transaction priced out of it without executing it, so it would never drop it.
+    pub fn add_expired_transactions(&self, outcome: &mut MinedBlockOutcome<FoundryTxEnvelope>) {
+        let timestamp = U256::from(outcome.timestamp);
+        let handled = outcome
+            .included
+            .iter()
+            .chain(&outcome.stale)
+            .chain(&outcome.invalid)
+            .map(|tx| tx.hash())
+            .collect::<HashSet<_>>();
+        let expired = self
+            .ready_transactions()
+            .filter(|tx| {
+                !handled.contains(&tx.hash())
+                    && is_expired(&tx.pending_transaction.transaction, timestamp)
+            })
+            .collect::<Vec<_>>();
+        outcome.invalid.extend(expired);
     }
 }
 
@@ -642,7 +721,7 @@ impl<T: Transaction> PoolInner<T> {
         }
 
         // Release the queued transactions the new nonce no longer waits for: the next one, and
-        // stale ones below it, which are pruned once they fail to execute.
+        // stale ones below it, which the caller prunes first.
         let mut markers = self
             .pending_transactions
             .transactions()
@@ -713,12 +792,33 @@ impl<T: Transaction> PoolInner<T> {
         PruneResult { pruned, failed, promoted }
     }
 
-    /// Drops queued transactions below the account nonce and promotes the queued transaction at it.
+    /// Drops transactions below the account nonce and promotes the queued transaction at it.
     ///
-    /// Mining prunes stale ready transactions. Custom nonce lanes don't follow the account nonce.
-    fn prune_account_nonces(&mut self, nonces: &AddressMap<u64>) -> PruneResult<T> {
+    /// A stale ready transaction is pruned like a mined one, so its dependents don't wait for it.
+    /// Custom nonce lanes and deposits don't follow the account nonce.
+    fn prune_account_nonces(&mut self, nonces: &AddressMap<u64>) -> PruneResult<T>
+    where
+        T: Clone,
+    {
         let mut stale = Vec::new();
         let mut markers = Vec::new();
+        let stale_ready = self.ready_transactions.select(|tx| {
+            let transaction = &tx.pending_transaction;
+            #[cfg(any(feature = "base", feature = "optimism"))]
+            if transaction.transaction.ty() == DEPOSIT_TX_TYPE_ID {
+                return false;
+            }
+            let sender = *transaction.sender();
+            let nonce = transaction.nonce();
+            nonces.get(&sender).is_some_and(|&state_nonce| nonce < state_nonce)
+                && tx.provides == [to_marker(nonce, sender)]
+        });
+        for tx in stale_ready {
+            // Unlink it first, so pruning doesn't also take its unmined predecessors, such as a
+            // deposit.
+            self.ready_transactions.relink(&tx.hash(), None);
+            markers.extend(tx.provides.iter().cloned());
+        }
         for tx in self.pending_transactions.transactions() {
             let sender = *tx.pending_transaction.sender();
             let nonce = tx.pending_transaction.nonce();
@@ -814,7 +914,7 @@ impl<T> AddedTransaction<T> {
 mod tests {
     use super::*;
     use alloy_consensus::{SignableTransaction, TxEnvelope, TxLegacy};
-    use alloy_primitives::{Signature, U256};
+    use alloy_primitives::Signature;
     use futures::StreamExt;
     use std::task::{Context, Poll, Waker};
 
@@ -869,7 +969,7 @@ mod tests {
         // Nonce 2 waits for nonce 1, which is not in the pool, and nonce 3 waits for nonce 2.
         let stale = add(2, vec![to_marker(1, sender)], vec![to_marker(2, sender)]);
         let next = add(3, vec![to_marker(2, sender)], vec![to_marker(3, sender)]);
-        // Custom lanes and ready transactions are left alone.
+        // Custom lanes are left alone.
         let lane = add(1, vec![b"lane:0".to_vec()], vec![b"lane:1".to_vec()]);
         let ready_stale = add(0, vec![], vec![to_marker(0, sender)]);
         let mut ready = pool.add_ready_listener();
@@ -878,8 +978,8 @@ mod tests {
 
         assert!(!pool.contains(&stale));
         assert!(pool.contains(&lane));
-        assert!(pool.contains(&ready_stale));
-        assert_eq!(pool.txpool_status(), TxpoolStatus { pending: 2, queued: 1 });
+        assert!(!pool.contains(&ready_stale));
+        assert_eq!(pool.txpool_status(), TxpoolStatus { pending: 1, queued: 1 });
         assert_eq!(ready.try_recv().unwrap(), next);
         assert!(ready.try_recv().is_err());
     }
@@ -902,6 +1002,9 @@ mod tests {
             invalid: Vec::new(),
             not_yet_valid: vec![tx],
             account_nonces: Default::default(),
+            timestamp: 0,
+            base_fee: 0,
+            blob_base_fee: 0,
         });
 
         assert_eq!(retry, Some(NOT_YET_VALID_RETRY_DELAY));

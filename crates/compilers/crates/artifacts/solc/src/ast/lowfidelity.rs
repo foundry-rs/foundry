@@ -2,7 +2,7 @@
 
 use crate::serde_helpers;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, fmt, fmt::Write, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
 /// Represents the AST field in the solc output
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,48 +73,15 @@ impl FromStr for SourceLocation {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let invalid_location = move || format!("{s} invalid source location");
-
-        let mut split = s.split(':');
-        let start = split
-            .next()
-            .ok_or_else(invalid_location)?
-            .parse::<usize>()
-            .map_err(|_| invalid_location())?;
-        let length = split
-            .next()
-            .ok_or_else(invalid_location)?
-            .parse::<isize>()
-            .map_err(|_| invalid_location())?;
-        let index = split
-            .next()
-            .ok_or_else(invalid_location)?
-            .parse::<isize>()
-            .map_err(|_| invalid_location())?;
-
-        let length = if length < 0 { None } else { Some(length as usize) };
-        let index = if index < 0 { None } else { Some(index as usize) };
-
+        let (start, length, index) = super::misc::parse_location::<usize>(s)?;
         Ok(Self { start, length, index })
     }
 }
 
 impl fmt::Display for SourceLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.start.fmt(f)?;
-        f.write_char(':')?;
-        if let Some(length) = self.length {
-            length.fmt(f)?;
-        } else {
-            f.write_str("-1")?;
-        }
-        f.write_char(':')?;
-        if let Some(index) = self.index {
-            index.fmt(f)?;
-        } else {
-            f.write_str("-1")?;
-        }
-        Ok(())
+        super::SourceLocation { start: Some(self.start), length: self.length, index: self.index }
+            .fmt(f)
     }
 }
 

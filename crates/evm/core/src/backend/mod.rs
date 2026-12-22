@@ -1274,7 +1274,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
 
     // ---- Snapshots ----
 
-    /// Captures the running context and every fork, and returns the snapshot ID.
+    /// Captures the running context and returns the snapshot ID.
     pub fn snapshot_state(&mut self, evm: &mut FoundryEvmFor<'_, FEN>) -> U256 {
         let id = self.lifecycle.snapshot(evm);
         trace!(target: "backend", "Created new snapshot {}", id);

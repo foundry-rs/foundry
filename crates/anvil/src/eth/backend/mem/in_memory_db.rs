@@ -2,17 +2,17 @@
 
 use crate::{
     eth::backend::db::{
-        AccountInfo, AccountState, BLOCKHASH_HISTORY, BlockEnv, BlockchainDb, Bytecode, Cache,
+        AccountInfo, AccountState, BLOCK_HASH_HISTORY, BlockEnv, BlockchainDb, Bytecode, Cache,
         CacheDB, DatabaseRef, DatabaseResult, Db, DbAccount, EmptyDb, MaybeForkedDatabase,
         MaybeFullDatabase, RevertStateSnapshotAction, SerializableAccountRecord, SerializableBlock,
         SerializableHistoricalStates, SerializableState, SerializableTransaction, StateDb,
         StateSnapshot, StateSnapshots, cache_block_hash,
     },
-    mem::state::{StateRootCache, state_root},
+    mem::state::{DirtyAccount, StateRootCache, record_dirty_changes, state_root},
 };
 use alloy_primitives::{
     Address, B256, Bytes, U256,
-    map::{AddressMap, B256Map, HashSet},
+    map::{AddressMap, B256Map},
 };
 use evm2::evm::BlockStateAccumulator;
 use imbl::HashMap as PersistentMap;
@@ -73,7 +73,7 @@ impl StateRootDb {
             self.block_hash_head = None;
             return;
         };
-        let min_number = head.saturating_sub(U256::from(BLOCKHASH_HISTORY));
+        let min_number = head.saturating_sub(U256::from(BLOCK_HASH_HISTORY));
         block_hashes.retain(|cached, _| *cached >= min_number && *cached <= head);
         self.block_hash_head = Some(head);
     }
@@ -83,15 +83,9 @@ impl StateRootDb {
 #[derive(Debug, Default)]
 pub(crate) struct HistoricalStateCache {
     state: Option<PersistentStateDb>,
-    dirty: AddressMap<DirtyHistoricalAccount>,
+    dirty: AddressMap<DirtyAccount>,
     /// Disables recording and snapshot caching; set when historical snapshots are never taken.
     disabled: bool,
-}
-
-#[derive(Debug, Default)]
-struct DirtyHistoricalAccount {
-    storage: HashSet<U256>,
-    reset_storage: bool,
 }
 
 impl HistoricalStateCache {
@@ -104,16 +98,7 @@ impl HistoricalStateCache {
         if self.disabled {
             return;
         }
-        for (address, delta) in changes.accounts() {
-            let dirty = self.dirty.entry(address).or_default();
-            dirty.reset_storage |= delta.original.is_none() || delta.current.is_none();
-        }
-        for address in changes.storage_wipes() {
-            self.dirty.entry(address).or_default().reset_storage = true;
-        }
-        for (key, _) in changes.storage() {
-            self.dirty.entry(key.address()).or_default().storage.insert(key.key());
-        }
+        record_dirty_changes(&mut self.dirty, changes);
     }
 
     pub(crate) fn record_account(&mut self, address: Address) {
@@ -136,7 +121,7 @@ impl HistoricalStateCache {
         }
         let Some(state) = &mut self.state else { return };
         if is_next {
-            let min_number = number.saturating_sub(U256::from(BLOCKHASH_HISTORY));
+            let min_number = number.saturating_sub(U256::from(BLOCK_HASH_HISTORY));
             if min_number > U256::ZERO {
                 state.block_hashes.remove(&(min_number - U256::ONE));
             }
@@ -145,7 +130,7 @@ impl HistoricalStateCache {
         }
 
         let head = state.block_hashes.keys().copied().max().map_or(number, |head| head.max(number));
-        let min_number = head.saturating_sub(U256::from(BLOCKHASH_HISTORY));
+        let min_number = head.saturating_sub(U256::from(BLOCK_HASH_HISTORY));
         state.block_hashes.retain(|cached, _| *cached >= min_number && *cached <= head);
         if number >= min_number {
             state.block_hashes.insert(number, hash);
@@ -453,7 +438,7 @@ impl Db for StateRootDb {
         let is_next =
             self.block_hash_head.is_some_and(|head| number == head.saturating_add(U256::ONE));
         if is_next {
-            let min_number = number.saturating_sub(U256::from(BLOCKHASH_HISTORY));
+            let min_number = number.saturating_sub(U256::from(BLOCK_HASH_HISTORY));
             if min_number > U256::ZERO {
                 self.inner.inner.cache.block_hashes.remove(&(min_number - U256::ONE));
             }
@@ -846,7 +831,7 @@ mod tests {
         }
 
         let block_hashes = &db.inner.inner.cache.block_hashes;
-        assert_eq!(block_hashes.len(), BLOCKHASH_HISTORY as usize + 1);
+        assert_eq!(block_hashes.len(), BLOCK_HASH_HISTORY as usize + 1);
         assert!(!block_hashes.contains_key(&U256::from(766)));
         assert!(block_hashes.contains_key(&U256::from(767)));
         assert!(block_hashes.contains_key(&U256::from(768)));
@@ -858,7 +843,7 @@ mod tests {
         db.insert_block_hash(U256::from(1_024), B256::from(U256::from(1_024)));
 
         let block_hashes = &db.inner.inner.cache.block_hashes;
-        assert_eq!(block_hashes.len(), BLOCKHASH_HISTORY as usize + 1);
+        assert_eq!(block_hashes.len(), BLOCK_HASH_HISTORY as usize + 1);
         assert!(!block_hashes.contains_key(&U256::from(767)));
         assert!(block_hashes.contains_key(&U256::from(768)));
         assert!(block_hashes.contains_key(&U256::from(1_024)));
@@ -888,7 +873,7 @@ mod tests {
 
     fn assert_block_hash_window(db: &StateRootDb, min: u64, head: u64) {
         let block_hashes = &db.inner.inner.cache.block_hashes;
-        assert_eq!(block_hashes.len(), BLOCKHASH_HISTORY as usize + 1);
+        assert_eq!(block_hashes.len(), BLOCK_HASH_HISTORY as usize + 1);
         assert!(
             block_hashes
                 .keys()

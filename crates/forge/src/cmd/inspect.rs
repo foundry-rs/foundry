@@ -12,7 +12,7 @@ use foundry_cli::{
     utils::LoadConfig,
 };
 use foundry_common::{
-    compile::{PathOrContractInfo, ProjectCompiler},
+    compile::{PathOrContractInfo, ProjectCompiler, dynamic_test_linking_keeps_native},
     find_matching_contract_artifact, find_target_path, namespaced_storage, shell,
 };
 use foundry_compilers::{
@@ -108,6 +108,10 @@ impl InspectArgs {
             .external_compilers(&config)
             .external_artifacts(false)
             .target_files([target_path.clone()])
+            .dynamic_test_linking(
+                config.dynamic_test_linking
+                    && dynamic_test_linking_keeps_native(&project, &target_path),
+            )
             .quiet(true);
         if project.no_artifacts
             && project.cached

@@ -11,7 +11,7 @@ use std::fs;
 
 mod geiger;
 
-const SKIPPED_LINTS_WARNING: &str = "Warning: test and script files are only checked by `unsafe-cheatcode` and `environment-read-across-mutation`; all other lints are skipped for files under the configured `test` and `script` directories\n";
+const SKIPPED_LINTS_WARNING: &str = "Warning: test and script files are only checked by `unsafe-cheatcode`, `environment-read-across-mutation`, `nested-call-after-expect-revert`; all other lints are skipped for files under the configured `test` and `script` directories\n";
 
 const CONTRACT: &str = r#"
 // SPDX-License-Identifier: MIT
