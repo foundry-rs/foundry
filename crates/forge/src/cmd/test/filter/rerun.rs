@@ -32,7 +32,7 @@ pub(super) struct ScriptArtifact {
     version: Version,
     profile: String,
     /// Name matched during discovery if the final build dropped a suffix.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     selected_as: Option<String>,
     /// Keep distinct record keys when different builds take turns using the bare name.
     #[serde(skip)]
@@ -63,16 +63,15 @@ impl Default for RerunFailures {
 /// Coverage strips the project root from artifact keys before running tests.
 fn script_files<'a>(
     output: &'a ProjectCompileOutput,
-    path: &Path,
+    path: &'a Path,
     root: &Path,
-    suite: &str,
-) -> impl Iterator<Item = &'a ScriptFile> + use<'a> {
+    suite: &'a str,
+) -> impl Iterator<Item = &'a ScriptFile> {
     let name = original_name(suite);
     let source = source_name(path, root);
     [output.compiled_artifacts(), output.cached_artifacts()]
-        .map(|artifacts| artifacts.get(path).or_else(|| artifacts.get(source))?.get(name))
         .into_iter()
-        .flatten()
+        .filter_map(move |files| files.get(path).or_else(|| files.get(source))?.get(name))
         .flatten()
 }
 
@@ -100,11 +99,8 @@ impl FilterArgs {
 }
 
 impl ProjectPathsAwareFilter {
-    fn script_name(&self, file: &ScriptFile) -> Option<String> {
-        self.script_names
-            .get(&file.file)
-            .cloned()
-            .or_else(|| ConfigurableArtifacts::contract_name(&file.file))
+    fn script_name(&self, path: &Path) -> Option<String> {
+        self.script_names.get(path).cloned().or_else(|| ConfigurableArtifacts::contract_name(path))
     }
 
     /// Keep full signatures even when the active script build is ambiguous.
@@ -124,10 +120,10 @@ impl ProjectPathsAwareFilter {
             record.scripts.insert(key.to_owned(), saved.clone());
             return Some(key);
         }
-        let root = &self.paths.root;
-        let path = root.join(source);
-        let active = |file: &ScriptFile| {
-            if self.script_name(file)? != suite {
+        let path = self.paths.root.join(source);
+        let files = script_files(output, &path, &self.paths.root, suite);
+        let active = files.filter_map(|file| {
+            if self.script_name(&file.file)? != suite {
                 return None;
             }
             let job = (&file.version, file.profile.as_str());
@@ -139,8 +135,8 @@ impl ProjectPathsAwareFilter {
                 selected_as: (selected != suite).then(|| selected.to_owned()),
                 recorded_as: None,
             })
-        };
-        if let Ok(job) = script_files(output, &path, root, suite).filter_map(active).exactly_one() {
+        });
+        if let Ok(job) = active.exactly_one() {
             record.scripts.insert(contract.to_owned(), job);
         }
         Some(contract)
@@ -160,7 +156,7 @@ impl ProjectPathsAwareFilter {
         pattern: Option<&Regex>,
     ) -> (RerunFailures, Vec<String>) {
         let Some(record) = &self.rerun_failures else { return Default::default() };
-        if record.scripts.is_empty() && self.rerun_scripts().next().is_none() {
+        if record.scripts.is_empty() && self.recorded_scripts().next().is_none() {
             return Default::default();
         }
         let mut record = self.rerun_failures.take().unwrap();
@@ -186,15 +182,13 @@ impl ProjectPathsAwareFilter {
 
             let name = saved.and_then(|job| job.selected_as.as_deref()).unwrap_or(suite);
             let path = root.join(source);
-            let builds = script_files(output, &path, root, suite).filter_map(|file| {
+            let files = script_files(output, &path, root, suite).filter(|file| {
                 let job = (&file.version, file.profile.as_str());
-                if !saved.map_or_else(|| matches_legacy_job(suite, job), |s| s.job() == job) {
-                    return None;
-                }
-                input_importers(output.graph(), &path, job)
-                    .find(|(input, _)| self.matches_script_input(input))?;
-                Some((self.script_name(file)?, file))
+                saved.map_or_else(|| matches_legacy_job(suite, job), |s| s.job() == job)
+                    && input_importers(output.graph(), &path, job)
+                        .any(|(input, _)| self.matches_script_input(input))
             });
+            let builds = files.filter_map(|file| Some((self.script_name(&file.file)?, file)));
             let builds = if self.matches_path(source) { builds.collect_vec() } else { Vec::new() };
             if builds.is_empty() {
                 if self.args().matches_path(source)
@@ -231,14 +225,13 @@ impl ProjectPathsAwareFilter {
                     record.scripts.entry(key.clone()).or_insert_with(job);
                     record.failures.push(RerunFailure { contract: key.clone(), test });
                 };
-                for failure in group {
-                    let test = &failure.test;
+                for RerunFailure { test, .. } in group {
                     if !include || test.contains('(') {
                         bind(test.clone());
-                    } else if let Some(functions) =
-                        file.artifact.abi.as_ref().and_then(|abi| abi.function(test))
+                    } else if let Some(abi) = &file.artifact.abi
+                        && let Some(overloads) = abi.function(test)
                     {
-                        functions.iter().map(Function::signature).for_each(&mut bind);
+                        overloads.iter().map(Function::signature).for_each(&mut bind);
                     }
                 }
             }

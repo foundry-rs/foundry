@@ -283,11 +283,10 @@ impl ProjectPathsAwareFilter {
         let failures = &record.failures;
         let index = &mut self.rerun_by_contract;
         index.clear();
-        let mut start = 0;
         for group in failures.chunk_by(|a, b| a.contract == b.contract) {
             let name = original_name(get_contract_name(&group[0].contract));
-            index.entry(name.to_owned()).or_default().extend(start..start + group.len());
-            start += group.len();
+            let range = failures.subslice_range(group).unwrap();
+            index.entry(name.to_owned()).or_default().extend(range);
         }
         self.rerun_failures = Some(record);
     }
@@ -302,7 +301,7 @@ impl ProjectPathsAwareFilter {
     }
 
     /// Imported scripts in the failure record, including ones excluded by path filters.
-    fn rerun_scripts(&self) -> impl Iterator<Item = &Path> {
+    fn recorded_scripts(&self) -> impl Iterator<Item = &Path> {
         self.rerun_failures()
             .into_iter()
             .flatten()
@@ -314,7 +313,7 @@ impl ProjectPathsAwareFilter {
 
     /// The importer of a selected script can be outside --match-path.
     pub(super) fn reruns_scripts(&self) -> bool {
-        self.rerun_scripts().any(|path| self.matches_path(path))
+        self.recorded_scripts().any(|path| self.matches_path(path))
     }
 
     /// Script inputs outside both discovery roots are only built directly by coverage.

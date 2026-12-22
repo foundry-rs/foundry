@@ -33,7 +33,7 @@ use chrono::Utc;
 use clap::{Parser, ValueEnum, ValueHint};
 use dialoguer::{Select, console::Term};
 use evm2::interpreter::opcode::OpCode;
-use eyre::{Context, OptionExt, Result, bail};
+use eyre::{Context, OptionExt, Result, bail, ensure};
 use foundry_cli::{
     opts::{BuildOpts, EvmArgs, GlobalArgs, TracingArgs},
     utils::{self, FoundryPathExt, LoadConfig, parse_uint},
@@ -49,7 +49,7 @@ use foundry_common::{
 use foundry_compilers::{
     Artifact, ArtifactId, Graph, ProjectCompileOutput,
     artifacts::{
-        BytecodeObject, ConfigurableContractArtifact, Source, ast::NodeType,
+        ConfigurableContractArtifact, Source, ast::NodeType,
         output_selection::ContractOutputSelection,
     },
     compilers::{
@@ -330,15 +330,10 @@ pub(super) struct TestInputs {
 }
 
 impl TestInputs {
-    /// Keep importers outside --match-path unless explicitly excluded.
-    fn script_rerun_roots(
-        config: &Config,
-        filter: &ProjectPathsAwareFilter,
-    ) -> impl Iterator<Item = PathBuf> {
+    fn roots(config: &Config) -> impl Iterator<Item = PathBuf> {
         [&config.src, &config.test]
             .into_iter()
             .flat_map(|root| source_files_iter(root, MultiCompilerLanguage::FILE_EXTENSIONS))
-            .filter(|path| filter.matches_script_input(path))
     }
 
     pub(super) fn collect(
@@ -1618,11 +1613,7 @@ impl TestArgs {
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
-                .source_order_fallback(
-                    source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
-                        source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
-                    ),
-                )
+                .source_order_fallback(TestInputs::roots(config))
                 .quiet(true),
         )?;
         if output.has_compiler_errors() {
@@ -1647,18 +1638,10 @@ impl TestArgs {
         test_filter: &mut ProjectPathsAwareFilter,
         symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
     ) -> Result<(BTreeSet<PathBuf>, InputVersions, Option<Arc<InlineConfig>>)> {
-        let src_files = || source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS);
-        let test_files = || source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS);
-
-        // An empty filter doesn't filter out anything.
-        // We can still optimize slightly by excluding scripts.
-        if test_filter.is_empty() {
-            return Ok((src_files().chain(test_files()).collect(), InputVersions::new(), None));
-        }
-        // Pruning inputs can drop a script suite's compiler suffix or move its importer to
-        // another compiler, so rerun script failures with the full test build.
-        if test_filter.reruns_scripts() {
-            let files = TestInputs::script_rerun_roots(config, test_filter).collect();
+        // Pruning importers can change a failed script's compiler or its suite name.
+        if test_filter.is_empty() || test_filter.reruns_scripts() {
+            let files =
+                TestInputs::roots(config).filter(|p| test_filter.matches_script_input(p)).collect();
             return Ok((files, InputVersions::new(), None));
         }
 
@@ -1840,7 +1823,8 @@ impl TestArgs {
             let compiler = compiler().external_artifacts(false);
             // A rerun must honor path exclusions even when no built-in file matches.
             let compiler = if filter.reruns_scripts() {
-                compiler.files(TestInputs::script_rerun_roots(&config, &filter))
+                compiler
+                    .files(TestInputs::roots(&config).filter(|p| filter.matches_script_input(p)))
             } else if rerun
                 || (filter.args().path_pattern.is_some()
                     && config.extra_output.is_empty()
@@ -1867,13 +1851,7 @@ impl TestArgs {
                 let compiler = if filter.is_empty() {
                     compiler()
                 } else {
-                    compiler().source_order_fallback(
-                        source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
-                            .chain(source_files_iter(
-                                &config.test,
-                                MultiCompilerLanguage::FILE_EXTENSIONS,
-                            )),
-                    )
+                    compiler().source_order_fallback(TestInputs::roots(&config))
                 };
                 compiler.files(files.iter().cloned()).input_versions(&versions).compile(&project)
             };
@@ -2082,25 +2060,20 @@ impl TestArgs {
             resolved.bind_script_jobs(output, self.filter.test_pattern.as_ref());
         let filter = &resolved;
         if !problems.is_empty() {
-            let runnable = matching_test_contracts(output, &config, &matcher, filter).any(
-                |(id, artifact, abi)| {
-                    if self.fuzz_only
-                        && matcher.matching_test_functions(filter, &id, abi, true).next().is_none()
-                    {
-                        return false;
-                    }
-                    if self.list {
-                        is_runnable_test_contract(output, &config, &id, artifact, abi)
-                    } else {
-                        artifact
-                            .get_bytecode_object()
-                            .is_some_and(|code| code.is_unlinked() || code.is_non_empty_bytecode())
-                    }
-                },
-            );
-            if !runnable {
-                bail!("{}", problems.join("\n"));
-            }
+            let mut contracts = matching_test_contracts(output, &config, &matcher, filter);
+            let runnable = contracts.any(|(id, artifact, abi)| {
+                if self.fuzz_only
+                    && matcher.matching_test_functions(filter, &id, abi, true).next().is_none()
+                {
+                    return false;
+                }
+                if self.list {
+                    is_runnable_test_contract(output, &config, &id, artifact, abi)
+                } else {
+                    has_creation_code(artifact)
+                }
+            });
+            ensure!(runnable, "{}", problems.join("\n"));
             for problem in problems {
                 sh_warn!("{problem}. Keeping the failure for the next rerun.")?;
             }
@@ -3478,6 +3451,12 @@ fn is_runnable_test_contract(
     })
 }
 
+fn has_creation_code(artifact: &ConfigurableContractArtifact) -> bool {
+    artifact
+        .get_bytecode_object()
+        .is_some_and(|code| code.is_unlinked() || code.is_non_empty_bytecode())
+}
+
 /// Returns the deployable contracts in `output` that match `filter`, with project-relative ids.
 fn matching_test_contracts<'a>(
     output: &'a ProjectCompileOutput,
@@ -3536,12 +3515,7 @@ fn matching_fuzz_replay_targets(
     let matcher = TestFunctionMatcher::new(config, inline_config, None);
     let mut targets = Vec::new();
     for (id, artifact, abi) in matching_test_contracts(output, config, &matcher, filter) {
-        let has_creation_code =
-            artifact.get_bytecode_object().is_some_and(|object| match object.as_ref() {
-                BytecodeObject::Bytecode(bytecode) => !bytecode.is_empty(),
-                BytecodeObject::Unlinked(_) => true,
-            });
-        if !has_creation_code {
+        if !has_creation_code(artifact) {
             continue;
         }
         let contract = id.identifier();
