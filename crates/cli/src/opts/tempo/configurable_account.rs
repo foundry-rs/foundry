@@ -260,7 +260,7 @@ impl TempoOpts {
     /// serves Tempo, for a `chain` that does not identify as Tempo.
     ///
     /// The chain ID of a local Tempo node such as Anvil does not identify it, so the RPC is asked,
-    /// unless a network is configured. Other wallets and known public chains cost no request.
+    /// unless another network is configured. Other wallets and known public chains cost no request.
     pub async fn linked_account_on_tempo(
         &self,
         config: &Config,
@@ -271,12 +271,12 @@ impl TempoOpts {
         if matches!(self.configurable.linked_account(wallet), Ok(None)) {
             return Ok(false);
         }
-        if config.networks.has_network_selection() {
-            return Ok(config.networks.execution_network().is_tempo());
-        }
+        let other_network = config.networks.has_network_selection()
+            && !config.networks.execution_network().is_tempo();
         let local_or_unknown =
             matches!(chain.named(), None | Some(NamedChain::Dev | NamedChain::AnvilHardhat));
         Ok(local_or_unknown
+            && !other_network
             && !config.eth_rpc_curl
             && active_tempo_hardfork(&get_provider(config)?).await.is_ok())
     }

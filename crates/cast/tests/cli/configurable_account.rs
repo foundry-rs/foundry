@@ -1323,12 +1323,10 @@ async fn tempo_t14_linked_keystore_detects_local_node(prj: _, cmd: _) {
     // `--chain` names the local chain as the RPC does.
     let sending = format!("Sending as Tempo configurable account {account}\n");
     for args in [&[][..], &["--chain", "31337"]] {
-        let (_, stderr) = run("send", &rpc, args);
-        assert!(stderr.starts_with(&sending), "{stderr}");
+        assert_data_eq!(run("send", &rpc, args).1, sending.clone());
         assert_eq!(last_receipt(&provider).await["from"], serde_json::json!(account));
     }
-    let (_, stderr) = run("mktx", &rpc, &[]);
-    assert!(stderr.starts_with(&sending), "{stderr}");
+    assert_data_eq!(run("mktx", &rpc, &[]).1, sending);
     let explicit = account.to_string();
     let explicit = ["--tempo.configurable-account", explicit.as_str()];
     for command in ["estimate", "access-list"] {
