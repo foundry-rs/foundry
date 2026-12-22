@@ -727,7 +727,9 @@ contract ConstantTernary is Test {
     // A ternary forks when the path constraints already decide what a fork would see. Arms that
     // earlier checks fixed to constants stay concrete for an opcode that needs a concrete operand,
     // and an arm that a fixed condition rules out does not count against the depth limit, which
-    // here leaves room for the arm that runs but not for the longer one.
+    // here leaves room for the arm that runs but not for the longer one. An earlier order
+    // comparison of the same two words decides the condition too, also when one side compares them
+    // masked to a width the path already bounds them below.
     prj.add_test(
         "ConstrainedTernary.t.sol",
         r#"
@@ -738,12 +740,63 @@ contract ConstrainedTernary {
         assert(blobhash(c ? a : b) == bytes32(0));
     }
 
-    /// forge-config: default.symbolic.max_depth = 194
+    /// forge-config: default.symbolic.max_depth = 195
     function checkUnreachableArmDepth(uint256 x, uint256 a) public pure {
         if (x != 0) return;
         uint256 y;
         unchecked {
             y = x == 0 ? a : (((a + 700) * 55 + 99) ^ 800) + 99;
+        }
+        assert(y == a);
+    }
+
+    /// forge-config: default.symbolic.max_depth = 211
+    function checkOrderFromReturnDepth(uint256 a, uint256 b) public pure {
+        if (a >= b) return;
+        uint256 y;
+        unchecked {
+            y = a > b ? (((a + 700) * 55 + 99) ^ 800) + 99 : a;
+        }
+        assert(y == a);
+    }
+
+    /// forge-config: default.symbolic.max_depth = 215
+    function checkOrderFromBranchDepth(uint256 a, uint256 b) public pure {
+        if (a < b) {
+            uint256 y;
+            unchecked {
+                y = a > b ? (((a + 700) * 55 + 99) ^ 800) + 99 : a;
+            }
+            assert(y == a);
+        }
+    }
+
+    /// forge-config: default.symbolic.max_depth = 210
+    function checkReversedOrderDepth(uint256 a, uint256 b) public pure {
+        if (a >= b) return;
+        uint256 y;
+        unchecked {
+            y = b > a ? a : (((a + 700) * 55 + 99) ^ 800) + 99;
+        }
+        assert(y == a);
+    }
+
+    /// forge-config: default.symbolic.max_depth = 228
+    function checkMaskedOrderDepth(uint256 a, uint256 b) public pure {
+        if (a >= 1 << 160 || b >= 1 << 160 || a >= b) return;
+        uint256 y;
+        unchecked {
+            y = uint160(a) > uint160(b) ? ((((a + 700) * 55 + 99) ^ 800) + 99) : a;
+        }
+        assert(y == a);
+    }
+
+    /// forge-config: default.symbolic.max_depth = 227
+    function checkMaskedFactDepth(uint256 a, uint256 b) public pure {
+        if (a >= 1 << 160 || b >= 1 << 160 || uint160(a) >= uint160(b)) return;
+        uint256 y;
+        unchecked {
+            y = a > b ? ((((a + 700) * 55 + 99) ^ 800) + 99) : a;
         }
         assert(y == a);
     }
@@ -753,7 +806,9 @@ contract ConstrainedTernary {
     // A merged ternary whose operands become fixed only after the merge, or under its own branch
     // condition, splits on its condition when it reaches an opcode or cheatcode that needs or
     // benefits from a concrete operand, such as `BLOBHASH`, a storage key, a memory allocation
-    // length, `svm.createBytes`/`svm.createString`, or `vm.mockCall`/`vm.mockCallRevert`.
+    // length, `svm.createBytes`/`svm.createString`, or `vm.mockCall`/`vm.mockCallRevert`. A query
+    // that compares words from both arms of one merged swap is refuted under each value of its
+    // condition without an SMT call, while a mismatch under one value still gives a counterexample.
     prj.add_test(
         "PostMergeTernary.t.sol",
         r#"
@@ -838,6 +893,29 @@ contract PostMergeTernary is Test {
         vm.mockCallRevert(callee, bytes(hex"11223344"), bytes(hex"deadbeef"));
         (bool ok,) = callee.staticcall(hex"11223344");
         assert(!ok);
+    }
+}
+
+contract PostMergeDistance {
+    /// forge-config: default.symbolic.max_solver_queries = 5
+    function checkMergedSwapDistance(uint160 a, uint160 b) public pure {
+        (uint160 lower, uint160 upper) = (a, b);
+        if (lower > upper) (lower, upper) = (upper, lower);
+        uint256 distance;
+        unchecked {
+            distance = a > b ? a - b : b - a;
+        }
+        assert(upper - lower == distance);
+    }
+
+    function checkMergedSwapDistanceOffByOne(uint160 a, uint160 b) public pure {
+        (uint160 lower, uint160 upper) = (a, b);
+        if (lower > upper) (lower, upper) = (upper, lower);
+        uint256 distance;
+        unchecked {
+            distance = a > b ? a - b : b - a + 1;
+        }
+        assert(upper - lower == distance);
     }
 }
 "#,
@@ -1029,8 +1107,13 @@ Suite result: ok. 8 passed; 0 failed; 0 skipped; [ELAPSED]
 [PASS] checkTernaryInLoop(uint256,uint8,uint8) ([METRICS])
 [PASS] checkZeroOneTernaryLength(uint256) ([METRICS])
 "#,
-            r#"Ran 2 tests for test/ConstrainedTernary.t.sol:ConstrainedTernary
+            r#"Ran 7 tests for test/ConstrainedTernary.t.sol:ConstrainedTernary
 [PASS] checkConstrainedTernaryIndex(bool,uint256,uint256) ([METRICS])
+[PASS] checkMaskedFactDepth(uint256,uint256) ([METRICS])
+[PASS] checkMaskedOrderDepth(uint256,uint256) ([METRICS])
+[PASS] checkOrderFromBranchDepth(uint256,uint256) ([METRICS])
+[PASS] checkOrderFromReturnDepth(uint256,uint256) ([METRICS])
+[PASS] checkReversedOrderDepth(uint256,uint256) ([METRICS])
 [PASS] checkUnreachableArmDepth(uint256,uint256) ([METRICS])
 "#,
             r#"Ran 9 tests for test/PostMergeTernary.t.sol:PostMergeTernary
@@ -1043,6 +1126,10 @@ Suite result: ok. 8 passed; 0 failed; 0 skipped; [ELAPSED]
 [PASS] checkPostMergeTernaryStorageKey(bool,address,address) ([METRICS])
 [PASS] checkPostMergeZeroConditionIndex(uint256,uint256) ([METRICS])
 [PASS] checkSingleConstantArmKeyBeforeBranch(uint256,address) ([METRICS])
+"#,
+            r#"Ran 2 tests for test/PostMergeTernary.t.sol:PostMergeDistance
+[PASS] checkMergedSwapDistance(uint160,uint160) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMergedSwapDistanceOffByOne(uint160,uint160) ([METRICS])
 "#,
         ],
     );

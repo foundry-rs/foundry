@@ -86,6 +86,7 @@ reqwest.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
 tower.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 # bin
 foundry-cli.workspace = true

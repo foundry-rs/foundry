@@ -706,7 +706,7 @@ impl SymBoolExpr {
         &self,
         visitor: &mut impl FnMut(&SymExpr) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        visit_unique(None, Some(self), visitor)
+        visit_unique(std::iter::empty(), std::iter::once(self), visitor)
     }
 
     /// Returns whether any word node satisfies `visitor`, visiting each distinct node once.
@@ -867,6 +867,21 @@ impl SymCmpOp {
             Self::Sgt => I256::from_raw(left) > I256::from_raw(right),
         }
     }
+
+    /// Returns `(small, large, strict)` for an unsigned order comparison of `left` and `right`.
+    pub(crate) const fn unsigned_order<'a>(
+        self,
+        left: &'a SymExpr,
+        right: &'a SymExpr,
+    ) -> Option<(&'a SymExpr, &'a SymExpr, bool)> {
+        match self {
+            Self::Ult => Some((left, right, true)),
+            Self::Ugt => Some((right, left, true)),
+            Self::Ule => Some((left, right, false)),
+            Self::Uge => Some((right, left, false)),
+            Self::Eq | Self::Slt | Self::Sgt => None,
+        }
+    }
 }
 
 /// Returns the constant upper bound a comparison places on `expr`, when it fits a `usize`.
@@ -895,8 +910,8 @@ fn cmp_upper_bound_usize(
 /// Expressions are hash-consed DAGs, so each distinct node is visited once. A tree walk would
 /// revisit shared subexpressions, which grows exponentially along chains such as nested hashes.
 pub(crate) fn visit_unique<'a, B>(
-    word: Option<&'a SymExpr>,
-    condition: Option<&'a SymBoolExpr>,
+    words: impl IntoIterator<Item = &'a SymExpr>,
+    conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
     mut visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
     enum Node<'a> {
@@ -904,9 +919,11 @@ pub(crate) fn visit_unique<'a, B>(
         Bool(&'a SymBoolExpr),
     }
 
-    let mut pending = Vec::new();
-    pending.extend(word.map(Node::Word));
-    pending.extend(condition.map(Node::Bool));
+    let mut pending = conditions.into_iter().map(Node::Bool).collect::<Vec<_>>();
+    pending.reverse();
+    let word_start = pending.len();
+    pending.extend(words.into_iter().map(Node::Word));
+    pending[word_start..].reverse();
     let mut visited_bools = HashSet::<&SymBoolExpr>::default();
     let mut visited_words = HashSet::<&SymExpr>::default();
     while let Some(node) = pending.pop() {

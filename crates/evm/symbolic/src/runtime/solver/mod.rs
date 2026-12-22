@@ -3,6 +3,7 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader, Read},
+    ops::ControlFlow,
     process::{Child, ChildStdin},
     sync::{
         OnceLock,
@@ -12,12 +13,14 @@ use std::{
 };
 use wait_timeout::ChildExt;
 
+mod congruence;
 mod fallback;
 mod normalize;
 mod reasoning;
 mod smt;
 mod storage;
 
+use congruence::CongruencePlan;
 use fallback::{checked_mul_guard_branch_model, hard_arith_fallback_first_vars};
 use normalize::{
     NormalizationCache, constraints_are_directly_unsat, normalize_constraints_for_solver_cached,
@@ -356,19 +359,18 @@ impl SmtLibSubprocessSolver {
         // checked against `constraints`, and a miss asks for a model of the whole conjunction.
         let normalized =
             normalize_constraints_for_solver_cached(cx, constraints, &mut self.normalization_cache);
-        let groups = independent_constraint_groups(&normalized);
+        let mut congruence = (normalized.len() > 1).then(|| CongruencePlan::new(&normalized));
+        let groups = congruence
+            .as_ref()
+            .map_or_else(Vec::new, |plan| independent_constraint_groups(&normalized, plan));
         if groups.len() > 1 {
             let mut model = SymbolicModel::default();
             for group in &groups {
-                if eval_model_constraints(group, &SymbolicModel::default()) {
+                if let Some(zeros) = zero_model(group) {
                     // Name each variable, as a solver model does, so replay sets it.
-                    let mut vars = SymbolicVars::default();
-                    for constraint in group {
-                        constraint.collect_eval_vars(&mut vars);
-                    }
-                    model.extend(vars.into_iter().map(|var| (var, U256::ZERO)));
+                    model.extend(zeros);
                 } else {
-                    match self.model_normalized(cx, group, group) {
+                    match self.model_normalized(cx, group, group, None) {
                         Ok(assignments) => model.extend(assignments),
                         // A group can miss a concrete witness (e.g. for an opaque Keccak) that
                         // the bounded search over the original constraints would find.
@@ -377,7 +379,7 @@ impl SmtLibSubprocessSolver {
                             | SymbolicError::SolverUnknown
                             | SymbolicError::InvalidKeccakModel,
                         ) => {
-                            return self.model_normalized(cx, constraints, &normalized);
+                            return self.model_normalized(cx, constraints, &normalized, congruence);
                         }
                         Err(err) => return Err(err),
                     }
@@ -390,7 +392,7 @@ impl SmtLibSubprocessSolver {
                 return Ok(model);
             }
         }
-        self.model_normalized(cx, constraints, &normalized)
+        self.model_normalized(cx, constraints, &normalized, congruence.take())
     }
 
     fn model_normalized(
@@ -398,6 +400,7 @@ impl SmtLibSubprocessSolver {
         cx: &mut SymCx,
         constraints: &[SymBoolExpr],
         smt_constraints: &[SymBoolExpr],
+        mut congruence: Option<CongruencePlan>,
     ) -> Result<SymbolicModel, SymbolicError> {
         let cache_key = smt_constraints.to_vec();
 
@@ -440,6 +443,7 @@ impl SmtLibSubprocessSolver {
         trace!(query_id = self.queries, constraint_count = constraints.len(), "solver model");
         let plan = StorageConsistencyPlan::prepare(cx, smt_constraints);
         let mut working_smt = if plan.has_substitutions() {
+            congruence = None;
             let substituted = plan.apply_substitutions(cx, smt_constraints);
             normalize_constraints_for_solver_cached(cx, &substituted, &mut self.normalization_cache)
         } else {
@@ -487,9 +491,18 @@ impl SmtLibSubprocessSolver {
             self.cache_sat_model(cache_key, model.clone());
             return Ok(model);
         }
+        if let Some(mut model) = zero_model(constraints) {
+            // Align model extraction with `is_sat_normalized`'s all-zero witness check before
+            // invoking external SMT on deep zero-satisfiable hash chains.
+            if plan.validate_or_repair_model(constraints, &mut model) {
+                self.cache_sat_model(cache_key, model.clone());
+                return Ok(model);
+            }
+        }
         if !plan.has_unresolved_aliases() {
             let validation = (!plan.has_substitutions()).then_some(constraints);
-            let output = self.query_normalized(cx, &working_smt, true, validation)?;
+            let output =
+                self.query_normalized(cx, &working_smt, true, validation, congruence.as_ref())?;
             return match first_line(&output) {
                 "sat" => {
                     let mut model =
@@ -515,7 +528,13 @@ impl SmtLibSubprocessSolver {
             if round > 0 {
                 self.begin_query()?;
             }
-            let output = self.query_normalized(cx, &working_smt, true, None)?;
+            let output = self.query_normalized(
+                cx,
+                &working_smt,
+                true,
+                None,
+                (round == 0).then_some(congruence.as_ref()).flatten(),
+            )?;
             match first_line(&output) {
                 "sat" => {
                     let mut model =
@@ -561,15 +580,17 @@ impl SmtLibSubprocessSolver {
         Err(SymbolicError::SolverUnknown)
     }
 
-    /// Decides the normalized groups of `constraints` that share no variable one at a time.
+    /// Decides the normalized groups of `constraints` that share no variable or congruent hash one
+    /// at a time.
     ///
     /// Normalization rewrites each conjunct with the facts of the others, so a branch condition
     /// that names many words can reduce to a comparison over a few, and the groups are taken
-    /// after it. The normalized conjunction is equivalent to `constraints`, and the solver sees
-    /// hashes as free symbols, so the conjunction is satisfiable exactly when each group is.
-    /// Each group then meets the caches, the local witnesses, and the solver on its own: a
-    /// branch reuses the cached result of the groups it leaves unchanged, and a witness for one
-    /// group no longer has to satisfy another group's conjuncts.
+    /// after it. Potentially congruent `Keccak` and `Hash` terms are linked into the same group,
+    /// and the solver sees hashes across distinct groups as independent uninterpreted symbols, so
+    /// the conjunction is satisfiable exactly when each group is. Each group then meets the
+    /// caches, the local witnesses, and the solver on its own: a branch reuses the cached result
+    /// of the groups it leaves unchanged, and a witness for one group no longer has to satisfy
+    /// another group's conjuncts.
     fn is_sat_inner(
         &mut self,
         cx: &mut SymCx,
@@ -577,11 +598,16 @@ impl SmtLibSubprocessSolver {
         defer_hard_arith_without_witness: bool,
     ) -> Result<BranchFeasibility, SymbolicError> {
         self.sat_queries += 1;
-        let normalized = normalize_sat_constraints(cx, constraints, &mut self.normalization_cache);
+        let (normalized, congruence) = normalize_sat_constraints_with_congruence(
+            cx,
+            constraints,
+            &mut self.normalization_cache,
+        );
         self.is_sat_normalized(
             cx,
             constraints,
             &normalized,
+            congruence,
             defer_hard_arith_without_witness,
             GroupSplitMode::All,
         )
@@ -592,6 +618,7 @@ impl SmtLibSubprocessSolver {
         cx: &mut SymCx,
         constraints: &[SymBoolExpr],
         smt_constraints: &[SymBoolExpr],
+        mut congruence: Option<CongruencePlan>,
         defer_hard_arith_without_witness: bool,
         split_mode: GroupSplitMode,
     ) -> Result<BranchFeasibility, SymbolicError> {
@@ -634,7 +661,8 @@ impl SmtLibSubprocessSolver {
             && !constraints.iter().any(SymBoolExpr::contains_gasleft);
         // Keep a single query for a whole path witnessed by zeros, including ABI width bounds.
         if split_mode != GroupSplitMode::None && !zero_witness && smt_constraints.len() > 1 {
-            let groups = independent_constraint_groups(smt_constraints);
+            let plan_ref = congruence.get_or_insert_with(|| CongruencePlan::new(smt_constraints));
+            let groups = independent_constraint_groups(smt_constraints, plan_ref);
             if groups.len() > 1 {
                 if split_mode == GroupSplitMode::All {
                     if !has_cross_group_storage_aliases(cx, &groups) {
@@ -646,7 +674,7 @@ impl SmtLibSubprocessSolver {
                             GroupSplitMode::None,
                         );
                     }
-                    let merged = storage_coupled_constraint_groups(cx, smt_constraints);
+                    let merged = storage_coupled_constraint_groups(cx, smt_constraints, plan_ref);
                     if merged.len() > 1 {
                         return self.check_independent_sat_groups(
                             cx,
@@ -668,6 +696,7 @@ impl SmtLibSubprocessSolver {
                         cx,
                         group,
                         group,
+                        None,
                         defer_hard_arith_without_witness,
                         GroupSplitMode::None,
                     ) {
@@ -709,6 +738,12 @@ impl SmtLibSubprocessSolver {
             }
         }
 
+        if !zero_witness && self.refuted_by_ite_split(cx, smt_constraints) {
+            trace!("is_sat: refuted by an ite split");
+            self.cache_sat_result(cache_key, false);
+            return Ok(BranchFeasibility::Unsat);
+        }
+
         self.begin_query()?;
         let _span = trace_span!(
             "solver_query",
@@ -721,11 +756,13 @@ impl SmtLibSubprocessSolver {
         let plan = StorageConsistencyPlan::prepare(cx, smt_constraints);
         let mut working_smt = if plan.has_substitutions() {
             let substituted = plan.apply_substitutions(cx, smt_constraints);
-            std::borrow::Cow::Owned(normalize_sat_constraints(
+            let (normalized, substituted_congruence) = normalize_sat_constraints_with_congruence(
                 cx,
                 &substituted,
                 &mut self.normalization_cache,
-            ))
+            );
+            congruence = substituted_congruence;
+            std::borrow::Cow::Owned(normalized)
         } else {
             std::borrow::Cow::Borrowed(smt_constraints)
         };
@@ -796,7 +833,8 @@ impl SmtLibSubprocessSolver {
             // A model of a satisfiable branch saves solving it again when the path asks for one.
             // z3 answers `unsat` before it fails the model request, which the solver tolerates.
             let want_model = self.commands()?.iter().all(SolverCommand::is_plain_z3);
-            let output = self.query_normalized(cx, &working_smt, want_model, None)?;
+            let output =
+                self.query_normalized(cx, &working_smt, want_model, None, congruence.as_ref())?;
             return match first_line(&output) {
                 "sat" => {
                     if want_model
@@ -828,7 +866,8 @@ impl SmtLibSubprocessSolver {
             if round > 0 {
                 self.begin_query()?;
             }
-            let output = self.query_normalized(cx, &working_smt, true, None)?;
+            let output =
+                self.query_normalized(cx, &working_smt, true, None, congruence.as_ref())?;
             match first_line(&output) {
                 "sat" => {
                     let mut model =
@@ -852,11 +891,14 @@ impl SmtLibSubprocessSolver {
                     }
                     let mut refined = working_smt.into_owned();
                     refined.extend(lemmas);
-                    working_smt = std::borrow::Cow::Owned(normalize_sat_constraints(
-                        cx,
-                        &refined,
-                        &mut self.normalization_cache,
-                    ));
+                    let (normalized, refined_congruence) =
+                        normalize_sat_constraints_with_congruence(
+                            cx,
+                            &refined,
+                            &mut self.normalization_cache,
+                        );
+                    congruence = refined_congruence;
+                    working_smt = std::borrow::Cow::Owned(normalized);
                     if constraints_are_directly_unsat(cx, &working_smt)
                         || product_monotonic_unsat_normalized(cx, &working_smt)
                     {
@@ -890,6 +932,7 @@ impl SmtLibSubprocessSolver {
                 cx,
                 group,
                 group,
+                None,
                 defer_hard_arith_without_witness,
                 child_split_mode,
             ) {
@@ -984,16 +1027,27 @@ impl SmtLibSubprocessSolver {
     }
 
     /// Sends already-normalized constraints to the configured solver portfolio.
-    pub(crate) fn query_normalized(
+    fn query_normalized(
         &mut self,
-        cx: &SymCx,
+        cx: &mut SymCx,
         smt_constraints: &[SymBoolExpr],
         model: bool,
         validation_constraints: Option<&[SymBoolExpr]>,
+        congruence: Option<&CongruencePlan>,
     ) -> Result<String, SymbolicError> {
         let timeout = self.query_timeout()?;
         self.smt_queries += 1;
         let build_started = Instant::now();
+        let owned_congruence;
+        let congruence = match congruence {
+            Some(plan) => plan,
+            None => {
+                owned_congruence = CongruencePlan::new(smt_constraints);
+                &owned_congruence
+            }
+        };
+        let smt_constraints = congruence.with_hash_congruence_axioms(cx, smt_constraints);
+        let smt_constraints = smt_constraints.as_ref();
         let mut vars = SymbolicVars::default();
         for constraint in smt_constraints {
             constraint.collect_vars(&mut vars);
@@ -1236,6 +1290,29 @@ impl SmtLibSubprocessSolver {
             self.timeout.filter(|timeout| *timeout > 0).map_or(left, |timeout| timeout.min(left)),
         ))
     }
+
+    /// Returns whether the query is false under both values of the condition of its first `Ite`,
+    /// as when it compares words from both arms of one merged branch.
+    fn refuted_by_ite_split(&mut self, cx: &mut SymCx, smt_constraints: &[SymBoolExpr]) -> bool {
+        let Some(condition) = smt_constraints.iter().find_map(|constraint| {
+            constraint
+                .visit_exprs(&mut |word| match word.kind() {
+                    SymExprKind::Ite(condition, _, _) => ControlFlow::Break(condition.clone()),
+                    _ => ControlFlow::Continue(()),
+                })
+                .break_value()
+        }) else {
+            return false;
+        };
+        let negated = condition.clone().not(cx);
+        [condition, negated].into_iter().all(|branch| {
+            let mut split = smt_constraints.to_vec();
+            split.push(branch);
+            normalize_sat_constraints(cx, &split, &mut self.normalization_cache)
+                .iter()
+                .any(|constraint| constraint.as_const() == Some(false))
+        })
+    }
 }
 
 fn cache_result<K, V>(cache: &mut HashMap<K, V>, key: K, value: V, max_entries: usize)
@@ -1245,6 +1322,21 @@ where
     if cache.len() < max_entries || cache.contains_key(&key) {
         cache.insert(key, value);
     }
+}
+
+/// Returns an all-zero assignment over every evaluation variable in `constraints` when zeros
+/// satisfy `constraints` and no conjunct depends on `gasleft()`.
+fn zero_model(constraints: &[SymBoolExpr]) -> Option<SymbolicModel> {
+    if constraints.iter().any(SymBoolExpr::contains_gasleft)
+        || !eval_model_constraints(constraints, &SymbolicModel::default())
+    {
+        return None;
+    }
+    let mut vars = SymbolicVars::default();
+    for constraint in constraints {
+        constraint.collect_eval_vars(&mut vars);
+    }
+    Some(vars.into_iter().map(|var| (var, U256::ZERO)).collect())
 }
 
 /// Returns the single-variable or else the bounded fallback witness of `working_smt` that
@@ -1261,10 +1353,13 @@ fn local_fallback_model(
         .or_else(|| fallback_bounded_model(working_smt).and_then(validated))
 }
 
-/// Splits `constraints` into groups that share no variable, each in the given order. A group
-/// keeps each hash with its input variables.
-fn independent_constraint_groups(constraints: &[SymBoolExpr]) -> Vec<Vec<SymBoolExpr>> {
-    build_constraint_groups(constraints, |_, _| {})
+/// Splits `constraints` into groups that share no variable or potentially congruent hash, each in
+/// the given order. A group keeps each hash with its input variables.
+fn independent_constraint_groups(
+    constraints: &[SymBoolExpr],
+    congruence: &CongruencePlan,
+) -> Vec<Vec<SymBoolExpr>> {
+    build_constraint_groups(constraints, congruence, |_, _| {})
 }
 
 /// Splits `constraints` into groups that share neither syntactic variables nor potentially-aliasing
@@ -1272,16 +1367,22 @@ fn independent_constraint_groups(constraints: &[SymBoolExpr]) -> Vec<Vec<SymBool
 fn storage_coupled_constraint_groups(
     cx: &mut SymCx,
     constraints: &[SymBoolExpr],
+    congruence: &CongruencePlan,
 ) -> Vec<Vec<SymBoolExpr>> {
-    build_constraint_groups(constraints, |first_with_var, parent| {
+    build_constraint_groups(constraints, congruence, |first_with_var, parent| {
         link_aliasing_storage_groups(cx, constraints, first_with_var, parent);
     })
 }
 
 fn build_constraint_groups(
     constraints: &[SymBoolExpr],
+    congruence: &CongruencePlan,
     link_extra: impl FnOnce(&HashMap<Symbol, usize>, &mut [usize]),
 ) -> Vec<Vec<SymBoolExpr>> {
+    if constraints.len() <= 1 {
+        return if constraints.is_empty() { Vec::new() } else { vec![constraints.to_vec()] };
+    }
+
     let mut parent = (0..constraints.len()).collect::<Vec<_>>();
     let mut first_with_var = HashMap::<Symbol, usize>::default();
     for (index, constraint) in constraints.iter().enumerate() {
@@ -1292,7 +1393,10 @@ fn build_constraint_groups(
             union_roots(&mut parent, first, index);
         }
     }
-    link_extra(&first_with_var, &mut parent);
+    if (1..parent.len()).any(|index| find_root(&mut parent, index) != 0) {
+        congruence.link_congruent_hash_groups(&first_with_var, &mut parent);
+        link_extra(&first_with_var, &mut parent);
+    }
 
     let mut groups = Vec::<Vec<SymBoolExpr>>::new();
     let mut group_of_root = HashMap::<usize, usize>::default();
@@ -1312,27 +1416,37 @@ fn normalize_sat_constraints(
     constraints: &[SymBoolExpr],
     normalization_cache: &mut NormalizationCache,
 ) -> Vec<SymBoolExpr> {
+    normalize_sat_constraints_with_congruence(cx, constraints, normalization_cache).0
+}
+
+fn normalize_sat_constraints_with_congruence(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+    normalization_cache: &mut NormalizationCache,
+) -> (Vec<SymBoolExpr>, Option<CongruencePlan>) {
     let constraints = remove_implied_monotonic_constraints(
         normalize_constraints_for_solver_cached(cx, constraints, normalization_cache),
     );
     remove_witnessed_isolated_hash_constraints(cx, constraints)
 }
 
-/// Removes independently satisfiable constraints over one opaque hash symbol.
+/// Removes independently satisfiable constraints over one uncoupled opaque hash symbol, returning
+/// any `CongruencePlan` that stays valid for the surviving constraints.
 ///
-/// SMT treats symbolic hashes as free bit-vector symbols. If a constraint's only SMT symbol is a
-/// hash unused by other constraints, a concrete witness proves that it cannot affect conjunction
+/// SMT treats symbolic hashes as uninterpreted bit-vector symbols coupled only by functional
+/// congruence axioms. If a constraint's only SMT symbol is a hash unused by other constraints and
+/// not coupled to another hash, a concrete witness proves that it cannot affect conjunction
 /// satisfiability. The witness is discarded because hash values are not replayable inputs.
 fn remove_witnessed_isolated_hash_constraints(
     cx: &mut SymCx,
     constraints: Vec<SymBoolExpr>,
-) -> Vec<SymBoolExpr> {
+) -> (Vec<SymBoolExpr>, Option<CongruencePlan>) {
     if !constraints.iter().any(|constraint| {
         constraint.visit_bool(|expr| {
             matches!(expr.kind(), SymExprKind::Keccak { .. } | SymExprKind::Hash { .. })
         })
     }) {
-        return constraints;
+        return (constraints, Some(CongruencePlan::default()));
     }
 
     let mut symbol_constraint_counts = HashMap::<Symbol, usize>::default();
@@ -1348,13 +1462,21 @@ fn remove_witnessed_isolated_hash_constraints(
         })
         .collect::<Vec<_>>();
 
-    constraints
+    if !hash_candidates.iter().any(|candidate| {
+        candidate.is_some_and(|sym| symbol_constraint_counts.get(&sym) == Some(&1))
+    }) {
+        return (constraints, None);
+    }
+
+    let plan = CongruencePlan::new(&constraints);
+    let coupled = plan.coupled_hash_symbols();
+    let filtered = constraints
         .into_iter()
         .zip(hash_candidates)
         .filter_map(|(constraint, candidate)| {
-            let Some(symbol) =
-                candidate.filter(|symbol| symbol_constraint_counts.get(symbol) == Some(&1))
-            else {
+            let Some(symbol) = candidate.filter(|symbol| {
+                symbol_constraint_counts.get(symbol) == Some(&1) && !coupled.contains(symbol)
+            }) else {
                 return Some(constraint);
             };
             let abstracted = constraint.fold_exprs(cx, &mut |cx, expr| match expr.kind() {
@@ -1368,11 +1490,14 @@ fn remove_witnessed_isolated_hash_constraints(
             let removable = fallback_single_var_model(std::slice::from_ref(&abstracted)).is_some();
             (!removable).then_some(constraint)
         })
-        .collect()
+        .collect::<Vec<_>>();
+    // Pruning only removes single-symbol constraints for uncoupled hashes, so every pair in
+    // `plan` stays valid for `filtered` without rebuilding it.
+    (filtered, Some(plan))
 }
 
 /// Collects variables as the SMT writer sees them, stopping at opaque hash leaves.
-fn collect_solver_vars(constraint: &SymBoolExpr, vars: &mut SymbolicVars) -> bool {
+pub(super) fn collect_solver_vars(constraint: &SymBoolExpr, vars: &mut SymbolicVars) -> bool {
     fn visit_bool(expr: &SymBoolExpr, vars: &mut SymbolicVars) -> bool {
         match expr.kind() {
             SymBoolExprKind::Const(_) => false,

@@ -253,6 +253,11 @@ impl SymbolicExecutor {
                         );
                         state_a.settle_fixed_addresses(&mut self.cx, &input.executor)?;
                         state_a.constraints = constraints_a;
+                        self.align_symbolic_created_accounts(
+                            &input.executor,
+                            &state_a,
+                            &mut state_b,
+                        )?;
                         // Both transactions end before their states are compared, which deletes
                         // the accounts they self-destructed.
                         state_a.world.clear_transaction_scoped_state(&mut self.cx);
@@ -280,6 +285,98 @@ impl SymbolicExecutor {
             }
         }
         Ok(None)
+    }
+
+    /// Aligns symbolic `CREATE2` placeholder accounts created on side B with matching side-A
+    /// accounts when the path constraints prove their address words are equal.
+    fn align_symbolic_created_accounts(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state_a: &PathState,
+        state_b: &mut PathState,
+    ) -> Result<(), SymbolicError> {
+        let created_a = state_a.world.created_account_addresses();
+        let created_b = state_b.world.created_account_addresses();
+        if created_a.is_empty() || created_b.is_empty() {
+            return Ok(());
+        }
+        let mut unmatched_a = created_a
+            .iter()
+            .copied()
+            .filter(|addr| !created_b.contains(addr))
+            .filter_map(|addr| state_a.world.placeholder_word(addr).map(|word| (addr, word)))
+            .collect::<Vec<_>>();
+        if unmatched_a.is_empty() {
+            return Ok(());
+        }
+        let unmatched_b = created_b
+            .iter()
+            .copied()
+            .filter(|addr| !created_a.contains(addr))
+            .filter_map(|addr| state_b.world.placeholder_word(addr).map(|word| (addr, word)))
+            .collect::<Vec<_>>();
+        if unmatched_b.is_empty() {
+            return Ok(());
+        }
+        let mut base_constraints = state_b.constraints.clone();
+        base_constraints.extend(self.unknown_call_axioms(
+            executor,
+            &state_a.unknown_calls,
+            &state_b.unknown_calls,
+        )?);
+        for (addr_b, word_b) in unmatched_b {
+            let word_b_addr = word_b.clone().address_operand(&mut self.cx);
+            let mut matched = None;
+            for (idx, (addr_a, word_a)) in unmatched_a.iter().enumerate() {
+                if state_b.world.representative_holds_state(*addr_a)
+                    || state_b.unknown_calls.iter().any(|call| {
+                        call.caller == *addr_a
+                            || call.caller_world.representative_holds_state(*addr_a)
+                    })
+                {
+                    continue;
+                }
+                let word_a_addr = word_a.clone().address_operand(&mut self.cx);
+                let neq = SymBoolExpr::eq(&mut self.cx, word_a_addr, word_b_addr.clone())
+                    .not(&mut self.cx);
+                let mut check = base_constraints.clone();
+                check.push(neq);
+                if matches!(self.is_sat_with_state(state_b, &check), Ok(false)) {
+                    matched = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = matched {
+                let (addr_a, _) = unmatched_a.remove(idx);
+                if state_a.world.balance_addresses().contains(&addr_a)
+                    || state_b.world.balance_addresses().contains(&addr_b)
+                    || state_a.unknown_calls.iter().any(|call| call.caller == addr_a)
+                    || state_b.unknown_calls.iter().any(|call| call.caller == addr_b)
+                {
+                    let bal_a = SymExpr::var(&mut self.cx, &format!("balance_{addr_a:?}"));
+                    let bal_b = SymExpr::var(&mut self.cx, &format!("balance_{addr_b:?}"));
+                    let eq = SymBoolExpr::eq(&mut self.cx, bal_a, bal_b);
+                    if !state_b.constraints.contains(&eq) {
+                        state_b.constraints.push(eq);
+                    }
+                }
+                state_b.world.settle_symbolic_address(&word_b, addr_b, Some(addr_a));
+                if let Some(logs) = &mut state_b.recorded_logs {
+                    for log in logs {
+                        log.remap_emitter(addr_b, addr_a);
+                    }
+                }
+                for call in &mut state_b.unknown_calls {
+                    if call.caller == addr_b {
+                        call.caller = addr_a;
+                    }
+                    if call.caller_world.representative_holds_state(addr_b) {
+                        call.caller_world.settle_symbolic_address(&word_b, addr_b, Some(addr_a));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns a counterexample where two successful paths return different data, checked before

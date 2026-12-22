@@ -407,6 +407,11 @@ where
         #[cfg(feature = "monad")]
         self.validate_monad_transaction_type(tx)?;
 
+        // EIP-7702 requires at least one authorization.
+        if tx.authorization_list().is_some_and(<[_]>::is_empty) {
+            return Err(HandlerError::EmptyAuthorizationList.into());
+        }
+
         // EIP-4844 structural validation
         if evm_env.cfg_env.spec >= SpecId::CANCUN && tx.is_eip4844() {
             // Heavy (blob validation) checks

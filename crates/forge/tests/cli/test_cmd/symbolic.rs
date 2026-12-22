@@ -15888,8 +15888,8 @@ contract SymbolicIntegerEncoding {
     );
     for optimized in [false, true] {
         let output = failing_contract_output(&prj, &mut cmd, "SymbolicIntegerEncoding", optimized);
+        assert_pass_without_smt(&output, "checkMulDivUp(uint128,uint128,uint128)", optimized);
         for signature in [
-            "checkMulDivUp(uint128,uint128,uint128)",
             "checkConstantProduct(uint112,uint112,uint112)",
             "checkTickMultiple(int24,int24)",
             "checkTickCompress(int24,int24)",

@@ -1,6 +1,6 @@
 //! Parent-chain selection and correlated withdrawal settlement.
 
-use super::abi::{IZoneOutbox, IZonePortal, OUTBOX};
+use super::abi::IZonePortal;
 use alloy_consensus::BlockHeader;
 use alloy_network::BlockResponse;
 use alloy_primitives::{Address, B256, keccak256};
@@ -12,6 +12,7 @@ use eyre::{Result, ensure, eyre};
 use foundry_common::sh_status;
 use std::time::Duration;
 use tempo_alloy::TempoNetwork;
+use tempo_contracts::zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS};
 
 /// L1 connection options, deliberately separate from the authenticated zone RPC.
 #[derive(Debug, Parser)]
@@ -104,7 +105,7 @@ pub(super) async fn wait_for_withdrawal(
     let logs = zone
         .get_logs(
             &Filter::new()
-                .address(OUTBOX)
+                .address(ZONE_OUTBOX_ADDRESS)
                 .event_signature(IZoneOutbox::WithdrawalRequested::SIGNATURE_HASH)
                 .from_block(zone_block)
                 .to_block(zone_block),
@@ -257,7 +258,10 @@ mod tests {
                 revealTo: Bytes::new(),
             };
             let request_log = Log {
-                inner: alloy_primitives::Log { address: OUTBOX, data: request.encode_log_data() },
+                inner: alloy_primitives::Log {
+                    address: ZONE_OUTBOX_ADDRESS,
+                    data: request.encode_log_data(),
+                },
                 transaction_hash: Some(zone_hash),
                 ..Default::default()
             };

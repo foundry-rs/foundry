@@ -1519,3 +1519,653 @@ Explored [..]
         );
     }
 }
+
+#[forgetest]
+fn equivalence_proves_create2_address_prediction(prj: _, cmd: _) {
+    prj.add_source(
+        "ClonePredictor.sol",
+        r#"
+contract ClonePredictorSol {
+    error Predicted(address addr);
+
+    function predict(address deployer, bytes32 salt, bytes32 initCodeHash)
+        external
+        pure
+        returns (address)
+    {
+        return address(
+            uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), deployer, salt, initCodeHash))))
+        );
+    }
+
+    function revertPredicted(address deployer, bytes32 salt, bytes32 initCodeHash)
+        external
+        pure
+    {
+        revert Predicted(
+            address(
+                uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), deployer, salt, initCodeHash))))
+            )
+        );
+    }
+}
+
+contract ClonePredictorAsm {
+    error Predicted(address addr);
+
+    function predict(address, bytes32 salt, bytes32 initCodeHash)
+        external
+        pure
+        returns (address predicted)
+    {
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, calldataload(0x04))
+            mstore8(add(ptr, 0x0b), 0xff)
+            mstore(add(ptr, 0x20), salt)
+            mstore(add(ptr, 0x40), initCodeHash)
+            predicted := and(keccak256(add(ptr, 0x0b), 0x55), sub(shl(160, 1), 1))
+        }
+    }
+
+    function revertPredicted(address, bytes32 salt, bytes32 initCodeHash)
+        external
+        pure
+    {
+        bytes4 selector = Predicted.selector;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, calldataload(0x04))
+            mstore8(add(ptr, 0x0b), 0xff)
+            mstore(add(ptr, 0x20), salt)
+            mstore(add(ptr, 0x40), initCodeHash)
+            let addr := and(keccak256(add(ptr, 0x0b), 0x55), sub(shl(160, 1), 1))
+            mstore(ptr, selector)
+            mstore(add(ptr, 0x04), addr)
+            revert(ptr, 0x24)
+        }
+    }
+}
+
+contract ClonePredictorWrongPrefix {
+    function predict(address deployer, bytes32 salt, bytes32 initCodeHash)
+        external
+        pure
+        returns (address)
+    {
+        return address(
+            uint160(uint256(keccak256(abi.encodePacked(bytes1(0xfe), deployer, salt, initCodeHash))))
+        );
+    }
+}
+"#,
+    );
+    let [sol, asm, wrong] = deployed_bytecodes(
+        &mut cmd,
+        ["ClonePredictorSol", "ClonePredictorAsm", "ClonePredictorWrongPrefix"],
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sol,
+            "--code-b",
+            &asm,
+            "--sig",
+            "predict(address,bytes32,bytes32)",
+        ])
+        .assert_success();
+
+    // 36-byte custom error revert data exercises byte-by-byte comparison on masked Keccak outputs.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sol,
+            "--code-b",
+            &asm,
+            "--sig",
+            "revertPredicted(address,bytes32,bytes32)",
+        ])
+        .assert_success();
+
+    let out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sol,
+            "--code-b",
+            &wrong,
+            "--sig",
+            "predict(address,bytes32,bytes32)",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(out.contains("Not equivalent"), "{out}");
+}
+
+#[forgetest]
+fn equivalence_proves_nested_eip712_and_precompile_hashes(prj: _, cmd: _) {
+    prj.add_source(
+        "Hasher.sol",
+        r#"
+contract HasherSol {
+    bytes32 internal constant TYPEHASH =
+        keccak256("Order(address maker,address taker,uint256 amount,uint256 nonce)");
+
+    function digest(
+        bytes32 domain,
+        address maker,
+        address taker,
+        uint256 amount,
+        uint256 nonce
+    ) external pure returns (bytes32) {
+        bytes32 structHash = keccak256(abi.encode(TYPEHASH, maker, taker, amount, nonce));
+        return keccak256(abi.encodePacked("\x19\x01", domain, structHash));
+    }
+
+    function taggedHashes(address account, bytes32 salt) external pure returns (uint160) {
+        bytes32 s = sha256(abi.encode(account, salt));
+        bytes20 r = ripemd160(abi.encode(account, s));
+        return uint160(uint256(s)) ^ uint160(r);
+    }
+}
+
+contract HasherAsm {
+    bytes32 internal constant TYPEHASH =
+        keccak256("Order(address maker,address taker,uint256 amount,uint256 nonce)");
+
+    function digest(
+        bytes32 domain,
+        address,
+        address,
+        uint256 amount,
+        uint256 nonce
+    ) external pure returns (bytes32 out) {
+        bytes32 typehash = TYPEHASH;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, typehash)
+            mstore(add(ptr, 0x20), calldataload(0x24))
+            mstore(add(ptr, 0x40), calldataload(0x44))
+            mstore(add(ptr, 0x60), amount)
+            mstore(add(ptr, 0x80), nonce)
+            let structHash := keccak256(ptr, 0xa0)
+
+            mstore(ptr, 0x1901)
+            mstore(add(ptr, 0x20), domain)
+            mstore(add(ptr, 0x40), structHash)
+            out := keccak256(add(ptr, 0x1e), 0x42)
+        }
+    }
+
+    function taggedHashes(address, bytes32 salt) external view returns (uint160 out) {
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, calldataload(0x04))
+            mstore(add(ptr, 0x20), salt)
+            if iszero(staticcall(gas(), 0x02, ptr, 0x40, add(ptr, 0x40), 0x20)) {
+                revert(0, 0)
+            }
+            let s := mload(add(ptr, 0x40))
+            mstore(ptr, calldataload(0x04))
+            mstore(add(ptr, 0x20), s)
+            if iszero(staticcall(gas(), 0x03, ptr, 0x40, add(ptr, 0x40), 0x20)) {
+                revert(0, 0)
+            }
+            let r := mload(add(ptr, 0x40))
+            out := and(xor(s, r), sub(shl(160, 1), 1))
+        }
+    }
+}
+
+contract HasherAsmSwapped {
+    bytes32 internal constant TYPEHASH =
+        keccak256("Order(address maker,address taker,uint256 amount,uint256 nonce)");
+
+    function digest(
+        bytes32 domain,
+        address,
+        address,
+        uint256 amount,
+        uint256 nonce
+    ) external pure returns (bytes32 out) {
+        bytes32 typehash = TYPEHASH;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, typehash)
+            mstore(add(ptr, 0x20), calldataload(0x24))
+            mstore(add(ptr, 0x40), calldataload(0x44))
+            mstore(add(ptr, 0x60), nonce)
+            mstore(add(ptr, 0x80), amount)
+            let structHash := keccak256(ptr, 0xa0)
+
+            mstore(ptr, 0x1901)
+            mstore(add(ptr, 0x20), domain)
+            mstore(add(ptr, 0x40), structHash)
+            out := keccak256(add(ptr, 0x1e), 0x42)
+        }
+    }
+}
+"#,
+    );
+    let [sol, asm, swapped] =
+        deployed_bytecodes(&mut cmd, ["HasherSol", "HasherAsm", "HasherAsmSwapped"]);
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sol,
+            "--code-b",
+            &asm,
+            "--sig",
+            "digest(bytes32,address,address,uint256,uint256)",
+        ])
+        .assert_success();
+
+    // Swapping `amount` and `nonce` keeps every constant byte equal, so the pair reaches the
+    // congruence antecedents, which must stay strong enough to leave this counterexample.
+    let swapped_out = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sol,
+            "--code-b",
+            &swapped,
+            "--sig",
+            "digest(bytes32,address,address,uint256,uint256)",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert!(swapped_out.contains("Not equivalent"), "{swapped_out}");
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sol,
+            "--code-b",
+            &asm,
+            "--sig",
+            "taggedHashes(address,bytes32)",
+        ])
+        .assert_success();
+}
+
+#[forgetest]
+fn equivalence_proves_permit_ecrecover_on_nested_eip712_digest(prj: _, cmd: _) {
+    prj.add_source(
+        "PermitTarget.sol",
+        r#"
+contract PermitTargetSol {
+    bytes32 internal constant PERMIT_TYPEHASH =
+        keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)");
+
+    mapping(address => uint256) public nonces;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function recover(
+        bytes32 domain,
+        address owner,
+        uint256 value,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external pure returns (address) {
+        bytes32 structHash = keccak256(abi.encode(PERMIT_TYPEHASH, owner, value));
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domain, structHash));
+        return ecrecover(digest, v, r, s);
+    }
+
+    function permit(
+        bytes32 domain,
+        address owner,
+        address spender,
+        uint256 value,
+        uint256 deadline,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external returns (address) {
+        require(owner != address(0));
+        uint256 nonce = nonces[owner]++;
+        bytes32 structHash =
+            keccak256(abi.encode(PERMIT_TYPEHASH, owner, spender, value, nonce, deadline));
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domain, structHash));
+        address signer = ecrecover(digest, v, r, s);
+        require(signer == owner);
+        allowance[owner][spender] = value;
+        return signer;
+    }
+}
+
+contract PermitTargetAsm {
+    bytes32 internal constant PERMIT_TYPEHASH =
+        keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)");
+
+    mapping(address => uint256) public nonces;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function recover(
+        bytes32 domain,
+        address,
+        uint256 value,
+        uint8,
+        bytes32 r,
+        bytes32 s
+    ) external view returns (address signer) {
+        bytes32 typehash = PERMIT_TYPEHASH;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, typehash)
+            mstore(add(ptr, 0x20), calldataload(0x24))
+            mstore(add(ptr, 0x40), value)
+            let structHash := keccak256(ptr, 0x60)
+
+            mstore(ptr, 0x1901)
+            mstore(add(ptr, 0x20), domain)
+            mstore(add(ptr, 0x40), structHash)
+            let digest := keccak256(add(ptr, 0x1e), 0x42)
+
+            mstore(ptr, digest)
+            mstore(add(ptr, 0x20), calldataload(0x64))
+            mstore(add(ptr, 0x40), r)
+            mstore(add(ptr, 0x60), s)
+            mstore(add(ptr, 0x80), 0)
+            if iszero(staticcall(gas(), 0x01, ptr, 0x80, add(ptr, 0x80), 0x20)) {
+                revert(0, 0)
+            }
+            signer := mul(mload(add(ptr, 0x80)), eq(returndatasize(), 0x20))
+        }
+    }
+
+    function permit(
+        bytes32 domain,
+        address owner,
+        address spender,
+        uint256 value,
+        uint256 deadline,
+        uint8,
+        bytes32 r,
+        bytes32 s
+    ) external returns (address signer) {
+        require(owner != address(0));
+        uint256 nonce = nonces[owner]++;
+        bytes32 typehash = PERMIT_TYPEHASH;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, typehash)
+            mstore(add(ptr, 0x20), calldataload(0x24))
+            mstore(add(ptr, 0x40), calldataload(0x44))
+            mstore(add(ptr, 0x60), value)
+            mstore(add(ptr, 0x80), nonce)
+            mstore(add(ptr, 0xa0), deadline)
+            let structHash := keccak256(ptr, 0xc0)
+
+            mstore(ptr, 0x1901)
+            mstore(add(ptr, 0x20), domain)
+            mstore(add(ptr, 0x40), structHash)
+            let digest := keccak256(add(ptr, 0x1e), 0x42)
+
+            mstore(ptr, digest)
+            mstore(add(ptr, 0x20), calldataload(0xa4))
+            mstore(add(ptr, 0x40), r)
+            mstore(add(ptr, 0x60), s)
+            mstore(add(ptr, 0x80), 0)
+            if iszero(staticcall(gas(), 0x01, ptr, 0x80, add(ptr, 0x80), 0x20)) {
+                revert(0, 0)
+            }
+            signer := mul(mload(add(ptr, 0x80)), eq(returndatasize(), 0x20))
+        }
+        require(signer == owner);
+        allowance[owner][spender] = value;
+        return signer;
+    }
+}
+"#,
+    );
+    let [sol, asm] = deployed_bytecodes(&mut cmd, ["PermitTargetSol", "PermitTargetAsm"]);
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sol,
+            "--code-b",
+            &asm,
+            "--sig",
+            "recover(bytes32,address,uint256,uint8,bytes32,bytes32)",
+        ])
+        .assert_success();
+
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &sol,
+            "--code-b",
+            &asm,
+            "--sig",
+            "permit(bytes32,address,address,uint256,uint256,uint8,bytes32,bytes32)",
+        ])
+        .assert_success();
+}
+
+#[forgetest]
+fn equivalence_aligns_symbolic_create2_placeholders(prj: _, cmd: _) {
+    prj.add_source(
+        "Create2PlaceholderAlign.sol",
+        r#"
+contract Child {
+    uint256 public value;
+
+    event Created(uint256 value);
+
+    constructor(uint256 v) {
+        value = v;
+        emit Created(v);
+    }
+
+    function bump() external {
+        unchecked {
+            value += 1;
+        }
+    }
+
+    function set(uint256 v) external {
+        value = v;
+    }
+
+    function touch(uint256) external {}
+
+    function ping() external view returns (uint256 v) {
+        assembly {
+            mstore(0, 0)
+            let ok := staticcall(gas(), 0x1234, 0, 0, 0, 32)
+            v := xor(ok, mload(0))
+        }
+    }
+}
+
+contract FactorySumSalt {
+    uint256 public observed;
+
+    function deploy(uint256 x, uint256 y, uint256 v) external {
+        uint256 s;
+        unchecked {
+            s = x + y;
+        }
+        require(y == 0);
+        new Child{salt: bytes32(s)}(v);
+    }
+
+    function deployTouchPingReset(uint256 x, uint256 y) external {
+        uint256 s;
+        unchecked {
+            s = x + y;
+        }
+        require(y == 0);
+        Child child = new Child{salt: bytes32(s)}(0);
+        child.touch(1);
+        observed = child.ping();
+        child.set(0);
+    }
+
+    function deploySetPingReset(uint256 x, uint256 y) external {
+        uint256 s;
+        unchecked {
+            s = x + y;
+        }
+        require(y == 0);
+        Child child = new Child{salt: bytes32(s)}(0);
+        child.set(1);
+        observed = child.ping();
+        child.set(0);
+    }
+}
+
+contract FactoryDirectSalt {
+    uint256 public observed;
+
+    function deploy(uint256 x, uint256 y, uint256 v) external {
+        require(y == 0);
+        new Child{salt: bytes32(x)}(v);
+    }
+
+    function deployTouchPingReset(uint256 x, uint256 y) external {
+        require(y == 0);
+        Child child = new Child{salt: bytes32(x)}(0);
+        child.set(1);
+        observed = child.ping();
+        child.set(0);
+    }
+
+    function deploySetPingReset(uint256 x, uint256 y) external {
+        require(y == 0);
+        Child child = new Child{salt: bytes32(x)}(0);
+        child.set(1);
+        observed = child.ping();
+        child.set(0);
+    }
+}
+
+contract FactoryDirectSaltMutatesChild {
+    function deploy(uint256 x, uint256 y, uint256 v) external {
+        require(y == 0);
+        Child child = new Child{salt: bytes32(x)}(v);
+        child.bump();
+    }
+}
+"#,
+    );
+
+    for via_ir in [false, true] {
+        prj.update_config(|config| {
+            config.via_ir = via_ir;
+            config.optimizer = Some(via_ir);
+        });
+        let [sum_salt, direct_salt, mutates_child] = deployed_bytecodes(
+            &mut cmd,
+            ["FactorySumSalt", "FactoryDirectSalt", "FactoryDirectSaltMutatesChild"],
+        );
+
+        // The two factories compute provably equal CREATE2 addresses from syntactically distinct
+        // salt expressions (`x + y` with `y == 0` vs `x`), so side A and side B allocate distinct
+        // symbolic placeholders. Aligning them proves equivalence including child storage and logs.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &direct_salt,
+                "--sig",
+                "deploy(uint256,uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_success()
+            .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+        // Negative control: once aligned onto the same account, a post-deploy storage mutation on
+        // the created contract still yields a replay-confirmed counterexample.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &mutates_child,
+                "--sig",
+                "deploy(uint256,uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_failure()
+            .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: returned [..]
+  code-b: returned [..]
+  storage slot 0x0 of [..]: code-a [..], code-b [..]
+Explored [..]
+
+"#]]);
+
+        // Negative control for `caller_world` settlement: side B writes `child.value = 1` before
+        // `child.ping()` (which staticcalls an unknown account that could observe `child`) and
+        // resets it to `0` afterwards, while side A leaves `child.value = 0` across `ping`.
+        // Settling `caller_world` keeps the two call snapshots distinct so this must not report
+        // equivalent.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &direct_salt,
+                "--sig",
+                "deployTouchPingReset(uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_failure()
+            .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code[..]
+
+"#]]);
+
+        // Matching positive control: when both sides write `child.value = 1` before `ping` and
+        // reset to `0` afterwards, settling `caller_world` and equating pre-state balances proves
+        // equivalence.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &direct_salt,
+                "--sig",
+                "deploySetPingReset(uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_success()
+            .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+    }
+}

@@ -142,13 +142,7 @@ pub(super) fn normalize_mul_high_factor_cmp(
     left: &SymExpr,
     right: &SymExpr,
 ) -> Option<SymBoolExpr> {
-    let (small, large, strict) = match op {
-        SymCmpOp::Ult => (left, right, true),
-        SymCmpOp::Ugt => (right, left, true),
-        SymCmpOp::Ule => (left, right, false),
-        SymCmpOp::Uge => (right, left, false),
-        SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt => return None,
-    };
+    let (small, large, strict) = op.unsigned_order(left, right)?;
     // `a * b < 2**256 * b`, so `mul_high(a, b) < b` exactly when `b != 0`.
     if is_mul_high_factor(small, large) {
         return Some(if strict {
