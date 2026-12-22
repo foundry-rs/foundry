@@ -875,7 +875,7 @@ fn read_artifact_file(state: &CheatcodesCore, path: &Path) -> Result<String> {
 
 /// Returns the bytecode from a JSON artifact file.
 ///
-/// See [`get_artifact_source`] for the supported path formats.
+/// See `get_artifact_source` for the supported path formats.
 ///
 /// This function is safe to use with contracts that have library dependencies.
 /// `alloy_json_abi::ContractObject` validates bytecode during JSON parsing and will
