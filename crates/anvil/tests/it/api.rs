@@ -34,7 +34,10 @@ use alloy_sol_types::SolCall;
 use alloy_trie::root::storage_root_unhashed;
 use anvil::{
     CHAIN_ID, EthereumHardfork, NodeConfig, PrecompileFactory,
-    eth::api::CLIENT_VERSION,
+    eth::{
+        api::CLIENT_VERSION,
+        error::{BlockchainError, InvalidTransactionError},
+    },
     evm::{DynPrecompile, GasTracker, PrecompileId, PrecompileInput, PrecompileOutput},
     spawn,
 };
@@ -1008,6 +1011,42 @@ async fn can_call_bundle() {
         )
         .await;
     assert!(zero_block.unwrap_err().to_string().contains("bundle missing blockNumber"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn call_bundle_uses_next_block_base_fee() {
+    let (api, handle) = spawn(NodeConfig::test().with_base_fee(Some(1_000))).await;
+    let wallet = handle.dev_wallets().next().unwrap();
+    let bundle = |max_fee_per_gas| {
+        let mut tx = TxEip1559 {
+            chain_id: CHAIN_ID,
+            gas_limit: 21_000,
+            max_fee_per_gas,
+            max_priority_fee_per_gas: 100,
+            to: wallet.address().into(),
+            ..Default::default()
+        };
+        let signature = wallet.sign_transaction_sync(&mut tx).unwrap();
+        EthCallBundle::from_2718([tx.into_signed(signature)]).with_block_number(2)
+    };
+
+    // Empty block 1 lowers the base fee from 1,000 to 875, leaving a tip of 25.
+    api.mine_one().await.unwrap();
+    let result = api.call_bundle(bundle(900)).await.unwrap();
+    assert_eq!(result.gas_fees, U256::from(25 * 21_000));
+
+    // A configured next fee takes precedence over the normal decrease.
+    api.anvil_set_next_block_base_fee_per_gas(U256::from(1_100)).await.unwrap();
+    assert!(matches!(
+        api.call_bundle(bundle(1_050)).await,
+        Err(BlockchainError::InvalidTransaction(InvalidTransactionError::FeeCapTooLow))
+    ));
+    assert_eq!(api.call_bundle(bundle(900).with_base_fee(875)).await.unwrap(), result);
+
+    // Replay block 2 after the head has moved past it.
+    api.anvil_mine(Some(U256::from(2)), None).await.unwrap();
+    let replay = api.call_bundle(bundle(1_125).with_state_block_number(1)).await.unwrap();
+    assert_eq!(replay.gas_fees, U256::from(25 * 21_000));
 }
 
 #[tokio::test(flavor = "multi_thread")]

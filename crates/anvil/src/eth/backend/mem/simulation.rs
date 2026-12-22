@@ -16,7 +16,7 @@ impl Backend<FoundryNetwork> {
             timestamp,
             gas_limit,
             difficulty,
-            base_fee,
+            mut base_fee,
             ..
         } = bundle;
 
@@ -29,6 +29,15 @@ impl Backend<FoundryNetwork> {
             return Err(BlockchainError::RpcError(RpcError::invalid_params(format!(
                 "blob gas usage exceeds the limit of {max_blob_gas} gas per block."
             ))));
+        }
+
+        // Use the mined child's fee or the configured next fee, including manual overrides.
+        if base_fee.is_none()
+            && let Some(BlockRequest::Number(parent)) = block_request
+            && parent.checked_add(1) == Some(block_number)
+            && self.is_eip1559()
+        {
+            base_fee = self.fee_history_next_fees(parent).await.map(|(fee, _)| fee);
         }
 
         self.with_database_at_and_context(
