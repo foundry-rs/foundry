@@ -1,17 +1,8 @@
 //! Minimal zone client ABI, mirrored from tempoxyz/zones at a1c15e9f.
 //!
 //! Source: <https://github.com/tempoxyz/zones/tree/a1c15e9f002a5efd150f56c5076fb35519288396/crates/contracts/src/precompiles>
-//!
-//! The T15 `requestWithdrawal` overload with `revealOrg` is mirrored from tempoxyz/tempo at
-//! 6309a090.
-//!
-//! Source: <https://github.com/tempoxyz/tempo/blob/6309a09038b756e51bf9f71d45facc20893a27cc/crates/contracts/src/zones/outbox.rs>
 
-use alloy_primitives::{Address, address};
 use alloy_sol_types::sol;
-
-/// Zone outbox precompile address.
-pub(super) const OUTBOX: Address = address!("1c00000000000000000000000000000000000002");
 
 sol! {
     /// Encrypted recipient and memo submitted to the L1 portal.
@@ -34,28 +25,13 @@ sol! {
             DepositPayload encrypted, address tempoRefundRecipient)
             external returns (bytes32 newCurrentDepositQueueHash);
     }
-
-    #[sol(rpc)]
-    #[allow(clippy::too_many_arguments, reason = "matches the zone protocol ABI")]
-    interface IZoneOutbox {
-        event WithdrawalRequested(uint64 indexed withdrawalIndex, address indexed sender,
-            address token, address to, uint128 amount, uint128 fee, bytes32 memo,
-            uint64 gasLimit, uint64 fallbackNonce, bytes data, bytes revealTo);
-        function calculateWithdrawalFee(uint64 gasLimit) external view returns (uint128 fee);
-        function requestWithdrawal(address token, address to, uint128 amount, bytes32 memo,
-            uint64 gasLimit, address fallbackRecipient, bytes callbackData, bytes revealTo)
-            external;
-        function requestWithdrawal(address token, address to, uint128 amount, bytes32 memo,
-            uint64 gasLimit, address fallbackRecipient, bytes callbackData, bytes revealTo,
-            bool revealOrg)
-            external;
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy_sol_types::SolCall;
+    use tempo_contracts::zones::IZoneOutbox;
 
     #[test]
     fn zone_abi_selectors() {

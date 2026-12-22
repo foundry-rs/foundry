@@ -18,7 +18,10 @@ use foundry_wallets::{WalletOpts, WalletSigner};
 use signer::ZoneSigner;
 use std::{sync::Arc, time::Duration};
 use tempo_alloy::{TempoNetwork, rpc::TempoTransactionReceipt};
-use tempo_contracts::precompiles::{ITIP20, PATH_USD_ADDRESS};
+use tempo_contracts::{
+    precompiles::{ITIP20, PATH_USD_ADDRESS},
+    zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS},
+};
 
 mod abi;
 mod auth;
@@ -111,7 +114,9 @@ struct WithdrawArgs {
     reveal_to: Bytes,
     /// Reveal the sender's organization ID to the L1 withdrawal callback (T15).
     ///
-    /// The ID becomes public on Tempo. Requires a nonzero --callback-gas-limit.
+    /// The ID becomes public on Tempo. Requires a nonzero --callback-gas-limit. The outbox records
+    /// the ID only while the zone enforces ZoneIdentity. Otherwise the callback reads 0, and a
+    /// router that serves a single organization rejects the deposit.
     // From T15, the outbox rejects a nonempty `revealTo` (TIP-1202).
     #[arg(long, conflicts_with = "reveal_to")]
     reveal_org: bool,
@@ -315,7 +320,7 @@ impl WithdrawArgs {
         } else {
             None
         };
-        let outbox = abi::IZoneOutbox::new(abi::OUTBOX, &provider);
+        let outbox = IZoneOutbox::new(ZONE_OUTBOX_ADDRESS, &provider);
         let fee =
             outbox.calculateWithdrawalFee(self.callback_gas_limit).from(sender).call().await?;
         let total = self
@@ -326,37 +331,25 @@ impl WithdrawArgs {
         // Use the private RPC's gas-price quote without requiring fee-history support.
         let gas_price = provider.get_gas_price().await?;
         self.transfer
-            .ensure_allowance(&provider, &signer, abi::OUTBOX, total, Some(gas_price))
+            .ensure_allowance(&provider, &signer, ZONE_OUTBOX_ADDRESS, total, Some(gas_price))
             .await?;
-        let to = self.transfer.to.unwrap_or(sender);
-        let fallback_recipient = self.fallback_recipient.unwrap_or(sender);
+        let request = IZoneOutbox::requestWithdrawal_1Call {
+            token: self.transfer.token,
+            to: self.transfer.to.unwrap_or(sender),
+            amount: self.transfer.amount,
+            memo: self.transfer.memo,
+            gasLimit: self.callback_gas_limit,
+            zoneFallbackRecipient: self.fallback_recipient.unwrap_or(sender),
+            data: self.callback_data,
+            revealTo: self.reveal_to,
+            revealOrg: self.reveal_org,
+        };
         // Zones have the `revealOrg` overload only from T15, so other requests keep the original.
         let request = if self.reveal_org {
-            outbox
-                .requestWithdrawal_1(
-                    self.transfer.token,
-                    to,
-                    self.transfer.amount,
-                    self.transfer.memo,
-                    self.callback_gas_limit,
-                    fallback_recipient,
-                    self.callback_data,
-                    self.reveal_to,
-                    true,
-                )
-                .clear_decoder()
+            outbox.call_builder(&request).clear_decoder()
         } else {
             outbox
-                .requestWithdrawal_0(
-                    self.transfer.token,
-                    to,
-                    self.transfer.amount,
-                    self.transfer.memo,
-                    self.callback_gas_limit,
-                    fallback_recipient,
-                    self.callback_data,
-                    self.reveal_to,
-                )
+                .call_builder(&IZoneOutbox::requestWithdrawal_0Call::from(request))
                 .clear_decoder()
         };
         let pending = request
