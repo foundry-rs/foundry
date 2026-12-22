@@ -76,18 +76,13 @@ impl SymbolicExecutor {
             // word runs out of gas before the limit check.
             None if executor.max_initcode_size < usize::MAX => {
                 let mut over_limit = state.constraints.clone();
-                over_limit.push(SymBoolExpr::cmp_word_const(
-                    &mut self.cx,
-                    SymCmpOp::Ugt,
-                    &size,
-                    U256::from(executor.max_initcode_size),
-                ));
-                over_limit.push(SymBoolExpr::cmp_word_const(
-                    &mut self.cx,
-                    SymCmpOp::Ule,
-                    &size,
-                    U256::from(usize::MAX),
-                ));
+                over_limit.extend(
+                    [(SymCmpOp::Ugt, executor.max_initcode_size), (SymCmpOp::Ule, usize::MAX)].map(
+                        |(op, bound)| {
+                            SymBoolExpr::cmp_word_const(&mut self.cx, op, &size, U256::from(bound))
+                        },
+                    ),
+                );
                 if self.is_sat_with_state(state, &over_limit)? {
                     return Err(SymbolicError::Unsupported(
                         "symbolic CREATE initcode size beyond the EIP-3860 limit",
@@ -447,9 +442,9 @@ pub(super) fn runtime_has_rejected_prefix(
     if spec_id < SpecId::LONDON || runtime.len() == 0 {
         return Ok(false);
     }
-    let first_byte = runtime.byte(cx, 0);
-    let Some(first_byte) = first_byte.as_const() else {
-        return Err(SymbolicError::Unsupported("CREATE with symbolic runtime prefix not modeled"));
-    };
+    let first_byte = runtime
+        .byte(cx, 0)
+        .as_const()
+        .ok_or(SymbolicError::Unsupported("CREATE with symbolic runtime prefix not modeled"))?;
     Ok(first_byte == U256::from(0xef))
 }
