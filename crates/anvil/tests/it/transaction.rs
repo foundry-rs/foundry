@@ -1496,6 +1496,54 @@ async fn includes_pending_tx_for_transaction_count() {
     assert_eq!(nonce, tx_count);
 }
 
+// A pooled transaction that cannot pay the next block's base fee is omitted from the pending
+// block, so the pending nonce must stay at the on-chain nonce. Counting it would make
+// `eth_sendTransaction` skip that nonce and queue the replacement behind a transaction that
+// cannot be mined.
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_nonce_ignores_transactions_waiting_on_base_fee() {
+    let gwei = 1_000_000_000u128;
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    api.anvil_set_auto_mine(false).await.unwrap();
+
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let from = accounts[0].address();
+    let to = accounts[1].address();
+    let on_chain = provider.get_transaction_count(from).await.unwrap();
+
+    let waiting = TransactionRequest::default()
+        .from(from)
+        .to(to)
+        .nonce(on_chain)
+        .max_fee_per_gas(2 * gwei)
+        .max_priority_fee_per_gas(gwei);
+    let _waiting = provider.send_transaction(WithOtherFields::new(waiting)).await.unwrap();
+    assert_eq!(
+        provider.get_transaction_count(from).block_id(BlockId::pending()).await.unwrap(),
+        on_chain + 1
+    );
+
+    api.anvil_set_next_block_base_fee_per_gas(U256::from(40 * gwei)).await.unwrap();
+
+    let pending_block = provider.get_block(BlockId::pending()).await.unwrap().unwrap();
+    assert!(pending_block.transactions.is_empty());
+    assert_eq!(provider.get_transaction_count(from).await.unwrap(), on_chain);
+    assert_eq!(
+        provider.get_transaction_count(from).block_id(BlockId::pending()).await.unwrap(),
+        on_chain
+    );
+
+    let follow_up = TransactionRequest::default()
+        .from(from)
+        .to(to)
+        .max_fee_per_gas(100 * gwei)
+        .max_priority_fee_per_gas(gwei);
+    let pending = provider.send_transaction(WithOtherFields::new(follow_up)).await.unwrap();
+    let sent = provider.get_transaction_by_hash(*pending.tx_hash()).await.unwrap().unwrap();
+    assert_eq!(sent.nonce(), on_chain);
+}
+
 // <https://github.com/foundry-rs/foundry/issues/17354>
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_unlocked_transactions_assign_unique_pending_nonces() {

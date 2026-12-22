@@ -1881,7 +1881,11 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<BlockRequest<FoundryTxEnvelope>> {
         let block_request = match block_number {
             Some(BlockId::Number(BlockNumber::Pending)) => {
-                let pending_txs = self.pool.ready_transactions().collect();
+                // Pending state follows the next mined block, so omit ready transactions that
+                // cannot pay its base fee or blob fee. Counting those waiting transactions would
+                // advance `eth_getTransactionCount(..., "pending")` past a nonce that is not in
+                // the pending block.
+                let pending_txs = self.pool.mineable_transactions().collect();
                 BlockRequest::Pending(pending_txs)
             }
             _ => {
