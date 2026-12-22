@@ -84,7 +84,7 @@ pub fn find_anchors(
             }
             let anchor_loc = item.anchor_loc.as_ref().unwrap_or(&item.loc);
             // A function checks its own entry for shared code.
-            let unshared = |found| match item.kind {
+            let check_shared = |found| match item.kind {
                 CoverageItemKind::Function { .. } => Ok(found),
                 _ => index.edge_unshared(found, anchor_loc, &reach),
             };
@@ -166,8 +166,8 @@ pub fn find_anchors(
                     .map(|(anchor, entries)| (anchor, None, entries)),
                 _ => index.simple(item_id, anchor_loc).map(|anchor| (anchor, None, vec![])),
             }
-            .and_then(&unshared)
-            .or_else(|error| recover().ok_or(error).and_then(&unshared))
+            .and_then(check_shared)
+            .or_else(|error| recover().ok_or(error).and_then(check_shared))
             .inspect_err(|err| warn!(%item, %err, "could not find anchor"))
             .ok()
         })
