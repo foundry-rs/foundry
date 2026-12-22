@@ -1,6 +1,6 @@
 use super::watch::WatchArgs;
 use clap::{Parser, ValueHint};
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use foundry_cli::utils::{FoundryPathExt, LoadConfig};
 use foundry_common::{errors::convert_solar_errors, fs};
 use foundry_compilers::{compilers::solc::SolcLanguage, solc::SOLC_EXTENSIONS};
@@ -140,7 +140,8 @@ impl FmtArgs {
                     if path.is_dir() {
                         // Only explicitly requested library directories opt in to formatting libs.
                         let exclude_libs = default_paths || !is_under_dir(path, &libs);
-                        let dir = fs::canonicalize_path(path)?;
+                        let dir = fs::canonicalize_path(path)
+                            .wrap_err_with(|| format!("could not resolve `{}`", path.display()))?;
                         inputs.extend(
                             foundry_compilers::utils::source_files_iter(path, SOLC_EXTENSIONS)
                                 .filter(|p| {
@@ -182,7 +183,8 @@ impl FmtArgs {
             let mut filtered_paths = Vec::with_capacity(paths.len());
 
             for path in std::mem::take(paths) {
-                let path = fs::canonicalize_path(path)?;
+                let path = fs::canonicalize_path(&path)
+                    .wrap_err_with(|| format!("could not resolve `{}`", path.display()))?;
                 let root = find_project_root(path.parent())?;
                 let (fmt_config, ignored) = match root_configs.entry(root) {
                     Entry::Occupied(entry) => entry.into_mut(),

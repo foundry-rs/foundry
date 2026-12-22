@@ -114,9 +114,7 @@ impl<N: Network> Backend<N> {
             (removed_blocks, proof_state)
         };
         if let Some((states, accounts)) = proof_state {
-            let mut states = states.write();
-            states.remove_block_states(&[hash]);
-            states.insert(hash, StateDb::new(SealedAccounts(accounts)));
+            states.write().insert(hash, StateDb::new(SealedAccounts(accounts)));
         }
         let removed_hashes: Vec<_> = removed_blocks.iter().map(|b| b.header.hash_slow()).collect();
         self.states.write().remove_block_states(&removed_hashes);
