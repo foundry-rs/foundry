@@ -519,6 +519,12 @@ async fn tempo_post_quantum_key_rejections(cmd: _) {
             "Error: --tempo.pq-key is not supported by cast wallet owners; pass owner keys with \
              --tempo.owner\n",
         ),
+        (
+            &t15,
+            &key,
+            vec!["wallet", "session", "--root", other, "--expires", "10m", "--for", "true"],
+            "Error: --tempo.pq-key is not supported by cast wallet session\n",
+        ),
     ] {
         let mut args = args;
         // `--create` is a subcommand, so options go before it.
