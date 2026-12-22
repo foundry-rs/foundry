@@ -990,18 +990,17 @@ impl SymbolicExecutor {
             if size > 0 {
                 let placeholder = if concrete == origin {
                     let designator = Bytecode::new_eip7702(Address::ZERO).original_bytes();
+                    let valid_eip7702 =
+                        input.executor.spec_id >= SpecId::PRAGUE && size == designator.len();
                     debug_assert!(
-                        input.executor.spec_id >= SpecId::PRAGUE && size == designator.len(),
+                        valid_eip7702,
                         "symbolic model should rule out invalid tx.origin code size {size}",
                     );
-                    if input.executor.spec_id >= SpecId::PRAGUE && size == designator.len() {
-                        designator
-                    } else {
-                        Bytes::from(vec![0u8; size])
-                    }
+                    valid_eip7702.then_some(designator)
                 } else {
-                    Bytes::from(vec![0u8; size])
-                };
+                    None
+                }
+                .unwrap_or_else(|| Bytes::from(vec![0u8; size]));
                 if state_a.world.has_symbolic_codehash(raw_account)
                     || state_b.world.has_symbolic_codehash(raw_account)
                 {

@@ -282,10 +282,6 @@ impl<'a> ExecutorView<'a> {
     /// Largest runtime bytecode size modeled for an unknown external account, or `None` on
     /// pre-Spurious Dragon forks where the EVM imposed no code-size limit.
     pub(crate) fn max_symbolic_code_size(&self) -> Option<usize> {
-        if self.spec_id < SpecId::SPURIOUS_DRAGON {
-            return None;
-        }
-        let spec_max = Version::new(self.spec_id).max_code_size;
-        (spec_max < usize::MAX).then_some(spec_max)
+        (self.spec_id >= SpecId::SPURIOUS_DRAGON).then(|| Version::new(self.spec_id).max_code_size)
     }
 }
