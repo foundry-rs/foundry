@@ -961,7 +961,9 @@ contract InitializerOverwriteByCodehash {
     let overwrite = deployed_bytecode(&mut cmd, "InitializerOverwriteWord");
     let by_codehash = deployed_bytecode(&mut cmd, "InitializerOverwriteByCodehash");
 
-    cmd.forge_fuse()
+    // The solver may pick any target with code.
+    let found = cmd
+        .forge_fuse()
         .args([
             "equivalence",
             "--code-a",
@@ -972,39 +974,16 @@ contract InitializerOverwriteByCodehash {
             "init(address)",
             "--json",
         ])
-        .assert_json_stdout_with_status(
-            false,
-            str![[r#"
-{
-  "status": "not_equivalent",
-  "out_of_gas": false,
-  "env": {
-    "code_sizes": {
-      "0x0000000000000000000000000000000000000000": 23
-    },
-    "...": "{...}"
-  },
-  "code_a": {
-    "logs": [],
-    "output": "0x",
-    "success": true
-  },
-  "code_b": {
-    "logs": [],
-    "output": "0x",
-    "success": true
-  },
-  "storage": [
-    {
-      "address": "0x7fa9385be102ac3eac297483dd6233d62b3e1496",
-      "slot": "0x0",
-      "...": "{...}"
-    }
-  ],
-  "...": "{...}"
-}
-"#]],
-        );
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let found: serde_json::Value = serde_json::from_str(found.trim()).unwrap();
+    assert_eq!(found["status"], "not_equivalent", "{found}");
+    assert_eq!(found["code_a"]["success"], true, "{found}");
+    assert_eq!(found["code_b"]["success"], true, "{found}");
+    assert_eq!(found["storage"][0]["slot"], "0x0", "{found}");
+    let target = found["args"][0].as_str().unwrap().to_lowercase();
+    assert!(found["env"]["code_sizes"][&target].as_u64() > Some(0), "{found}");
 
     // Checking `code.length != 0` is equivalent to EIP-1052 `codehash != 0 && codehash !=
     // keccak256("")`.
@@ -1027,7 +1006,7 @@ Explored [..]
 }
 
 #[forgetest]
-fn equivalence_replays_drained_eoa_and_codeless_known_accounts(prj: _, cmd: _) {
+fn equivalence_replays_drained_eoa_and_harness_accounts(prj: _, cmd: _) {
     prj.add_source(
         "Eip1052Accounts.sol",
         r#"
@@ -1068,14 +1047,6 @@ contract ConsoleCodehashZero {
         return CONSOLE.codehash == bytes32(0);
     }
 }
-
-contract ConsoleBalanceZero {
-    address constant CONSOLE = 0x000000000000000000636F6e736F6c652e6c6f67;
-
-    function check(address) external view returns (bool) {
-        return CONSOLE.balance == 0;
-    }
-}
 "#,
     );
     let drained_eoa = deployed_bytecode(&mut cmd, "DrainedEoaCheck");
@@ -1084,7 +1055,6 @@ contract ConsoleBalanceZero {
     let codehash_zero = deployed_bytecode(&mut cmd, "CodehashZero");
     let zero_bal_code = deployed_bytecode(&mut cmd, "ZeroBalanceAndCode");
     let console_hash = deployed_bytecode(&mut cmd, "ConsoleCodehashZero");
-    let console_bal = deployed_bytecode(&mut cmd, "ConsoleBalanceZero");
 
     // A drained EOA (`balance == 0 && codesize == 0 && nonce > 0`) has `codehash == keccak256("")`.
     cmd.forge_fuse()
@@ -1132,8 +1102,7 @@ Explored [..]
         "{drained_json}"
     );
 
-    // `t.codehash == 0` differs from `t.balance == 0 && t.code.length == 0` on a drained EOA, and
-    // replays concretely without getting stuck on known codeless accounts such as Hardhat console.
+    // `t.codehash == 0` differs from `t.balance == 0 && t.code.length == 0` on a drained EOA.
     cmd.forge_fuse()
         .args([
             "equivalence",
@@ -1156,25 +1125,7 @@ Explored [..]
 
 "#]]);
 
-    // On Hardhat console (known empty code, zero nonce), `codehash == 0` iff `balance == 0`, and a
-    // funded console counterexample replays concretely.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &console_hash,
-            "--code-b",
-            &console_bal,
-            "--sig",
-            "check(address)",
-        ])
-        .assert_success()
-        .stdout_eq(str![[r#"
-Equivalent: no explored input distinguishes the two contracts.
-Explored [..]
-
-"#]]);
-
+    // Hardhat console may be funded or drained.
     cmd.forge_fuse()
         .args([
             "equivalence",
@@ -1188,8 +1139,7 @@ Explored [..]
         .assert_failure()
         .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata [..]
-  args:   ([..])
-  sender [..], value [..], block [..], timestamp [..]
+...
   code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
   code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
 Explored [..]

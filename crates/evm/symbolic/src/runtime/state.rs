@@ -5574,7 +5574,7 @@ impl SymbolicWorld {
     }
 
     /// Returns the concrete accounts whose code is known (not unknown symbolic code), in address
-    /// order, including active precompiles and special addresses.
+    /// order, including active precompiles.
     fn known_code_addresses(
         &mut self,
         cx: &mut SymCx,
@@ -5602,7 +5602,6 @@ impl SymbolicWorld {
             }
         }
         known.extend(active_precompile_addresses(executor.spec_id));
-        known.extend([CHEATCODE_ADDRESS, SYMBOLIC_VM_COMPAT_ADDRESS, HARDHAT_CONSOLE_ADDRESS]);
         known.sort_unstable();
         known.dedup();
         Ok(known)

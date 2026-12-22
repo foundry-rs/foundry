@@ -44,14 +44,9 @@ impl EquivalenceEnv {
         for word in [&address, &caller, &origin, &coinbase] {
             constraints.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ult, word, address_limit));
         }
-        // The programs' own account, active precompiles, and Forge's special accounts cannot call
-        // or originate transactions into the programs.
-        let mut excluded_callers = vec![
-            input.address,
-            CHEATCODE_ADDRESS,
-            SYMBOLIC_VM_COMPAT_ADDRESS,
-            HARDHAT_CONSOLE_ADDRESS,
-        ];
+        // The programs' own account and active precompiles cannot call or originate transactions
+        // into the programs.
+        let mut excluded_callers = vec![input.address];
         excluded_callers.extend(active_precompile_addresses(input.executor.spec_id));
         for &excluded in &excluded_callers {
             let excluded = SymExpr::constant(cx, address_word(excluded));
