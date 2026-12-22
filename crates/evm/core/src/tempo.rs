@@ -217,10 +217,10 @@ pub fn install_zone_contracts(owner: Address) -> Result<(), TempoPrecompileError
         return Ok(());
     }
 
-    let earlier = [TempoHardfork::T10, TempoHardfork::T13, TempoHardfork::T14]
-        .into_iter()
-        .filter(|fork| *fork < hardfork)
-        .filter_map(|fork| zone_accounts(fork, owner))
+    let earlier = TempoHardfork::VARIANTS
+        .iter()
+        .filter(|fork| **fork < hardfork)
+        .filter_map(|fork| zone_accounts(*fork, owner))
         .flatten()
         .map(|account| (account.address, keccak256(&account.code)))
         .collect::<Vec<_>>();

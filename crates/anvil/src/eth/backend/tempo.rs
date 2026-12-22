@@ -239,7 +239,9 @@ pub fn fund_fork_test_accounts(
 
 /// Installs the zone contracts of a hardfork that the forked chain has not activated yet.
 ///
-/// A ZoneFactory that the chain already has keeps its owner and zones.
+/// A ZoneFactory that the chain already has keeps its owner and zones. A missing one gets Tempo's
+/// protocol owner, so creating a zone there takes `anvil_impersonateAccount` for that owner and
+/// `tempo_fundAddress` for its fees.
 pub fn install_fork_zone_contracts(
     db: &mut dyn Db,
     env: &EvmEnv,

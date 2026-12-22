@@ -4,9 +4,8 @@ use super::*;
 use tempo_contracts::{
     precompiles::{
         INITIAL_FACTORY_OWNER, ITIP20, IZoneFactory, InitialZoneFactoryAccount,
-        ZONE_FACTORY_ADDRESS, ZONE_PORTAL_IMPL_ADDRESS, initial_zone_factory_config,
-        initial_zone_factory_state, t13_zone_factory_state, t14_zone_factory_state,
-        t15_zone_factory_state,
+        ZONE_FACTORY_ADDRESS, initial_zone_factory_config, initial_zone_factory_state,
+        t13_zone_factory_state, t14_zone_factory_state, t15_zone_factory_state,
     },
     zones::{ZoneDepositAddress, ZonePortal},
 };
@@ -80,21 +79,12 @@ async fn test_fork_upgrades_zone_runtimes_and_keeps_zones() {
         .unwrap();
     assert!(receipt.status());
 
-    let fork = |hardfork: Option<TempoHardfork>| {
+    let (api, handle) = spawn(
         NodeConfig::test_tempo()
             .with_eth_rpc_url(Some(origin.http_endpoint()))
-            .with_hardfork(hardfork.map(Into::into))
-    };
-
-    // Without an override, the fork runs the forked chain's own runtimes.
-    let (_api, handle) = spawn(fork(None)).await;
-    let [_, t14_portal, ..] = t14_zone_factory_state(owner);
-    assert_eq!(
-        handle.http_provider().get_code_at(ZONE_PORTAL_IMPL_ADDRESS).await.unwrap(),
-        t14_portal.code
-    );
-
-    let (api, handle) = spawn(fork(Some(TempoHardfork::T15))).await;
+            .with_hardfork(Some(TempoHardfork::T15.into())),
+    )
+    .await;
     let provider = handle.http_provider();
     let factory = IZoneFactory::new(ZONE_FACTORY_ADDRESS, &provider);
     for reset in [false, true] {
@@ -113,6 +103,21 @@ async fn test_fork_upgrades_zone_runtimes_and_keeps_zones() {
         assert_eq!(factory.nextZoneId().call().await.unwrap(), 2);
         deposit(&provider, dev, portal).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_keeps_later_zone_runtimes() {
+    let (_api, origin) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let (_api, handle) = spawn(
+        NodeConfig::test_tempo()
+            .with_eth_rpc_url(Some(origin.http_endpoint()))
+            .with_hardfork(Some(TempoHardfork::T14.into())),
+    )
+    .await;
+    let provider = handle.http_provider();
+    let [_factory, portal, ..] = t15_zone_factory_state(Address::ZERO);
+    assert_eq!(provider.get_code_at(portal.address).await.unwrap(), portal.code);
 }
 
 #[tokio::test(flavor = "multi_thread")]
