@@ -1127,14 +1127,22 @@ impl SymCode {
         Ok(self.jump_table.is_valid(dest))
     }
 
-    /// If `pc` is a concrete `JUMPDEST; PUSH{0..4} target; JUMP` trampoline to a valid `JUMPDEST`,
-    /// returns `Some(target)`.
-    pub(crate) fn trampoline_target(&self, cx: &mut SymCx, pc: usize) -> Option<usize> {
+    /// If `pc` is a concrete `JUMPDEST; PUSH{0..4} target; JUMP` trampoline to a valid `JUMPDEST`
+    /// active under `spec_id`, returns `Some(target)`.
+    pub(crate) fn trampoline_target(
+        &self,
+        cx: &mut SymCx,
+        spec_id: SpecId,
+        pc: usize,
+    ) -> Option<usize> {
         if !self.is_valid_jumpdest(pc).ok()? {
             return None;
         }
         let op = self.opcode(cx, pc + 1).ok()??;
         let (target, next_pc) = if op == opcode::PUSH0 {
+            if spec_id < SpecId::SHANGHAI {
+                return None;
+            }
             (0usize, pc + 2)
         } else if (opcode::PUSH1..=opcode::PUSH4).contains(&op) {
             let len = (op - opcode::PUSH1 + 1) as usize;

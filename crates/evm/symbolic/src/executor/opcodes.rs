@@ -1235,7 +1235,7 @@ impl SymbolicExecutor {
                 let dest = state.stack.pop()?;
                 if state.constrained_word(&mut self.cx, &dest).is_none()
                     && let Some(outcome) =
-                        self.try_fork_symbolic_jump(state, worklist, code, &dest)?
+                        self.try_fork_symbolic_jump(executor, state, worklist, code, &dest)?
                 {
                     return Ok(outcome);
                 }
@@ -1659,6 +1659,7 @@ impl SymbolicExecutor {
     /// target (`JUMPDEST; PUSH target; JUMP`) are grouped into one branch.
     fn try_fork_symbolic_jump(
         &mut self,
+        executor: &ExecutorView<'_>,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         code: &SymCode,
@@ -1674,7 +1675,7 @@ impl SymbolicExecutor {
         for (val, target_word) in entries {
             let target = match usize::try_from(target_word) {
                 Ok(pc) if code.is_valid_jumpdest(pc)? => {
-                    Some(code.trampoline_target(&mut self.cx, pc).unwrap_or(pc))
+                    Some(code.trampoline_target(&mut self.cx, executor.spec_id, pc).unwrap_or(pc))
                 }
                 _ => None,
             };

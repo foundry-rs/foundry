@@ -2164,4 +2164,28 @@ Explored [..]
 Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: symbolic JUMP destination
 
 "#]]);
+
+    // 5. A `JUMPDEST; PUSH0; JUMP` trampoline slot collapses on Shanghai+ (returning 1 for all
+    //    inputs) but must not skip `PUSH0` below Shanghai, where odd calldata halts `code-a`.
+    let push0_trampoline = "0x5b6000516023576001600052600160003516600502601901565b602356005b5f5600005b600160005260206000f3";
+    let return_one = "0x600160005260206000f3";
+    cmd.forge_fuse().env("FOUNDRY_EVM_VERSION", "shanghai");
+    cmd.args(["equivalence", "--code-a", push0_trampoline, "--code-b", return_one, "--value", "0"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+    cmd.forge_fuse().env("FOUNDRY_EVM_VERSION", "paris");
+    cmd.args(["equivalence", "--code-a", push0_trampoline, "--code-b", return_one, "--value", "0"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: reverted with no data
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
 }
