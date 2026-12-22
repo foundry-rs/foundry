@@ -315,9 +315,6 @@ impl SymbolicExecutor {
             Ok(offset) => host_max_offset.is_none_or(|max| *offset > max),
             Err(_) => true,
         }) {
-            if self.ignores_out_of_gas() {
-                return Ok(Some(StepOutcome::AssumeRejected));
-            }
             return Ok(Some(self.memory_halt(state)));
         }
 
@@ -342,9 +339,6 @@ impl SymbolicExecutor {
         if let Some(local_size) = local_size.as_const() {
             if local_size <= U256::from(memory_limit) {
                 return Ok(None);
-            }
-            if self.ignores_out_of_gas() {
-                return Ok(Some(StepOutcome::AssumeRejected));
             }
             return Ok(Some(self.memory_halt(state)));
         }
@@ -405,8 +399,12 @@ impl SymbolicExecutor {
     }
 
     /// Halts `state` exceptionally on a memory access the EVM cannot expand to. The access is
-    /// the instruction before `state.pc`.
+    /// the instruction before `state.pc`. An equivalence check that ignores out-of-gas rejects
+    /// the path instead.
     fn memory_halt(&mut self, state: &mut PathState) -> StepOutcome {
+        if self.ignores_out_of_gas() {
+            return StepOutcome::AssumeRejected;
+        }
         state.return_data = SymReturnData::empty(&mut self.cx);
         state.memory_halt_pc = Some(state.pc - 1);
         StepOutcome::ExceptionalHalt
@@ -431,9 +429,6 @@ impl SymbolicExecutor {
                     .and_then(|end| u64::try_from(end & !31usize).ok())
                     .is_some_and(|end| end <= memory_limit);
             if !valid {
-                if self.ignores_out_of_gas() {
-                    return Ok(Some(StepOutcome::AssumeRejected));
-                }
                 return Ok(Some(self.memory_halt(state)));
             }
             state.memory.expand_range(&mut self.cx, offset.clone(), size.clone());

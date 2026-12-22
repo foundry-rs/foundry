@@ -432,20 +432,15 @@ impl SymbolicExecutor {
         let (true_seed_models, false_seed_models) = state.split_corpus_seed_models(&cond);
         let op_pc = state.pc.saturating_sub(1);
         let depth = state.depth.saturating_sub(1);
-        let mut true_state = state.clone();
-        true_state.pc = op_pc;
-        true_state.depth = depth;
-        true_state.constraints.push(cond);
-        true_state.set_corpus_seed_models(true_seed_models);
-        true_state.defer_feasibility_check();
-        let mut false_state = state.clone();
-        false_state.pc = op_pc;
-        false_state.depth = depth;
-        false_state.constraints.push(not_cond);
-        false_state.set_corpus_seed_models(false_seed_models);
-        false_state.defer_feasibility_check();
-        worklist.push_back(true_state);
-        worklist.push_back(false_state);
+        for (cond, seed_models) in [(cond, true_seed_models), (not_cond, false_seed_models)] {
+            let mut branch = state.clone();
+            branch.pc = op_pc;
+            branch.depth = depth;
+            branch.constraints.push(cond);
+            branch.set_corpus_seed_models(seed_models);
+            branch.defer_feasibility_check();
+            worklist.push_back(branch);
+        }
     }
 
     /// Forks the current opcode step in one multi-way fan-out across every undecided existing
