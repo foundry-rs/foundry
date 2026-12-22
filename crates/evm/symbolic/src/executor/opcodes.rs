@@ -1233,6 +1233,12 @@ impl SymbolicExecutor {
             }
             opcode::JUMP => {
                 let dest = state.stack.pop()?;
+                if state.constrained_word(&mut self.cx, &dest).is_none()
+                    && let Some(outcome) =
+                        self.try_fork_symbolic_jump(state, worklist, code, &dest)?
+                {
+                    return Ok(outcome);
+                }
                 let Some(dest) =
                     self.resolve_jump_destination(state, code, dest, "symbolic JUMP destination")?
                 else {
@@ -1645,6 +1651,100 @@ impl SymbolicExecutor {
         let dest = state.expect_constrained_word(&mut self.cx, dest, unsupported)?;
         let Ok(dest) = usize::try_from(dest) else { return Ok(None) };
         Ok(code.is_valid_jumpdest(dest)?.then_some(dest))
+    }
+
+    /// Forks a symbolic `JUMP` whose destination ranges over a small finite set of concrete
+    /// targets, such as a compiler-generated dispatch jump table `base + (selector % N) * stride`
+    /// or `base + (selector & mask) * stride`. Entries that trampoline immediately to the same
+    /// target (`JUMPDEST; PUSH target; JUMP`) are grouped into one branch.
+    fn try_fork_symbolic_jump(
+        &mut self,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        code: &SymCode,
+        dest: &SymExpr,
+    ) -> Result<Option<StepOutcome>, SymbolicError> {
+        const MAX_JUMP_TABLE_ENTRIES: usize = 256;
+        let Some((selector, entries)) = dest.bounded_jump_table(MAX_JUMP_TABLE_ENTRIES) else {
+            return Ok(None);
+        };
+        self.ensure_gas_modeled(dest)?;
+        let all_values: Vec<U256> = entries.iter().map(|(val, _)| *val).collect();
+        let mut grouped: Vec<(Option<usize>, Vec<U256>)> = Vec::new();
+        for (val, target_word) in entries {
+            let target = match usize::try_from(target_word) {
+                Ok(pc) if code.is_valid_jumpdest(pc)? => {
+                    Some(code.trampoline_target(&mut self.cx, pc).unwrap_or(pc))
+                }
+                _ => None,
+            };
+            if let Some((_, group)) = grouped.iter_mut().find(|(t, _)| *t == target) {
+                group.push(val);
+            } else {
+                grouped.push((target, vec![val]));
+            }
+        }
+
+        let op_pc = state.pc;
+        let mut valid_branches: Vec<PathState> = Vec::new();
+        let mut invalid_feasible = None;
+        for (target, group) in grouped {
+            let cond = if group.len() * 2 > all_values.len() {
+                let excluded = all_values
+                    .iter()
+                    .filter(|v| !group.contains(v))
+                    .map(|&v| {
+                        let c = SymExpr::constant(&mut self.cx, v);
+                        SymBoolExpr::eq(&mut self.cx, selector.clone(), c).not(&mut self.cx)
+                    })
+                    .collect();
+                SymBoolExpr::and(&mut self.cx, excluded)
+            } else {
+                let included = group
+                    .iter()
+                    .map(|&v| {
+                        let c = SymExpr::constant(&mut self.cx, v);
+                        SymBoolExpr::eq(&mut self.cx, selector.clone(), c)
+                    })
+                    .collect();
+                SymBoolExpr::or(&mut self.cx, included)
+            };
+            let (constraints, sat) = self.constraints_with_condition(state, cond.clone())?;
+            if !sat {
+                continue;
+            }
+            let (seed_models, _) = state.split_corpus_seed_models(&cond);
+            match target {
+                Some(target_pc) => {
+                    let mut branch = state.clone();
+                    branch.constraints = constraints;
+                    branch.set_corpus_seed_models(seed_models);
+                    if self.take_loop_jump(&mut branch, code, op_pc, target_pc) {
+                        branch.pc = target_pc;
+                        valid_branches.push(branch);
+                    }
+                }
+                None => {
+                    invalid_feasible = Some((constraints, seed_models));
+                }
+            }
+        }
+
+        if let Some((invalid_constraints, invalid_seed_models)) = invalid_feasible {
+            worklist.extend(valid_branches);
+            state.constraints = invalid_constraints;
+            state.set_corpus_seed_models(invalid_seed_models);
+            state.return_data = SymReturnData::empty(&mut self.cx);
+            return Ok(Some(StepOutcome::ExceptionalHalt));
+        }
+
+        let mut iter = valid_branches.into_iter();
+        let Some(first) = iter.next() else {
+            return Ok(Some(StepOutcome::AssumeRejected));
+        };
+        *state = first;
+        worklist.extend(iter);
+        Ok(Some(StepOutcome::Continue))
     }
 
     fn branch_invalid_jumpi(

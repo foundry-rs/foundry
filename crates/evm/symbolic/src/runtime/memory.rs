@@ -1127,6 +1127,29 @@ impl SymCode {
         Ok(self.jump_table.is_valid(dest))
     }
 
+    /// If `pc` is a concrete `JUMPDEST; PUSH{0..4} target; JUMP` trampoline to a valid `JUMPDEST`,
+    /// returns `Some(target)`.
+    pub(crate) fn trampoline_target(&self, cx: &mut SymCx, pc: usize) -> Option<usize> {
+        if !self.is_valid_jumpdest(pc).ok()? {
+            return None;
+        }
+        let op = self.opcode(cx, pc + 1).ok()??;
+        let (target, next_pc) = if op == opcode::PUSH0 {
+            (0usize, pc + 2)
+        } else if (opcode::PUSH1..=opcode::PUSH4).contains(&op) {
+            let len = (op - opcode::PUSH1 + 1) as usize;
+            let word = self.push_data_word(cx, pc + 2, len).as_const()?;
+            (usize::try_from(word).ok()?, pc + 2 + len)
+        } else {
+            return None;
+        };
+        let jump = self.opcode(cx, next_pc).ok()??;
+        if jump != opcode::JUMP {
+            return None;
+        }
+        self.is_valid_jumpdest(target).ok()?.then_some(target)
+    }
+
     /// Returns the condition under which this code is an EIP-7702 delegation designator,
     /// `0xef0100 || delegate`, or `None` when it cannot be one.
     pub(crate) fn eip7702_designator_condition(&self, cx: &mut SymCx) -> Option<SymBoolExpr> {
