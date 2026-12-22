@@ -48,7 +48,7 @@ fn tempo_hardfork_infers_tempo_network() {
         let config = Config::load().unwrap();
         assert_eq!(config.hardfork, Some(FoundryHardfork::Tempo(TempoHardfork::T3)));
         assert!(config.networks.is_tempo());
-        assert_eq!(config.initial_balance, Config::default().initial_balance);
+        assert_eq!(config.initial_balance, Config::DEFAULT_INITIAL_BALANCE);
         jail.set_env("FOUNDRY_INITIAL_BALANCE", "0x10");
         let reloaded = Config::load().and_then(Config::from_provider).unwrap();
         assert_eq!(reloaded.initial_balance, U256::from(16));

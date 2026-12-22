@@ -2089,6 +2089,7 @@ impl Config {
 
     const DEFAULT_SRC: &'static str = "src";
     const DEFAULT_TEST: &'static str = "test";
+    const DEFAULT_INITIAL_BALANCE: U256 = alloy_primitives::uint!(0xffffffffffffffffffffffff_U256);
 
     /// The name of the directory foundry reserves for itself under the user's home directory: `~`
     pub const FOUNDRY_DIR_NAME: &'static str = ".foundry";
@@ -2536,7 +2537,7 @@ impl Default for Config {
             prompt_timeout: 120,
             sender: Self::DEFAULT_SENDER,
             tx_origin: Self::DEFAULT_SENDER,
-            initial_balance: U256::from((1u128 << 96) - 1),
+            initial_balance: Self::DEFAULT_INITIAL_BALANCE,
             block_number: U256::ONE,
             fork_block_number: None,
             fork_state_by_number: false,

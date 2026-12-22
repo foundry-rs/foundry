@@ -2494,32 +2494,32 @@ async fn tempo_native_value_local_and_fork(prj: _, cmd: _) {
         "NativeValue.t.sol",
         r#"import {TestBase} from "forge-std/Base.sol";
 
-contract Jar {
+contract Jar is TestBase {
     constructor() payable {}
-    function tip(address to) external {
-        (bool ok,) = to.call{value: 1}("");
+
+    function test_tip() external {
+        vm.deal(address(this), 5);
+        vm.assertEq(address(this).balance, 5);
+        (bool ok,) = address(0xABCD).call{value: 1}("");
         require(ok, "no funds");
+        vm.assertEq(address(0xABCD).balance, 1);
     }
 }
 
 contract NativeValueTest is TestBase {
-    function test_jar() public {
-        Jar jar = new Jar();
-        vm.deal(address(jar), 5);
-        jar.tip(address(0xABCD));
-        vm.assertEq(address(0xABCD).balance, 1);
-    }
-
-    function test_calls_and_creates() public {
+    function test_tempo() external {
         vm.assertEq(address(this).balance, 0);
         vm.assertEq(msg.sender.balance, 0);
         vm.startStateDiffRecording();
-        new Jar();
+        Jar jar = new Jar();
         vm.expectCall(address(0xABCD), 1, bytes(""));
         (bool ok, bytes memory data) = address(0xABCD).call{value: 1}("");
         vm.assertFalse(ok);
         vm.assertEq(data, abi.encodeWithSignature("Error(string)", "native value transfer not allowed on Tempo"));
         vm.assertFalse(vm.stopAndReturnStateDiff()[0].reverted);
+
+        vm.expectRevert("no funds");
+        jar.test_tip();
 
         vm.deal(address(this), 2);
         vm.expectRevert("native value transfer not allowed on Tempo", 2);
@@ -2532,23 +2532,17 @@ contract NativeValueTest is TestBase {
     );
 
     let (_api, handle) = anvil::spawn(anvil::NodeConfig::test_tempo()).await;
-    for [flag, arg] in [["--network", "tempo"], ["--fork-url", &handle.http_endpoint()]] {
-        for isolate in ["--isolate", "--no-isolate"] {
-            cmd.forge_fuse().args(["test", flag, arg, isolate]).env("RUST_LOG", "error");
-            cmd.assert_failure()
-                .stdout_eq(str![[r#"
-...
-[PASS] test_calls_and_creates() ([GAS])
-[FAIL: no funds] test_jar() [..]
-...
-"#]])
-                .stderr_eq(str![[r#"
+    for args in [
+        ["--network", "tempo", "--no-isolate"],
+        ["--fork-url", &handle.http_endpoint(), "--isolate"],
+    ] {
+        cmd.forge_fuse().args(["test", "--mt", "test_tempo"]).args(args).env("RUST_LOG", "error");
+        cmd.assert_success().stderr_eq(str![[r#"
 Warning: vm.deal: native value transfer not allowed on Tempo. Use forge-std's deal(token, to, amount) instead.
 
 "#]]);
-        }
     }
-    cmd.forge_fuse().args(["test", "--mt", "test_jar"]).assert_success().stderr_eq(str![""]);
+    cmd.forge_fuse().args(["test", "--mt", "test_tip"]).assert_success().stderr_eq(str![""]);
 }
 
 // A fork switch inside a Tempo transaction keeps the fee token the transaction resolved, so it

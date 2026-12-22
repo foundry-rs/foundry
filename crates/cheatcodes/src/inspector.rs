@@ -1519,12 +1519,15 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
         let target = call.destination;
         let value_error = transfer_value(call).and_then(Self::test_value_error);
+        if let Some(reason) = value_error
+            && matches!(target, CHEATCODE_ADDRESS | HARDHAT_CONSOLE_ADDRESS)
+        {
+            return Some(Self::value_revert(call, reason));
+        }
+
         // Cheatcodes return the gas they did not spend, as `message_result` does.
         let mut gas = GasTracker::new(call.gas_limit);
         if target == CHEATCODE_ADDRESS {
-            if let Some(reason) = value_error {
-                return Some(Self::value_revert(call, reason));
-            }
             // `vm.breakpoint` records the calling instruction, which frames running without
             // inspector steps do not track.
             self.pc = interp.pc();
@@ -1552,7 +1555,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
 
         if target == HARDHAT_CONSOLE_ADDRESS {
-            return value_error.map(|reason| Self::value_revert(call, reason));
+            return None;
         }
 
         // `expectRevert`: track max call depth. This is also done in `initialize_interp`, but

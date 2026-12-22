@@ -88,7 +88,7 @@ impl Config {
     pub fn extract_with_balance(figment: &Figment) -> Result<(Self, bool), ExtractConfigError> {
         let mut config = Self::from_figment(Figment::from(figment.legacy_labels()), true)?;
         // A Config reused as a provider can already carry an explicit balance.
-        let default_balance = config.initial_balance == Self::default().initial_balance
+        let default_balance = config.initial_balance == Self::DEFAULT_INITIAL_BALANCE
             && figment.find_metadata("initial_balance").is_some_and(|m| m.name == "Foundry Config");
         if default_balance && config.networks.is_tempo() {
             config.initial_balance = Default::default();
