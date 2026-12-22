@@ -8,12 +8,11 @@ use eyre::{Result, WrapErr};
 use foundry_common::{
     provider::ProviderBuilder,
     tempo::{
-        TempoSignerRole,
         configurable_account::{
             ConfigurableAccountOwnerKey, ConfigurableAccountSigner, detect_configurable_account,
             linked_account, parse_config, stored_owner_keys,
         },
-        resolve_tempo_signer,
+        resolve_tempo_owner_key,
     },
 };
 use foundry_config::Config;
@@ -54,7 +53,9 @@ pub struct ConfigurableAccountOpts {
     ///
     /// Repeat for several owners. Takes the forms of `--tempo.sponsor-signer`: `env://VAR`,
     /// `keystore://PATH`, `account://NAME`, `ledger://`, `trezor://`, `aws://`, `gcp://`,
-    /// `turnkey://`, `azure://`, or `private-key://KEY`.
+    /// `turnkey://`, `azure://`, or `private-key://KEY`. Post-quantum owners (T15) are
+    /// `ml-dsa-65://KEY` or `slh-dsa-128s://KEY`, or `ml-dsa-65+env://VAR` or
+    /// `slh-dsa-128s+env://VAR` for a key in an environment variable.
     #[arg(long = "tempo.owner", id = "tempo_owner", value_name = "SIGNER")]
     pub owners: Vec<String>,
 
@@ -102,11 +103,11 @@ impl ConfigurableAccountOpts {
             || self.linked_account(wallet)?.is_some())
     }
 
-    /// Resolves the `--tempo.owner` signers.
-    pub async fn owner_signers(&self) -> Result<Vec<WalletSigner>> {
+    /// Resolves the `--tempo.owner` keys.
+    pub async fn owner_keys(&self) -> Result<Vec<ConfigurableAccountOwnerKey>> {
         let mut owners = Vec::with_capacity(self.owners.len());
         for spec in &self.owners {
-            owners.push(Box::pin(resolve_tempo_signer(spec, TempoSignerRole::Owner)).await?);
+            owners.push(Box::pin(resolve_tempo_owner_key(spec)).await?);
         }
         Ok(owners)
     }
@@ -217,9 +218,13 @@ impl TempoOpts {
         };
         let config = self.configurable.config.as_deref().map(parse_config).transpose()?;
 
-        let owners =
-            self.configurable.owner_signers().await?.into_iter().map(Arc::new).collect::<Vec<_>>();
-        let keys = signers.iter().chain(&owners).map(|signer| signer.address()).collect::<Vec<_>>();
+        let mut owners = signers
+            .iter()
+            .cloned()
+            .map(ConfigurableAccountOwnerKey::Wallet)
+            .chain(self.configurable.owner_keys().await?)
+            .collect::<Vec<_>>();
+        let keys = owners.iter().map(|owner| owner.address()).collect::<Vec<_>>();
         let required = self.has_configurable_account_options();
         let mut detected = None;
         if let Some(linked) = linked {
@@ -245,14 +250,9 @@ impl TempoOpts {
         let Some(config) = detected else { return Ok(None) };
 
         let chain_id = provider.get_chain_id().await?;
-        let keys = signers
-            .iter()
-            .chain(&owners)
-            .filter(|signer| config.owner_weight(signer.address()).is_some())
-            .map(|signer| ConfigurableAccountOwnerKey::Wallet(signer.clone()))
-            .chain(stored_owner_keys(chain_id, &config))
-            .collect();
-        Ok(Some((account, config, keys)))
+        owners.retain(|owner| config.owner_weight(owner.address()).is_some());
+        owners.extend(stored_owner_keys(chain_id, &config));
+        Ok(Some((account, config, owners)))
     }
 
     /// Returns whether a configurable account sender can be detected: on Tempo and not with

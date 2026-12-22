@@ -439,14 +439,17 @@ interface Vm {
         P256,
         /// A P-256 passkey, signing a WebAuthn assertion (`0x02` signature) with the RP ID
         /// `localhost` and the origin `http://localhost`.
-        WebAuthn
+        WebAuthn,
+        /// A post-quantum ML-DSA-65 key, signing with a `0x0a` signature.
+        MlDsa65
     }
 
     /// A private key of a configurable account owner.
     struct OwnerKey {
         /// The key type.
         OwnerKeyType keyType;
-        /// The private key, on secp256k1 or P-256 depending on `keyType`.
+        /// The private key, on secp256k1 or P-256 depending on `keyType`, or the 32-byte seed of
+        /// an ML-DSA-65 key.
         uint256 privateKey;
     }
 
@@ -3423,6 +3426,29 @@ interface Vm {
     /// Derives secp256r1 public key from the provided `privateKey`.
     #[cheatcode(group = Crypto)]
     function publicKeyP256(uint256 privateKey) external pure returns (uint256 publicKeyX, uint256 publicKeyY);
+
+    /// Signs `digest` with the post-quantum ML-DSA-65 key generated from the 32-byte seed
+    /// `privateKey`.
+    ///
+    /// Returns a Tempo signature: `0x0a`, the 1952-byte public key and the 3309-byte signature.
+    #[cheatcode(group = Crypto)]
+    function signMlDsa65(uint256 privateKey, bytes32 digest) external pure returns (bytes memory signature);
+
+    /// Derives the ML-DSA-65 public key and its Tempo address from the 32-byte seed `privateKey`.
+    #[cheatcode(group = Crypto)]
+    function publicKeyMlDsa65(uint256 privateKey) external pure returns (bytes memory publicKey, address keyAddr);
+
+    /// Signs `digest` with the post-quantum SLH-DSA-SHAKE-128s key `privateKey`, which is the 64
+    /// bytes `SK.seed || SK.prf || PK.seed || PK.root`.
+    ///
+    /// Returns a Tempo signature: `0x06`, the 32-byte public key and the 7856-byte signature.
+    #[cheatcode(group = Crypto)]
+    function signSlhDsa128s(bytes calldata privateKey, bytes32 digest) external pure returns (bytes memory signature);
+
+    /// Derives the SLH-DSA-SHAKE-128s public key and its Tempo address from the 64-byte
+    /// `privateKey`.
+    #[cheatcode(group = Crypto)]
+    function publicKeySlhDsa128s(bytes calldata privateKey) external pure returns (bytes32 publicKey, address keyAddr);
 
     /// Converts the secp256k1 affine point `(pointX, pointY)` to projective coordinates.
     /// The point at infinity is converted from `(0, 0)` to `(0, 1, 0)`.

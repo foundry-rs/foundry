@@ -340,7 +340,7 @@ impl MakeTxArgs {
             sh_status!("Owner digest: {digest}")?;
             sh_status!(
                 "Each owner signs it with `cast wallet sign --no-hash {digest}`, adding `--p256` \
-                 for a raw P-256 owner"
+                 for a raw P-256 owner or `--key-type` for a post-quantum owner"
             )?;
             sh_println!("{raw}\t{digest}")?;
             return Ok(());

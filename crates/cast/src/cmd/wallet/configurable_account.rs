@@ -30,8 +30,8 @@ use foundry_common::{
         active_tempo_hardfork,
         configurable_account::{
             ConfigurableAccountSigner, abi_owners, ca_error, combine_approvals, current_config,
-            current_config_with_witness, decode_unsigned_tx, initial_approvers, parse_config,
-            parse_owner_signature, simulation_spec,
+            current_config_with_witness, decode_unsigned_tx, initial_approvers,
+            largest_quorum_spec, parse_config, parse_owner_signature,
         },
     },
 };
@@ -404,7 +404,8 @@ async fn update_config(command: OwnersSubcommand) -> Result<()> {
         "Pass additional signing keys with --tempo.owner, or collect the owners' approvals:\n  \
          cast mktx {CONFIGURABLE_ACCOUNT_ADDRESS} {calldata} --from {account} --raw-unsigned \
          --tempo.digest\nthen `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw \
-         P-256 owner) on each owner's machine, `cast wallet assemble`, and `cast publish`"
+         P-256 owner or `--key-type` for a post-quantum owner) on each owner's machine, `cast \
+         wallet assemble`, and `cast publish`"
     );
     let signer = ConfigurableAccountSigner::new(account, current, keys, &hint)?;
     SendTxArgs::send_as_configurable_account(
@@ -537,10 +538,10 @@ pub struct AssembleArgs {
     /// Owner approvals of the digest that `cast mktx --tempo.digest` prints.
     ///
     /// Each one is a hex signature from `cast wallet sign --no-hash` (`--p256` for a raw P-256
-    /// owner), a hex Tempo P-256 or WebAuthn signature, a JSON signature, or a WebAuthn assertion
-    /// made with a passkey in a browser: a JSON object with `authenticatorData`, `clientDataJSON`
-    /// and `signature` (top-level or under `response`) and the credential's `publicKey`, as
-    /// base64url or hex.
+    /// owner, `--key-type` for a post-quantum owner), a hex Tempo P-256 or WebAuthn signature, a
+    /// JSON signature, or a WebAuthn assertion made with a passkey in a browser: a JSON object
+    /// with `authenticatorData`, `clientDataJSON` and `signature` (top-level or under `response`)
+    /// and the credential's `publicKey`, as base64url or hex.
     /// The assertion's challenge is the digest. A value naming a file is read from it.
     #[arg(required = true, value_name = "SIGNATURE")]
     signatures: Vec<String>,
@@ -611,7 +612,10 @@ pub(crate) async fn digest_context(
     let config = tx.tempo.configurable.config.as_deref().map(parse_config).transpose()?;
     let (_, provider) = tempo_provider(eth)?;
     match current_config_with_witness(&provider, account, &[], config).await? {
-        Some(config) => Ok((config.version, Some(simulation_spec(account, &config, &[])))),
+        Some(config) => {
+            let spec = largest_quorum_spec(&provider, account, &config).await?;
+            Ok((config.version, Some(spec)))
+        }
         None => {
             eyre::ensure!(
                 provider.get_transaction_count(account).await? == 0,

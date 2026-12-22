@@ -6457,6 +6457,7 @@ dependencies = [
  "jiff 0.2.38",
  "k256 0.13.4",
  "memchr",
+ "ml-dsa",
  "mpp",
  "num-format",
  "op-alloy-network",
@@ -6469,6 +6470,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "slh-dsa",
  "smolgen",
  "solar-compiler",
  "tempfile",
@@ -8976,6 +8978,7 @@ dependencies = [
  "module-lattice",
  "shake",
  "signature 3.0.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -9034,6 +9037,7 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -12968,6 +12972,7 @@ dependencies = [
  "signature 3.0.0",
  "typenum",
  "zerocopy",
+ "zeroize",
 ]
 
 [[package]]
@@ -13499,6 +13504,9 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "sqlite-wasm-rs"

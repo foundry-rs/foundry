@@ -228,6 +228,8 @@ ruint.opt-level = 3
 sha2.opt-level = 3
 sha3.opt-level = 3
 keccak.opt-level = 3
+ml-dsa.opt-level = 3
+slh-dsa.opt-level = 3
 
 blst.opt-level = 3
 c-kzg.opt-level = 3
@@ -563,6 +565,9 @@ tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "708ff31ff
 ] }
 tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "708ff31ffc555c7e62ecbe1115ef77d61aac06cb", default-features = false }
 tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "708ff31ffc555c7e62ecbe1115ef77d61aac06cb" }
+# Must match tempoxyz/tempo's post-quantum signature crates.
+ml-dsa = { version = "0.1.3", default-features = false, features = ["zeroize"] }
+slh-dsa = { version = "0.2.0", default-features = false, features = ["zeroize"] }
 tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "708ff31ffc555c7e62ecbe1115ef77d61aac06cb", default-features = false }
 
 # Tempo consensus certificate primitives.
