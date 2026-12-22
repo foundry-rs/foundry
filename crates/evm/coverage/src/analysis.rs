@@ -65,7 +65,7 @@ struct SourceVisitor<'gcx> {
     callee_idents: FxHashSet<Span>,
     /// What each function can run through references, by the [`callee_key`] of the function
     /// that holds them, or `None` for references outside of any function.
-    call_edges: Vec<(Option<FunctionKey>, Reference)>,
+    call_edges: HashMap<Option<FunctionKey>, Vec<Reference>>,
     /// The function that the HIR walk is in, when it has a body.
     hir_function: Option<FunctionKey>,
     /// Direct revert guards, resolved against HIR after collecting their source items.
@@ -341,7 +341,7 @@ impl<'gcx> SourceVisitor<'gcx> {
             .collect::<Vec<_>>();
         for key in operator_functions {
             *self.value_refs.entry(key).or_default() += 1;
-            self.call_edges.push((None, Reference::Function(key)));
+            self.call_edges.entry(None).or_default().push(Reference::Function(key));
         }
         self.callees.sort_unstable_by_key(|(range, _)| range.start);
         let callees = std::mem::take(&mut self.callees);
@@ -567,13 +567,15 @@ impl<'gcx> SourceVisitor<'gcx> {
     /// stands for every function with that name.
     fn push_reference(&mut self, function: &hir::Function<'_>) {
         let caller = self.hir_function;
-        if let Some(key) = self.reach_key(function) {
-            self.call_edges.push((caller, Reference::Function(key)));
+        let key = self.reach_key(function);
+        let edges = self.call_edges.entry(caller).or_default();
+        if let Some(key) = key {
+            edges.push(Reference::Function(key));
         }
         if (function.virtual_ || function.body.is_none())
             && let Some(name) = &function.name
         {
-            self.call_edges.push((caller, Reference::Name(Arc::from(name.as_str()))));
+            edges.push(Reference::Name(Arc::from(name.as_str())));
         }
     }
 
@@ -921,8 +923,8 @@ impl<'gcx> hir::Visit<'gcx> for SourceVisitor<'gcx> {
                     Some(_) if !is_super => {}
                     _ => {
                         *self.member_calls.entry(Arc::from(member.as_str())).or_default() += 1;
-                        let name = Arc::from(member.as_str());
-                        self.call_edges.push((self.hir_function, Reference::Name(name)));
+                        let name = Reference::Name(Arc::from(member.as_str()));
+                        self.call_edges.entry(self.hir_function).or_default().push(name);
                     }
                 }
             }
@@ -1487,36 +1489,33 @@ impl SourceAnalysis {
         let mut value_refs = HashMap::<_, u32>::default();
         let mut call_edges = HashMap::<_, Vec<_>>::default();
         let mut functions = HashMap::<Arc<str>, Vec<FunctionKey>>::default();
-        let mut merge_counts = |calls: HashMap<_, (u32, Arc<str>)>,
-                                members: HashMap<_, u32>,
-                                refs: HashMap<_, u32>| {
-            for (function, count) in refs {
-                *value_refs.entry(function).or_default() += count;
-            }
-            for (callee, (count, name)) in calls {
-                callee_calls.entry(callee).or_insert((0, name)).0 += count;
-            }
-            for (name, count) in members {
-                *member_calls.entry(name).or_default() += count;
-            }
-        };
+        let mut merge_counts =
+            |calls: HashMap<_, (u32, Arc<str>)>,
+             members: HashMap<_, u32>,
+             refs: HashMap<_, u32>,
+             edges: HashMap<_, Vec<_>>,
+             named: Vec<(Arc<str>, FunctionKey)>| {
+                for (function, count) in refs {
+                    *value_refs.entry(function).or_default() += count;
+                }
+                for (callee, (count, name)) in calls {
+                    callee_calls.entry(callee).or_insert((0, name)).0 += count;
+                }
+                for (name, count) in members {
+                    *member_calls.entry(name).or_default() += count;
+                }
+                for (caller, references) in edges {
+                    call_edges.entry(caller).or_default().extend(references);
+                }
+                for (name, key) in named {
+                    functions.entry(name).or_default().push(key);
+                }
+            };
         for (calls, members, refs, edges, named) in excluded_counts {
-            merge_counts(calls, members, refs);
-            for (caller, reference) in edges {
-                call_edges.entry(caller).or_default().push(reference);
-            }
-            for (name, key) in named {
-                functions.entry(name).or_default().push(key);
-            }
+            merge_counts(calls, members, refs, edges, named);
         }
         for (idx, items, hints, branches, calls, members, refs, edges, named) in sourced_items {
-            merge_counts(calls, members, refs);
-            for (name, key) in named {
-                functions.entry(name).or_default().push(key);
-            }
-            for (caller, callee) in edges {
-                call_edges.entry(caller).or_default().push(callee);
-            }
+            merge_counts(calls, members, refs, edges, named);
             let base = all_items.len() as u32;
             anchor_hints.extend(hints.into_iter().map(|(id, hint)| (base + id as u32, hint)));
             branch_kinds.extend(branches.into_iter().map(|(branch, kind)| ((idx, branch), kind)));
@@ -1583,10 +1582,9 @@ impl SourceAnalysis {
     /// virtual name stands for every function with that name, and functions of sources that the
     /// report leaves out take part with their references.
     pub(crate) fn function_reaches(&self, name: &str, loc: &SourceLocation) -> bool {
-        let Some(target) = self.function_holding(loc) else { return false };
-        let named = self.functions_by_name();
-        let starts = named.get(name).cloned().unwrap_or_default();
-        self.reaches_function(starts, target, &named)
+        self.function_holding(loc.source_id, &loc.bytes).is_some_and(|target| {
+            self.reaches_function(self.functions.get(name).cloned().unwrap_or_default(), target)
+        })
     }
 
     /// Returns whether the function with the body that holds the source range can run the
@@ -1598,61 +1596,31 @@ impl SourceAnalysis {
         bytes: &Range<u32>,
         loc: &SourceLocation,
     ) -> Option<bool> {
-        let owner = self
-            .functions
+        let owner = self.function_holding(source, bytes)?;
+        Some(
+            self.function_holding(loc.source_id, &loc.bytes)
+                .is_some_and(|target| self.reaches_function(vec![owner], target)),
+        )
+    }
+
+    /// Returns the key of the innermost named function with a body that holds the source range.
+    fn function_holding(&self, source: usize, bytes: &Range<u32>) -> Option<FunctionKey> {
+        self.functions
             .values()
             .flatten()
             .filter(|key| key.0 == source && key.1 <= bytes.start && key.2 >= bytes.end)
             .min_by_key(|key| key.2 - key.1)
-            .copied()?;
-        let target = self.function_holding(loc)?;
-        Some(self.reaches_function(vec![owner], target, &self.functions_by_name()))
-    }
-
-    /// Returns the key of the innermost function item that holds `loc`.
-    fn function_holding(&self, loc: &SourceLocation) -> Option<FunctionKey> {
-        self.items_for_source(loc.source_id as u32)
-            .1
-            .iter()
-            .filter(|item| matches!(item.kind, CoverageItemKind::Function { .. }))
-            .filter(|item| {
-                item.loc.bytes.start <= loc.bytes.start && item.loc.bytes.end >= loc.bytes.end
-            })
-            .min_by_key(|item| item.loc.bytes.len())
-            .map(|item| callee_key(&item.loc))
-    }
-
-    /// Returns the keys of the functions by name, from the items and from every function with a
-    /// body.
-    fn functions_by_name(&self) -> HashMap<&str, Vec<FunctionKey>> {
-        let mut named = HashMap::<&str, Vec<FunctionKey>>::default();
-        for source in 0..self.map.len() {
-            for item in self.items_for_source(source as u32).1 {
-                if let CoverageItemKind::Function { name } = &item.kind {
-                    let name = name.split('.').next().unwrap_or_default();
-                    named.entry(name).or_default().push(callee_key(&item.loc));
-                }
-            }
-        }
-        for (name, keys) in &self.functions {
-            named.entry(name).or_default().extend(keys);
-        }
-        named
+            .copied()
     }
 
     /// Returns whether any of the `starts` can run the `target`, by the references of functions.
-    fn reaches_function(
-        &self,
-        mut pending: Vec<FunctionKey>,
-        target: FunctionKey,
-        named: &HashMap<&str, Vec<FunctionKey>>,
-    ) -> bool {
+    fn reaches_function(&self, mut pending: Vec<FunctionKey>, target: FunctionKey) -> bool {
         let expand = |references: &[Reference], pending: &mut Vec<FunctionKey>| {
             for reference in references {
                 match reference {
                     Reference::Function(function) => pending.push(*function),
                     Reference::Name(name) => {
-                        pending.extend(named.get(&**name).into_iter().flatten().copied());
+                        pending.extend(self.functions.get(name).into_iter().flatten().copied());
                     }
                 }
             }
@@ -2088,14 +2056,15 @@ mod tests {
                 }
             }
             visitor.resolve_function_calls(main_id);
-            let mut call_edges = HashMap::<_, Vec<_>>::default();
-            for (caller, reference) in visitor.call_edges {
-                call_edges.entry(caller).or_default().push(reference);
+            let mut named = HashMap::<_, Vec<_>>::default();
+            for (name, key) in visitor.reachable_functions(main_id) {
+                named.entry(name).or_default().push(key);
             }
             let analysis = SourceAnalysis {
                 map: vec![(0, visitor.items.len() as u32)],
                 all_items: visitor.items,
-                call_edges,
+                call_edges: visitor.call_edges,
+                functions: named,
                 ..Default::default()
             };
             let loc = analysis
@@ -2155,31 +2124,28 @@ mod tests {
 
     #[test]
     fn left_out_functions_reach_through_their_references() {
-        let hook = CoverageItem {
-            kind: CoverageItemKind::Function { name: "_hook".into() },
-            loc: SourceLocation {
-                source_id: 0,
-                contract_name: "Impl".into(),
-                bytes: 0..10,
-                lines: 1..2,
-            },
-            anchor_loc: None,
-            hits: 0,
+        let hook = SourceLocation {
+            source_id: 0,
+            contract_name: "Impl".into(),
+            bytes: 0..10,
+            lines: 1..2,
         };
         // Functions of a left-out base: `run` calls the abstract `_hook`, `other` does not.
         let run = (usize::MAX, 0, 5);
         let other = (usize::MAX, 10, 15);
         let analysis = SourceAnalysis {
-            map: vec![(0, 1)],
-            all_items: vec![hook.clone()],
             call_edges: [(Some(run), vec![Reference::Name("_hook".into())])].into_iter().collect(),
-            functions: [("run".into(), vec![run]), ("other".into(), vec![other])]
-                .into_iter()
-                .collect(),
+            functions: [
+                ("_hook".into(), vec![callee_key(&hook)]),
+                ("run".into(), vec![run]),
+                ("other".into(), vec![other]),
+            ]
+            .into_iter()
+            .collect(),
             ..Default::default()
         };
-        assert!(analysis.function_reaches("run", &hook.loc));
-        assert!(!analysis.function_reaches("other", &hook.loc));
+        assert!(analysis.function_reaches("run", &hook));
+        assert!(!analysis.function_reaches("other", &hook));
     }
 
     #[test]
