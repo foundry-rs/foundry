@@ -109,6 +109,12 @@ struct WithdrawArgs {
     /// Compressed secp256k1 key for revealing the withdrawal sender.
     #[arg(long, default_value = "0x")]
     reveal_to: Bytes,
+    /// Reveal the sender's organization ID to the L1 withdrawal callback (T15).
+    ///
+    /// The ID becomes public on Tempo. Requires a nonzero --callback-gas-limit.
+    // From T15, the outbox rejects a nonempty `revealTo` (TIP-1202).
+    #[arg(long, conflicts_with = "reveal_to")]
+    reveal_org: bool,
     /// Wait for successful L1 delivery, including callback execution. Does not wait for a return
     /// deposit.
     #[arg(long)]
@@ -231,6 +237,10 @@ impl DepositArgs {
 impl WithdrawArgs {
     async fn run(self) -> Result<()> {
         validate_callback(&self.callback_data, self.callback_gas_limit)?;
+        ensure!(
+            !self.reveal_org || self.callback_gas_limit > 0,
+            "--reveal-org requires a nonzero --callback-gas-limit"
+        );
         ensure!(self.zone_id != 0, "--zone-id must be nonzero");
         ensure!(self.zone_chain_id != 0, "--zone-chain-id must be nonzero");
         if !self.reveal_to.is_empty() {
@@ -319,17 +329,37 @@ impl WithdrawArgs {
             .ensure_allowance(&provider, &signer, abi::OUTBOX, total, Some(gas_price))
             .await?;
         let to = self.transfer.to.unwrap_or(sender);
-        let pending = outbox
-            .requestWithdrawal(
-                self.transfer.token,
-                to,
-                self.transfer.amount,
-                self.transfer.memo,
-                self.callback_gas_limit,
-                self.fallback_recipient.unwrap_or(sender),
-                self.callback_data,
-                self.reveal_to,
-            )
+        let fallback_recipient = self.fallback_recipient.unwrap_or(sender);
+        // Zones have the `revealOrg` overload only from T15, so other requests keep the original.
+        let request = if self.reveal_org {
+            outbox
+                .requestWithdrawal_1(
+                    self.transfer.token,
+                    to,
+                    self.transfer.amount,
+                    self.transfer.memo,
+                    self.callback_gas_limit,
+                    fallback_recipient,
+                    self.callback_data,
+                    self.reveal_to,
+                    true,
+                )
+                .clear_decoder()
+        } else {
+            outbox
+                .requestWithdrawal_0(
+                    self.transfer.token,
+                    to,
+                    self.transfer.amount,
+                    self.transfer.memo,
+                    self.callback_gas_limit,
+                    fallback_recipient,
+                    self.callback_data,
+                    self.reveal_to,
+                )
+                .clear_decoder()
+        };
+        let pending = request
             .max_fee_per_gas(gas_price)
             .max_priority_fee_per_gas(0)
             .from(sender)
