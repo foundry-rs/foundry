@@ -791,6 +791,25 @@ fn wallet_vanity_json_nonce_contract_address(cmd: _) {
         );
 }
 
+// tests that `cast wallet vanity` rejects a prefix and suffix that no address can match instead of
+// generating wallets forever
+#[casttest]
+fn wallet_vanity_rejects_conflicting_patterns(cmd: _) {
+    cmd.args([
+        "wallet",
+        "vanity",
+        "--starts-with",
+        "0000000000000000000000",
+        "--ends-with",
+        "ffffffffffffffffffff",
+    ])
+    .assert_failure()
+    .stderr_eq(str![[r#"
+Error: no address can start with 0000000000000000000000 and end with ffffffffffffffffffff
+
+"#]]);
+}
+
 // tests that `cast wallet import` creates a keystore for a private key and that `cast wallet
 // decrypt-keystore` can access it
 #[casttest]
