@@ -31,18 +31,17 @@ impl Backend<FoundryNetwork> {
             ))));
         }
 
-        // Use the mined child's fee or the configured next fee, including manual overrides.
+        // Like Reth, price the bundle as a child of the state block regardless of target height.
         if base_fee.is_none()
             && let Some(BlockRequest::Number(parent)) = block_request
-            && parent.checked_add(1) == Some(block_number)
             && self.is_eip1559()
         {
             base_fee = self.fee_history_next_fees(parent).await.map(|(fee, _)| fee);
         }
 
-        self.with_database_at_and_context(
+        self.with_database_at_and_pending_header(
             block_request,
-            |state, mut block_env, mut monad_context| {
+            |state, mut block_env, mut monad_context, pending_header| {
                 let state_block_number = block_env.number.to::<u64>();
                 block_env.number = U256::from(block_number);
                 block_env.timestamp = timestamp
@@ -59,6 +58,8 @@ impl Backend<FoundryNetwork> {
                 }
                 if let Some(base_fee) = base_fee {
                     block_env.basefee = base_fee.try_into().unwrap_or(u64::MAX);
+                } else if let Some(header) = pending_header {
+                    block_env.basefee = self.fees.get_next_block_base_fee_from_header(header);
                 }
 
                 let mut evm_env = self.evm_env.read().clone();
