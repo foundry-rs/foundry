@@ -3554,6 +3554,57 @@ FNDA:0,M.g3
     );
 }
 
+// Via-IR merges two external functions with the same loop into one. The loop's head runs several
+// times for each call, so the calls of the other function do not bound what it adds to the merged
+// entry, and neither function reports calls.
+#[forgetest]
+fn shared_loop_gets_no_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "L.sol",
+        r#"
+contract L {
+    uint256 public t;
+    function g2() external {
+        for (uint256 i; i < 3; i++) {
+            t += 1;
+        }
+    }
+    function g3() external {
+        for (uint256 i; i < 3; i++) {
+            t += 1;
+        }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "L.t.sol",
+        r#"
+import "../src/L.sol";
+
+contract LTest {
+    function testRun() public {
+        L l = new L();
+        l.g2();
+        l.g3();
+    }
+}
+"#,
+    );
+
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+...
+FNDA:0,L.g2
+...
+FNDA:0,L.g3
+...
+"#]],
+    );
+}
+
 // A function that returns an immutable runs the code of the getter of that immutable, which the
 // optimizer merges. The getter was never called, so the function keeps all its calls.
 #[forgetest]

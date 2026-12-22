@@ -635,7 +635,8 @@ impl<'a> AnchorIndex<'a> {
         }
         // Jumps that enter the code from a function that cannot run its function count each
         // entry, so that the other functions' calls that never reach the code are not subtracted.
-        let entries = self.guard_entries(ic, loc, reach).or_else(|| self.foreign_entries(&foreign));
+        let entries =
+            self.guard_entries(ic, loc, reach).or_else(|| self.foreign_entries(ic, &foreign));
         entries.map(|entries| (anchor, entries)).ok_or_else(|| {
             eyre::eyre!(
                 "the code of {loc} is shared by external functions that do not call its function"
@@ -692,15 +693,42 @@ impl<'a> AnchorIndex<'a> {
         Some(entries)
     }
 
-    /// Returns the conditional jumps of the dispatcher checks of the `foreign` selectors, or
-    /// `None` when one of them has no check that counts its calls.
+    /// Returns the conditional jumps of the dispatcher checks of the `foreign` selectors, which
+    /// bound how often their functions ran the block of the instruction `ic`, or `None` when one
+    /// of them has no such check.
     ///
-    /// A call of a foreign function enters a block at most once, so the executions of its check
-    /// that jump bound how often it ran the block, also when it reaches the block through a
-    /// conditional path.
-    fn foreign_entries(&self, foreign: &[[u8; 4]]) -> Option<Vec<(u32, bool)>> {
-        let checks = &self.selector_reach().checks;
-        foreign.iter().map(|selector| Some((*checks.get(selector)?, true))).collect()
+    /// A check bounds its function's runs of a block when the block has one entry from the code
+    /// that the function runs, a jump or a fall-through, which is the check or leaves a block that
+    /// the check bounds in turn. A call then enters each of these blocks at most once, which the
+    /// back edge of a loop or a second call of shared code would break.
+    fn foreign_entries(&self, ic: usize, foreign: &[[u8; 4]]) -> Option<Vec<(u32, bool)>> {
+        let reach = self.selector_reach();
+        let runs = |ic: usize, selector| reach.selectors[reach.block_of[ic]].contains(selector);
+        foreign
+            .iter()
+            .map(|selector| {
+                let check = *reach.checks.get(selector)?;
+                let mut block = self.run_start(ic).ok()?;
+                let mut seen = FxHashSet::default();
+                while seen.insert(block) {
+                    let mut entries = self
+                        .only_jumped_to(self.pcs[block])?
+                        .iter()
+                        .map(|&(_, push)| push)
+                        .filter(|&push| self.pcs[push + 1] == check || runs(push, selector))
+                        .chain(
+                            (self.falls_through[block] && runs(block - 1, selector))
+                                .then(|| block - 1),
+                        );
+                    let (Some(entry), None) = (entries.next(), entries.next()) else { return None };
+                    if self.pcs.get(entry + 1) == Some(&check) {
+                        return Some((check, true));
+                    }
+                    block = self.run_start(entry).ok()?;
+                }
+                None
+            })
+            .collect()
     }
 
     /// Returns the selectors of the external functions that can run the instruction `ic`.
