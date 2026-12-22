@@ -880,7 +880,7 @@ fn read_artifact_file(state: &CheatcodesCore, path: &Path) -> Result<String> {
 /// This function is safe to use with contracts that have library dependencies.
 /// `alloy_json_abi::ContractObject` validates bytecode during JSON parsing and will
 /// reject artifacts with unlinked library placeholders.
-fn get_artifact_code(state: &CheatcodesCore, path: &str, deployed: bool) -> Result<Bytes> {
+pub fn get_artifact_code(state: &CheatcodesCore, path: &str, deployed: bool) -> Result<Bytes> {
     let maybe_bytecode = match get_artifact_source(state, path)? {
         ArtifactSource::InMemory(data) => {
             if deployed { data.deployed_bytecode() } else { data.bytecode() }.cloned()
