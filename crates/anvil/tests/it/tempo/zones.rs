@@ -61,6 +61,36 @@ async fn test_zone_contracts_follow_hardfork() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_genesis_keeps_own_zone_factory() {
+    let config = NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()));
+    let owner = config.genesis_accounts[1].address();
+    let mut genesis = Genesis::default();
+    genesis.alloc.extend(t14_zone_factory_state(owner).map(|account| {
+        let storage = account.storage.into_iter().map(|(slot, value)| (slot.into(), value.into()));
+        let info = GenesisAccount::default()
+            .with_code(Some(account.code))
+            .with_storage(Some(storage.collect()));
+        (account.address, info)
+    }));
+
+    let (api, handle) = spawn(config.with_genesis(Some(genesis))).await;
+    let provider = handle.http_provider();
+    for reset in [false, true] {
+        if reset {
+            api.anvil_reset(None).await.unwrap();
+        }
+        for InitialZoneFactoryAccount { address, code, .. } in t15_zone_factory_state(owner) {
+            assert_eq!(provider.get_code_at(address).await.unwrap(), code, "{address}");
+        }
+        assert_eq!(
+            provider.get_storage_at(ZONE_FACTORY_ADDRESS, U256::ZERO).await.unwrap(),
+            initial_zone_factory_config(owner)
+        );
+        create_zone(&provider, owner).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_fork_upgrades_zone_runtimes_and_keeps_zones() {
     let (_api, origin) =
         spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
