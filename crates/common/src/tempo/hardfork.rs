@@ -248,17 +248,12 @@ mod tests {
 
     #[tokio::test]
     async fn tempo_fork_schedule_answers_for_known_hardforks_below_an_unknown_one() {
-        for (hardfork, expected) in [
-            (TempoHardfork::T3, Some(true)),
-            (TempoHardfork::T4, Some(false)),
-            (TempoHardfork::T5, None),
-        ] {
+        for (hardfork, expected) in [(TempoHardfork::T3, Some(true)), (TempoHardfork::T4, None)] {
             let asserter = Asserter::new();
             asserter.push_success(&serde_json::json!({
                 "active": "FutureFork",
                 "schedule": [
                     { "name": "T3", "activationTime": 0, "active": true },
-                    { "name": "T4", "activationTime": 100, "active": false },
                     { "name": "FutureFork", "activationTime": 1, "active": true },
                 ],
             }));
