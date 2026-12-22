@@ -554,7 +554,7 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Revert);
         }
 
-        let artifact = artifact_code(&artifact, false)?;
+        let artifact = artifact_code(executor, &artifact, false)?;
         // Like Forge, initcode above the EIP-3860 limit fails the cheatcode before it takes a
         // prank or changes any state.
         if artifact
@@ -935,8 +935,16 @@ impl SymbolicExecutor {
         let Ok(target) = state.stack.peek(1).cloned() else { return Ok(Vec::new()) };
         let to = target.as_const().map(word_to_address);
         let in_offset_idx = match (kind, to) {
-            (CallKind::Call, Some(CHEATCODE_ADDRESS | SYMBOLIC_VM_COMPAT_ADDRESS)) => 3,
-            (CallKind::StaticCall, Some(CHEATCODE_ADDRESS | SYMBOLIC_VM_COMPAT_ADDRESS)) => 2,
+            (
+                CallKind::Call | CallKind::StaticCall,
+                Some(CHEATCODE_ADDRESS | SYMBOLIC_VM_COMPAT_ADDRESS),
+            ) if self.equivalence.is_none() => {
+                if matches!(kind, CallKind::Call) {
+                    3
+                } else {
+                    2
+                }
+            }
             _ => {
                 // A call the prank applies to also decides the pranked caller and origin, which
                 // the prank resolved to a representative account.
@@ -2231,7 +2239,8 @@ impl SymbolicExecutor {
             }
             getCodeCall::SELECTOR | getDeployedCodeCall::SELECTOR => {
                 let artifact = read_string(&mut self.cx, 0, "symbolic vm.getCode")?;
-                let code = artifact_code(&artifact, selector == getDeployedCodeCall::SELECTOR)?;
+                let code =
+                    artifact_code(executor, &artifact, selector == getDeployedCodeCall::SELECTOR)?;
                 Ok(CheatcodeOutcome::ContinueData(abi_concrete_bytes_return(&mut self.cx, &code)))
             }
             dealCall::SELECTOR => {
