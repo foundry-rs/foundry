@@ -49,7 +49,7 @@ use std::{
     fmt::Display,
     path::{Component, Path},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, Once},
 };
 
 mod record_debug_step;
@@ -859,6 +859,13 @@ impl Cheatcode for dealCall {
             account.set_balance(new_balance);
             old_balance
         };
+        if let Some(reason) = Cheatcodes::<FEN>::test_value_error(new_balance) {
+            static WARN: Once = Once::new();
+            WARN.call_once(|| {
+                let _ =
+                    sh_warn!("vm.deal: {reason}. Use forge-std's deal(token, to, amount) instead.");
+            });
+        }
         // The balance survives reverts of the enclosing calls.
         let write =
             PersistentWrite::balance(address, old_balance, new_balance).with_replay(Replay::Set);

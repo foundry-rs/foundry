@@ -2484,6 +2484,95 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// A test can give a contract a native balance that it could never acquire on Tempo.
+#[forgetest_init]
+async fn tempo_native_value_local_and_fork(prj: _, cmd: _) {
+    // The test template writes an explicit initial_balance.
+    prj.create_file("foundry.toml", "[profile.default]");
+    let config = prj.config_from_output(["--network", "tempo", "--initial-balance", "7"]);
+    assert_eq!(config.initial_balance, alloy_primitives::U256::from(7));
+
+    prj.add_test(
+        "NativeValue.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
+
+contract Jar {
+    constructor() payable {}
+
+    function tip(address to) external {
+        (bool ok,) = to.call{value: 1}("");
+        require(ok, "no funds");
+    }
+}
+
+contract NativeValueTest is Test {
+    function test_jar() public {
+        Jar jar = new Jar();
+        vm.deal(address(jar), 5);
+        jar.tip(address(0xABCD));
+        assertEq(address(0xABCD).balance, 1);
+    }
+
+    function test_direct() public {
+        // Rejecting the call must not revert the preceding deployment's state diff.
+        vm.startStateDiffRecording();
+        new Jar();
+        vm.expectCall(address(0xABCD), 1, bytes(""));
+        (bool ok, bytes memory data) = address(0xABCD).call{value: 1}("");
+        assertFalse(ok);
+        assertEq(data, abi.encodeWithSignature("Error(string)", "native value transfer not allowed on Tempo"));
+        Vm.AccountAccess[] memory accesses = vm.stopAndReturnStateDiff();
+        assertFalse(accesses[0].reverted);
+    }
+
+    function test_create() public {
+        assertEq(address(this).balance, 0);
+        assertEq(msg.sender.balance, 0);
+        vm.deal(address(this), 2);
+        vm.expectRevert("native value transfer not allowed on Tempo");
+        new Jar{value: 1}();
+        vm.expectRevert("native value transfer not allowed on Tempo");
+        new Jar{value: 1, salt: bytes32(0)}();
+        assertEq(address(this).balance, 2);
+    }
+}
+"#,
+    );
+
+    let (_api, handle) = anvil::spawn(anvil::NodeConfig::test_tempo()).await;
+    for isolate in ["--isolate", "--no-isolate"] {
+        for fork in [false, true] {
+            cmd.forge_fuse()
+                .args(["test", "--mc", "NativeValueTest", isolate])
+                .env("RUST_LOG", "error");
+            if fork {
+                // Let endpoint discovery select Tempo after the config was loaded.
+                cmd.args(["--fork-url", &handle.http_endpoint()]);
+            } else {
+                cmd.args(["--network", "tempo"]);
+            }
+            cmd.assert_failure()
+                .stdout_eq(str![[r#"
+...
+[PASS] test_create() ([GAS])
+[PASS] test_direct() ([GAS])
+[FAIL: no funds] test_jar() [..]
+...
+"#]])
+                .stderr_eq(str![[r#"
+Warning: vm.deal: native value transfer not allowed on Tempo. Use forge-std's deal(token, to, amount) instead.
+
+"#]]);
+        }
+    }
+    cmd.forge_fuse()
+        .args(["test", "--mc", "NativeValueTest", "--mt", "test_jar", "--network", "ethereum"])
+        .assert_success()
+        .stderr_eq(str![""]);
+}
+
 // A fork switch inside a Tempo transaction keeps the fee token the transaction resolved, so it
 // still settles on the selected fork.
 #[forgetest_init]

@@ -28,7 +28,7 @@ use alloy_primitives::{
     map::{AddressHashMap, HashMap, HashSet},
 };
 use alloy_rpc_types::AccessList;
-use alloy_sol_types::{SolCall, SolInterface};
+use alloy_sol_types::{Revert, SolCall, SolError, SolInterface};
 use evm2::{
     EvmTypesHost, ExecutionError, OpcodeSet,
     evm::{State, StateSnapshot},
@@ -1462,6 +1462,17 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         });
     }
 
+    /// Only Forge tests restrict transfers funded by cheatcodes. Scripts retain node semantics.
+    pub(crate) fn test_value_error(value: U256) -> Option<&'static str> {
+        let reason = TypesFor::<FEN>::validate_test_value(value).err()?;
+        (crate::current_execution_context() == Some(crate::ForgeContext::TestGroup))
+            .then_some(reason)
+    }
+
+    fn value_revert(message: &MessageFor<FEN>, reason: &str) -> MessageResultFor<FEN> {
+        message_result(message, InstrStop::Revert, Revert::from(reason).abi_encode().into())
+    }
+
     /// Handles a call, accounting for whether the executor will isolate it as a transaction.
     ///
     /// If `isolate_call` is true, the executor owns the transaction nonce increment when the call
@@ -1509,6 +1520,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
 
         let target = call.destination;
+        let value_error = transfer_value(call).and_then(Self::test_value_error);
+        // These targets bypass normal call handling.
+        if let Some(reason) = value_error
+            && matches!(target, CHEATCODE_ADDRESS | HARDHAT_CONSOLE_ADDRESS)
+        {
+            return Some(Self::value_revert(call, reason));
+        }
+
         // Cheatcodes return the gas they did not spend, as `message_result` does.
         let mut gas = GasTracker::new(call.gas_limit);
         if target == CHEATCODE_ADDRESS {
@@ -1593,6 +1612,11 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
 
         self.apply_next_call_gas_price(curr_depth);
+
+        // Observe the attempted call and consume overrides before a mock can transfer value.
+        if let Some(reason) = value_error {
+            return Some(Self::value_revert(call, reason));
+        }
 
         // Handle mocked calls
         if let Some(mocks) = self.core.mocked_calls.get_mut(&call.call_target)
@@ -2756,8 +2780,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // If `startStateDiffRecording` has been called, update the `reverted` status of the
         // previous call depth's recorded accesses, if any
         if let Some(recorded_account_diffs_stack) = &mut self.recorded_account_diffs_stack {
-            // The root call cannot be recorded.
+            // Neither the root nor a rejected value call pushed a recorded frame.
             if curr_depth > self.root_depth
+                && transfer_value(call).and_then(Self::test_value_error).is_none()
                 && let Some(mut last_recorded_depth) = recorded_account_diffs_stack.pop()
             {
                 // Update the reverted status of all deeper calls if this call reverted, in
@@ -2903,6 +2928,15 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
 
         self.apply_next_call_gas_price(curr_depth);
+
+        if let Some(reason) = Self::test_value_error(input.value) {
+            self.unrun_create_depth = Some(curr_depth);
+            // No interpreter will start to record the callee depth for expectRevert.
+            if let Some(expected) = &mut self.expected_revert {
+                expected.max_depth = max(curr_depth + 1, expected.max_depth);
+            }
+            return Some(Self::value_revert(input, reason));
+        }
 
         self.apply_access_list(interp);
 
@@ -3142,6 +3176,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // If `startStateDiffRecording` has been called, update the `reverted` status of the
         // previous call depth's recorded accesses, if any.
         if let Some(recorded_account_diffs_stack) = &mut self.recorded_account_diffs_stack
+            && Self::test_value_error(call.value).is_none()
             && let Some(mut last_depth) = recorded_account_diffs_stack.pop()
         {
             // Update the reverted status of all deeper calls if this call reverted, in
@@ -3215,7 +3250,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             1
         };
 
-        if depth != target_depth {
+        if depth != target_depth || Self::test_value_error(message.value).is_some() {
             return false;
         }
 

@@ -47,7 +47,7 @@ use foundry_config::{
 };
 use foundry_evm::{
     constants::{CALLER, MAGIC_ASSUME},
-    core::evm::FoundryEvmNetwork,
+    core::evm::{FoundryEvmNetwork, FoundryExecutionHooks, TypesFor},
     decode::{RevertDecoder, SkipReason},
     executors::{
         CallResult, DynamicTargetCtx, EvmError, Executor, ITest, InvariantReplayOptions,
@@ -760,7 +760,13 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
     }
 
     fn initial_balance(&self) -> U256 {
-        self.evm_opts.initial_balance
+        let balance = self.evm_opts.initial_balance;
+        if self.evm_opts.initial_balance_is_default
+            && TypesFor::<FEN>::validate_test_value(balance).is_err()
+        {
+            return U256::ZERO;
+        }
+        balance
     }
 
     /// Runs `deploy`, recording the account diffs of linked library deployments so cheatcodes

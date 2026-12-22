@@ -152,6 +152,11 @@ pub trait FoundryExecutionHooks: EvmTypes {
         Self::refresh_transaction(evm);
     }
 
+    /// Checks a native value transfer in a test, including transfers funded by cheatcodes.
+    fn validate_test_value(_value: U256) -> Result<(), &'static str> {
+        Ok(())
+    }
+
     /// Returns how many levels below the transaction its handler runs `tx`'s top-level calls,
     /// such as one for Tempo's AA transactions. A nested transaction lowers its initial call
     /// depth by it, so its calls keep their depth in the surrounding trace.

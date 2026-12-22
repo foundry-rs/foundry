@@ -215,6 +215,8 @@ pub trait LoadConfig {
         let figment = self.figment();
 
         let mut evm_opts = figment.extract::<EvmOpts>().map_err(ExtractConfigError::new)?;
+        // A fork or per-test override can select the execution network after config loading.
+        evm_opts.initial_balance_is_default = Config::initial_balance_is_default(&figment);
         let config = Config::from_provider(figment)?.sanitized();
 
         if config.networks != Default::default() {

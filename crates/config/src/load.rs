@@ -81,7 +81,14 @@ impl Config {
     #[doc(alias = "try_from")]
     pub fn from_provider<T: Provider>(provider: T) -> Result<Self, ExtractConfigError> {
         trace!(target: "foundry_config", "load config with provider: {:?}", provider.metadata());
-        Self::from_figment(Figment::from(provider.legacy_labels()), true)
+        // Read the balance source before the legacy label adapter strips provider metadata.
+        let figment = Figment::from(provider);
+        let default_balance = Self::initial_balance_is_default(&figment);
+        let mut config = Self::from_figment(Figment::from(figment.legacy_labels()), true)?;
+        if default_balance && config.networks.is_tempo() {
+            config.initial_balance = Default::default();
+        }
+        Ok(config)
     }
 
     /// Applies an inline provider on top of the current config without reloading external
@@ -209,6 +216,11 @@ impl Config {
     #[deprecated(note = "use `Config::from_provider` instead")]
     pub fn try_from<T: Provider>(provider: T) -> Result<Self, ExtractConfigError> {
         Self::from_provider(provider)
+    }
+
+    /// Only replace the built-in balance. Nested TOML providers can lose their source metadata.
+    pub fn initial_balance_is_default(figment: &Figment) -> bool {
+        figment.find_metadata("initial_balance").is_some_and(|m| m.name == "Foundry Config")
     }
 
     fn from_figment(figment: Figment, strict_profile: bool) -> Result<Self, ExtractConfigError> {

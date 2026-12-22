@@ -113,6 +113,10 @@ pub struct EvmOpts {
     /// The initial balance of each deployed test contract.
     pub initial_balance: U256,
 
+    /// Whether the test runner should apply the selected network's default balance.
+    #[serde(skip)]
+    pub initial_balance_is_default: bool,
+
     /// The address which will be executing all tests.
     pub sender: Address,
 
@@ -343,6 +347,7 @@ impl Default for EvmOpts {
             no_fork_bal: false,
             fork_prefetch: false,
             initial_balance: U256::default(),
+            initial_balance_is_default: false,
             sender: Address::default(),
             ffi: false,
             no_network: false,

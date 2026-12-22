@@ -1117,7 +1117,8 @@ pub struct Config {
     ///
     /// Forge sets it on the test contract before deployment, so it is available in the
     /// constructor, and then resets the test `sender` and Forge's internal caller and library
-    /// deployer accounts to it. Write it as a decimal or hexadecimal string, such as
+    /// deployer accounts to it. On Tempo it defaults to zero because Tempo has no native token.
+    /// Write it as a decimal or hexadecimal string, such as
     /// `"0xffffffffffffffffffffffff"`; TOML integers are rejected. The `--initial-balance` flag
     /// overrides it.
     #[serde(deserialize_with = "crate::deserialize_u256")]

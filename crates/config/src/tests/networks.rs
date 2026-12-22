@@ -27,6 +27,20 @@ fn tempo_network_defaults_to_latest_tempo_hardfork() {
         let config = Config::load().unwrap();
         assert!(config.networks.is_tempo());
         assert_eq!(config.evm_spec_id::<TempoHardfork>(), latest_active_tempo_hardfork());
+        assert_eq!(config.initial_balance, U256::ZERO);
+
+        jail.create_file(
+            "foundry.toml",
+            r#"
+                [profile.default]
+                network = "tempo"
+                initial_balance = "0xffffffffffffffffffffffff"
+            "#,
+        )?;
+        assert_eq!(Config::load().unwrap().initial_balance, Config::default().initial_balance);
+
+        jail.set_env("FOUNDRY_INITIAL_BALANCE", "0x10");
+        assert_eq!(Config::load().unwrap().initial_balance, U256::from(16));
 
         Ok(())
     });
