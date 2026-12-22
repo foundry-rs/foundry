@@ -2803,19 +2803,7 @@ impl SymBoolExpr {
                 return None;
             }
         };
-        let (numerator, denominator) = match quotient.kind() {
-            SymExprKind::BinOp(SymBinOp::UDiv, numerator, denominator) => (numerator, denominator),
-            SymExprKind::Ite(condition, zero, division)
-                if zero.as_const().is_some_and(|value| value.is_zero()) =>
-            {
-                let (numerator, denominator) = division.udiv_operands()?;
-                if condition.zero_check_operand() != Some(denominator) {
-                    return None;
-                }
-                (numerator, denominator)
-            }
-            _ => return None,
-        };
+        let (numerator, denominator) = word_division_operands(quotient)?;
         if denominator != value {
             return None;
         }
