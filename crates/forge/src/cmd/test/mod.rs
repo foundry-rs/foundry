@@ -330,7 +330,7 @@ pub(super) struct TestInputs {
 }
 
 impl TestInputs {
-    /// The full test build keeps potential importers unless explicitly excluded.
+    /// Keep importers outside --match-path unless explicitly excluded.
     fn script_rerun_roots(
         config: &Config,
         filter: &ProjectPathsAwareFilter,
@@ -338,7 +338,7 @@ impl TestInputs {
         [&config.src, &config.test]
             .into_iter()
             .flat_map(|root| source_files_iter(root, MultiCompilerLanguage::FILE_EXTENSIONS))
-            .filter(move |path| filter.matches_script_input(path))
+            .filter(|path| filter.matches_script_input(path))
     }
 
     pub(super) fn collect(
@@ -2084,15 +2084,18 @@ impl TestArgs {
         if !problems.is_empty() {
             let runnable = matching_test_contracts(output, &config, &matcher, filter).any(
                 |(id, artifact, abi)| {
-                    matcher
-                        .matching_test_functions(filter, &id, abi, self.fuzz_only)
-                        .next()
-                        .is_some()
-                        && if self.list {
-                            is_runnable_test_contract(output, &config, &id, artifact, abi)
-                        } else {
-                            has_creation_code(artifact)
-                        }
+                    if self.fuzz_only
+                        && matcher.matching_test_functions(filter, &id, abi, true).next().is_none()
+                    {
+                        return false;
+                    }
+                    if self.list {
+                        is_runnable_test_contract(output, &config, &id, artifact, abi)
+                    } else {
+                        artifact
+                            .get_bytecode_object()
+                            .is_some_and(|code| code.is_unlinked() || code.is_non_empty_bytecode())
+                    }
                 },
             );
             if !runnable {
@@ -3523,13 +3526,6 @@ fn list_from_output(
     Ok(TestOutcome::empty(None, false))
 }
 
-fn has_creation_code(artifact: &ConfigurableContractArtifact) -> bool {
-    artifact.get_bytecode_object().is_some_and(|object| match object.as_ref() {
-        BytecodeObject::Bytecode(bytecode) => !bytecode.is_empty(),
-        BytecodeObject::Unlinked(_) => true,
-    })
-}
-
 fn matching_fuzz_replay_targets(
     output: &ProjectCompileOutput,
     config: &Config,
@@ -3540,7 +3536,12 @@ fn matching_fuzz_replay_targets(
     let matcher = TestFunctionMatcher::new(config, inline_config, None);
     let mut targets = Vec::new();
     for (id, artifact, abi) in matching_test_contracts(output, config, &matcher, filter) {
-        if !has_creation_code(artifact) {
+        let has_creation_code =
+            artifact.get_bytecode_object().is_some_and(|object| match object.as_ref() {
+                BytecodeObject::Bytecode(bytecode) => !bytecode.is_empty(),
+                BytecodeObject::Unlinked(_) => true,
+            });
+        if !has_creation_code {
             continue;
         }
         let contract = id.identifier();
@@ -3647,7 +3648,7 @@ fn persist_run_failures(
             continue;
         }
         let script = filter.record_script(output, &mut record, contract);
-        let contract = script.as_ref().unwrap_or(contract);
+        let contract = script.unwrap_or(contract);
         record.failures.extend(tests.map(|test| {
             let kind = TestFunctionKind::classify(test, false, true);
             // Scripts need signatures even for bare invariant predicates.
@@ -3658,7 +3659,7 @@ fn persist_run_failures(
             } else {
                 test.split('(').next().unwrap_or(test).to_owned()
             };
-            RerunFailure { contract: contract.clone(), test }
+            RerunFailure { contract: contract.to_owned(), test }
         }));
     }
     if record.failures.is_empty() {

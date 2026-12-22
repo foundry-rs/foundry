@@ -113,70 +113,58 @@ impl ProjectPathsAwareFilter {
             .or_else(|| ConfigurableArtifacts::contract_name(&file.file))
     }
 
-    /// Resolve one active build, ignoring artifacts cached for other inputs.
-    fn script_build(
-        &self,
-        output: &ProjectCompileOutput,
-        source: &Path,
-        suite: &str,
-        saved: Option<&ScriptArtifact>,
-    ) -> Option<ScriptArtifact> {
-        let root = &self.paths.root;
-        let path = root.join(source);
-        let best_input = |job| {
-            let inputs = input_importers(output.graph(), &path, job);
-            let (path, _) = inputs.min_by_key(|(p, depth)| (self.script_only(p), *depth, *p))?;
-            Some(source_name(path, root).to_owned())
-        };
-        // The version and profile identify the build. Record its current importer even if
-        // the original input moved or stopped importing the script.
-        if let Some(saved) = saved {
-            return Some(ScriptArtifact { input: Some(best_input(saved.job())?), ..saved.clone() });
-        }
-        let builds = script_files(output, &path, root, suite).filter_map(|file| {
-            let job = (&file.version, file.profile.as_str());
-            let actual = self.script_name(file)?;
-            if actual != suite {
-                return None;
-            }
-            let selected = self.selected_name(source, suite, job)?;
-            Some(ScriptArtifact {
-                version: file.version.clone(),
-                profile: file.profile.clone(),
-                input: Some(best_input(job)?),
-                selected_as: (selected != suite).then(|| selected.to_owned()),
-                recorded_as: None,
-            })
-        });
-        builds.at_most_one().ok().flatten()
-    }
-
-    /// Scripts need full signatures even if their compilation job is ambiguous.
-    pub(in crate::cmd::test) fn record_script(
-        &self,
+    /// Record the current importer, keeping full signatures even for ambiguous builds.
+    pub(in crate::cmd::test) fn record_script<'a>(
+        &'a self,
         output: &ProjectCompileOutput,
         record: &mut RerunFailures,
-        contract: &str,
-    ) -> Option<String> {
+        contract: &'a str,
+    ) -> Option<&'a str> {
         let (source, suite) = contract.rsplit_once(':')?;
         let source = Path::new(source);
         if !self.script_only(source) {
             return None;
         }
-        let saved = self.rerun_failures.as_ref().and_then(|record| record.scripts.get(contract));
+        let saved = self.rerun_failures.as_ref().and_then(|r| r.scripts.get(contract));
         let key = saved.and_then(|job| job.recorded_as.as_deref()).unwrap_or(contract);
-        if let Some(job) = self.script_build(output, source, suite, saved) {
+        let root = &self.paths.root;
+        let path = root.join(source);
+        let importer = |job: (&Version, &str)| {
+            let inputs = input_importers(output.graph(), &path, job);
+            let (path, _) = inputs.min_by_key(|(p, depth)| (self.script_only(p), *depth, *p))?;
+            Some(source_name(path, root).to_owned())
+        };
+        let active = |file: &ScriptFile| {
+            if self.script_name(file)? != suite {
+                return None;
+            }
+            let job = (&file.version, file.profile.as_str());
+            let selected = self.selected_name(source, suite, job)?;
+            Some(ScriptArtifact {
+                version: file.version.clone(),
+                profile: file.profile.clone(),
+                input: Some(importer(job)?),
+                selected_as: (selected != suite).then(|| selected.to_owned()),
+                recorded_as: None,
+            })
+        };
+        // A rerun already resolved its job, even if the original importer moved.
+        let build = if let Some(saved) = saved {
+            importer(saved.job())
+                .map(|input| ScriptArtifact { input: Some(input), ..saved.clone() })
+        } else {
+            script_files(output, &path, root, suite).filter_map(active).exactly_one().ok()
+        };
+        if let Some(job) = build {
             record.scripts.insert(key.to_owned(), job);
         }
-        Some(key.to_owned())
+        Some(key)
     }
 
     /// A source-order retry can restore inputs excluded from the original compilation.
     pub(in crate::cmd::test) fn matches_script_input(&self, input: &Path) -> bool {
-        self.args()
-            .path_pattern_inverse
-            .as_ref()
-            .is_none_or(|glob| !glob.is_match(source_name(input, &self.paths.root)))
+        let Some(glob) = &self.args().path_pattern_inverse else { return true };
+        !glob.is_match(source_name(input, &self.paths.root))
     }
 
     /// Bind script failures once the full test build has resolved its suite names.
@@ -186,17 +174,13 @@ impl ProjectPathsAwareFilter {
         output: &ProjectCompileOutput,
         pattern: Option<&Regex>,
     ) -> (RerunFailures, Vec<String>) {
+        let Some(record) = &self.rerun_failures else { return Default::default() };
+        if record.scripts.is_empty() && self.rerun_scripts().next().is_none() {
+            return Default::default();
+        }
+        let mut record = self.rerun_failures.take().unwrap();
         let mut pending = RerunFailures::default();
         let mut problems = Vec::new();
-        if self
-            .rerun_failures
-            .as_ref()
-            .is_none_or(|record| record.scripts.is_empty() && self.rerun_scripts().next().is_none())
-        {
-            return (pending, problems);
-        }
-
-        let mut record = self.rerun_failures.take().unwrap();
         let mut bound = RerunFailures::default();
         let root = &self.paths.root;
         let selected =
@@ -219,19 +203,15 @@ impl ProjectPathsAwareFilter {
             let path = root.join(source);
             let builds = script_files(output, &path, root, suite).filter_map(|file| {
                 let job = (&file.version, file.profile.as_str());
-                let matches = match saved {
-                    Some(saved) => saved.job() == job,
-                    None => matches_legacy_job(suite, job),
-                };
-                if !matches {
+                if !saved.map_or_else(|| matches_legacy_job(suite, job), |s| s.job() == job) {
                     return None;
                 }
                 input_importers(output.graph(), &path, job)
                     .find(|(input, _)| self.matches_script_input(input))?;
                 Some((self.script_name(file)?, file))
             });
-            let builds = builds.collect_vec();
-            if builds.is_empty() || !self.matches_path(source) {
+            let builds = if self.matches_path(source) { builds.collect_vec() } else { Vec::new() };
+            if builds.is_empty() {
                 if self.args().matches_path(source)
                     && self.matches_contract(name)
                     && group.iter().any(|f| !f.test.contains('(') || selected(&f.test))
@@ -245,13 +225,13 @@ impl ProjectPathsAwareFilter {
                 continue;
             }
 
-            // Split legacy failures by build. Even a single cached build can have a suffix.
+            // Even a single cached build can have a suffix.
             let expand = saved.is_none() && (suite == original_name(suite) || builds.len() > 1);
             for (actual, file) in builds {
                 let id = format!("{}:{actual}", source.display());
                 let (key, name) = if expand { (&id, actual.as_str()) } else { (contract, name) };
                 let include = self.matches_contract(name);
-                let job = ScriptArtifact {
+                let job = || ScriptArtifact {
                     version: file.version.clone(),
                     profile: file.profile.clone(),
                     input: saved.and_then(|job| job.input.clone()),
@@ -264,7 +244,7 @@ impl ProjectPathsAwareFilter {
                     } else {
                         (&mut pending, key)
                     };
-                    record.scripts.entry(key.clone()).or_insert_with(|| job.clone());
+                    record.scripts.entry(key.clone()).or_insert_with(job);
                     record.failures.push(RerunFailure { contract: key.clone(), test });
                 };
                 for failure in group {

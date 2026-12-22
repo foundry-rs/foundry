@@ -279,10 +279,16 @@ impl ProjectPathsAwareFilter {
     }
 
     pub(super) fn set_rerun_record(&mut self, record: RerunFailures) {
+        // Allocate one index key per adjacent group of failures.
         let failures = &record.failures;
-        self.rerun_by_contract = (0..failures.len()).into_group_map_by(|&i| {
-            original_name(get_contract_name(&failures[i].contract)).to_owned()
-        });
+        let index = &mut self.rerun_by_contract;
+        index.clear();
+        let mut start = 0;
+        for group in failures.chunk_by(|a, b| a.contract == b.contract) {
+            let name = original_name(get_contract_name(&group[0].contract));
+            index.entry(name.to_owned()).or_default().extend(start..start + group.len());
+            start += group.len();
+        }
         self.rerun_failures = Some(record);
     }
 
@@ -296,12 +302,14 @@ impl ProjectPathsAwareFilter {
     }
 
     /// Imported scripts in the failure record, including ones excluded by path filters.
-    pub(super) fn rerun_scripts(&self) -> impl Iterator<Item = &Path> {
-        self.rerun_failures().into_iter().flatten().filter_map(|failure| {
-            let (path, _) = failure.contract.rsplit_once(':')?;
-            let path = Path::new(path);
-            self.script_only(path).then_some(path)
-        })
+    fn rerun_scripts(&self) -> impl Iterator<Item = &Path> {
+        self.rerun_failures()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.contract.rsplit_once(':').map(|(path, _)| path))
+            .dedup()
+            .map(Path::new)
+            .filter(|path| self.script_only(path))
     }
 
     /// The importer of a selected script can be outside --match-path.

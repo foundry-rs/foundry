@@ -1,9 +1,6 @@
 // CLI integration tests for mutation testing
 
-use super::{
-    OTHER_SOLC_VERSION, SOLC_VERSION,
-    core::{IMPORT_DEPLOY, SCRIPT_PROFILES, legacy_script},
-};
+use super::{OTHER_SOLC_VERSION, SOLC_VERSION, core::legacy_script};
 use alloy_primitives::{U256, address};
 use anvil::{NodeConfig, spawn};
 use foundry_compilers::artifacts::Remapping;
@@ -871,6 +868,11 @@ contract StrongTest {
     }
 }
 
+const SCRIPT_PROFILES: &str = r#"[profile.default]
+additional_compiler_profiles = [{ name = "prod", via_ir = true }]
+compilation_restrictions = [{ paths = "test/Prod*.sol", via_ir = true }]
+"#;
+const IMPORT_DEPLOY: &str = r#"import "../script/Deploy.s.sol";"#;
 const ID_CONTRACT: &str = "pragma solidity ^0.8.0; contract Id { function id(uint x) public pure returns (uint) { return x; } }";
 const IMPORT_ID: &str = r#"import "../src/Id.sol";"#;
 const KEEP: &str = "contract Keep { function testId() public { assert(new Id().id(1) == 1); } }";

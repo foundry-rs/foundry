@@ -677,11 +677,11 @@ Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
 "#]]);
 }
 
-pub(super) const IMPORT_DEPLOY: &str = r#"import "../script/Deploy.s.sol";"#;
+const IMPORT_DEPLOY: &str = r#"import "../script/Deploy.s.sol";"#;
 const FAILING_SCRIPT: &str = r#"pragma solidity ^0.8.0;
 contract Deploy { function testDeploy() public pure { revert("broken"); } }"#;
 const FAILING_TEST: &str = "contract Selected { function testOther() public pure { revert(); } }";
-pub(super) const SCRIPT_PROFILES: &str = r#"[profile.default]
+const SCRIPT_PROFILES: &str = r#"[profile.default]
 additional_compiler_profiles = [{ name = "prod", via_ir = true }]
 compilation_restrictions = [{ paths = "test/Prod*.sol", via_ir = true }]
 "#;
@@ -763,23 +763,16 @@ fn filtered_tests_qualified_script_omits_unselected_importer(prj: _) {
         .assert_json_stdout(r#"{"script/Deploy.s.sol":{"Deploy.prod":["testDeploy"]}}"#);
     // Reruns compile both inputs, so make the default importer buildable.
     prj.add_test("Huge.t.sol", IMPORT_DEPLOY);
-    let prod = r#"{"script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
     for filter in [["--mc", r"^Deploy\.prod$"], ["--nmc", r"^Deploy$|\.default$"]] {
-        prj.forge_command()
-            .args(["test", "--rerun", "--json"])
-            .args(filter)
-            .assert_json_stdout_with_status(false, prod);
+        check_rerun(&prj, &filter, PROD_PROFILE);
     }
     // A legacy record can only identify this job by its profile suffix.
     prj.clear();
     let legacy = |suite| legacy_script(&prj, suite, "testDeploy");
     legacy("Deploy.removed");
-    let missing = "Cannot rerun script/Deploy.s.sol:Deploy.removed without a matching build";
-    rerun_error(&prj, missing);
+    rerun_error(&prj, "Cannot rerun script/Deploy.s.sol:Deploy.removed without a matching build");
     legacy("Deploy.prod");
-    prj.forge_command()
-        .args(["test", "--rerun", "--json"])
-        .assert_json_stdout_with_status(false, prod);
+    check_rerun(&prj, &[], PROD_PROFILE);
 }
 
 #[forgetest]
@@ -960,8 +953,7 @@ fn filtered_tests_separately_cached_script_profiles(prj: _, cmd: _) {
     check_deploy(&prj, &["--mc", r"^Deploy\.default$"]);
     check_deploy(&prj, &["--mc", r"^Deploy\.prod$"]);
 
-    let saved: Value =
-        foundry_common::fs::read_json_file(&prj.root().join("cache/test-failures")).unwrap();
+    let saved: Value = foundry_common::fs::read_json_file(&prj.root().join(FAILURES)).unwrap();
     let script = &saved["scripts"]["script/Deploy.s.sol:Deploy"];
     assert_eq!(script["profile"], "prod");
     assert_eq!(script["input"].as_str().map(Path::new), Some(Path::new("test/Prod.t.sol")));
@@ -994,39 +986,28 @@ Ran 1 test for script/Deploy.s.sol:Deploy[..]
 fn rerun_keeps_both_profiles_when_each_loses_its_suffix(prj: _, cmd: _) {
     add_prod_deploy(&prj, FAILING_SCRIPT);
     prj.add_test("Default.t.sol", IMPORT_DEPLOY);
-    let both = r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
-    cmd.args(["test", "--json"]).assert_json_stdout_with_status(false, both);
+    cmd.args(["test", "--json"]).assert_json_stdout_with_status(false, BOTH_PROFILES);
     // Both jobs display as Deploy when built alone, but must keep distinct failure records.
     for importer in ["test/Prod.t.sol", "test/Default.t.sol"] {
         check_deploy(&prj, &["--rerun", "--no-cache", "--nmp", importer]);
     }
-    cmd.arg("--rerun").assert_json_stdout_with_status(false, both);
+    cmd.arg("--rerun").assert_json_stdout_with_status(false, BOTH_PROFILES);
 }
 
 #[forgetest]
-fn rerun_binds_legacy_script_to_matching_profiles(prj: _, cmd: _) {
+fn rerun_binds_legacy_script_to_matching_profiles(prj: _) {
     add_prod_deploy(&prj, FAILING_SCRIPT);
     prj.add_test("Default.t.sol", IMPORT_DEPLOY);
     prj.update_config(|c| c.dynamic_test_linking = false);
-    let both = r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
-    let prod = r#"{"script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
     for filter in [&[][..], &["--mc", r"^Deploy\.prod$"], &["--nmc", r"\.default$"]] {
         legacy_script(&prj, "Deploy", "testDeploy");
-        cmd.forge_fuse()
-            .args(["test", "--rerun", "--json"])
-            .args(filter)
-            .assert_json_stdout_with_status(false, if filter.is_empty() { both } else { prod });
+        check_rerun(&prj, filter, if filter.is_empty() { BOTH_PROFILES } else { PROD_PROFILE });
         // The excluded build and the failing build must keep separate records.
-        cmd.forge_fuse()
-            .args(["test", "--rerun", "--json"])
-            .assert_json_stdout_with_status(false, both);
+        check_rerun(&prj, &[], BOTH_PROFILES);
     }
     // Even the only remaining cached build can have a profile suffix.
     legacy_script(&prj, "Deploy", "testDeploy");
-    cmd.forge_fuse()
-        .args(["test", "--rerun", "--json"])
-        .args(["--nmp", "test/Default.t.sol", "--mc", r"^Deploy\.prod$"])
-        .assert_json_stdout_with_status(false, prod);
+    check_rerun(&prj, &["--nmp", "test/Default.t.sol", "--mc", r"^Deploy\.prod$"], PROD_PROFILE);
 }
 
 #[forgetest]
@@ -1078,8 +1059,21 @@ contract Deploy {
     );
 }
 
-const FAILURES: &str = "cache/test-failures";
 const LIST_RERUN: [&str; 4] = ["test", "--rerun", "--list", "--json"];
+const FAILURES: &str = "cache/test-failures";
+const BOTH_PROFILES: &str =
+    r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
+const PROD_PROFILE: &str = r#"{"script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
+const OTHER_SUITE: &str = r#"{"test/Selected.t.sol:Selected":"{...}"}"#;
+const MISSING_BUILD: &str = "Cannot rerun script/Deploy.s.sol:Deploy without a matching build";
+
+#[track_caller]
+fn check_rerun(prj: &TestProject, args: &[&str], expected: &str) {
+    prj.forge_command()
+        .args(["test", "--rerun", "--json"])
+        .args(args)
+        .assert_json_stdout_with_status(false, expected);
+}
 
 pub(super) fn legacy_script(prj: &TestProject, suite: &str, test: &str) {
     let failure = json!({"contract": format!("script/Deploy.s.sol:{suite}"), "test": test});
@@ -1130,9 +1124,7 @@ fn rerun_preserves_unresolved_scripts_and_runs_other_failures(prj: _, cmd: _) {
     let path = prj.root().join(FAILURES);
     let original = read_string(&path);
     let saved: Value = serde_json::from_str(&original).unwrap();
-    let missing = "Cannot rerun script/Deploy.s.sol:Deploy without a matching build";
-    let warning = format!("Warning: {missing}. Keeping the failure for the next rerun.\n");
-    let other = r#"{"test/Selected.t.sol:Selected":"{...}"}"#;
+    let warning = format!("Warning: {MISSING_BUILD}. Keeping the failure for the next rerun.\n");
 
     for (importer, version, scripts) in [
         ("contract Importer {}", SOLC_VERSION, "script"),
@@ -1152,7 +1144,7 @@ fn rerun_preserves_unresolved_scripts_and_runs_other_failures(prj: _, cmd: _) {
             prj.add_test("Selected.t.sol", &format!("pragma solidity ^0.8.0; {test}"));
             cmd.forge_fuse()
                 .args(["test", "--rerun", "--json"])
-                .assert_json_stdout_with_status(success, other)
+                .assert_json_stdout_with_status(success, OTHER_SUITE)
                 .stderr_eq(warning.clone());
             let record: Value = foundry_common::fs::read_json_file(&path).unwrap();
             assert_eq!(record["scripts"], saved["scripts"]);
@@ -1163,7 +1155,7 @@ fn rerun_preserves_unresolved_scripts_and_runs_other_failures(prj: _, cmd: _) {
             );
         }
         // With only the unresolved job left, fail without rewriting the file.
-        rerun_error(&prj, missing);
+        rerun_error(&prj, MISSING_BUILD);
     }
 }
 
@@ -1176,9 +1168,7 @@ fn rerun_ignores_excluded_importer_after_source_order_retry(prj: _, cmd: _) {
     prj.add_test("Anchor.t.sol", &format!(r#"{IMPORT_DEPLOY} import "./helpers/Derived.sol";"#));
     prj.add_test("Selected.t.sol", FAILING_TEST);
     cmd.arg("test").assert_failure();
-    cmd.forge_fuse()
-        .args(["test", "--rerun", "--no-cache", "--nmp", "test/Anchor.t.sol", "--json"])
-        .assert_json_stdout_with_status(false, r#"{"test/Selected.t.sol:Selected":"{...}"}"#);
+    check_rerun(&prj, &["--no-cache", "--nmp", "test/Anchor.t.sol"], OTHER_SUITE);
 }
 
 #[forgetest]
@@ -1195,7 +1185,7 @@ fn rerun_preserves_missing_script_when_only_abstract_test_remains(prj: _) {
         {"contract":"test/Selected.t.sol:Selected","test":"testOther"}
     ]}"#,
     );
-    rerun_error(&prj, "Cannot rerun script/Deploy.s.sol:Deploy without a matching build");
+    rerun_error(&prj, MISSING_BUILD);
 }
 
 #[forgetest]
@@ -1274,6 +1264,12 @@ fn rerun_filters_legacy_script_overloads_by_signature(prj: _, cmd: _) {
             "test_results":{"testDeploy(uint256)":{"status":"Success","...":"{...}"}},
             "...":"{...}"
         }}"#,
+    );
+    // The overload excluded by --mt remains pending.
+    check_rerun(
+        &prj,
+        &[],
+        r#"{"script/Deploy.s.sol:Deploy":{"test_results":{"testDeploy()":"{...}"},"...":"{...}"}}"#,
     );
 }
 
