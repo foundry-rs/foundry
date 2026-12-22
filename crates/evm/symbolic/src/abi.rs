@@ -403,13 +403,10 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                     &path,
                     std::iter::repeat_n(&**inner, *len),
                     AbiInputPath::element,
-                )
-                .map(|variants| {
-                    variants
-                        .into_iter()
-                        .map(|(state, elements)| (state, SymbolicAbiValue::FixedArray { elements }))
-                        .collect()
-                })?,
+                )?
+                .into_iter()
+                .map(|(state, elements)| (state, SymbolicAbiValue::FixedArray { elements }))
+                .collect(),
             DynSolType::Tuple(types) | DynSolType::CustomStruct { tuple: types, .. } => self
                 .elements_variants(state, &name, &path, types.iter(), AbiInputPath::member)?
                 .into_iter()
