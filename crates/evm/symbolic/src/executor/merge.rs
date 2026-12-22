@@ -432,11 +432,12 @@ impl SymbolicExecutor {
         let (true_seed_models, false_seed_models) = state.split_corpus_seed_models(&cond);
         let op_pc = state.pc.saturating_sub(1);
         let depth = state.depth.saturating_sub(1);
-        for (cond, seed_models) in [(cond, true_seed_models), (not_cond, false_seed_models)] {
+        let branches = [(cond, true_seed_models), (not_cond, false_seed_models)];
+        for (branch_cond, seed_models) in branches {
             let mut branch = state.clone();
             branch.pc = op_pc;
             branch.depth = depth;
-            branch.constraints.push(cond);
+            branch.constraints.push(branch_cond);
             branch.set_corpus_seed_models(seed_models);
             branch.defer_feasibility_check();
             worklist.push_back(branch);
