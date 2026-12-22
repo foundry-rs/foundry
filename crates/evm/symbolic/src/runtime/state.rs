@@ -5683,7 +5683,10 @@ impl SymbolicWorld {
         address: Address,
         account: Option<&AccountInfo>,
     ) -> bool {
-        self.ignores_backend_cheatcode_slot(address) && account.is_none_or(AccountInfo::is_empty)
+        self.symbolic_accounts
+            && address == CHEATCODE_ADDRESS
+            && !self.written_code.contains(&address)
+            && account.is_none_or(AccountInfo::is_empty)
     }
 
     fn ignores_backend_cheatcode_account(
@@ -5691,20 +5694,10 @@ impl SymbolicWorld {
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> bool {
-        self.ignores_backend_cheatcode_slot(address)
-            && executor
-                .backend
-                .basic(address)
-                .ok()
-                .flatten()
-                .as_ref()
-                .is_none_or(AccountInfo::is_empty)
-    }
-
-    fn ignores_backend_cheatcode_slot(&self, address: Address) -> bool {
-        self.symbolic_accounts
-            && address == CHEATCODE_ADDRESS
-            && !self.written_code.contains(&address)
+        self.ignores_backend_cheatcode_info(
+            address,
+            executor.backend.basic(address).ok().flatten().as_ref(),
+        )
     }
 }
 
