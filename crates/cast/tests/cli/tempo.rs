@@ -1569,6 +1569,85 @@ Error: --callback-data requires a nonzero --callback-gas-limit
 "#]]);
 }
 
+#[casttest]
+fn tempo_zone_rejects_invalid_org_reveal(cmd: _) {
+    let withdraw = [
+        "tempo",
+        "zone",
+        "withdraw",
+        "--zone-id",
+        "7",
+        "--zone-chain-id",
+        "421700007",
+        "--amount",
+        "1",
+        "--reveal-org",
+    ];
+    cmd.args(withdraw).assert_failure().stdout_eq("").stderr_eq(str![[r#"
+Error: --reveal-org requires a nonzero --callback-gas-limit
+
+"#]]);
+
+    cmd.cast_fuse()
+        .args(withdraw)
+        .args(["--callback-gas-limit", "1", "--reveal-to", "0x02"])
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq(str![[r#"
+error: the argument '--reveal-org' cannot be used with '--reveal-to <REVEAL_TO>'
+...
+"#]]);
+}
+
+/// `--reveal-org` calls the T15 `requestWithdrawal` overload, while other withdrawals keep calling
+/// the original one, which every zone has. The outbox is a stub that returns a zero fee.
+#[casttest]
+async fn tempo_zone_withdraw_reveals_org_only_on_request(cmd: _) {
+    let (api, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let wallet = handle.dev_wallets().next().unwrap();
+    let outbox = address!("0x1c00000000000000000000000000000000000002");
+    // `return(0, 0x20)`.
+    api.anvil_set_code(outbox, hex!("60206000f3").into()).await.unwrap();
+    api.anvil_deal_tip20(wallet.address(), PATH_USD_ADDRESS, U256::from(1_000_000_000_000u64))
+        .await
+        .unwrap();
+
+    let token = PATH_USD_ADDRESS.to_string();
+    let to = Address::repeat_byte(0x11).to_string();
+    let memo = B256::repeat_byte(0x22).to_string();
+    let fallback = Address::repeat_byte(0x33).to_string();
+    let request = [token.as_str(), &to, "1000", &memo, "500000", &fallback, "0x1234", "0x"];
+    let signature = "requestWithdrawal(address,address,uint128,bytes32,uint64,address,bytes,bytes";
+    for (flag, signature, reveal_org) in [
+        (None, format!("{signature})"), None),
+        (Some("--reveal-org"), format!("{signature},bool)"), Some("true")),
+    ] {
+        let hash = cmd
+            .cast_fuse()
+            .args(["tempo", "zone", "withdraw", "--zone-id", "7"])
+            .args(["--zone-chain-id", &handle.config().get_chain_id().to_string()])
+            .args(["--token", &token, "--to", &to, "--amount", "1000", "--memo", &memo])
+            .args(["--callback-gas-limit", "500000", "--callback-data", "0x1234"])
+            .args(["--fallback-recipient", &fallback, "--approve", "--rpc-url", &rpc])
+            .args(["--private-key", &format!("0x{}", hex::encode(wallet.to_bytes()))])
+            .args(flag)
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        let tx =
+            provider.get_transaction_by_hash(hash.trim().parse().unwrap()).await.unwrap().unwrap();
+        assert_eq!(tx.to(), Some(outbox));
+        cmd.cast_fuse()
+            .args(["calldata", &signature])
+            .args(request)
+            .args(reveal_org)
+            .assert_success()
+            .stdout_eq(format!("{}\n", tx.input()));
+    }
+}
+
 // TIP-1106: from T12 the nonce of an expiring nonce transaction is an opaque discriminator.
 #[casttest]
 async fn tempo_expiring_nonce_keeps_explicit_discriminator(cmd: _) {

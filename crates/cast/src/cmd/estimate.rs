@@ -107,7 +107,9 @@ impl EstimateArgs {
         let requires_tempo = self.tx.tempo.is_tempo()
             || self.tx.tempo.session_id()?.is_some()
             || self.wallet.tempo_access_key.is_some();
-        let network = super::resolve_transaction_network(&config, requires_tempo).await?;
+        let (network, _) =
+            tempo::resolve_sender_network(&config, requires_tempo, &self.tx.tempo, &self.wallet)
+                .await?;
         if network.is_tempo() {
             return self.run_with_network::<TempoNetwork>(config).await;
         }

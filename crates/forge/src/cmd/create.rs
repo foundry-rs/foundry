@@ -178,7 +178,11 @@ impl CreateArgs {
 
         // A post-quantum key signs for itself, and a configurable account sender deploys with its
         // owners' approvals.
-        let is_tempo = tempo_access_key.is_some() || self.tx.tempo.is_tempo() || chain.is_tempo();
+        let config = self.load_config_no_warnings()?;
+        let is_tempo = tempo_access_key.is_some()
+            || self.tx.tempo.is_tempo()
+            || chain.is_tempo()
+            || self.tx.tempo.linked_account_on_tempo(&config, &self.eth.wallet, chain).await?;
         let account_signer = if pq_key {
             eyre::ensure!(
                 !self.unlocked && !self.browser.browser,
@@ -191,10 +195,7 @@ impl CreateArgs {
                 signer.ensure_can_create()?;
             }
             signer
-        } else if !self.tx.tempo.configurable_accounts_supported(
-            is_tempo,
-            self.load_config_no_warnings()?.eth_rpc_curl,
-        )? {
+        } else if !self.tx.tempo.configurable_accounts_supported(is_tempo, config.eth_rpc_curl)? {
             None
         } else if tempo_access_key.is_some() || self.unlocked || self.browser.browser {
             eyre::ensure!(

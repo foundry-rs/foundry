@@ -1,4 +1,5 @@
 use super::TempoOpts;
+use crate::utils::get_provider;
 use alloy_eips::BlockId;
 use alloy_primitives::Address;
 use alloy_provider::Provider;
@@ -8,6 +9,7 @@ use eyre::{Result, WrapErr};
 use foundry_common::{
     provider::ProviderBuilder,
     tempo::{
+        active_tempo_hardfork,
         configurable_account::{
             ConfigurableAccountOwnerKey, ConfigurableAccountSigner, detect_configurable_account,
             linked_account, parse_config, stored_owner_keys,
@@ -15,7 +17,7 @@ use foundry_common::{
         resolve_tempo_owner_key,
     },
 };
-use foundry_config::Config;
+use foundry_config::{Chain, Config, NamedChain};
 use foundry_wallets::{WalletOpts, WalletSigner, utils::maybe_get_keystore_path};
 use std::sync::Arc;
 use tempo_alloy::TempoNetwork;
@@ -253,6 +255,31 @@ impl TempoOpts {
         owners.retain(|owner| config.owner_weight(owner.address()).is_some());
         owners.extend(stored_owner_keys(chain_id, &config));
         Ok(Some((account, config, owners)))
+    }
+
+    /// Returns whether the keystore of `wallet` is linked to a configurable account and the RPC
+    /// serves Tempo, for a `chain` that does not identify as Tempo.
+    ///
+    /// The chain ID of a local Tempo node such as Anvil does not identify it, so the RPC is asked,
+    /// unless another network is configured. Other wallets and known public chains cost no request.
+    pub async fn linked_account_on_tempo(
+        &self,
+        config: &Config,
+        wallet: &WalletOpts,
+        chain: Chain,
+    ) -> Result<bool> {
+        // An unreadable link only fails on Tempo, where the account is resolved.
+        if matches!(self.configurable.linked_account(wallet), Ok(None)) {
+            return Ok(false);
+        }
+        let other_network = config.networks.has_network_selection()
+            && !config.networks.execution_network().is_tempo();
+        let local_or_unknown =
+            matches!(chain.named(), None | Some(NamedChain::Dev | NamedChain::AnvilHardhat));
+        Ok(local_or_unknown
+            && !other_network
+            && !config.eth_rpc_curl
+            && active_tempo_hardfork(&get_provider(config)?).await.is_ok())
     }
 
     /// Returns whether a configurable account sender can be detected: on Tempo and not with

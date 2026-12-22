@@ -1,14 +1,14 @@
 use super::SafeRpcOpts;
 use crate::{
     tempo,
-    tx::{CastTxBuilder, apply_poll_interval},
+    tx::{CastTxBuilder, apply_poll_interval, resolve_send_signer},
 };
 use alloy_consensus::{SignableTransaction, Signed};
 use alloy_network::{Ethereum, EthereumWallet, Network, ReceiptResponse};
 use alloy_primitives::{Address, B256, Bytes, hex};
 use alloy_provider::{Provider, fillers::RecommendedFillers};
 use alloy_rpc_types::Log;
-use alloy_signer::{Signature, Signer};
+use alloy_signer::Signature;
 use clap::Args;
 use eyre::{Context, Result, ensure};
 use foundry_cli::{
@@ -83,7 +83,7 @@ impl SafeCall {
         self,
         eth: EthereumOpts,
         mut tx_opts: TransactionOpts,
-        signer: Option<WalletSigner>,
+        mut signer: Option<WalletSigner>,
         config: Config,
     ) -> Result<SafeSendResult>
     where
@@ -116,28 +116,38 @@ impl SafeCall {
         let timeout = self.timeout.unwrap_or(config.transaction_timeout);
         resolve_lane(&mut tx_opts.tempo, &config.root)?;
         tempo::print_expires(tx_opts.tempo.resolve_expires())?;
-        let signer = match signer {
-            Some(signer) => signer,
-            None => eth.wallet.signer().await?,
+        let account =
+            tempo::resolve_account_signer::<N>(&tx_opts.tempo, &config, &eth.wallet, &mut signer)
+                .await?;
+        let (from, wallet) = if let Some(account) = &account {
+            // The account's owners sign the transaction, not the provider's wallet.
+            (account.sender(), EthereumWallet::default())
+        } else {
+            let (signer, from) = resolve_send_signer(signer, &eth).await?;
+            (from, EthereumWallet::from(signer))
         };
-        crate::tx::validate_from_address(eth.wallet.from, signer.address())?;
-        let from = signer.address();
-        let provider = ProviderBuilder::<N>::from_config(&config)?
-            .build_with_wallet(EthereumWallet::from(signer))?;
-        let builder = CastTxBuilder::new(&provider, tx_opts, &config)
+        let provider = ProviderBuilder::<N>::from_config(&config)?.build_with_wallet(wallet)?;
+        let mut builder = CastTxBuilder::new(&provider, tx_opts, &config)
             .await?
             .with_to(Some(self.to.into()))
             .await?
             .with_code_sig_and_args(None, Some(hex::encode_prefixed(self.data)), Vec::new())
             .await?;
+        if let Some(account) = &account {
+            account.prepare_request::<N>(builder.tx_mut());
+        }
         apply_poll_interval(&provider, self.poll_interval, builder.chain().id());
         let (mut request, _) = builder.build(from).await?;
         let fee_provider = (!config.eth_rpc_curl).then_some(&provider);
         tempo::resolve_and_print_fee_token(fee_provider, &mut request, Some(from)).await?;
 
-        let receipt = provider
-            .send_transaction(request)
-            .await?
+        let pending = if let Some(account) = &account {
+            let raw_tx = request.sign_with_tempo_account(account).await?;
+            provider.send_raw_transaction(&raw_tx).await?
+        } else {
+            provider.send_transaction(request).await?
+        };
+        let receipt = pending
             .with_required_confirmations(self.confirmations)
             .with_timeout(Some(Duration::from_secs(timeout)))
             .get_receipt()
