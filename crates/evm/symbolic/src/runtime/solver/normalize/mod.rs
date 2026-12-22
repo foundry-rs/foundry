@@ -2606,8 +2606,7 @@ impl SymBoolExpr {
                         let violated = condition.not(cx);
                         Some(normalize_bool_for_solver(cx, violated))
                     } else {
-                        let zero = SymExpr::zero(cx);
-                        Self::normalize_udiv_eq_zero(cx, left, &zero)
+                        left.normalize_eq_zero_for_solver(cx)
                     }
                 })
             }
@@ -2625,13 +2624,10 @@ impl SymBoolExpr {
                         // `always_true_word != 0 => true`.
                         Some(Self::constant(cx, true))
                     } else {
-                        let zero = SymExpr::zero(cx);
-                        Self::normalize_udiv_eq_zero(cx, left, &zero).map(|value| value.not(cx))
+                        left.normalize_eq_zero_for_solver(cx).map(|value| value.not(cx))
                     }
                 }
-                SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
-                    Self::normalize_udiv_eq_zero(cx, left, right).map(|value| value.not(cx))
-                }
+                SymBoolExprKind::Cmp(SymCmpOp::Eq, ..) => None,
                 SymBoolExprKind::Cmp(op, left, right) => {
                     Self::normalize_add_overflow_cmp(cx, *op, left, right)
                         .map(|value| value.not(cx))
@@ -2642,9 +2638,7 @@ impl SymBoolExpr {
                 }
                 _ => None,
             },
-            SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
-                Self::normalize_udiv_eq_zero(cx, left, right)
-            }
+            SymBoolExprKind::Cmp(SymCmpOp::Eq, ..) => None,
             SymBoolExprKind::Cmp(op, left, right) => {
                 Self::normalize_add_overflow_cmp(cx, *op, left, right)
                     .or_else(|| Self::normalize_udiv_cmp(cx, *op, left, right))
@@ -2721,16 +2715,6 @@ impl SymBoolExpr {
         } else {
             Self::cmp_word_expr(cx, SymCmpOp::Ule, subtrahend, base.clone())
         })
-    }
-
-    fn normalize_udiv_eq_zero(cx: &mut SymCx, left: &SymExpr, right: &SymExpr) -> Option<Self> {
-        if right.as_const().is_some_and(|value| value.is_zero())
-            && let Some(condition) = left.normalize_eq_zero_for_solver(cx)
-        {
-            // `word_bool(c) == 0 => !c`.
-            return Some(condition);
-        }
-        None
     }
 
     fn normalize_udiv_cmp(
