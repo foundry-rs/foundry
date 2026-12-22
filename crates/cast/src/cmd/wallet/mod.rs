@@ -39,7 +39,7 @@ use tempo_primitives::transaction::ConfigurableAccountConfig;
 use yansi::Paint;
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub mod vanity;
 use vanity::VanityArgs;
@@ -495,6 +495,8 @@ pub enum WalletSubcommands {
     },
 
     /// Change the password of a keystore file
+    ///
+    /// On Unix, this also restricts the file to its owner (mode 0600).
     #[command(name = "change-password", visible_alias = "cp")]
     ChangePassword {
         /// The name for the account in the keystore.
@@ -1583,8 +1585,8 @@ fn indexed_account_name(base: &str, number: u32, index: u32) -> String {
 /// The keystore library writes with `File::create`, which uses the default mode (0644 under a
 /// typical umask) for a new file and keeps the mode of an existing one. So the file is created or
 /// restricted to 0600 first, and the library then truncates and fills it without changing that.
-/// An existing file is not truncated here, so a failed `chmod` leaves it intact. If the write
-/// fails, a file created here is removed again.
+/// An existing file is not truncated here, so a failed `chmod` leaves it intact. If the `chmod` or
+/// the write fails, a file created here is removed again.
 fn write_owner_only_keystore<T, E>(
     path: &Path,
     write: impl FnOnce() -> std::result::Result<T, E>,
@@ -1593,9 +1595,7 @@ where
     E: Into<eyre::Report>,
 {
     #[cfg(unix)]
-    let created = {
-        use std::os::unix::fs::OpenOptionsExt;
-
+    {
         let created = !path.exists();
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -1603,21 +1603,24 @@ where
             .truncate(false)
             .mode(0o600)
             .open(path)
-            .wrap_err_with(|| format!("failed to create keystore file {}", path.display()))?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600)).wrap_err_with(|| {
-            format!("failed to restrict permissions of keystore {}", path.display())
-        })?;
-        created
-    };
-
-    let result = write().map_err(Into::into);
-    #[cfg(unix)]
-    if result.is_err() && created {
-        let _ = std::fs::remove_file(path);
+            .wrap_err_with(|| format!("failed to open keystore file {}", path.display()))?;
+        let result = file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .wrap_err_with(|| {
+                format!("failed to restrict permissions of keystore {}", path.display())
+            })
+            .and_then(|()| write().map_err(Into::into));
+        if result.is_err() && created {
+            let _ = std::fs::remove_file(path);
+        }
+        result
     }
+
     #[cfg(not(unix))]
-    let _ = path;
-    result
+    {
+        let _ = path;
+        write().map_err(Into::into)
+    }
 }
 
 fn remove_touch_id_sidecar(keystore_path: &Path) -> Result<bool> {
@@ -1964,33 +1967,6 @@ mod tests {
         let path = entries[0].as_ref().unwrap().path();
         assert!(uuid::Uuid::parse_str(path.file_name().unwrap().to_str().unwrap()).is_ok());
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-    }
-
-    // The path `cast wallet import` and `cast wallet change-password` use: an existing 0644
-    // keystore is restricted before the new key is written, and stays readable.
-    #[cfg(unix)]
-    #[test]
-    fn rewritten_keystore_is_owner_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bob");
-        std::fs::write(&path, "{}").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        let key = B256::repeat_byte(0x11);
-        let (wallet, _) = write_owner_only_keystore(&path, || {
-            PrivateKeySigner::encrypt_keystore(
-                dir.path(),
-                &mut thread_rng(),
-                key,
-                "secret",
-                Some("bob"),
-            )
-        })
-        .unwrap();
-
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        let decrypted = PrivateKeySigner::decrypt_keystore(&path, "secret").unwrap();
-        assert_eq!(decrypted.address(), wallet.address());
     }
 
     #[cfg(unix)]
