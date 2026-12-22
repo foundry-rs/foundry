@@ -976,14 +976,27 @@ impl VerifyArgs {
             let provider = utils::get_provider(&config)?;
             let code = provider.get_code_at(self.address).await?;
 
-            let output = ProjectCompiler::new().quiet(true).compile(&project)?;
-            let contracts = ContractsByArtifact::new(
-                output.artifact_ids().map(|(id, artifact)| (id, artifact.clone().into())),
-            );
-
-            let Some((artifact_id, _)) =
-                contracts.find_by_deployed_code_exact_unambiguous(&code)?
-            else {
+            // Match the build's dynamic test linking so the build cache stays valid. It rewrites
+            // test contracts, so a contract that embeds one is only found by a native compile,
+            // which runs only when the first lookup has no unique match.
+            let mut found = None;
+            for dynamic_test_linking in [config.dynamic_test_linking, false] {
+                let output = ProjectCompiler::new()
+                    .quiet(true)
+                    .dynamic_test_linking(dynamic_test_linking)
+                    .compile(&project)?;
+                let contracts = ContractsByArtifact::new(
+                    output.artifact_ids().map(|(id, artifact)| (id, artifact.clone().into())),
+                );
+                let result = contracts
+                    .find_by_deployed_code_exact_unambiguous(&code)
+                    .map(|found| found.map(|(id, _)| id.clone()));
+                if !dynamic_test_linking || matches!(result, Ok(Some(_))) {
+                    found = result?;
+                    break;
+                }
+            }
+            let Some(artifact_id) = found else {
                 eyre::bail!(format!(
                     "Bytecode at {} does not match any local contracts",
                     self.address

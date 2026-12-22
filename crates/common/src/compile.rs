@@ -932,23 +932,6 @@ pub struct ContractInfo {
     pub is_dev_contract: bool,
 }
 
-/// Compiles target file path.
-///
-/// If `quiet` is set, the compilation reporter's progress/status output is suppressed.
-/// (When not suppressed, that output is emitted to stderr; see `with_compilation_reporter`.)
-///
-/// **Note:** this expects the `target_path` to be absolute
-pub fn compile_target<C: Compiler<CompilerContract = Contract>>(
-    target_path: &Path,
-    project: &Project<C>,
-    quiet: bool,
-) -> Result<ProjectCompileOutput<C>>
-where
-    DynamicTestLinkingPreprocessor: Preprocessor<C>,
-{
-    ProjectCompiler::new().quiet(quiet).files([target_path.into()]).compile(project)
-}
-
 /// Compiles the project requesting only ABI output.
 pub fn compile_abi_project<C: Compiler<CompilerContract = Contract>>(
     project: &mut Project<C>,

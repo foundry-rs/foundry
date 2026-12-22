@@ -49,7 +49,14 @@ impl InitCodeHashArgs {
             project.find_contract_path(&self.contract.name)?
         };
 
-        let output = compile::compile_target(&target_path, &project, true)?;
+        let output = compile::ProjectCompiler::new()
+            .quiet(true)
+            .files([target_path.clone()])
+            .dynamic_test_linking(
+                config.dynamic_test_linking
+                    && compile::dynamic_test_linking_keeps_native(&project, &target_path),
+            )
+            .compile(&project)?;
         let (abi, bin, _) = find_contract_artifacts(output, &target_path, &self.contract.name)?;
         let Some(bytecode) = bin.object.into_bytes() else {
             eyre::bail!("contract contains unlinked libraries");
