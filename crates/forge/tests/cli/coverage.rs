@@ -3835,6 +3835,13 @@ contract Dead {
     function never() internal { if (true) { a(); } }
     function other() external { b(); }
 }
+// The optimizer can merge the body of `a` with the code of `g2`, which `g1`'s arm never runs.
+contract Merged {
+    uint256 public t;
+    function a() internal { t = t + 1; }
+    function g1() external { if (true) { a(); } }
+    function g2() external { t += 1; }
+}
 "#,
     );
     prj.add_test(
@@ -3847,6 +3854,7 @@ contract SharedTest {
         Looped looped = new Looped();
         Equal equal = new Equal();
         Dead dead = new Dead();
+        Merged merged = new Merged();
         for (uint256 i = 0; i < 3; i++) {
             looped.live();
             equal.live();
@@ -3854,14 +3862,16 @@ contract SharedTest {
         for (uint256 i = 0; i < 5; i++) {
             equal.other();
             dead.other();
+            merged.g2();
         }
     }
 }
 "#,
     );
 
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
     assert_lcov(
-        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        cmd.args(optimized),
         str![[r#"
 ...
 BRDA:7,0,0,3
@@ -3869,6 +3879,33 @@ BRDA:7,0,0,3
 BRDA:13,1,0,3
 ...
 BRDA:20,2,0,-
+...
+BRDA:27,3,0,-
+...
+"#]],
+    );
+    // Via-IR and Solar anchor fewer of the live arms, but no arm that does not run may report
+    // hits, also when the optimizer merges its function's code with another function's.
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(
+        cmd.forge_fuse().args(optimized),
+        str![[r#"
+...
+BRDA:20,2,0,-
+...
+BRDA:27,3,0,-
+...
+"#]],
+    );
+    prj.update_config(|config| config.via_ir = false);
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(
+        cmd.forge_fuse().args(optimized).arg("--use").arg(&solar),
+        str![[r#"
+...
+BRDA:20,2,0,-
+...
+BRDA:27,3,0,-
 ...
 "#]],
     );
