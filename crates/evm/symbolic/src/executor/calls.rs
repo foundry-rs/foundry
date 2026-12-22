@@ -1687,8 +1687,9 @@ impl SymbolicExecutor {
         if self.equivalence.is_some()
             && state.world.is_unknown_account(&mut self.cx, executor, code_address)?
         {
-            let target =
-                target_word.unwrap_or_else(|| SymExpr::constant(&mut self.cx, address_word(to)));
+            let target = target_word
+                .or_else(|| state.world.symbolic_word_for_address(to))
+                .unwrap_or_else(|| SymExpr::constant(&mut self.cx, address_word(to)));
             let input_len = in_size.size_word(&mut self.cx);
             return self.call_unknown_code(
                 executor,
