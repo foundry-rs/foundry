@@ -644,8 +644,6 @@ struct EquivalenceMode {
     max_returndata: usize,
     /// Whether a program read GAS, which counterexamples may then depend on.
     reads_gas: bool,
-    /// Whether a program read ORIGIN, which concrete replay equates to the sender.
-    reads_origin: bool,
     /// Leave out inputs on which a program runs out of memory gas.
     ignore_out_of_gas: bool,
 }

@@ -279,13 +279,13 @@ impl<'a> ExecutorView<'a> {
         self.cheatcodes.map_or(&[], |cheats| &cheats.create2_deployments.deployments)
     }
 
-    /// Largest runtime bytecode size modeled for an unknown external account.
-    pub(crate) const fn max_symbolic_code_size(&self) -> usize {
-        let spec_max = Version::new(self.spec_id).max_code_size;
-        if spec_max < usize::MAX {
-            spec_max
-        } else {
-            Version::new(SpecId::SPURIOUS_DRAGON).max_code_size
+    /// Largest runtime bytecode size modeled for an unknown external account, or `None` on
+    /// pre-Spurious Dragon forks where the EVM imposed no code-size limit.
+    pub(crate) fn max_symbolic_code_size(&self) -> Option<usize> {
+        if self.spec_id < SpecId::SPURIOUS_DRAGON {
+            return None;
         }
+        let spec_max = Version::new(self.spec_id).max_code_size;
+        (spec_max < usize::MAX).then_some(spec_max)
     }
 }

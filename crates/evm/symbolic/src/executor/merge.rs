@@ -43,6 +43,7 @@ impl SymbolicExecutor {
         let stack = state.stack.clone();
         let return_data = state.return_data.clone();
         let constraints = state.constraints.len();
+        let reads_origin = state.reads_origin;
 
         let mut fallthrough_jumpdests = Vec::new();
         self.run_pure_arm(executor, code, state, used_paths, |jumpdest| {
@@ -63,10 +64,12 @@ impl SymbolicExecutor {
         });
 
         // The arms only ran stack opcodes, which leave the constraints alone; a failed step may
-        // have cleared the return data.
+        // have cleared the return data or flipped `reads_origin`.
         let pure = state.constraints.len() == constraints;
+        let merged_reads_origin = state.reads_origin;
         state.constraints.truncate(constraints);
         state.return_data = return_data;
+        state.reads_origin = reads_origin;
         state.stack = stack;
         state.pc = fallthrough;
         let Some((taken_arm, index)) = join.filter(|_| pure) else { return false };
@@ -80,6 +83,7 @@ impl SymbolicExecutor {
         trace!(join = taken_arm.pc, merged_words, "JUMPI merged pure diamond");
         state.stack = merged;
         state.pc = taken_arm.pc;
+        state.reads_origin = merged_reads_origin;
         // Either forked path would have run its arm's instructions, so the depth limit still
         // counts the longer arm.
         state.depth = state.depth.saturating_add(taken_arm.steps.max(fallthrough_arm.steps));
@@ -135,6 +139,7 @@ impl SymbolicExecutor {
                 cond.as_const()
                     .is_some_and(|cond| cond.is_zero() || state.stack.peek(0).is_ok_and(follows))
             }),
+            opcode::ORIGIN if self.equivalence.is_some() => false,
             _ => is_pure_stack_opcode(op),
         }
     }

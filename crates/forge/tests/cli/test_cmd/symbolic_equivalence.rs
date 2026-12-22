@@ -917,6 +917,29 @@ Equivalent: no explored input distinguishes the two contracts.
 Explored [..]
 
 "#]]);
+
+    // Constrain `sload(0) & ADDRESS_MASK == 0x1234` while leaving bits 160..255 unconstrained,
+    // then compare `selfdestruct(0x1234)` against `selfdestruct(sload(0))`.
+    let sd_concrete =
+        "0x5f5473ffffffffffffffffffffffffffffffffffffffff16611234146022575f5ffd5b611234ff";
+    let sd_unmasked =
+        "0x5f5473ffffffffffffffffffffffffffffffffffffffff16611234146022575f5ffd5b5f54ff";
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            sd_concrete,
+            "--code-b",
+            sd_unmasked,
+            "--calldata-lengths",
+            "0",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
 }
 
 #[forgetest]
@@ -1546,4 +1569,179 @@ Explored [..]
     assert_eq!(osaka_json["status"], "not_equivalent", "{osaka_json}");
     let origin = osaka_json["env"]["origin"].as_str().unwrap();
     assert_eq!(osaka_json["env"]["code_sizes"][origin].as_u64(), Some(23), "{osaka_json}");
+}
+
+#[forgetest]
+fn equivalence_leaves_unknown_codesize_unbounded_before_spurious_dragon(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Homestead);
+    // `gt(extcodesize(calldataload(0)), 24576)` vs `false` (no PUSH0 on Homestead).
+    let gt_eip170 = "0x6000353b6160001060005260206000f3";
+    let always_false = "0x600060005260206000f3";
+
+    // On Homestead (before EIP-170), unknown code size is not capped at 24576.
+    let found = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            gt_eip170,
+            "--code-b",
+            always_false,
+            "--calldata-lengths",
+            "32",
+            "--json",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let found: serde_json::Value = serde_json::from_str(found.trim()).unwrap();
+    assert_eq!(found["status"], "not_equivalent", "{found}");
+    assert!(
+        found["env"]["code_sizes"]
+            .as_object()
+            .is_some_and(|sizes| sizes.values().any(|size| size.as_u64() > Some(24576))),
+        "{found}"
+    );
+}
+
+#[forgetest]
+fn equivalence_tracks_post_transfer_balance_and_codehash_for_aliased_accounts(prj: _, cmd: _) {
+    prj.add_source(
+        "PostTransferAlias.sol",
+        r#"
+contract CodehashAfterTransfer {
+    function check(address e, address c) external returns (bool) {
+        bytes32 h1 = e.codehash;
+        (bool ok,) = c.call{value: 1}("");
+        bytes32 h2 = c.codehash;
+        require(ok && e == c && h1 == bytes32(0) && h2 != bytes32(0));
+        return true;
+    }
+}
+
+contract BalanceAfterTransfer {
+    function check(address e, address c, address x) external returns (bool) {
+        bytes32 h1 = e.codehash;
+        (bool ok,) = c.call{value: 1}("");
+        require(ok && x == e && e == c && h1 == bytes32(0) && x.balance == 1);
+        return true;
+    }
+}
+
+contract AlwaysRevertTwo {
+    function check(address, address) external pure returns (bool) {
+        revert();
+    }
+}
+
+contract AlwaysRevertThree {
+    function check(address, address, address) external pure returns (bool) {
+        revert();
+    }
+}
+"#,
+    );
+    let codehash_after = deployed_bytecode(&mut cmd, "CodehashAfterTransfer");
+    let balance_after = deployed_bytecode(&mut cmd, "BalanceAfterTransfer");
+    let revert_two = deployed_bytecode(&mut cmd, "AlwaysRevertTwo");
+    let revert_three = deployed_bytecode(&mut cmd, "AlwaysRevertThree");
+
+    // Sending 1 wei to an empty account `c == e` changes `c.codehash` from 0 to keccak256("").
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &codehash_after,
+            "--code-b",
+            &revert_two,
+            "--sig",
+            "check(address,address)",
+            "--promise-no-reent",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value [..], block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: reverted with no data
+...
+Explored [..]
+
+"#]]);
+
+    // Reading `x.balance` with `x == e == c` after transferring 1 wei to `c` sees the updated
+    // balance rather than `e`'s pre-state balance.
+    cmd.forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &balance_after,
+            "--code-b",
+            &revert_three,
+            "--sig",
+            "check(address,address,address)",
+            "--promise-no-reent",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value [..], block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: reverted with no data
+...
+Explored [..]
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_tracks_origin_read_per_path(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Cancun);
+    prj.add_source(
+        "OriginOtherPath.sol",
+        r#"
+contract OriginOnUnrelatedPathA {
+    function check(bool branch) external view returns (bool) {
+        if (branch) {
+            return tx.origin == address(0);
+        }
+        return msg.sender.code.length > 0;
+    }
+}
+
+contract OriginOnUnrelatedPathB {
+    function check(bool branch) external view returns (bool) {
+        if (branch) {
+            return tx.origin == address(0);
+        }
+        return false;
+    }
+}
+"#,
+    );
+    let code_a = deployed_bytecode(&mut cmd, "OriginOnUnrelatedPathA");
+    let code_b = deployed_bytecode(&mut cmd, "OriginOnUnrelatedPathB");
+
+    // `branch == true` reads `ORIGIN`, but the differing path (`branch == false`) does not, so a
+    // contract-caller counterexample with `caller != origin` still replays faithfully.
+    let found = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &code_a,
+            "--code-b",
+            &code_b,
+            "--sig",
+            "check(bool)",
+            "--json",
+        ])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let found: serde_json::Value = serde_json::from_str(found.trim()).unwrap();
+    assert_eq!(found["status"], "not_equivalent", "{found}");
+    assert_ne!(found["env"]["caller"], found["env"]["origin"], "{found}");
 }

@@ -759,9 +759,7 @@ impl SymbolicExecutor {
                     opcode::ADDRESS => state.address_word.clone(),
                     opcode::CALLER => state.caller_word.clone(),
                     opcode::ORIGIN => {
-                        if let Some(mode) = &mut self.equivalence {
-                            mode.reads_origin = true;
-                        }
+                        state.reads_origin = true;
                         state.origin_word.clone()
                     }
                     _ => state.callvalue.clone(),
