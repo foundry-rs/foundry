@@ -134,8 +134,9 @@ fn overlay_changes(
 /// This sets up the same precompiles and tokens as Tempo's genesis, enabling
 /// proper fee token validation for transactions.
 ///
-/// Additionally, mints fee tokens to the provided test accounts so they can
-/// send transactions in Tempo mode.
+/// Additionally, mints fee tokens to the genesis test accounts so they can
+/// send transactions in Tempo mode. Test account balances, keys and fee tokens, and FeeAMM pools,
+/// that the genesis alloc sets explicitly are left as is.
 ///
 /// Installing genesis code sets nonce 1 for ordinary contracts, native precompiles and fee tokens.
 /// Reinitializing an existing genesis preserves nonces except for FeeManager, whose code is always
@@ -143,11 +144,11 @@ fn overlay_changes(
 pub fn initialize_tempo_precompiles(
     db: &mut dyn Db,
     env: &EvmEnv,
-    test_accounts: &[Address],
+    genesis: &GenesisConfig,
     hardfork: FoundryHardfork,
 ) -> Result<(), BlockchainError> {
     let initialized = with_tempo_storage(db, env, hardfork, || {
-        initialize_tempo_genesis(test_accounts, hardfork)
+        initialize_tempo_genesis(genesis, hardfork)
             .map_err(|err| BlockchainError::Message(format!("failed to initialize Tempo: {err}")))
     })?;
     let addresses = tempo_genesis_contracts()
@@ -248,7 +249,7 @@ pub fn fund_faucet_account(account: Address) -> Result<(), TempoPrecompileError>
 }
 
 /// Credits `amount` to `account` like a mint, keeping the total supply and reward accounting
-/// consistent, without the issuer role that a local node may lack on a fork.
+/// consistent, without the issuer role that a local node may lack on a fork or a custom genesis.
 ///
 /// The supply cap rises by `amount`, up to its maximum, so later mints keep the headroom the token
 /// had before.
@@ -269,7 +270,7 @@ fn mint_without_issuer(
 }
 
 fn initialize_tempo_genesis(
-    test_accounts: &[Address],
+    genesis: &GenesisConfig,
     hardfork: FoundryHardfork,
 ) -> Result<bool, TempoPrecompileError> {
     let initialized = initialize_tempo_genesis_inner(ADMIN, SENDER, hardfork.into())?;
@@ -286,18 +287,23 @@ fn initialize_tempo_genesis(
     let mint = |accounts: &[Address]| -> Result<(), TempoPrecompileError> {
         for &address in &tokens {
             let mut token = TIP20Token::from_address(address)?;
-            for &to in accounts {
-                token
-                    .mint(ADMIN, ITIP20::mintCall { to, amount: TEST_ACCOUNT_FEE_TOKEN_BALANCE })?;
+            for &account in accounts {
+                if !genesis.allocates_storage(address, token.balances[account].slot()) {
+                    mint_without_issuer(&mut token, account, TEST_ACCOUNT_FEE_TOKEN_BALANCE)?;
+                }
             }
         }
         Ok(())
     };
-    mint(test_accounts)?;
+    mint(&genesis.accounts)?;
 
     // Each test account authorizes its own secp256k1 key.
     let mut keychain = AccountKeychain::new();
-    for &account in test_accounts {
+    for &account in &genesis.accounts {
+        let slot = keychain.keys[account][account].base_slot();
+        if genesis.allocates_storage(ACCOUNT_KEYCHAIN_ADDRESS, slot) {
+            continue;
+        }
         // Seed tx_origin so ensure_admin_caller passes on T2+ (requires
         // tx_origin != zero && tx_origin == msg_sender).
         keychain.set_tx_origin(account)?;
@@ -323,8 +329,13 @@ fn initialize_tempo_genesis(
     fee_manager.initialize()?;
 
     let defaults = [ALPHA_USD_ADDRESS, BETA_USD_ADDRESS, THETA_USD_ADDRESS];
-    for (i, &account) in test_accounts.iter().enumerate() {
-        let token = defaults.get(i).copied().unwrap_or(PATH_USD_ADDRESS);
+    for (i, &account) in genesis.accounts.iter().enumerate() {
+        let slot = fee_manager.user_tokens[account].slot();
+        if genesis.allocates_storage(TIP_FEE_MANAGER_ADDRESS, slot) {
+            continue;
+        }
+        let token = defaults.get(i).copied().filter(|token| tokens.contains(token));
+        let token = token.unwrap_or(PATH_USD_ADDRESS);
         fee_manager.set_user_token(account, IFeeManager::setUserTokenCall { token })?;
     }
 
@@ -333,7 +344,16 @@ fn initialize_tempo_genesis(
     let liquidity_amount = U256::from(10u64.pow(10));
     for &user_token in &tokens {
         for &validator_token in &tokens {
-            if user_token != validator_token {
+            let pool_id = fee_manager.pool_id(user_token, validator_token);
+            let slot = fee_manager.pools[pool_id].base_slot();
+            if user_token != validator_token
+                && !genesis.allocates_storage(TIP_FEE_MANAGER_ADDRESS, slot)
+            {
+                if !initialized {
+                    // The admin only holds the tokens created above.
+                    let mut token = TIP20Token::from_address(validator_token)?;
+                    mint_without_issuer(&mut token, ADMIN, liquidity_amount)?;
+                }
                 fee_manager.mint(ADMIN, user_token, validator_token, liquidity_amount, ADMIN)?;
             }
         }
@@ -479,8 +499,13 @@ mod tests {
         db.set_storage_at(ARACHNID_CREATE2_FACTORY_ADDRESS, B256::ZERO, B256::from(U256::from(42)))
             .unwrap();
 
-        initialize_tempo_precompiles(&mut db, &genesis_env(), &[], TempoHardfork::T7.into())
-            .unwrap();
+        initialize_tempo_precompiles(
+            &mut db,
+            &genesis_env(),
+            &GenesisConfig::default(),
+            TempoHardfork::T7.into(),
+        )
+        .unwrap();
 
         for (address, expected) in accounts {
             let info = db.basic_ref(address).unwrap().unwrap();
@@ -501,7 +526,13 @@ mod tests {
     fn genesis_preserves_accounts_when_reinitialized() {
         let mut db = MemDb::default();
         let env = genesis_env();
-        initialize_tempo_precompiles(&mut db, &env, &[], TempoHardfork::T7.into()).unwrap();
+        initialize_tempo_precompiles(
+            &mut db,
+            &env,
+            &GenesisConfig::default(),
+            TempoHardfork::T7.into(),
+        )
+        .unwrap();
 
         db.set_nonce(CREATEX_ADDRESS, 7).unwrap();
         db.set_balance(CREATEX_ADDRESS, U256::from(123_456)).unwrap();
@@ -513,7 +544,13 @@ mod tests {
         db.set_balance(PATH_USD_ADDRESS, U256::from(99)).unwrap();
         db.insert_account(MULTICALL3_ADDRESS, AccountInfo::default());
 
-        initialize_tempo_precompiles(&mut db, &env, &[], TempoHardfork::T7.into()).unwrap();
+        initialize_tempo_precompiles(
+            &mut db,
+            &env,
+            &GenesisConfig::default(),
+            TempoHardfork::T7.into(),
+        )
+        .unwrap();
 
         let createx = db.basic_ref(CREATEX_ADDRESS).unwrap().unwrap();
         assert_eq!(createx.nonce, 7);
