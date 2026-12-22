@@ -972,7 +972,7 @@ async fn safe_create_honors_transaction_options(cmd: _) {
 /// The outer transaction of a keystore linked to a Tempo configurable account comes from that
 /// account, as with `cast send`, while `--eoa` and `--from` with the owner key keep the key.
 #[casttest]
-async fn tempo_t14_safe_create_from_configurable_account(prj: _, cmd: _) {
+async fn tempo_t14_safe_sends_from_configurable_account(prj: _, cmd: _) {
     let (api, handle) =
         anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
     let rpc = handle.http_endpoint();
@@ -1006,26 +1006,82 @@ async fn tempo_t14_safe_create_from_configurable_account(prj: _, cmd: _) {
     .unwrap();
 
     let (account_arg, owner_arg) = (account.to_string(), owner.to_string());
+    let (safe_owner, zero, fee_token) =
+        (ANVIL_OWNER.to_string(), Address::ZERO.to_string(), ALPHA_USD_ADDRESS.to_string());
+    let create_args = ["safe", "create", &safe_owner, "--fallback-handler", &zero];
+    let send_args = [
+        "--rpc-url",
+        &rpc,
+        "--keystore",
+        keystore.to_str().unwrap(),
+        "--password",
+        "secret",
+        "--tempo.fee-token",
+        &fee_token,
+    ];
+    let mut safe = String::new();
     for (salt_nonce, (args, sender)) in [
         (&[][..], account),
         (&["--tempo.configurable-account", &account_arg], account),
+        (&["--from", &account_arg], account),
         (&["--eoa"], owner),
         (&["--from", &owner_arg], owner),
     ]
     .into_iter()
     .enumerate()
     {
-        cmd.cast_fuse()
-            .args(["safe", "create", &owner_arg, "--rpc-url", &rpc])
-            .args(["--fallback-handler", &Address::ZERO.to_string()])
+        let stdout = cmd
+            .cast_fuse()
+            .args(create_args)
             .args(["--salt-nonce", &salt_nonce.to_string()])
-            .args(["--keystore", keystore.to_str().unwrap(), "--password", "secret"])
-            .args(["--tempo.fee-token", &ALPHA_USD_ADDRESS.to_string()])
+            .args(send_args)
+            .args(args)
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        safe = stdout.trim().to_string();
+        let receipts =
+            provider.get_block_receipts(BlockNumberOrTag::Latest.into()).await.unwrap().unwrap();
+        assert_eq!(receipts.last().unwrap().from(), sender, "{args:?}");
+    }
+
+    // An account that the keystore's key does not own is an error, not a send from the key.
+    cmd.cast_fuse()
+        .args(create_args)
+        .args(send_args)
+        .args(["--tempo.configurable-account", "0x1111111111111111111111111111111111111111"])
+        .assert_failure()
+        .stdout_eq("")
+        .stderr_eq(str![[r#"
+Deploying Safe on chain ID 31337 with singleton 0x29fcB43b46531BcA003ddC8FCB67FFE91900C762
+Error: failed to submit Safe deployment
+
+Context:
+- 0x1111111111111111111111111111111111111111 is not a configurable account: it has no registered configuration, and no local owner key derives it. Pass its configuration with --tempo.config if it has not sent its first transaction yet
+
+"#]]);
+
+    let safe_signer = ANVIL_KEY.parse::<PrivateKeySigner>().unwrap();
+    for (nonce, (args, sender)) in [(&[][..], account), (&["--eoa"], owner)].into_iter().enumerate()
+    {
+        let mut transaction = safe_transaction(safe.parse().unwrap(), 0);
+        transaction["nonce"] = json!(nonce.to_string());
+        let hash = set_safe_transaction_hash(&mut transaction, Some(31337));
+        let signature = safe_signer.sign_hash(&hash).await.unwrap().as_bytes();
+        transaction["confirmations"] = json!([{
+            "owner": ANVIL_OWNER,
+            "signature": hex::encode_prefixed(signature),
+        }]);
+        let service = spawn_safe_service(transaction).await;
+        cmd.cast_fuse()
+            .args(["safe", "execute", &safe, &hash.to_string()])
+            .args(["--service-url", service.endpoint()])
+            .args(send_args)
             .args(args)
             .assert_success();
         let receipts =
             provider.get_block_receipts(BlockNumberOrTag::Latest.into()).await.unwrap().unwrap();
-        assert_eq!(receipts.last().unwrap().from(), sender, "{args:?}");
+        assert_eq!(receipts.last().unwrap().from(), sender, "execute {args:?}");
     }
 }
 
