@@ -2460,6 +2460,12 @@ impl SymbolicLog {
     pub(crate) fn has_topics(&self) -> bool {
         !self.topics.is_empty()
     }
+
+    pub(crate) fn remap_emitter(&mut self, from: Address, to: Address) {
+        if self.emitter == from {
+            self.emitter = to;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -3917,7 +3923,7 @@ impl SymbolicWorld {
             .is_some_and(|(_, representative)| self.written_code.contains(&representative))
     }
 
-    fn representative_holds_state(&self, representative: Address) -> bool {
+    pub(crate) fn representative_holds_state(&self, representative: Address) -> bool {
         self.balances.contains_key(&representative)
             || self.nonces.contains_key(&representative)
             || self.written_code.contains(&representative)
