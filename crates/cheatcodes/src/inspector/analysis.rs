@@ -1,9 +1,12 @@
 //! Cheatcode information, extracted from the syntactic and semantic analysis of the sources.
 
-use alloy_primitives::map::HashSet;
+use alloy_primitives::{B256, keccak256, map::HashSet};
 use foundry_common::fmt::{StructDefinitions, TypeDefMap};
 use solar::sema::{self, Compiler, Gcx, hir};
-use std::sync::{Arc, OnceLock};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 use thiserror::Error;
 
 /// Represents a failure in one of the lazy analysis steps.
@@ -173,6 +176,48 @@ impl<'gcx> StructDefinitionResolver<'gcx> {
     }
 }
 
+/// Returns the field names of all structs in the lowered sources of `compiler`, for a script.
+///
+/// `sources` holds the path and the keccak256 hash of each source that solc compiled for the
+/// script. Returns `None` unless solar read exactly these sources without an error, as its structs
+/// are otherwise not the ones that the script can decode into. Every struct is kept, as the
+/// cheatcodes cannot see which one that is. The types of the fields are left out: a script takes
+/// their order, and arrays stay encoded as before.
+pub fn script_struct_defs(
+    compiler: &Compiler,
+    sources: &[(PathBuf, B256)],
+) -> Option<StructDefinitions> {
+    compiler.enter_sequential(|compiler| {
+        compiler.dcx().has_errors().ok()?;
+        let gcx = compiler.gcx();
+        // Pair the files that solar read with `sources` by path. What is left on either side has to
+        // be the same content under other names, as solc names a library file that is imported
+        // through an include path.
+        let files = || gcx.sources.iter().map(|source| &source.file);
+        let read = |path: &PathBuf| files().any(|f| f.name.as_real() == Some(path.as_path()));
+        let other_files = files()
+            .filter(|f| !sources.iter().any(|(path, _)| f.name.as_real() == Some(path.as_path())))
+            .map(|f| keccak256(f.src.as_bytes()));
+        let other_sources = sources.iter().filter(|(path, _)| !read(path)).map(|(_, hash)| *hash);
+        if other_files.collect::<HashSet<_>>() != other_sources.collect() {
+            return None;
+        }
+
+        let resolver = StructDefinitionResolver::new(gcx);
+        let mut defs = TypeDefMap::new();
+        for id in gcx.hir.strukt_ids() {
+            let names = gcx.hir.strukt(id).fields.iter().map(|&f| gcx.hir.variable(f).name);
+            let fields = names.map(|name| Some((name?.to_string(), String::new())));
+            let name = resolver.get_fully_qualified_name(id);
+            // Structs can share a qualified name, and nothing looks up the key.
+            let key =
+                if defs.contains_key(&name) { format!("{name}#{}", id.index()) } else { name };
+            defs.insert(key, fields.collect::<Option<_>>()?);
+        }
+        Some(defs.into())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +265,71 @@ mod tests {
 
         // Copies taken before the first resolution share its result.
         assert!(std::ptr::eq(analysis.struct_defs().unwrap(), copy.struct_defs().unwrap()));
+    }
+
+    /// Parses and lowers the given sources, as `forge script` does for a target and its imports.
+    /// Returns the compiler, and for each source the path and the hash that solc would report.
+    fn script_compiler(sources: &[&str]) -> (Compiler, Vec<(PathBuf, B256)>) {
+        let mut compiler =
+            Compiler::new(Session::builder().with_buffer_emitter(Default::default()).build());
+        compiler
+            .enter_mut(|c| -> std::io::Result<()> {
+                let mut pcx = c.parse();
+                pcx.set_resolve_imports(false);
+                for (i, source) in sources.iter().enumerate() {
+                    let name = FileName::Real(format!("{i}.sol").into());
+                    pcx.add_file(c.sess().source_map().new_source_file(name, *source)?);
+                }
+                pcx.parse();
+                let _ = c.lower_asts();
+                Ok(())
+            })
+            .unwrap();
+        let hashes = sources.iter().map(keccak256);
+        let sources = (0..).map(|i| format!("{i}.sol").into()).zip(hashes).collect();
+        (compiler, sources)
+    }
+
+    #[test]
+    fn script_struct_defs_keep_every_struct_and_field_name() {
+        let (compiler, sources) = script_compiler(&[
+            "struct S { uint256 y; function() external hook; uint256[2] x; }",
+            "struct S { mapping(uint256 => uint256) y; S[] x; }",
+        ]);
+        let defs = script_struct_defs(&compiler, &sources).unwrap();
+
+        let fields = |fields: &[(String, String)]| {
+            fields.iter().map(|(name, ty)| format!("{ty}{name}")).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            defs.values().map(fields).collect::<Vec<_>>(),
+            [vec!["y", "hook", "x"], vec!["y", "x"]]
+        );
+    }
+
+    #[test]
+    fn script_struct_defs_need_the_compiled_sources_without_errors() {
+        for source in [
+            // Not parsed.
+            "struct Unparsed { uint256 }",
+            // Parsed, and reported when lowered.
+            "struct Unresolved { Missing[] y; uint256 x; }",
+        ] {
+            let (compiler, sources) = script_compiler(&["struct S { uint256 x; }", source]);
+            assert!(script_struct_defs(&compiler, &sources).is_none(), "{source}");
+        }
+
+        let (compiler, sources) =
+            script_compiler(&["struct S { uint256 x; }", "struct T { bool y; }"]);
+        let [first, second] = &sources[..] else { unreachable!() };
+        let other = (PathBuf::from("other.sol"), keccak256("struct S { uint256 y; uint256 x; }"));
+        // A source counts under its path, also with other content, or under its content.
+        let renamed = (PathBuf::from("src/1.sol"), second.1);
+        assert!(script_struct_defs(&compiler, &[(first.0.clone(), other.1), renamed]).is_some());
+        // Solar read a file that was not compiled, missed one, or read another one in its place.
+        assert!(script_struct_defs(&compiler, &sources[..1]).is_none());
+        let more = [first.clone(), second.clone(), other.clone()];
+        assert!(script_struct_defs(&compiler, &more).is_none());
+        assert!(script_struct_defs(&compiler, &[first.clone(), other]).is_none());
     }
 }

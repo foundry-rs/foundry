@@ -11,7 +11,7 @@ use alloy_primitives::{
 };
 use alloy_rpc_types::AccessList;
 use alloy_signer_local::PrivateKeySigner;
-use foundry_common::mapping_slots::MappingSlots;
+use foundry_common::{fmt::StructDefinitions, mapping_slots::MappingSlots};
 use foundry_wallets::wallet_multi::MultiWallet;
 use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
 use rand::Rng;
@@ -31,6 +31,8 @@ pub struct CheatcodesCore {
     pub config: Arc<CheatsConfig>,
     /// Solar compiler instance, to grant syntactic and semantic analysis capabilities
     pub analysis: Option<CheatcodeAnalysis>,
+    /// Field names of the structs of the running script, which has no analysis.
+    pub script_struct_defs: Arc<StructDefinitions>,
     /// Address labels
     pub labels: AddressHashMap<String>,
     /// Test-scoped context holding data that needs to be reset every test run
@@ -92,6 +94,7 @@ impl CheatcodesCore {
     pub fn new(config: Arc<CheatsConfig>) -> Self {
         Self {
             analysis: None,
+            script_struct_defs: Default::default(),
             labels: config.labels.clone(),
             config,
             test_context: Default::default(),
@@ -154,6 +157,12 @@ impl CheatcodesCore {
     /// Returns struct definitions from the analysis, if available.
     pub fn struct_defs(&self) -> Option<&foundry_common::fmt::StructDefinitions> {
         self.analysis.as_ref().and_then(|analysis| analysis.struct_defs().ok())
+    }
+
+    /// Returns the struct definitions for JSON and TOML that is parsed without a type description.
+    /// Only these cheatcodes use those of a script, which hold the field names without their types.
+    pub fn untyped_struct_defs(&self) -> Option<&StructDefinitions> {
+        self.struct_defs().or(Some(&self.script_struct_defs))
     }
 
     /// Returns existing or set a default `ArbitraryStorage` option.

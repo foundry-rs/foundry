@@ -113,3 +113,306 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
     prj.add_source("Unrelated.sol", "contract Unrelated { function two() external {} }");
     cmd.forge_fuse().arg("test").assert_success().stdout_eq(expected_output);
 }
+
+// `forge script` orders the fields of parsed objects by the structs of the script and its imports,
+// as `forge test` does, whether or not sources were recompiled. One import is a test helper that
+// dynamic test linking rewrites, with a deploy helper that is in the compiler input alone.
+#[forgetest]
+fn parse_json_struct_order_in_script(prj: _, cmd: _) {
+    prj.add_source("Config.sol", "struct Config { uint256 swapFee; uint256 adminFee; }");
+    prj.add_source("Unrelated.sol", "contract Unrelated { function one() external {} }");
+    prj.add_source(
+        "Vault.sol",
+        "contract Vault { uint256 public cap; constructor(uint256 c) { cap = c; } }",
+    );
+    prj.add_test(
+        "Deployer.sol",
+        r#"
+import {Vault} from "../src/Vault.sol";
+
+contract Deployer {
+    function deploy() public returns (Vault) {
+        return new Vault(1);
+    }
+}
+"#,
+    );
+    prj.add_script(
+        "Read.s.sol",
+        r#"
+import {Config} from "../src/Config.sol";
+import {Deployer} from "../test/Deployer.sol";
+
+interface Vm {
+    function parseJson(string calldata json) external pure returns (bytes memory);
+    function parseToml(string calldata toml) external pure returns (bytes memory);
+}
+
+contract Read is Deployer {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function run() public pure returns (Config memory json, Config memory toml) {
+        json = abi.decode(vm.parseJson('{"adminFee": 5, "swapFee": 30}'), (Config));
+        toml = abi.decode(vm.parseToml("adminFee = 5\nswapFee = 30"), (Config));
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Read.t.sol",
+        r#"
+import {Config, Read} from "../script/Read.s.sol";
+
+contract ReadTest is Read {
+    function testRead() public pure {
+        (Config memory json, Config memory toml) = run();
+        require(json.swapFee == 30 && json.adminFee == 5);
+        require(toml.swapFee == 30 && toml.adminFee == 5);
+    }
+}
+"#,
+    );
+
+    cmd.arg("test").assert_success();
+    cmd.forge_fuse().args(["script", "Read"]).assert_success().stdout_eq(str![[r#"
+No files changed, compilation skipped
+Script ran successfully.
+[GAS]
+
+== Return ==
+json: struct Config Config({ swapFee: 30, adminFee: 5 })
+toml: struct Config Config({ swapFee: 30, adminFee: 5 })
+
+"#]]);
+
+    // Only `Unrelated.sol` is recompiled.
+    prj.add_source("Unrelated.sol", "contract Unrelated { function two() external {} }");
+    cmd.assert_success().stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Script ran successfully.
+[GAS]
+
+== Return ==
+json: struct Config Config({ swapFee: 30, adminFee: 5 })
+toml: struct Config Config({ swapFee: 30, adminFee: 5 })
+
+"#]]);
+}
+
+// If several structs have the keys of a parsed object, one in alphabetical order wins. For a
+// script every struct counts, also one with the qualified name of another struct, and so does
+// every field, also one of a type that JSON cannot hold, such as an external function.
+#[forgetest]
+fn parse_json_prefers_alphabetical_struct(prj: _, cmd: _) {
+    prj.add_source(
+        "Pool.sol",
+        r#"
+struct Limits { uint256 perTx; uint256 perDay; }
+
+struct Hooks { uint256 gasLimit; bytes32 hook; uint256 fee; }
+
+contract Pool {
+    struct Fees { uint256 swapFee; uint256 adminFee; }
+}
+"#,
+    );
+    prj.add_script(
+        "Zap.s.sol",
+        r#"
+import {Pool} from "../src/Pool.sol";
+
+interface Vm {
+    function parseJson(string calldata json) external pure returns (bytes memory);
+}
+
+struct Limits { uint256 perDay; uint256 perTx; }
+
+contract Zap {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    struct FeesJson { uint256 adminFee; uint256 swapFee; }
+    struct HooksJson { uint256 fee; uint256 gasLimit; function() external hook; }
+
+    function fees() public pure returns (FeesJson memory) {
+        return abi.decode(vm.parseJson('{"adminFee": 5, "swapFee": 30}'), (FeesJson));
+    }
+
+    function run() public pure returns (FeesJson memory, Limits memory limits, uint256 hookFee) {
+        limits = abi.decode(vm.parseJson('{"perDay": 100, "perTx": 7}'), (Limits));
+        // An address and a selector in one word, as an external function is encoded.
+        string memory hook = "0x0000000000000000000000000000000000000001123456780000000000000000";
+        string memory hooks = string.concat('{"fee": 9, "gasLimit": 50000, "hook": "', hook, '"}');
+        hookFee = abi.decode(vm.parseJson(hooks), (HooksJson)).fee;
+        return (fees(), limits, hookFee);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Zap.t.sol",
+        r#"
+import {Zap} from "../script/Zap.s.sol";
+
+contract ZapTest is Zap {
+    function testFees() public pure {
+        FeesJson memory json = fees();
+        require(json.adminFee == 5 && json.swapFee == 30, "fees swapped");
+    }
+}
+"#,
+    );
+
+    cmd.arg("test").assert_success();
+    cmd.forge_fuse().args(["script", "Zap"]).assert_success().stdout_eq(str![[r#"
+No files changed, compilation skipped
+Script ran successfully.
+[GAS]
+
+== Return ==
+0: struct Zap.FeesJson FeesJson({ adminFee: 5, swapFee: 30 })
+limits: struct Limits Limits({ perDay: 100, perTx: 7 })
+hookFee: uint256 9
+
+"#]]);
+}
+
+// The type description alone decides how a script parses typed JSON, so it can name a struct that
+// several contracts declare.
+#[forgetest]
+fn parse_json_type_in_script_with_ambiguous_struct(prj: _, cmd: _) {
+    prj.add_source(
+        "Configs.sol",
+        r#"
+contract Pool { struct Config { uint256 cap; } }
+contract Vault { struct Config { uint256 swapFee; uint256 adminFee; } }
+"#,
+    );
+    prj.add_script(
+        "Typed.s.sol",
+        r#"
+import {Pool, Vault} from "../src/Configs.sol";
+
+interface Vm {
+    function parseJsonType(string calldata json, string calldata typeDescription) external pure returns (bytes memory);
+}
+
+contract Typed {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function run() public pure returns (Vault.Config memory) {
+        bytes memory config =
+            vm.parseJsonType('{"adminFee": 5, "swapFee": 30}', "Config(uint256 swapFee,uint256 adminFee)");
+        return abi.decode(config, (Vault.Config));
+    }
+}
+"#,
+    );
+
+    cmd.args(["script", "Typed"]).assert_success().stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Script ran successfully.
+[GAS]
+
+== Return ==
+0: struct Vault.Config Config({ swapFee: 30, adminFee: 5 })
+
+"#]]);
+}
+
+// A script takes the order from the structs only if solar read the sources that solc compiled for
+// it, all of them and without an error. Otherwise a struct could be missing, or come from another
+// file: the fields are in alphabetical order, as without definitions, and nothing is reported.
+#[forgetest]
+fn parse_json_struct_order_in_script_needs_compiled_sources(prj: _, cmd: _) {
+    prj.add_source(
+        "Pool.sol",
+        "contract Pool { struct Fees { uint256 swapFee; uint256 adminFee; } }",
+    );
+    // Solar limits nested operators to 256.
+    prj.add_source(
+        "Unparsed.sol",
+        &format!(
+            r#"
+struct FeesJson {{ uint256 adminFee; uint256 swapFee; }}
+function identity(bool b) pure returns (bool) {{ return {}b; }}
+"#,
+            "!".repeat(300)
+        ),
+    );
+    let vm = r#"
+interface Vm {
+    function parseJson(string calldata json) external pure returns (bytes memory);
+}
+Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+"#;
+    prj.add_script(
+        "Imported.s.sol",
+        &format!(
+            r#"
+import {{Pool}} from "../src/Pool.sol";
+import {{FeesJson}} from "../src/Unparsed.sol";
+{vm}
+contract Imported {{
+    function run() public pure returns (FeesJson memory) {{
+        return abi.decode(vm.parseJson('{{"adminFee": 5, "swapFee": 30}}'), (FeesJson));
+    }}
+}}
+"#
+        ),
+    );
+
+    // Solc names `Foo.sol` as `Bridge.sol` imports it, `src/Foo.sol`, and applies the remapping
+    // with that context. Solar names the file by its path and applies the other remapping.
+    prj.create_file("remappings.txt", "src/:dep/=lib/compiled/\ndep/=lib/other/\n");
+    prj.add_lib("compiled/Types.sol", "struct Mirror { uint256 x; uint256 y; }");
+    prj.add_lib("other/Types.sol", "struct Mirror { uint256 y; uint256 x; }");
+    prj.add_lib("pkg/src/Foo.sol", r#"import {Mirror} from "dep/Types.sol";"#);
+    prj.add_lib("pkg/src/Bridge.sol", r#"import {Mirror} from "src/Foo.sol";"#);
+    prj.add_script(
+        "Remapped.s.sol",
+        &format!(
+            r#"
+import {{Mirror}} from "../lib/pkg/src/Bridge.sol";
+{vm}
+contract Remapped {{
+    function run() public pure returns (Mirror memory) {{
+        return abi.decode(vm.parseJson('{{"x": 5, "y": 30}}'), (Mirror));
+    }}
+}}
+"#
+        ),
+    );
+
+    // Dynamic test linking and the linter report sources that they cannot parse.
+    cmd.args(["build", "--no-dynamic-test-linking", "--no-lint"]).assert_success();
+    cmd.forge_fuse()
+        .args(["script", "--no-dynamic-test-linking", "Imported"])
+        .assert_success()
+        .stderr_eq(str![[""]])
+        .stdout_eq(str![[r#"
+No files changed, compilation skipped
+Script ran successfully.
+[GAS]
+
+== Return ==
+0: struct FeesJson FeesJson({ adminFee: 5, swapFee: 30 })
+
+"#]]);
+    cmd.forge_fuse()
+        .args(["script", "--no-dynamic-test-linking", "Remapped"])
+        .assert_success()
+        .stderr_eq(str![[""]])
+        .stdout_eq(str![[r#"
+No files changed, compilation skipped
+Script ran successfully.
+[GAS]
+
+== Return ==
+0: struct Mirror Mirror({ x: 5, y: 30 })
+
+"#]]);
+}

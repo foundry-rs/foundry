@@ -29,14 +29,14 @@ impl Cheatcode for keyExistsJsonCall {
 impl Cheatcode for parseJson_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { json } = self;
-        parse_json(json, "$", state.struct_defs())
+        parse_json(json, "$", state.untyped_struct_defs())
     }
 }
 
 impl Cheatcode for parseJson_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { json, key } = self;
-        parse_json(json, key, state.struct_defs())
+        parse_json(json, key, state.untyped_struct_defs())
     }
 }
 
@@ -608,7 +608,11 @@ fn _json_value_to_token(value: &Value, defs: &StructDefinitions) -> Result<DynSo
                 })
                 .collect::<Vec<_>>();
 
-            if let Some(fields) = matching_defs.first() {
+            // Which of several matching structs the caller decodes into is unknown here. Prefer one
+            // in alphabetical order, which is the documented order of the fields.
+            let alphabetical =
+                matching_defs.iter().find(|fields| fields.is_sorted_by_key(|(name, _)| name));
+            if let Some(fields) = alphabetical.or(matching_defs.first()) {
                 // Found a struct with matching field names, use the order from the definition.
                 fields
                     .iter()
@@ -1357,6 +1361,25 @@ mod tests {
         let value = serde_json::json!([{"value": 1}]);
         assert!(parse_fixed_array(&value, "Child[1]", &ambiguous_defs).is_none());
         assert!(parse_fixed_array(&value, "A.Child[1]", &ambiguous_defs).unwrap().is_ok());
+    }
+
+    #[test]
+    fn test_parse_json_struct_order() {
+        let def = |name: &str, fields: [&str; 2]| {
+            (name.to_string(), fields.map(|f| (f.to_string(), "uint256".to_string())).to_vec())
+        };
+        let parse = |defs: TypeDefMap| {
+            let json = json!({"adminFee": 5, "swapFee": 30});
+            let value = json_value_to_token(&json, Some(&defs.into())).unwrap();
+            let fields = value.as_tuple().unwrap().iter().map(|v| v.as_uint().unwrap().0);
+            fields.map(|v| v.to::<u64>()).collect::<Vec<_>>()
+        };
+
+        let declared = def("Pool.Fees", ["swapFee", "adminFee"]);
+        let alphabetical = def("Zap.FeesJson", ["adminFee", "swapFee"]);
+        assert_eq!(parse(TypeDefMap::from([declared.clone()])), [30, 5]);
+        assert_eq!(parse(TypeDefMap::from([declared, alphabetical])), [5, 30]);
+        assert_eq!(parse(TypeDefMap::new()), [5, 30]);
     }
 
     #[test]

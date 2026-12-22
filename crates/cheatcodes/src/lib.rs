@@ -59,7 +59,7 @@ mod external_storage;
 mod fs;
 
 mod inspector;
-pub use inspector::CheatcodeAnalysis;
+pub use inspector::{CheatcodeAnalysis, script_struct_defs};
 
 mod json;
 pub use json::parse_json_as;
