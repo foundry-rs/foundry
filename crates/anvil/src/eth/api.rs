@@ -795,14 +795,25 @@ impl<N: Network> EthApi<N> {
                         .to_string(),
                 ));
             }
-            Some((fork, provider, endpoint_identity))
+            // The fork database's worker reads missing state with its own provider.
+            let backend_provider = validation_config.fork_provider(&url)?;
+            validation_config.fork_urls = vec![url.clone()];
+            let source_id = validation_config.fork_source_id(&url);
+            Some((fork, provider, (backend_provider, source_id), endpoint_identity))
         } else {
             None
         };
 
         let _mining = self.backend.lock_mining().await;
+        if let Some((fork, _, (backend_provider, source_id), _)) = &staged_fork {
+            fork.database
+                .read()
+                .await
+                .maybe_set_fork_source(backend_provider.clone(), *source_id)
+                .map_err(BlockchainError::Message)?;
+        }
         let mut node_config = self.backend.node_config.write().await;
-        if let Some((fork, provider, endpoint_identity)) = staged_fork {
+        if let Some((fork, provider, _, endpoint_identity)) = staged_fork {
             let mut config = fork.config.write();
             trace!(target: "backend", "Updated fork rpc from \"{}\" to \"{}\"", config.eth_rpc_url().map(redact_url).unwrap_or_else(|| "none".to_string()), redact_url(&url));
             config.provider = provider;
