@@ -1,4 +1,5 @@
 use super::*;
+use alloy_primitives::map::B256HashMap;
 use evm2::evm::AccountInfo;
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
@@ -283,5 +284,10 @@ impl<'a> ExecutorView<'a> {
     /// pre-Spurious Dragon forks where the EVM imposed no code-size limit.
     pub(crate) fn max_symbolic_code_size(&self) -> Option<usize> {
         (self.spec_id >= SpecId::SPURIOUS_DRAGON).then(|| Version::new(self.spec_id).max_code_size)
+    }
+
+    /// Returns the inputs of the 32- and 64-byte Keccak hashes setup computed, by hash.
+    pub(crate) fn setup_keccak_preimages(&self) -> Option<&B256HashMap<Bytes>> {
+        self.cheatcodes.map(|cheats| &*cheats.setup_keccak_preimages)
     }
 }

@@ -43,7 +43,6 @@ use std::{
     fmt::{self, Write as _},
     io::Write,
     ops::{ControlFlow, Deref, DerefMut},
-    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc,

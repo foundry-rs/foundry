@@ -120,6 +120,9 @@ pub struct ProjectCompiler {
     /// Whether ABI acquisition may consult the compiler-owned ABI cache.
     abi_cache: bool,
 
+    /// Whether ABI acquisition without dynamic test linking may reuse artifacts compiled with it.
+    reuse_preprocessed_abis: bool,
+
     /// External compiler configuration.
     external_compilers: Option<Config>,
 
@@ -156,6 +159,7 @@ impl ProjectCompiler {
             dynamic_test_linking: false,
             allow_linked_libraries: true,
             abi_cache: false,
+            reuse_preprocessed_abis: false,
             external_compilers: None,
             external_writes: true,
         }
@@ -284,6 +288,14 @@ impl ProjectCompiler {
         self
     }
 
+    /// Lets cached ABI acquisition without dynamic test linking reuse normal artifacts compiled
+    /// with it, whose functions are the same but which add helper contracts and can list stale
+    /// events and errors.
+    pub const fn reuse_preprocessed_abis(mut self) -> Self {
+        self.reuse_preprocessed_abis = true;
+        self
+    }
+
     /// Retries once with these roots if compilation fails because a base contract is defined
     /// after its derived contract. Removing roots can change traversal order in import cycles.
     pub fn source_order_fallback(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
@@ -337,6 +349,7 @@ impl ProjectCompiler {
         let selected_paths = std::mem::take(&mut self.selected_paths);
         let preprocess = self.dynamic_test_linking;
         let abi_cache = self.abi_cache;
+        let reuse_preprocessed_abis = self.reuse_preprocessed_abis;
         let external_compilers = self.external_compilers.take();
         let external_writes = self.external_writes && !project.no_artifacts && !project.no_compile;
         self.compile_with(|| {
@@ -368,6 +381,9 @@ impl ProjectCompiler {
                         )?;
                     if preprocess {
                         compiler = compiler.with_preprocessor(preprocessor.clone());
+                    }
+                    if reuse_preprocessed_abis {
+                        compiler = compiler.reuse_preprocessed_abis();
                     }
                     if abi_cache { compiler.compile_abi_cached() } else { compiler.compile() }
                 };

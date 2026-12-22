@@ -554,8 +554,7 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Revert);
         }
 
-        self.stateless_retry_safe = false;
-        let artifact = artifact_code(&artifact, false)?;
+        let artifact = artifact_code(executor, &artifact, false)?;
         // Like Forge, initcode above the EIP-3860 limit fails the cheatcode before it takes a
         // prank or changes any state.
         if artifact
@@ -2240,8 +2239,8 @@ impl SymbolicExecutor {
             }
             getCodeCall::SELECTOR | getDeployedCodeCall::SELECTOR => {
                 let artifact = read_string(&mut self.cx, 0, "symbolic vm.getCode")?;
-                self.stateless_retry_safe = false;
-                let code = artifact_code(&artifact, selector == getDeployedCodeCall::SELECTOR)?;
+                let code =
+                    artifact_code(executor, &artifact, selector == getDeployedCodeCall::SELECTOR)?;
                 Ok(CheatcodeOutcome::ContinueData(abi_concrete_bytes_return(&mut self.cx, &code)))
             }
             dealCall::SELECTOR => {
