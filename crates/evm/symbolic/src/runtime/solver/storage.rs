@@ -575,6 +575,10 @@ pub(super) fn link_aliasing_storage_groups(
         if !may_alias[entry_idx] {
             continue;
         }
+        // The recorded constraint may only reach the read through another read's key.
+        if let Some(&direct_idx) = first_with_var.get(&read.symbol) {
+            union_roots(parent, *constraint_idx, direct_idx);
+        }
         let mut key_vars = SymbolicVars::default();
         read.key.collect_eval_vars(&mut key_vars);
         let mut cursor = 0;

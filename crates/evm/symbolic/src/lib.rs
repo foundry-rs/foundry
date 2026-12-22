@@ -629,6 +629,9 @@ pub struct SymbolicExecutor {
     folded_slots: runtime::FoldedSlots,
     /// Set while an equivalence check runs.
     equivalence: Option<EquivalenceMode>,
+    /// Unknown calls recorded on side A's current completed path, available for side B to reuse
+    /// when a call's inputs and ordinal provably match.
+    equivalence_side_a_calls: Option<std::sync::Arc<[runtime::UnknownCall]>>,
     loop_merge: executor::LoopMerge,
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.

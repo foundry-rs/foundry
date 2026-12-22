@@ -27,12 +27,13 @@ use forge_script_sequence::{ScriptSequence, TransactionWithMetadata};
 use foundry_cheatcodes::Wallets;
 use foundry_cli::utils::{has_different_gas_calc, now};
 use foundry_common::{
-    ContractData, ContractsByArtifact, provider::fee::resolve_broadcast_eip1559_fees, shell,
-    tempo::known_fee_token_symbol,
+    ContractData, ContractsByArtifact, TransactionMaybeSigned,
+    provider::fee::resolve_broadcast_eip1559_fees, shell, tempo::known_fee_token_symbol,
 };
 use foundry_config::Eip1559FeeEstimatePreset;
 use foundry_evm::{
     core::evm::FoundryEvmNetwork,
+    executors::Executor,
     hardforks::ExecutionSpec,
     traces::{
         CallTraceDecoder, Traces, debug::ContractSources, decode_trace_arena,
@@ -85,6 +86,40 @@ impl<N: Network> SimulatedTransaction<N> {
     /// Classifies a successful execution of `transaction`.
     const fn succeeded(transaction: TransactionWithMetadata<N>, no_code: bool) -> Self {
         if no_code { Self::NoCode(transaction) } else { Self::Succeeded(transaction) }
+    }
+}
+
+/// Runs the broadcastable transactions of one RPC in order, committing each one.
+trait Simulation<FEN: FoundryEvmNetwork> {
+    /// Executes and commits `transaction`.
+    fn simulate(
+        &mut self,
+        transaction: &TransactionMaybeSigned<FEN::Network>,
+        is_fixed_gas_limit: bool,
+    ) -> Result<ScriptResult<FEN::Network>>;
+
+    /// Moves to the next block, for `--slow`.
+    fn advance_block(&mut self);
+
+    /// Returns the executor holding the simulated state.
+    fn executor(&self) -> &Executor<FEN>;
+}
+
+impl<FEN: FoundryEvmNetwork> Simulation<FEN> for ScriptRunner<FEN> {
+    fn simulate(
+        &mut self,
+        transaction: &TransactionMaybeSigned<FEN::Network>,
+        is_fixed_gas_limit: bool,
+    ) -> Result<ScriptResult<FEN::Network>> {
+        Self::simulate(self, transaction, is_fixed_gas_limit)
+    }
+
+    fn advance_block(&mut self) {
+        self.executor.evm_env_mut().block.number += U256::ONE;
+    }
+
+    fn executor(&self) -> &Executor<FEN> {
+        &self.executor
     }
 }
 
@@ -226,10 +261,10 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
 
     /// Executes every transaction in its RPC-specific simulation context and collects gas usage
     /// and metadata.
-    async fn simulate_and_fill_with_contexts(
+    async fn simulate_and_fill_with_contexts<R: Simulation<FEN>>(
         &self,
         transactions: VecDeque<TransactionWithMetadata<FEN::Network>>,
-        mut contexts: HashMap<String, RpcSimulationContext<ScriptRunner<FEN>>>,
+        mut contexts: HashMap<String, RpcSimulationContext<R>>,
     ) -> Result<VecDeque<TransactionWithMetadata<FEN::Network>>> {
         trace!(target: "script", "executing onchain simulation");
 
@@ -257,11 +292,11 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
 
                 // Simulate mining the transaction if the user passes `--slow`.
                 if self.args.slow {
-                    runner.executor.evm_env_mut().block.number += U256::ONE;
+                    runner.advance_block();
                 }
 
                 let is_noop_tx = if let Some(to) = to {
-                    runner.executor.is_empty_code(to)? && tx.value().unwrap_or_default().is_zero()
+                    runner.executor().is_empty_code(to)? && tx.value().unwrap_or_default().is_zero()
                 } else {
                     false
                 };

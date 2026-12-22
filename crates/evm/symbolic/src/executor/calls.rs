@@ -1251,6 +1251,8 @@ impl SymbolicExecutor {
                         used_paths,
                         selector,
                         concrete_in_offset,
+                        &in_size_word,
+                        in_size,
                         out_offset.clone(),
                         &out_size,
                     )?
@@ -1647,6 +1649,23 @@ impl SymbolicExecutor {
                     .constraints
                     .extend(ties.into_iter().filter(|equal| equal.as_const() != Some(true)));
             }
+            // A symbolic SHA256 hash compared with the output of a constant input is decided by
+            // its input. Only constant inputs are recorded.
+            if let Some((pinned, false)) = &pinned_input
+                && let Some(concrete) = &outcome
+                && precompile_number_for_spec(code_address, spec_id) == Some(2)
+            {
+                let hash = concrete.bytes.word_at(&mut self.cx, 0);
+                if let Some(hash) = hash.as_const()
+                    && !self.cx.has_concrete_sha256_preimage(hash)
+                {
+                    let preimage = pinned
+                        .iter()
+                        .map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)))
+                        .collect();
+                    self.cx.record_concrete_sha256_preimage(hash, preimage);
+                }
+            }
             return self.apply_precompile_outcome(
                 executor,
                 state,
@@ -1668,8 +1687,9 @@ impl SymbolicExecutor {
         if self.equivalence.is_some()
             && state.world.is_unknown_account(&mut self.cx, executor, code_address)?
         {
-            let target =
-                target_word.unwrap_or_else(|| SymExpr::constant(&mut self.cx, address_word(to)));
+            let target = target_word
+                .or_else(|| state.world.symbolic_word_for_address(to))
+                .unwrap_or_else(|| SymExpr::constant(&mut self.cx, address_word(to)));
             let input_len = in_size.size_word(&mut self.cx);
             return self.call_unknown_code(
                 executor,

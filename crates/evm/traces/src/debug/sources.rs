@@ -551,16 +551,6 @@ impl ContractSources {
         })
     }
 
-    pub fn find_source_mapping(
-        &self,
-        contract_name: &str,
-        pc: u32,
-        init_code: bool,
-    ) -> Option<(SourceElement, &SourceData)> {
-        self.get_sources(contract_name)?
-            .find_map(|(artifact, source)| self.source_mapping(artifact, source, pc, init_code))
-    }
-
     /// Returns the source map element at `pc` of the code of `artifact`, with the source that it
     /// points into.
     pub fn source_mapping_in(

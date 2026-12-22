@@ -67,20 +67,6 @@ impl<FEN: FoundryEvmNetwork> ChiselSession<FEN> {
         Ok(Self { source: SessionSource::new(config)?, id: None })
     }
 
-    /// Render the full source code for the current session.
-    ///
-    /// ### Returns
-    ///
-    /// Returns the full, flattened source code for the current session.
-    ///
-    /// ### Notes
-    ///
-    /// This function will not panic, but will return a blank string if the
-    /// session's [SessionSource] is None.
-    pub fn contract_source(&self) -> String {
-        self.source.to_repl_source()
-    }
-
     /// Clears the cache directory
     ///
     /// ### WARNING
@@ -185,19 +171,6 @@ impl<FEN: FoundryEvmNetwork> ChiselSession<FEN> {
         Ok(file)
     }
 
-    /// Get the next default session cache file name
-    ///
-    /// ### Returns
-    ///
-    /// Optionally, returns a tuple containing the next cached session's id and file name.
-    ///
-    /// Uses one past the highest numeric ID to avoid collisions after deletion.
-    pub fn next_cached_session() -> Result<(String, String)> {
-        let cache_dir = Self::cache_dir()?;
-        let id = Self::next_cached_session_in(&cache_dir)?;
-        Ok((id.to_string(), format!("{cache_dir}chisel-{id}.json")))
-    }
-
     /// Returns one past the highest numeric session ID in the cache directory.
     fn next_cached_session_in(cache_dir: &str) -> Result<usize> {
         std::fs::read_dir(cache_dir)?
@@ -228,15 +201,6 @@ impl<FEN: FoundryEvmNetwork> ChiselSession<FEN> {
             .to_str()
             .ok_or_else(|| eyre::eyre!("Failed to convert home directory to string"))?;
         Ok(format!("{home_dir_str}/.foundry/cache/chisel/"))
-    }
-
-    /// Create the cache directory if it does not exist
-    ///
-    /// ### Returns
-    ///
-    /// The unit type if the operation was successful.
-    pub fn create_cache_dir() -> Result<()> {
-        Self::secure_cache_dir(&Self::cache_dir()?)
     }
 
     /// Returns a list of all available cached sessions.
@@ -290,15 +254,6 @@ impl<FEN: FoundryEvmNetwork> ChiselSession<FEN> {
         // Use the requested ID even if the cached ID is missing or stale.
         session.id = Some(id.to_string());
         Ok(session)
-    }
-
-    /// Gets the most recent chisel session from the cache dir
-    ///
-    /// ### Returns
-    ///
-    /// Optionally, the file name of the most recently modified cached session.
-    pub fn latest_cached_session() -> Result<String> {
-        Self::latest_cached_session_in(&Self::cache_dir()?)
     }
 
     fn latest_cached_session_in(cache_dir: &str) -> Result<String> {

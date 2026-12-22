@@ -380,12 +380,6 @@ impl InvariantFailures {
         self.failures.get(&FailureKey::Invariant(invariant.name.clone()))
     }
 
-    /// Recorded revert reason for `invariant`, or empty when none. Used by failure events
-    /// so the metrics payload mirrors the persisted failure.
-    pub fn broken_reason(&self, invariant: &Function) -> String {
-        self.get_failure(invariant).and_then(|e| e.revert_reason()).unwrap_or_default()
-    }
-
     pub const fn can_continue(&self, invariants: usize) -> bool {
         self.invariant_count() < invariants
     }
@@ -441,11 +435,6 @@ impl InvariantFailures {
         if prev.is_none() {
             self.handler_count += 1;
         }
-    }
-
-    /// Returns true if a handler bug has already been recorded for the given site.
-    pub fn has_handler_failure(&self, target: Address, selector: Selector) -> bool {
-        self.failures.contains_key(&FailureKey::Handler(target, selector))
     }
 }
 
