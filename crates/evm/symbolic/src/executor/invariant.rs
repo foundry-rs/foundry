@@ -228,16 +228,14 @@ impl SymbolicExecutor {
                                 &mut after,
                                 &mut completed_paths,
                             ) {
-                                Ok(Some(outcome)) => {
-                                    if !matches!(outcome.status, CallStatus::Success) {
-                                        candidate_states.push(outcome.state);
-                                    }
+                                Ok(Some(outcome)) if outcome.status != CallStatus::Success => {
+                                    candidate_states.push(outcome.state);
                                 }
+                                Ok(Some(_)) => {}
                                 Ok(None) => break,
                                 Err(error) => {
-                                    if record_candidate_limitation(limitation, error) {
-                                        stop_after_predicate = true;
-                                    }
+                                    stop_after_predicate =
+                                        record_candidate_limitation(limitation, error);
                                     break;
                                 }
                             }
