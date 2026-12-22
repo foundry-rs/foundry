@@ -3753,7 +3753,8 @@ fn function_called_through_a_stored_pointer_keeps_calls_lcov(prj: _, cmd: _) {
         "Pointer.sol",
         r#"
 library Lib {
-    function c() internal { require(msg.sender != address(0), "zero"); require(block.number < 1e18, "late"); }
+    struct S { uint256 n; uint256 m; }
+    function c() internal { S storage s; assembly { s.slot := 9 } s.n += 1; s.m += 2; }
 }
 contract Pointer {
     uint256 public t;
