@@ -27,6 +27,7 @@ use std::{
     path::PathBuf,
     str::FromStr,
     sync::{Arc, LazyLock},
+    task::{Context, Poll, Waker},
 };
 use thiserror::Error;
 use tokio::{
@@ -129,11 +130,24 @@ enum Connection {
 }
 
 impl Connection {
-    /// Returns the transport if it was connected from `runtime`.
+    /// Returns the transport if it was connected from `runtime` and can still send requests.
+    ///
+    /// A WebSocket or IPC service stops for good once it runs out of reconnect attempts, so a
+    /// request after that reconnects.
     fn transport_for(&self, runtime: Id) -> Option<InnerTransport> {
         match self {
             Self::Connected { runtime: connected, transport } if *connected == runtime => {
-                Some(transport.clone())
+                match transport {
+                    InnerTransport::Ws(pubsub) | InnerTransport::Ipc(pubsub)
+                        if matches!(
+                            pubsub.clone().poll_ready(&mut Context::from_waker(Waker::noop())),
+                            Poll::Ready(Err(_))
+                        ) =>
+                    {
+                        None
+                    }
+                    _ => Some(transport.clone()),
+                }
             }
             Self::Connected { .. } | Self::Disconnected => None,
         }
@@ -602,7 +616,15 @@ mod tests {
     use reqwest::header::HeaderMap;
     use serde_json::{Value, json};
     use std::{io, time::Duration};
-    use tokio::{runtime::Builder, sync::Notify, time::timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        runtime::Builder,
+        sync::{Notify, mpsc},
+        time::timeout,
+    };
+
+    #[cfg(unix)]
+    use tokio::net::UnixListener;
 
     /// Wraps the last error like a retry layer that ran out of retries.
     #[derive(Debug, Error)]
@@ -881,5 +903,48 @@ mod tests {
             assert_eq!(is_transient_transport_error(&exhausted), transient, "{status}");
             assert_eq!(http_error_status(&exhausted), Some(status));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconnects_after_pubsub_service_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.ipc");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0; 4096];
+                    while let Ok(n @ 1..) = stream.read(&mut chunk).await {
+                        buf.extend_from_slice(&chunk[..n]);
+                        let mut requests =
+                            serde_json::Deserializer::from_slice(&buf).into_iter::<Value>();
+                        let mut responses = Vec::new();
+                        for request in requests.by_ref().map_while(Result::ok) {
+                            let response =
+                                json!({"jsonrpc": "2.0", "id": request["id"], "result": "0x1"});
+                            responses.extend(serde_json::to_vec(&response).unwrap());
+                        }
+                        buf.drain(..requests.byte_offset());
+                        stream.write_all(&responses).await.unwrap();
+                    }
+                });
+            }
+        });
+        let transport = RuntimeTransportBuilder::new(Url::from_file_path(&path).unwrap()).build();
+        // A frontend whose pubsub service has stopped, as after it runs out of reconnect attempts.
+        let (stopped, _) = mpsc::unbounded_channel();
+        *transport.connection.write().await = Connection::Connected {
+            runtime: Handle::current().id(),
+            transport: InnerTransport::Ipc(PubSubFrontend::new(stopped)),
+        };
+
+        let request = Request::new("eth_chainId", RpcId::Number(1), ()).serialize().unwrap();
+        let response = transport.request(request.into()).await;
+        server.abort();
+        let ResponsePacket::Single(response) = response.unwrap() else { unreachable!() };
+        assert_eq!(response.payload.as_success().unwrap().get(), r#""0x1""#);
     }
 }

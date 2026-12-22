@@ -1,6 +1,6 @@
 //! Tempo transaction helpers used by Cast-facing commands.
 
-use crate::tx::{SenderKind, fill_transaction_gas_fees};
+use crate::tx::SenderKind;
 use alloy_eips::Decodable2718;
 use alloy_json_rpc::{RequestPacket, ResponsePacket, SerializedRequest};
 use alloy_network::{Ethereum, Network, TransactionBuilder};
@@ -19,7 +19,7 @@ use foundry_cli::{
 };
 use foundry_common::{
     FoundryTransactionBuilder,
-    provider::{ProviderBuilder, RetryProvider},
+    provider::{ProviderBuilder, RetryProvider, fee::fill_transaction_gas_fees},
     shell,
     tempo::{
         configurable_account::{ConfigurableAccountSigner, simulation_spec},
@@ -635,7 +635,8 @@ where
     if tx.nonce().is_none() {
         tx.set_nonce(provider.get_transaction_count(prepared.account()).await?);
     }
-    fill_transaction_gas_fees(provider, tx, chain.is_legacy(), false, eip1559_fee_estimate).await?;
+    fill_transaction_gas_fees(provider, tx, chain.is_legacy(), false, eip1559_fee_estimate, false)
+        .await?;
     if tx.gas_limit().is_none() {
         tx.set_gas_limit(provider.estimate_gas(tx.clone()).await?);
     }

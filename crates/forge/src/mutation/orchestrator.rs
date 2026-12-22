@@ -19,7 +19,7 @@ use std::{
 use alloy_primitives::keccak256;
 use eyre::{Result, WrapErr};
 use foundry_cli::utils::FoundryPathExt;
-use foundry_common::{compile::ProjectCompiler, sh_println};
+use foundry_common::sh_println;
 use foundry_compilers::{
     Language, ProjectCompileOutput,
     compilers::multi::{MultiCompiler, MultiCompilerLanguage},
@@ -36,7 +36,7 @@ use crate::{
     mutation::{
         MutationHandler, MutationProgress, MutationReporter, MutationsSummary,
         mutant::{Mutant, MutationResult, MutationType},
-        runner::{MutationEvmConfig, run_mutations_parallel_with_progress},
+        runner::{MutationEvmConfig, MutationInputs, run_mutations_parallel_with_progress},
         type_analysis::{collect_mutation_exclusions, normalize_path},
     },
 };
@@ -89,9 +89,7 @@ pub struct MutationRunConfig {
     /// applied identically to baseline and every mutant run so they exercise
     /// the same test set.
     pub filter_args: FilterArgs,
-    /// Exact contract/test pairs selected by `--rerun`, if present. These are
-    /// not representable by `FilterArgs` alone because rerun stores precise
-    /// suite identifiers in addition to a test-name regex.
+    /// Resolved suite IDs and signatures for reruns and contract-filtered scripts.
     pub rerun_failures: Option<Vec<RerunFailure>>,
     /// Project-relative source files selected for the baseline compile.
     /// Re-rooted into each per-mutant workspace so compilation and execution
@@ -159,25 +157,36 @@ pub async fn run_mutation_testing<FEN: FoundryEvmNetwork>(
             .collect::<BTreeSet<_>>();
         Some((source, links))
     });
-    let selected_sources_relative = mutation_compile_sources(
+    let files = mutation_compile_sources(
         mutation_config.selected_sources_relative.iter().cloned(),
         artifact_link_references,
     );
+    // Keep flexible importers in their baseline jobs so suite suffixes remain distinct.
+    let graph = output.graph();
+    let versions = graph
+        .source_files()
+        .filter_map(|id| {
+            let (version, _) = graph.input_job(id)?;
+            Some((project_relative_path(&config.root, graph.node_path(id))?, version.clone()))
+        })
+        .collect();
+    // A cached baseline can skip the source-order retry needed in a fresh worker.
+    let fallback =
+        if mutation_config.filter_args.is_empty() && mutation_config.rerun_failures.is_none() {
+            Arc::default()
+        } else {
+            [&config.src, &config.test]
+                .into_iter()
+                .flat_map(|dir| source_files_iter(dir, MultiCompilerLanguage::FILE_EXTENSIONS))
+                .filter_map(|path| project_relative_path(&config.root, &path))
+                .collect()
+        };
+    let inputs = MutationInputs { files: Arc::new(files), versions, fallback };
 
     // Determine which paths to mutate
     let mutate_paths = resolve_mutate_paths(&config, output, &mutation_config)?;
-    let execution_cache_output = ProjectCompiler::new()
-        .allow_linked_libraries(config.allow_linked_libraries)
-        .dynamic_test_linking(config.dynamic_test_linking)
-        .quiet(json_output)
-        .files(
-            selected_sources_relative
-                .iter()
-                .map(|path| config.root.join(path))
-                .filter(|path| path.exists())
-                .collect::<Vec<_>>(),
-        )
-        .compile(&config.project()?)?;
+    let execution_cache_output =
+        inputs.compiler(&config).quiet(json_output).compile(&config.project()?)?;
     let execution_cache_key = mutation_execution_cache_key(
         &config,
         &execution_cache_output,
@@ -323,7 +332,7 @@ pub async fn run_mutation_testing<FEN: FoundryEvmNetwork>(
             json_output,
             mutation_config.filter_args.clone(),
             mutation_config.rerun_failures.clone(),
-            Arc::new(selected_sources_relative.clone()),
+            inputs.clone(),
             mutation_config.isolate,
             Arc::clone(&cancellation_requested),
         )?;
@@ -470,7 +479,7 @@ fn mutation_execution_cache_key_from_parts_with_rerun_failures(
 ) -> Result<String> {
     artifacts.sort();
     let fingerprint = ExecutionCacheFingerprint {
-        schema: "mutation-results-v2",
+        schema: "mutation-results-v3",
         config,
         evm_opts,
         resolved_fork,

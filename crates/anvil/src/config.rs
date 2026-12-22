@@ -236,6 +236,8 @@ pub struct NodeConfig {
     pub chain_id: Option<u64>,
     /// Default gas limit for all txs
     pub gas_limit: Option<u64>,
+    /// Reject transactions from senders with deployed code under EIP-3607.
+    pub enable_eip3607: bool,
     /// If set to `true`, disables the block gas limit
     pub disable_block_gas_limit: bool,
     /// If set to `true`, enables the tx gas limit as imposed by Osaka (EIP-7825). From Amsterdam,
@@ -672,6 +674,7 @@ impl Default for NodeConfig {
         Self {
             chain_id: None,
             gas_limit: None,
+            enable_eip3607: false,
             disable_block_gas_limit: false,
             enable_tx_gas_limit: false,
             gas_price: None,
@@ -995,6 +998,13 @@ impl NodeConfig {
     #[must_use]
     pub const fn with_gas_limit(mut self, gas_limit: Option<u64>) -> Self {
         self.gas_limit = gas_limit;
+        self
+    }
+
+    /// Enables EIP-3607 sender validation. Explicit impersonation disables it node-wide.
+    #[must_use]
+    pub const fn with_eip3607(mut self, enabled: bool) -> Self {
+        self.enable_eip3607 = enabled;
         self
     }
 
@@ -1643,7 +1653,7 @@ impl NodeConfig {
         // EIP-3607 rejects transactions from senders with deployed code.
         // If EIP-3607 is enabled it can cause issues during fuzz/invariant tests if the
         // caller is a contract. So we disable the check by default.
-        cfg.disable_eip3607 = true;
+        cfg.disable_eip3607 = !self.enable_eip3607;
         cfg.disable_block_gas_limit = self.disable_block_gas_limit;
 
         if let Some(value) = self.memory_limit {
@@ -2118,15 +2128,21 @@ impl NodeConfig {
                     None,
                 )
             };
-            let block = provider
-                .get_block(BlockId::number(block_number))
-                .await
-                .wrap_err("failed to get fork block")?;
-            let gas_price = if let Some(gas_price) = fork_overrides.gas_price {
-                gas_price
-            } else {
-                provider.get_gas_price().await.unwrap_or(INITIAL_GAS_PRICE)
-            };
+            // The gas price falls back to a default, so only a block error stops the pair early.
+            let (block, gas_price) = tokio::try_join!(
+                async {
+                    provider
+                        .get_block(BlockId::number(block_number))
+                        .await
+                        .wrap_err("failed to get fork block")
+                },
+                async {
+                    Ok(match fork_overrides.gas_price {
+                        Some(gas_price) => gas_price,
+                        None => provider.get_gas_price().await.unwrap_or(INITIAL_GAS_PRICE),
+                    })
+                },
+            )?;
             let tempo_epoch_length = self.fork_tempo_epoch_length(provider, before).await?;
             let after =
                 self.resolved_fork_endpoint_identity(provider, &mut node_info_probe).await?;
@@ -2951,20 +2967,26 @@ impl AccountGenerator {
 
 impl AccountGenerator {
     pub fn generate(&self) -> eyre::Result<Vec<PrivateKeySigner>> {
-        let builder = MnemonicBuilder::<English>::default().phrase(self.phrase.as_str());
+        let path = foundry_common::wallet::derive_key_path_checked(self.get_derivation_path(), 0)
+            .map_err(|e| eyre::eyre!(e))?;
+        if self.amount == 0 {
+            return Ok(Vec::new());
+        }
 
-        // use the derivation path
-        let derivation_path = self.get_derivation_path();
-        foundry_common::wallet::validate_bip32_path(derivation_path).map_err(|e| eyre::eyre!(e))?;
+        // Alloy drops the final index to derive the shared parent.
+        let parent = MnemonicBuilder::<English>::default()
+            .phrase(self.phrase.as_str())
+            .derivation_path(path)?
+            .build_parent_key()?;
 
+        let limit = foundry_common::wallet::BIP32_HARDEN;
+        eyre::ensure!(
+            self.amount <= limit as usize,
+            "BIP32 index {limit} already sets harden bit (must be < {limit})"
+        );
         let mut wallets = Vec::with_capacity(self.amount);
-        for idx in 0..self.amount {
-            let idx = u32::try_from(idx).map_err(|_| eyre::eyre!("account index overflows u32"))?;
-            let full_path = foundry_common::wallet::derive_key_path_checked(derivation_path, idx)
-                .map_err(|e| eyre::eyre!(e))?;
-            let builder = builder.clone().derivation_path(full_path)?;
-            let wallet = builder.build()?.with_chain_id(Some(self.chain_id));
-            wallets.push(wallet)
+        for wallet in parent.into_iter().take(self.amount) {
+            wallets.push(wallet?.with_chain_id(Some(self.chain_id)));
         }
         Ok(wallets)
     }
@@ -3346,6 +3368,28 @@ mod tests {
             config.get_hardfork(),
             FoundryHardfork::Monad(foundry_evm_hardforks::MonadHardfork::MonadEight)
         );
+    }
+
+    #[test]
+    fn account_generator_matches_individual_derivations() {
+        let path = "m/44'/60'/1'/1";
+        let generator =
+            AccountGenerator::new(2).phrase(DEFAULT_MNEMONIC).derivation_path(path).chain_id(1u64);
+        let expected = [0, 1].map(|idx| {
+            MnemonicBuilder::<English>::default()
+                .phrase(DEFAULT_MNEMONIC)
+                .derivation_path(format!("{path}/{idx}"))
+                .unwrap()
+                .build()
+                .unwrap()
+                .with_chain_id(Some(1))
+        });
+        assert_eq!(generator.generate().unwrap(), expected);
+    }
+
+    #[test]
+    fn account_generator_skips_mnemonic_for_zero_accounts() {
+        assert!(AccountGenerator::new(0).phrase("invalid").generate().unwrap().is_empty());
     }
 
     #[test]

@@ -50,6 +50,18 @@ struct SmtCseVisit {
     collected: bool,
 }
 
+impl SmtCseVisit {
+    /// Records a visit in the counting or binding pass and returns whether it is the first one.
+    const fn first(&mut self, bind: bool) -> bool {
+        if bind {
+            !std::mem::replace(&mut self.collected, true)
+        } else {
+            self.count += 1;
+            self.count == 1
+        }
+    }
+}
+
 struct SmtCsePlan {
     expr_visits: HashMap<SymExpr, SmtCseVisit>,
     bool_visits: HashMap<SymBoolExpr, SmtCseVisit>,
@@ -65,19 +77,18 @@ impl SmtCsePlan {
             bindings: Vec::new(),
             narrow_divisions,
         };
-        for constraint in constraints {
-            plan.count_bool(constraint);
-        }
-        for constraint in constraints {
-            plan.collect_bool_binding(constraint);
+        for bind in [false, true] {
+            for constraint in constraints {
+                plan.walk_bool(constraint, bind);
+            }
         }
         plan
     }
 
-    fn count_expr(&mut self, expr: &SymExpr) {
-        let visit = self.expr_visits.entry(expr.clone()).or_default();
-        visit.count += 1;
-        if visit.count != 1 {
+    /// Walks `expr` once per pass: the counting pass counts its occurrences, and the binding pass
+    /// binds each repeated one after its operands, so definitions precede their uses.
+    fn walk_expr(&mut self, expr: &SymExpr, bind: bool) {
+        if !self.expr_visits.entry(expr.clone()).or_default().first(bind) {
             return;
         }
         match expr.kind() {
@@ -86,136 +97,61 @@ impl SmtCsePlan {
             | SymExprKind::GasLeft(_)
             | SymExprKind::Keccak { .. }
             | SymExprKind::Hash { .. } => {}
-            SymExprKind::Not(value) => self.count_expr(value),
+            SymExprKind::Not(value) => self.walk_expr(value, bind),
             SymExprKind::BinOp(op, left, right) => {
-                self.count_expr(left);
-                self.count_expr(right);
+                self.walk_expr(left, bind);
+                self.walk_expr(right, bind);
                 // Narrow unsigned division emits the divisor again for its zero case.
                 if *op == SymBinOp::UDiv && self.narrow_divisions.contains_key(expr) {
-                    self.count_expr(right);
+                    self.walk_expr(right, bind);
                 }
             }
             SymExprKind::TernOp(_, left, right, modulus) => {
-                self.count_expr(modulus);
-                self.count_expr(left);
-                self.count_expr(right);
-                self.count_expr(modulus);
+                self.walk_expr(modulus, bind);
+                self.walk_expr(left, bind);
+                self.walk_expr(right, bind);
+                self.walk_expr(modulus, bind);
             }
             SymExprKind::Ite(cond, left, right) => {
-                self.count_bool(cond);
-                self.count_expr(left);
-                self.count_expr(right);
+                self.walk_bool(cond, bind);
+                self.walk_expr(left, bind);
+                self.walk_expr(right, bind);
             }
+        }
+        if bind
+            && Self::expr_can_bind(expr)
+            && let Some(visit) = self.expr_visits.get_mut(expr)
+            && visit.count > 1
+        {
+            visit.binding = Some(self.bindings.len());
+            self.bindings.push(SmtBinding::Expr(expr.clone()));
         }
     }
 
-    fn count_bool(&mut self, expr: &SymBoolExpr) {
-        let visit = self.bool_visits.entry(expr.clone()).or_default();
-        visit.count += 1;
-        if visit.count != 1 {
+    fn walk_bool(&mut self, expr: &SymBoolExpr, bind: bool) {
+        if !self.bool_visits.entry(expr.clone()).or_default().first(bind) {
             return;
         }
         match expr.kind() {
-            SymBoolExprKind::Const(_) => {}
-            SymBoolExprKind::Not(value) => self.count_bool(value),
+            SymBoolExprKind::Const(_) => return,
+            SymBoolExprKind::Not(value) => self.walk_bool(value, bind),
             SymBoolExprKind::And(values) => {
                 for value in values.iter() {
-                    self.count_bool(value);
+                    self.walk_bool(value, bind);
                 }
             }
             SymBoolExprKind::Cmp(_, left, right) => {
-                self.count_expr(left);
-                self.count_expr(right);
+                self.walk_expr(left, bind);
+                self.walk_expr(right, bind);
             }
         }
-    }
-
-    fn collect_expr_binding(&mut self, expr: &SymExpr) {
+        if bind
+            && let Some(visit) = self.bool_visits.get_mut(expr)
+            && visit.count > 1
         {
-            let Some(visit) = self.expr_visits.get_mut(expr) else {
-                return;
-            };
-            if visit.collected {
-                return;
-            }
-            visit.collected = true;
+            visit.binding = Some(self.bindings.len());
+            self.bindings.push(SmtBinding::Bool(expr.clone()));
         }
-        match expr.kind() {
-            SymExprKind::Const(_)
-            | SymExprKind::Var(_)
-            | SymExprKind::GasLeft(_)
-            | SymExprKind::Keccak { .. }
-            | SymExprKind::Hash { .. } => {}
-            SymExprKind::Not(value) => self.collect_expr_binding(value),
-            SymExprKind::BinOp(_, left, right) => {
-                self.collect_expr_binding(left);
-                self.collect_expr_binding(right);
-            }
-            SymExprKind::TernOp(_, left, right, modulus) => {
-                self.collect_expr_binding(modulus);
-                self.collect_expr_binding(left);
-                self.collect_expr_binding(right);
-            }
-            SymExprKind::Ite(cond, left, right) => {
-                self.collect_bool_binding(cond);
-                self.collect_expr_binding(left);
-                self.collect_expr_binding(right);
-            }
-        }
-        self.bind_expr(expr);
-    }
-
-    fn collect_bool_binding(&mut self, expr: &SymBoolExpr) {
-        {
-            let Some(visit) = self.bool_visits.get_mut(expr) else {
-                return;
-            };
-            if visit.collected {
-                return;
-            }
-            visit.collected = true;
-        }
-        match expr.kind() {
-            SymBoolExprKind::Const(_) => {}
-            SymBoolExprKind::Not(value) => self.collect_bool_binding(value),
-            SymBoolExprKind::And(values) => {
-                for value in values.iter() {
-                    self.collect_bool_binding(value);
-                }
-            }
-            SymBoolExprKind::Cmp(_, left, right) => {
-                self.collect_expr_binding(left);
-                self.collect_expr_binding(right);
-            }
-        }
-        self.bind_bool(expr);
-    }
-
-    fn bind_expr(&mut self, expr: &SymExpr) {
-        let Some(visit) = self.expr_visits.get_mut(expr) else {
-            return;
-        };
-        if visit.count <= 1 || visit.binding.is_some() || !Self::expr_can_bind(expr) {
-            return;
-        }
-        let idx = self.bindings.len();
-        visit.binding = Some(idx);
-        self.bindings.push(SmtBinding::Expr(expr.clone()));
-    }
-
-    fn bind_bool(&mut self, expr: &SymBoolExpr) {
-        let Some(visit) = self.bool_visits.get_mut(expr) else {
-            return;
-        };
-        if visit.count <= 1
-            || visit.binding.is_some()
-            || matches!(expr.kind(), SymBoolExprKind::Const(_))
-        {
-            return;
-        }
-        let idx = self.bindings.len();
-        visit.binding = Some(idx);
-        self.bindings.push(SmtBinding::Bool(expr.clone()));
     }
 
     fn expr_can_bind(expr: &SymExpr) -> bool {
@@ -237,16 +173,10 @@ enum SmtBinding {
 
 impl SmtBinding {
     fn write_definition_header(&self, out: &mut String, idx: usize) {
-        match self {
-            Self::Expr(_) => {
-                let _ = write!(out, "__sym_expr_{idx}");
-                out.push_str(" () (_ BitVec 256) ");
-            }
-            Self::Bool(_) => {
-                let _ = write!(out, "__sym_bool_{idx}");
-                out.push_str(" () Bool ");
-            }
-        }
+        let _ = match self {
+            Self::Expr(_) => write!(out, "__sym_expr_{idx} () (_ BitVec 256) "),
+            Self::Bool(_) => write!(out, "__sym_bool_{idx} () Bool "),
+        };
     }
 }
 
@@ -364,11 +294,10 @@ impl SmtCseWriter<'_> {
         //   low_256((zext(left) op zext(right)) reduce zext(modulus))
         out.push_str("(ite (= ");
         self.write_expr(out, modulus, None, None);
-        out.push_str(" (_ bv0 256)) (_ bv0 256) ((_ extract 255 0) (");
-        out.push_str(reduce);
-        out.push_str(" (");
-        out.push_str(op);
-        out.push_str(" ((_ zero_extend 256) ");
+        let _ = write!(
+            out,
+            " (_ bv0 256)) (_ bv0 256) ((_ extract 255 0) ({reduce} ({op} ((_ zero_extend 256) "
+        );
         self.write_expr(out, left, None, None);
         out.push_str(") ((_ zero_extend 256) ");
         self.write_expr(out, right, None, None);

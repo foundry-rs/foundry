@@ -4715,7 +4715,7 @@ fn restricted_files_resolve_with_their_compiler() {
         resolve(&tmp),
         [
             "Lib 0.7.6+svm",
-            "Lib 0.8.30+commit.3a70399.solar.0.2.0",
+            "Lib 0.8.18+commit.3a70399.solar.0.2.0",
             "Old 0.7.6+svm",
             "Range 0.8.18+commit.3a70399.solar.0.2.0",
         ]
@@ -5968,133 +5968,83 @@ contract NotERC20 is INotERC20 {
 
     assert!(compiled.find_first("INotERC20").is_some());
     let contract = compiled.remove_first("INotERC20").unwrap();
-    assert_eq!(
-        contract.userdoc,
-        Some(UserDoc {
-            version: Some(1),
-            kind: Some("user".to_string()),
-            notice: Some("Do not use this.".to_string()),
-            methods: BTreeMap::from([(
-                "transfer(address,uint256)".to_string(),
-                UserDocNotice::Notice { notice: "Transfer tokens.".to_string() }
-            ),]),
-            events: BTreeMap::from([(
-                "Transfer(address,address,uint256)".to_string(),
-                UserDocNotice::Notice { notice: "Transfer some tokens.".to_string() }
-            ),]),
-            errors: BTreeMap::from([(
-                "InsufficientBalance(uint256,uint256)".to_string(),
-                vec![UserDocNotice::Notice {
-                    notice: "Insufficient balance for transfer.".to_string()
-                }]
-            ),]),
-        })
-    );
-    assert_eq!(
-        contract.devdoc,
-        Some(DevDoc {
-            version: Some(1),
-            kind: Some("dev".to_string()),
-            author: Some("Notadev".to_string()),
-            details: Some("This is not an ERC20 implementation.".to_string()),
-            custom_experimental: Some("This is an experimental contract.".to_string()),
-            methods: BTreeMap::from([(
-                "transfer(address,uint256)".to_string(),
-                MethodDoc {
-                    details: Some("Transfer `amount` tokens to account `to`.".to_string()),
-                    params: BTreeMap::from([
-                        ("to".to_string(), "Target account.".to_string()),
-                        ("amount".to_string(), "Transfer amount.".to_string())
-                    ]),
-                    returns: BTreeMap::from([(
-                        "_0".to_string(),
-                        "A boolean value indicating whether the operation succeeded.".to_string()
-                    ),])
-                }
-            ),]),
-            events: BTreeMap::from([(
-                "Transfer(address,address,uint256)".to_string(),
-                EventDoc {
-                    details: Some("Emitted when transfer.".to_string()),
-                    params: BTreeMap::from([
-                        ("from".to_string(), "Source account.".to_string()),
-                        ("to".to_string(), "Target account.".to_string()),
-                        ("value".to_string(), "Transfer amount.".to_string()),
-                    ]),
-                }
-            ),]),
-            errors: BTreeMap::from([(
-                "InsufficientBalance(uint256,uint256)".to_string(),
-                vec![ErrorDoc {
-                    details: Some("Needed `required` but only `available` available.".to_string()),
-                    params: BTreeMap::from([
-                        ("available".to_string(), "Balance available.".to_string()),
-                        ("required".to_string(), "Requested amount to transfer.".to_string())
-                    ]),
-                }]
-            ),]),
-            title: Some("Not an ERC20.".to_string())
-        })
-    );
+    let userdoc = UserDoc {
+        version: Some(1),
+        kind: Some("user".to_string()),
+        notice: Some("Do not use this.".to_string()),
+        methods: BTreeMap::from([(
+            "transfer(address,uint256)".to_string(),
+            UserDocNotice::Notice { notice: "Transfer tokens.".to_string() },
+        )]),
+        events: BTreeMap::from([(
+            "Transfer(address,address,uint256)".to_string(),
+            UserDocNotice::Notice { notice: "Transfer some tokens.".to_string() },
+        )]),
+        errors: BTreeMap::from([(
+            "InsufficientBalance(uint256,uint256)".to_string(),
+            vec![UserDocNotice::Notice {
+                notice: "Insufficient balance for transfer.".to_string(),
+            }],
+        )]),
+    };
+    let devdoc = DevDoc {
+        version: Some(1),
+        kind: Some("dev".to_string()),
+        author: Some("Notadev".to_string()),
+        details: Some("This is not an ERC20 implementation.".to_string()),
+        custom_experimental: Some("This is an experimental contract.".to_string()),
+        methods: BTreeMap::from([(
+            "transfer(address,uint256)".to_string(),
+            MethodDoc {
+                details: Some("Transfer `amount` tokens to account `to`.".to_string()),
+                params: BTreeMap::from([
+                    ("to".to_string(), "Target account.".to_string()),
+                    ("amount".to_string(), "Transfer amount.".to_string()),
+                ]),
+                returns: BTreeMap::from([(
+                    "_0".to_string(),
+                    "A boolean value indicating whether the operation succeeded.".to_string(),
+                )]),
+            },
+        )]),
+        events: BTreeMap::from([(
+            "Transfer(address,address,uint256)".to_string(),
+            EventDoc {
+                details: Some("Emitted when transfer.".to_string()),
+                params: BTreeMap::from([
+                    ("from".to_string(), "Source account.".to_string()),
+                    ("to".to_string(), "Target account.".to_string()),
+                    ("value".to_string(), "Transfer amount.".to_string()),
+                ]),
+            },
+        )]),
+        errors: BTreeMap::from([(
+            "InsufficientBalance(uint256,uint256)".to_string(),
+            vec![ErrorDoc {
+                details: Some("Needed `required` but only `available` available.".to_string()),
+                params: BTreeMap::from([
+                    ("available".to_string(), "Balance available.".to_string()),
+                    ("required".to_string(), "Requested amount to transfer.".to_string()),
+                ]),
+            }],
+        )]),
+        title: Some("Not an ERC20.".to_string()),
+    };
+    assert_eq!(contract.userdoc.as_ref(), Some(&userdoc));
+    assert_eq!(contract.devdoc.as_ref(), Some(&devdoc));
 
     assert!(compiled.find_first("NotERC20").is_some());
     let contract = compiled.remove_first("NotERC20").unwrap();
-    assert_eq!(
-        contract.userdoc,
-        Some(UserDoc {
-            version: Some(1),
-            kind: Some("user".to_string()),
-            notice: None,
-            methods: BTreeMap::from([(
-                "transfer(address,uint256)".to_string(),
-                UserDocNotice::Notice { notice: "Transfer tokens.".to_string() }
-            ),]),
-            events: BTreeMap::from([(
-                "Transfer(address,address,uint256)".to_string(),
-                UserDocNotice::Notice { notice: "Transfer some tokens.".to_string() }
-            ),]),
-            errors: BTreeMap::from([(
-                "InsufficientBalance(uint256,uint256)".to_string(),
-                vec![UserDocNotice::Notice {
-                    notice: "Insufficient balance for transfer.".to_string()
-                }]
-            ),]),
-        })
-    );
+    assert_eq!(contract.userdoc, Some(UserDoc { notice: None, ..userdoc }));
     assert_eq!(
         contract.devdoc,
         Some(DevDoc {
-            version: Some(1),
-            kind: Some("dev".to_string()),
             author: None,
             details: None,
             custom_experimental: None,
-            methods: BTreeMap::from([(
-                "transfer(address,uint256)".to_string(),
-                MethodDoc {
-                    details: Some("Transfer `amount` tokens to account `to`.".to_string()),
-                    params: BTreeMap::from([
-                        ("to".to_string(), "Target account.".to_string()),
-                        ("amount".to_string(), "Transfer amount.".to_string())
-                    ]),
-                    returns: BTreeMap::from([(
-                        "_0".to_string(),
-                        "A boolean value indicating whether the operation succeeded.".to_string()
-                    ),])
-                }
-            ),]),
             events: BTreeMap::new(),
-            errors: BTreeMap::from([(
-                "InsufficientBalance(uint256,uint256)".to_string(),
-                vec![ErrorDoc {
-                    details: Some("Needed `required` but only `available` available.".to_string()),
-                    params: BTreeMap::from([
-                        ("available".to_string(), "Balance available.".to_string()),
-                        ("required".to_string(), "Requested amount to transfer.".to_string())
-                    ]),
-                }]
-            ),]),
-            title: None
+            title: None,
+            ..devdoc
         })
     );
 }
@@ -6270,108 +6220,20 @@ fn can_handle_conflicting_files() {
 // <https://github.com/foundry-rs/foundry/issues/2843>
 #[test]
 fn can_handle_conflicting_files_recompile() {
-    let project = TempProject::<MultiCompiler>::dapptools().unwrap();
-
-    project
-        .add_source(
-            "A",
-            r"
-    pragma solidity ^0.8.10;
-
-    contract A {
-            function foo() public{}
-    }
-   ",
-        )
-        .unwrap();
-
-    project
-        .add_source(
-            "inner/A",
-            r"
-    pragma solidity ^0.8.10;
-
-    contract A {
-            function bar() public{}
-    }
-   ",
-        )
-        .unwrap();
-
-    let compiled = project.compile().unwrap();
-    compiled.assert_success();
-
-    let artifacts = compiled.artifacts().count();
-    assert_eq!(artifacts, 2);
-
-    // nothing to compile
-    let compiled = project.compile().unwrap();
-    assert!(compiled.is_unchanged());
-    let artifacts = compiled.artifacts().count();
-    assert_eq!(artifacts, 2);
-
-    let cache = CompilerCache::<SolcSettings>::read(project.cache_path()).unwrap();
-
-    let mut source_files = cache.files.keys().cloned().collect::<Vec<_>>();
-    source_files.sort_unstable();
-
-    assert_eq!(source_files, vec![PathBuf::from("src/A.sol"), PathBuf::from("src/inner/A.sol"),]);
-
-    let mut artifacts =
-        project.artifacts_snapshot().unwrap().artifacts.into_stripped_file_prefixes(project.root());
-    artifacts.strip_prefix_all(&project.paths().artifacts);
-
-    assert_eq!(artifacts.len(), 2);
-    let mut artifact_files = artifacts.artifact_files().map(|f| f.file.clone()).collect::<Vec<_>>();
-    artifact_files.sort_unstable();
-
-    let expected_files = vec![PathBuf::from("A.sol/A.json"), PathBuf::from("inner/A.sol/A.json")];
-    assert_eq!(artifact_files, expected_files);
-
-    // overwrite conflicting nested file, effectively changing it
-    project
-        .add_source(
-            "inner/A",
-            r"
-    pragma solidity ^0.8.10;
-    contract A {
-    function bar() public{}
-    function baz() public{}
-    }
-   ",
-        )
-        .unwrap();
-
-    let compiled = project.compile().unwrap();
-    compiled.assert_success();
-
-    let mut recompiled_artifacts =
-        project.artifacts_snapshot().unwrap().artifacts.into_stripped_file_prefixes(project.root());
-    recompiled_artifacts.strip_prefix_all(&project.paths().artifacts);
-
-    assert_eq!(recompiled_artifacts.len(), 2);
-    let mut artifact_files =
-        recompiled_artifacts.artifact_files().map(|f| f.file.clone()).collect::<Vec<_>>();
-    artifact_files.sort_unstable();
-    assert_eq!(artifact_files, expected_files);
-
-    // ensure that `a.sol/A.json` is unchanged
-    let outer = artifacts.find("src/A.sol".as_ref(), "A").unwrap();
-    let outer_recompiled = recompiled_artifacts.find("src/A.sol".as_ref(), "A").unwrap();
-    assert_eq!(outer, outer_recompiled);
-
-    let inner_recompiled = recompiled_artifacts.find("src/inner/A.sol".as_ref(), "A").unwrap();
-    assert!(inner_recompiled.get_abi().unwrap().functions.contains_key("baz"));
+    check_conflicting_files_recompile("A");
 }
 
-// <https://github.com/foundry-rs/foundry/issues/2843>
 #[test]
 fn can_handle_conflicting_files_case_sensitive_recompile() {
+    check_conflicting_files_recompile("a");
+}
+
+fn check_conflicting_files_recompile(name: &str) {
     let project = TempProject::<MultiCompiler>::dapptools().unwrap();
 
     project
         .add_source(
-            "a",
+            name,
             r"
     pragma solidity ^0.8.10;
 
@@ -6412,7 +6274,8 @@ fn can_handle_conflicting_files_case_sensitive_recompile() {
     let mut source_files = cache.files.keys().cloned().collect::<Vec<_>>();
     source_files.sort_unstable();
 
-    assert_eq!(source_files, vec![PathBuf::from("src/a.sol"), PathBuf::from("src/inner/A.sol"),]);
+    let outer_path = PathBuf::from(format!("src/{name}.sol"));
+    assert_eq!(source_files, vec![outer_path.clone(), PathBuf::from("src/inner/A.sol")]);
 
     let mut artifacts =
         project.artifacts_snapshot().unwrap().artifacts.into_stripped_file_prefixes(project.root());
@@ -6422,7 +6285,8 @@ fn can_handle_conflicting_files_case_sensitive_recompile() {
     let mut artifact_files = artifacts.artifact_files().map(|f| f.file.clone()).collect::<Vec<_>>();
     artifact_files.sort_unstable();
 
-    let expected_files = vec![PathBuf::from("a.sol/A.json"), PathBuf::from("inner/A.sol/A.json")];
+    let expected_files =
+        vec![PathBuf::from(format!("{name}.sol/A.json")), PathBuf::from("inner/A.sol/A.json")];
     assert_eq!(artifact_files, expected_files);
 
     // overwrite conflicting nested file, effectively changing it
@@ -6452,9 +6316,9 @@ fn can_handle_conflicting_files_case_sensitive_recompile() {
     artifact_files.sort_unstable();
     assert_eq!(artifact_files, expected_files);
 
-    // ensure that `a.sol/A.json` is unchanged
-    let outer = artifacts.find("src/a.sol".as_ref(), "A").unwrap();
-    let outer_recompiled = recompiled_artifacts.find("src/a.sol".as_ref(), "A").unwrap();
+    // Only the nested contract changed.
+    let outer = artifacts.find(&outer_path, "A").unwrap();
+    let outer_recompiled = recompiled_artifacts.find(&outer_path, "A").unwrap();
     assert_eq!(outer, outer_recompiled);
 
     let inner_recompiled = recompiled_artifacts.find("src/inner/A.sol".as_ref(), "A").unwrap();
@@ -7834,6 +7698,39 @@ contract Test is PBTSimple {
     }
 }
 
+#[track_caller]
+fn compile_before_and_after_flattening(
+    project: &TempProject,
+    target: &Path,
+) -> (ProjectCompileOutput, ProjectCompileOutput) {
+    let original = project.project().compile_file(target).unwrap();
+    original.assert_success();
+    let flattened = Flattener::new(project.project().clone(), target).unwrap().flatten();
+    let path = project.add_source("Flattened", flattened).unwrap();
+    let compiled = project.project().compile_file(path).unwrap();
+    compiled.assert_success();
+    (original, compiled)
+}
+
+#[track_caller]
+fn assert_flattened_abi(project: &TempProject, target: &Path) {
+    let (original, compiled) = compile_before_and_after_flattening(project, target);
+    assert_eq!(
+        original.find_first("Target").unwrap().abi,
+        compiled.find_first("Target").unwrap().abi
+    );
+}
+
+#[track_caller]
+fn assert_flattened_bytecode(project: &TempProject, target: &Path, case: &str) {
+    let (original, compiled) = compile_before_and_after_flattening(project, target);
+    assert_eq!(
+        original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap(),
+        compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap(),
+        "{case}"
+    );
+}
+
 #[test]
 fn can_flatten_aliased_errors_and_events() {
     let project = TempProject::<MultiCompiler>::dapptools().unwrap();
@@ -7861,14 +7758,7 @@ contract Target {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
-    let original_abi = original.find_first("Target").unwrap().abi.clone();
-    let result = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let flattened = project.add_source("Flattened", result).unwrap();
-    let compiled = project.project().compile_file(flattened).unwrap();
-    compiled.assert_success();
-    assert_eq!(original_abi, compiled.find_first("Target").unwrap().abi);
+    assert_flattened_abi(&project, &target);
 }
 
 #[test]
@@ -8062,14 +7952,7 @@ contract Target {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
-    let original_abi = original.find_first("Target").unwrap().abi.clone();
-    let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let path = project.add_source("Flattened", flattened).unwrap();
-    let compiled = project.project().compile_file(path).unwrap();
-    compiled.assert_success();
-    assert_eq!(original_abi, compiled.find_first("Target").unwrap().abi);
+    assert_flattened_abi(&project, &target);
 }
 
 #[test]
@@ -8102,13 +7985,8 @@ contract Target {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
+    let (original, compiled) = compile_before_and_after_flattening(&project, &target);
     let original_abi = original.find_first("Target").unwrap().abi.clone();
-    let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let path = project.add_source("Flattened", flattened).unwrap();
-    let compiled = project.project().compile_file(path).unwrap();
-    compiled.assert_success();
     let abi = compiled.find_first("Target").unwrap().abi.as_ref().unwrap();
     assert_eq!(
         original_abi
@@ -8149,14 +8027,7 @@ contract Target is Base {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
-    let original_abi = original.find_first("Target").unwrap().abi.clone();
-    let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let path = project.add_source("Flattened", flattened).unwrap();
-    let compiled = project.project().compile_file(path).unwrap();
-    compiled.assert_success();
-    assert_eq!(original_abi, compiled.find_first("Target").unwrap().abi);
+    assert_flattened_abi(&project, &target);
 }
 
 #[test]
@@ -8192,14 +8063,7 @@ contract Target is Base {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
-    let original_abi = original.find_first("Target").unwrap().abi.clone();
-    let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let path = project.add_source("Flattened", flattened).unwrap();
-    let compiled = project.project().compile_file(path).unwrap();
-    compiled.assert_success();
-    assert_eq!(original_abi, compiled.find_first("Target").unwrap().abi);
+    assert_flattened_abi(&project, &target);
 }
 
 #[test]
@@ -8236,19 +8100,7 @@ contract Target {{
                 ),
             )
             .unwrap();
-        let original = project.project().compile_file(&target).unwrap();
-        original.assert_success();
-        let original_code =
-            original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap();
-        let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-        let path = project.add_source("Flattened", flattened).unwrap();
-        let compiled = project.project().compile_file(path).unwrap();
-        compiled.assert_success();
-        assert_eq!(
-            original_code,
-            compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap(),
-            "{declaration}"
-        );
+        assert_flattened_bytecode(&project, &target, declaration);
     }
 }
 
@@ -8339,18 +8191,7 @@ contract Target {{
                 ),
             )
             .unwrap();
-        let original = project.project().compile_file(&target).unwrap();
-        original.assert_success();
-        let original_code =
-            original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap();
-        let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-        let path = project.add_source("Flattened", flattened).unwrap();
-        let compiled = project.project().compile_file(path).unwrap();
-        compiled.assert_success();
-        assert_eq!(
-            original_code,
-            compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap()
-        );
+        assert_flattened_bytecode(&project, &target, parameters);
     }
 }
 
@@ -8377,18 +8218,7 @@ contract Target {
 "#,
         )
         .unwrap();
-    let original = project.project().compile_file(&target).unwrap();
-    original.assert_success();
-    let original_code =
-        original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap();
-    let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-    let path = project.add_source("Flattened", flattened).unwrap();
-    let compiled = project.project().compile_file(path).unwrap();
-    compiled.assert_success();
-    assert_eq!(
-        original_code,
-        compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap()
-    );
+    assert_flattened_bytecode(&project, &target, "contract type name");
 }
 
 #[test]
@@ -8434,18 +8264,7 @@ contract Target {{
                 ),
             )
             .unwrap();
-        let original = project.project().compile_file(&target).unwrap();
-        original.assert_success();
-        let original_code =
-            original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap();
-        let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-        let path = project.add_source("Flattened", flattened).unwrap();
-        let compiled = project.project().compile_file(path).unwrap();
-        compiled.assert_success();
-        assert_eq!(
-            original_code,
-            compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap()
-        );
+        assert_flattened_bytecode(&project, &target, assembly);
     }
 }
 
@@ -8481,19 +8300,7 @@ contract Target {{
                 ),
             )
             .unwrap();
-        let original = project.project().compile_file(&target).unwrap();
-        original.assert_success();
-        let original_code =
-            original.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap();
-        let flattened = Flattener::new(project.project().clone(), &target).unwrap().flatten();
-        let path = project.add_source("Flattened", flattened).unwrap();
-        let compiled = project.project().compile_file(path).unwrap();
-        compiled.assert_success();
-        assert_eq!(
-            original_code,
-            compiled.find_first("Target").unwrap().get_deployed_bytecode_bytes().unwrap(),
-            "{name}"
-        );
+        assert_flattened_bytecode(&project, &target, name);
     }
 }
 
@@ -8888,8 +8695,9 @@ fn can_compile_split_output_selection_with_unlisted_import() {
 }
 
 // solc reports error 2449 ("Definition of base has to precede definition of derived contract")
-// for an import cycle when the output selection covers the derived contract's file but not the
-// base contract's file. The split must not turn a clean whole input into a failed compile.
+// for an import cycle that it enters at another file than for the whole input, which depends on
+// the files the output selection requests. The split must not turn a clean whole input into a
+// failed compile.
 #[test]
 fn can_compile_split_output_selection_with_import_cycle() {
     // Padding makes these two the heaviest files, so the partition puts them in different parts.
@@ -8910,7 +8718,7 @@ fn can_compile_split_output_selection_with_import_cycle() {
     ]);
     for i in 0..2 * OutputSelection::MIN_FILES_PER_PART {
         let source = format!(
-            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{A}} from \"./A.sol\";\ncontract C{i} {{ A public a; }}\n"
+            "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{B}} from \"./B.sol\";\ncontract C{i} {{ B public b; }}\n"
         );
         sources.insert(PathBuf::from(format!("C{i}.sol")), Source::new(source));
     }
@@ -8919,7 +8727,8 @@ fn can_compile_split_output_selection_with_import_cycle() {
         ..Default::default()
     };
     let settings = SolcSettings { settings, ..Default::default() };
-    let solc = SolcCompiler::Specific(Solc::find_or_install(&Version::new(0, 8, 28)).unwrap());
+    let compiler = Solc::find_or_install(&Version::new(0, 8, 28)).unwrap();
+    let solc = SolcCompiler::Specific(compiler.clone());
     let input = SolcVersionedInput::build(
         sources,
         settings,
@@ -8930,6 +8739,26 @@ fn can_compile_split_output_selection_with_import_cycle() {
     let whole = solc.compile(&input).unwrap();
     assert!(whole.errors.is_empty(), "{:?}", whole.errors);
     assert_eq!(whole.contracts.len(), 2 * OutputSelection::MIN_FILES_PER_PART + 2);
+    // A part can enter the cycle out of order on its own, which requesting every file of the
+    // whole input for a contract that cannot exist repairs, so the whole input is not compiled
+    // again.
+    let mut out_of_order = 0;
+    for mut part in input.input.split(2).unwrap() {
+        let output = compiler.compile(&part).unwrap();
+        if output.errors.iter().any(|error| error.error_code == Some(2449)) {
+            out_of_order += 1;
+            for file in input.input.settings.output_selection.0.keys() {
+                part.settings
+                    .output_selection
+                    .0
+                    .entry(file.clone())
+                    .or_insert_with(|| [("-".to_string(), vec![])].into());
+            }
+            let output = compiler.compile(&part).unwrap();
+            assert!(output.errors.is_empty(), "{:?}", output.errors);
+        }
+    }
+    assert_eq!(out_of_order, 1);
     let parts = solc.compile_with_jobs(&input, 2).unwrap();
     assert_eq!(parts.errors, whole.errors);
     assert_eq!(parts.sources, whole.sources);

@@ -1,6 +1,6 @@
 //! Temporary copies of a project where Forge builds and runs generated tests.
 
-use crate::{result::TestResult, workspace};
+use crate::{cmd::test::match_path_glob, result::TestResult, workspace};
 use eyre::{Context, Result, eyre};
 use foundry_common::fs::canonicalize_path;
 use foundry_compilers::{cache::SOLIDITY_FILES_CACHE_FILENAME, solc::Solc};
@@ -263,17 +263,11 @@ impl<'a> Sandbox<'a> {
     /// Configured filters cannot hide the tests, inline config can only lower runs, and the tests
     /// use the network only if the sandbox allows it.
     pub(crate) fn test_command(&self, workspace: &Path, files: &[TestFile]) -> Command {
-        // A path can hold glob characters, such as a comma in the test directory, which would
-        // split the alternatives.
-        let paths = files
-            .iter()
-            .map(|file| globset::escape(&file.path.display().to_string()).replace(',', "[,]"))
-            .collect::<Vec<_>>()
-            .join(",");
+        let paths = match_path_glob(files.iter().map(|file| file.path.to_string_lossy()));
         let mut command = self.command(workspace);
         command
             .args(["test", "--json", "--restrict-inline-config", "--match-path"])
-            .arg(format!("{{{paths}}}"))
+            .arg(paths)
             .args(SELECT_ALL_TESTS);
         if !self.allow_network {
             command.arg("--no-network");

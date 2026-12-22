@@ -296,10 +296,10 @@ pub struct SymbolicConfig {
     /// Sets of lengths for dynamic ABI inputs, keyed by ABI argument name or generated symbolic
     /// name.
     ///
-    /// Keys are argument names or generated names such as `calldata_0`. Each value is a set of
-    /// lengths, such as `{ data = [3] }`; every length becomes a separate calldata shape, and
-    /// nested dynamic values explore the cross product. These lengths take precedence over every
-    /// other length setting.
+    /// Keys are argument names, array elements of them such as `"data[1]"`, or generated names
+    /// such as `calldata_0`. Each value is a set of lengths, such as `{ data = [3] }`; every
+    /// length becomes a separate calldata shape, and nested dynamic values explore the cross
+    /// product. These lengths take precedence over every other length setting.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dynamic_lengths: BTreeMap<String, Vec<u32>>,
     /// Set of lengths for dynamic ABI arrays without a `dynamic_lengths` entry.

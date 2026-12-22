@@ -1210,13 +1210,11 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 .map(Graph::into_sources)
         };
         if let Ok((sources, edges)) = graph {
-            // Calculate content hashes for later comparison.
-            self.fill_hashes(&sources, edges.parser());
-
             let mut imports = ImportMatcher::new(&edges, self.project.root());
 
             // Pre-add all sources that are guaranteed to be dirty
-            for file in sources.keys() {
+            for (file, source) in &sources {
+                self.content_hash(source, file);
                 if self.is_dirty(file, false)
                     || self
                         .cache
@@ -1227,7 +1225,9 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 }
             }
 
-            if self.cache.preprocessed {
+            let has_dirty_sources = !self.dirty_sources.is_empty();
+            if has_dirty_sources && self.cache.preprocessed {
+                self.fill_interface_hashes(&sources, edges.parser());
                 let native_dependencies =
                     collapse_native_dependency_contexts(&self.cache.native_dependencies);
                 // Propagate changes until every importer has been considered. Native bytecode
@@ -1281,7 +1281,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                         break;
                     }
                 }
-            } else {
+            } else if has_dirty_sources {
                 // Perform DFS to find direct/indirect importers of dirty files.
                 for file in &self.dirty_sources.clone() {
                     populate_dirty_files(file, &mut self.dirty_sources, &edges);
@@ -1389,13 +1389,10 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         Ok(())
     }
 
-    /// Adds the file's hashes to the set if not set yet
-    fn fill_hashes(&mut self, sources: &Sources, parser: &C::Parser) {
+    /// Propagation can mark additional sources dirty, so their interfaces are needed too.
+    fn fill_interface_hashes(&mut self, sources: &Sources, parser: &C::Parser) {
         for (file, source) in sources {
-            let _ = self.content_hash(source, file);
-
-            // Fill interface representation hashes for source files
-            if self.cache.preprocessed && self.project.paths.is_source_file(file) {
+            if self.is_source_file(file) {
                 let _ = Self::interface_repr_hash_with_parser(
                     source,
                     file,
@@ -1441,6 +1438,26 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         storage_paths: Option<Box<ProjectPathsConfig<C::Language>>>,
         preprocessor: Option<&dyn Preprocessor<C>>,
     ) -> Result<Self> {
+        Self::with_storage_impl(project, edges, storage_paths, preprocessor, false)
+    }
+
+    /// Creates a cache instance for an ABI-only compilation without a preprocessor that also
+    /// reads a cache written with one, see
+    /// [`crate::project::ProjectCompiler::reuse_preprocessed_abis`].
+    pub(crate) fn new_abi_only(
+        project: &'a Project<C, T>,
+        edges: GraphEdges<C::Parser>,
+    ) -> Result<Self> {
+        Self::with_storage_impl(project, edges, None, None, true)
+    }
+
+    fn with_storage_impl(
+        project: &'a Project<C, T>,
+        edges: GraphEdges<C::Parser>,
+        storage_paths: Option<Box<ProjectPathsConfig<C::Language>>>,
+        preprocessor: Option<&dyn Preprocessor<C>>,
+        abi_only: bool,
+    ) -> Result<Self> {
         let preprocessed = preprocessor.is_some();
         let current_source_units = if preprocessed {
             edges
@@ -1464,6 +1481,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             invalidate_cache: bool,
             preprocessor: Option<&dyn Preprocessor<C>>,
             current_source_units: &BTreeSet<PathBuf>,
+            abi_only: bool,
         ) -> (CompilerCache<C::Settings>, bool, BTreeSet<String>) {
             let preprocessed = preprocessor.is_some();
             let preprocessor_version = preprocessor.map_or(0, Preprocessor::cache_version);
@@ -1489,8 +1507,9 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             {
                 if !invalidate_cache
                     && cache.paths == paths
-                    && preprocessed == cache.preprocessed
-                    && preprocessor_version == cache.preprocessor_version
+                    && ((abi_only && cache.preprocessed)
+                        || (preprocessed == cache.preprocessed
+                            && preprocessor_version == cache.preprocessor_version))
                     // Compare the serialized compiler form: remapping serialization normalizes
                     // Windows separators and trailing slashes. Keep order significant.
                     && remappings
@@ -1510,7 +1529,9 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                     cache.preprocessor_source_units.extend(current_source_units.iter().cloned());
                     // Unchanged project paths and preprocessor policy. The source-unit context
                     // changed only if the preprocessor can produce different output for it.
-                    let context_changed = cache.preprocessor_source_units != previous_source_units
+                    // ABIs do not depend on the source-unit context.
+                    let context_changed = !abi_only
+                        && cache.preprocessor_source_units != previous_source_units
                         && preprocessor.is_none_or(|preprocessor| {
                             preprocessor.is_source_context_change_relevant(
                                 &previous_source_units,
@@ -1545,8 +1566,14 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             let invalidate_cache = !edges.unresolved_imports().is_empty();
 
             // read the cache file if it already exists
-            let (mut cache, source_context_changed, discarded_builds) =
-                get_cache(project, storage, invalidate_cache, preprocessor, &current_source_units);
+            let (mut cache, source_context_changed, discarded_builds) = get_cache(
+                project,
+                storage,
+                invalidate_cache,
+                preprocessor,
+                &current_source_units,
+                abi_only,
+            );
 
             cache.remove_missing_files();
 
@@ -2263,6 +2290,30 @@ mod tests {
         }
         assert_eq!(matcher.touched.len(), 16);
         assert!(matcher.matches(&file, &expected));
+    }
+
+    #[test]
+    fn clean_preprocessed_cache_skips_interface_hashes() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = ProjectPathsConfig::builder().no_remappings().build_with_root(root.path());
+        let file = paths.sources.join("A.sol");
+        fs::create_dir_all(&paths.sources).unwrap();
+        fs::write(&file, "contract A {}").unwrap();
+        let project = Project::builder().paths(paths).build(Default::default()).unwrap();
+        let (sources, edges) = Graph::resolve(&project.paths).unwrap().into_sources();
+        let ArtifactsCache::Cached(mut cache) = ArtifactsCache::new(&project, edges, None).unwrap()
+        else {
+            panic!("expected persistent cache");
+        };
+        cache.cache.preprocessed = true;
+        cache.create_cache_entry(file.clone(), &sources[&file]);
+        cache.interface_repr_hashes.clear();
+
+        cache.remove_dirty_sources();
+
+        assert!(cache.dirty_sources.is_empty());
+        assert!(cache.interface_repr_hashes.is_empty());
+        assert!(cache.edges.contains(&file));
     }
 
     #[test]

@@ -25,6 +25,7 @@ impl<'gcx> LateLintPass<'gcx> for UnsafeTypecast {
             && let Some(ty) = cast_type(call)
             && args.len() == 1
             && let Some(arg) = args.exprs().next()
+            && !is_string_literal(arg)
             && !is_bounded_by_mask(arg, ty)
         {
             let mut sources = Vec::new();
@@ -42,6 +43,12 @@ impl<'gcx> LateLintPass<'gcx> for UnsafeTypecast {
             }
         }
     }
+}
+
+/// The compiler rejects a string or hex literal that does not fit the target type. This only holds
+/// for the literal itself: `bytes4(bytes32("literal"))` still truncates.
+fn is_string_literal(source: &hir::Expr<'_>) -> bool {
+    matches!(source.peel_parens().kind, ExprKind::Lit(hir::Lit { kind: LitKind::Str(..), .. }))
 }
 
 /// `x & MASK` where the mask literal fits the unsigned target bounds the value to its range.

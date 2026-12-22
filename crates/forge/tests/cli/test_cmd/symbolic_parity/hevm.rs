@@ -1,4 +1,4 @@
-use super::assert_symbolic_witness;
+use super::{assert_symbolic_witness, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // hevm-style symbolic calldata constraint: a magic calldata value should be
@@ -18,7 +18,7 @@ contract HevmCalldataConstraint {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkMagic"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkMagic")))
         .failure()
         .stdout_eq(str![[r#"
 ...
