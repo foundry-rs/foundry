@@ -655,7 +655,8 @@ impl SymbolicExecutor {
         kind: CallPathKind,
         state: &mut PathState,
     ) -> Result<CallStatus, SymbolicError> {
-        if matches!(kind, CallPathKind::External)
+        if self.equivalence.is_some()
+            || matches!(kind, CallPathKind::External)
             // Forge decodes any normal return from `failed()`, even after a caught assertion.
             || state.world.in_legacy_failed_call()
         {
