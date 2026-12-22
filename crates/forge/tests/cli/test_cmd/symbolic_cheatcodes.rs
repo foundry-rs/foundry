@@ -11224,3 +11224,50 @@ Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
         "expected 0 SMT queries on four-address vm.deal chain, got {stats}"
     );
 }
+
+#[forgetest_init]
+fn symbolic_artifact_lookup_uses_project_artifacts(prj: _, cmd: _) {
+    let source = r#"
+import "forge-std/Test.sol";
+
+contract SymbolicStaleBox {
+    uint256 public value = 7;
+}
+
+contract SymbolicNamedBox {
+    uint256 public value = 3;
+}
+
+contract SymbolicArtifactLookup is Test {
+    function checkStaleArtifact(uint256 x) public {
+        SymbolicStaleBox box =
+            SymbolicStaleBox(vm.deployCode("SymbolicArtifactLookup.t.sol:SymbolicStaleBox"));
+        assert(box.value() == 7 || x == 1);
+    }
+
+    function checkNameOnlyArtifact() public {
+        SymbolicNamedBox box = SymbolicNamedBox(vm.deployCode("SymbolicNamedBox"));
+        assert(box.value() == 3);
+        assert(keccak256(vm.getDeployedCode("SymbolicNamedBox")) == keccak256(address(box).code));
+    }
+}
+"#;
+    // Leave artifacts of an older source in the default `out` directory.
+    prj.add_test("SymbolicArtifactLookup.t.sol", source);
+    cmd.arg("build").assert_success();
+    prj.update_config(|config| config.out = "build".into());
+    prj.add_test("SymbolicArtifactLookup.t.sol", &source.replace("value = 7", "value = 8"));
+
+    let output = cmd
+        .forge_fuse()
+        .args(symbolic_contract_json("SymbolicArtifactLookup"))
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkStaleArtifact(uint256)");
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+    let result = json_test_result(&output, "checkNameOnlyArtifact()");
+    assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
+}

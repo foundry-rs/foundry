@@ -1,6 +1,7 @@
 use alloy_sol_types::{SolError, SolType, sol_data};
 use foundry_cheatcodes_spec::Vm::{self, *};
 use foundry_common::wallet::private_key_from_u256;
+use foundry_evm::inspectors::cheatcodes::get_artifact_code;
 
 use super::*;
 
@@ -1047,68 +1048,15 @@ pub(crate) fn derive_private_key_with_language(
         .map_err(|_| SymbolicError::Unsupported("symbolic vm.deriveKey language"))
 }
 
-pub(crate) fn artifact_json_path(path: &str) -> PathBuf {
-    if path.ends_with(".json") {
-        return PathBuf::from(path);
-    }
-
-    let mut parts = path.split(':');
-    let first = parts.next().unwrap_or_default();
-    let second = parts.next();
-
-    if first.contains('.') {
-        let file = Path::new(first);
-        let contract = second
-            .map(str::to_string)
-            .or_else(|| file.file_stem().map(|stem| stem.to_string_lossy().to_string()))
-            .unwrap_or_else(|| first.to_string());
-        PathBuf::from("out").join(first).join(format!("{contract}.json"))
-    } else {
-        let contract = first;
-        PathBuf::from("out").join(format!("{contract}.sol")).join(format!("{contract}.json"))
-    }
-}
-
-/// Returns fallback paths for symbolic artifact lookup.
-pub(crate) fn artifact_json_fallback_paths(path: &str) -> Vec<PathBuf> {
-    if path.ends_with(".json") {
-        return Vec::new();
-    }
-
-    let mut parts = path.split(':');
-    let first = parts.next().unwrap_or_default();
-    let second = parts.next();
-    let Some(file_name) = first.rsplit(['/', '\\']).find(|part| !part.is_empty()) else {
-        return Vec::new();
-    };
-
-    if !first.contains('/') && !first.contains('\\') {
-        return Vec::new();
-    }
-
-    let contract = second.map(str::to_string).unwrap_or_else(|| {
-        file_name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(file_name).to_string()
-    });
-    vec![PathBuf::from("out").join(file_name).join(format!("{contract}.json"))]
-}
-
-pub(crate) fn artifact_code(path: &str, deployed: bool) -> Result<Vec<u8>, SymbolicError> {
-    let mut data = None;
-    for path in std::iter::once(artifact_json_path(path)).chain(artifact_json_fallback_paths(path))
-    {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            data = Some(contents);
-            break;
-        }
-    }
-    let data = data.ok_or(SymbolicError::Unsupported("symbolic vm.getCode artifact"))?;
-    let artifact: serde_json::Value = serde_json::from_str(&data)
-        .map_err(|_| SymbolicError::Unsupported("symbolic vm.getCode artifact"))?;
-    let key = if deployed { "deployedBytecode" } else { "bytecode" };
-    let object = artifact
-        .get(key)
-        .and_then(|value| value.get("object").or(Some(value)))
-        .and_then(serde_json::Value::as_str)
-        .ok_or(SymbolicError::Unsupported("symbolic vm.getCode artifact"))?;
-    hex::decode(object).map_err(|_| SymbolicError::Unsupported("symbolic vm.getCode artifact"))
+/// Returns an artifact's creation or deployed bytecode, resolved like Forge's `vm.getCode`.
+pub(crate) fn artifact_code(
+    executor: &ExecutorView<'_>,
+    path: &str,
+    deployed: bool,
+) -> Result<Vec<u8>, SymbolicError> {
+    let unsupported = || SymbolicError::Unsupported("symbolic vm.getCode artifact");
+    let cheatcodes = executor.cheatcodes.ok_or_else(unsupported)?;
+    get_artifact_code(cheatcodes, path, deployed)
+        .map(|code| code.to_vec())
+        .map_err(|_| unsupported())
 }
