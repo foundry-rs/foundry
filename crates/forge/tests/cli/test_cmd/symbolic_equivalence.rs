@@ -2873,10 +2873,22 @@ contract OriginOnUnrelatedPathB {
         return false;
     }
 }
+
+contract OriginTernaryChain {
+    function mix(uint16 mask) external view returns (uint256 acc) {
+        unchecked {
+            for (uint256 i = 0; i < 10; i++) {
+                address picked = ((mask >> i) & 1) == 0 ? tx.origin : msg.sender;
+                acc ^= uint256(uint160(picked)) << i;
+            }
+        }
+    }
+}
 "#,
     );
     let code_a = deployed_bytecode(&mut cmd, "OriginOnUnrelatedPathA");
     let code_b = deployed_bytecode(&mut cmd, "OriginOnUnrelatedPathB");
+    let ternary_chain = deployed_bytecode(&mut cmd, "OriginTernaryChain");
 
     // `branch == true` reads `ORIGIN`, but the differing path (`branch == false`) does not, so a
     // contract-caller counterexample with `caller != origin` still replays faithfully.
@@ -2898,4 +2910,27 @@ contract OriginOnUnrelatedPathB {
     let found: serde_json::Value = serde_json::from_str(found.trim()).unwrap();
     assert_eq!(found["status"], "not_equivalent", "{found}");
     assert_ne!(found["env"]["caller"], found["env"]["origin"], "{found}");
+
+    // Pure `c ? tx.origin : msg.sender` diamonds still merge in equivalence instead of forking
+    // exponentially on every ternary.
+    let merged = cmd
+        .forge_fuse()
+        .args([
+            "equivalence",
+            "--code-a",
+            &ternary_chain,
+            "--code-b",
+            &ternary_chain,
+            "--sig",
+            "mix(uint16)",
+            "--value",
+            "0",
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let merged: serde_json::Value = serde_json::from_str(merged.trim()).unwrap();
+    assert_eq!(merged["status"], "equivalent", "{merged}");
+    assert!(merged["stats"]["paths"].as_u64() <= Some(4), "{merged}");
 }
