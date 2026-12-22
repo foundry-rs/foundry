@@ -1,0 +1,562 @@
+//! Pairwise functional-congruence axioms for symbolic `Keccak` and precompile `Hash` terms.
+//!
+//! Top-level `SymBoolExpr::eq` rewrites `keccak(a) == keccak(b)` (and low-160-bit masked `CREATE2`
+//! comparisons) to preimage equality, but any non-top-level occurrence of `SymExprKind::Keccak` or
+//! `SymExprKind::Hash` (such as byte-sliced return data, nested EIP-712 digests whose inner struct
+//! preimages have different expression shapes, or `ecrecover`) is lowered to SMT as an opaque
+//! 256-bit variable. Before emitting an SMT query, we collect every transitively reachable hash
+//! node with a constant-length preimage and assert `(preimage_a == preimage_b) => (sym_a == sym_b)`
+//! over their underlying solver symbols. Hashes of symbolic-length preimages get no axioms, which
+//! only leaves them unconstrained.
+
+use super::{
+    normalize::{ConstraintContext, normalize_bool_for_solver},
+    *,
+};
+use std::{borrow::Cow, collections::BTreeMap};
+
+/// Maximum number of pairwise hash-congruence axioms emitted for a single SMT query.
+///
+/// Dropping excess implications beyond this cap weakens uninterpreted hash congruence in the safe
+/// over-approximate direction while preventing `O(K^2)` formula blowup on unrolled hash loops.
+const MAX_CONGRUENCE_PAIRS: usize = 512;
+
+/// Maximum number of candidate preimage-compatibility pair checks performed per query.
+const MAX_CONGRUENCE_PAIR_CHECKS: usize = 2_048;
+
+/// A reachable `Keccak` or `Hash` node whose preimage has a constant length.
+struct HashNode {
+    symbol: Symbol,
+    /// `keccak256` for `Keccak` nodes, otherwise the precompile name.
+    algorithm: &'static str,
+    bytes: Arc<[SymExpr]>,
+    /// The range of `bytes` the hash reads.
+    preimage: std::ops::Range<usize>,
+}
+
+impl HashNode {
+    /// Returns the node for `expr` when it is a hash with a constant-length preimage.
+    fn new(expr: &SymExpr) -> Option<Self> {
+        let (symbol, algorithm, bytes, start, len) = match expr.kind() {
+            SymExprKind::Keccak { name, len, bytes } => (*name, "keccak256", bytes, 0, len),
+            // Sized precompiles store `[len, payload...]`.
+            SymExprKind::Hash { name, algorithm, bytes }
+                if matches!(*algorithm, "ecrecover" | "sha256" | "ripemd160") =>
+            {
+                (*name, *algorithm, bytes, 1, bytes.first()?)
+            }
+            // Chunked precompiles (`blake2f`, `modexp`) read every stored byte.
+            SymExprKind::Hash { name, algorithm, bytes } => {
+                return Some(Self {
+                    symbol: *name,
+                    algorithm,
+                    bytes: bytes.clone(),
+                    preimage: 0..bytes.len(),
+                });
+            }
+            _ => return None,
+        };
+        let end = start + usize::try_from(len.as_const()?).ok()?;
+        (end <= bytes.len()).then(|| Self {
+            symbol,
+            algorithm,
+            bytes: bytes.clone(),
+            preimage: start..end,
+        })
+    }
+
+    fn preimage(&self) -> &[SymExpr] {
+        &self.bytes[self.preimage.clone()]
+    }
+}
+
+/// Collects all reachable hash nodes with constant-length preimages in deterministic depth-first
+/// order, descending transitively into preimage bytes and deduplicating by solver symbol.
+fn collect_hashes(constraints: &[SymBoolExpr]) -> Vec<HashNode> {
+    let mut nodes = Vec::<HashNode>::new();
+    let mut seen = HashSet::<Symbol>::default();
+    let _ = visit_unique::<()>(std::iter::empty(), constraints, |expr| {
+        if let Some(node) = HashNode::new(expr)
+            && seen.insert(node.symbol)
+        {
+            nodes.push(node);
+        }
+        ControlFlow::Continue(())
+    });
+    nodes
+}
+
+/// Returns the variables in `preimage`.
+fn preimage_symbols(preimage: &[SymExpr]) -> Vec<Symbol> {
+    let mut symbols = SymbolicVars::default();
+    let _ = visit_unique::<()>(preimage, std::iter::empty(), |expr| {
+        symbols.extend(expr.kind().get_var());
+        ControlFlow::Continue(())
+    });
+    symbols.into_iter().collect()
+}
+
+/// Computes candidate `(left, right)` pairs of same-algorithm, same-length hashes whose preimages
+/// share a symbol or constraint component, whose constrained outputs are linked by top-level
+/// constraints, or where a constant-preimage hash can match a constrained or output-linked
+/// symbolic hash.
+fn congruence_pairs(nodes: &[HashNode], constraints: &[SymBoolExpr]) -> Vec<(usize, usize)> {
+    let mut graph = ConstraintSymbolGraph::from_constraints(constraints);
+    let meta = nodes
+        .iter()
+        .map(|node| graph.coupling_meta(node.symbol, &preimage_symbols(node.preimage())))
+        .collect::<Vec<_>>();
+    let mut buckets = BTreeMap::<(&'static str, usize), Vec<usize>>::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        buckets.entry((node.algorithm, node.preimage.len())).or_default().push(idx);
+    }
+
+    let mut pairs = Vec::new();
+    let mut pair_checks = 0usize;
+    for bucket in buckets.values() {
+        for component in partition_bucket_by_coupling(bucket, &meta) {
+            for (pos, &a) in component.iter().enumerate() {
+                for &b in &component[pos + 1..] {
+                    if pair_checks >= MAX_CONGRUENCE_PAIR_CHECKS {
+                        return pairs;
+                    }
+                    pair_checks += 1;
+                    if nodes_couple(&meta[a], &meta[b])
+                        && !has_constant_byte_mismatch(nodes[a].preimage(), nodes[b].preimage())
+                    {
+                        pairs.push((a, b));
+                    }
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// Precomputed reachable hashes and candidate congruent pairs for one normalized constraint set,
+/// shared across isolated-hash pruning, constraint-group splitting, and SMT axiom emission.
+#[derive(Default)]
+pub(super) struct CongruencePlan {
+    nodes: Vec<HashNode>,
+    pairs: Vec<(usize, usize)>,
+}
+
+impl CongruencePlan {
+    pub(super) fn new(constraints: &[SymBoolExpr]) -> Self {
+        let nodes = collect_hashes(constraints);
+        if nodes.len() < 2 {
+            return Self::default();
+        }
+        let pairs = congruence_pairs(&nodes, constraints);
+        Self { nodes, pairs }
+    }
+
+    /// Returns the hash symbols that may participate in a congruence axiom, so isolated-hash
+    /// pruning does not drop a constraint coupled through functional congruence.
+    pub(super) fn coupled_hash_symbols(&self) -> HashSet<Symbol> {
+        let mut coupled = self
+            .pairs
+            .iter()
+            .flat_map(|&(a, b)| [self.nodes[a].symbol, self.nodes[b].symbol])
+            .collect::<HashSet<_>>();
+        // A hash symbol that appears at top level in only one constraint can still constrain a
+        // coupled hash when nested inside that node's preimage.
+        let preimages = self
+            .nodes
+            .iter()
+            .filter(|node| coupled.contains(&node.symbol))
+            .flat_map(HashNode::preimage)
+            .collect::<Vec<_>>();
+        let _ = visit_unique::<()>(preimages, std::iter::empty(), |expr| {
+            if let SymExprKind::Keccak { name, .. } | SymExprKind::Hash { name, .. } = expr.kind() {
+                coupled.insert(*name);
+            }
+            ControlFlow::Continue(())
+        });
+        coupled
+    }
+
+    /// Unions constraint groups in `parent` that reference potentially congruent `Keccak` or `Hash`
+    /// terms so group splitting cannot solve coupled uninterpreted hash symbols independently.
+    pub(super) fn link_congruent_hash_groups(
+        &self,
+        first_with_var: &HashMap<Symbol, usize>,
+        parent: &mut [usize],
+    ) {
+        for &(a, b) in &self.pairs {
+            if let (Some(&ia), Some(&ib)) = (
+                first_with_var.get(&self.nodes[a].symbol),
+                first_with_var.get(&self.nodes[b].symbol),
+            ) {
+                union_roots(parent, ia, ib);
+            }
+        }
+    }
+
+    /// Appends pairwise functional-congruence axioms for the planned hash pairs.
+    pub(super) fn with_hash_congruence_axioms<'a>(
+        &self,
+        cx: &mut SymCx,
+        smt_constraints: &'a [SymBoolExpr],
+    ) -> Cow<'a, [SymBoolExpr]> {
+        if self.pairs.is_empty() {
+            return Cow::Borrowed(smt_constraints);
+        }
+
+        let mut context = None::<ConstraintContext>;
+        let mut abstracted = HashMap::<SymExpr, SymExpr>::default();
+        let mut axioms = Vec::new();
+        let mut seen_axioms = smt_constraints.iter().cloned().collect::<HashSet<_>>();
+        for &(a, b) in &self.pairs {
+            if axioms.len() >= MAX_CONGRUENCE_PAIRS {
+                break;
+            }
+            let (left, right) = (&self.nodes[a], &self.nodes[b]);
+            let mut conditions = Vec::new();
+            if !congruence_bytes_eq(
+                cx,
+                left.preimage(),
+                right.preimage(),
+                &mut abstracted,
+                &mut conditions,
+            ) {
+                continue;
+            }
+            let same = SymBoolExpr::and(cx, conditions);
+            let var_a = SymExpr::get_var(cx, left.symbol);
+            let var_b = SymExpr::get_var(cx, right.symbol);
+            let consequent = SymBoolExpr::eq(cx, var_a, var_b);
+            let ctx = context.get_or_insert_with(|| ConstraintContext::new(smt_constraints));
+            if let Some(axiom) = emit_implication(cx, ctx, same, consequent)
+                && seen_axioms.insert(axiom.clone())
+            {
+                axioms.push(axiom);
+            }
+        }
+
+        if axioms.is_empty() {
+            return Cow::Borrowed(smt_constraints);
+        }
+        let mut out = Vec::with_capacity(smt_constraints.len() + axioms.len());
+        out.extend_from_slice(smt_constraints);
+        out.extend(axioms);
+        Cow::Owned(out)
+    }
+}
+
+/// Key describing why two same-bucket hashes can be forced to share a preimage in a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CouplingKey {
+    /// Active preimage has no symbolic inputs.
+    ConstPreimage,
+    /// Active preimages share a symbol that does not appear at top level in any constraint.
+    PreimageSymbol(usize),
+    /// Active preimages mention symbols linked by top-level constraints.
+    PreimageComponent(usize),
+    /// Output hash symbols are linked by top-level constraints and both active preimages mention
+    /// at least one symbol constrained at top level.
+    ConstrainedOutputComponent(usize),
+}
+
+/// Connected components of top-level solver variables across normalized constraints.
+///
+/// `preimage_parent` omits bare disequalities (`a != b`) so assuming two inputs are distinct does
+/// not treat their hashes as coupled, while `output_parent` includes all constraints so hash
+/// outputs compared by `!=` remain linked.
+struct ConstraintSymbolGraph {
+    symbol_index: HashMap<Symbol, usize>,
+    preimage_parent: Vec<usize>,
+    output_parent: Vec<usize>,
+    unconstrained_ids: HashMap<Symbol, usize>,
+}
+
+struct NodeCouplingMeta {
+    keys: Vec<CouplingKey>,
+    is_const_preimage: bool,
+    preimage_constrained: bool,
+    output_component: Option<usize>,
+}
+
+impl ConstraintSymbolGraph {
+    fn from_constraints(constraints: &[SymBoolExpr]) -> Self {
+        let mut symbol_index = HashMap::<Symbol, usize>::default();
+        let mut preimage_parent = Vec::<usize>::new();
+        let mut output_parent = Vec::<usize>::new();
+        let mut vars = SymbolicVars::default();
+
+        for constraint in constraints {
+            vars.clear();
+            collect_solver_vars(constraint, &mut vars);
+            let is_disequality = matches!(
+                constraint.kind(),
+                SymBoolExprKind::Not(inner)
+                    if matches!(inner.kind(), SymBoolExprKind::Cmp(SymCmpOp::Eq, _, _))
+            );
+            let mut first = None;
+            for &var in &vars {
+                let idx = *symbol_index.entry(var).or_insert_with(|| {
+                    let next = preimage_parent.len();
+                    preimage_parent.push(next);
+                    output_parent.push(next);
+                    next
+                });
+                if let Some(first_idx) = first {
+                    union_roots(&mut output_parent, first_idx, idx);
+                    if !is_disequality {
+                        union_roots(&mut preimage_parent, first_idx, idx);
+                    }
+                } else {
+                    first = Some(idx);
+                }
+            }
+        }
+
+        // Compress every parent link once so lookups are immutable and `O(1)`.
+        for idx in 0..preimage_parent.len() {
+            let pre_root = find_root(&mut preimage_parent, idx);
+            preimage_parent[idx] = pre_root;
+            let out_root = find_root(&mut output_parent, idx);
+            output_parent[idx] = out_root;
+        }
+        Self { symbol_index, preimage_parent, output_parent, unconstrained_ids: HashMap::default() }
+    }
+
+    fn preimage_component_of(&self, symbol: Symbol) -> Option<usize> {
+        self.symbol_index.get(&symbol).map(|&idx| self.preimage_parent[idx])
+    }
+
+    fn output_component_of(&self, symbol: Symbol) -> Option<usize> {
+        self.symbol_index.get(&symbol).map(|&idx| self.output_parent[idx])
+    }
+
+    fn coupling_meta(
+        &mut self,
+        output_symbol: Symbol,
+        preimage_symbols: &[Symbol],
+    ) -> NodeCouplingMeta {
+        let is_const_preimage = preimage_symbols.is_empty();
+        let output_component = self.output_component_of(output_symbol);
+        let mut keys = Vec::with_capacity(preimage_symbols.len() + 2);
+        let mut preimage_constrained = is_const_preimage;
+        if is_const_preimage {
+            keys.push(CouplingKey::ConstPreimage);
+        } else {
+            for &sym in preimage_symbols {
+                if let Some(component) = self.preimage_component_of(sym) {
+                    preimage_constrained = true;
+                    keys.push(CouplingKey::PreimageComponent(component));
+                } else {
+                    let next_id = self.unconstrained_ids.len();
+                    let id = *self.unconstrained_ids.entry(sym).or_insert(next_id);
+                    keys.push(CouplingKey::PreimageSymbol(id));
+                }
+            }
+        }
+        if preimage_constrained && let Some(out_component) = output_component {
+            keys.push(CouplingKey::ConstrainedOutputComponent(out_component));
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        NodeCouplingMeta { keys, is_const_preimage, preimage_constrained, output_component }
+    }
+}
+
+fn shares_coupling_key(left: &[CouplingKey], right: &[CouplingKey]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    false
+}
+
+fn const_preimage_couples_with(const_meta: &NodeCouplingMeta, other: &NodeCouplingMeta) -> bool {
+    other.preimage_constrained
+        || (const_meta.output_component.is_some()
+            && const_meta.output_component == other.output_component)
+}
+
+fn nodes_couple(left: &NodeCouplingMeta, right: &NodeCouplingMeta) -> bool {
+    shares_coupling_key(&left.keys, &right.keys)
+        || (left.is_const_preimage && const_preimage_couples_with(left, right))
+        || (right.is_const_preimage && const_preimage_couples_with(right, left))
+}
+
+/// Splits `bucket` into connected components of at least two indices that can couple. Uncoupled
+/// hashes fall into singleton components and are skipped in `O(n)` with zero pair checks.
+fn partition_bucket_by_coupling(bucket: &[usize], meta: &[NodeCouplingMeta]) -> Vec<Vec<usize>> {
+    if bucket.len() < 2 {
+        return Vec::new();
+    }
+    let mut parent = (0..bucket.len()).collect::<Vec<_>>();
+    let mut first_with_key = HashMap::<CouplingKey, usize>::default();
+    let mut first_const_pos = None::<usize>;
+    let mut const_out_components = HashSet::<usize>::default();
+    for (pos, &node_idx) in bucket.iter().enumerate() {
+        let node_meta = &meta[node_idx];
+        for &key in &node_meta.keys {
+            if let Some(&first) = first_with_key.get(&key) {
+                union_roots(&mut parent, first, pos);
+            } else {
+                first_with_key.insert(key, pos);
+            }
+        }
+        if node_meta.is_const_preimage {
+            first_const_pos.get_or_insert(pos);
+            if let Some(comp) = node_meta.output_component {
+                const_out_components.insert(comp);
+            }
+        }
+    }
+    if let Some(const_pos) = first_const_pos {
+        // A hash whose preimage folded to constants can match any constrained or output-linked
+        // symbolic preimage in the same bucket.
+        for (pos, &node_idx) in bucket.iter().enumerate() {
+            let node_meta = &meta[node_idx];
+            if node_meta.is_const_preimage {
+                continue;
+            }
+            if node_meta.preimage_constrained
+                || node_meta
+                    .output_component
+                    .is_some_and(|comp| const_out_components.contains(&comp))
+            {
+                union_roots(&mut parent, const_pos, pos);
+            }
+        }
+    }
+    let mut components = Vec::<Vec<usize>>::new();
+    let mut component_of_root = HashMap::<usize, usize>::default();
+    for (pos, &node_idx) in bucket.iter().enumerate() {
+        let root = find_root(&mut parent, pos);
+        let comp = *component_of_root.entry(root).or_insert_with(|| {
+            components.push(Vec::new());
+            components.len() - 1
+        });
+        components[comp].push(node_idx);
+    }
+    components.retain(|component| component.len() >= 2);
+    components
+}
+
+/// Replaces opaque `Keccak` and `Hash` leaves with their SMT symbol variables via `SymExpr::fold`
+/// so congruence antecedents never trigger `SymBoolExpr::eq`'s collision-resistance rewrites or
+/// re-expand nested preimages.
+fn abstract_hash_leaves(
+    cx: &mut SymCx,
+    expr: &SymExpr,
+    cache: &mut HashMap<SymExpr, SymExpr>,
+) -> SymExpr {
+    if let Some(cached) = cache.get(expr) {
+        return cached.clone();
+    }
+    let folded = expr.fold(cx, &mut |cx, node| match node.kind() {
+        SymExprKind::Keccak { name, .. } | SymExprKind::Hash { name, .. } => {
+            SymExpr::get_var(cx, *name)
+        }
+        _ => node,
+    });
+    cache.insert(expr.clone(), folded.clone());
+    folded
+}
+
+fn has_constant_byte_mismatch(left: &[SymExpr], right: &[SymExpr]) -> bool {
+    left.iter().zip(right).any(|(a, b)| a.as_const().zip(b.as_const()).is_some_and(|(a, b)| a != b))
+}
+
+fn congruence_bytes_eq(
+    cx: &mut SymCx,
+    left: &[SymExpr],
+    right: &[SymExpr],
+    abstracted: &mut HashMap<SymExpr, SymExpr>,
+    conditions: &mut Vec<SymBoolExpr>,
+) -> bool {
+    debug_assert_eq!(left.len(), right.len());
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] == right[index] {
+            index += 1;
+            continue;
+        }
+        let eq = if let Some(left_word) = congruence_word_at(cx, &left[index..])
+            && let Some(right_word) = congruence_word_at(cx, &right[index..])
+        {
+            index += 32;
+            congruence_word_eq(cx, &left_word, &right_word, abstracted)
+        } else {
+            let eq = congruence_word_eq(cx, &left[index], &right[index], abstracted);
+            index += 1;
+            eq
+        };
+        match eq.as_const() {
+            Some(false) => return false,
+            Some(true) => {}
+            None => conditions.push(eq),
+        }
+    }
+    true
+}
+
+fn congruence_word_at(cx: &mut SymCx, bytes: &[SymExpr]) -> Option<SymExpr> {
+    SymExpr::word_of_bytes(cx, bytes)
+        .or_else(|| word_from_extracted_bytes(bytes))
+        .or_else(|| low_masked_word_from_extracted_bytes(cx, bytes))
+}
+
+/// Reconstructs `source & ((1 << 8*k) - 1)` when an ABI-encoded narrow word (such as an `address`)
+/// has `32 - k` leading zero bytes followed by bytes `32 - k..32` extracted from `source`.
+fn low_masked_word_from_extracted_bytes(cx: &mut SymCx, bytes: &[SymExpr]) -> Option<SymExpr> {
+    let chunk = bytes.get(..32)?;
+    let first_non_zero = chunk.iter().position(|byte| byte.as_const() != Some(U256::ZERO))?;
+    if first_non_zero == 0 {
+        return None;
+    }
+    let source = chunk[first_non_zero].extracted_byte_source(first_non_zero)?;
+    for (idx, byte) in chunk.iter().enumerate().skip(first_non_zero + 1) {
+        if byte.as_const().is_none() {
+            if byte.extracted_byte_source(idx) != Some(source.clone()) {
+                return None;
+            }
+        } else if source.known_byte(idx) != byte.as_const().map(|value| value.to::<u8>()) {
+            return None;
+        }
+    }
+    let bits = (32 - first_non_zero) * 8;
+    let mask = SymExpr::constant(cx, (U256::ONE << bits) - U256::ONE);
+    Some(SymExpr::binop(cx, SymBinOp::And, source, mask))
+}
+
+fn congruence_word_eq(
+    cx: &mut SymCx,
+    left: &SymExpr,
+    right: &SymExpr,
+    abstracted: &mut HashMap<SymExpr, SymExpr>,
+) -> SymBoolExpr {
+    let left = abstract_hash_leaves(cx, left, abstracted);
+    let right = abstract_hash_leaves(cx, right, abstracted);
+    SymBoolExpr::eq(cx, left, right)
+}
+
+fn emit_implication(
+    cx: &mut SymCx,
+    context: &ConstraintContext,
+    same_preimage: SymBoolExpr,
+    consequent: SymBoolExpr,
+) -> Option<SymBoolExpr> {
+    if consequent.as_const() == Some(true) {
+        return None;
+    }
+    let same_preimage = normalize_bool_for_solver(cx, same_preimage);
+    match context.decide_predicate(cx, &same_preimage) {
+        Some(false) => None,
+        Some(true) => Some(consequent),
+        None => {
+            let negated = same_preimage.not(cx);
+            let axiom = SymBoolExpr::or(cx, vec![negated, consequent]);
+            (axiom.as_const() != Some(true)).then_some(axiom)
+        }
+    }
+}

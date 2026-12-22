@@ -418,19 +418,19 @@ fn cancelled_difference_minuend<'a>(left: &'a SymExpr, right: &'a SymExpr) -> Op
     })
 }
 
-fn word_from_extracted_bytes(bytes: &[SymExpr]) -> Option<SymExpr> {
+pub(in crate::runtime) fn word_from_extracted_bytes(bytes: &[SymExpr]) -> Option<SymExpr> {
     if bytes.len() < 32 {
         return None;
     }
 
-    let source = bytes
-        .iter()
-        .take(32)
-        .enumerate()
-        .find_map(|(idx, byte)| byte.extracted_byte_source(idx))?;
+    let source = bytes.iter().take(32).enumerate().find_map(|(idx, byte)| {
+        byte.as_const().is_none().then(|| byte.extracted_byte_source(idx)).flatten()
+    })?;
 
     for (idx, byte) in bytes.iter().take(32).enumerate() {
-        if let Some(byte_source) = byte.extracted_byte_source(idx) {
+        if byte.as_const().is_none()
+            && let Some(byte_source) = byte.extracted_byte_source(idx)
+        {
             if byte_source != source {
                 return None;
             }
@@ -2237,7 +2237,7 @@ impl SymExpr {
         &self,
         visitor: &mut impl FnMut(&Self) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
-        visit_unique(Some(self), None, visitor)
+        visit_unique(std::iter::once(self), std::iter::empty(), visitor)
     }
 
     /// Returns whether any node satisfies `visitor`, visiting each distinct node once.
