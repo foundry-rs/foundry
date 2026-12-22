@@ -847,6 +847,8 @@ fn wallet_import_and_decrypt(prj: _, cmd: _) {
     let keystore_file = keystore_path.join(account_name);
 
     assert!(keystore_file.exists());
+    #[cfg(unix)]
+    assert_eq!(fs::metadata(&keystore_file).unwrap().permissions().mode() & 0o777, 0o600);
 
     // decrypt the keystore file
     let decrypt_output = cmd.cast_fuse().args([
@@ -904,6 +906,10 @@ fn wallet_change_password(prj: _, cmd: _) {
     let keystore_file = keystore_path.join(account_name);
     assert!(keystore_file.exists());
 
+    // keystores from earlier versions can be readable by other users
+    #[cfg(unix)]
+    fs::set_permissions(&keystore_file, fs::Permissions::from_mode(0o644)).unwrap();
+
     // change the password
     cmd.cast_fuse()
         .args([
@@ -923,6 +929,10 @@ Password for keystore `testAccount` was changed successfully. [ADDRESS]
 
 "#]])
         .stderr_eq(str![""]);
+
+    // the rewritten keystore is restricted to its owner
+    #[cfg(unix)]
+    assert_eq!(fs::metadata(&keystore_file).unwrap().permissions().mode() & 0o777, 0o600);
 
     // verify the old password no longer works
     cmd.cast_fuse()
