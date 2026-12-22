@@ -1115,7 +1115,8 @@ pub struct Config {
     /// The balance, in wei, given to each test contract and to the accounts that deploy and call
     /// it.
     ///
-    /// On Tempo the default is zero because the network has no native token.
+    /// Forge tests on Tempo default to zero because Tempo has no native token. An explicit
+    /// balance overrides this default. Scripts keep the configured balance.
     /// Forge sets it on the test contract before deployment, so it is available in the
     /// constructor, and then resets the test `sender` and Forge's internal caller and library
     /// deployer accounts to it. Write it as a decimal or hexadecimal string, such as
@@ -2089,7 +2090,10 @@ impl Config {
 
     const DEFAULT_SRC: &'static str = "src";
     const DEFAULT_TEST: &'static str = "test";
-    const DEFAULT_INITIAL_BALANCE: U256 = alloy_primitives::uint!(0xffffffffffffffffffffffff_U256);
+
+    /// Initial balance before applying test network defaults.
+    pub const DEFAULT_INITIAL_BALANCE: U256 =
+        alloy_primitives::uint!(0xffffffffffffffffffffffff_U256);
 
     /// The name of the directory foundry reserves for itself under the user's home directory: `~`
     pub const FOUNDRY_DIR_NAME: &'static str = ".foundry";

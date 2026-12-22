@@ -859,11 +859,11 @@ impl Cheatcode for dealCall {
             account.set_balance(new_balance);
             old_balance
         };
-        if let Some(reason) = Cheatcodes::<FEN>::test_value_error(new_balance) {
-            static WARN: std::sync::Once = std::sync::Once::new();
-            WARN.call_once(|| {
-                let _ =
-                    sh_warn!("vm.deal: {reason}. Use forge-std's deal(token, to, amount) instead.");
+        if !new_balance.is_zero()
+            && let Some((message, once)) = &ccx.state.core.config.evm_opts.deal_warning
+        {
+            once.call_once(|| {
+                let _ = sh_warn!("{message}");
             });
         }
         // The balance survives reverts of the enclosing calls.

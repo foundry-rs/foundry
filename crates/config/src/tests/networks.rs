@@ -27,7 +27,6 @@ fn tempo_network_defaults_to_latest_tempo_hardfork() {
         let config = Config::load().unwrap();
         assert!(config.networks.is_tempo());
         assert_eq!(config.evm_spec_id::<TempoHardfork>(), latest_active_tempo_hardfork());
-        assert_eq!(config.initial_balance, U256::ZERO);
 
         Ok(())
     });
@@ -41,17 +40,12 @@ fn tempo_hardfork_infers_tempo_network() {
             r#"
                 [profile.default]
                 hardfork = "tempo:T3"
-                initial_balance = "0xffffffffffffffffffffffff"
             "#,
         )?;
 
         let config = Config::load().unwrap();
         assert_eq!(config.hardfork, Some(FoundryHardfork::Tempo(TempoHardfork::T3)));
         assert!(config.networks.is_tempo());
-        assert_eq!(config.initial_balance, Config::DEFAULT_INITIAL_BALANCE);
-        jail.set_env("FOUNDRY_INITIAL_BALANCE", "0x10");
-        let reloaded = Config::load().and_then(Config::from_provider).unwrap();
-        assert_eq!(reloaded.initial_balance, U256::from(16));
 
         Ok(())
     });

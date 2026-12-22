@@ -2513,7 +2513,7 @@
         "DAPP_INITIAL_BALANCE",
         "DAPP_TEST_INITIAL_BALANCE"
       ],
-      "description": "The balance, in wei, given to each test contract and to the accounts that deploy and call\nit.\n\nOn Tempo the default is zero because the network has no native token.\nForge sets it on the test contract before deployment, so it is available in the\nconstructor, and then resets the test `sender` and Forge's internal caller and library\ndeployer accounts to it. Write it as a decimal or hexadecimal string, such as\n`\"0xffffffffffffffffffffffff\"`; TOML integers are rejected. The `--initial-balance` flag\noverrides it."
+      "description": "The balance, in wei, given to each test contract and to the accounts that deploy and call\nit.\n\nForge tests on Tempo default to zero because Tempo has no native token. An explicit\nbalance overrides this default. Scripts keep the configured balance.\nForge sets it on the test contract before deployment, so it is available in the\nconstructor, and then resets the test `sender` and Forge's internal caller and library\ndeployer accounts to it. Write it as a decimal or hexadecimal string, such as\n`\"0xffffffffffffffffffffffff\"`; TOML integers are rejected. The `--initial-balance` flag\noverrides it."
     },
     {
       "key": "block_number",

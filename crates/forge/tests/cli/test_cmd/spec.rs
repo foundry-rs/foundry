@@ -2487,22 +2487,13 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 #[forgetest_init]
 async fn tempo_native_value_local_and_fork(prj: _, cmd: _) {
     prj.create_file("foundry.toml", "[profile.default]"); // Remove the template's explicit balance.
-    let config = prj.config_from_output(["--network", "tempo", "--initial-balance", "7"]);
-    assert_eq!(config.initial_balance, alloy_primitives::U256::from(7));
-
     prj.add_test(
         "NativeValue.t.sol",
         r#"import {TestBase} from "forge-std/Base.sol";
 
-contract Jar is TestBase {
-    constructor() payable {}
-
-    function test_tip() external {
-        vm.deal(address(this), 5);
-        vm.assertEq(address(this).balance, 5);
-        (bool ok,) = address(0xABCD).call{value: 1}("");
-        require(ok, "no funds");
-        vm.assertEq(address(0xABCD).balance, 1);
+contract Jar {
+    function pay() external returns (bool, bytes memory) {
+        return address(0xABCD).call{value: 1}("");
     }
 }
 
@@ -2510,22 +2501,33 @@ contract NativeValueTest is TestBase {
     function test_tempo() external {
         vm.assertEq(address(this).balance, 0);
         vm.assertEq(msg.sender.balance, 0);
-        vm.startStateDiffRecording();
-        Jar jar = new Jar();
-        vm.expectCall(address(0xABCD), 1, bytes(""));
         (bool ok, bytes memory data) = address(0xABCD).call{value: 1}("");
         vm.assertFalse(ok);
-        vm.assertEq(data, abi.encodeWithSignature("Error(string)", "native value transfer not allowed on Tempo"));
-        vm.assertFalse(vm.stopAndReturnStateDiff()[0].reverted);
+        vm.assertEq(data.length, 0);
 
-        vm.expectRevert("no funds");
-        jar.test_tip();
+        Jar jar = new Jar();
+        (ok, data) = jar.pay();
+        vm.assertFalse(ok);
+        vm.assertEq(data.length, 0);
 
-        vm.deal(address(this), 2);
-        vm.expectRevert("native value transfer not allowed on Tempo", 2);
-        new Jar{value: 1}();
-        new Jar{value: 1, salt: bytes32(0)}();
-        vm.assertEq(address(this).balance, 2);
+        // Manual state overrides still work and can make a nested payment succeed.
+        vm.deal(address(jar), 5);
+        (ok,) = jar.pay();
+        vm.assertTrue(ok);
+        vm.assertEq(address(jar).balance, 4);
+        vm.deal(address(jar), 1);
+    }
+
+    /// forge-config: default.networks.network = "ethereum"
+    function test_ethereum() external {
+        vm.assertEq(address(this).balance, type(uint96).max);
+        vm.deal(address(this), 1);
+    }
+
+    function test_override() external {
+        vm.assertEq(address(this).balance, type(uint96).max);
+        vm.assertEq(msg.sender.balance, type(uint96).max);
+        vm.deal(address(this), 0);
     }
 }
 "#,
@@ -2538,11 +2540,29 @@ contract NativeValueTest is TestBase {
     ] {
         cmd.forge_fuse().args(["test", "--mt", "test_tempo"]).args(args).env("RUST_LOG", "error");
         cmd.assert_success().stderr_eq(str![[r#"
-Warning: vm.deal: native value transfer not allowed on Tempo. Use forge-std's deal(token, to, amount) instead.
+Warning: vm.deal set a native balance. Tempo has no native token, so payments from this balance may succeed only in tests. Use forge-std's deal(token, to, amount) for token payments.
 
 "#]]);
     }
-    cmd.forge_fuse().args(["test", "--mt", "test_tip"]).assert_success().stderr_eq(str![""]);
+
+    // The Ethereum pass keeps its own default and does not warn on a nonzero deal.
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--mt", "test_ethereum"])
+        .assert_success()
+        .stderr_eq(str![""]);
+    // Supplying the Ethereum default explicitly must override the Tempo default.
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--network",
+            "tempo",
+            "--mt",
+            "test_override",
+            "--initial-balance",
+            "0xffffffffffffffffffffffff",
+        ])
+        .assert_success()
+        .stderr_eq(str![""]);
 }
 
 // A fork switch inside a Tempo transaction keeps the fee token the transaction resolved, so it

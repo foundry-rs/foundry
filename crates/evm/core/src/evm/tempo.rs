@@ -100,10 +100,6 @@ impl FoundryEvmNetwork for TempoEvmNetwork {
 }
 
 impl FoundryExecutionHooks for TempoEvmTypes {
-    fn test_value_error(value: alloy_primitives::U256) -> Option<&'static str> {
-        (!value.is_zero()).then_some("native value transfer not allowed on Tempo")
-    }
-
     fn tx_call_depth_offset(tx: &TempoTxEnv) -> u16 {
         u16::from(tx.is_aa())
     }
