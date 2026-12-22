@@ -27,6 +27,10 @@ struct ConstraintFacts {
     eq_classes: HashMap<SymExpr, usize>,
     neq_classes: HashSet<(usize, usize)>,
     upper_bounds: HashMap<SymExpr, U256>,
+    /// The `(small, large)` pairs of asserted unsigned order comparisons, `true` when strict.
+    order_facts: HashMap<(SymExpr, SymExpr), bool>,
+    /// The least exclusive constant upper bound `order_facts` places on each word.
+    order_bounds: HashMap<SymExpr, U256>,
 }
 
 /// Caches and the shared visit budget of one bound analysis.
@@ -97,10 +101,25 @@ impl ConstraintFacts {
                     .and_modify(|current| *current = (*current).min(bound))
                     .or_insert(bound);
             };
+        let mut order_facts = HashMap::<(SymExpr, SymExpr), bool>::default();
         let mut pending = constraints.iter().collect::<Vec<_>>();
         while let Some(constraint) = pending.pop() {
             if !known_true.insert(constraint.clone()) {
                 continue;
+            }
+            let order = match constraint.kind() {
+                SymBoolExprKind::Cmp(op, left, right) => op.unsigned_order(left, right),
+                // `!(a < b)` is `b <= a`, and `!(a <= b)` is `b < a`.
+                SymBoolExprKind::Not(inner) => match inner.kind() {
+                    SymBoolExprKind::Cmp(op, left, right) => op
+                        .unsigned_order(left, right)
+                        .map(|(small, large, strict)| (large, small, !strict)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((small, large, strict)) = order {
+                *order_facts.entry((small.clone(), large.clone())).or_default() |= strict;
             }
             match constraint.kind() {
                 SymBoolExprKind::And(values) => pending.extend(values.iter()),
@@ -194,7 +213,32 @@ impl ConstraintFacts {
                 (cl.min(cr), cl.max(cr))
             })
             .collect();
-        Self { known_true, known_false, forced_exprs, eq_classes, neq_classes, upper_bounds }
+        let mut order_bounds = HashMap::default();
+        for ((small, large), strict) in &order_facts {
+            if let Some(bound) = large.as_const()
+                && small.as_const().is_none()
+                && let Some(bound) =
+                    if *strict { Some(bound) } else { bound.checked_add(U256::ONE) }
+            {
+                let entry = order_bounds.entry(small.clone()).or_insert(bound);
+                *entry = (*entry).min(bound);
+            }
+        }
+        let mut facts = Self {
+            known_true,
+            known_false,
+            forced_exprs,
+            eq_classes,
+            neq_classes,
+            upper_bounds,
+            order_facts: HashMap::default(),
+            order_bounds,
+        };
+        for ((small, large), strict) in order_facts {
+            let pair = (facts.unmasked(&small).clone(), facts.unmasked(&large).clone());
+            *facts.order_facts.entry(pair).or_default() |= strict;
+        }
+        facts
     }
 
     fn eval_known_bool(&self, cond: &SymBoolExpr) -> Option<bool> {
@@ -229,7 +273,34 @@ impl ConstraintFacts {
                 }
                 self.class_eq(left, right)
             }
-            SymBoolExprKind::Cmp(..) => None,
+            SymBoolExprKind::Cmp(op, left, right) => {
+                let (small, large, strict) =
+                    op.unsigned_order(self.unmasked(left), self.unmasked(right))?;
+                if let Some(&fact_strict) = self.order_facts.get(&(small.clone(), large.clone()))
+                    && (fact_strict || !strict)
+                {
+                    return Some(true);
+                }
+                // `large <= small` refutes `small < large`, and `large < small` refutes both.
+                self.order_facts
+                    .get(&(large.clone(), small.clone()))
+                    .is_some_and(|&fact_strict| fact_strict || strict)
+                    .then_some(false)
+            }
+        }
+    }
+
+    /// Returns `x` for `x & (2^k - 1)` when the path bounds `x` below `2^k`.
+    fn unmasked<'a>(&self, expr: &'a SymExpr) -> &'a SymExpr {
+        if let SymExprKind::BinOp(SymBinOp::And, value, mask) = expr.kind()
+            && let Some(bits) = mask.as_const().and_then(mask_low_bits)
+            && self.order_bounds.get(value).is_some_and(|bound| {
+                U256::ONE.checked_shl(bits).is_none_or(|limit| *bound <= limit)
+            })
+        {
+            value
+        } else {
+            expr
         }
     }
 

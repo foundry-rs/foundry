@@ -3,6 +3,7 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader, Read},
+    ops::ControlFlow,
     process::{Child, ChildStdin},
     sync::{
         OnceLock,
@@ -709,6 +710,12 @@ impl SmtLibSubprocessSolver {
             }
         }
 
+        if !zero_witness && self.refuted_by_ite_split(cx, smt_constraints) {
+            trace!("is_sat: refuted by an ite split");
+            self.cache_sat_result(cache_key, false);
+            return Ok(BranchFeasibility::Unsat);
+        }
+
         self.begin_query()?;
         let _span = trace_span!(
             "solver_query",
@@ -1235,6 +1242,29 @@ impl SmtLibSubprocessSolver {
         Ok(Some(
             self.timeout.filter(|timeout| *timeout > 0).map_or(left, |timeout| timeout.min(left)),
         ))
+    }
+
+    /// Returns whether the query is false under both values of the condition of its first `Ite`,
+    /// as when it compares words from both arms of one merged branch.
+    fn refuted_by_ite_split(&mut self, cx: &mut SymCx, smt_constraints: &[SymBoolExpr]) -> bool {
+        let Some(condition) = smt_constraints.iter().find_map(|constraint| {
+            constraint
+                .visit_exprs(&mut |word| match word.kind() {
+                    SymExprKind::Ite(condition, _, _) => ControlFlow::Break(condition.clone()),
+                    _ => ControlFlow::Continue(()),
+                })
+                .break_value()
+        }) else {
+            return false;
+        };
+        let negated = condition.clone().not(cx);
+        [condition, negated].into_iter().all(|branch| {
+            let mut split = smt_constraints.to_vec();
+            split.push(branch);
+            normalize_sat_constraints(cx, &split, &mut self.normalization_cache)
+                .iter()
+                .any(|constraint| constraint.as_const() == Some(false))
+        })
     }
 }
 
