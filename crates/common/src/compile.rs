@@ -9,10 +9,7 @@ use crate::{
     term::SpinnerReporter,
 };
 use alloy_json_abi::JsonAbi;
-use comfy_table::{
-    Cell, Color, Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
+use comfy_table::{Cell, Color, Table};
 use evm2::{
     SpecId,
     constants::{
@@ -804,12 +801,7 @@ impl SizeReport {
     }
 
     fn format_table_output(&self) -> Table {
-        let mut table = Table::new();
-        if shell::is_markdown() {
-            table.load_style(ASCII_MARKDOWN);
-        } else {
-            table.load_style(ASCII_FULL.with_rounded_corners());
-        }
+        let mut table = shell::table();
 
         table.set_header(vec![
             Cell::new("Contract"),
