@@ -4,9 +4,11 @@ use super::symbolic_helpers::{
 };
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
-// MLOAD, MSTORE and MSIZE with symbolic offsets are modeled instead of reported as Stuck.
+// MLOAD, MSTORE, MSIZE, SHA3 and LOG with symbolic offsets or constrained or bounded symbolic sizes
+// are modeled instead of reported as Stuck.
 #[forgetest_init]
-fn symbolic_memory_word_ops_accept_symbolic_offsets(prj: _, cmd: _) {
+fn symbolic_memory_word_sha3_log_accept_symbolic_operands(prj: _, cmd: _) {
+    // MLOAD, MSTORE and MSIZE with symbolic offsets are modeled instead of reported as Stuck.
     prj.add_test(
         "SymbolicMload.t.sol",
         r#"
@@ -97,9 +99,122 @@ contract SymbolicMemoryEpochOrdering {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args(symbolic_test("^(checkSymbolicMload|checkConstrainedMstore|checkSymbolicMsize|checkLaterConcreteWriteWins)\\(")))
+    // SHA3 over a symbolic offset or a constrained or bounded symbolic size is modeled.
+    prj.add_test(
+        "SymbolicSha3.t.sol",
+        r#"
+contract SymbolicSha3 {
+    function checkSymbolicSha3(uint16 offset, uint256 marker) public pure {
+        bytes32 digest;
+        bytes32 expected;
+        assembly {
+            mstore(0x80, marker)
+            digest := keccak256(offset, 32)
+            expected := keccak256(0x80, 32)
+        }
+
+        if (offset == 0x80) {
+            assert(digest == expected);
+        }
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicSha3ConstrainedSize.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicSha3ConstrainedSize is Test {
+    function checkConstrainedSha3Size(uint16 size, uint256 marker) public {
+        vm.assume(size == 32);
+
+        bytes32 digest;
+        bytes32 expected;
+        assembly {
+            mstore(0x80, marker)
+            digest := keccak256(0x80, size)
+            expected := keccak256(0x80, 32)
+        }
+
+        assertEq(digest, expected);
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicSha3BoundedSize.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicSha3BoundedSize is Test {
+    function checkBoundedSha3Size(uint8 rawSize, uint256 marker) public {
+        uint256 size = uint256(rawSize & 32);
+
+        bytes32 digest;
+        bytes32 sameDigest;
+        assembly {
+            mstore(0x80, marker)
+            digest := keccak256(0x80, size)
+            sameDigest := keccak256(0x80, size)
+        }
+
+        assertEq(digest, sameDigest);
+    }
+}
+"#,
+    );
+
+    // LOG with a symbolic offset or a bounded symbolic size is modeled.
+    prj.add_test(
+        "SymbolicLogOffset.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicLogOffset is Test {
+    function checkSymbolicLogOffset(uint16 offset, uint256 marker) public {
+        vm.recordLogs();
+        assembly {
+            mstore(0x80, marker)
+            log1(offset, 32, 0x1234)
+        }
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        if (offset == 0x80) {
+            assertEq(abi.decode(logs[0].data, (uint256)), marker);
+        }
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicLogSize.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicLogSize is Test {
+    function checkSymbolicLogSize(uint8 rawSize) public {
+        uint256 size = uint256(rawSize & 3);
+
+        assembly {
+            mstore(0x80, shl(232, 0x010203))
+            log1(0x80, size, 0x1234)
+        }
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic(cmd.args(symbolic_test(
+        "^(checkSymbolicMload|checkConstrainedMstore|checkSymbolicMsize|checkLaterConcreteWriteWins|checkSymbolicSha3|checkConstrainedSha3Size|checkBoundedSha3Size|checkSymbolicLogOffset|checkSymbolicLogSize)\\(",
+    )))
     .success()
-    .stdout_eq(str![[r#"
+    .stdout_eq(
+        str![[r#"
 ...
 Ran 1 test for test/SymbolicMsizeAfterWrite.t.sol:SymbolicMsizeAfterWrite
 [PASS] checkSymbolicMsize(uint16,uint256) ([METRICS])
@@ -116,21 +231,50 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test for test/SymbolicMload.t.sol:SymbolicMload
 [PASS] checkSymbolicMload(uint16,uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicSha3BoundedSize.t.sol:SymbolicSha3BoundedSize
+[PASS] checkBoundedSha3Size(uint8,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicSha3ConstrainedSize.t.sol:SymbolicSha3ConstrainedSize
+[PASS] checkConstrainedSha3Size(uint16,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicSha3.t.sol:SymbolicSha3
+[PASS] checkSymbolicSha3(uint16,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicLogSize.t.sol:SymbolicLogSize
+[PASS] checkSymbolicLogSize(uint8) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicLogOffset.t.sol:SymbolicLogOffset
+[PASS] checkSymbolicLogOffset(uint16,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]].unordered())
+"#]]
+        .unordered(),
+    )
     .get_output()
     .stdout_lossy();
     for reason in [
         "symbolic MLOAD offset",
         "symbolic MSIZE after symbolic memory write",
         "symbolic MSTORE offset",
+        "symbolic SHA3 offset",
+        "symbolic SHA3 size",
+        "symbolic LOG offset",
+        "symbolic LOG size",
     ] {
         assert!(!stdout.contains(reason), "{stdout}");
     }
 }
 
+// Oversized memory offsets and ranges fail as in concrete execution, a zero symbolic copy size
+// leaves MSIZE unchanged, and RETURNDATACOPY with symbolic offsets, destination or bounded size,
+// MCOPY with a symbolic source and RETURN / REVERT with a bounded symbolic size are modeled.
 #[forgetest_init]
-fn symbolic_fixed_memory_access_rejects_oversized_offset(prj: _, cmd: _) {
+fn symbolic_memory_oversized_ranges_and_symbolic_copies(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicOversizedMemoryOffset.t.sol",
         r#"
@@ -203,36 +347,6 @@ contract SymbolicOversizedMemoryOffset is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(symbolic_test("check.*Oversized"))).success().stdout_eq(str![
-        [r#"
-...
-Ran 3 tests for test/SymbolicOversizedMemoryOffset.t.sol:SymbolicOversizedMemoryOffset
-[PASS] checkConstrainedOversizedMemoryAccess(uint256) ([METRICS])
-[PASS] checkOversizedCreateRanges() ([METRICS])
-[PASS] checkOversizedFixedMemoryAccesses() ([METRICS])
-Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]
-    ]);
-
-    cmd.forge_fuse();
-    let stdout = assert_symbolic(cmd.args(symbolic_test("checkMixedMemoryOffsetExploresValidSibling")))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicOversizedMemoryOffset.t.sol:SymbolicOversizedMemoryOffset
-[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=0x8ba9bb5b0000000000000000000000000000000000000000000000000000000000000000 args=[0]] checkMixedMemoryOffsetExploresValidSibling(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("counterexample did not replay"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_variable_memory_access_rejects_oversized_ranges(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicOversizedMemoryRange.t.sol",
         r#"
@@ -331,281 +445,6 @@ contract SymbolicOversizedMemoryRange {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--match-test",
-        "testOversizedVariableMemoryRanges",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicOversizedMemoryRange.t.sol:SymbolicOversizedMemoryRange
-[PASS] testOversizedVariableMemoryRanges() ([GAS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_test("checkOversizedVariableMemoryRanges")))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicOversizedMemoryRange.t.sol:SymbolicOversizedMemoryRange
-[PASS] checkOversizedVariableMemoryRanges() ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_fixed_memory_access_respects_memory_limit(prj: _, cmd: _) {
-    prj.wipe_contracts();
-    prj.update_config(|config| config.memory_limit = 4096);
-    prj.add_test(
-        "SymbolicMemoryLimit.t.sol",
-        r#"
-contract SymbolicMemoryLimit {
-    fallback() external payable {
-        assembly {
-            switch callvalue()
-            case 0 { mstore(4065, 1) }
-            case 1 { mstore8(4096, 1) }
-            case 2 { mstore(2048, 1) }
-            default { mstore8(0, 1) }
-        }
-    }
-
-    function checkMemoryLimitExactBoundaries() public pure {
-        assembly {
-            mstore(4064, 1)
-            mstore8(4095, 1)
-        }
-    }
-
-    function checkMemoryLimitFirstInvalidBoundaries() public {
-        bool wordOk;
-        bool byteOk;
-        assembly {
-            wordOk := call(gas(), address(), 0, 0, 0, 0, 0)
-            byteOk := call(gas(), address(), 1, 0, 0, 0, 0)
-        }
-        assert(!wordOk && !byteOk);
-    }
-
-    function checkMemoryLimitNestedCall() public {
-        bool ok;
-        assembly {
-            mstore(2048, 1)
-            ok := call(gas(), address(), 2, 0, 0, 0, 0)
-        }
-        assert(ok);
-    }
-
-    function checkMemoryLimitCallInputExpansion() public {
-        bool ok;
-        assembly {
-            ok := call(gas(), address(), 3, 2048, 2048, 0, 0)
-        }
-        assert(ok);
-    }
-
-    function checkMemoryLimitSymbolicCallSize(bool expand) public {
-        bool ok;
-        assembly {
-            let size := mul(expand, 2048)
-            ok := call(gas(), address(), 3, 2048, size, 0, 0)
-        }
-        assert(ok);
-    }
-
-    function wrappingCallRange() external {
-        assembly {
-            pop(call(gas(), address(), 0, not(0), 1, 0, 0))
-        }
-    }
-
-    function nestedWrappingCallRange() external {
-        this.wrappingCallRange();
-    }
-
-    function checkMemoryLimitRejectsWrappingCallRanges() public {
-        (bool directOk,) = address(this).call(abi.encodeCall(this.wrappingCallRange, ()));
-        (bool nestedOk,) = address(this).call(abi.encodeCall(this.nestedWrappingCallRange, ()));
-        assert(!directOk && !nestedOk);
-    }
-
-    function checkTopLevelMemoryLimitAtInput(uint256 x) public pure {
-        if (x == 42) {
-            assembly {
-                mstore(4065, 1)
-            }
-        }
-    }
-
-    function checkTopLevelMemoryLimitAtOffset(uint16 offset) public pure {
-        assembly {
-            mstore(offset, 1)
-        }
-    }
-}
-"#,
-    );
-
-    cmd.args(["test", "--match-test", "checkMemoryLimitNestedCall"]).assert_success();
-
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_test("checkMemoryLimit"))).success().stdout_eq(str![
-        [r#"
-...
-Ran 6 tests for test/SymbolicMemoryLimit.t.sol:SymbolicMemoryLimit
-[PASS] checkMemoryLimitCallInputExpansion() ([METRICS])
-[PASS] checkMemoryLimitExactBoundaries() ([METRICS])
-[PASS] checkMemoryLimitFirstInvalidBoundaries() ([METRICS])
-[PASS] checkMemoryLimitNestedCall() ([METRICS])
-[PASS] checkMemoryLimitRejectsWrappingCallRanges() ([METRICS])
-[PASS] checkMemoryLimitSymbolicCallSize(bool) ([METRICS])
-Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]
-    ]);
-
-    // Going past the memory limit halts, as in concrete execution, so it fails the test instead
-    // of pruning the path.
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_test("checkTopLevelMemoryLimit")))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicMemoryLimit.t.sol:SymbolicMemoryLimit
-[FAIL: EvmError: MemoryLimitOOG; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTopLevelMemoryLimitAtInput(uint256) ([METRICS])
-[FAIL: EvmError: MemoryLimitOOG; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTopLevelMemoryLimitAtOffset(uint16) ([METRICS])
-Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_mstore_accepts_unconstrained_symbolic_offset(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicMstoreUnconstrained.t.sol",
-        r#"
-contract SymbolicMstoreUnconstrained {
-    function checkSymbolicMstore(uint16 offset, uint256 marker) public pure {
-        uint256 loaded;
-        assembly {
-            mstore(offset, marker)
-            loaded := mload(0x80)
-        }
-
-        assert(loaded != 0x42);
-    }
-}
-"#,
-    );
-
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSymbolicMstore")))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicMstoreUnconstrained.t.sol:SymbolicMstoreUnconstrained
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicMstore(uint16,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic MSTORE offset"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_mstore8_accepts_unconstrained_symbolic_offset(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicMstore8Unconstrained.t.sol",
-        r#"
-contract SymbolicMstore8Unconstrained {
-    function checkSymbolicMstore8(uint16 offset, uint256 marker) public pure {
-        uint256 loaded;
-        assembly {
-            mstore8(offset, marker)
-            loaded := byte(0, mload(0x80))
-        }
-
-        assert(loaded != 0xab);
-    }
-}
-"#,
-    );
-
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSymbolicMstore8")))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicMstore8Unconstrained.t.sol:SymbolicMstore8Unconstrained
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicMstore8(uint16,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic MSTORE8 offset"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_msize_tracks_read_only_memory_expansion(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicMsizeAfterRead.t.sol",
-        r#"
-contract SymbolicMsizeAfterRead {
-    function checkReadOnlyExpansion() public {
-        uint256 afterHash;
-        uint256 afterLog;
-        uint256 afterCopy;
-        assembly {
-            pop(keccak256(0x200, 1))
-            afterHash := msize()
-            log0(0x400, 1)
-            afterLog := msize()
-            mcopy(0, 0x600, 1)
-            afterCopy := msize()
-        }
-
-        assert(afterHash == 0x220);
-        assert(afterLog == 0x420);
-        assert(afterCopy == 0x620);
-    }
-
-    function checkSymbolicReadOnlyExpansion(uint16 offset) public pure {
-        uint256 afterHash;
-        assembly {
-            pop(keccak256(offset, 1))
-            afterHash := msize()
-        }
-
-        assert(afterHash > offset);
-    }
-}
-"#,
-    );
-
-    cmd.args(["test", "--match-test", "check.*ReadOnlyExpansion"]).assert_success();
-
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_test("check.*ReadOnlyExpansion")))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicMsizeAfterRead.t.sol:SymbolicMsizeAfterRead
-[PASS] checkReadOnlyExpansion() ([METRICS])
-[PASS] checkSymbolicReadOnlyExpansion(uint16) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_msize_respects_zero_symbolic_copy_size(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicMsizeAfterCopy.t.sol",
         r#"
@@ -626,193 +465,7 @@ contract SymbolicMsizeAfterCopy {
 "#,
     );
 
-    let stdout =
-        assert_symbolic(cmd.args(symbolic_test("checkZeroLengthCopy")))
-            .failure()
-            .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicMsizeAfterCopy.t.sol:SymbolicMsizeAfterCopy
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xac831bba0000000000000000000000000000000000000000000000000000000000000000 args=[0]] checkZeroLengthCopy(uint8) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-            .get_output()
-            .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic counterexample did not replay"), "{stdout}");
-}
-
-// SHA3 over a symbolic offset or a constrained or bounded symbolic size is modeled.
-#[forgetest_init]
-fn symbolic_sha3_accepts_symbolic_operands(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicSha3.t.sol",
-        r#"
-contract SymbolicSha3 {
-    function checkSymbolicSha3(uint16 offset, uint256 marker) public pure {
-        bytes32 digest;
-        bytes32 expected;
-        assembly {
-            mstore(0x80, marker)
-            digest := keccak256(offset, 32)
-            expected := keccak256(0x80, 32)
-        }
-
-        if (offset == 0x80) {
-            assert(digest == expected);
-        }
-    }
-}
-"#,
-    );
-
-    prj.add_test(
-        "SymbolicSha3ConstrainedSize.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract SymbolicSha3ConstrainedSize is Test {
-    function checkConstrainedSha3Size(uint16 size, uint256 marker) public {
-        vm.assume(size == 32);
-
-        bytes32 digest;
-        bytes32 expected;
-        assembly {
-            mstore(0x80, marker)
-            digest := keccak256(0x80, size)
-            expected := keccak256(0x80, 32)
-        }
-
-        assertEq(digest, expected);
-    }
-}
-"#,
-    );
-
-    prj.add_test(
-        "SymbolicSha3BoundedSize.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract SymbolicSha3BoundedSize is Test {
-    function checkBoundedSha3Size(uint8 rawSize, uint256 marker) public {
-        uint256 size = uint256(rawSize & 32);
-
-        bytes32 digest;
-        bytes32 sameDigest;
-        assembly {
-            mstore(0x80, marker)
-            digest := keccak256(0x80, size)
-            sameDigest := keccak256(0x80, size)
-        }
-
-        assertEq(digest, sameDigest);
-    }
-}
-"#,
-    );
-
-    let stdout = assert_symbolic(cmd.args(symbolic_test(
-        "^(checkSymbolicSha3|checkConstrainedSha3Size|checkBoundedSha3Size)\\(",
-    )))
-    .success()
-    .stdout_eq(
-        str![[r#"
-...
-Ran 1 test for test/SymbolicSha3BoundedSize.t.sol:SymbolicSha3BoundedSize
-[PASS] checkBoundedSha3Size(uint8,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicSha3ConstrainedSize.t.sol:SymbolicSha3ConstrainedSize
-[PASS] checkConstrainedSha3Size(uint16,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicSha3.t.sol:SymbolicSha3
-[PASS] checkSymbolicSha3(uint16,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]
-        .unordered(),
-    )
-    .get_output()
-    .stdout_lossy();
-    for reason in ["symbolic SHA3 offset", "symbolic SHA3 size"] {
-        assert!(!stdout.contains(reason), "{stdout}");
-    }
-}
-
-// LOG with a symbolic offset or a bounded symbolic size is modeled.
-#[forgetest_init]
-fn symbolic_log_accepts_symbolic_operands(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicLogOffset.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract SymbolicLogOffset is Test {
-    function checkSymbolicLogOffset(uint16 offset, uint256 marker) public {
-        vm.recordLogs();
-        assembly {
-            mstore(0x80, marker)
-            log1(offset, 32, 0x1234)
-        }
-
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        assertEq(logs.length, 1);
-        if (offset == 0x80) {
-            assertEq(abi.decode(logs[0].data, (uint256)), marker);
-        }
-    }
-}
-"#,
-    );
-
-    prj.add_test(
-        "SymbolicLogSize.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract SymbolicLogSize is Test {
-    function checkSymbolicLogSize(uint8 rawSize) public {
-        uint256 size = uint256(rawSize & 3);
-
-        assembly {
-            mstore(0x80, shl(232, 0x010203))
-            log1(0x80, size, 0x1234)
-        }
-    }
-}
-"#,
-    );
-
-    let stdout = assert_symbolic(
-        cmd.args(symbolic_test("^(checkSymbolicLogOffset|checkSymbolicLogSize)\\(")),
-    )
-    .success()
-    .stdout_eq(
-        str![[r#"
-...
-Ran 1 test for test/SymbolicLogSize.t.sol:SymbolicLogSize
-[PASS] checkSymbolicLogSize(uint8) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicLogOffset.t.sol:SymbolicLogOffset
-[PASS] checkSymbolicLogOffset(uint16,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]
-        .unordered(),
-    )
-    .get_output()
-    .stdout_lossy();
-    for reason in ["symbolic LOG offset", "symbolic LOG size"] {
-        assert!(!stdout.contains(reason), "{stdout}");
-    }
-}
-
-// RETURNDATACOPY with symbolic offsets, destination or bounded size is modeled.
-#[forgetest_init]
-fn symbolic_returndatacopy_accepts_symbolic_operands(prj: _, cmd: _) {
+    // RETURNDATACOPY with symbolic offsets, destination or bounded size is modeled.
     prj.add_test(
         "SymbolicReturndataCopyConstrained.t.sol",
         r#"
@@ -971,197 +624,7 @@ contract SymbolicReturndataCopySize is Test {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args(symbolic_test("^(checkConstrainedReturndataCopy|checkSymbolicReturndataCopyOffset|checkSymbolicReturndataCopyDest|checkSymbolicReturndataCopySize)\\(")))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicReturndataCopySize.t.sol:SymbolicReturndataCopySize
-[PASS] checkSymbolicReturndataCopySize(uint8,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicReturndataCopyOffset.t.sol:SymbolicReturndataCopyOffset
-[PASS] checkSymbolicReturndataCopyOffset(uint8,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicReturndataCopyDest.t.sol:SymbolicReturndataCopyDest
-[PASS] checkSymbolicReturndataCopyDest(uint16,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicReturndataCopyConstrained.t.sol:SymbolicReturndataCopyConstrained
-[PASS] checkConstrainedReturndataCopy(uint16,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]].unordered())
-    .get_output()
-    .stdout_lossy();
-    for reason in [
-        "symbolic RETURNDATACOPY dest",
-        "symbolic RETURNDATACOPY offset",
-        "symbolic RETURNDATACOPY size",
-    ] {
-        assert!(!stdout.contains(reason), "{stdout}");
-    }
-}
-
-#[forgetest_init]
-fn symbolic_returndatacopy_reverts_on_out_of_bounds_offset_with_symbolic_size(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicReturndataCopyOobOffset.t.sol",
-        r#"
-import "forge-std/Test.sol";
-
-contract SymbolicReturndataCopyOobOffsetHelper {
-    function pair(uint256 marker) external pure returns (uint256, uint256) {
-        return (11, marker);
-    }
-}
-
-contract SymbolicReturndataCopyOobOffsetTrigger {
-    SymbolicReturndataCopyOobOffsetHelper public helper;
-
-    constructor(SymbolicReturndataCopyOobOffsetHelper _helper) {
-        helper = _helper;
-    }
-
-    function copy(uint256 offset, uint256 size) external {
-        bytes4 selector = SymbolicReturndataCopyOobOffsetHelper.pair.selector;
-        address target = address(helper);
-        assembly {
-            mstore(0x80, selector)
-            mstore(0x84, 0)
-            pop(staticcall(gas(), target, 0x80, 36, 0, 0))
-            returndatacopy(0, offset, size)
-        }
-    }
-}
-
-contract SymbolicReturndataCopyOobOffset is Test {
-    SymbolicReturndataCopyOobOffsetHelper helper;
-    SymbolicReturndataCopyOobOffsetTrigger trigger;
-
-    function setUp() public {
-        helper = new SymbolicReturndataCopyOobOffsetHelper();
-        trigger = new SymbolicReturndataCopyOobOffsetTrigger(helper);
-    }
-
-    function checkOutOfBoundsOffsetForcedZeroSizeReverts(uint256 size) public {
-        vm.assume(size <= 0);
-        vm.expectRevert();
-        trigger.copy(65, size);
-    }
-
-    function checkOutOfBoundsClearsReturnData(uint256 size) public {
-        vm.assume(size <= 0);
-        (bool ok, bytes memory data) = address(trigger).call(
-            abi.encodeCall(SymbolicReturndataCopyOobOffsetTrigger.copy, (65, size))
-        );
-        assertFalse(ok);
-        assertEq(data.length, 0);
-    }
-
-    function checkTopLevelOutOfBoundsOffset(uint8 offset) public view {
-        assembly {
-            pop(staticcall(gas(), 4, 0, 32, 0, 0))
-            returndatacopy(0, offset, 32)
-        }
-    }
-}
-"#,
-    );
-
-    assert_symbolic_witness(cmd.args(symbolic_test(
-        "checkOutOfBoundsOffsetForcedZeroSizeReverts|checkOutOfBoundsClearsReturnData",
-    )))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicReturndataCopyOobOffset.t.sol:SymbolicReturndataCopyOobOffset
-[PASS] checkOutOfBoundsClearsReturnData(uint256) ([METRICS])
-[PASS] checkOutOfBoundsOffsetForcedZeroSizeReverts(uint256) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-
-    // Copying past the return data halts, as in concrete execution, so it fails the test.
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_test("checkTopLevelOutOfBoundsOffset")))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicReturndataCopyOobOffset.t.sol:SymbolicReturndataCopyOobOffset
-[FAIL: EvmError: OutOfOffset; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTopLevelOutOfBoundsOffset(uint8) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_return_revert_accept_symbolic_offset(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicReturnRevertOffset.t.sol",
-        r#"
-contract SymbolicReturnRevertHelper {
-    function ret(uint16 offset, uint256 marker) external pure returns (uint256) {
-        assembly {
-            mstore(0x80, marker)
-            return(offset, 32)
-        }
-    }
-
-    function rev(uint16 offset, uint256 marker) external pure {
-        assembly {
-            mstore(0x80, marker)
-            revert(offset, 32)
-        }
-    }
-}
-
-contract SymbolicReturnRevertOffset {
-    SymbolicReturnRevertHelper helper;
-
-    function setUp() public {
-        helper = new SymbolicReturnRevertHelper();
-    }
-
-    function checkSymbolicReturnOffset(uint16 offset, uint256 marker) public view {
-        uint256 value = helper.ret(offset, marker);
-        if (offset == 0x80) {
-            assert(value == marker);
-        }
-    }
-
-    function checkSymbolicRevertOffset(uint16 offset, uint256 marker) public view {
-        (bool ok, bytes memory data) =
-            address(helper).staticcall(abi.encodeCall(SymbolicReturnRevertHelper.rev, (offset, marker)));
-        assert(!ok);
-        if (offset == 0x80) {
-            assert(abi.decode(data, (uint256)) == marker);
-        }
-    }
-}
-"#,
-    );
-
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicReturnRevertOffset")))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicReturnRevertOffset.t.sol:SymbolicReturnRevertOffset
-[PASS] checkSymbolicReturnOffset(uint16,uint256) ([METRICS])
-[PASS] checkSymbolicRevertOffset(uint16,uint256) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-        .get_output()
-        .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic RETURN offset"), "{stdout}");
-    assert!(!stdout.contains("symbolic REVERT offset"), "{stdout}");
-}
-
-// MCOPY with a symbolic source and RETURN / REVERT with a bounded symbolic size are modeled.
-#[forgetest_init]
-fn symbolic_mcopy_return_revert_accept_symbolic_operands(prj: _, cmd: _) {
+    // MCOPY with a symbolic source and RETURN / REVERT with a bounded symbolic size are modeled.
     prj.add_test(
         "SymbolicMcopy.t.sol",
         r#"
@@ -1256,13 +719,59 @@ contract SymbolicRevertSize {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args(symbolic_test(
-        "^(checkSymbolicMcopy|checkSymbolicReturnSize|checkSymbolicRevertSize)\\(",
-    )))
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--match-test",
+        "testOversizedVariableMemoryRanges",
+    ]))
     .success()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicOversizedMemoryRange.t.sol:SymbolicOversizedMemoryRange
+[PASS] testOversizedVariableMemoryRanges() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse();
+    let stdout = assert_symbolic(cmd.args(symbolic_test(
+        "^(check.*Oversized.*|checkMixedMemoryOffsetExploresValidSibling|checkZeroLengthCopy|checkConstrainedReturndataCopy|checkSymbolicReturndataCopyOffset|checkSymbolicReturndataCopyDest|checkSymbolicReturndataCopySize|checkSymbolicMcopy|checkSymbolicReturnSize|checkSymbolicRevertSize)\\(",
+    )))
+    .failure()
     .stdout_eq(
         str![[r#"
 ...
+Ran 4 tests for test/SymbolicOversizedMemoryOffset.t.sol:SymbolicOversizedMemoryOffset
+[PASS] checkConstrainedOversizedMemoryAccess(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=0x8ba9bb5b0000000000000000000000000000000000000000000000000000000000000000 args=[0]] checkMixedMemoryOffsetExploresValidSibling(uint256) ([METRICS])
+[PASS] checkOversizedCreateRanges() ([METRICS])
+[PASS] checkOversizedFixedMemoryAccesses() ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicOversizedMemoryRange.t.sol:SymbolicOversizedMemoryRange
+[PASS] checkOversizedVariableMemoryRanges() ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicMsizeAfterCopy.t.sol:SymbolicMsizeAfterCopy
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xac831bba0000000000000000000000000000000000000000000000000000000000000000 args=[0]] checkZeroLengthCopy(uint8) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicReturndataCopySize.t.sol:SymbolicReturndataCopySize
+[PASS] checkSymbolicReturndataCopySize(uint8,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicReturndataCopyOffset.t.sol:SymbolicReturndataCopyOffset
+[PASS] checkSymbolicReturndataCopyOffset(uint8,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicReturndataCopyDest.t.sol:SymbolicReturndataCopyDest
+[PASS] checkSymbolicReturndataCopyDest(uint16,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicReturndataCopyConstrained.t.sol:SymbolicReturndataCopyConstrained
+[PASS] checkConstrainedReturndataCopy(uint16,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
 Ran 1 test for test/SymbolicRevertSize.t.sol:SymbolicRevertSize
 [PASS] checkSymbolicRevertSize(uint8,uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
@@ -1280,43 +789,320 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     )
     .get_output()
     .stdout_lossy();
-    for reason in ["symbolic MCOPY src", "symbolic RETURN size", "symbolic REVERT size"] {
+    for reason in [
+        "counterexample did not replay",
+        "symbolic RETURNDATACOPY dest",
+        "symbolic RETURNDATACOPY offset",
+        "symbolic RETURNDATACOPY size",
+        "symbolic MCOPY src",
+        "symbolic RETURN size",
+        "symbolic REVERT size",
+    ] {
         assert!(!stdout.contains(reason), "{stdout}");
     }
 }
 
-// A chain of hashes over the previous hash shares every earlier preimage. Naming and searching such
-// expressions must stay linear in the chain length; before the fix, six rounds ran out of memory.
 #[forgetest_init]
-fn symbolic_chained_keccak_stays_linear(prj: _, cmd: _) {
+fn symbolic_fixed_memory_access_respects_memory_limit(prj: _, cmd: _) {
+    prj.wipe_contracts();
+    prj.update_config(|config| config.memory_limit = 4096);
     prj.add_test(
-        "SymbolicKeccakChain.t.sol",
+        "SymbolicMemoryLimit.t.sol",
         r#"
-contract SymbolicKeccakChain {
-    uint256 public sink;
-
-    function checkKeccakChain(uint256 seed) external {
-        uint256 s = seed;
-        for (uint256 i; i < 16; ++i) {
-            s = uint256(keccak256(abi.encode(s))) + 1;
+contract SymbolicMemoryLimit {
+    fallback() external payable {
+        assembly {
+            switch callvalue()
+            case 0 { mstore(4065, 1) }
+            case 1 { mstore8(4096, 1) }
+            case 2 { mstore(2048, 1) }
+            default { mstore8(0, 1) }
         }
-        sink = s;
+    }
+
+    function checkMemoryLimitExactBoundaries() public pure {
+        assembly {
+            mstore(4064, 1)
+            mstore8(4095, 1)
+        }
+    }
+
+    function checkMemoryLimitFirstInvalidBoundaries() public {
+        bool wordOk;
+        bool byteOk;
+        assembly {
+            wordOk := call(gas(), address(), 0, 0, 0, 0, 0)
+            byteOk := call(gas(), address(), 1, 0, 0, 0, 0)
+        }
+        assert(!wordOk && !byteOk);
+    }
+
+    function checkMemoryLimitNestedCall() public {
+        bool ok;
+        assembly {
+            mstore(2048, 1)
+            ok := call(gas(), address(), 2, 0, 0, 0, 0)
+        }
+        assert(ok);
+    }
+
+    function checkMemoryLimitCallInputExpansion() public {
+        bool ok;
+        assembly {
+            ok := call(gas(), address(), 3, 2048, 2048, 0, 0)
+        }
+        assert(ok);
+    }
+
+    function checkMemoryLimitSymbolicCallSize(bool expand) public {
+        bool ok;
+        assembly {
+            let size := mul(expand, 2048)
+            ok := call(gas(), address(), 3, 2048, size, 0, 0)
+        }
+        assert(ok);
+    }
+
+    function wrappingCallRange() external {
+        assembly {
+            pop(call(gas(), address(), 0, not(0), 1, 0, 0))
+        }
+    }
+
+    function nestedWrappingCallRange() external {
+        this.wrappingCallRange();
+    }
+
+    function checkMemoryLimitRejectsWrappingCallRanges() public {
+        (bool directOk,) = address(this).call(abi.encodeCall(this.wrappingCallRange, ()));
+        (bool nestedOk,) = address(this).call(abi.encodeCall(this.nestedWrappingCallRange, ()));
+        assert(!directOk && !nestedOk);
+    }
+
+    function checkTopLevelMemoryLimitAtInput(uint256 x) public pure {
+        if (x == 42) {
+            assembly {
+                mstore(4065, 1)
+            }
+        }
+    }
+
+    function checkTopLevelMemoryLimitAtOffset(uint16 offset) public pure {
+        assembly {
+            mstore(offset, 1)
+        }
     }
 }
 "#,
     );
 
-    cmd.args(symbolic_test("checkKeccakChain")).assert_success().stdout_eq(str![[r#"
+    cmd.args(["test", "--match-test", "checkMemoryLimitNestedCall"]).assert_success();
+
+    cmd.forge_fuse();
+    // Going past the memory limit halts, as in concrete execution, so the top-level checks fail
+    // instead of pruning the path.
+    assert_symbolic_witness(cmd.args(symbolic_test("MemoryLimit"))).failure().stdout_eq(str![[r#"
 ...
-[PASS] checkKeccakChain(uint256) [..]
+Ran 8 tests for test/SymbolicMemoryLimit.t.sol:SymbolicMemoryLimit
+[PASS] checkMemoryLimitCallInputExpansion() ([METRICS])
+[PASS] checkMemoryLimitExactBoundaries() ([METRICS])
+[PASS] checkMemoryLimitFirstInvalidBoundaries() ([METRICS])
+[PASS] checkMemoryLimitNestedCall() ([METRICS])
+[PASS] checkMemoryLimitRejectsWrappingCallRanges() ([METRICS])
+[PASS] checkMemoryLimitSymbolicCallSize(bool) ([METRICS])
+[FAIL: EvmError: MemoryLimitOOG; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTopLevelMemoryLimitAtInput(uint256) ([METRICS])
+[FAIL: EvmError: MemoryLimitOOG; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTopLevelMemoryLimitAtOffset(uint16) ([METRICS])
+Suite result: FAILED. 6 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
 
-// MSTORE8 keeps only the low byte of a full word, as Solady `LibString` does with hex tables, and
-// reads past the end of code or calldata are zero even at offsets near `u64::MAX`.
+// MSTORE, MSTORE8, RETURN and REVERT accept unconstrained symbolic offsets, read-only accesses
+// expand MSIZE, MSTORE8 keeps only the low byte of a full word, as Solady `LibString` does with hex
+// tables, reads past the end of code or calldata are zero even at offsets near `u64::MAX`, and
+// RETURNDATACOPY past the return data reverts or halts as in concrete execution.
 #[forgetest_init]
-fn symbolic_byte_reads_match_evm_at_word_and_offset_limits(prj: _, cmd: _) {
+fn symbolic_memory_unconstrained_offsets_and_read_limits(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMstoreUnconstrained.t.sol",
+        r#"
+contract SymbolicMstoreUnconstrained {
+    function checkSymbolicMstore(uint16 offset, uint256 marker) public pure {
+        uint256 loaded;
+        assembly {
+            mstore(offset, marker)
+            loaded := mload(0x80)
+        }
+
+        assert(loaded != 0x42);
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicMstore8Unconstrained.t.sol",
+        r#"
+contract SymbolicMstore8Unconstrained {
+    function checkSymbolicMstore8(uint16 offset, uint256 marker) public pure {
+        uint256 loaded;
+        assembly {
+            mstore8(offset, marker)
+            loaded := byte(0, mload(0x80))
+        }
+
+        assert(loaded != 0xab);
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicMsizeAfterRead.t.sol",
+        r#"
+contract SymbolicMsizeAfterRead {
+    function checkReadOnlyExpansion() public {
+        uint256 afterHash;
+        uint256 afterLog;
+        uint256 afterCopy;
+        assembly {
+            pop(keccak256(0x200, 1))
+            afterHash := msize()
+            log0(0x400, 1)
+            afterLog := msize()
+            mcopy(0, 0x600, 1)
+            afterCopy := msize()
+        }
+
+        assert(afterHash == 0x220);
+        assert(afterLog == 0x420);
+        assert(afterCopy == 0x620);
+    }
+
+    function checkSymbolicReadOnlyExpansion(uint16 offset) public pure {
+        uint256 afterHash;
+        assembly {
+            pop(keccak256(offset, 1))
+            afterHash := msize()
+        }
+
+        assert(afterHash > offset);
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicReturndataCopyOobOffset.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicReturndataCopyOobOffsetHelper {
+    function pair(uint256 marker) external pure returns (uint256, uint256) {
+        return (11, marker);
+    }
+}
+
+contract SymbolicReturndataCopyOobOffsetTrigger {
+    SymbolicReturndataCopyOobOffsetHelper public helper;
+
+    constructor(SymbolicReturndataCopyOobOffsetHelper _helper) {
+        helper = _helper;
+    }
+
+    function copy(uint256 offset, uint256 size) external {
+        bytes4 selector = SymbolicReturndataCopyOobOffsetHelper.pair.selector;
+        address target = address(helper);
+        assembly {
+            mstore(0x80, selector)
+            mstore(0x84, 0)
+            pop(staticcall(gas(), target, 0x80, 36, 0, 0))
+            returndatacopy(0, offset, size)
+        }
+    }
+}
+
+contract SymbolicReturndataCopyOobOffset is Test {
+    SymbolicReturndataCopyOobOffsetHelper helper;
+    SymbolicReturndataCopyOobOffsetTrigger trigger;
+
+    function setUp() public {
+        helper = new SymbolicReturndataCopyOobOffsetHelper();
+        trigger = new SymbolicReturndataCopyOobOffsetTrigger(helper);
+    }
+
+    function checkOutOfBoundsOffsetForcedZeroSizeReverts(uint256 size) public {
+        vm.assume(size <= 0);
+        vm.expectRevert();
+        trigger.copy(65, size);
+    }
+
+    function checkOutOfBoundsClearsReturnData(uint256 size) public {
+        vm.assume(size <= 0);
+        (bool ok, bytes memory data) = address(trigger).call(
+            abi.encodeCall(SymbolicReturndataCopyOobOffsetTrigger.copy, (65, size))
+        );
+        assertFalse(ok);
+        assertEq(data.length, 0);
+    }
+
+    function checkTopLevelOutOfBoundsOffset(uint8 offset) public view {
+        assembly {
+            pop(staticcall(gas(), 4, 0, 32, 0, 0))
+            returndatacopy(0, offset, 32)
+        }
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicReturnRevertOffset.t.sol",
+        r#"
+contract SymbolicReturnRevertHelper {
+    function ret(uint16 offset, uint256 marker) external pure returns (uint256) {
+        assembly {
+            mstore(0x80, marker)
+            return(offset, 32)
+        }
+    }
+
+    function rev(uint16 offset, uint256 marker) external pure {
+        assembly {
+            mstore(0x80, marker)
+            revert(offset, 32)
+        }
+    }
+}
+
+contract SymbolicReturnRevertOffset {
+    SymbolicReturnRevertHelper helper;
+
+    function setUp() public {
+        helper = new SymbolicReturnRevertHelper();
+    }
+
+    function checkSymbolicReturnOffset(uint16 offset, uint256 marker) public view {
+        uint256 value = helper.ret(offset, marker);
+        if (offset == 0x80) {
+            assert(value == marker);
+        }
+    }
+
+    function checkSymbolicRevertOffset(uint16 offset, uint256 marker) public view {
+        (bool ok, bytes memory data) =
+            address(helper).staticcall(abi.encodeCall(SymbolicReturnRevertHelper.rev, (offset, marker)));
+        assert(!ok);
+        if (offset == 0x80) {
+            assert(abi.decode(data, (uint256)) == marker);
+        }
+    }
+}
+"#,
+    );
+
+    // MSTORE8 keeps only the low byte of a full word, as Solady `LibString` does with hex tables,
+    // and reads past the end of code or calldata are zero even at offsets near `u64::MAX`.
     prj.add_test(
         "SymbolicByteLimits.t.sol",
         r#"
@@ -1370,17 +1156,87 @@ contract SymbolicByteLimits {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicByteLimits"))).success().stdout_eq(
+    cmd.args(["test", "--match-test", "check.*ReadOnlyExpansion"]).assert_success();
+
+    cmd.forge_fuse();
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_test(
+        "^(checkSymbolicMstore|checkSymbolicMstore8|check.*ReadOnlyExpansion|checkOutOfBoundsOffsetForcedZeroSizeReverts|checkOutOfBoundsClearsReturnData|checkTopLevelOutOfBoundsOffset|checkSymbolicReturnOffset|checkSymbolicRevertOffset|checkCalldataloadFarPastEndIsZero|checkCodecopyFarPastEndIsZero|checkMstore8StoresLowByte)\\(",
+    )))
+    .failure()
+    .stdout_eq(
         str![[r#"
 ...
+Ran 1 test for test/SymbolicMstoreUnconstrained.t.sol:SymbolicMstoreUnconstrained
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicMstore(uint16,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicMstore8Unconstrained.t.sol:SymbolicMstore8Unconstrained
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicMstore8(uint16,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 2 tests for test/SymbolicMsizeAfterRead.t.sol:SymbolicMsizeAfterRead
+[PASS] checkReadOnlyExpansion() ([METRICS])
+[PASS] checkSymbolicReadOnlyExpansion(uint16) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 3 tests for test/SymbolicReturndataCopyOobOffset.t.sol:SymbolicReturndataCopyOobOffset
+[PASS] checkOutOfBoundsClearsReturnData(uint256) ([METRICS])
+[PASS] checkOutOfBoundsOffsetForcedZeroSizeReverts(uint256) ([METRICS])
+[FAIL: EvmError: OutOfOffset; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTopLevelOutOfBoundsOffset(uint8) ([METRICS])
+Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 2 tests for test/SymbolicReturnRevertOffset.t.sol:SymbolicReturnRevertOffset
+[PASS] checkSymbolicReturnOffset(uint16,uint256) ([METRICS])
+[PASS] checkSymbolicRevertOffset(uint16,uint256) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+
 Ran 3 tests for test/SymbolicByteLimits.t.sol:SymbolicByteLimits
 [PASS] checkCalldataloadFarPastEndIsZero(uint256) ([METRICS])
 [PASS] checkCodecopyFarPastEndIsZero() ([METRICS])
 [PASS] checkMstore8StoresLowByte() ([METRICS])
 Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]],
+"#]]
+        .unordered(),
+    )
+    .get_output()
+    .stdout_lossy();
+    for reason in [
+        "symbolic MSTORE offset",
+        "symbolic MSTORE8 offset",
+        "symbolic RETURN offset",
+        "symbolic REVERT offset",
+    ] {
+        assert!(!stdout.contains(reason), "{stdout}");
+    }
+}
+
+// A chain of hashes over the previous hash shares every earlier preimage. Naming and searching such
+// expressions must stay linear in the chain length; before the fix, six rounds ran out of memory.
+#[forgetest_init]
+fn symbolic_chained_keccak_stays_linear(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicKeccakChain.t.sol",
+        r#"
+contract SymbolicKeccakChain {
+    uint256 public sink;
+
+    function checkKeccakChain(uint256 seed) external {
+        uint256 s = seed;
+        for (uint256 i; i < 16; ++i) {
+            s = uint256(keccak256(abi.encode(s))) + 1;
+        }
+        sink = s;
+    }
+}
+"#,
     );
+
+    cmd.args(symbolic_test("checkKeccakChain")).assert_success().stdout_eq(str![[r#"
+...
+[PASS] checkKeccakChain(uint256) [..]
+...
+"#]]);
 }
 
 // Decoding a returned `bytes` of symbolic length loads its memory pointer byte by byte. Once the
@@ -1448,12 +1304,7 @@ contract SymbolicLengthArrayCopy is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicLengthArrayCopy",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicLengthArrayCopy")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1591,12 +1442,7 @@ contract SymbolicPastEndCalldataCopy {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkCleanAllocationZeroInit|checkDirtyMemoryZeroedAndNeighborsPreserved|checkBranchedPastEndOffsetZeroFills|checkSolverProvedPastEndCalldataCopy",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkCleanAllocationZeroInit|checkDirtyMemoryZeroedAndNeighborsPreserved|checkBranchedPastEndOffsetZeroFills|checkSolverProvedPastEndCalldataCopy")))
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -1610,12 +1456,7 @@ Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkInBoundsCalldataCopyStillCapsSymbolicSize",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkInBoundsCalldataCopyStillCapsSymbolicSize")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1626,12 +1467,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkPastEndCalldataCopyEnforcesMemoryLimit",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkPastEndCalldataCopyEnforcesMemoryLimit")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -1719,51 +1555,16 @@ contract SymbolicPastEndCodeCopy {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkLegacyAllocationZeroInit|checkSolverProvedPastEndCodeCopy",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicPastEndCodeCopy")))
+        .failure()
+        .stdout_eq(str![[r#"
 ...
-Ran 2 tests for test/SymbolicPastEndCodeCopy.t.sol:SymbolicPastEndCodeCopy
-[PASS] checkLegacyAllocationZeroInit(uint256,uint256) ([METRICS])
-[PASS] checkSolverProvedPastEndCodeCopy(uint16,uint16,uint256) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkInBoundsCodeCopyStillCapsSymbolicSize",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicPastEndCodeCopy.t.sol:SymbolicPastEndCodeCopy
+Ran 4 tests for test/SymbolicPastEndCodeCopy.t.sol:SymbolicPastEndCodeCopy
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CODECOPY size] checkInBoundsCodeCopyStillCapsSymbolicSize(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkPastEndCodeCopyEnforcesMemoryLimit",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicPastEndCodeCopy.t.sol:SymbolicPastEndCodeCopy
+[PASS] checkLegacyAllocationZeroInit(uint256,uint256) ([METRICS])
 [FAIL: EvmError: MemoryLimitOOG; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPastEndCodeCopyEnforcesMemoryLimit(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkSolverProvedPastEndCodeCopy(uint16,uint16,uint256) ([METRICS])
+Suite result: FAILED. 2 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
