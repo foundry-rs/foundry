@@ -380,12 +380,12 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                 let limit = calldata_variant_limit(self.config);
                 let mut variants = Vec::new();
                 for len in lengths {
-                    for (state, elements) in self.array_elements_variants(
+                    for (state, elements) in self.elements_variants(
                         state.clone(),
                         &name,
                         &path,
-                        inner,
-                        len as usize,
+                        std::iter::repeat_n(&**inner, len as usize),
+                        AbiInputPath::element,
                     )? {
                         push_variant(
                             &mut variants,
@@ -396,21 +396,22 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
                 }
                 variants
             }
-            DynSolType::FixedArray(inner, len) => {
-                self.array_elements_variants(state, &name, &path, inner, *len).map(|variants| {
+            DynSolType::FixedArray(inner, len) => self
+                .elements_variants(
+                    state,
+                    &name,
+                    &path,
+                    std::iter::repeat_n(&**inner, *len),
+                    AbiInputPath::element,
+                )
+                .map(|variants| {
                     variants
                         .into_iter()
                         .map(|(state, elements)| (state, SymbolicAbiValue::FixedArray { elements }))
                         .collect()
-                })?
-            }
-            DynSolType::Tuple(types) => self
-                .tuple_elements_variants(state, &name, &path, types)?
-                .into_iter()
-                .map(|(state, elements)| (state, SymbolicAbiValue::Tuple { elements }))
-                .collect(),
-            DynSolType::CustomStruct { tuple, .. } => self
-                .tuple_elements_variants(state, &name, &path, tuple)?
+                })?,
+            DynSolType::Tuple(types) | DynSolType::CustomStruct { tuple: types, .. } => self
+                .elements_variants(state, &name, &path, types.iter(), AbiInputPath::member)?
                 .into_iter()
                 .map(|(state, elements)| (state, SymbolicAbiValue::Tuple { elements }))
                 .collect(),
@@ -422,46 +423,23 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         })
     }
 
-    pub(super) fn array_elements_variants(
+    /// Returns the variants of a sequence of `types`, naming element `idx` `{name}_{idx}` at the
+    /// path `child_path` returns.
+    pub(super) fn elements_variants<'t>(
         &mut self,
         state: SymbolicAbiState,
         name: &str,
         path: &AbiInputPath,
-        inner: &DynSolType,
-        len: usize,
-    ) -> Result<Vec<(SymbolicAbiState, Vec<SymbolicAbiValue>)>, SymbolicError> {
-        let limit = calldata_variant_limit(self.config);
-        let mut variants = vec![(state, Vec::with_capacity(len))];
-        for idx in 0..len {
-            let mut next_variants = Vec::new();
-            for (state, elements) in variants {
-                for (state, value) in
-                    self.value_variants(state, format!("{name}_{idx}"), path.element(idx), inner)?
-                {
-                    let mut elements = elements.clone();
-                    elements.push(value);
-                    push_variant(&mut next_variants, (state, elements), limit)?;
-                }
-            }
-            variants = next_variants;
-        }
-        Ok(variants)
-    }
-
-    pub(super) fn tuple_elements_variants(
-        &mut self,
-        state: SymbolicAbiState,
-        name: &str,
-        path: &AbiInputPath,
-        types: &[DynSolType],
+        types: impl ExactSizeIterator<Item = &'t DynSolType>,
+        child_path: fn(&AbiInputPath, usize) -> AbiInputPath,
     ) -> Result<Vec<(SymbolicAbiState, Vec<SymbolicAbiValue>)>, SymbolicError> {
         let limit = calldata_variant_limit(self.config);
         let mut variants = vec![(state, Vec::with_capacity(types.len()))];
-        for (idx, ty) in types.iter().enumerate() {
+        for (idx, ty) in types.enumerate() {
             let mut next_variants = Vec::new();
             for (state, elements) in variants {
                 for (state, value) in
-                    self.value_variants(state, format!("{name}_{idx}"), path.member(idx), ty)?
+                    self.value_variants(state, format!("{name}_{idx}"), child_path(path, idx), ty)?
                 {
                     let mut elements = elements.clone();
                     elements.push(value);
