@@ -2,7 +2,7 @@
 
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_evm::hardfork::TempoHardfork;
-use foundry_test_utils::{forgetest, str, util::OutputExt};
+use foundry_test_utils::{TestCommand, forgetest, str, util::OutputExt};
 
 // Returns `calldataload(4) + 1` with the addition's operands in either order.
 const ADD_ONE: &str = "0x60043560010160005260206000f3";
@@ -13,41 +13,52 @@ const OR_ONE: &str = "0x60043560011760005260206000f3";
 const STORE: &str = "0x60043560005500";
 const STORE_AND_CLEAR: &str = "0x600435600055600060015500";
 
-#[forgetest]
-fn equivalence_proves_commuted_addition(cmd: _) {
-    let out = cmd
-        .args(["equivalence", "--code-a", ADD_ONE, "--code-b", ADD_ONE_COMMUTED])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Equivalent: no explored input distinguishes"), "{out}");
+fn equivalence<'a>(
+    cmd: &'a mut TestCommand,
+    code_a: &str,
+    code_b: &str,
+    args: &[&str],
+) -> &'a mut TestCommand {
+    cmd.forge_fuse().args(["equivalence", "--code-a", code_a, "--code-b", code_b]).args(args)
+}
+
+fn assert_equivalent(cmd: &mut TestCommand, code_a: &str, code_b: &str, args: &[&str]) {
+    equivalence(cmd, code_a, code_b, args).assert_success().stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+}
+
+/// Asserts a replayed counterexample and returns stdout.
+fn not_equivalent(cmd: &mut TestCommand, code_a: &str, code_b: &str, args: &[&str]) -> String {
+    let out = equivalence(cmd, code_a, code_b, args).assert_failure().get_output().stdout_lossy();
+    assert!(out.contains("Not equivalent: the contracts differ on calldata 0x"), "{out}");
+    out
+}
+
+fn deployed_bytecodes<const N: usize>(cmd: &mut TestCommand, contracts: [&str; N]) -> [String; N] {
+    contracts.map(|contract| {
+        cmd.forge_fuse()
+            .args(["inspect", contract, "deployedBytecode"])
+            .assert_success()
+            .get_output()
+            .stdout_lossy()
+            .trim()
+            .to_string()
+    })
 }
 
 #[forgetest]
-fn equivalence_reports_replayed_counterexample(cmd: _) {
-    let out = cmd
-        .args(["equivalence", "--code-a", ADD_ONE, "--code-b", OR_ONE])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Not equivalent: the contracts differ on calldata 0x"), "{out}");
+fn equivalence_proves_and_refutes_add_one(cmd: _) {
+    assert_equivalent(&mut cmd, ADD_ONE, ADD_ONE_COMMUTED, &[]);
+
+    let out = not_equivalent(&mut cmd, ADD_ONE, OR_ONE, &[]);
     assert!(out.contains("code-a: returned 0x"), "{out}");
     assert!(out.contains("code-b: returned 0x"), "{out}");
-}
 
-#[forgetest]
-fn equivalence_limits_calldata_to_signature(cmd: _) {
-    let out = cmd
-        .args([
-            "equivalence",
-            "--code-a",
-            ADD_ONE,
-            "--code-b",
-            OR_ONE,
-            "--sig",
-            "f(uint256)",
-            "--json",
-        ])
+    // `--sig` limits the calldata to the signature.
+    let out = equivalence(&mut cmd, ADD_ONE, OR_ONE, &["--sig", "f(uint256)", "--json"])
         .assert_failure()
         .get_output()
         .stdout_lossy();
@@ -60,23 +71,18 @@ fn equivalence_limits_calldata_to_signature(cmd: _) {
 #[forgetest]
 fn equivalence_compares_storage_from_empty_or_symbolic_state(cmd: _) {
     // Clearing an empty slot changes nothing when storage starts empty.
-    cmd.args(["equivalence", "--code-a", STORE, "--code-b", STORE_AND_CLEAR, "--empty-storage"])
-        .assert_success();
+    assert_equivalent(&mut cmd, STORE, STORE_AND_CLEAR, &["--empty-storage"]);
 
     // From arbitrary storage, the default, slot 1 may hold a value that only the second code
     // clears.
-    let out = cmd
-        .forge_fuse()
-        .args(["equivalence", "--code-a", STORE, "--code-b", STORE_AND_CLEAR])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
+    let out = not_equivalent(&mut cmd, STORE, STORE_AND_CLEAR, &[]);
     assert!(out.contains("storage slot 0x1: code-a "), "{out}");
     assert!(out.contains(", code-b 0x0"), "{out}");
 }
 
+// Checked against unchecked arithmetic, and reads of aliased mapping keys.
 #[forgetest]
-fn equivalence_finds_checked_overflow_in_solidity(prj: _, cmd: _) {
+fn equivalence_compares_solidity_storage_accesses(prj: _, cmd: _) {
     prj.add_source(
         "Counters.sol",
         r#"
@@ -93,31 +99,65 @@ contract Unchecked {
 }
 "#,
     );
-    let checked = cmd
-        .args(["inspect", "Checked", "deployedBytecode"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let unchecked = cmd
-        .forge_fuse()
-        .args(["inspect", "Unchecked", "deployedBytecode"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    let (checked, unchecked) = (checked.trim().to_string(), unchecked.trim().to_string());
+    prj.add_source(
+        "Registry.sol",
+        r#"
+abstract contract Registry {
+    mapping(address => uint256) idOf;
+    mapping(uint256 => uint256) dataOf;
+
+    function load(uint256 raw) internal view returns (uint256 again) {
+        uint256 id = idOf[address(uint160(raw))];
+        // Reaches `id` through the key of another read before constraining it directly.
+        require(dataOf[id] > 5);
+        require(id != 0);
+        assembly {
+            mstore(0, raw)
+            mstore(32, idOf.slot)
+            again := sload(keccak256(0, 64))
+        }
+    }
+}
+
+contract Clean is Registry {
+    function probe(uint256 raw) external view returns (bool) {
+        require(raw < 2 ** 160);
+        return load(raw) == 0;
+    }
+}
+
+contract CleanFalse is Registry {
+    function probe(uint256 raw) external view returns (bool) {
+        require(raw < 2 ** 160);
+        load(raw);
+        return false;
+    }
+}
+
+contract Dirty is Registry {
+    function probe(uint256 raw) external view returns (bool) {
+        return load(raw) == 0;
+    }
+}
+
+contract DirtyFalse is Registry {
+    function probe(uint256 raw) external view returns (bool) {
+        load(raw);
+        return false;
+    }
+}
+"#,
+    );
+    let [checked, unchecked, clean, clean_false, dirty, dirty_false] = deployed_bytecodes(
+        &mut cmd,
+        ["Checked", "Unchecked", "Clean", "CleanFalse", "Dirty", "DirtyFalse"],
+    );
 
     // From empty storage one call cannot overflow the counter.
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", &checked, "--code-b", &unchecked, "--empty-storage"])
-        .assert_success();
+    assert_equivalent(&mut cmd, &checked, &unchecked, &["--empty-storage"]);
 
     // From arbitrary storage the checked increment reverts with Panic(0x11) where the other wraps.
-    let out = cmd
-        .forge_fuse()
-        .args(["equivalence", "--code-a", &checked, "--code-b", &unchecked])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
+    let out = not_equivalent(&mut cmd, &checked, &unchecked, &[]);
     assert!(
         out.contains(
             "code-a: reverted with \
@@ -126,16 +166,11 @@ contract Unchecked {
         "{out}"
     );
     assert!(out.contains("code-b: returned no data"), "{out}");
-}
 
-fn deployed_bytecode(cmd: &mut foundry_test_utils::TestCommand, contract: &str) -> String {
-    cmd.forge_fuse()
-        .args(["inspect", contract, "deployedBytecode"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy()
-        .trim()
-        .to_string()
+    // Both reads load the same slot, which is not zero.
+    assert_equivalent(&mut cmd, &clean, &clean_false, &["--sig", "probe(uint256)"]);
+    // With dirty upper bits, the raw word addresses another slot.
+    not_equivalent(&mut cmd, &dirty, &dirty_false, &["--sig", "probe(uint256)"]);
 }
 
 #[forgetest]
@@ -165,16 +200,11 @@ contract EmitAfterLoop {
 }
 "#,
     );
-    let emit = deployed_bytecode(&mut cmd, "Emit");
-    let off_by_one = deployed_bytecode(&mut cmd, "EmitOffByOne");
-    let after_loop = deployed_bytecode(&mut cmd, "EmitAfterLoop");
+    let [emit, off_by_one, after_loop] =
+        deployed_bytecodes(&mut cmd, ["Emit", "EmitOffByOne", "EmitAfterLoop"]);
+    let sig = ["--sig", "set(uint256)"];
 
-    let out = cmd
-        .forge_fuse()
-        .args(["equivalence", "--code-a", &emit, "--code-b", &off_by_one, "--sig", "set(uint256)"])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
+    let out = not_equivalent(&mut cmd, &emit, &off_by_one, &sig);
     assert!(out.contains("args:   (7)"), "{out}");
     assert!(out.contains("code-a logs:"), "{out}");
     assert!(
@@ -183,9 +213,7 @@ contract EmitAfterLoop {
     );
 
     // Spending more gas on the same events is not a difference.
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", &emit, "--code-b", &after_loop, "--sig", "set(uint256)"])
-        .assert_success();
+    assert_equivalent(&mut cmd, &emit, &after_loop, &sig);
 }
 
 #[forgetest]
@@ -236,85 +264,43 @@ contract KeepAll {
 }
 "#,
     );
-    let refund = deployed_bytecode(&mut cmd, "Refund");
-    let short = deployed_bytecode(&mut cmd, "RefundShort");
-    let after_loop = deployed_bytecode(&mut cmd, "RefundAfterLoop");
-    let keep_change = deployed_bytecode(&mut cmd, "KeepChange");
-    let keep_all = deployed_bytecode(&mut cmd, "KeepAll");
+    let [refund, short, after_loop, keep_change, keep_all] = deployed_bytecodes(
+        &mut cmd,
+        ["Refund", "RefundShort", "RefundAfterLoop", "KeepChange", "KeepAll"],
+    );
+    let pay = ["--sig", "pay(uint256)", "--promise-no-reent"];
 
-    let out = cmd
-        .forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &refund,
-            "--code-b",
-            &short,
-            "--sig",
-            "pay(uint256)",
-            "--promise-no-reent",
-        ])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
+    let out = not_equivalent(&mut cmd, &refund, &short, &pay);
     // The contract's balance is symbolic too, so the solver may also pick one that covers only
     // the shorter refund.
     assert!(out.contains("args:   (42)"), "{out}");
 
     // Gas is not priced, so a costlier refund of the same amount is equivalent.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &refund,
-            "--code-b",
-            &after_loop,
-            "--sig",
-            "pay(uint256)",
-            "--promise-no-reent",
-        ])
-        .assert_success();
+    assert_equivalent(&mut cmd, &refund, &after_loop, &pay);
 
     // Even a call that sends nothing lets the unknown callee send ether back, as in hevm, but
     // plain execution can't replay that, so the check is incomplete.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &keep_change,
-            "--code-b",
-            &keep_all,
-            "--sig",
-            "buy()",
-            "--promise-no-reent",
-            "--value",
-            "10",
-        ])
-        .assert_failure();
-    let out = cmd
-        .forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &keep_change,
-            "--code-b",
-            &keep_all,
-            "--sig",
-            "buy()",
-            "--promise-no-reent",
-            "--value",
-            "25",
-        ])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Not equivalent"), "{out}");
+    equivalence(
+        &mut cmd,
+        &keep_change,
+        &keep_all,
+        &["--sig", "buy()", "--promise-no-reent", "--value", "10"],
+    )
+    .assert_failure();
+    not_equivalent(
+        &mut cmd,
+        &keep_change,
+        &keep_all,
+        &["--sig", "buy()", "--promise-no-reent", "--value", "25"],
+    );
 }
 
 // Fixing the caller and then reaching a CALL-family opcode on one side only must not make the
-// two sides compare different caller accounts.
+// two sides compare different caller accounts. A replayed counterexample keeps the sender's
+// modeled balance when the caller is settled, and paths that both revert compare only their
+// revert data.
 #[forgetest]
-fn equivalence_fixed_caller_with_call_on_one_side(prj: _, cmd: _) {
+fn equivalence_fixed_caller_calls_balances_and_reverts(prj: _, cmd: _) {
     prj.add_source(
         "Gated.sol",
         r#"
@@ -347,31 +333,6 @@ contract GatedOther {
 }
 "#,
     );
-    let gated_call = deployed_bytecode(&mut cmd, "GatedCall");
-    let gated = deployed_bytecode(&mut cmd, "Gated");
-    let gated_other = deployed_bytecode(&mut cmd, "GatedOther");
-
-    let out = cmd
-        .forge_fuse()
-        .args(["equivalence", "--code-a", &gated_call, "--code-b", &gated, "--sig", "f()"])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Equivalent: no explored input distinguishes"), "{out}");
-
-    let out = cmd
-        .forge_fuse()
-        .args(["equivalence", "--code-a", &gated_call, "--code-b", &gated_other, "--sig", "f()"])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Not equivalent"), "{out}");
-}
-
-// A replayed counterexample keeps the sender's modeled balance when the caller is settled, and
-// paths that both revert compare only their revert data.
-#[forgetest]
-fn equivalence_fixed_caller_replays_balance_and_reverts(prj: _, cmd: _) {
     prj.add_source(
         "Fallbacks.sol",
         r#"
@@ -391,119 +352,58 @@ contract Silent {
 }
 "#,
     );
-    let gated = deployed_bytecode(&mut cmd, "BalanceGated");
-    let silent = deployed_bytecode(&mut cmd, "Silent");
-    let out = cmd
-        .forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &gated,
-            "--code-b",
-            &silent,
-            "--value",
-            "1",
-            "--calldata-lengths",
-            "0",
-        ])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Not equivalent"), "{out}");
+    let [gated_call, gated, gated_other, balance_gated, silent] = deployed_bytecodes(
+        &mut cmd,
+        ["GatedCall", "Gated", "GatedOther", "BalanceGated", "Silent"],
+    );
+
+    assert_equivalent(&mut cmd, &gated_call, &gated, &["--sig", "f()"]);
+    not_equivalent(&mut cmd, &gated_call, &gated_other, &["--sig", "f()"]);
+
+    not_equivalent(&mut cmd, &balance_gated, &silent, &["--value", "1", "--calldata-lengths", "0"]);
 
     // Reads 0xB0B's balance, branches on `caller() == 0xB0B`, and reverts empty either way.
-    let out = cmd
-        .forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            "0x610b0b315033610b0b146010575f5ffd5b5f5ffd",
-            "--code-b",
-            "0x5f5ffd",
-            "--calldata-lengths",
-            "0",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Equivalent: no explored input distinguishes"), "{out}");
+    assert_equivalent(
+        &mut cmd,
+        "0x610b0b315033610b0b146010575f5ffd5b5f5ffd",
+        "0x5f5ffd",
+        &["--calldata-lengths", "0"],
+    );
 
     // Only A succeeds, self-destructing to 0xB0B when it holds a balance and is the caller, so
     // replay must keep 0xB0B's modeled balance.
-    let out = cmd
-        .forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            "0x610b0b31151533610b0b1416323314166016575f5ffd5b610b0bff",
-            "--code-b",
-            "0x5f5ffd",
-            "--calldata-lengths",
-            "0",
-            "--value",
-            "0",
-        ])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Not equivalent"), "{out}");
+    not_equivalent(
+        &mut cmd,
+        "0x610b0b31151533610b0b1416323314166016575f5ffd5b610b0bff",
+        "0x5f5ffd",
+        &["--calldata-lengths", "0", "--value", "0"],
+    );
 
     // A reads 0xB0B's balance, then returns 0x01 when 0xB0B is the caller; B returns nothing.
-    let out = cmd
-        .forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            "0x610b0b315033610b0b14600e57005b60015f5360015ff3",
-            "--code-b",
-            "0x00",
-            "--calldata-lengths",
-            "0",
-        ])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Not equivalent"), "{out}");
+    not_equivalent(
+        &mut cmd,
+        "0x610b0b315033610b0b14600e57005b60015f5360015ff3",
+        "0x00",
+        &["--calldata-lengths", "0"],
+    );
 
     // A fixes the caller to the default sender, whose balance the call value already changed,
     // and stops either way.
-    let out = cmd
-        .forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            "0x33731804c8ab1f12e6bbf3894d4083f33e07309d1f3814601b57005b00",
-            "--code-b",
-            "0x00",
-            "--calldata-lengths",
-            "0",
-            "--value",
-            "1",
-        ])
-        .assert_success()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Equivalent: no explored input distinguishes"), "{out}");
+    assert_equivalent(
+        &mut cmd,
+        "0x33731804c8ab1f12e6bbf3894d4083f33e07309d1f3814601b57005b00",
+        "0x00",
+        &["--calldata-lengths", "0", "--value", "1"],
+    );
 
     // Both succeed without a call value; only A self-destructs to 0xB0B when it is the caller
     // and holds a balance, so replay must keep 0xB0B's modeled balance.
-    let out = cmd
-        .forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            "0x610b0b31151533610b0b141632331416601457005b610b0bff",
-            "--code-b",
-            "0x00",
-            "--calldata-lengths",
-            "0",
-            "--value",
-            "0",
-        ])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert!(out.contains("Not equivalent"), "{out}");
+    not_equivalent(
+        &mut cmd,
+        "0x610b0b31151533610b0b141632331416601457005b610b0bff",
+        "0x00",
+        &["--calldata-lengths", "0", "--value", "0"],
+    );
 }
 
 // hevm's equivalence cases: STATICCALL(gas, 0x1234, 0, size, 0, 0) with the size pushed by `size`,
@@ -516,9 +416,7 @@ fn static_call_then_revert(size: &str) -> String {
 fn equivalence_treats_block_values_as_symbolic(cmd: _) {
     // sstore(1, 0) vs sstore(1, number()), and the same with timestamp().
     for code_b in ["0x43600155", "0x42600155"] {
-        cmd.forge_fuse()
-            .args(["equivalence", "--code-a", "0x5f600155", "--code-b", code_b])
-            .assert_failure();
+        equivalence(&mut cmd, "0x5f600155", code_b, &[]).assert_failure();
     }
 }
 
@@ -526,12 +424,10 @@ fn equivalence_treats_block_values_as_symbolic(cmd: _) {
 fn equivalence_abstracts_calls_into_unknown_code(cmd: _) {
     let call = static_call_then_revert("5f");
     // The same call answers the same in both programs.
-    cmd.args(["equivalence", "--code-a", &call, "--code-b", &format!("0x5b{}", &call[2..])])
-        .assert_success();
+    assert_equivalent(&mut cmd, &call, &format!("0x5b{}", &call[2..]), &[]);
     // A call with different calldata may answer differently, but plain execution can't replay
     // that answer, so the check is incomplete.
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", &call, "--code-b", &static_call_then_revert("6001")])
+    equivalence(&mut cmd, &call, &static_call_then_revert("6001"), &[])
         .assert_failure()
         .stderr_eq(str![[r#"
 Error: equivalence check incomplete (Error): the solver's counterexample [..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS[..]
@@ -543,7 +439,7 @@ Error: equivalence check incomplete (Error): the solver's counterexample [..] di
 fn equivalence_reads_calldata_past_its_end_as_zero(cmd: _) {
     // sstore(0, calldataload(2^256 - 1)) vs sstore(0, 0).
     let load = "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff355f55";
-    cmd.args(["equivalence", "--code-a", load, "--code-b", "0x5f5f55"]).assert_success();
+    assert_equivalent(&mut cmd, load, "0x5f5f55", &[]);
 }
 
 #[forgetest]
@@ -551,15 +447,10 @@ fn equivalence_compares_modulo_gas_on_request(prj: _, cmd: _) {
     // mstore(x, mload(x)) for x = calldataload(0) runs out of gas for a large x, where stop
     // doesn't.
     let touch_memory = "0x5f3580519052600000";
-    let out = cmd
-        .args(["equivalence", "--code-a", touch_memory, "--code-b", "0x00"])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
+    let out = not_equivalent(&mut cmd, touch_memory, "0x00", &[]);
     assert!(out.contains("code-a: ran out of gas"), "{out}");
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", touch_memory, "--code-b", "0x00", "--ignore-out-of-gas"])
-        .assert_success();
+    let ignore_oog = ["--ignore-out-of-gas"];
+    assert_equivalent(&mut cmd, touch_memory, "0x00", &ignore_oog);
 
     // EIP-3860 halts `create(0, type(uint256).max, size)` for initcode above the limit before
     // the out-of-range offset runs out of gas, so the halt still counts modulo gas.
@@ -569,105 +460,28 @@ fn equivalence_compares_modulo_gas_on_request(prj: _, cmd: _) {
             "0x61{size}7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff5ff000"
         )
     };
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", &create_at("c000"), "--code-b", "0x00"])
-        .arg("--ignore-out-of-gas")
-        .assert_success();
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", &create_at("c001"), "--code-b", "0x00"])
-        .arg("--ignore-out-of-gas")
-        .assert_failure()
-        .stdout_eq(str![[r#"
+    assert_equivalent(&mut cmd, &create_at("c000"), "0x00", &ignore_oog);
+    equivalence(&mut cmd, &create_at("c001"), "0x00", &ignore_oog).assert_failure().stdout_eq(
+        str![[r#"
 Not equivalent: the contracts differ on calldata 0x
   sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
   code-a: reverted with no data
   code-b: returned no data
 Explored [..]
 
-"#]]);
+"#]],
+    );
     // The same create with a symbolic size above the limit, `calldataload(0) > 0xc000`.
     let symbolic_create = "0x5f358061c00010600b57005b7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff5ff000";
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", symbolic_create, "--code-b", "0x00"])
-        .arg("--ignore-out-of-gas")
-        .assert_failure()
-        .stderr_eq(str![[r#"
+    equivalence(&mut cmd, symbolic_create, "0x00", &ignore_oog).assert_failure().stderr_eq(str![[
+        r#"
 Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: symbolic CREATE initcode size beyond the EIP-3860 limit
 
-"#]]);
+"#
+    ]]);
     // A size beyond 64 bits runs out of gas before the limit check, `calldataload(0) > 2^64`.
     let out_of_gas_create = "0x5f35806801000000000000000010601257005b5f5ff000";
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", out_of_gas_create, "--code-b", "0x00"])
-        .arg("--ignore-out-of-gas")
-        .assert_success();
-}
-
-#[forgetest]
-fn equivalence_links_aliasing_reads_first_reached_through_another_key(prj: _, cmd: _) {
-    prj.add_source(
-        "Registry.sol",
-        r#"
-abstract contract Registry {
-    mapping(address => uint256) idOf;
-    mapping(uint256 => uint256) dataOf;
-
-    function load(uint256 raw) internal view returns (uint256 again) {
-        uint256 id = idOf[address(uint160(raw))];
-        // Reaches `id` through the key of another read before constraining it directly.
-        require(dataOf[id] > 5);
-        require(id != 0);
-        assembly {
-            mstore(0, raw)
-            mstore(32, idOf.slot)
-            again := sload(keccak256(0, 64))
-        }
-    }
-}
-
-contract Clean is Registry {
-    function probe(uint256 raw) external view returns (bool) {
-        require(raw < 2 ** 160);
-        return load(raw) == 0;
-    }
-}
-
-contract CleanFalse is Registry {
-    function probe(uint256 raw) external view returns (bool) {
-        require(raw < 2 ** 160);
-        load(raw);
-        return false;
-    }
-}
-
-contract Dirty is Registry {
-    function probe(uint256 raw) external view returns (bool) {
-        return load(raw) == 0;
-    }
-}
-
-contract DirtyFalse is Registry {
-    function probe(uint256 raw) external view returns (bool) {
-        load(raw);
-        return false;
-    }
-}
-"#,
-    );
-    let mut check = |a: &str, b: &str| {
-        let (a, b) = (deployed_bytecode(&mut cmd, a), deployed_bytecode(&mut cmd, b));
-        cmd.forge_fuse()
-            .args(["equivalence", "--code-a", &a, "--code-b", &b, "--sig", "probe(uint256)"])
-            .assert()
-            .get_output()
-            .clone()
-    };
-    // Both reads load the same slot, which is not zero.
-    let out = check("Clean", "CleanFalse");
-    assert!(out.status.success(), "{}", out.stderr_lossy());
-    // With dirty upper bits, the raw word addresses another slot.
-    let out = check("Dirty", "DirtyFalse").stdout_lossy();
-    assert!(out.contains("Not equivalent: the contracts differ on calldata 0x"), "{out}");
+    assert_equivalent(&mut cmd, out_of_gas_create, "0x00", &ignore_oog);
 }
 
 #[forgetest]
@@ -675,8 +489,7 @@ fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
     // Returns `extcodesize(calldataload(0)) == 5`.
     let size_is_five = "0x5f353b6005145f5260205ff3";
     // Both codes read the same unknown account's size.
-    cmd.args(["equivalence", "--code-a", size_is_five, "--code-b", "0x5b5f353b6005145f5260205ff3"])
-        .assert_success();
+    assert_equivalent(&mut cmd, size_is_five, "0x5b5f353b6005145f5260205ff3", &[]);
     // Against returning zero: the size check above, the same with `extcodehash`, and the size
     // check of an address that equals one read before, 0xdead.
     for (code_a, code_b) in [
@@ -687,9 +500,7 @@ fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
             "0x61dead3b5061dead5f35146011575f5ffd5b60205ff3",
         ),
     ] {
-        cmd.forge_fuse()
-            .args(["equivalence", "--code-a", code_a, "--code-b", code_b])
-            .assert_failure();
+        equivalence(&mut cmd, code_a, code_b, &[]).assert_failure();
     }
 }
 
@@ -699,10 +510,8 @@ fn equivalence_deletes_self_destructed_accounts(prj: _, cmd: _) {
     // `sstore(0, 42)` followed by `selfdestruct(address())` against `sstore(0, 42)`, `stop`.
     prj.update_config(|config| config.evm_version = EvmVersion::Shanghai);
     let args = ["--value", "0", "--calldata-lengths", "0", "--empty-storage"];
-    cmd.args(["equivalence", "--code-a", "0x602a60005530ff", "--code-b", "0x602a60005500"])
-        .args(args)
-        .assert_failure()
-        .stdout_eq(str![[r#"
+    equivalence(&mut cmd, "0x602a60005530ff", "0x602a60005500", &args).assert_failure().stdout_eq(
+        str![[r#"
 Not equivalent: the contracts differ on calldata 0x
   sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
   code-a: returned no data
@@ -711,14 +520,12 @@ Not equivalent: the contracts differ on calldata 0x
   account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 0 code 0xac200f16708c3b5c9c2ebffbb1bc40de8df337d6389e49f6425292e9ae777d7e
 Explored [..]
 
-"#]]);
+"#]],
+    );
     // Deleting the account is the only difference: `if (selfbalance() == 0)
     // selfdestruct(address())` against `stop`.
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", "0x4715600657005b30ff", "--code-b", "0x00"])
-        .args(args)
-        .assert_failure()
-        .stdout_eq(str![[r#"
+    equivalence(&mut cmd, "0x4715600657005b30ff", "0x00", &args).assert_failure().stdout_eq(str![[
+        r#"
 Not equivalent: the contracts differ on calldata 0x
   sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
   code-a: returned no data
@@ -726,22 +533,18 @@ Not equivalent: the contracts differ on calldata 0x
   account 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496: code-a nonce 0 code 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470, code-b nonce 0 code 0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a
 Explored [..]
 
-"#]]);
+"#
+    ]]);
     // Both programs delete the account the same way.
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", "0x602a60005530ff", "--code-b", "0x5b602a60005530ff"])
-        .args(args)
-        .assert_success();
+    assert_equivalent(&mut cmd, "0x602a60005530ff", "0x5b602a60005530ff", &args);
     // A hardfork of another family can't run here, rather than falling back to `evm_version`.
     prj.update_config(|config| config.hardfork = Some(TempoHardfork::T3.into()));
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", "0x602a60005530ff", "--code-b", "0x30ff"])
-        .args(args)
-        .assert_failure()
-        .stderr_eq(str![[r#"
+    equivalence(&mut cmd, "0x602a60005530ff", "0x30ff", &args).assert_failure().stderr_eq(str![[
+        r#"
 Error: forge equivalence only supports Ethereum hardforks, not `tempo:T3`
 
-"#]]);
+"#
+    ]]);
 }
 
 #[forgetest]
@@ -825,76 +628,25 @@ contract DirtyZeroFillStale {
 "#,
     );
 
-    let paginator_legacy = deployed_bytecode(&mut cmd, "Paginator");
+    let [paginator_legacy] = deployed_bytecodes(&mut cmd, ["Paginator"]);
     prj.update_config(|config| {
         config.via_ir = true;
     });
     cmd.forge_fuse().args(["build", "--force"]).assert_success();
-    let paginator = deployed_bytecode(&mut cmd, "Paginator");
-    let paginator_alt = deployed_bytecode(&mut cmd, "PaginatorAlt");
-    let dirty = deployed_bytecode(&mut cmd, "DirtyZeroFill");
-    let dirty_direct = deployed_bytecode(&mut cmd, "DirtyZeroFillDirect");
-    let dirty_stale = deployed_bytecode(&mut cmd, "DirtyZeroFillStale");
+    let [paginator, paginator_alt, dirty, dirty_direct, dirty_stale] = deployed_bytecodes(
+        &mut cmd,
+        ["Paginator", "PaginatorAlt", "DirtyZeroFill", "DirtyZeroFillDirect", "DirtyZeroFillStale"],
+    );
 
     // Legacy `solc` zero-fills `new uint256[](count)` with past-end `CODECOPY`, while `--via-ir`
     // uses past-end `CALLDATACOPY`.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &paginator_legacy,
-            "--code-b",
-            &paginator_alt,
-            "--sig",
-            "getSlice(uint256,uint256)",
-            "--ignore-out-of-gas",
-        ])
-        .assert_success()
-        .stdout_eq(str![[r#"
-Equivalent: no explored input distinguishes the two contracts.
-Explored [..]
+    let get_slice = ["--sig", "getSlice(uint256,uint256)", "--ignore-out-of-gas"];
+    assert_equivalent(&mut cmd, &paginator_legacy, &paginator_alt, &get_slice);
+    assert_equivalent(&mut cmd, &paginator, &paginator_alt, &get_slice);
 
-"#]]);
-
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &paginator,
-            "--code-b",
-            &paginator_alt,
-            "--sig",
-            "getSlice(uint256,uint256)",
-            "--ignore-out-of-gas",
-        ])
-        .assert_success()
-        .stdout_eq(str![[r#"
-Equivalent: no explored input distinguishes the two contracts.
-Explored [..]
-
-"#]]);
-
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &dirty,
-            "--code-b",
-            &dirty_direct,
-            "--sig",
-            "probe(uint256)",
-        ])
-        .assert_success()
-        .stdout_eq(str![[r#"
-Equivalent: no explored input distinguishes the two contracts.
-Explored [..]
-
-"#]]);
-
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", &dirty, "--code-b", &dirty_stale, "--sig", "probe(uint256)"])
-        .assert_failure()
-        .stdout_eq(str![[r#"
+    let probe = ["--sig", "probe(uint256)"];
+    assert_equivalent(&mut cmd, &dirty, &dirty_direct, &probe);
+    equivalence(&mut cmd, &dirty, &dirty_stale, &probe).assert_failure().stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata [..]
   args:   ([..])
   sender [..], value [..], block [..], timestamp [..]
@@ -1051,25 +803,12 @@ contract BrokenFallbackRouter {
 "#,
     );
 
-    let high_level = deployed_bytecode(&mut cmd, "HighLevelRouter");
-    let assembly = deployed_bytecode(&mut cmd, "AssemblyRouter");
-    let broken = deployed_bytecode(&mut cmd, "BrokenFallbackRouter");
+    let [high_level, assembly, broken] =
+        deployed_bytecodes(&mut cmd, ["HighLevelRouter", "AssemblyRouter", "BrokenFallbackRouter"]);
+    let supply = ["--sig", "supply(address,address,uint256)", "--promise-no-reent", "--value", "0"];
 
-    let out = cmd
-        .forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &high_level,
-            "--code-b",
-            &assembly,
-            "--sig",
-            "supply(address,address,uint256)",
-            "--promise-no-reent",
-            "--value",
-            "0",
-            "--json",
-        ])
+    let out = equivalence(&mut cmd, &high_level, &assembly, &supply)
+        .arg("--json")
         .assert_success()
         .get_output()
         .stdout_lossy();
@@ -1082,28 +821,16 @@ contract BrokenFallbackRouter {
 
     // Changing the fallback reset from `approve(vault, 0)` to `approve(vault, 1)` prevents call
     // matching on the fallback path and is caught.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &high_level,
-            "--code-b",
-            &broken,
-            "--sig",
-            "supply(address,address,uint256)",
-            "--promise-no-reent",
-            "--value",
-            "0",
-        ])
-        .assert_failure()
-        .stderr_eq(str![[r#"
+    equivalence(&mut cmd, &high_level, &broken, &supply).assert_failure().stderr_eq(str![[r#"
 Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 8 calls into unknown code, depends on GAS
 
 "#]]);
 }
 
+// Unknown calls are matched by ordinal, commute when independent, and match through aliased
+// symbolic targets.
 #[forgetest]
-fn equivalence_respects_unknown_call_ordinals_and_commuted_calls(prj: _, cmd: _) {
+fn equivalence_matches_unknown_calls_by_ordinal_and_aliased_target(prj: _, cmd: _) {
     prj.add_source(
         "Ordinals.sol",
         r#"
@@ -1196,65 +923,6 @@ contract CommutedBa {
 }
 "#,
     );
-
-    let repeat_a = deployed_bytecode(&mut cmd, "RepeatReadA");
-    let repeat_b = deployed_bytecode(&mut cmd, "RepeatReadB");
-    let assume_same = deployed_bytecode(&mut cmd, "AssumeRepeatIdentical");
-    let commuted_ab = deployed_bytecode(&mut cmd, "CommutedAb");
-    let commuted_ba = deployed_bytecode(&mut cmd, "CommutedBa");
-
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &repeat_a,
-            "--code-b",
-            &repeat_b,
-            "--sig",
-            "readTwice(address,uint256)",
-            "--value",
-            "0",
-        ])
-        .assert_success();
-
-    // Two identical calls on the same path have ordinals 0 and 1, so their answers are not assumed
-    // equal to each other.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &repeat_a,
-            "--code-b",
-            &assume_same,
-            "--sig",
-            "readTwice(address,uint256)",
-            "--value",
-            "0",
-        ])
-        .assert_failure()
-        .stderr_eq(str![[r#"
-Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 4 calls into unknown code, depends on GAS
-
-"#]]);
-
-    // Commuted independent STATICCALLs remain equivalent even when `a == b`.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &commuted_ab,
-            "--code-b",
-            &commuted_ba,
-            "--sig",
-            "sum(address,address,uint256)",
-            "--value",
-            "0",
-        ])
-        .assert_success();
-}
-
-#[forgetest]
-fn equivalence_matches_aliased_symbolic_call_targets(prj: _, cmd: _) {
     prj.add_source(
         "AliasedTargets.sol",
         r#"
@@ -1355,60 +1023,61 @@ contract HardcodedDefaultSenderTarget {
 "#,
     );
 
-    let symbolic_alias = deployed_bytecode(&mut cmd, "SymbolicAliasSecondCall");
-    let direct_alias = deployed_bytecode(&mut cmd, "DirectAliasSecondCall");
-    let symbolic_caller = deployed_bytecode(&mut cmd, "SymbolicCallerTarget");
-    let direct_caller = deployed_bytecode(&mut cmd, "DirectCallerTarget");
-    let hardcoded_default = deployed_bytecode(&mut cmd, "HardcodedDefaultSenderTarget");
+    let [repeat_a, repeat_b, assume_same, commuted_ab, commuted_ba] = deployed_bytecodes(
+        &mut cmd,
+        ["RepeatReadA", "RepeatReadB", "AssumeRepeatIdentical", "CommutedAb", "CommutedBa"],
+    );
+    let [symbolic_alias, direct_alias, symbolic_caller, direct_caller, hardcoded_default] =
+        deployed_bytecodes(
+            &mut cmd,
+            [
+                "SymbolicAliasSecondCall",
+                "DirectAliasSecondCall",
+                "SymbolicCallerTarget",
+                "DirectCallerTarget",
+                "HardcodedDefaultSenderTarget",
+            ],
+        );
 
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &symbolic_alias,
-            "--code-b",
-            &direct_alias,
-            "--sig",
-            "pair(address,address,uint256)",
-            "--value",
-            "0",
-        ])
-        .assert_success();
+    let read_twice = ["--sig", "readTwice(address,uint256)", "--value", "0"];
+    assert_equivalent(&mut cmd, &repeat_a, &repeat_b, &read_twice);
 
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &symbolic_caller,
-            "--code-b",
-            &direct_caller,
-            "--sig",
-            "ping(address,uint256)",
-            "--value",
-            "0",
-        ])
-        .assert_success();
+    // Two identical calls on the same path have ordinals 0 and 1, so their answers are not assumed
+    // equal to each other.
+    equivalence(&mut cmd, &repeat_a, &assume_same, &read_twice).assert_failure().stderr_eq(str![[
+        r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 4 calls into unknown code, depends on GAS
+
+"#
+    ]]);
+
+    // Commuted independent STATICCALLs remain equivalent even when `a == b`.
+    assert_equivalent(
+        &mut cmd,
+        &commuted_ab,
+        &commuted_ba,
+        &["--sig", "sum(address,address,uint256)", "--value", "0"],
+    );
+
+    assert_equivalent(
+        &mut cmd,
+        &symbolic_alias,
+        &direct_alias,
+        &["--sig", "pair(address,address,uint256)", "--value", "0"],
+    );
+
+    let ping = ["--sig", "ping(address,uint256)", "--value", "0"];
+    assert_equivalent(&mut cmd, &symbolic_caller, &direct_caller, &ping);
 
     // `input.sender` is only the internal representative slot for the symbolic `msg.sender`; a
     // candidate branch `target == msg.sender` must record `env_caller`, not the concrete default
     // sender address.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &hardcoded_default,
-            "--code-b",
-            &symbolic_caller,
-            "--sig",
-            "ping(address,uint256)",
-            "--value",
-            "0",
-        ])
-        .assert_failure()
-        .stderr_eq(str![[r#"
+    equivalence(&mut cmd, &hardcoded_default, &symbolic_caller, &ping).assert_failure().stderr_eq(
+        str![[r#"
 Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS, needs tx.origin to differ from the sender
 
-"#]]);
+"#]],
+    );
 }
 
 #[forgetest]
@@ -1465,27 +1134,10 @@ contract Forwarder {
 }
 "#,
     );
-    let executor = deployed_bytecode(&mut cmd, "Executor");
-    let forwarder = deployed_bytecode(&mut cmd, "Forwarder");
+    let [executor, forwarder] = deployed_bytecodes(&mut cmd, ["Executor", "Forwarder"]);
 
     for sig in ["execute(address,uint256,bytes)", "relay(address,bytes)"] {
-        cmd.forge_fuse()
-            .args([
-                "equivalence",
-                "--code-a",
-                &executor,
-                "--code-b",
-                &forwarder,
-                "--sig",
-                sig,
-                "--promise-no-reent",
-            ])
-            .assert_success()
-            .stdout_eq(str![[r#"
-Equivalent: no explored input distinguishes the two contracts.
-Explored [..]
-
-"#]]);
+        assert_equivalent(&mut cmd, &executor, &forwarder, &["--sig", sig, "--promise-no-reent"]);
     }
 }
 
@@ -1683,23 +1335,14 @@ contract EmittedLogB {
 }
 "#,
     );
-    let executor = deployed_bytecode(&mut cmd, "DirectExecutor");
-    let relay = deployed_bytecode(&mut cmd, "DirectRelay");
-    let reverted_log_a = deployed_bytecode(&mut cmd, "RevertedSubframeLogA");
-    let emitted_log_b = deployed_bytecode(&mut cmd, "EmittedLogB");
+    let [executor, relay, reverted_log_a, emitted_log_b] = deployed_bytecodes(
+        &mut cmd,
+        ["DirectExecutor", "DirectRelay", "RevertedSubframeLogA", "EmittedLogB"],
+    );
 
     // Without `--promise-no-reent`, a state-changing CALL to `CHEATCODE_ADDRESS` stops as an
     // unknown external call rather than dispatching a cheatcode.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &executor,
-            "--code-b",
-            &relay,
-            "--sig",
-            "forwardVm(uint256,bytes)",
-        ])
+    equivalence(&mut cmd, &executor, &relay, &["--sig", "forwardVm(uint256,bytes)"])
         .assert_failure()
         .stderr_eq(str![[r#"
 Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: CALL into unknown code, which may re-enter (pass --promise-no-reent)
@@ -1708,16 +1351,7 @@ Error: equivalence check incomplete (Stuck): unsupported symbolic execution feat
 
     // A `DELEGATECALL` to `CHEATCODE_ADDRESS` stops as unknown external code instead of running the
     // one-byte cheatcode stub.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &executor,
-            "--code-b",
-            &relay,
-            "--sig",
-            "delegateVm(bytes)",
-        ])
+    equivalence(&mut cmd, &executor, &relay, &["--sig", "delegateVm(bytes)"])
         .assert_failure()
         .stderr_eq(str![[r#"
 Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: DELEGATECALL or CALLCODE into unknown code
@@ -1730,39 +1364,13 @@ Error: equivalence check incomplete (Stuck): unsupported symbolic execution feat
     for sig in
         ["forwardVm(uint256,bytes)", "forwardSvm(uint256,bytes)", "forwardConsole(uint256,bytes)"]
     {
-        cmd.forge_fuse()
-            .args([
-                "equivalence",
-                "--code-a",
-                &executor,
-                "--code-b",
-                &relay,
-                "--sig",
-                sig,
-                "--promise-no-reent",
-            ])
-            .assert_success()
-            .stdout_eq(str![[r#"
-Equivalent: no explored input distinguishes the two contracts.
-Explored [..]
-
-"#]]);
+        assert_equivalent(&mut cmd, &executor, &relay, &["--sig", sig, "--promise-no-reent"]);
     }
 
     // Calling `CHEATCODE_ADDRESS` with a Foundry cheatcode selector (`warp(uint256)`) does not
     // mutate the symbolic block environment, and replays concretely as an ordinary empty-account
     // call.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &executor,
-            "--code-b",
-            &relay,
-            "--sig",
-            "warpAndRead()",
-            "--promise-no-reent",
-        ])
+    equivalence(&mut cmd, &executor, &relay, &["--sig", "warpAndRead()", "--promise-no-reent"])
         .assert_failure()
         .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x[..]
@@ -1776,19 +1384,14 @@ Explored [..]
 
     // Diverging only when `target == CHEATCODE_ADDRESS && target.code.length == 0` finds the exact
     // counterexample and replays concretely with `CHEATCODE_ADDRESS` having empty code.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &executor,
-            "--code-b",
-            &relay,
-            "--sig",
-            "execute(address,uint256,bytes)",
-            "--promise-no-reent",
-        ])
-        .assert_failure()
-        .stdout_eq(str![[r#"
+    equivalence(
+        &mut cmd,
+        &executor,
+        &relay,
+        &["--sig", "execute(address,uint256,bytes)", "--promise-no-reent"],
+    )
+    .assert_failure()
+    .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x[..]
   args:   (0x7109709ECfa91a80626fF3989D68f67F5b1DD12D, [..])
   sender [..], value [..], block [..], timestamp [..]
@@ -1800,18 +1403,7 @@ Explored [..]
 
     // `CHEATCODE_ADDRESS` can hold a nonzero balance and act as `msg.sender` in a counterexample
     // without triggering EIP-3607 caller-with-code rejection during concrete replay.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &executor,
-            "--code-b",
-            &relay,
-            "--sig",
-            "checkSender()",
-            "--value",
-            "1",
-        ])
+    equivalence(&mut cmd, &executor, &relay, &["--sig", "checkSender()", "--value", "1"])
         .assert_failure()
         .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x[..]
@@ -1825,16 +1417,7 @@ Explored [..]
 
     // `BALANCE` on `CHEATCODE_ADDRESS` is symbolic and replays concretely as zero on the unfunded
     // empty account.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &executor,
-            "--code-b",
-            &relay,
-            "--sig",
-            "checkVmBalance(address)",
-        ])
+    equivalence(&mut cmd, &executor, &relay, &["--sig", "checkVmBalance(address)"])
         .assert_failure()
         .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x[..]
@@ -1848,35 +1431,11 @@ Explored [..]
 
     // A `STATICCALL` to `CHEATCODE_ADDRESS` is abstracted as an ordinary read-only external call
     // without needing `--promise-no-reent`.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &executor,
-            "--code-b",
-            &relay,
-            "--sig",
-            "staticVm(bytes)",
-        ])
-        .assert_success()
-        .stdout_eq(str![[r#"
-Equivalent: no explored input distinguishes the two contracts.
-Explored [..]
-
-"#]]);
+    assert_equivalent(&mut cmd, &executor, &relay, &["--sig", "staticVm(bytes)"]);
 
     // `EXTCODEHASH` on `CHEATCODE_ADDRESS` is symbolic rather than `CHEATCODE_CONTRACT_HASH`, and
     // replays concretely as zero on the empty account.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &executor,
-            "--code-b",
-            &relay,
-            "--sig",
-            "checkVmCodeHash(address)",
-        ])
+    equivalence(&mut cmd, &executor, &relay, &["--sig", "checkVmCodeHash(address)"])
         .assert_failure()
         .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x[..]
@@ -1890,8 +1449,7 @@ Explored [..]
 
     // `SYMBOLIC_VM_COMPAT_ADDRESS` does not expose a synthetic one-byte `EXTCODESIZE` in
     // equivalence mode, and replays concretely with empty code.
-    cmd.forge_fuse()
-        .args(["equivalence", "--code-a", &executor, "--code-b", &relay, "--sig", "checkSvmCode()"])
+    equivalence(&mut cmd, &executor, &relay, &["--sig", "checkSvmCode()"])
         .assert_failure()
         .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x[..]
@@ -1907,19 +1465,14 @@ Explored [..]
     // undecodable selector (`0xdeadbeef`) replays as an ordinary call to an empty external account
     // without reverting, and distinct `console.log` payloads neither short-circuit as `Equivalent`
     // symbolically nor emit synthetic `LogCollector` console events during concrete replay.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &executor,
-            "--code-b",
-            &relay,
-            "--sig",
-            "callConsoleBadSelector()",
-            "--promise-no-reent",
-        ])
-        .assert_failure()
-        .stdout_eq(str![[r#"
+    equivalence(
+        &mut cmd,
+        &executor,
+        &relay,
+        &["--sig", "callConsoleBadSelector()", "--promise-no-reent"],
+    )
+    .assert_failure()
+    .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x[..]
   args:   ()
   sender [..], value 0, block [..], timestamp [..]
@@ -1928,17 +1481,7 @@ Not equivalent: the contracts differ on calldata 0x[..]
 Explored [..]
 
 "#]]);
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &executor,
-            "--code-b",
-            &relay,
-            "--sig",
-            "callConsoleLog()",
-            "--promise-no-reent",
-        ])
+    equivalence(&mut cmd, &executor, &relay, &["--sig", "callConsoleLog()", "--promise-no-reent"])
         .assert_failure()
         .stderr_eq(str![[r#"
 Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS[..]
@@ -1947,16 +1490,7 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
 
     // Concrete replay drops logs emitted inside reverted subframes (`try this.g() {} catch {}`),
     // matching symbolic execution rather than `LogCollector`'s unfiltered capture.
-    cmd.forge_fuse()
-        .args([
-            "equivalence",
-            "--code-a",
-            &reverted_log_a,
-            "--code-b",
-            &emitted_log_b,
-            "--sig",
-            "f()",
-        ])
+    equivalence(&mut cmd, &reverted_log_a, &emitted_log_b, &["--sig", "f()"])
         .assert_failure()
         .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x[..]
@@ -1978,13 +1512,7 @@ Explored [..]
         ("0x6e464f554e4452593a3a415353554d455f52600f6011fd", "0x464f554e4452593a3a415353554d45"),
         ("0x6c464f554e4452593a3a534b49505f52600d6013fd", "0x464f554e4452593a3a534b4950"),
     ] {
-        let out = cmd
-            .forge_fuse()
-            .args(["equivalence", "--code-a", magic_revert, "--code-b", "0x00"])
-            .assert_failure()
-            .get_output()
-            .stdout_lossy();
-        assert!(out.contains("Not equivalent:"), "unexpected stdout: {out}");
+        let out = not_equivalent(&mut cmd, magic_revert, "0x00", &[]);
         assert!(
             out.contains(&format!("code-a: reverted with {expected_hex}")),
             "expected {expected_hex} in stdout: {out}"
@@ -2072,9 +1600,10 @@ contract ClonePredictorWrongPrefix {
 }
 "#,
     );
-    let sol = deployed_bytecode(&mut cmd, "ClonePredictorSol");
-    let asm = deployed_bytecode(&mut cmd, "ClonePredictorAsm");
-    let wrong = deployed_bytecode(&mut cmd, "ClonePredictorWrongPrefix");
+    let [sol, asm, wrong] = deployed_bytecodes(
+        &mut cmd,
+        ["ClonePredictorSol", "ClonePredictorAsm", "ClonePredictorWrongPrefix"],
+    );
 
     cmd.forge_fuse()
         .args([
@@ -2223,9 +1752,8 @@ contract HasherAsmSwapped {
 }
 "#,
     );
-    let sol = deployed_bytecode(&mut cmd, "HasherSol");
-    let asm = deployed_bytecode(&mut cmd, "HasherAsm");
-    let swapped = deployed_bytecode(&mut cmd, "HasherAsmSwapped");
+    let [sol, asm, swapped] =
+        deployed_bytecodes(&mut cmd, ["HasherSol", "HasherAsm", "HasherAsmSwapped"]);
 
     cmd.forge_fuse()
         .args([
@@ -2402,8 +1930,7 @@ contract PermitTargetAsm {
 }
 "#,
     );
-    let sol = deployed_bytecode(&mut cmd, "PermitTargetSol");
-    let asm = deployed_bytecode(&mut cmd, "PermitTargetAsm");
+    let [sol, asm] = deployed_bytecodes(&mut cmd, ["PermitTargetSol", "PermitTargetAsm"]);
 
     cmd.forge_fuse()
         .args([
@@ -2428,4 +1955,217 @@ contract PermitTargetAsm {
             "permit(bytes32,address,address,uint256,uint256,uint8,bytes32,bytes32)",
         ])
         .assert_success();
+}
+
+#[forgetest]
+fn equivalence_aligns_symbolic_create2_placeholders(prj: _, cmd: _) {
+    prj.add_source(
+        "Create2PlaceholderAlign.sol",
+        r#"
+contract Child {
+    uint256 public value;
+
+    event Created(uint256 value);
+
+    constructor(uint256 v) {
+        value = v;
+        emit Created(v);
+    }
+
+    function bump() external {
+        unchecked {
+            value += 1;
+        }
+    }
+
+    function set(uint256 v) external {
+        value = v;
+    }
+
+    function touch(uint256) external {}
+
+    function ping() external view returns (uint256 v) {
+        assembly {
+            mstore(0, 0)
+            let ok := staticcall(gas(), 0x1234, 0, 0, 0, 32)
+            v := xor(ok, mload(0))
+        }
+    }
+}
+
+contract FactorySumSalt {
+    uint256 public observed;
+
+    function deploy(uint256 x, uint256 y, uint256 v) external {
+        uint256 s;
+        unchecked {
+            s = x + y;
+        }
+        require(y == 0);
+        new Child{salt: bytes32(s)}(v);
+    }
+
+    function deployTouchPingReset(uint256 x, uint256 y) external {
+        uint256 s;
+        unchecked {
+            s = x + y;
+        }
+        require(y == 0);
+        Child child = new Child{salt: bytes32(s)}(0);
+        child.touch(1);
+        observed = child.ping();
+        child.set(0);
+    }
+
+    function deploySetPingReset(uint256 x, uint256 y) external {
+        uint256 s;
+        unchecked {
+            s = x + y;
+        }
+        require(y == 0);
+        Child child = new Child{salt: bytes32(s)}(0);
+        child.set(1);
+        observed = child.ping();
+        child.set(0);
+    }
+}
+
+contract FactoryDirectSalt {
+    uint256 public observed;
+
+    function deploy(uint256 x, uint256 y, uint256 v) external {
+        require(y == 0);
+        new Child{salt: bytes32(x)}(v);
+    }
+
+    function deployTouchPingReset(uint256 x, uint256 y) external {
+        require(y == 0);
+        Child child = new Child{salt: bytes32(x)}(0);
+        child.set(1);
+        observed = child.ping();
+        child.set(0);
+    }
+
+    function deploySetPingReset(uint256 x, uint256 y) external {
+        require(y == 0);
+        Child child = new Child{salt: bytes32(x)}(0);
+        child.set(1);
+        observed = child.ping();
+        child.set(0);
+    }
+}
+
+contract FactoryDirectSaltMutatesChild {
+    function deploy(uint256 x, uint256 y, uint256 v) external {
+        require(y == 0);
+        Child child = new Child{salt: bytes32(x)}(v);
+        child.bump();
+    }
+}
+"#,
+    );
+
+    for via_ir in [false, true] {
+        prj.update_config(|config| {
+            config.via_ir = via_ir;
+            config.optimizer = Some(via_ir);
+        });
+        let [sum_salt, direct_salt, mutates_child] = deployed_bytecodes(
+            &mut cmd,
+            ["FactorySumSalt", "FactoryDirectSalt", "FactoryDirectSaltMutatesChild"],
+        );
+
+        // The two factories compute provably equal CREATE2 addresses from syntactically distinct
+        // salt expressions (`x + y` with `y == 0` vs `x`), so side A and side B allocate distinct
+        // symbolic placeholders. Aligning them proves equivalence including child storage and logs.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &direct_salt,
+                "--sig",
+                "deploy(uint256,uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_success()
+            .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+        // Negative control: once aligned onto the same account, a post-deploy storage mutation on
+        // the created contract still yields a replay-confirmed counterexample.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &mutates_child,
+                "--sig",
+                "deploy(uint256,uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_failure()
+            .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: returned [..]
+  code-b: returned [..]
+  storage slot 0x0 of [..]: code-a [..], code-b [..]
+Explored [..]
+
+"#]]);
+
+        // Negative control for `caller_world` settlement: side B writes `child.value = 1` before
+        // `child.ping()` (which staticcalls an unknown account that could observe `child`) and
+        // resets it to `0` afterwards, while side A leaves `child.value = 0` across `ping`.
+        // Settling `caller_world` keeps the two call snapshots distinct so this must not report
+        // equivalent.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &direct_salt,
+                "--sig",
+                "deployTouchPingReset(uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_failure()
+            .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code[..]
+
+"#]]);
+
+        // Matching positive control: when both sides write `child.value = 1` before `ping` and
+        // reset to `0` afterwards, settling `caller_world` and equating pre-state balances proves
+        // equivalence.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &direct_salt,
+                "--sig",
+                "deploySetPingReset(uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_success()
+            .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+    }
 }

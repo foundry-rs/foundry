@@ -215,6 +215,10 @@ pub trait LoadConfig {
         let figment = self.figment();
 
         let mut evm_opts = figment.extract::<EvmOpts>().map_err(ExtractConfigError::new)?;
+        // An explicit balance may equal the default. The test network can be selected later.
+        evm_opts.initial_balance_is_default = evm_opts.initial_balance
+            == Config::DEFAULT_INITIAL_BALANCE
+            && figment.find_metadata("initial_balance").is_some_and(|m| m.name == "Foundry Config");
         let config = Config::from_provider(figment)?.sanitized();
 
         if config.networks != Default::default() {

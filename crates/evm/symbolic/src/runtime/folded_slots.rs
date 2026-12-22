@@ -5,19 +5,20 @@
 //! hash only when it knows a preimage, so the folded slot would otherwise count as a fixed slot
 //! that a write through a symbolic key never reaches. A mapping entry that `setUp` wrote is such a
 //! constant slot in the backend, and a read through a symbolic key only selects it with a known
-//! preimage. Before a run, the mapping roots in the storage layout of each deployed contract are
-//! hashed with every candidate key: the source literals, the addresses of the backend's accounts,
-//! and the contract's `PUSH` immediates. The nested level of a nested mapping is a product over
-//! the literals and immediates, so it is searched only when the run accesses a large constant slot
-//! that the contract's code pushes, or compares a mapping entry rooted at one, as
-//! `values[7][9][id]` is at the folded `values[7][9]`, with a write two levels deeper, and only the
-//! match is recorded. A registered preimage is a real one, so this adds no unsoundness; constants
-//! that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. The EIP-1967
-//! proxy slots and registered ERC-7201 namespace members are never searched, even when another
-//! contract's bytecode also pushes the constant. Registered ERC-7201 namespace members are also
-//! treated as fixed slots in mapping-preimage comparisons, where an unresolved large constant
-//! otherwise stays a word equality. An explicit Solidity layout base can be chosen to coincide
-//! with a folded mapping entry and must still be searched.
+//! preimage, which the hashes recorded during setup usually give. Before a run, the mapping roots
+//! in the storage layout of each deployed contract are hashed with every candidate key: the source
+//! literals, the addresses of the backend's accounts, and the contract's `PUSH` immediates. The
+//! nested level of a nested mapping is a product over the literals and immediates, so it is
+//! searched only when the run accesses a large constant slot that the contract's code pushes, or
+//! compares a mapping entry rooted at one, as `values[7][9][id]` is at the folded `values[7][9]`,
+//! with a write two levels deeper, and only the match is recorded. A registered preimage is a real
+//! one, so this adds no unsoundness; constants that no candidate produces, such as ERC-1967 and
+//! ERC-7201 roots, stay fixed slots. The EIP-1967 proxy slots and registered ERC-7201 namespace
+//! members are never searched, even when another contract's bytecode also pushes the constant.
+//! Registered ERC-7201 namespace members are also treated as fixed slots in mapping-preimage
+//! comparisons, where an unresolved large constant otherwise stays a word equality. An explicit
+//! Solidity layout base can be chosen to coincide with a folded mapping entry and must still be
+//! searched.
 //!
 //! Solc also folds `keccak256` of a string or hex literal, so the hashes of the source's string and
 //! hex literals are recorded too.
@@ -100,10 +101,9 @@ impl FoldedSlots {
                 && let Some(layout) = &contract.storage_layout
             {
                 let constants = push_immediates(code.original_byte_slice()).collect::<HashSet<_>>();
-                let mut keys = literals.clone();
-                keys.extend(constants.iter().copied());
-                let mut keys = keys.into_iter().collect::<Vec<_>>();
+                let mut keys = literals.iter().chain(&constants).copied().collect::<Vec<_>>();
                 keys.sort_unstable();
+                keys.dedup();
                 // `setUp` often keys entries by deployed accounts, such as the test contract. A
                 // folded nested slot only has constant keys, so the nested search skips them.
                 let mut first_level_keys = keys.clone();
@@ -124,8 +124,11 @@ impl FoldedSlots {
                             &first_level_keys,
                             1,
                             &mut |cx, key, slot| {
-                                (!past_deadline(deadline))
-                                    .then(|| record_mapping_preimage(cx, key, slot))
+                                (!past_deadline(deadline)).then(|| {
+                                    let (hash, bytes) = mapping_preimage(key, slot);
+                                    record_preimage_bytes(cx, hash, &bytes);
+                                    hash
+                                })
                             },
                         )
                     {
@@ -307,12 +310,7 @@ fn walk_mapping_slots(
                 return false;
             }
         }
-    } else if ty.encoding == ENCODING_INPLACE
-        && let Some(members) = ty
-            .other
-            .get("members")
-            .and_then(|members| serde_json::from_value::<Vec<Storage>>(members.clone()).ok())
-    {
+    } else if let Some(members) = struct_members(ty) {
         for member in &members {
             if let Ok(offset) = member.slot.parse::<U256>() {
                 let slot = slot.wrapping_add(offset);
@@ -350,13 +348,6 @@ fn mapping_preimage(key: U256, slot: U256) -> (U256, [u8; 64]) {
     (keccak256(bytes).into(), bytes)
 }
 
-/// Records `keccak(key . slot)` with its preimage and returns the hash.
-fn record_mapping_preimage(cx: &mut SymCx, key: U256, slot: U256) -> U256 {
-    let (hash, bytes) = mapping_preimage(key, slot);
-    record_preimage_bytes(cx, hash, &bytes);
-    hash
-}
-
 fn record_preimage_bytes(cx: &mut SymCx, hash: U256, bytes: &[u8]) {
     let preimage = bytes.iter().map(|&byte| SymExpr::constant(cx, U256::from(byte))).collect();
     cx.record_concrete_keccak_preimage(hash, preimage);
@@ -368,12 +359,7 @@ fn has_nested_mapping(layout: &StorageLayout, type_id: &str, depth: usize) -> bo
     if ty.encoding == ENCODING_MAPPING {
         depth <= 1
             || ty.value.as_deref().is_some_and(|value| has_nested_mapping(layout, value, depth - 1))
-    } else if ty.encoding == ENCODING_INPLACE
-        && let Some(members) = ty
-            .other
-            .get("members")
-            .and_then(|members| serde_json::from_value::<Vec<Storage>>(members.clone()).ok())
-    {
+    } else if let Some(members) = struct_members(ty) {
         members.iter().any(|member| has_nested_mapping(layout, &member.storage_type, depth))
     } else {
         false
@@ -390,4 +376,10 @@ fn record_literal_hashes(cx: &mut SymCx, literals: &LiteralMaps, deadline: Optio
         }
         record_preimage_bytes(cx, keccak256(bytes).into(), bytes);
     }
+}
+
+/// Returns the members of the in-place struct type `ty`.
+fn struct_members(ty: &StorageType) -> Option<Vec<Storage>> {
+    let members = ty.other.get("members").filter(|_| ty.encoding == ENCODING_INPLACE)?;
+    serde_json::from_value(members.clone()).ok()
 }

@@ -176,11 +176,16 @@ impl CreateArgs {
             foundry_common::tempo::maybe_signer(&wallet, Some(chain.id())).await?;
 
         // A configurable account sender deploys with its owners' approvals.
-        let is_tempo = tempo_access_key.is_some() || self.tx.tempo.is_tempo() || chain.is_tempo();
-        let configurable_account = if !self.tx.tempo.configurable_accounts_supported(
-            is_tempo,
-            self.load_config_no_warnings()?.eth_rpc_curl,
-        )? {
+        let config = self.load_config_no_warnings()?;
+        let is_tempo = tempo_access_key.is_some()
+            || self.tx.tempo.is_tempo()
+            || chain.is_tempo()
+            || self.tx.tempo.linked_account_on_tempo(&config, &self.eth.wallet, chain).await?;
+        let configurable_account = if !self
+            .tx
+            .tempo
+            .configurable_accounts_supported(is_tempo, config.eth_rpc_curl)?
+        {
             None
         } else if tempo_access_key.is_some() || self.unlocked || self.browser.browser {
             eyre::ensure!(

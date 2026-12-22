@@ -361,20 +361,6 @@ impl ConstraintSymbolGraph {
     }
 }
 
-const fn find_root(parent: &mut [usize], mut index: usize) -> usize {
-    while parent[index] != index {
-        parent[index] = parent[parent[index]];
-        index = parent[index];
-    }
-    index
-}
-
-fn union_roots(parent: &mut [usize], left: usize, right: usize) {
-    let left = find_root(parent, left);
-    let right = find_root(parent, right);
-    parent[left.max(right)] = left.min(right);
-}
-
 fn shares_coupling_key(left: &[CouplingKey], right: &[CouplingKey]) -> bool {
     let (mut i, mut j) = (0, 0);
     while i < left.len() && j < right.len() {

@@ -29,7 +29,10 @@ use foundry_compilers::artifacts::EvmVersion;
 use foundry_config::{Chain, Config, ExecutionSpec, FoundryHardfork, GasLimit, evm_spec_id};
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use serde::{Deserialize, Serialize};
-use std::fmt::Write;
+use std::{
+    fmt::Write,
+    sync::{Arc, Once},
+};
 use url::Url;
 
 /// EVM execution options, including the configured remote fork.
@@ -112,6 +115,14 @@ pub struct EvmOpts {
 
     /// The initial balance of each deployed test contract.
     pub initial_balance: U256,
+
+    /// Whether the test runner should apply the selected network's default balance.
+    #[serde(skip)]
+    pub initial_balance_is_default: bool,
+
+    /// Optional warning shared by all tests in a run that set a nonzero native balance.
+    #[serde(skip)]
+    pub deal_warning: Option<(&'static str, Arc<Once>)>,
 
     /// The address which will be executing all tests.
     pub sender: Address,
@@ -343,6 +354,8 @@ impl Default for EvmOpts {
             no_fork_bal: false,
             fork_prefetch: false,
             initial_balance: U256::default(),
+            initial_balance_is_default: false,
+            deal_warning: None,
             sender: Address::default(),
             ffi: false,
             no_network: false,

@@ -207,22 +207,18 @@ impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
             | SymExprKind::GasLeft(_)
             | SymExprKind::Hash { .. } => unreachable!("symbolic eval leaf handled above"),
             SymExprKind::Keccak { len, bytes, .. } => {
-                let len = self.eval_word(len)?;
-                let Ok(len) = usize::try_from(len) else {
-                    return Err(SymbolicError::Solver(
-                        "solver model uses an invalid keccak length".to_string(),
-                    ));
-                };
-                if len > bytes.len() {
-                    return Err(SymbolicError::Solver(
-                        "solver model uses an invalid keccak length".to_string(),
-                    ));
-                }
-
-                let mut input = Vec::with_capacity(len);
-                for byte in bytes.iter().take(len) {
-                    input.push((self.eval_word(byte)? & U256::from(0xff)).to::<u8>());
-                }
+                let len = usize::try_from(self.eval_word(len)?)
+                    .ok()
+                    .filter(|len| *len <= bytes.len())
+                    .ok_or_else(|| {
+                        SymbolicError::Solver(
+                            "solver model uses an invalid keccak length".to_string(),
+                        )
+                    })?;
+                let input = bytes[..len]
+                    .iter()
+                    .map(|byte| Ok(self.eval_word(byte)?.byte(0)))
+                    .collect::<Result<Vec<_>, SymbolicError>>()?;
                 keccak256(input).into()
             }
             SymExprKind::Not(value) => !self.eval_word(value)?,
@@ -259,16 +255,12 @@ impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
         let value = match kind {
             SymBoolExprKind::Const(_) => unreachable!("symbolic eval leaf handled above"),
             SymBoolExprKind::Not(value) => !self.eval_bool(value)?,
-            SymBoolExprKind::And(values) => {
-                let mut result = true;
-                for value in values.iter() {
-                    if !self.eval_bool(value)? {
-                        result = false;
-                        break;
-                    }
-                }
-                result
-            }
+            // The first false or failing conjunct decides the conjunction.
+            SymBoolExprKind::And(values) => values
+                .iter()
+                .map(|value| self.eval_bool(value))
+                .find(|value| !matches!(value, Ok(true)))
+                .unwrap_or(Ok(true))?,
             SymBoolExprKind::Cmp(op, left, right) => {
                 op.eval(self.eval_word(left)?, self.eval_word(right)?)
             }

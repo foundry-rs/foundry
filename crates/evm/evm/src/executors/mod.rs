@@ -1117,13 +1117,13 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
     }
 
     /// Enables returning retained storage observations from committing setup calls, and, with
-    /// `record_create2_deployments`, recording the CREATE2 deployments that symbolic execution
-    /// compares its CREATE2 addresses with. Disable this before running tests so campaigns do not
-    /// copy setup-only metadata.
-    pub fn set_collect_setup_storage(&mut self, enabled: bool, record_create2_deployments: bool) {
+    /// `record_symbolic_setup`, recording the CREATE2 deployments and Keccak preimages that
+    /// symbolic execution compares its CREATE2 addresses and hashes with. Disable this before
+    /// running tests so campaigns do not copy setup-only metadata.
+    pub fn set_collect_setup_storage(&mut self, enabled: bool, record_symbolic_setup: bool) {
         self.collect_setup_storage = enabled;
         if let Some(cheats) = self.inspector_mut().cheatcodes.as_deref_mut() {
-            cheats.core.record_create2_deployments = enabled && record_create2_deployments;
+            cheats.core.record_symbolic_setup = enabled && record_symbolic_setup;
         }
     }
 }
