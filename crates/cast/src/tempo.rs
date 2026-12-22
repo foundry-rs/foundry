@@ -15,19 +15,18 @@ use eyre::Result;
 use foundry_cli::{
     json::print_json_success,
     opts::{EthereumOpts, TempoOpts},
-    utils::{LoadConfig, get_chain, get_provider},
+    utils::{LoadConfig, get_chain},
 };
 use foundry_common::{
     FoundryTransactionBuilder,
     provider::{ProviderBuilder, RetryProvider, fee::fill_transaction_gas_fees},
     shell,
     tempo::{
-        active_tempo_hardfork,
         configurable_account::{ConfigurableAccountSigner, simulation_spec},
         is_tempo_hardfork_active, maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
-use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset, NamedChain};
+use foundry_config::{Chain, Config, Eip1559FeeEstimatePreset};
 use foundry_evm_networks::NetworkVariant;
 use foundry_wallets::{WalletOpts, WalletSigner};
 use serde::Deserialize;
@@ -424,11 +423,8 @@ pub(crate) async fn resolve_transaction_network_and_signer_with_config(
 }
 
 /// Resolves the network and chain like [`crate::cmd::resolve_transaction_network_and_chain`], for
-/// a transaction sent from `wallet`.
-///
-/// The chain ID of a local Tempo node such as Anvil does not identify it as Tempo. A keystore
-/// linked to a configurable account sends from another address there, so the RPC is asked whether
-/// it serves Tempo. Other wallets and known public chains cost no extra request.
+/// a transaction sent from `wallet`, whose keystore may be linked to a configurable account on a
+/// Tempo node that its chain ID does not identify (see [`TempoOpts::linked_account_on_tempo`]).
 pub(crate) async fn resolve_sender_network(
     config: &Config,
     requires_tempo: bool,
@@ -437,16 +433,9 @@ pub(crate) async fn resolve_sender_network(
 ) -> Result<(NetworkVariant, Option<Chain>)> {
     let (network, chain) =
         crate::cmd::resolve_transaction_network_and_chain(config, requires_tempo).await?;
-    let is_local_or_unknown = chain.is_some_and(|chain| {
-        matches!(chain.named(), None | Some(NamedChain::Dev | NamedChain::AnvilHardhat))
-    });
     if network == NetworkVariant::Ethereum
-        && is_local_or_unknown
-        && !config.networks.has_network_selection()
-        && !config.eth_rpc_curl
-        // An unreadable link only fails on Tempo.
-        && !matches!(tempo.configurable.linked_account(wallet), Ok(None))
-        && active_tempo_hardfork(&get_provider(config)?).await.is_ok()
+        && let Some(id) = chain
+        && tempo.linked_account_on_tempo(config, wallet, id).await?
     {
         return Ok((NetworkVariant::Tempo, chain));
     }

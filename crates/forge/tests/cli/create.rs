@@ -10,7 +10,7 @@ use alloy_primitives::{U256, hex};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use anvil::{NodeConfig, spawn};
-use foundry_common::tempo::ALPHA_USD_ADDRESS;
+use foundry_common::tempo::{ALPHA_USD_ADDRESS, PATH_USD_ADDRESS};
 use foundry_compilers::artifacts::{BytecodeHash, remappings::Remapping};
 use foundry_evm::hardfork::TempoHardfork;
 use foundry_test_utils::{
@@ -890,18 +890,28 @@ async fn create_from_tempo_configurable_account(prj: _, cmd: _) {
     ));
 
     // With a keystore that `cast wallet new` linked to a configurable account, `forge create`
-    // deploys from the account, and `--eoa` deploys from the key.
+    // deploys from the account, and `--eoa` deploys from the key. The local chain ID does not
+    // identify Tempo, so without a `--tempo.*` option the node or the configured network does.
     let (keystore, account, owner) = tempo_linked_keystore(prj.root());
     for address in [account, owner] {
-        api.anvil_deal_tip20(address, ALPHA_USD_ADDRESS, U256::from(1_000_000_000_000u64))
-            .await
-            .unwrap();
+        for token in [ALPHA_USD_ADDRESS, PATH_USD_ADDRESS] {
+            api.anvil_deal_tip20(address, token, U256::from(1_000_000_000_000u64)).await.unwrap();
+        }
     }
-    for (extra, deployer) in [(&[][..], account), (&["--eoa"][..], owner)] {
-        cmd.forge_fuse()
-            .args(["create", &contract, "--broadcast", "--rpc-url", &rpc])
+    let fee_token = ["--tempo.fee-token", fee_token.as_str()];
+    for (network, extra, deployer) in [
+        (None, &fee_token[..], account),
+        (None, &[&fee_token[..], &["--eoa"]].concat(), owner),
+        (None, &[], account),
+        (None, &["--eoa"], owner),
+        (Some("tempo"), &[], account),
+    ] {
+        cmd.forge_fuse();
+        if let Some(network) = network {
+            cmd.env("FOUNDRY_NETWORK", network);
+        }
+        cmd.args(["create", &contract, "--broadcast", "--rpc-url", &rpc])
             .args(["--keystore", keystore.to_str().unwrap(), "--password", "keystorepassword"])
-            .args(["--tempo.fee-token", &fee_token])
             .args(extra);
         let stdout = cmd.assert_success().get_output().stdout_lossy();
         let block = provider.get_block_number().await.unwrap();
