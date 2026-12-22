@@ -613,7 +613,7 @@ pub(crate) async fn digest_context(
     let (_, provider) = tempo_provider(eth)?;
     match current_config_with_witness(&provider, account, &[], config).await? {
         Some(config) => {
-            let spec = largest_quorum_spec(&provider, account, &config).await?;
+            let spec = largest_quorum_spec(&provider, account, &config).await;
             Ok((config.version, Some(spec)))
         }
         None => {

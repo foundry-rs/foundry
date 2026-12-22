@@ -1048,8 +1048,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     ConfigurableAccountSigner::new(account, config, keys, "")?,
                                 );
                             } else {
-                                let quorum =
-                                    largest_quorum_spec(&provider, account, &config).await?;
+                                let quorum = largest_quorum_spec(&provider, account, &config).await;
                                 offline_owners
                                     .insert(scope, OfflineOwners { account, config, quorum, keys });
                             }

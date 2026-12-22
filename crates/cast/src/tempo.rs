@@ -557,7 +557,7 @@ where
     };
     let spec = match ConfigurableAccountSigner::new(account, config.clone(), keys, "") {
         Ok(signer) => signer.simulation_spec(),
-        Err(_) => largest_quorum_spec(&provider, account, &config).await?,
+        Err(_) => largest_quorum_spec(&provider, account, &config).await,
     };
     Ok(Some((account, spec)))
 }

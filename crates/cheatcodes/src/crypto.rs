@@ -2,7 +2,7 @@
 
 use crate::{Cheatcode, CheatcodesCore, Error, Result, Vm::*};
 use alloy_dyn_abi::TypedData;
-use alloy_primitives::{Address, B256, U256, hex, keccak256};
+use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_signer::{Signer, SignerSync};
 use alloy_signer_local::{
     MnemonicBuilder, PrivateKeySigner,
@@ -649,7 +649,7 @@ fn ml_dsa_65_key(seed: &U256) -> PqSigningKey {
 
 /// Parses a FIPS 205 encoded SLH-DSA-SHAKE-128s private key.
 fn slh_dsa_128s_key(private_key: &[u8]) -> Result<PqSigningKey> {
-    Ok(PqSigningKey::from_hex(PqKeyType::SlhDsa128s, &hex::encode(private_key))?)
+    Ok(PqSigningKey::from_bytes(PqKeyType::SlhDsa128s, private_key)?)
 }
 
 /// Signs `digest` on secp256k1 using a user-supplied ephemeral nonce `k` (no RFC6979).

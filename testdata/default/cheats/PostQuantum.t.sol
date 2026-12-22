@@ -36,9 +36,7 @@ contract PostQuantumTest is Test {
     }
 
     function testRejectsInvalidSlhDsa128sKey() public {
-        vm._expectCheatcodeRevert(
-            "vm.publicKeySlhDsa128s: invalid slh-dsa-128s private key: expected 64 hex-encoded bytes"
-        );
+        vm._expectCheatcodeRevert("vm.publicKeySlhDsa128s: invalid slh-dsa-128s private key: expected 64 bytes");
         vm.publicKeySlhDsa128s(hex"1234");
 
         // `PK.root` is not the one the seeds generate.

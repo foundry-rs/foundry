@@ -97,22 +97,25 @@ impl PqSigningKey {
 
     /// Parses the hex private key of a `key_type` key, in the form [`Self::private_key`] returns.
     pub fn from_hex(key_type: PqKeyType, private_key: &str) -> Result<Self> {
+        // The error must not repeat the key.
+        let bytes = hex::decode(private_key.trim())
+            .map_err(|_| eyre::eyre!("invalid {key_type} private key: expected hex"))?;
+        Self::from_bytes(key_type, &bytes)
+    }
+
+    /// Returns the `key_type` key with the given private key, in the form [`Self::private_key`]
+    /// returns.
+    pub fn from_bytes(key_type: PqKeyType, private_key: &[u8]) -> Result<Self> {
         // The errors must not repeat the key.
-        let invalid = |length: usize| {
-            eyre::eyre!("invalid {key_type} private key: expected {length} hex-encoded bytes")
-        };
-        let bytes = hex::decode(private_key.trim());
+        let invalid =
+            |length: usize| eyre::eyre!("invalid {key_type} private key: expected {length} bytes");
         match key_type {
-            PqKeyType::MlDsa65 => bytes
-                .ok()
-                .and_then(|bytes| B256::try_from(bytes.as_slice()).ok())
+            PqKeyType::MlDsa65 => B256::try_from(private_key)
                 .map(|seed| Self::from_ml_dsa_65_seed(&seed))
-                .ok_or_else(|| invalid(B256::len_bytes())),
+                .map_err(|_| invalid(B256::len_bytes())),
             PqKeyType::SlhDsa128s => {
-                let bytes = bytes
-                    .ok()
-                    .and_then(|bytes| FixedBytes::<64>::try_from(bytes.as_slice()).ok())
-                    .ok_or_else(|| invalid(FixedBytes::<64>::len_bytes()))?;
+                let bytes = FixedBytes::<64>::try_from(private_key)
+                    .map_err(|_| invalid(FixedBytes::<64>::len_bytes()))?;
                 // `PK.root` follows from the seeds. A mistyped one would derive an address that no
                 // signature of the key recovers.
                 let key = Self::from_slh_dsa_128s_seeds(&FixedBytes::from_slice(
@@ -257,17 +260,17 @@ mod tests {
             (
                 PqKeyType::MlDsa65,
                 slh_dsa.private_key().to_string(),
-                "invalid ml-dsa-65 private key: expected 32 hex-encoded bytes",
+                "invalid ml-dsa-65 private key: expected 32 bytes",
             ),
             (
                 PqKeyType::MlDsa65,
                 "not hex".to_string(),
-                "invalid ml-dsa-65 private key: expected 32 hex-encoded bytes",
+                "invalid ml-dsa-65 private key: expected hex",
             ),
             (
                 PqKeyType::SlhDsa128s,
                 ml_dsa.private_key().to_string(),
-                "invalid slh-dsa-128s private key: expected 64 hex-encoded bytes",
+                "invalid slh-dsa-128s private key: expected 64 bytes",
             ),
             (
                 PqKeyType::SlhDsa128s,

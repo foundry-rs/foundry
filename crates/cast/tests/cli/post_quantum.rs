@@ -112,6 +112,14 @@ Usage: cast[..] wallet new <PATH> [ACCOUNT_NAME]
 For more information, try '--help'.
 
 "#]]);
+
+    cmd.cast_fuse()
+        .args(["wallet", "new", "--key-type", "ml-dsa-65", "--unsafe-password", "secret"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: --key-type cannot be used with --unsafe-password: the key cannot be saved to a keystore
+
+"#]]);
 }
 
 /// `wallet sign --key-type` needs `--no-hash` and a raw key of that type, and never prints it.
@@ -145,7 +153,7 @@ Error: --key-type signs with a raw ml-dsa-65 private key; pass it with --private
         (
             vec!["--no-hash", "--key-type", "slh-dsa-128s", &digest, "--private-key", &key],
             str![[r#"
-Error: invalid slh-dsa-128s private key: expected 64 hex-encoded bytes
+Error: invalid slh-dsa-128s private key: expected 64 bytes
 
 "#]],
         ),

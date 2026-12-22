@@ -372,18 +372,21 @@ pub fn simulation_spec(
 /// Returns the owner quorum that gas estimation models for `account` when the approving owners are
 /// not known: the most approvals any valid signing set can need, each as the largest signature
 /// the chain accepts, which is an SLH-DSA one from T15 and a maximum-size `WebAuthn` one before.
+///
+/// When the active hardfork cannot be determined the approvals are `WebAuthn` ones, because nodes
+/// that predate T15 reject the SLH-DSA key type.
 pub async fn largest_quorum_spec<P: Provider<TempoNetwork>>(
     provider: &P,
     account: Address,
     config: &ConfigurableAccountConfig,
-) -> Result<ConfigurableAccountSimulationSpec> {
+) -> ConfigurableAccountSimulationSpec {
     let mut spec = simulation_spec(account, config, &[]);
-    if is_tempo_hardfork_active(provider, TempoHardfork::T15).await? {
+    if matches!(is_tempo_hardfork_active(provider, TempoHardfork::T15).await, Ok(true)) {
         for approval in &mut spec.approvals {
             approval.key_type = Some(PrimitiveSignatureType::SlhDsa128);
         }
     }
-    Ok(spec)
+    spec
 }
 
 /// Makes `tx` a Tempo transaction from `account`, whose gas estimate models the owner quorum of
@@ -1272,6 +1275,36 @@ mod tests {
         let mut owners = (0x10..0x19).map(|byte| (byte, 1)).collect::<Vec<_>>();
         owners.push((0xff, 2));
         assert_eq!(quorum(9, &owners), [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0xff]);
+    }
+
+    /// Unknown owners are modeled with the largest signature the active hardfork accepts, and a
+    /// failed hardfork lookup does not fail the estimate.
+    #[tokio::test]
+    async fn largest_quorum_uses_the_largest_known_signature() {
+        let config = ConfigurableAccountConfig {
+            salt: B256::ZERO,
+            version: 1,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner { owner: PASSKEY_OWNER, weight: 1 }],
+        };
+        // `None` leaves the mock without a response, so the hardfork query fails.
+        for (active, key_type) in [
+            (Some("T14"), None),
+            (Some("T15"), Some(PrimitiveSignatureType::SlhDsa128)),
+            (Some("FutureFork"), None),
+            (None, None),
+        ] {
+            let asserter = Asserter::new();
+            if let Some(active) = active {
+                asserter.push_success(&json!({ "active": active, "schedule": [] }));
+            }
+            let provider = AlloyProviderBuilder::new()
+                .network::<TempoNetwork>()
+                .connect_mocked_client(asserter);
+            let spec = largest_quorum_spec(&provider, PASSKEY_OWNER, &config).await;
+            let key_types = spec.approvals.iter().map(|a| a.key_type).collect::<Vec<_>>();
+            assert_eq!(key_types, [key_type], "{active:?}");
+        }
     }
 
     /// Among equally small quorums, local signing keeps address order instead of preferring

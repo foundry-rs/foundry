@@ -566,6 +566,12 @@ impl WalletSubcommands {
                 rpc,
             } => {
                 ensure_touch_id_available(touch_id)?;
+                // `CAST_PASSWORD` may be set for other keys, so only the flag is rejected.
+                eyre::ensure!(
+                    key_type.is_none() || unsafe_password == std::env::var("CAST_PASSWORD").ok(),
+                    "--key-type cannot be used with --unsafe-password: the key cannot be saved to \
+                     a keystore"
+                );
                 let configurable = configurable_account::new_wallet_is_configurable(
                     eoa,
                     configurable_account,
@@ -576,7 +582,6 @@ impl WalletSubcommands {
 
                 let path = match path {
                     Some(path) => Some(resolve_new_dir(path, &mut account_name)?),
-                    // `CAST_PASSWORD` may be set for other keys.
                     None if key_type.is_some() => None,
                     None if unsafe_password.is_some() || password || touch_id => {
                         let path = resolve_keystore_dir(None)?;
