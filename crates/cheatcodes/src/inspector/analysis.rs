@@ -208,11 +208,18 @@ pub fn script_struct_defs(
         for id in gcx.hir.strukt_ids() {
             let names = gcx.hir.strukt(id).fields.iter().map(|&f| gcx.hir.variable(f).name);
             let fields = names.map(|name| Some((name?.to_string(), String::new())));
+            let fields = fields.collect::<Option<Vec<_>>>()?;
+            // The first struct with the keys of an object gives the order of its fields. A script
+            // has always got them in alphabetical order, so one that declares its struct that way,
+            // as documented, has to keep its values: the key puts such structs first.
+            let alphabetical = fields.is_sorted_by_key(|(name, _)| name);
             let name = resolver.get_fully_qualified_name(id);
-            // Structs can share a qualified name, and nothing looks up the key.
-            let key =
-                if defs.contains_key(&name) { format!("{name}#{}", id.index()) } else { name };
-            defs.insert(key, fields.collect::<Option<_>>()?);
+            let key = |alphabetical: bool| format!("{}{name}", u8::from(!alphabetical));
+            // Structs can share a qualified name, and nothing looks up the key: the first one keeps
+            // the name, and a later one gets its index.
+            let later = defs.contains_key(&key(true)) || defs.contains_key(&key(false));
+            let key = key(alphabetical);
+            defs.insert(if later { format!("{key}#{}", id.index()) } else { key }, fields);
         }
         Some(defs.into())
     })
@@ -292,18 +299,25 @@ mod tests {
 
     #[test]
     fn script_struct_defs_keep_every_struct_and_field_name() {
+        // Nine structs first, so that the second `S` has an index of two digits.
+        let fillers = (0..9).map(|i| format!("struct F{i} {{ bool f; }}")).collect::<String>();
         let (compiler, sources) = script_compiler(&[
+            fillers.as_str(),
             "struct S { uint256 y; function() external hook; uint256[2] x; }",
             "struct S { mapping(uint256 => uint256) y; S[] x; }",
+            // `Y` is before `x` among the keys of a parsed object.
+            "contract Z { struct Sorted { bool Y; bool x; } struct Other { bool x; bool Y; } }",
         ]);
         let defs = script_struct_defs(&compiler, &sources).unwrap();
 
         let fields = |fields: &[(String, String)]| {
             fields.iter().map(|(name, ty)| format!("{ty}{name}")).collect::<Vec<_>>()
         };
+        // The structs with their fields in alphabetical order are first, whatever their names: the
+        // nine `F`, then `Sorted`. The first `S` stays before the second one.
         assert_eq!(
-            defs.values().map(fields).collect::<Vec<_>>(),
-            [vec!["y", "hook", "x"], vec!["y", "x"]]
+            defs.values().map(fields).skip(9).collect::<Vec<_>>(),
+            [vec!["Y", "x"], vec!["y", "hook", "x"], vec!["y", "x"], vec!["x", "Y"]]
         );
     }
 

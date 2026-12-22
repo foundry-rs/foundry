@@ -201,11 +201,13 @@ toml: struct Config Config({ swapFee: 30, adminFee: 5 })
 "#]]);
 }
 
-// If several structs have the keys of a parsed object, one in alphabetical order wins. For a
-// script every struct counts, also one with the qualified name of another struct, and so does
-// every field, also one of a type that JSON cannot hold, such as an external function.
+// A script got the fields in alphabetical order before it took their order from the structs. So if
+// several structs have the keys of a parsed object, one in alphabetical order wins, and a script
+// that declares its struct as documented keeps its values. Every struct counts, also one with the
+// qualified name of another struct, and so does every field, also one of a type that JSON cannot
+// hold, such as an external function.
 #[forgetest]
-fn parse_json_prefers_alphabetical_struct(prj: _, cmd: _) {
+fn parse_json_prefers_alphabetical_struct_in_script(prj: _, cmd: _) {
     prj.add_source(
         "Pool.sol",
         r#"
@@ -235,47 +237,62 @@ contract Zap {
     struct FeesJson { uint256 adminFee; uint256 swapFee; }
     struct HooksJson { uint256 fee; uint256 gasLimit; function() external hook; }
 
-    function fees() public pure returns (FeesJson memory) {
-        return abi.decode(vm.parseJson('{"adminFee": 5, "swapFee": 30}'), (FeesJson));
-    }
-
-    function run() public pure returns (FeesJson memory, Limits memory limits, uint256 hookFee) {
+    function run() public pure returns (FeesJson memory fees, Limits memory limits, uint256 hookFee) {
+        fees = abi.decode(vm.parseJson('{"adminFee": 5, "swapFee": 30}'), (FeesJson));
         limits = abi.decode(vm.parseJson('{"perDay": 100, "perTx": 7}'), (Limits));
         // An address and a selector in one word, as an external function is encoded.
         string memory hook = "0x0000000000000000000000000000000000000001123456780000000000000000";
         string memory hooks = string.concat('{"fee": 9, "gasLimit": 50000, "hook": "', hook, '"}');
         hookFee = abi.decode(vm.parseJson(hooks), (HooksJson)).fee;
-        return (fees(), limits, hookFee);
     }
 }
 "#,
     );
-    prj.add_test(
-        "Zap.t.sol",
-        r#"
-import {Zap} from "../script/Zap.s.sol";
 
-contract ZapTest is Zap {
-    function testFees() public pure {
-        FeesJson memory json = fees();
-        require(json.adminFee == 5 && json.swapFee == 30, "fees swapped");
+    cmd.args(["script", "Zap"]).assert_success().stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Script ran successfully.
+[GAS]
+
+== Return ==
+fees: struct Zap.FeesJson FeesJson({ adminFee: 5, swapFee: 30 })
+limits: struct Limits Limits({ perDay: 100, perTx: 7 })
+hookFee: uint256 9
+
+"#]]);
+}
+
+// A test keeps the first struct that has the keys of a parsed object, in the order of the qualified
+// names, also if another one is in alphabetical order. Here that one is `Vm.Rpc`: forge-std has
+// `VmSafe.Rpc` with these fields, so most tests import one.
+#[forgetest]
+fn parse_json_keeps_first_matching_struct_in_test(prj: _, cmd: _) {
+    prj.add_test(
+        "Endpoint.t.sol",
+        r#"
+interface Vm {
+    struct Rpc { string key; string url; }
+
+    function parseJson(string calldata json) external pure returns (bytes memory);
+}
+
+contract EndpointTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    struct Endpoint { string url; string key; }
+
+    function testEndpoint() public pure {
+        bytes memory json = vm.parseJson('{"url": "U", "key": "K"}');
+        Endpoint memory endpoint = abi.decode(json, (Endpoint));
+        require(bytes(endpoint.url)[0] == "U" && bytes(endpoint.key)[0] == "K", "fields swapped");
     }
 }
 "#,
     );
 
     cmd.arg("test").assert_success();
-    cmd.forge_fuse().args(["script", "Zap"]).assert_success().stdout_eq(str![[r#"
-No files changed, compilation skipped
-Script ran successfully.
-[GAS]
-
-== Return ==
-0: struct Zap.FeesJson FeesJson({ adminFee: 5, swapFee: 30 })
-limits: struct Limits Limits({ perDay: 100, perTx: 7 })
-hookFee: uint256 9
-
-"#]]);
 }
 
 // The type description alone decides how a script parses typed JSON, so it can name a struct that
