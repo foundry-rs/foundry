@@ -152,9 +152,9 @@ pub trait FoundryExecutionHooks: EvmTypes {
         Self::refresh_transaction(evm);
     }
 
-    /// Checks a native value transfer in a test, including transfers funded by cheatcodes.
-    fn validate_test_value(_value: U256) -> Result<(), &'static str> {
-        Ok(())
+    /// Explains why a native transfer is invalid in tests, including cheatcode-funded calls.
+    fn test_value_error(_value: U256) -> Option<&'static str> {
+        None
     }
 
     /// Returns how many levels below the transaction its handler runs `tx`'s top-level calls,

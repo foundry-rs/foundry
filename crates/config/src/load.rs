@@ -81,14 +81,19 @@ impl Config {
     #[doc(alias = "try_from")]
     pub fn from_provider<T: Provider>(provider: T) -> Result<Self, ExtractConfigError> {
         trace!(target: "foundry_config", "load config with provider: {:?}", provider.metadata());
-        // Read the balance source before the legacy label adapter strips provider metadata.
-        let figment = Figment::from(provider);
-        let default_balance = Self::initial_balance_is_default(&figment);
+        Self::extract_with_balance(&Figment::from(provider)).map(|(config, _)| config)
+    }
+
+    /// Returns the config and whether a network selected later can override the balance.
+    pub fn extract_with_balance(figment: &Figment) -> Result<(Self, bool), ExtractConfigError> {
         let mut config = Self::from_figment(Figment::from(figment.legacy_labels()), true)?;
+        // A Config reused as a provider can already carry an explicit balance.
+        let default_balance = config.initial_balance == Self::default().initial_balance
+            && figment.find_metadata("initial_balance").is_some_and(|m| m.name == "Foundry Config");
         if default_balance && config.networks.is_tempo() {
             config.initial_balance = Default::default();
         }
-        Ok(config)
+        Ok((config, default_balance))
     }
 
     /// Applies an inline provider on top of the current config without reloading external
@@ -218,17 +223,12 @@ impl Config {
         Self::from_provider(provider)
     }
 
-    /// Only replace the built-in balance. Nested TOML providers can lose their source metadata.
-    pub fn initial_balance_is_default(figment: &Figment) -> bool {
-        figment.find_metadata("initial_balance").is_some_and(|m| m.name == "Foundry Config")
-    }
-
     fn from_figment(figment: Figment, strict_profile: bool) -> Result<Self, ExtractConfigError> {
         let mut config = figment.extract::<Self>().map_err(ExtractConfigError::new)?;
+        let invariant = figment.focus("invariant");
         config.invariant.corpus_random_sequence_weight_configured =
-            figment_value_is_configured(&figment, "invariant.corpus_random_sequence_weight");
-        config.invariant.workers_configured =
-            figment_value_is_configured(&figment, "invariant.workers");
+            figment_value_is_configured(&invariant, "corpus_random_sequence_weight");
+        config.invariant.workers_configured = figment_value_is_configured(&invariant, "workers");
         let selected_profile = figment.profile().clone();
 
         // The `"profile"` profile contains all the profiles as keys.

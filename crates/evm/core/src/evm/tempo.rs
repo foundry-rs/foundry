@@ -15,7 +15,7 @@ use alloy_eips::Typed2718;
 use alloy_network::{
     AnyRpcTransaction, AnyTxEnvelope, NetworkTransactionBuilder, TransactionBuilder,
 };
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, Bytes};
 use evm2::{
     Evm, EvmConfig, ExecutionConfig, OpcodeConfig, SpecId, TxResult, Version,
     bytecode::Bytecode,
@@ -100,12 +100,8 @@ impl FoundryEvmNetwork for TempoEvmNetwork {
 }
 
 impl FoundryExecutionHooks for TempoEvmTypes {
-    fn validate_test_value(value: U256) -> Result<(), &'static str> {
-        // The transaction handler rejects native value, but tests can also fund inner calls.
-        if !value.is_zero() {
-            return Err("native value transfer not allowed on Tempo");
-        }
-        Ok(())
+    fn test_value_error(value: alloy_primitives::U256) -> Option<&'static str> {
+        (!value.is_zero()).then_some("native value transfer not allowed on Tempo")
     }
 
     fn tx_call_depth_offset(tx: &TempoTxEnv) -> u16 {

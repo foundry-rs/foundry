@@ -49,7 +49,7 @@ use std::{
     fmt::Display,
     path::{Component, Path},
     str::FromStr,
-    sync::{Arc, Once},
+    sync::Arc,
 };
 
 mod record_debug_step;
@@ -860,7 +860,7 @@ impl Cheatcode for dealCall {
             old_balance
         };
         if let Some(reason) = Cheatcodes::<FEN>::test_value_error(new_balance) {
-            static WARN: Once = Once::new();
+            static WARN: std::sync::Once = std::sync::Once::new();
             WARN.call_once(|| {
                 let _ =
                     sh_warn!("vm.deal: {reason}. Use forge-std's deal(token, to, amount) instead.");

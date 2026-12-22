@@ -760,13 +760,12 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
     }
 
     fn initial_balance(&self) -> U256 {
-        let balance = self.evm_opts.initial_balance;
         if self.evm_opts.initial_balance_is_default
-            && TypesFor::<FEN>::validate_test_value(balance).is_err()
+            && TypesFor::<FEN>::test_value_error(self.evm_opts.initial_balance).is_some()
         {
             return U256::ZERO;
         }
-        balance
+        self.evm_opts.initial_balance
     }
 
     /// Runs `deploy`, recording the account diffs of linked library deployments so cheatcodes

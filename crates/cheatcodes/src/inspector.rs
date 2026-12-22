@@ -1462,11 +1462,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         });
     }
 
-    /// Only Forge tests restrict transfers funded by cheatcodes. Scripts retain node semantics.
     pub(crate) fn test_value_error(value: U256) -> Option<&'static str> {
-        let reason = TypesFor::<FEN>::validate_test_value(value).err()?;
-        (crate::current_execution_context() == Some(crate::ForgeContext::TestGroup))
-            .then_some(reason)
+        TypesFor::<FEN>::test_value_error(value)
+            .filter(|_| crate::current_execution_context() == Some(Vm::ForgeContext::TestGroup))
     }
 
     fn value_revert(message: &MessageFor<FEN>, reason: &str) -> MessageResultFor<FEN> {
@@ -1521,16 +1519,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
         let target = call.destination;
         let value_error = transfer_value(call).and_then(Self::test_value_error);
-        // These targets bypass normal call handling.
-        if let Some(reason) = value_error
-            && matches!(target, CHEATCODE_ADDRESS | HARDHAT_CONSOLE_ADDRESS)
-        {
-            return Some(Self::value_revert(call, reason));
-        }
-
         // Cheatcodes return the gas they did not spend, as `message_result` does.
         let mut gas = GasTracker::new(call.gas_limit);
         if target == CHEATCODE_ADDRESS {
+            if let Some(reason) = value_error {
+                return Some(Self::value_revert(call, reason));
+            }
             // `vm.breakpoint` records the calling instruction, which frames running without
             // inspector steps do not track.
             self.pc = interp.pc();
@@ -1558,7 +1552,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
 
         if target == HARDHAT_CONSOLE_ADDRESS {
-            return None;
+            return value_error.map(|reason| Self::value_revert(call, reason));
         }
 
         // `expectRevert`: track max call depth. This is also done in `initialize_interp`, but
@@ -2780,7 +2774,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // If `startStateDiffRecording` has been called, update the `reverted` status of the
         // previous call depth's recorded accesses, if any
         if let Some(recorded_account_diffs_stack) = &mut self.recorded_account_diffs_stack {
-            // Neither the root nor a rejected value call pushed a recorded frame.
+            // The root call cannot be recorded.
             if curr_depth > self.root_depth
                 && transfer_value(call).and_then(Self::test_value_error).is_none()
                 && let Some(mut last_recorded_depth) = recorded_account_diffs_stack.pop()
