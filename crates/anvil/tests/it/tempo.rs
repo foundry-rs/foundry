@@ -10185,6 +10185,8 @@ mod genesis;
 
 mod set_code;
 
+mod zones;
+
 // A genesis that already has Tempo's tokens but predates OUSD, such as an `--init` genesis exported
 // from an earlier node, still starts, without OUSD.
 #[tokio::test(flavor = "multi_thread")]
