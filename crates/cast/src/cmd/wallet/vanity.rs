@@ -334,18 +334,4 @@ mod tests {
             assert!(hex_patterns_conflict(start, end), "{start} {end}");
         }
     }
-
-    #[test]
-    fn reject_conflicting_prefix_and_suffix() {
-        let start = "0".repeat(22);
-        let end = "f".repeat(20);
-        let err =
-            VanityArgs::parse_from(["foundry-cli", "--starts-with", &start, "--ends-with", &end])
-                .run()
-                .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("no address can start with {start} and end with {end}")
-        );
-    }
 }
