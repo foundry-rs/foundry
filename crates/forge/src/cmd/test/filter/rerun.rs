@@ -12,10 +12,7 @@ use itertools::Itertools;
 use regex::Regex;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::Path};
 
 /// Persisted `forge test --rerun` failures.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -34,9 +31,6 @@ type ScriptFile = ArtifactFile<ConfigurableContractArtifact>;
 pub(super) struct ScriptArtifact {
     version: Version,
     profile: String,
-    /// The input that built this script when the failure was recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    input: Option<PathBuf>,
     /// Name matched during discovery if the final build dropped a suffix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selected_as: Option<String>,
@@ -113,7 +107,7 @@ impl ProjectPathsAwareFilter {
             .or_else(|| ConfigurableArtifacts::contract_name(&file.file))
     }
 
-    /// Record the current importer, keeping full signatures even for ambiguous builds.
+    /// Keep full signatures even when the active script build is ambiguous.
     pub(in crate::cmd::test) fn record_script<'a>(
         &'a self,
         output: &ProjectCompileOutput,
@@ -125,40 +119,31 @@ impl ProjectPathsAwareFilter {
         if !self.script_only(source) {
             return None;
         }
-        let saved = self.rerun_failures.as_ref().and_then(|r| r.scripts.get(contract));
-        let key = saved.and_then(|job| job.recorded_as.as_deref()).unwrap_or(contract);
+        if let Some(saved) = self.rerun_failures.as_ref().and_then(|r| r.scripts.get(contract)) {
+            let key = saved.recorded_as.as_deref().unwrap_or(contract);
+            record.scripts.insert(key.to_owned(), saved.clone());
+            return Some(key);
+        }
         let root = &self.paths.root;
         let path = root.join(source);
-        let importer = |job: (&Version, &str)| {
-            let inputs = input_importers(output.graph(), &path, job);
-            let (path, _) = inputs.min_by_key(|(p, depth)| (self.script_only(p), *depth, *p))?;
-            Some(source_name(path, root).to_owned())
-        };
         let active = |file: &ScriptFile| {
             if self.script_name(file)? != suite {
                 return None;
             }
             let job = (&file.version, file.profile.as_str());
             let selected = self.selected_name(source, suite, job)?;
+            input_importers(output.graph(), &path, job).next()?;
             Some(ScriptArtifact {
                 version: file.version.clone(),
                 profile: file.profile.clone(),
-                input: Some(importer(job)?),
                 selected_as: (selected != suite).then(|| selected.to_owned()),
                 recorded_as: None,
             })
         };
-        // A rerun already resolved its job, even if the original importer moved.
-        let build = if let Some(saved) = saved {
-            importer(saved.job())
-                .map(|input| ScriptArtifact { input: Some(input), ..saved.clone() })
-        } else {
-            script_files(output, &path, root, suite).filter_map(active).exactly_one().ok()
-        };
-        if let Some(job) = build {
-            record.scripts.insert(key.to_owned(), job);
+        if let Ok(job) = script_files(output, &path, root, suite).filter_map(active).exactly_one() {
+            record.scripts.insert(contract.to_owned(), job);
         }
-        Some(key)
+        Some(contract)
     }
 
     /// A source-order retry can restore inputs excluded from the original compilation.
@@ -234,7 +219,6 @@ impl ProjectPathsAwareFilter {
                 let job = || ScriptArtifact {
                     version: file.version.clone(),
                     profile: file.profile.clone(),
-                    input: saved.and_then(|job| job.input.clone()),
                     selected_as: saved.and_then(|job| job.selected_as.clone()),
                     recorded_as: (id != *key).then(|| key.clone()),
                 };
