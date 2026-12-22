@@ -106,6 +106,23 @@ async fn test_fork_upgrades_zone_runtimes_and_keeps_zones() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_fork_without_hardfork_keeps_zone_contracts() {
+    let (_api, origin) =
+        spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let owner = origin.dev_accounts().next().unwrap();
+    let (_api, handle) =
+        spawn(NodeConfig::test_tempo().with_eth_rpc_url(Some(origin.http_endpoint()))).await;
+    let provider = handle.http_provider();
+    for InitialZoneFactoryAccount { address, code, .. } in t15_zone_factory_state(owner) {
+        assert_eq!(provider.get_code_at(address).await.unwrap(), code, "{address}");
+    }
+    assert_eq!(
+        provider.get_storage_at(ZONE_FACTORY_ADDRESS, U256::ZERO).await.unwrap(),
+        initial_zone_factory_config(owner)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_fork_keeps_later_zone_runtimes() {
     let (_api, origin) =
         spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;

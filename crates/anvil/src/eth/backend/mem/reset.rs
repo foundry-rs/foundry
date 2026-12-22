@@ -307,7 +307,7 @@ impl<N: Network> Backend<N> {
         let tempo_hardfork = TempoHardfork::from(hardfork);
         // The zone contracts are checked below one at a time, so they are fetched alongside too.
         let mut zone_reads = JoinSet::new();
-        if tempo_hardfork.is_t10() {
+        if is_tempo && tempo_hardfork.is_t10() {
             for address in [
                 ZONE_FACTORY_ADDRESS,
                 ZONE_PORTAL_IMPL_ADDRESS,
