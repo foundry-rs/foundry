@@ -493,8 +493,9 @@ pub struct ContractRunner<'a, FEN: FoundryEvmNetwork> {
     mcr: &'a MultiContractRunner<FEN>,
     /// Number of matching invariant campaign anchors in the current test pass.
     num_invariant_campaign_anchors: usize,
-    /// Whether setup records its CREATE2 deployments, which only symbolic execution reads.
-    record_create2_deployments: bool,
+    /// Whether setup records its CREATE2 deployments and Keccak preimages, which only symbolic
+    /// execution reads.
+    record_symbolic_setup: bool,
 }
 
 pub(crate) struct ContractRunnerContext<'a> {
@@ -532,7 +533,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             tcfg,
             mcr,
             num_invariant_campaign_anchors: context.num_invariant_campaign_anchors,
-            record_create2_deployments: false,
+            record_symbolic_setup: false,
         }
     }
 
@@ -553,7 +554,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
     /// Deploys the test contract inside the runner from the sending account, and optionally runs
     /// the `setUp` function on the test contract.
     pub fn setup(&mut self, call_setup: bool) -> TestSetup {
-        self.executor.set_collect_setup_storage(true, self.record_create2_deployments);
+        self.executor.set_collect_setup_storage(true, self.record_symbolic_setup);
         let result = self._setup(call_setup);
         self.executor.set_collect_setup_storage(false, false);
         result.unwrap_or_else(|err| {
@@ -1012,9 +1013,9 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             }
         }
 
-        // Recording keeps each distinct initcode, so only a suite whose selected tests may run
-        // symbolic execution records the deployments.
-        let record_create2_deployments = selected_functions.iter().any(|func| {
+        // Recording keeps each distinct initcode and hash input, so only a suite whose selected
+        // tests may run symbolic execution records them.
+        let record_symbolic_setup = selected_functions.iter().any(|func| {
             let kind =
                 test_matcher.test_function_kind(self.name, func, generated_symbolic_regression);
             self.may_run_symbolically(kind)
@@ -1037,7 +1038,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             prev_tracer
         });
 
-        self.record_create2_deployments = record_create2_deployments;
+        self.record_symbolic_setup = record_symbolic_setup;
         let setup_time = Instant::now();
         let mut setup = self.setup(call_setup);
         debug!("finished setting up in {:?}", setup_time.elapsed());
@@ -5835,10 +5836,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         // Apply before test configured functions (if any).
         if self.cr.contract.abi.functions().any(|func| func.name.is_before_test_setup()) {
             // `beforeTestSetup` only changes this test's state, so only a test that may run
-            // symbolically records its CREATE2 deployments.
+            // symbolically records its CREATE2 deployments and Keccak preimages.
             let generated = is_generated_symbolic_regression_contract(&self.cr.contract.abi);
             let kind = self.cr.test_matcher().test_function_kind(self.cr.name, func, generated);
-            let record_create2_deployments = self.cr.may_run_symbolically(kind);
+            let record_symbolic_setup = self.cr.may_run_symbolically(kind);
             for calldata in self.executor.call_sol_default(
                 address,
                 &ITest::beforeTestSetupCall { testSelector: func.selector() },
@@ -5846,7 +5847,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 debug!(?calldata, spec=?self.executor.spec_id(), "applying before_test_setup");
                 // Apply before test configured calldata.
                 let executor = self.executor.to_mut();
-                executor.set_collect_setup_storage(true, record_create2_deployments);
+                executor.set_collect_setup_storage(true, record_symbolic_setup);
                 let call_result =
                     executor.transact_raw(self.tcfg.sender, address, calldata, U256::ZERO);
                 executor.set_collect_setup_storage(false, false);

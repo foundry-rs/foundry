@@ -5,19 +5,20 @@
 //! hash only when it knows a preimage, so the folded slot would otherwise count as a fixed slot
 //! that a write through a symbolic key never reaches. A mapping entry that `setUp` wrote is such a
 //! constant slot in the backend, and a read through a symbolic key only selects it with a known
-//! preimage. Before a run, the mapping roots in the storage layout of each deployed contract are
-//! hashed with every candidate key: the source literals, the addresses of the backend's accounts,
-//! and the contract's `PUSH` immediates. The nested level of a nested mapping is a product over
-//! the literals and immediates, so it is searched only when the run accesses a large constant slot
-//! that the contract's code pushes, or compares a mapping entry rooted at one, as
-//! `values[7][9][id]` is at the folded `values[7][9]`, with a write two levels deeper, and only the
-//! match is recorded. A registered preimage is a real one, so this adds no unsoundness; constants
-//! that no candidate produces, such as ERC-1967 and ERC-7201 roots, stay fixed slots. The EIP-1967
-//! proxy slots and registered ERC-7201 namespace members are never searched, even when another
-//! contract's bytecode also pushes the constant. Registered ERC-7201 namespace members are also
-//! treated as fixed slots in mapping-preimage comparisons, where an unresolved large constant
-//! otherwise stays a word equality. An explicit Solidity layout base can be chosen to coincide
-//! with a folded mapping entry and must still be searched.
+//! preimage, which the hashes recorded during setup usually give. Before a run, the mapping roots
+//! in the storage layout of each deployed contract are hashed with every candidate key: the source
+//! literals, the addresses of the backend's accounts, and the contract's `PUSH` immediates. The
+//! nested level of a nested mapping is a product over the literals and immediates, so it is
+//! searched only when the run accesses a large constant slot that the contract's code pushes, or
+//! compares a mapping entry rooted at one, as `values[7][9][id]` is at the folded `values[7][9]`,
+//! with a write two levels deeper, and only the match is recorded. A registered preimage is a real
+//! one, so this adds no unsoundness; constants that no candidate produces, such as ERC-1967 and
+//! ERC-7201 roots, stay fixed slots. The EIP-1967 proxy slots and registered ERC-7201 namespace
+//! members are never searched, even when another contract's bytecode also pushes the constant.
+//! Registered ERC-7201 namespace members are also treated as fixed slots in mapping-preimage
+//! comparisons, where an unresolved large constant otherwise stays a word equality. An explicit
+//! Solidity layout base can be chosen to coincide with a folded mapping entry and must still be
+//! searched.
 //!
 //! Solc also folds `keccak256` of a string or hex literal, so the hashes of the source's string and
 //! hex literals are recorded too.

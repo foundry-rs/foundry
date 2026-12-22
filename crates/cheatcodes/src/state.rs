@@ -7,7 +7,7 @@ use crate::{
 };
 use alloy_primitives::{
     Address, B256, Bytes, U256,
-    map::{AddressHashMap, HashMap, HashSet},
+    map::{AddressHashMap, B256HashMap, HashMap, HashSet},
 };
 use alloy_rpc_types::AccessList;
 use alloy_signer_local::PrivateKeySigner;
@@ -58,12 +58,17 @@ pub struct CheatcodesCore {
     /// `STATICCALL` with one of these selectors reverts with while the address has no code,
     /// unless a mock answers it.
     pub symbolic_helper_revert: Option<(Address, Vec<[u8; 4]>, Bytes)>,
-    /// Whether CREATE2 deployments are recorded in `create2_deployments`, which Forge turns on
-    /// while it sets up a test contract.
-    pub record_create2_deployments: bool,
+    /// Whether CREATE2 deployments and Keccak preimages are recorded in `create2_deployments` and
+    /// `setup_keccak_preimages`, which Forge turns on while it sets up a test contract that may
+    /// run symbolically.
+    pub record_symbolic_setup: bool,
     /// Recorded CREATE2 deployments, which symbolic tests compare later CREATE2 addresses with.
     /// Shared, so cloning the state per call is cheap.
     pub create2_deployments: Arc<Create2Deployments>,
+    /// Inputs of the 32- and 64-byte `KECCAK256` operations recorded with `record_symbolic_setup`,
+    /// by their hash, such as the slots of the mapping entries and arrays a test contract's setup
+    /// wrote. Shared, so cloning the state per call is cheap.
+    pub setup_keccak_preimages: Arc<B256HashMap<Bytes>>,
     /// Expected calls
     pub expected_calls: ExpectedCallTracker,
     /// Mapping slots.
@@ -103,8 +108,9 @@ impl CheatcodesCore {
             mocked_calls: Default::default(),
             mocked_functions: Default::default(),
             symbolic_helper_revert: Default::default(),
-            record_create2_deployments: Default::default(),
+            record_symbolic_setup: Default::default(),
             create2_deployments: Default::default(),
+            setup_keccak_preimages: Default::default(),
             expected_calls: Default::default(),
             mapping_slots: Default::default(),
             recorded_logs: Default::default(),

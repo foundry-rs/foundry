@@ -4425,9 +4425,10 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
-// Under zero-init, a symbolic key may still name an entry `setUp` wrote at a key the run did not
-// recognize, so a property that entry breaks is not proven, while a counterexample that replays is
-// still preferred and a property it keeps still passes.
+// Under zero-init, an entry `setUp` wrote through a hashed key, such as a `makeAddr` actor or a
+// nested mapping, compares with a symbolic key by the hash `setUp` computed. A symbolic key may
+// still name an entry `setUp` wrote at a slot the run does not recognize, so a property that entry
+// breaks is not proven, while a property it keeps still passes.
 #[forgetest_init]
 fn symbolic_zero_init_keeps_setup_mapping_entries(prj: _, cmd: _) {
     prj.add_test(
@@ -4461,14 +4462,34 @@ contract SymbolicZeroInitSetupEntries is Test {
     function setUp() public {
         token = new ZeroInitToken();
         token.mint(makeAddr("alice"), 100);
+        vm.prank(makeAddr("bob"));
+        token.approveFixed();
+        // The balance slot of `0x5EED`, written without hashing its key.
+        vm.store(
+            address(token),
+            0x1b60e4b6efa5b3b2081a077a39c73f26d078de36942c6b7d19bb24716589c26f,
+            bytes32(uint256(7))
+        );
     }
 
     function checkSetupBalance(address account) public view {
-        assert(token.balanceOf(account) == 0);
+        assert(token.balanceOf(account) != 100);
+    }
+
+    function checkOnlyAliceBalance(address account) public {
+        assert(account == makeAddr("alice") || token.balanceOf(account) != 100);
+    }
+
+    function checkStoredBalance(address account) public view {
+        assert(token.balanceOf(account) != 7);
     }
 
     function checkConstructorAllowance(address owner, address spender) public view {
         assert(token.allowance(owner, spender) == 0);
+    }
+
+    function checkSetupAllowance(address owner, address spender) public view {
+        assert(token.allowance(owner, spender) != 5);
     }
 
     function checkBalanceWithinSupply(address account) public view {
@@ -4492,12 +4513,15 @@ contract SymbolicZeroInitSetupEntries is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 4 tests for test/SymbolicZeroInitSetupEntries.t.sol:SymbolicZeroInitSetupEntries
+Ran 7 tests for test/SymbolicZeroInitSetupEntries.t.sol:SymbolicZeroInitSetupEntries
 [PASS] checkBalanceWithinSupply(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkConstructorAllowance(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkConstructorAllowance(address,address) ([METRICS])
+[PASS] checkOnlyAliceBalance(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRunAllowance(address,address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkSetupBalance(address) ([METRICS])
-Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetupAllowance(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetupBalance(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkStoredBalance(address) ([METRICS])
+Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
