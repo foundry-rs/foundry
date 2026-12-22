@@ -373,8 +373,8 @@ pub fn simulation_spec(
 /// not known: the most approvals any valid signing set can need, each as the largest signature
 /// the chain accepts, which is an SLH-DSA one from T15 and a maximum-size `WebAuthn` one before.
 ///
-/// When the active hardfork cannot be determined the approvals are `WebAuthn` ones, because nodes
-/// that predate T15 reject the SLH-DSA key type.
+/// When the node does not tell whether T15 is active the approvals are `WebAuthn` ones, because
+/// nodes that predate T15 reject the SLH-DSA key type.
 pub async fn largest_quorum_spec<P: Provider<TempoNetwork>>(
     provider: &P,
     account: Address,
@@ -1287,16 +1287,19 @@ mod tests {
             threshold: 1,
             owners: vec![ConfigurableAccountOwner { owner: PASSKEY_OWNER, weight: 1 }],
         };
+        let slh_dsa = Some(PrimitiveSignatureType::SlhDsa128);
+        let t15 = json!([{ "name": "T15", "activationTime": 0, "active": true }]);
         // `None` leaves the mock without a response, so the hardfork query fails.
-        for (active, key_type) in [
-            (Some("T14"), None),
-            (Some("T15"), Some(PrimitiveSignatureType::SlhDsa128)),
-            (Some("FutureFork"), None),
-            (None, None),
+        for (active, schedule, key_type) in [
+            (Some("T14"), json!([]), None),
+            (Some("T15"), json!([]), slh_dsa),
+            (Some("FutureFork"), t15, slh_dsa),
+            (Some("FutureFork"), json!([]), None),
+            (None, json!([]), None),
         ] {
             let asserter = Asserter::new();
             if let Some(active) = active {
-                asserter.push_success(&json!({ "active": active, "schedule": [] }));
+                asserter.push_success(&json!({ "active": active, "schedule": schedule }));
             }
             let provider = AlloyProviderBuilder::new()
                 .network::<TempoNetwork>()
