@@ -1600,10 +1600,12 @@ impl TestArgs {
         let mut project = config.create_project(config.cache, true)?;
         let sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
-        // incremental ABI compilation after edits.
+        // incremental ABI compilation after edits. Discovery only reads test functions, which
+        // artifacts compiled with dynamic linking keep, so it reuses them.
         let output = compile_abi_project_cached(
             &mut project,
             ProjectCompiler::new()
+                .reuse_preprocessed_abis()
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
@@ -1708,7 +1710,9 @@ impl TestArgs {
                         test_filter.matches_path(&stripped.source)
                     };
                 }
-                !test_matcher.matches_contract(&empty_filter, &stripped, abi)
+                // Contracts that dynamic test linking adds don't make a file a fixture.
+                (!test_matcher.matches_contract(&empty_filter, &stripped, abi)
+                    && declared_contract_kind(&output, config, &stripped) != Some(None))
                     || test_matcher.matches_contract(test_filter, &stripped, abi)
             })
             .map(|(id, _)| id.source)
@@ -3417,25 +3421,31 @@ fn is_runnable_test_contract(
         return false;
     }
 
+    if let Some(Some(kind)) = declared_contract_kind(output, config, id) {
+        return matches!(kind, SolarContractKind::Contract | SolarContractKind::Library);
+    }
+    true
+}
+
+/// Looks up the kind of the contract `id` names in its source: `None` when the source was not
+/// parsed, and `Some(None)` when it does not declare the contract, such as a helper that dynamic
+/// test linking adds.
+fn declared_contract_kind(
+    output: &ProjectCompileOutput,
+    config: &Config,
+    id: &ArtifactId,
+) -> Option<Option<SolarContractKind>> {
     let contract_name = id.name.split('.').next().unwrap_or(&id.name);
     let path = config.root.join(&id.source);
     let compiler = output.parser().solc().compiler();
     compiler.enter_sequential(|compiler| {
-        if let Some((_, source)) = compiler.gcx().get_ast_source(&path)
-            && let Some(ast) = &source.ast
-            && let Some(contract) = ast.items.iter().find_map(|item| match &item.kind {
-                ItemKind::Contract(contract) if contract.name.as_str() == contract_name => {
-                    Some(contract)
-                }
-                _ => None,
-            })
-        {
-            return matches!(
-                contract.kind,
-                SolarContractKind::Contract | SolarContractKind::Library
-            );
-        }
-        true
+        let (_, source) = compiler.gcx().get_ast_source(&path)?;
+        Some(source.ast.as_ref()?.items.iter().find_map(|item| match &item.kind {
+            ItemKind::Contract(contract) if contract.name.as_str() == contract_name => {
+                Some(contract.kind)
+            }
+            _ => None,
+        }))
     })
 }
 
