@@ -1167,9 +1167,11 @@ impl SymExpr {
     fn xor_with_bool_select(cx: &mut SymCx, base: &Self, selector: &Self) -> Option<Self> {
         let SymExprKind::BinOp(SymBinOp::Mul, left, right) = selector.kind() else { return None };
         let (condition_word, selected) =
-            Self::xor_with_shared_operand(base, left).map(|selected| (right, selected)).or_else(
-                || Self::xor_with_shared_operand(base, right).map(|selected| (left, selected)),
-            )?;
+            if let Some(selected) = Self::xor_with_shared_operand(base, left) {
+                (right, selected)
+            } else {
+                (left, Self::xor_with_shared_operand(base, right)?)
+            };
         let condition = condition_word.bitwise_bool_word_condition(cx)?;
         Some(Self::ite(cx, condition, selected, base.clone()))
     }
@@ -1748,7 +1750,8 @@ impl SymExpr {
             {
                 Some(condition.clone())
             }
-            // Unlike `direct_bool_word_condition`, the inverted `ite(c, 0, 1)` is not matched.
+            // Unlike `direct_bool_word_condition`, the inverted `ite(c, 0, 1)` is not matched:
+            // without a `SymCx` this cannot build `!c`.
             _ => None,
         }
     }
