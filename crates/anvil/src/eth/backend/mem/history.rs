@@ -154,6 +154,28 @@ where
             Option<MonadReplayContext>,
         ) -> Result<T, BlockchainError>,
     {
+        self.with_database_at_and_pending_header(block_request, |state, block, context, _| {
+            f(state, block, context)
+        })
+        .await
+    }
+
+    /// Provides the pending header alongside the state and network context, so callers
+    /// can read the block's gas usage without replaying the pool.
+    /// The closure receives `Some(&header)` for pending state and `None` for mined blocks.
+    pub(super) async fn with_database_at_and_pending_header<F, T>(
+        &self,
+        block_request: Option<BlockRequest<FoundryTxEnvelope>>,
+        f: F,
+    ) -> Result<T, BlockchainError>
+    where
+        F: FnOnce(
+            Box<dyn MaybeFullDatabase + '_>,
+            BlockEnv,
+            Option<MonadReplayContext>,
+            Option<&Header>,
+        ) -> Result<T, BlockchainError>,
+    {
         let block_number = match block_request {
             Some(BlockRequest::Pending(pool_transactions)) => {
                 // A transaction executed on the pending block runs before its post-block
@@ -169,7 +191,8 @@ where
                                 &pool.tx_info,
                                 pool.txs.len(),
                             )?;
-                            f(Box::new(state), self.block_env_from_header(&header), context)
+                            let block = self.block_env_from_header(&header);
+                            f(Box::new(state), block, context, Some(&header))
                         },
                     )
                     .await?;
@@ -193,8 +216,10 @@ where
         #[cfg(not(feature = "monad"))]
         let context = None;
 
-        self.with_mined_database_at(block_number, current_number, |db, block| f(db, block, context))
-            .await?
+        self.with_mined_database_at(block_number, current_number, |db, block| {
+            f(db, block, context, None)
+        })
+        .await?
     }
 
     /// Executes a closure with the state and network context of a block after its first

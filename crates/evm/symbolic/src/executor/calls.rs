@@ -12,7 +12,8 @@ impl SymbolicExecutor {
         used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
-        let is_cheatcode_call = matches!(kind, CallKind::Call | CallKind::StaticCall)
+        let is_cheatcode_call = self.equivalence.is_none()
+            && matches!(kind, CallKind::Call | CallKind::StaticCall)
             && state
                 .stack
                 .peek(1)
@@ -127,7 +128,8 @@ impl SymbolicExecutor {
         let target_address = state.world.resolve_address(&target);
         let value = match (kind, target_address) {
             (CallKind::Call, Some(to))
-                if to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS =>
+                if self.equivalence.is_none()
+                    && (to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS) =>
             {
                 let value = state.stack.pop()?;
                 let value =
@@ -1065,7 +1067,8 @@ impl SymbolicExecutor {
     ) -> Result<StepOutcome, SymbolicError> {
         // Like Forge, only a CALL or STATICCALL reaches a cheatcode. A DELEGATECALL or CALLCODE
         // runs the cheatcode account's one-byte code instead.
-        let compatibility_cheatcode = if matches!(kind, CallKind::Call | CallKind::StaticCall)
+        let compatibility_cheatcode = if self.equivalence.is_none()
+            && matches!(kind, CallKind::Call | CallKind::StaticCall)
             && to == SYMBOLIC_VM_COMPAT_ADDRESS
         {
             let (_, max_input_size, _) = in_size.parts(&mut self.cx);
@@ -1087,7 +1090,9 @@ impl SymbolicExecutor {
         } else {
             false
         };
-        if (matches!(kind, CallKind::Call | CallKind::StaticCall) && to == CHEATCODE_ADDRESS)
+        if (self.equivalence.is_none()
+            && matches!(kind, CallKind::Call | CallKind::StaticCall)
+            && to == CHEATCODE_ADDRESS)
             || compatibility_cheatcode
         {
             let prev_deferred = self.deferred_incomplete;
@@ -1445,7 +1450,7 @@ impl SymbolicExecutor {
             return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
         }
 
-        if to == HARDHAT_CONSOLE_ADDRESS {
+        if self.equivalence.is_none() && to == HARDHAT_CONSOLE_ADDRESS {
             // Forge's console inspector reverts a call it cannot decode. It only sees calls whose
             // destination is the console address, so DELEGATECALL and CALLCODE run the console's
             // empty code instead.
@@ -2210,17 +2215,17 @@ impl SymbolicExecutor {
             return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
         }
         let mut candidates = state.world.symbolic_call_targets(&mut self.cx, executor)?;
-        candidates.push(SYMBOLIC_VM_COMPAT_ADDRESS);
-        if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
-            candidates.push(CHEATCODE_ADDRESS);
-        }
         let sends_value = matches!(kind, CallKind::Call | CallKind::CallCode)
             && state.constrained_word(&mut self.cx, &value).is_none_or(|word| !word.is_zero());
         let pranked_target =
             state.world.is_pranked_address(&target) || state.prank.mentions_address(&target);
         // An equivalence check abstracts a target that is no known contract as one unknown
-        // function of the call's inputs, which also covers every precompile.
+        // function of the call's inputs, which also covers precompiles and cheatcode addresses.
         if self.equivalence.is_none() {
+            candidates.push(SYMBOLIC_VM_COMPAT_ADDRESS);
+            if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
+                candidates.push(CHEATCODE_ADDRESS);
+            }
             candidates.extend(active_precompiles(executor.spec_id).as_map().addresses());
             // Known concrete accounts (including codeless ones) need candidate branches whenever a
             // symbolic CALL transfers value—covering targets equal to a stateless prank word even
@@ -2267,11 +2272,12 @@ impl SymbolicExecutor {
             .collect::<Vec<_>>();
         // Only the real cheatcode address uses Forge's decoder. The compatibility address is an
         // ordinary call target unless its selector names a symbolic-VM operation.
-        let cheatcode_condition =
-            matches!(kind, CallKind::Call | CallKind::StaticCall).then(|| {
-                let address = SymExpr::constant(&mut self.cx, address_word(CHEATCODE_ADDRESS));
-                SymBoolExpr::eq(&mut self.cx, target.clone(), address)
-            });
+        let cheatcode_condition = (self.equivalence.is_none()
+            && matches!(kind, CallKind::Call | CallKind::StaticCall))
+        .then(|| {
+            let address = SymExpr::constant(&mut self.cx, address_word(CHEATCODE_ADDRESS));
+            SymBoolExpr::eq(&mut self.cx, target.clone(), address)
+        });
         let mut outside_constraints = state.constraints.clone();
         outside_constraints.extend(
             candidate_constraints
@@ -2500,7 +2506,8 @@ impl SymbolicExecutor {
             }
             // Forge treats the compatibility address as an ordinary account, so only a call that
             // names it concretely reaches the symbolic-VM operations.
-            if to == SYMBOLIC_VM_COMPAT_ADDRESS
+            if self.equivalence.is_none()
+                && to == SYMBOLIC_VM_COMPAT_ADDRESS
                 && matches!(kind, CallKind::Call | CallKind::StaticCall)
                 && call_input.len() >= 4
             {

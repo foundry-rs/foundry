@@ -937,8 +937,16 @@ impl SymbolicExecutor {
         let Ok(target) = state.stack.peek(1).cloned() else { return Ok(Vec::new()) };
         let to = target.as_const().map(word_to_address);
         let in_offset_idx = match (kind, to) {
-            (CallKind::Call, Some(CHEATCODE_ADDRESS | SYMBOLIC_VM_COMPAT_ADDRESS)) => 3,
-            (CallKind::StaticCall, Some(CHEATCODE_ADDRESS | SYMBOLIC_VM_COMPAT_ADDRESS)) => 2,
+            (
+                CallKind::Call | CallKind::StaticCall,
+                Some(CHEATCODE_ADDRESS | SYMBOLIC_VM_COMPAT_ADDRESS),
+            ) if self.equivalence.is_none() => {
+                if matches!(kind, CallKind::Call) {
+                    3
+                } else {
+                    2
+                }
+            }
             _ => {
                 // Settle any guarded writes on the pranked caller or origin, and fork a pranked
                 // caller (or origin in equivalence mode) only when the call writes its account
