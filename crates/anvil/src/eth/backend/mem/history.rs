@@ -162,6 +162,7 @@ where
 
     /// Provides the pending header alongside the state and network context, so callers
     /// can read the block's gas usage without replaying the pool.
+    /// The closure receives `Some(&header)` for pending state and `None` for mined blocks.
     pub(super) async fn with_database_at_and_pending_header<F, T>(
         &self,
         block_request: Option<BlockRequest<FoundryTxEnvelope>>,

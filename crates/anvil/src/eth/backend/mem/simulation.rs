@@ -32,6 +32,8 @@ impl Backend<FoundryNetwork> {
         }
 
         // Like Reth, price the bundle as a child of the state block regardless of target height.
+        // Anvil uses the mined child's base fee or, at the head, the configured next fee,
+        // including any `anvil_setNextBlockBaseFeePerGas` override.
         if base_fee.is_none()
             && let Some(BlockRequest::Number(parent)) = block_request
             && self.is_eip1559()
