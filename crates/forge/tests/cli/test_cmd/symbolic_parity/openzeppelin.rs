@@ -1,13 +1,14 @@
-use super::{assert_symbolic, assert_symbolic_witness};
+use super::{assert_symbolic, assert_symbolic_witness, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
-// ---------------------------------------------------------------------------
-// ERC4626 inflation / first-depositor donation attack.
-// ---------------------------------------------------------------------------
-// Classic DeFi bug: vault without virtual offset lets attacker donate raw
-// assets after depositing 1 wei, so the next depositor's shares round to 0.
+// The token properties below share one `--symbolic` run.
 #[forgetest_init]
-fn erc4626_inflation_attack(prj: _, cmd: _) {
+fn erc_token_check_properties(prj: _, cmd: _) {
+    // -----------------------------------------------------------------------
+    // ERC4626 inflation / first-depositor donation attack.
+    // -----------------------------------------------------------------------
+    // Classic DeFi bug: vault without virtual offset lets attacker donate raw
+    // assets after depositing 1 wei, so the next depositor's shares round to 0.
     prj.add_test(
         "Erc4626Inflation.t.sol",
         r#"
@@ -50,36 +51,14 @@ contract Erc4626Inflation is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkDepositReturnsShares",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Failing tests:
-Encountered 1 failing test in test/Erc4626Inflation.t.sol:Erc4626Inflation
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDepositReturnsShares(uint64,uint128,uint64) ([METRICS])
-
-Encountered a total of 1 failing tests, 0 tests succeeded
-
-Tip: Run `forge test --rerun` to retry only the 1 failed test
-
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// ERC20 approve overwrite race — classic non-atomic approve footgun.
-// ---------------------------------------------------------------------------
-// The canonical front-run sequence is encoded literally in the test body:
-// owner `approve(N1)` → spender `transferFrom(N1)` → owner `approve(N2)` →
-// spender `transferFrom(N2)`. The engine does NOT discover the interleaving
-// itself; it solves for symbolic `N1`, `N2` over this fixed call sequence and
-// witnesses the property violation `balanceOf(spender) > max(N1, N2)`.
-#[forgetest_init]
-fn erc20_approve_race(prj: _, cmd: _) {
+    // -----------------------------------------------------------------------
+    // ERC20 approve overwrite race — classic non-atomic approve footgun.
+    // -----------------------------------------------------------------------
+    // The canonical front-run sequence is encoded literally in the test body:
+    // owner `approve(N1)` → spender `transferFrom(N1)` → owner `approve(N2)` →
+    // spender `transferFrom(N2)`. The engine does NOT discover the interleaving
+    // itself; it solves for symbolic `N1`, `N2` over this fixed call sequence and
+    // witnesses the property violation `balanceOf(spender) > max(N1, N2)`.
     prj.add_test(
         "Erc20ApproveRace.t.sol",
         r#"
@@ -137,17 +116,64 @@ contract Erc20ApproveRace is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkApproveRace"]))
-        .failure()
-        .stdout_eq(str![[r#"
+    // -----------------------------------------------------------------------
+    // ERC4626 deposit → withdraw round-trip — single user, no fee.
+    // -----------------------------------------------------------------------
+    // Property: a user who deposits and then withdraws should get back exactly
+    // what they put in. Engine should PROVE this for an honest 1:1 vault.
+    prj.add_test(
+        "Erc4626Roundtrip.t.sol",
+        r#"
+contract HonestVault {
+    // 1:1 vault — no nonlinear share<->asset math so Z3 can prove the
+    // round-trip without falling into nonlinear bv-mul/div. Realistic vaults
+    // require nonlinear reasoning that Z3 currently times out on (see the
+    // mulDiv note above); that variant belongs in a nightly suite.
+    mapping(address => uint256) public sharesOf;
+
+    function deposit(uint256 assets) external returns (uint256 shares) {
+        shares = assets;
+        sharesOf[msg.sender] += shares;
+    }
+
+    function withdraw(uint256 shares) external returns (uint256 assets) {
+        require(sharesOf[msg.sender] >= shares);
+        assets = shares;
+        sharesOf[msg.sender] -= shares;
+    }
+}
+
+contract Erc4626Roundtrip {
+    function checkSingleUserRoundtrip(uint64 amount) public {
+        if (amount == 0) return;
+        HonestVault v = new HonestVault();
+        uint256 shares = v.deposit(amount);
+        uint256 returned = v.withdraw(shares);
+        assert(returned == amount);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_test(
+        "^(checkDepositReturnsShares|checkApproveRace|checkSingleUserRoundtrip)\\(",
+    )))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/Erc4626Roundtrip.t.sol:Erc4626Roundtrip
+[PASS] checkSingleUserRoundtrip(uint64) ([METRICS])
 ...
 Failing tests:
 Encountered 1 failing test in test/Erc20ApproveRace.t.sol:Erc20ApproveRace
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkApproveRace(uint64,uint64) ([METRICS])
 
-Encountered a total of 1 failing tests, 0 tests succeeded
+Encountered 1 failing test in test/Erc4626Inflation.t.sol:Erc4626Inflation
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDepositReturnsShares(uint64,uint128,uint64) ([METRICS])
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Encountered a total of 2 failing tests, 1 tests succeeded
+
+Tip: Run `forge test --rerun` to retry only the 2 failed tests
 
 "#]]);
 }
@@ -199,63 +225,12 @@ contract Erc721Ownership is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "invariant_ownerNonZero"]))
-        .success()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("invariant_ownerNonZero"))).success().stdout_eq(str![[
+        r#"
 ...
 Ran 1 test for test/Erc721Ownership.t.sol:Erc721Ownership
 [PASS] invariant_ownerNonZero() ([METRICS])
 ...
-"#]]);
-}
-
-// ---------------------------------------------------------------------------
-// ERC4626 deposit → withdraw round-trip — single user, no fee.
-// ---------------------------------------------------------------------------
-// Property: a user who deposits and then withdraws should get back exactly
-// what they put in. Engine should PROVE this for an honest 1:1 vault.
-#[forgetest_init]
-fn erc4626_roundtrip_passes(prj: _, cmd: _) {
-    prj.add_test(
-        "Erc4626Roundtrip.t.sol",
-        r#"
-contract HonestVault {
-    // 1:1 vault — no nonlinear share<->asset math so Z3 can prove the
-    // round-trip without falling into nonlinear bv-mul/div. Realistic vaults
-    // require nonlinear reasoning that Z3 currently times out on (see the
-    // mulDiv note above); that variant belongs in a nightly suite.
-    mapping(address => uint256) public sharesOf;
-
-    function deposit(uint256 assets) external returns (uint256 shares) {
-        shares = assets;
-        sharesOf[msg.sender] += shares;
-    }
-
-    function withdraw(uint256 shares) external returns (uint256 assets) {
-        require(sharesOf[msg.sender] >= shares);
-        assets = shares;
-        sharesOf[msg.sender] -= shares;
-    }
-}
-
-contract Erc4626Roundtrip {
-    function checkSingleUserRoundtrip(uint64 amount) public {
-        if (amount == 0) return;
-        HonestVault v = new HonestVault();
-        uint256 shares = v.deposit(amount);
-        uint256 returned = v.withdraw(shares);
-        assert(returned == amount);
-    }
-}
-"#,
-    );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "checkSingleUserRoundtrip"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/Erc4626Roundtrip.t.sol:Erc4626Roundtrip
-[PASS] checkSingleUserRoundtrip(uint64) ([METRICS])
-...
-"#]]);
+"#
+    ]]);
 }

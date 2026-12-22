@@ -835,9 +835,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-signer-aws"
-version = "2.7.0"
+version = "2.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3110651925a0f62d137c39321b8f6ce72f960c1329240e46074b932bd5bf3a03"
+checksum = "6e903eb16a99edb8faa1fe9ecaa080bded0e46e7efd0ce047cb7b8cbdbc9d901"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -854,9 +854,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-signer-azure"
-version = "2.7.0"
+version = "2.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fa0360f5eb615ed2a064cde5a116bccc4ac459db0f7e6db267387a8b942ef94"
+checksum = "92abc1b6dacb4abe8694536fa5c3372441cc79f4e043497b539671bbaadf2a44"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -873,9 +873,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-signer-gcp"
-version = "2.7.0"
+version = "2.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f317a06a96660436af0f32449379644d885d061b3ea036baa341a076d7b3328c"
+checksum = "1dc1b8331997bffbd0e8c2f121e4c2fd483c4ab4ee8e536a4ebf0e5b31cc7c1c"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -891,9 +891,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-signer-ledger"
-version = "2.7.0"
+version = "2.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "331a3608a481f62a8e4e803c49fec70fbab25dd27226c13f17cb37f67d078787"
+checksum = "87260379963ed730434d543cfb09da71e92832c1fada92ae05764c009e94892f"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -932,9 +932,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-signer-trezor"
-version = "2.7.0"
+version = "2.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "445c8d9e0c857501b86e02b508543dc88b12691e45861d974a7986f7c901b243"
+checksum = "a594c32429617adb86f3381c633ff34ee8411d76f453388899339e51c76583f5"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -949,9 +949,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-signer-turnkey"
-version = "2.7.0"
+version = "2.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4dace6f9ab05ea5ba0b29bd0e6e8a4c32247ae12e10a8424e798a36c6438ea8"
+checksum = "feaca2f06d84e86320416da0801f31cba71bc8f9d9b6c9ee2831096dd9853ce2"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
