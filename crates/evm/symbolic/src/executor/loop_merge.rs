@@ -7,7 +7,7 @@
 //! condition, gives escaping paths back to the worklist, and joins the paths that reach the loop
 //! exit into one state whose stack selects each path's words by its branch conditions.
 
-use super::*;
+use super::{merge::is_pure_stack_opcode, *};
 
 /// Maximum number of instructions run in a loop region.
 const MAX_REGION_STEPS: usize = 64 * 1024;
@@ -105,10 +105,7 @@ impl SymbolicExecutor {
         // Like the search that remains after a solver unknown, the second pass takes one more
         // timeout, or what is left of the one the first pass started.
         let deadline = self.deadline;
-        if deadline.is_none() {
-            self.deadline = self.timeout_deadline();
-            self.solver.set_deadline(self.deadline);
-        }
+        self.start_timeout_if_unset();
         self.deferred_incomplete = None;
         self.loop_merge.enabled = true;
         let mut merged_paths = 0;
@@ -258,9 +255,6 @@ impl SymbolicExecutor {
         // An abstract state is a program counter with the words pushed since the JUMPI, where a
         // known word is a pushed constant. Words below them are unknown.
         type Abstract = (usize, Vec<Option<usize>>);
-        fn pop(stack: &mut Vec<Option<usize>>) -> Option<usize> {
-            stack.pop().flatten()
-        }
         let starts = [(dest, Vec::new()), (branch_pc + 1, Vec::new())];
         let mut index = HashMap::<Abstract, usize>::default();
         let mut states = Vec::<Abstract>::new();
@@ -310,45 +304,37 @@ impl SymbolicExecutor {
                     nexts.push(pc + 1);
                 }
                 opcode::POP => {
-                    pop(&mut stack);
+                    stack.pop();
                     nexts.push(pc + 1);
                 }
-                opcode::JUMP => {
-                    if let Some(target) = pop(&mut stack)
-                        && code.is_valid_jumpdest(target).is_ok_and(|valid| valid)
-                    {
-                        nexts.push(target);
+                opcode::JUMP | opcode::JUMPI => {
+                    let target = stack.pop().flatten();
+                    if op == opcode::JUMPI {
+                        stack.pop();
                     }
-                }
-                opcode::JUMPI => {
-                    let target = pop(&mut stack);
-                    pop(&mut stack);
                     if let Some(target) = target
                         && code.is_valid_jumpdest(target).is_ok_and(|valid| valid)
                     {
                         nexts.push(target);
-                        nexts.push(pc + 1);
+                        if op == opcode::JUMPI {
+                            nexts.push(pc + 1);
+                        }
                     }
                 }
                 opcode::JUMPDEST => nexts.push(pc + 1),
-                opcode::NOT | opcode::ISZERO => {
-                    pop(&mut stack);
-                    stack.push(None);
-                    nexts.push(pc + 1);
-                }
-                opcode::ADDRESS
-                | opcode::CALLER
-                | opcode::ORIGIN
-                | opcode::CALLVALUE
-                | opcode::TIMESTAMP
-                | opcode::NUMBER => {
-                    stack.push(None);
-                    nexts.push(pc + 1);
-                }
-                // The remaining region opcodes pop two words and push one.
+                // The remaining region opcodes pop their operands and push one unknown word.
                 _ if is_region_opcode(op) => {
-                    pop(&mut stack);
-                    pop(&mut stack);
+                    let operands = match op {
+                        opcode::NOT | opcode::ISZERO => 1,
+                        opcode::ADDRESS
+                        | opcode::CALLER
+                        | opcode::ORIGIN
+                        | opcode::CALLVALUE
+                        | opcode::TIMESTAMP
+                        | opcode::NUMBER => 0,
+                        _ => 2,
+                    };
+                    stack.truncate(stack.len().saturating_sub(operands));
                     stack.push(None);
                     nexts.push(pc + 1);
                 }
@@ -559,12 +545,7 @@ impl SymbolicExecutor {
         if region.checked_constraints > MAX_REGION_CHECKED_CONSTRAINTS {
             return None;
         }
-        let replayable_storage = state.world.replay_storage_symbols();
-        match self.solver.branch_feasibility_with_replayable_storage(
-            &mut self.cx,
-            &state.constraints,
-            &replayable_storage,
-        ) {
+        match self.branch_feasibility_with_state(state) {
             Ok(BranchFeasibility::Sat) => Some(true),
             Ok(BranchFeasibility::Unsat) => Some(false),
             Ok(BranchFeasibility::NeedsSolver) | Err(_) => None,
@@ -576,42 +557,9 @@ impl SymbolicExecutor {
 /// while no branch target is pending, so a loop region can run it. The region checks the
 /// destinations of jumps.
 const fn is_region_opcode(op: u8) -> bool {
-    matches!(
-        op,
-        opcode::PUSH0..=opcode::PUSH32
-            | opcode::DUP1..=opcode::DUP16
-            | opcode::SWAP1..=opcode::SWAP16
-            | opcode::POP
-            | opcode::JUMP
-            | opcode::JUMPI
-            | opcode::JUMPDEST
-            | opcode::ADD
-            | opcode::SUB
-            | opcode::MUL
-            | opcode::DIV
-            | opcode::SDIV
-            | opcode::MOD
-            | opcode::SMOD
-            | opcode::AND
-            | opcode::OR
-            | opcode::XOR
-            | opcode::NOT
-            | opcode::LT
-            | opcode::GT
-            | opcode::SLT
-            | opcode::SGT
-            | opcode::EQ
-            | opcode::ISZERO
-            | opcode::SHL
-            | opcode::SHR
-            | opcode::SAR
-            | opcode::BYTE
-            | opcode::SIGNEXTEND
-            | opcode::ADDRESS
-            | opcode::CALLER
-            | opcode::ORIGIN
-            | opcode::CALLVALUE
-            | opcode::TIMESTAMP
-            | opcode::NUMBER
-    )
+    is_pure_stack_opcode(op)
+        || matches!(
+            op,
+            opcode::JUMP | opcode::JUMPI | opcode::DIV | opcode::SDIV | opcode::MOD | opcode::SMOD
+        )
 }

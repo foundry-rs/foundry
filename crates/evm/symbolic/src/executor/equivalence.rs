@@ -135,6 +135,7 @@ impl SymbolicExecutor {
         let result = self.run_equivalence_inner(&input, &mut completed_paths);
         self.equivalence_side_a_calls = None;
         let reads_gas = self.equivalence.take().is_some_and(|mode| mode.reads_gas);
+        let stats = self.stats_with_paths(completed_paths);
         match result {
             Ok(Some(counterexample)) => SymbolicEquivalenceResult::Counterexample {
                 calldata: counterexample.calldata,
@@ -143,22 +144,18 @@ impl SymbolicExecutor {
                 env: Box::new(counterexample.env),
                 unknown_calls: counterexample.unknown_calls,
                 reads_gas,
-                stats: self.stats_with_paths(completed_paths),
+                stats,
             },
             Ok(None) => match self.deferred_incomplete() {
-                Some((kind, reason)) => SymbolicEquivalenceResult::Incomplete {
-                    kind,
-                    reason,
-                    stats: self.stats_with_paths(completed_paths),
-                },
-                None => SymbolicEquivalenceResult::Equivalent {
-                    stats: self.stats_with_paths(completed_paths),
-                },
+                Some((kind, reason)) => {
+                    SymbolicEquivalenceResult::Incomplete { kind, reason, stats }
+                }
+                None => SymbolicEquivalenceResult::Equivalent { stats },
             },
             Err(err) => SymbolicEquivalenceResult::Incomplete {
                 kind: err.stop_reason(),
                 reason: err.to_string(),
-                stats: self.stats_with_paths(completed_paths),
+                stats,
             },
         }
     }
@@ -175,26 +172,21 @@ impl SymbolicExecutor {
         let max = self.config.max_calldata_bytes as usize;
         let calldatas = match input.function {
             Some(function) => SymbolicCalldata::variants(function, &self.config, &mut self.cx)?,
+            None if input.calldata_lengths.iter().any(|len| *len > max)
+                || (input.calldata_lengths.is_empty() && input.max_calldata > max) =>
+            {
+                return Err(SymbolicError::Unsupported(
+                    "symbolic calldata size exceeds configured max",
+                ));
+            }
             None if input.calldata_lengths.is_empty() => {
-                if input.max_calldata > max {
-                    return Err(SymbolicError::Unsupported(
-                        "symbolic calldata size exceeds configured max",
-                    ));
-                }
                 vec![SymbolicCalldata::symbolic_size(&mut self.cx, input.max_calldata, "calldata")]
             }
-            None => {
-                if input.calldata_lengths.iter().any(|len| *len > max) {
-                    return Err(SymbolicError::Unsupported(
-                        "symbolic calldata size exceeds configured max",
-                    ));
-                }
-                input
-                    .calldata_lengths
-                    .iter()
-                    .map(|len| SymbolicCalldata::raw(&mut self.cx, *len, "calldata"))
-                    .collect()
-            }
+            None => input
+                .calldata_lengths
+                .iter()
+                .map(|len| SymbolicCalldata::raw(&mut self.cx, *len, "calldata"))
+                .collect(),
         };
 
         for calldata in calldatas {
@@ -278,35 +270,15 @@ impl SymbolicExecutor {
                         &mut state_b,
                         &end_b,
                     )?;
-                    if mismatch.as_const() == Some(false) {
-                        continue;
-                    }
-                    let mut constraints = state_b.constraints.clone();
-                    constraints.extend(self.unknown_call_axioms(
-                        &input.executor,
-                        &state_a.unknown_calls,
-                        &state_b.unknown_calls,
-                    )?);
-                    constraints.push(mismatch);
-                    match self.is_sat_with_state(&state_b, &constraints) {
-                        Ok(true) => {
-                            let unknown_calls =
-                                state_a.unknown_calls.len() + state_b.unknown_calls.len();
-                            return self
-                                .materialize_equivalence(
-                                    input,
-                                    &env,
-                                    &calldata,
-                                    (&state_a, &state_b),
-                                    &constraints,
-                                    unknown_calls,
-                                    settled,
-                                )
-                                .map(Some);
-                        }
-                        Ok(false) => {}
-                        Err(SymbolicError::SolverUnknown) => self.defer_solver_unknown(),
-                        Err(err) => return Err(err),
+                    if let Some(found) = self.equivalence_counterexample(
+                        input,
+                        &env,
+                        &calldata,
+                        (&state_a, &state_b),
+                        mismatch,
+                        settled,
+                    )? {
+                        return Ok(Some(found));
                     }
                 }
                 self.equivalence_side_a_calls = None;
@@ -422,6 +394,20 @@ impl SymbolicExecutor {
             (&end_a.return_data.len_word, &end_a.return_data.bytes),
             (&end_b.return_data.len_word, &end_b.return_data.bytes),
         );
+        self.equivalence_counterexample(input, env, calldata, (state_a, state_b), mismatch, false)
+    }
+
+    /// Returns a counterexample when `mismatch` is feasible on the pair of paths, with unknown
+    /// code answering both programs alike.
+    fn equivalence_counterexample(
+        &mut self,
+        input: &SymbolicEquivalenceInput<'_>,
+        env: &EquivalenceEnv,
+        calldata: &SymbolicCalldata,
+        (state_a, state_b): (&PathState, &PathState),
+        mismatch: SymBoolExpr,
+        settled: bool,
+    ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
         if mismatch.as_const() == Some(false) {
             return Ok(None);
         }
@@ -433,19 +419,17 @@ impl SymbolicExecutor {
         )?);
         constraints.push(mismatch);
         match self.is_sat_with_state(state_b, &constraints) {
-            Ok(true) => {
-                let unknown_calls = state_a.unknown_calls.len() + state_b.unknown_calls.len();
-                self.materialize_equivalence(
+            Ok(true) => self
+                .materialize_equivalence(
                     input,
                     env,
                     calldata,
                     (state_a, state_b),
                     &constraints,
-                    unknown_calls,
-                    false,
+                    state_a.unknown_calls.len() + state_b.unknown_calls.len(),
+                    settled,
                 )
-                .map(Some)
-            }
+                .map(Some),
             Ok(false) => Ok(None),
             Err(SymbolicError::SolverUnknown) => {
                 self.defer_solver_unknown();
@@ -512,18 +496,14 @@ impl SymbolicExecutor {
     }
 
     fn equivalence_end(&mut self, outcome: &CallOutcome) -> EquivalenceEnd {
-        match outcome.status {
-            CallStatus::Success => {
-                EquivalenceEnd { success: true, return_data: outcome.state.return_data.clone() }
+        // Assertion-style reverts are ordinary reverts here: only the revert data matters.
+        let return_data = match outcome.status {
+            CallStatus::ExceptionalHalt => SymReturnData::empty(&mut self.cx),
+            CallStatus::Success | CallStatus::Revert | CallStatus::Failure => {
+                outcome.state.return_data.clone()
             }
-            // Assertion-style reverts are ordinary reverts here: only the revert data matters.
-            CallStatus::Revert | CallStatus::Failure => {
-                EquivalenceEnd { success: false, return_data: outcome.state.return_data.clone() }
-            }
-            CallStatus::ExceptionalHalt => {
-                EquivalenceEnd { success: false, return_data: SymReturnData::empty(&mut self.cx) }
-            }
-        }
+        };
+        EquivalenceEnd { success: matches!(outcome.status, CallStatus::Success), return_data }
     }
 
     /// Returns the condition under which two completed paths are observably different.
@@ -819,9 +799,6 @@ impl SymbolicExecutor {
         calls_a: &[UnknownCall],
         calls_b: &[UnknownCall],
     ) -> Result<Vec<SymBoolExpr>, SymbolicError> {
-        if calls_a.is_empty() || calls_b.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut axioms = Vec::new();
         for a in calls_a {
             for b in calls_b {
@@ -833,7 +810,11 @@ impl SymbolicExecutor {
                 if same_ordinal.as_const() == Some(false) {
                     continue;
                 }
-                let same_inputs = self.unknown_inputs_equal(executor, a, b)?;
+                let same_inputs = self.unknown_inputs_equal_parts(
+                    executor,
+                    &UnknownCallInputs::from_call(a),
+                    &UnknownCallInputs::from_call(b),
+                )?;
                 if same_inputs.as_const() == Some(false) {
                     continue;
                 }
@@ -894,19 +875,6 @@ impl SymbolicExecutor {
 
     /// Returns the condition under which two calls into unknown code have the same inputs,
     /// including the caller's storage and balance, which the callee may read.
-    fn unknown_inputs_equal(
-        &mut self,
-        executor: &ExecutorView<'_>,
-        a: &UnknownCall,
-        b: &UnknownCall,
-    ) -> Result<SymBoolExpr, SymbolicError> {
-        self.unknown_inputs_equal_parts(
-            executor,
-            &UnknownCallInputs::from_call(a),
-            &UnknownCallInputs::from_call(b),
-        )
-    }
-
     fn unknown_inputs_equal_parts(
         &mut self,
         executor: &ExecutorView<'_>,

@@ -8,11 +8,11 @@ use crate::{
         SerializableHistoricalStates, SerializableState, SerializableTransaction, StateDb,
         StateSnapshot, StateSnapshots, cache_block_hash,
     },
-    mem::state::{StateRootCache, state_root},
+    mem::state::{DirtyAccount, StateRootCache, record_dirty_changes, state_root},
 };
 use alloy_primitives::{
     Address, B256, Bytes, U256,
-    map::{AddressMap, B256Map, HashSet},
+    map::{AddressMap, B256Map},
 };
 use evm2::evm::BlockStateAccumulator;
 use imbl::HashMap as PersistentMap;
@@ -83,15 +83,9 @@ impl StateRootDb {
 #[derive(Debug, Default)]
 pub(crate) struct HistoricalStateCache {
     state: Option<PersistentStateDb>,
-    dirty: AddressMap<DirtyHistoricalAccount>,
+    dirty: AddressMap<DirtyAccount>,
     /// Disables recording and snapshot caching; set when historical snapshots are never taken.
     disabled: bool,
-}
-
-#[derive(Debug, Default)]
-struct DirtyHistoricalAccount {
-    storage: HashSet<U256>,
-    reset_storage: bool,
 }
 
 impl HistoricalStateCache {
@@ -104,16 +98,7 @@ impl HistoricalStateCache {
         if self.disabled {
             return;
         }
-        for (address, delta) in changes.accounts() {
-            let dirty = self.dirty.entry(address).or_default();
-            dirty.reset_storage |= delta.original.is_none() || delta.current.is_none();
-        }
-        for address in changes.storage_wipes() {
-            self.dirty.entry(address).or_default().reset_storage = true;
-        }
-        for (key, _) in changes.storage() {
-            self.dirty.entry(key.address()).or_default().storage.insert(key.key());
-        }
+        record_dirty_changes(&mut self.dirty, changes);
     }
 
     pub(crate) fn record_account(&mut self, address: Address) {

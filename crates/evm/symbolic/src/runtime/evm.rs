@@ -107,21 +107,12 @@ pub(crate) fn byte_word_dynamic(cx: &mut SymCx, index: SymExpr, word: SymExpr) -
     }
 
     let mut result = SymExpr::zero(cx);
-    if let Some(word) = word.as_const() {
-        let bytes = word.to_be_bytes::<32>();
-        for idx in (0..32).rev() {
-            let idx_expr = SymExpr::constant(cx, U256::from(idx));
-            let condition = SymBoolExpr::eq(cx, index.clone(), idx_expr);
-            let byte = SymExpr::constant(cx, U256::from(bytes[idx]));
-            result = SymExpr::ite(cx, condition, byte, result);
-        }
-    } else {
-        for idx in (0..32).rev() {
-            let idx_expr = SymExpr::constant(cx, U256::from(idx));
-            let condition = SymBoolExpr::eq(cx, index.clone(), idx_expr);
-            let byte = byte_expr(cx, idx, &word);
-            result = SymExpr::ite(cx, condition, byte, result);
-        }
+    for idx in (0..32).rev() {
+        let idx = U256::from(idx);
+        let idx_expr = SymExpr::constant(cx, idx);
+        let condition = SymBoolExpr::eq(cx, index.clone(), idx_expr);
+        let byte = byte_word(cx, idx, word.clone());
+        result = SymExpr::ite(cx, condition, byte, result);
     }
     result
 }

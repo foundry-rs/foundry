@@ -1,4 +1,4 @@
-use super::assert_symbolic_witness;
+use super::{assert_symbolic_witness, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -50,7 +50,7 @@ contract PoolIdSymbolicTest is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "check_toPoolId"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("check_toPoolId")))
         .failure()
         .stdout_eq(str![[r#"
 ...

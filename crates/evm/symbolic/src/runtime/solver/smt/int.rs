@@ -141,26 +141,20 @@ impl IntWriter<'_> {
             SymExprKind::GasLeft(_) => return Err("gasleft"),
             SymExprKind::Not(value) => format!("(- {} {})", U256::MAX, self.expr(value)?),
             SymExprKind::BinOp(op, left, right) => self.binop(*op, left, right)?,
-            SymExprKind::TernOp(op, left, right, modulus)
-                if modulus.as_const().is_some_and(|modulus| !modulus.is_zero()) =>
-            {
-                let (a, b, m) = (self.expr(left)?, self.expr(right)?, self.expr(modulus)?);
-                match op {
+            SymExprKind::TernOp(op, left, right, modulus) => {
+                let (a, b) = (self.expr(left)?, self.expr(right)?);
+                let value = |m: &str| match op {
                     SymTernOp::AddMod => format!("(mod (+ {a} {b}) {m})"),
                     SymTernOp::MulMod => format!("(mod (* {a} {b}) {m})"),
                     SymTernOp::MulDiv => format!("(mod (div (* {a} {b}) {m}) {WORD})"),
+                };
+                if modulus.as_const().is_some_and(|modulus| !modulus.is_zero()) {
+                    value(&self.expr(modulus)?)
+                } else {
+                    self.with_lets(&[modulus], |[m]| {
+                        Ok(format!("(ite (= {m} 0) 0 {})", value(&m)))
+                    })?
                 }
-            }
-            SymExprKind::TernOp(op, left, right, modulus) => {
-                let (a, b) = (self.expr(left)?, self.expr(right)?);
-                self.with_lets(&[modulus], |[m]| {
-                    let value = match op {
-                        SymTernOp::AddMod => format!("(mod (+ {a} {b}) {m})"),
-                        SymTernOp::MulMod => format!("(mod (* {a} {b}) {m})"),
-                        SymTernOp::MulDiv => format!("(mod (div (* {a} {b}) {m}) {WORD})"),
-                    };
-                    Ok(format!("(ite (= {m} 0) 0 {value})"))
-                })?
             }
             SymExprKind::Ite(cond, left, right) => {
                 format!("(ite {} {} {})", self.bool(cond)?, self.expr(left)?, self.expr(right)?)
@@ -170,17 +164,14 @@ impl IntWriter<'_> {
 
     fn binop(&self, op: SymBinOp, left: &SymExpr, right: &SymExpr) -> Result<String, &'static str> {
         Ok(match op {
-            SymBinOp::Add => {
-                format!("(mod (+ {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
-            }
-            SymBinOp::Sub => {
-                format!("(mod (- {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
-            }
-            SymBinOp::Mul => {
-                format!("(mod (* {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
-            }
-            SymBinOp::MulHigh => {
-                format!("(div (* {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
+            SymBinOp::Add | SymBinOp::Sub | SymBinOp::Mul | SymBinOp::MulHigh => {
+                let (func, reduce) = match op {
+                    SymBinOp::Add => ("+", "mod"),
+                    SymBinOp::Sub => ("-", "mod"),
+                    SymBinOp::Mul => ("*", "mod"),
+                    _ => ("*", "div"),
+                };
+                format!("({reduce} ({func} {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
             }
             // A nonzero constant divisor needs no zero case.
             SymBinOp::UDiv | SymBinOp::URem
@@ -282,13 +273,11 @@ impl IntWriter<'_> {
             SymBoolExprKind::Const(value) => value.to_string(),
             SymBoolExprKind::Not(value) => format!("(not {})", self.bool(value)?),
             SymBoolExprKind::And(values) => {
-                let mut out = String::from("(and");
-                for value in values.iter() {
-                    out.push(' ');
-                    out.push_str(&self.bool(value)?);
-                }
-                out.push(')');
-                out
+                let terms = values
+                    .iter()
+                    .map(|value| self.bool(value).map(|term| format!(" {term}")))
+                    .collect::<Result<String, _>>()?;
+                format!("(and{terms})")
             }
             SymBoolExprKind::Cmp(
                 op @ (SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt),
@@ -328,10 +317,8 @@ impl IntWriter<'_> {
         operands: &[&SymExpr; N],
         body: impl FnOnce([String; N]) -> Result<String, &'static str>,
     ) -> Result<String, &'static str> {
-        let mut terms = Vec::with_capacity(N);
-        for operand in operands {
-            terms.push(self.expr(operand)?);
-        }
+        let terms =
+            operands.iter().map(|operand| self.expr(operand)).collect::<Result<Vec<_>, _>>()?;
         self.with_terms(terms.try_into().expect("one term per operand"), body)
     }
 
@@ -420,13 +407,8 @@ impl IntWriter<'_> {
                     return Ok(None);
                 };
                 let term = format!("(ite {} {} {})", self.bool(cond)?, a.term, b.term);
-                let sign_extended = a.sign_extended || b.sign_extended;
-                view(
-                    term,
-                    a.range.min.min(b.range.min),
-                    a.range.max.max(b.range.max),
-                    sign_extended,
-                )
+                let (min, max) = (a.range.min.min(b.range.min), a.range.max.max(b.range.max));
+                view(term, min, max, a.sign_extended || b.sign_extended)
             }
             SymExprKind::BinOp(
                 op @ (SymBinOp::Add
