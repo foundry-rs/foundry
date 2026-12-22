@@ -1351,6 +1351,22 @@ Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
         assert!(!invoked.exists(), "edited discovery was not cached");
     }
 
+    // Discovery after a build reuses its dynamic-linking artifacts instead of compiling the edit.
+    prj.update_config(|config| {
+        config.solc = Some(foundry_config::SolcReq::Version(
+            foundry_test_utils::util::SOLC_VERSION.parse().unwrap(),
+        ));
+    });
+    let counter = prj.root().join("src/Counter.sol");
+    let source = fs::read_to_string(&counter).unwrap();
+    fs::write(&counter, format!("{source}\n// edit.\n")).unwrap();
+    cmd.forge_fuse().arg("build").assert_success();
+    prj.update_config(|config| {
+        config.solc = Some(foundry_config::SolcReq::Local(solc.clone()));
+    });
+    cmd.forge_fuse().args(["test", "--match-contract", "CounterTest"]).assert_success();
+    assert!(!invoked.exists(), "discovery after a build did not reuse its artifacts");
+
     // Disabling caching must bypass both stores, even after warming them.
     prj.update_config(|config| config.cache = false);
     cmd.forge_fuse().args(["test", "--match-contract", "CounterTest"]).assert_failure();
