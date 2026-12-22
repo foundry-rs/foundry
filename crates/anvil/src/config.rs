@@ -2128,15 +2128,21 @@ impl NodeConfig {
                     None,
                 )
             };
-            let block = provider
-                .get_block(BlockId::number(block_number))
-                .await
-                .wrap_err("failed to get fork block")?;
-            let gas_price = if let Some(gas_price) = fork_overrides.gas_price {
-                gas_price
-            } else {
-                provider.get_gas_price().await.unwrap_or(INITIAL_GAS_PRICE)
-            };
+            // The gas price falls back to a default, so only a block error stops the pair early.
+            let (block, gas_price) = tokio::try_join!(
+                async {
+                    provider
+                        .get_block(BlockId::number(block_number))
+                        .await
+                        .wrap_err("failed to get fork block")
+                },
+                async {
+                    Ok(match fork_overrides.gas_price {
+                        Some(gas_price) => gas_price,
+                        None => provider.get_gas_price().await.unwrap_or(INITIAL_GAS_PRICE),
+                    })
+                },
+            )?;
             let tempo_epoch_length = self.fork_tempo_epoch_length(provider, before).await?;
             let after =
                 self.resolved_fork_endpoint_identity(provider, &mut node_info_probe).await?;

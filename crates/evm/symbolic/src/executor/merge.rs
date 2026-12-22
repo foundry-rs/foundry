@@ -326,17 +326,18 @@ impl SymbolicExecutor {
             opcode::CALL | opcode::CALLCODE => self
                 .stack_concrete_ite_split(state, 1, true)
                 .or_else(|| {
-                    let is_cheatcode = state
-                        .stack
-                        .peek(1)
-                        .ok()
-                        .and_then(|word| {
-                            let target = word.clone().address_operand(&mut self.cx);
-                            state.constrained_word(&mut self.cx, &target).map(word_to_address)
-                        })
-                        .is_some_and(|to| {
-                            to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS
-                        });
+                    let is_cheatcode = self.equivalence.is_none()
+                        && state
+                            .stack
+                            .peek(1)
+                            .ok()
+                            .and_then(|word| {
+                                let target = word.clone().address_operand(&mut self.cx);
+                                state.constrained_word(&mut self.cx, &target).map(word_to_address)
+                            })
+                            .is_some_and(|to| {
+                                to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS
+                            });
                     is_cheatcode.then(|| self.stack_concrete_ite_split(state, 2, false)).flatten()
                 })
                 .or_else(|| self.stack_concrete_ite_split(state, 4, false))
@@ -445,6 +446,63 @@ impl SymbolicExecutor {
         false_state.defer_feasibility_check();
         worklist.push_back(true_state);
         worklist.push_back(false_state);
+    }
+
+    /// Forks the current opcode step in one multi-way fan-out across every undecided existing
+    /// non-created symbolic address alias (`addr == existing_i` for each `i`, plus one
+    /// all-distinct leaf `addr != existing_0 && ... && addr != existing_{m-1}`).
+    pub(super) fn fork_current_step_on_address_aliases(
+        &mut self,
+        state: &PathState,
+        worklist: &mut VecDeque<PathState>,
+        canonical: SymExpr,
+        existing_words: Vec<SymExpr>,
+    ) {
+        let addr_word = canonical.clone().address_operand(&mut self.cx);
+        let (guaranteed_feasible, pairwise_distinct) =
+            state.address_alias_fork_feasibility(&mut self.cx, &addr_word, &existing_words);
+        let op_pc = state.pc.saturating_sub(1);
+        let depth = state.depth.saturating_sub(1);
+        let mut remaining_seed_models: Option<Vec<_>> = None;
+        let mut distinct_neqs = Vec::with_capacity(existing_words.len());
+
+        for existing_word in existing_words {
+            let existing_addr = existing_word.clone().address_operand(&mut self.cx);
+            let eq = SymBoolExpr::eq(&mut self.cx, addr_word.clone(), existing_addr);
+            let neq = eq.clone().not(&mut self.cx);
+            let (eq_seed_models, neq_seed_models) = match remaining_seed_models.take() {
+                Some(models) => PathState::partition_seed_models(models.as_slice(), &eq),
+                None => state.split_corpus_seed_models(&eq),
+            };
+            remaining_seed_models = Some(neq_seed_models);
+
+            let mut equal_state = state.clone();
+            equal_state.pc = op_pc;
+            equal_state.depth = depth;
+            if !pairwise_distinct {
+                equal_state.constraints.extend(distinct_neqs.iter().cloned());
+            }
+            equal_state.constraints.push(eq);
+            equal_state.world.record_symbolic_address_equivalence(canonical.clone(), existing_word);
+            equal_state.set_corpus_seed_models(eq_seed_models);
+            if !guaranteed_feasible {
+                equal_state.defer_feasibility_check();
+            }
+            worklist.push_back(equal_state);
+            distinct_neqs.push(neq);
+        }
+
+        let mut distinct_state = state.clone();
+        distinct_state.pc = op_pc;
+        distinct_state.depth = depth;
+        distinct_state.constraints.extend(distinct_neqs);
+        if let Some(models) = remaining_seed_models {
+            distinct_state.set_corpus_seed_models(models);
+        }
+        if !guaranteed_feasible {
+            distinct_state.defer_feasibility_check();
+        }
+        worklist.push_back(distinct_state);
     }
 }
 

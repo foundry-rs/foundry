@@ -434,20 +434,10 @@ impl ArbitraryStorage {
         self.explicit_slots.get(&address).is_some_and(|slots| slots.contains(&slot))
     }
 
-    /// Returns addresses explicitly marked with arbitrary storage.
-    fn targets(&self) -> impl Iterator<Item = Address> + '_ {
-        self.values.keys().copied()
-    }
-
     /// Returns addresses explicitly marked with arbitrary storage and whether nonzero slots are
     /// overwritten.
     fn target_overwrite_modes(&self) -> impl Iterator<Item = (Address, bool)> + '_ {
         self.values.keys().map(|address| (*address, self.overwrites.contains(address)))
-    }
-
-    /// Returns addresses that copy storage from arbitrary-storage targets.
-    fn copied_targets(&self) -> impl Iterator<Item = Address> + '_ {
-        self.copies.keys().copied()
     }
 
     /// Returns copied arbitrary-storage targets and their source address.
@@ -1905,11 +1895,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         None
     }
 
-    /// Returns addresses explicitly marked with arbitrary storage.
-    pub fn arbitrary_storage_targets(&self) -> impl Iterator<Item = Address> + '_ {
-        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::targets)
-    }
-
     /// Returns addresses explicitly marked with arbitrary storage and whether nonzero slots are
     /// overwritten.
     pub fn arbitrary_storage_target_overwrite_modes(
@@ -1920,11 +1905,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             .as_ref()
             .into_iter()
             .flat_map(ArbitraryStorage::target_overwrite_modes)
-    }
-
-    /// Returns addresses that copy storage from arbitrary-storage targets.
-    pub fn arbitrary_storage_copied_targets(&self) -> impl Iterator<Item = Address> + '_ {
-        self.core.arbitrary_storage.as_ref().into_iter().flat_map(ArbitraryStorage::copied_targets)
     }
 
     /// Returns copied arbitrary-storage targets and their source address.

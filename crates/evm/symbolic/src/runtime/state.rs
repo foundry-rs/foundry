@@ -1,6 +1,9 @@
 use super::*;
 use alloy_sol_types::{Revert, SolError};
-use evm2::interpreter::{InstrStop, gas::CALL_STIPEND};
+use evm2::{
+    evm::AccountInfo,
+    interpreter::{InstrStop, gas::CALL_STIPEND},
+};
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
     core::{
@@ -21,6 +24,9 @@ struct ConstraintFacts {
     known_true: HashSet<SymBoolExpr>,
     known_false: HashSet<SymBoolExpr>,
     forced_exprs: HashMap<SymExpr, U256>,
+    eq_classes: HashMap<SymExpr, usize>,
+    neq_classes: HashSet<(usize, usize)>,
+    upper_bounds: HashMap<SymExpr, U256>,
 }
 
 #[derive(Default)]
@@ -30,10 +36,64 @@ struct SimplifyCache {
 }
 
 impl ConstraintFacts {
+    fn record_forced_expr(forced_exprs: &mut HashMap<SymExpr, U256>, expr: &SymExpr, value: U256) {
+        let mut cur_expr = expr;
+        let mut cur_val = value;
+        loop {
+            forced_exprs.entry(cur_expr.clone()).or_insert(cur_val);
+            match cur_expr.kind() {
+                SymExprKind::BinOp(SymBinOp::Add, left, right) => {
+                    if let Some(c) = right.as_const() {
+                        cur_expr = left;
+                        cur_val = cur_val.wrapping_sub(c);
+                    } else if let Some(c) = left.as_const() {
+                        cur_expr = right;
+                        cur_val = cur_val.wrapping_sub(c);
+                    } else {
+                        break;
+                    }
+                }
+                SymExprKind::BinOp(SymBinOp::Sub, left, right) => {
+                    if let Some(c) = right.as_const() {
+                        cur_expr = left;
+                        cur_val = cur_val.wrapping_add(c);
+                    } else if let Some(c) = left.as_const() {
+                        cur_expr = right;
+                        cur_val = c.wrapping_sub(cur_val);
+                    } else {
+                        break;
+                    }
+                }
+                SymExprKind::BinOp(SymBinOp::Xor, left, right) => {
+                    if let Some(c) = right.as_const() {
+                        cur_expr = left;
+                        cur_val ^= c;
+                    } else if let Some(c) = left.as_const() {
+                        cur_expr = right;
+                        cur_val ^= c;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
     fn collect(constraints: &[SymBoolExpr]) -> Self {
         let mut known_true = HashSet::default();
         let mut known_false = HashSet::default();
         let mut forced_exprs = HashMap::default();
+        let mut eq_pairs = Vec::new();
+        let mut neq_pairs = Vec::new();
+        let mut upper_bounds = HashMap::default();
+        let record_upper_bound =
+            |bounds: &mut HashMap<SymExpr, U256>, expr: &SymExpr, bound: U256| {
+                bounds
+                    .entry(expr.clone())
+                    .and_modify(|current| *current = (*current).min(bound))
+                    .or_insert(bound);
+            };
         let mut pending = constraints.iter().collect::<Vec<_>>();
         while let Some(constraint) = pending.pop() {
             if !known_true.insert(constraint.clone()) {
@@ -43,18 +103,112 @@ impl ConstraintFacts {
                 SymBoolExprKind::And(values) => pending.extend(values.iter()),
                 SymBoolExprKind::Not(inner) => {
                     known_false.insert(inner.clone());
+                    if let SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) = inner.kind() {
+                        neq_pairs.push((left.clone(), right.clone()));
+                    }
                 }
                 SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
                     if let Some(value) = right.as_const() {
-                        forced_exprs.entry(left.clone()).or_insert(value);
+                        Self::record_forced_expr(&mut forced_exprs, left, value);
+                        record_upper_bound(&mut upper_bounds, left, value);
                     } else if let Some(value) = left.as_const() {
-                        forced_exprs.entry(right.clone()).or_insert(value);
+                        Self::record_forced_expr(&mut forced_exprs, right, value);
+                        record_upper_bound(&mut upper_bounds, right, value);
+                    } else {
+                        eq_pairs.push((left.clone(), right.clone()));
+                        if let Some((source, mask)) =
+                            masked_eq_pair(left, right).or_else(|| masked_eq_pair(right, left))
+                        {
+                            record_upper_bound(&mut upper_bounds, source, mask);
+                        }
+                    }
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Ult, expr, limit)
+                | SymBoolExprKind::Cmp(SymCmpOp::Ugt, limit, expr) => {
+                    if let Some(limit) = limit.as_const()
+                        && !limit.is_zero()
+                    {
+                        record_upper_bound(&mut upper_bounds, expr, limit - U256::ONE);
+                    }
+                }
+                SymBoolExprKind::Cmp(SymCmpOp::Ule, expr, limit)
+                | SymBoolExprKind::Cmp(SymCmpOp::Uge, limit, expr) => {
+                    if let Some(limit) = limit.as_const() {
+                        record_upper_bound(&mut upper_bounds, expr, limit);
                     }
                 }
                 SymBoolExprKind::Const(_) | SymBoolExprKind::Cmp(..) => {}
             }
         }
-        Self { known_true, known_false, forced_exprs }
+        if !eq_pairs.is_empty() && !forced_exprs.is_empty() {
+            loop {
+                let mut progress = false;
+                for (left, right) in &eq_pairs {
+                    if let Some(&value) = forced_exprs.get(left)
+                        && !forced_exprs.contains_key(right)
+                    {
+                        forced_exprs.insert(right.clone(), value);
+                        progress = true;
+                    } else if let Some(&value) = forced_exprs.get(right)
+                        && !forced_exprs.contains_key(left)
+                    {
+                        forced_exprs.insert(left.clone(), value);
+                        progress = true;
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+        }
+        let mut eq_classes = HashMap::default();
+        if !eq_pairs.is_empty() {
+            let mut adj: HashMap<SymExpr, Vec<SymExpr>> = HashMap::default();
+            for (left, right) in eq_pairs {
+                adj.entry(left.clone()).or_default().push(right.clone());
+                adj.entry(right).or_default().push(left);
+            }
+            let mut next_class = 0usize;
+            let mut stack = Vec::new();
+            let keys = adj.keys().cloned().collect::<Vec<_>>();
+            for start in keys {
+                if eq_classes.contains_key(&start) {
+                    continue;
+                }
+                let class_id = next_class;
+                next_class += 1;
+                eq_classes.insert(start.clone(), class_id);
+                stack.push(start);
+                while let Some(node) = stack.pop() {
+                    if let Some(neighbors) = adj.get(&node) {
+                        for neighbor in neighbors {
+                            if !eq_classes.contains_key(neighbor) {
+                                eq_classes.insert(neighbor.clone(), class_id);
+                                stack.push(neighbor.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut neq_classes = HashSet::default();
+        if !neq_pairs.is_empty() {
+            let mut next_class = eq_classes.values().copied().max().map_or(0, |max| max + 1);
+            for (left, right) in neq_pairs {
+                let cl = *eq_classes.entry(left).or_insert_with(|| {
+                    let id = next_class;
+                    next_class += 1;
+                    id
+                });
+                let cr = *eq_classes.entry(right).or_insert_with(|| {
+                    let id = next_class;
+                    next_class += 1;
+                    id
+                });
+                neq_classes.insert((cl.min(cr), cl.max(cr)));
+            }
+        }
+        Self { known_true, known_false, forced_exprs, eq_classes, neq_classes, upper_bounds }
     }
 
     fn eval_known_bool(&self, cond: &SymBoolExpr) -> Option<bool> {
@@ -81,8 +235,37 @@ impl ConstraintFacts {
                 }
                 all_true.then_some(true)
             }
+            SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
+                let lv = left.as_const().or_else(|| self.forced_exprs.get(left).copied());
+                let rv = right.as_const().or_else(|| self.forced_exprs.get(right).copied());
+                if let (Some(lv), Some(rv)) = (lv, rv) {
+                    return Some(lv == rv);
+                }
+                if let (Some(&cl), Some(&cr)) =
+                    (self.eq_classes.get(left), self.eq_classes.get(right))
+                {
+                    if cl == cr {
+                        return Some(true);
+                    }
+                    if self.neq_classes.contains(&(cl.min(cr), cl.max(cr))) {
+                        return Some(false);
+                    }
+                }
+                None
+            }
             SymBoolExprKind::Cmp(..) => None,
         }
+    }
+}
+
+fn masked_eq_pair<'a>(expr: &'a SymExpr, candidate: &'a SymExpr) -> Option<(&'a SymExpr, U256)> {
+    let SymExprKind::BinOp(SymBinOp::And, left, right) = candidate.kind() else { return None };
+    if left == expr {
+        right.as_const().map(|mask| (expr, mask))
+    } else if right == expr {
+        left.as_const().map(|mask| (expr, mask))
+    } else {
+        None
     }
 }
 
@@ -92,15 +275,88 @@ fn collect_forced_vars(
     vars: &SymbolicVars,
 ) -> SymbolicModel {
     let mut model = SymbolicModel::default();
+    let mut missing = Vec::new();
     for &var in vars {
         let var_expr = SymExpr::get_var(cx, var);
         if let Some(value) = constraints.iter().find_map(|constraint| {
             constraint.forces_expr_const_with_context(&var_expr, constraints)
         }) {
             model.insert(var, value);
+        } else {
+            missing.push((var, var_expr));
+        }
+    }
+    if !missing.is_empty() && !constraints.is_empty() {
+        let facts = ConstraintFacts::collect(constraints);
+        if !facts.forced_exprs.is_empty() {
+            for (var, var_expr) in missing {
+                if let Some(&value) = facts.forced_exprs.get(&var_expr) {
+                    model.insert(var, value);
+                } else if let Some(value) = facts.forced_exprs.iter().find_map(|(expr, &value)| {
+                    expr.equality_forces_const(value, &var_expr, constraints)
+                }) {
+                    model.insert(var, value);
+                }
+            }
         }
     }
     model
+}
+
+/// Returns whether `constraint` (which mentions only `var`) holds for every assignment
+/// `var in [0, 2^160)`.
+fn is_tautological_uint160_bound(constraint: &SymBoolExpr, var: Symbol) -> bool {
+    let mask160: U256 = (U256::ONE << 160) - U256::ONE;
+    let two160: U256 = U256::ONE << 160;
+    let is_var = |expr: &SymExpr| matches!(expr.kind(), SymExprKind::Var(v) if *v == var);
+    let is_full_160_masked_var = |expr: &SymExpr| match expr.kind() {
+        SymExprKind::BinOp(SymBinOp::And, left, right) => {
+            (is_var(left) && right.as_const().is_some_and(|m| m & mask160 == mask160))
+                || (is_var(right) && left.as_const().is_some_and(|m| m & mask160 == mask160))
+        }
+        _ => false,
+    };
+    let is_var_or_masked = |expr: &SymExpr| is_var(expr) || is_full_160_masked_var(expr);
+    let is_zero_on_uint160 = |expr: &SymExpr| match expr.kind() {
+        SymExprKind::BinOp(SymBinOp::And, left, right) => {
+            (is_var(left) && right.as_const().is_some_and(|m| (m & mask160) == U256::ZERO))
+                || (is_var(right) && left.as_const().is_some_and(|m| (m & mask160) == U256::ZERO))
+        }
+        SymExprKind::BinOp(SymBinOp::Shr, value, shift) => {
+            is_var_or_masked(value) && shift.as_const().is_some_and(|s| s >= U256::from(160))
+        }
+        SymExprKind::BinOp(SymBinOp::Sub | SymBinOp::Xor, left, right) => {
+            (is_var(left) && is_full_160_masked_var(right))
+                || (is_var(right) && is_full_160_masked_var(left))
+        }
+        _ => false,
+    };
+
+    match constraint.kind() {
+        SymBoolExprKind::Const(value) => *value,
+        SymBoolExprKind::And(items) => {
+            items.iter().all(|item| is_tautological_uint160_bound(item, var))
+        }
+        SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => {
+            is_var_or_masked(left) && right.as_const().is_some_and(|c| c >= two160)
+        }
+        SymBoolExprKind::Cmp(SymCmpOp::Ule, left, right) => {
+            is_var_or_masked(left) && right.as_const().is_some_and(|c| c >= mask160)
+        }
+        SymBoolExprKind::Cmp(SymCmpOp::Ugt, left, right) => {
+            left.as_const().is_some_and(|c| c >= two160) && is_var_or_masked(right)
+        }
+        SymBoolExprKind::Cmp(SymCmpOp::Uge, left, right) => {
+            left.as_const().is_some_and(|c| c >= mask160) && is_var_or_masked(right)
+        }
+        SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
+            (is_var(left) && is_full_160_masked_var(right))
+                || (is_var(right) && is_full_160_masked_var(left))
+                || (right.as_const() == Some(U256::ZERO) && is_zero_on_uint160(left))
+                || (left.as_const() == Some(U256::ZERO) && is_zero_on_uint160(right))
+        }
+        SymBoolExprKind::Not(_) | SymBoolExprKind::Cmp(..) => false,
+    }
 }
 
 fn simplify_expr_with_constraints(
@@ -161,7 +417,30 @@ fn simplify_expr_cached(
         SymExprKind::BinOp(op, left, right) => {
             let left = simplify_expr_cached(cx, left, model, facts, cache);
             let right = simplify_expr_cached(cx, right, model, facts, cache);
-            SymExpr::binop(cx, *op, left, right)
+            if *op == SymBinOp::And {
+                if let Some(mask) = right.as_const()
+                    && mask_low_bits(mask).is_some()
+                    && facts.upper_bounds.get(&left).is_some_and(|ub| *ub <= mask)
+                {
+                    left
+                } else if let Some(mask) = left.as_const()
+                    && mask_low_bits(mask).is_some()
+                    && facts.upper_bounds.get(&right).is_some_and(|ub| *ub <= mask)
+                {
+                    right
+                } else {
+                    SymExpr::binop(cx, *op, left, right)
+                }
+            } else if *op == SymBinOp::Shr
+                && let Some(shift) = right.as_const()
+                && let Some(ub) = facts.upper_bounds.get(&left)
+                && (shift >= U256::from(256)
+                    || usize::try_from(shift).is_ok_and(|bits| (*ub >> bits).is_zero()))
+            {
+                SymExpr::zero(cx)
+            } else {
+                SymExpr::binop(cx, *op, left, right)
+            }
         }
         SymExprKind::TernOp(op, left, right, modulus) => {
             let left = simplify_expr_cached(cx, left, model, facts, cache);
@@ -179,7 +458,16 @@ fn simplify_expr_cached(
                     let chosen = if branch { then_expr } else { else_expr };
                     simplify_expr_cached(cx, chosen, model, facts, cache)
                 } else {
-                    let then_expr = simplify_expr_cached(cx, then_expr, model, facts, cache);
+                    let mut then_expr = simplify_expr_cached(cx, then_expr, model, facts, cache);
+                    if let Some((assumed_lhs, assumed_const)) = eq_expr_const(&condition) {
+                        then_expr = prune_ite_under_eq_const(
+                            cx,
+                            &then_expr,
+                            assumed_lhs,
+                            assumed_const,
+                            facts,
+                        );
+                    }
                     let else_expr = simplify_expr_cached(cx, else_expr, model, facts, cache);
                     SymExpr::ite(cx, condition, then_expr, else_expr)
                 }
@@ -188,6 +476,59 @@ fn simplify_expr_cached(
     };
     cache.words.insert(expr.clone(), simplified.clone());
     simplified
+}
+
+fn eq_expr_const(cond: &SymBoolExpr) -> Option<(&SymExpr, U256)> {
+    match cond.kind() {
+        SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
+            if let Some(value) = right.as_const() {
+                Some((left, value))
+            } else {
+                left.as_const().map(|value| (right, value))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Prunes nested `Ite` conditions of the form `other == const` along a spine under the local
+/// assumption `assumed_lhs == assumed_const` combined with `facts`.
+fn prune_ite_under_eq_const(
+    cx: &mut SymCx,
+    expr: &SymExpr,
+    assumed_lhs: &SymExpr,
+    assumed_const: U256,
+    facts: &ConstraintFacts,
+) -> SymExpr {
+    let SymExprKind::Ite(cond, inner_then, inner_else) = expr.kind() else {
+        return expr.clone();
+    };
+    if let Some((inner_lhs, inner_const)) = eq_expr_const(cond) {
+        if inner_lhs == assumed_lhs
+            || facts
+                .eq_classes
+                .get(assumed_lhs)
+                .zip(facts.eq_classes.get(inner_lhs))
+                .is_some_and(|(ca, cb)| ca == cb)
+        {
+            let chosen = if inner_const == assumed_const { inner_then } else { inner_else };
+            return prune_ite_under_eq_const(cx, chosen, assumed_lhs, assumed_const, facts);
+        }
+        if inner_const == assumed_const
+            && let Some((&ca, &cb)) =
+                facts.eq_classes.get(assumed_lhs).zip(facts.eq_classes.get(inner_lhs))
+            && facts.neq_classes.contains(&(ca.min(cb), ca.max(cb)))
+        {
+            return prune_ite_under_eq_const(cx, inner_else, assumed_lhs, assumed_const, facts);
+        }
+    }
+    let pruned_then = prune_ite_under_eq_const(cx, inner_then, assumed_lhs, assumed_const, facts);
+    let pruned_else = prune_ite_under_eq_const(cx, inner_else, assumed_lhs, assumed_const, facts);
+    if pruned_then == *inner_then && pruned_else == *inner_else {
+        expr.clone()
+    } else {
+        SymExpr::ite(cx, cond.clone(), pruned_then, pruned_else)
+    }
 }
 
 fn simplify_bool_cached(
@@ -844,9 +1185,16 @@ impl PathState {
         &self,
         condition: &SymBoolExpr,
     ) -> (Vec<Arc<SymbolicModel>>, Vec<Arc<SymbolicModel>>) {
+        Self::partition_seed_models(&self.corpus_seed_models, condition)
+    }
+
+    pub(crate) fn partition_seed_models(
+        models: &[Arc<SymbolicModel>],
+        condition: &SymBoolExpr,
+    ) -> (Vec<Arc<SymbolicModel>>, Vec<Arc<SymbolicModel>>) {
         let mut true_models = Vec::new();
         let mut false_models = Vec::new();
-        for model in &self.corpus_seed_models {
+        for model in models {
             match condition.eval_model_if_complete(model.as_ref()) {
                 Ok(Some(true)) => true_models.push(Arc::clone(model)),
                 Ok(Some(false)) => false_models.push(Arc::clone(model)),
@@ -987,6 +1335,10 @@ impl PathState {
         self.needs_feasibility_check = true;
     }
 
+    pub(crate) const fn has_deferred_feasibility_check(&self) -> bool {
+        self.needs_feasibility_check
+    }
+
     pub(crate) const fn take_deferred_feasibility_check(&mut self) -> bool {
         let needs_check = self.needs_feasibility_check;
         self.needs_feasibility_check = false;
@@ -1067,19 +1419,18 @@ impl PathState {
                             self.expr_upper_bound_usize_cached(left, bounds, ordering, remaining)
                         }
                     },
-                    SymBinOp::And => right
-                        .as_const()
-                        .and_then(|value| usize::try_from(value).ok())
-                        .or_else(|| left.as_const().and_then(|value| usize::try_from(value).ok()))
-                        .map(|mask| {
-                            self.expr_upper_bound_usize_cached(left, bounds, ordering, remaining)
-                                .or_else(|| {
-                                    self.expr_upper_bound_usize_cached(
-                                        right, bounds, ordering, remaining,
-                                    )
-                                })
-                                .map_or(mask, |bound| bound.min(mask))
-                        }),
+                    SymBinOp::And => {
+                        let left_bound =
+                            self.expr_upper_bound_usize_cached(left, bounds, ordering, remaining);
+                        let right_bound =
+                            self.expr_upper_bound_usize_cached(right, bounds, ordering, remaining);
+                        match (left_bound, right_bound) {
+                            (Some(left_bound), Some(right_bound)) => {
+                                Some(left_bound.min(right_bound))
+                            }
+                            (bound @ Some(_), None) | (None, bound) => bound,
+                        }
+                    }
                     SymBinOp::Shr => {
                         let shift = right.as_const()?;
                         if shift >= U256::from(256) {
@@ -1433,7 +1784,12 @@ impl PathState {
         executor: &ExecutorView<'_>,
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
-        self.world.balance_word(cx, executor, address_expr)
+        let word = self.world.balance_word(cx, executor, address_expr)?;
+        Ok(if !self.needs_feasibility_check && word.contains_ite() {
+            simplify_expr_with_constraints(cx, &self.constraints, &word)
+        } else {
+            word
+        })
     }
 
     pub(crate) fn extcode_size_word(
@@ -1442,7 +1798,12 @@ impl PathState {
         executor: &ExecutorView<'_>,
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
-        self.world.extcode_size_word(cx, executor, address_expr)
+        let word = self.world.extcode_size_word(cx, executor, address_expr)?;
+        Ok(if !self.needs_feasibility_check && word.contains_ite() {
+            simplify_expr_with_constraints(cx, &self.constraints, &word)
+        } else {
+            word
+        })
     }
 
     pub(crate) fn extcode_hash_word(
@@ -1451,7 +1812,12 @@ impl PathState {
         executor: &ExecutorView<'_>,
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
-        self.world.extcode_hash_word(cx, executor, address_expr)
+        let word = self.world.extcode_hash_word(cx, executor, address_expr)?;
+        Ok(if !self.needs_feasibility_check && word.contains_ite() {
+            simplify_expr_with_constraints(cx, &self.constraints, &word)
+        } else {
+            word
+        })
     }
 
     pub(crate) fn extcode_bytes_word(
@@ -1479,7 +1845,16 @@ impl PathState {
     ) -> Result<(), SymbolicError> {
         for (word, representative) in self.world.symbolic_address_aliases() {
             let address = word.clone().address_operand(cx);
-            let Some(value) = self.constrained_word(cx, &address) else { continue };
+            let secondary_addresses = self
+                .world
+                .symbolic_address_secondaries(&word)
+                .into_iter()
+                .map(|secondary| secondary.address_operand(cx))
+                .collect::<Vec<_>>();
+            let value = self.constrained_word(cx, &address).or_else(|| {
+                secondary_addresses.iter().find_map(|sec| self.constrained_word(cx, sec))
+            });
+            let Some(value) = value else { continue };
             // A contract created at the representative account, as with a symbolic CREATE2
             // salt, stays there, since its constructor may still run at that address.
             if self.world.created_accounts.contains(&representative) {
@@ -1493,6 +1868,15 @@ impl PathState {
                 ));
             }
             let account = word_to_address(value);
+            let settled_word = address_word(account);
+            for equiv_addr in std::iter::once(&address).chain(&secondary_addresses) {
+                if equiv_addr.as_const() != Some(settled_word) {
+                    let eq = SymBoolExpr::eq_word_const(cx, equiv_addr, settled_word);
+                    if !self.constraints.contains(&eq) {
+                        self.constraints.push(eq);
+                    }
+                }
+            }
             // The word names its own representative, a real account such as the default sender,
             // so the state written on it is already where it belongs.
             if account == representative {
@@ -1588,10 +1972,151 @@ impl PathState {
     }
 
     pub(crate) fn address_or_symbolic_slot(&mut self, cx: &mut SymCx, expr: SymExpr) -> Address {
-        if let Some(value) = self.constrained_word(cx, &expr) {
+        self.symbolic_address_slot(cx, expr)
+    }
+
+    /// Resolves `expr` to its concrete address, an existing alias's representative account, or a
+    /// fresh representative account.
+    ///
+    /// When another non-created symbolic address is already aliased on this path and its
+    /// low-160-bit equality with `expr` is neither proven nor ruled out, records a split condition
+    /// when concrete-ITE split recording is active so the caller forks `expr == other` before
+    /// assigning a distinct representative account.
+    pub(crate) fn symbolic_address_slot(&mut self, cx: &mut SymCx, expr: SymExpr) -> Address {
+        let canonical = self.world.canonical_alias_word(&expr);
+        if let Some(value) = self.constrained_word(cx, &canonical) {
             return word_to_address(value);
         }
-        self.world.resolve_address(&expr).unwrap_or_else(|| self.world.symbolic_address_slot(expr))
+        let addr_word = canonical.clone().address_operand(cx);
+        if let Some(value) = self.constrained_word(cx, &addr_word) {
+            return word_to_address(value);
+        }
+        if let Some(address) = self.world.resolve_address(&canonical) {
+            return address;
+        }
+        if let Some((_, address)) = self.world.alias_entry(&canonical) {
+            return address;
+        }
+        let existing_aliases = self.world.non_created_symbolic_address_aliases();
+        for (existing_word, rep) in &existing_aliases {
+            let existing_addr = existing_word.clone().address_operand(cx);
+            let eq = SymBoolExpr::eq(cx, addr_word.clone(), existing_addr);
+            if self.constrained_bool(cx, &eq) == Some(true) {
+                self.world.record_symbolic_address_equivalence(canonical, existing_word.clone());
+                return *rep;
+            }
+        }
+        if cx.is_recording_address_alias_split() {
+            let mut undecided = Vec::new();
+            for (existing_word, _) in &existing_aliases {
+                let existing_addr = existing_word.clone().address_operand(cx);
+                let eq = SymBoolExpr::eq(cx, addr_word.clone(), existing_addr);
+                let neq = eq.clone().not(cx);
+                if !self.constraints.contains(&neq) && self.constrained_bool(cx, &eq) != Some(false)
+                {
+                    undecided.push(existing_word.clone());
+                }
+            }
+            if !undecided.is_empty() {
+                cx.record_address_alias_split(canonical.clone(), undecided);
+                return canonical.representative_symbolic_address();
+            }
+        }
+        self.world.insert_symbolic_address_slot(canonical)
+    }
+
+    /// Returns `(guaranteed_feasible, pairwise_distinct)` for a multi-way address-alias fork on
+    /// `addr_word` against `existing_words`.
+    ///
+    /// When `existing_words` are already pairwise distinct on this verified-feasible path and
+    /// `addr_word`'s underlying variable only carries 160-bit address bounds without appearing in
+    /// `existing_words` or coupling to storage symbols, every equal leaf and the all-distinct leaf
+    /// have a satisfying assignment without querying the solver.
+    pub(crate) fn address_alias_fork_feasibility(
+        &self,
+        cx: &mut SymCx,
+        addr_word: &SymExpr,
+        existing_words: &[SymExpr],
+    ) -> (bool, bool) {
+        let existing_addrs =
+            existing_words.iter().map(|word| word.clone().address_operand(cx)).collect::<Vec<_>>();
+        let mut pairwise_distinct = true;
+        'pairs: for (idx, left) in existing_addrs.iter().enumerate() {
+            for right in &existing_addrs[idx + 1..] {
+                let eq = SymBoolExpr::eq(cx, left.clone(), right.clone());
+                let neq = eq.clone().not(cx);
+                if !self.constraints.contains(&neq) && self.constrained_bool(cx, &eq) != Some(false)
+                {
+                    pairwise_distinct = false;
+                    break 'pairs;
+                }
+            }
+        }
+        if !pairwise_distinct || self.needs_feasibility_check || existing_words.len() >= 1024 {
+            return (false, pairwise_distinct);
+        }
+        let mask160 = (U256::ONE << 160) - U256::ONE;
+        let var = match addr_word.kind() {
+            SymExprKind::Var(var) => *var,
+            SymExprKind::BinOp(SymBinOp::And, left, right) => match (left.kind(), right.kind()) {
+                (SymExprKind::Var(var), SymExprKind::Const(mask)) if *mask == mask160 => *var,
+                (SymExprKind::Const(mask), SymExprKind::Var(var)) if *mask == mask160 => *var,
+                _ => return (false, pairwise_distinct),
+            },
+            _ => return (false, pairwise_distinct),
+        };
+        if cx.storage_read(var).is_some() || cx.unloaded_storage_symbols().contains(&var) {
+            return (false, pairwise_distinct);
+        }
+        let mut existing_vars = SymbolicVars::default();
+        for existing in existing_words {
+            existing.collect_eval_vars(&mut existing_vars);
+        }
+        if existing_vars.contains(&var) {
+            return (false, pairwise_distinct);
+        }
+        for constraint in &self.constraints {
+            let mut vars = SymbolicVars::default();
+            constraint.collect_eval_vars(&mut vars);
+            if !vars.contains(&var) {
+                continue;
+            }
+            if vars.len() != 1 || !is_tautological_uint160_bound(constraint, var) {
+                return (false, pairwise_distinct);
+            }
+        }
+        (true, pairwise_distinct)
+    }
+
+    /// Links `expr` to an existing non-created symbolic address alias when path constraints
+    /// already equate their low 160 bits, returning the canonical word to use for `expr`.
+    pub(crate) fn link_known_symbolic_address_alias(
+        &mut self,
+        cx: &mut SymCx,
+        expr: &SymExpr,
+    ) -> SymExpr {
+        let canonical = self.world.canonical_alias_word(expr);
+        if canonical.as_const().is_some()
+            || !self.world.has_symbolic_address_aliases()
+            || self.world.alias_entry(&canonical).is_some()
+        {
+            return canonical;
+        }
+        let addr_word = canonical.clone().address_operand(cx);
+        if self.constrained_word(cx, &canonical).is_some()
+            || self.constrained_word(cx, &addr_word).is_some()
+        {
+            return canonical;
+        }
+        for (existing_word, _) in self.world.non_created_symbolic_address_aliases() {
+            let existing_addr = existing_word.clone().address_operand(cx);
+            let eq = SymBoolExpr::eq(cx, addr_word.clone(), existing_addr);
+            if self.constrained_bool(cx, &eq) == Some(true) {
+                self.world.record_symbolic_address_equivalence(canonical, existing_word.clone());
+                return existing_word;
+            }
+        }
+        canonical
     }
 
     pub(crate) fn fresh_word(&mut self, cx: &mut SymCx, prefix: &'static str) -> SymExpr {
@@ -1693,7 +2218,7 @@ impl PathState {
     /// isolated call bumps, does not make that call report incomplete. On a branch where the
     /// word names a precompile, reads through the word still see that state; reads through the
     /// precompile's own address do not.
-    fn resolve_prank_addresses(&mut self, cx: &mut SymCx, executor: &ExecutorView<'_>) {
+    pub(crate) fn resolve_prank_addresses(&mut self, cx: &mut SymCx, executor: &ExecutorView<'_>) {
         let mut prank = std::mem::take(&mut self.prank);
         for (address, word) in [
             &mut prank.next_caller,
@@ -1842,17 +2367,18 @@ impl PathState {
         executor: &ExecutorView<'_>,
         word: &SymExpr,
     ) -> Vec<(Address, SymBoolExpr)> {
-        if self.constrained_word(cx, word).is_some() {
+        let canonical = self.world.canonical_alias_word(word).address_operand(cx);
+        if self.constrained_word(cx, &canonical).is_some() {
             return Vec::new();
         }
         // A precompile nothing touched yet is left out: guarding a word for every precompile
         // would make each later cheatcode or pranked call that takes it fork over all of them.
         let candidates = self.world.concrete_alias_candidates(executor);
-        self.world.guard_symbolic_address(word, &candidates, true);
+        self.world.guard_symbolic_address(&canonical, &candidates, true);
         candidates
             .into_iter()
             .map(|address| {
-                let condition = SymBoolExpr::eq_word_const(cx, word, address_word(address));
+                let condition = SymBoolExpr::eq_word_const(cx, &canonical, address_word(address));
                 (address, condition)
             })
             .collect()
@@ -1971,6 +2497,8 @@ pub(crate) struct UnknownCall {
     /// The caller's world when the call was made, whose storage the callee may read.
     pub(crate) caller_world: SymbolicWorld,
     pub(crate) caller_balance: SymExpr,
+    /// Number of earlier unknown calls on the same path that had equal inputs.
+    pub(crate) ordinal: SymExpr,
     pub(crate) success: SymExpr,
     pub(crate) output_len: SymExpr,
     pub(crate) output: SymBytes,
@@ -2844,10 +3372,17 @@ pub(crate) struct SymbolicWorldState {
     /// First base read of each symbolic key. Which `setUp` slot a key selects depends on the slot
     /// hashes the run has seen, so later reads reuse it.
     symbolic_key_base_reads: HashMap<(Address, SymExpr), SymExpr>,
-    /// Treat accounts that are not created here and have no known code as unknown: their balance,
-    /// code size and code hash are symbolic, and calls into them are abstracted.
+    /// Equivalence-checking account mode: accounts that are not created here and have no known
+    /// code — including Foundry's harness addresses (`CHEATCODE_ADDRESS`,
+    /// `SYMBOLIC_VM_COMPAT_ADDRESS`, and `HARDHAT_CONSOLE_ADDRESS`) — are treated as ordinary
+    /// unknown accounts whose balance, code size, and code hash are symbolic and whose calls are
+    /// abstracted. Must only be enabled together with `SymbolicExecutor::equivalence`, which gates
+    /// executor-side harness interception identically.
     symbolic_accounts: bool,
     symbolic_address_aliases: HashMap<SymExpr, Address>,
+    /// Secondary symbolic address words proven equal on this path to a canonical key in
+    /// `symbolic_address_aliases`.
+    symbolic_address_equivalences: HashMap<SymExpr, SymExpr>,
     /// Aliased words that a guarded cheatcode write went through, with the concrete accounts
     /// each may still denote and whether it received every write through the word. Such a word
     /// does not resolve to its representative account, which only stands for it where it names
@@ -3147,7 +3682,8 @@ impl SymbolicWorld {
         self.created_accounts.iter().copied().collect()
     }
 
-    /// Makes accounts without known code unknown, as the equivalence check needs.
+    /// Enables equivalence-checking account mode (must be paired with
+    /// `SymbolicExecutor::equivalence`).
     pub(crate) fn enable_symbolic_accounts(&mut self) {
         Arc::make_mut(&mut self.state).symbolic_accounts = true;
     }
@@ -3167,9 +3703,6 @@ impl SymbolicWorld {
         if !self.symbolic_accounts
             || self.created_accounts.contains(&address)
             || self.destroyed_accounts.contains(&address)
-            || address == CHEATCODE_ADDRESS
-            || address == SYMBOLIC_VM_COMPAT_ADDRESS
-            || address == HARDHAT_CONSOLE_ADDRESS
             || is_precompile_for_spec(address, executor.spec_id)
         {
             return Ok(false);
@@ -3295,20 +3828,106 @@ impl SymbolicWorld {
         })
     }
 
+    /// Returns the canonical aliased word for `expr` when path constraints equated it with an
+    /// existing alias, or `expr` itself otherwise.
+    pub(crate) fn canonical_alias_word(&self, expr: &SymExpr) -> SymExpr {
+        if let Some(canonical) = self.symbolic_address_equivalences.get(expr) {
+            return canonical.clone();
+        }
+        if let Some((_, canonical)) = self
+            .symbolic_address_equivalences
+            .iter()
+            .find(|(secondary, _)| expr.symbolic_address_equivalent(secondary))
+        {
+            return canonical.clone();
+        }
+        expr.clone()
+    }
+
+    pub(crate) fn record_symbolic_address_equivalence(
+        &mut self,
+        secondary: SymExpr,
+        canonical: SymExpr,
+    ) {
+        let canonical = self.canonical_alias_word(&canonical);
+        if secondary.symbolic_address_equivalent(&canonical) {
+            return;
+        }
+        let state = Arc::make_mut(&mut self.state);
+        for target in state.symbolic_address_equivalences.values_mut() {
+            if target.symbolic_address_equivalent(&secondary) {
+                *target = canonical.clone();
+            }
+        }
+        state.symbolic_address_equivalences.insert(secondary, canonical);
+    }
+
+    pub(crate) fn has_symbolic_address_aliases(&self) -> bool {
+        !self.symbolic_address_aliases.is_empty()
+    }
+
+    pub(crate) fn symbolic_address_equivalences_snapshot(&self) -> Vec<(SymExpr, SymExpr)> {
+        self.symbolic_address_equivalences
+            .iter()
+            .map(|(secondary, canonical)| (secondary.clone(), canonical.clone()))
+            .collect()
+    }
+
+    pub(crate) fn symbolic_address_secondaries(&self, alias: &SymExpr) -> Vec<SymExpr> {
+        let mut secondaries = self
+            .symbolic_address_equivalences
+            .iter()
+            .filter(|(_, canonical)| canonical.symbolic_address_equivalent(alias))
+            .map(|(secondary, _)| secondary.clone())
+            .collect::<Vec<_>>();
+        secondaries.sort_by_key(|secondary| secondary.representative_symbolic_address());
+        secondaries
+    }
+
+    pub(crate) fn non_created_symbolic_address_aliases(&self) -> Vec<(SymExpr, Address)> {
+        let mut aliases = self
+            .symbolic_address_aliases
+            .iter()
+            .filter(|(_, rep)| !self.created_accounts.contains(*rep))
+            .map(|(word, rep)| (word.clone(), *rep))
+            .collect::<Vec<_>>();
+        aliases.sort_by_key(|(_, rep)| *rep);
+        aliases
+    }
+
     /// Returns the alias of a symbolic address word: its own or one of an equivalent word.
     fn alias_entry(&self, expr: &SymExpr) -> Option<(&SymExpr, Address)> {
+        let canonical;
+        let lookup = if let Some(mapped) = self.symbolic_address_equivalences.get(expr) {
+            mapped
+        } else if let Some((_, mapped)) = self
+            .symbolic_address_equivalences
+            .iter()
+            .find(|(secondary, _)| expr.symbolic_address_equivalent(secondary))
+        {
+            canonical = mapped.clone();
+            &canonical
+        } else {
+            expr
+        };
         self.symbolic_address_aliases
-            .get_key_value(expr)
+            .get_key_value(lookup)
             .map(|(alias, address)| (alias, *address))
             .or_else(|| {
                 self.symbolic_address_aliases
                     .iter()
-                    .find(|(alias, _)| expr.symbolic_address_equivalent(alias))
+                    .find(|(alias, _)| lookup.symbolic_address_equivalent(alias))
                     .map(|(alias, address)| (alias, *address))
             })
     }
 
-    pub(crate) fn symbolic_address_slot(&mut self, expr: SymExpr) -> Address {
+    /// Allocates or looks up the representative account for a `CREATE2` address word, whose
+    /// collisions with existing accounts are handled separately via `hashed_address_collisions`.
+    pub(crate) fn create2_symbolic_address_slot(&mut self, expr: SymExpr) -> Address {
+        self.insert_symbolic_address_slot(expr)
+    }
+
+    fn insert_symbolic_address_slot(&mut self, expr: SymExpr) -> Address {
         if let Some(address) = expr.as_const().map(word_to_address) {
             return address;
         }
@@ -3541,8 +4160,9 @@ impl SymbolicWorld {
         }
         if self.code_cache.get(&address).is_some_and(|code| code.is_empty())
             && !self.existing_accounts.contains(&address)
-            && !executor.account_addresses.contains(&address)
-            && address != CHEATCODE_ADDRESS
+            && (!executor.account_addresses.contains(&address)
+                || self.ignores_backend_cheatcode_account(executor, address))
+            && (self.symbolic_accounts || address != CHEATCODE_ADDRESS)
         {
             return self.code_write_history.contains(&representative);
         }
@@ -3560,6 +4180,9 @@ impl SymbolicWorld {
         let state = Arc::make_mut(&mut self.state);
         state.symbolic_address_aliases.remove(expr);
         state.guarded_symbolic_addresses.remove(expr);
+        state
+            .symbolic_address_equivalences
+            .retain(|_, canonical| !canonical.symbolic_address_equivalent(expr));
         if !state.written_code.contains(&representative) {
             // A backend read of the representative account caches its empty code.
             state.code_cache.remove(&representative);
@@ -3663,6 +4286,11 @@ impl SymbolicWorld {
             .filter(|(word, _)| {
                 let mut word_vars = SymbolicVars::default();
                 word.collect_eval_vars(&mut word_vars);
+                for (secondary, canonical) in &self.symbolic_address_equivalences {
+                    if canonical.symbolic_address_equivalent(word) {
+                        secondary.collect_eval_vars(&mut word_vars);
+                    }
+                }
                 word_vars.iter().any(|var| vars.contains(var))
             })
             .map(|(word, candidates)| {
@@ -3730,11 +4358,11 @@ impl SymbolicWorld {
             let candidate = SymExpr::constant(cx, address_word(address));
             return SymBoolExpr::eq(cx, expr.clone(), candidate);
         };
-        let mut conditions = vec![SymBoolExpr::eq(cx, expr.clone(), word.clone())];
+        let word_address = word.clone().address_operand(cx);
+        let mut conditions = vec![SymBoolExpr::eq(cx, expr.clone(), word_address.clone())];
         if let Some(guarded) = self.guarded_symbolic_addresses.get(&word) {
-            let word = word.address_operand(cx);
             for candidate in guarded.keys() {
-                let eq = SymBoolExpr::eq_word_const(cx, &word, address_word(*candidate));
+                let eq = SymBoolExpr::eq_word_const(cx, &word_address, address_word(*candidate));
                 conditions.push(eq.not(cx));
             }
         }
@@ -4435,6 +5063,12 @@ impl SymbolicWorld {
         for (expr, address) in &other.symbolic_address_aliases {
             state.symbolic_address_aliases.entry(expr.clone()).or_insert(*address);
         }
+        for (secondary, canonical) in &other.symbolic_address_equivalences {
+            state
+                .symbolic_address_equivalences
+                .entry(secondary.clone())
+                .or_insert_with(|| canonical.clone());
+        }
         for (expr, candidates) in &other.guarded_symbolic_addresses {
             let guarded = state.guarded_symbolic_addresses.entry(expr.clone()).or_default();
             for (address, complete) in candidates {
@@ -4660,7 +5294,10 @@ impl SymbolicWorld {
         if let Some(code) = self.code_cache.get(&address) {
             return Ok(code.clone());
         }
-        let account = executor.backend.basic(address)?;
+        let account = executor
+            .backend
+            .basic(address)?
+            .filter(|info| !self.ignores_backend_cheatcode_info(address, Some(info)));
         if let Some(account) = account.as_ref()
             && (account.nonce != 0
                 || !account.balance.is_zero()
@@ -4668,7 +5305,8 @@ impl SymbolicWorld {
         {
             Arc::make_mut(&mut self.state).existing_accounts.insert(address);
         }
-        if address == CHEATCODE_ADDRESS
+        if !self.symbolic_accounts
+            && address == CHEATCODE_ADDRESS
             && account.as_ref().is_none_or(|account| account.code.is_none())
         {
             let code = SymCode::concrete(cx, vec![0]);
@@ -4763,7 +5401,8 @@ impl SymbolicWorld {
         }
         // Cheatcode accounts keep Forge's fixed code hash, not the hash of their stub code,
         // until `vm.etch` or a self-destruct writes their code.
-        if (address == CHEATCODE_ADDRESS || address == SYMBOLIC_VM_COMPAT_ADDRESS)
+        if !self.symbolic_accounts
+            && (address == CHEATCODE_ADDRESS || address == SYMBOLIC_VM_COMPAT_ADDRESS)
             && !self.written_code.contains(&address)
             && let Some(account) = executor.backend.basic(address)?
         {
@@ -4808,8 +5447,9 @@ impl SymbolicWorld {
         // Like halmos, a query that names the empty compatibility address sees one byte of code,
         // so Solidity's code-size check lets calls to it through. Forge leaves it empty, so a
         // symbolic address that may denote it does not.
-        if address_expr.clone().address_operand(cx).as_const()
-            == Some(address_word(SYMBOLIC_VM_COMPAT_ADDRESS))
+        if !self.symbolic_accounts
+            && address_expr.clone().address_operand(cx).as_const()
+                == Some(address_word(SYMBOLIC_VM_COMPAT_ADDRESS))
             && self.extcode(cx, executor, SYMBOLIC_VM_COMPAT_ADDRESS)?.is_empty()
         {
             return Ok(SymExpr::constant(cx, U256::ONE));
@@ -4846,7 +5486,7 @@ impl SymbolicWorld {
         offset: SymExpr,
         size: usize,
     ) -> Result<SymBytes, SymbolicError> {
-        let address_expr = address_expr.address_operand(cx);
+        let address_expr = self.canonical_alias_word(&address_expr).address_operand(cx);
         if let Some(address) = self.resolve_address(&address_expr) {
             if self.is_unknown_account(cx, executor, address)? {
                 return Err(SymbolicError::Unsupported("EXTCODECOPY of unknown code"));
@@ -4929,7 +5569,7 @@ impl SymbolicWorld {
         has_state: impl Fn(&Self, Address) -> bool,
         mut value_for: impl FnMut(&mut Self, &mut SymCx, Address) -> Result<SymExpr, SymbolicError>,
     ) -> Result<SymExpr, SymbolicError> {
-        let address_expr = address_expr.address_operand(cx);
+        let address_expr = self.canonical_alias_word(&address_expr).address_operand(cx);
         if let Some(address) = self.resolve_address(&address_expr) {
             return value_for(self, cx, address);
         }
@@ -4956,8 +5596,8 @@ impl SymbolicWorld {
             .candidate_addresses(executor, |world, address| world.written_code.contains(&address));
         for address in candidates {
             if is_precompile_for_spec(address, executor.spec_id)
-                || address == CHEATCODE_ADDRESS
-                || address == SYMBOLIC_VM_COMPAT_ADDRESS
+                || (!self.symbolic_accounts
+                    && (address == CHEATCODE_ADDRESS || address == SYMBOLIC_VM_COMPAT_ADDRESS))
             {
                 continue;
             }
@@ -5003,31 +5643,61 @@ impl SymbolicWorld {
     /// Returns the accounts a symbolic address may alias, in address order.
     ///
     /// Includes accounts that exist only in the backend, such as contracts deployed in `setUp`,
-    /// which the world caches only once touched, and the cheatcode address, which has code and
-    /// can hold balances. A representative account only carries the state written through
-    /// its expression, so it is a candidate only where `has_state` holds; elsewhere the
+    /// which the world caches only once touched, and (outside equivalence mode) the cheatcode
+    /// address, which has code and can hold balances. Equivalence mode treats test-harness
+    /// addresses as ordinary accounts and ignores the backend's empty cheatcode account unless
+    /// code was explicitly written to it. A representative account only carries the state written
+    /// through its expression, so it is a candidate only where `has_state` holds; elsewhere the
     /// expression may denote a real account whose state must show through.
     fn candidate_addresses(
         &self,
         executor: &ExecutorView<'_>,
         has_state: impl Fn(&Self, Address) -> bool,
     ) -> Vec<Address> {
-        let mut addresses = self
-            .code_cache
-            .keys()
-            .chain(self.balances.keys())
-            .chain(&self.existing_accounts)
-            .chain(&executor.account_addresses)
-            .chain(self.storage.iter().map(|write| &write.address))
-            .copied()
-            .chain([CHEATCODE_ADDRESS])
-            .filter(|address| {
-                self.symbolic_word_for_address(*address).is_none() || has_state(self, *address)
-            })
-            .collect::<Vec<_>>();
+        let mut addresses =
+            self.code_cache
+                .keys()
+                .chain(self.balances.keys())
+                .chain(&self.existing_accounts)
+                .chain(
+                    executor.account_addresses.iter().filter(|&&address| {
+                        !self.ignores_backend_cheatcode_account(executor, address)
+                    }),
+                )
+                .chain(self.storage.iter().map(|write| &write.address))
+                .copied()
+                .chain((!self.symbolic_accounts).then_some(CHEATCODE_ADDRESS))
+                .filter(|address| {
+                    self.symbolic_word_for_address(*address).is_none() || has_state(self, *address)
+                })
+                .collect::<Vec<_>>();
         addresses.sort_unstable();
         addresses.dedup();
         addresses
+    }
+
+    /// Returns whether `account` at `address` is the cleared cheatcode account in equivalence
+    /// mode, which should be treated as an ordinary unknown external account.
+    fn ignores_backend_cheatcode_info(
+        &self,
+        address: Address,
+        account: Option<&AccountInfo>,
+    ) -> bool {
+        self.symbolic_accounts
+            && address == CHEATCODE_ADDRESS
+            && !self.written_code.contains(&address)
+            && account.is_none_or(AccountInfo::is_empty)
+    }
+
+    fn ignores_backend_cheatcode_account(
+        &self,
+        executor: &ExecutorView<'_>,
+        address: Address,
+    ) -> bool {
+        self.ignores_backend_cheatcode_info(
+            address,
+            executor.backend.basic(address).ok().flatten().as_ref(),
+        )
     }
 }
 

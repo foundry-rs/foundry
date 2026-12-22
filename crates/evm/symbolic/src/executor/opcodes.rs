@@ -862,40 +862,63 @@ impl SymbolicExecutor {
                 let dest = state.stack.pop()?;
                 let offset = state.stack.pop()?;
                 let size = state.stack.pop()?;
+                let max_limit = self.config.max_calldata_bytes as usize;
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => {
                         if size != 0 {
-                            let CallFrame { memory, calldata, .. } = &mut state.frame;
-                            memory.copy_calldata_to_offset(
-                                &mut self.cx,
-                                dest,
-                                offset,
-                                size,
-                                calldata,
-                            );
+                            if size > max_limit
+                                && Self::calldata_offset_past_end_fast(&mut self.cx, state, &offset)
+                            {
+                                let size = SymExpr::constant(&mut self.cx, U256::from(size));
+                                Self::zero_memory_range(&mut self.cx, state, dest, size);
+                            } else {
+                                let CallFrame { memory, calldata, .. } = &mut state.frame;
+                                memory.copy_calldata_to_offset(
+                                    &mut self.cx,
+                                    dest,
+                                    offset,
+                                    size,
+                                    calldata,
+                                );
+                            }
                         }
                     }
                     Some(Err(_)) => {
                         return Ok(StepOutcome::Revert);
                     }
                     None => {
-                        let max_limit = self.config.max_calldata_bytes as usize;
-                        let max_size = self.solver_upper_bound_usize(
-                            state,
-                            &size,
-                            max_limit,
-                            "symbolic CALLDATACOPY size",
-                        )?;
-                        if max_size != 0 {
-                            let CallFrame { memory, calldata, .. } = &mut state.frame;
-                            memory.copy_calldata_symbolic_size(
-                                &mut self.cx,
-                                dest,
-                                offset,
-                                size,
-                                max_size,
-                                calldata,
-                            )?;
+                        if Self::calldata_offset_past_end_fast(&mut self.cx, state, &offset) {
+                            Self::zero_memory_range(&mut self.cx, state, dest, size);
+                        } else {
+                            match self.solver_upper_bound_usize(
+                                state,
+                                &size,
+                                max_limit,
+                                "symbolic CALLDATACOPY size",
+                            ) {
+                                Ok(max_size) => {
+                                    if max_size != 0 {
+                                        let CallFrame { memory, calldata, .. } = &mut state.frame;
+                                        memory.copy_calldata_symbolic_size(
+                                            &mut self.cx,
+                                            dest,
+                                            offset,
+                                            size,
+                                            max_size,
+                                            calldata,
+                                        )?;
+                                    }
+                                }
+                                Err(SymbolicError::Unsupported(reason)) => {
+                                    let end = state.calldata.size_word();
+                                    if self.proves_offset_past_end(state, &offset, end)? {
+                                        Self::zero_memory_range(&mut self.cx, state, dest, size);
+                                    } else {
+                                        return Err(SymbolicError::Unsupported(reason));
+                                    }
+                                }
+                                Err(err) => return Err(err),
+                            }
                         }
                     }
                 }
@@ -915,25 +938,60 @@ impl SymbolicExecutor {
                 let dest = state.stack.pop()?;
                 let offset = state.stack.pop()?;
                 let size = state.stack.pop()?;
+                let max_limit = self.config.max_calldata_bytes as usize;
+                let code_len = code.len();
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => {
-                        let bytes = code.read_bytes_offset(&mut self.cx, offset, size);
-                        state.memory.store_bytes_offset(&mut self.cx, dest, bytes);
+                        if size > max_limit
+                            && Self::code_offset_past_end_fast(
+                                &mut self.cx,
+                                state,
+                                &offset,
+                                code_len,
+                            )
+                        {
+                            let size = SymExpr::constant(&mut self.cx, U256::from(size));
+                            Self::zero_memory_range(&mut self.cx, state, dest, size);
+                        } else {
+                            let bytes = code.read_bytes_offset(&mut self.cx, offset, size);
+                            state.memory.store_bytes_offset(&mut self.cx, dest, bytes);
+                        }
                     }
                     Some(Err(_)) => {
                         return Ok(StepOutcome::Revert);
                     }
                     None => {
-                        let max_limit = self.config.max_calldata_bytes as usize;
-                        let max_size = self.solver_upper_bound_usize(
-                            state,
-                            &size,
-                            max_limit,
-                            "symbolic CODECOPY size",
-                        )?;
-                        if max_size != 0 {
-                            let bytes = code.read_bytes_offset(&mut self.cx, offset, max_size);
-                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes)?;
+                        if Self::code_offset_past_end_fast(&mut self.cx, state, &offset, code_len) {
+                            Self::zero_memory_range(&mut self.cx, state, dest, size);
+                        } else {
+                            match self.solver_upper_bound_usize(
+                                state,
+                                &size,
+                                max_limit,
+                                "symbolic CODECOPY size",
+                            ) {
+                                Ok(max_size) => {
+                                    if max_size != 0 {
+                                        let bytes =
+                                            code.read_bytes_offset(&mut self.cx, offset, max_size);
+                                        state.memory.copy_bytes_size_offset(
+                                            &mut self.cx,
+                                            dest,
+                                            size,
+                                            bytes,
+                                        )?;
+                                    }
+                                }
+                                Err(SymbolicError::Unsupported(reason)) => {
+                                    let end = SymExpr::constant(&mut self.cx, U256::from(code_len));
+                                    if self.proves_offset_past_end(state, &offset, end)? {
+                                        Self::zero_memory_range(&mut self.cx, state, dest, size);
+                                    } else {
+                                        return Err(SymbolicError::Unsupported(reason));
+                                    }
+                                }
+                                Err(err) => return Err(err),
+                            }
                         }
                     }
                 }
@@ -1189,8 +1247,25 @@ impl SymbolicExecutor {
             opcode::JUMPI => {
                 let dest = state.stack.pop()?;
                 let cond = state.stack.pop()?;
-                match cond.as_const().map(|value| !value.is_zero()) {
+                let mut cached_true_cond = None;
+                let decided = cond.as_const().map(|value| !value.is_zero()).or_else(|| {
+                    if state.has_deferred_feasibility_check() {
+                        return None;
+                    }
+                    let true_cond = cond.clone().nonzero_bool(&mut self.cx);
+                    let value = state.constrained_bool(&mut self.cx, &true_cond).or_else(|| {
+                        state.constrained_word(&mut self.cx, &cond).map(|word| !word.is_zero())
+                    });
+                    cached_true_cond = Some(true_cond);
+                    value
+                });
+                match decided {
                     Some(true) => {
+                        if let Some(true_cond) = cached_true_cond
+                            && !state.constraints.contains(&true_cond)
+                        {
+                            state.constraints.push(true_cond);
+                        }
                         let Some(dest) = self.resolve_jump_destination(
                             state,
                             code,
@@ -1206,9 +1281,17 @@ impl SymbolicExecutor {
                         }
                         state.pc = dest;
                     }
-                    Some(false) => {}
+                    Some(false) => {
+                        if let Some(true_cond) = cached_true_cond {
+                            let false_cond = true_cond.not(&mut self.cx);
+                            if !state.constraints.contains(&false_cond) {
+                                state.constraints.push(false_cond);
+                            }
+                        }
+                    }
                     None => {
-                        let true_cond = cond.clone().nonzero_bool(&mut self.cx);
+                        let true_cond = cached_true_cond
+                            .unwrap_or_else(|| cond.clone().nonzero_bool(&mut self.cx));
                         let dest = match self.resolve_jump_destination(
                             state,
                             code,
@@ -1670,7 +1753,7 @@ impl SymbolicExecutor {
                 "symbolic vm.expectRevert pending after vm.assumeNoRevert",
             ));
         }
-        if state.call_depth != 0 {
+        if state.call_depth != 0 || self.equivalence.is_some() {
             return Ok(StepOutcome::Revert);
         }
         let data = state.return_data.read_concrete(&mut self.cx, "symbolic revert data");
@@ -1811,6 +1894,60 @@ impl SymbolicExecutor {
                 return;
             }
         }
+    }
+
+    /// Checks syntactically and from path-constraint facts whether `offset >= calldatasize()`.
+    fn calldata_offset_past_end_fast(cx: &mut SymCx, state: &PathState, offset: &SymExpr) -> bool {
+        let max_len = state.calldata.max_len();
+        if offset.as_const().is_some_and(|offset| offset >= U256::from(max_len))
+            || state.lower_bound_usize(offset) >= max_len
+        {
+            return true;
+        }
+        let past_end =
+            SymBoolExpr::cmp(cx, SymCmpOp::Uge, offset.clone(), state.calldata.size_word());
+        state.constrained_bool(cx, &past_end) == Some(true)
+    }
+
+    /// Checks syntactically and from path-constraint facts whether `offset >= codesize()`.
+    fn code_offset_past_end_fast(
+        cx: &mut SymCx,
+        state: &PathState,
+        offset: &SymExpr,
+        code_len: usize,
+    ) -> bool {
+        if offset.as_const().is_some_and(|offset| offset >= U256::from(code_len))
+            || state.lower_bound_usize(offset) >= code_len
+        {
+            return true;
+        }
+        let code_size = SymExpr::constant(cx, U256::from(code_len));
+        let past_end = SymBoolExpr::cmp(cx, SymCmpOp::Uge, offset.clone(), code_size);
+        state.constrained_bool(cx, &past_end) == Some(true)
+    }
+
+    /// Proves with the solver that `offset >= end` holds across `state`.
+    fn proves_offset_past_end(
+        &mut self,
+        state: &PathState,
+        offset: &SymExpr,
+        end: SymExpr,
+    ) -> Result<bool, SymbolicError> {
+        if !self.symbolic_gas() && offset.contains_gasleft() {
+            return Ok(false);
+        }
+        let mut in_bounds = state.constraints.clone();
+        in_bounds.push(SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ult, offset.clone(), end));
+        Ok(!self.is_sat_with_state(state, &in_bounds)?)
+    }
+
+    /// Zero-fills `[dest, dest + size)` in `state.memory` using `state`'s path bounds on `dest`
+    /// and `size`.
+    fn zero_memory_range(cx: &mut SymCx, state: &mut PathState, dest: SymExpr, size: SymExpr) {
+        let minimum_dest = state.lower_bound_usize(&dest);
+        let maximum_dest = state.upper_bound_usize(cx, &dest);
+        let maximum_size = state.upper_bound_usize(cx, &size);
+        state.memory.zero_range(cx, dest, size, minimum_dest, maximum_dest, maximum_size);
     }
 }
 

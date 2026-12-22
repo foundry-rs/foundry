@@ -78,7 +78,8 @@ fn eligible_source(context: ForkContext) -> bool {
         )
 }
 
-async fn immutable_source<P: Provider<AnyNetwork>>(provider: &P) -> bool {
+/// Returns whether `provider` answers `anvil_nodeInfo` with method-not-found.
+pub(super) async fn immutable_source<P: Provider<AnyNetwork>>(provider: &P) -> bool {
     matches!(
         provider.raw_request::<_, serde_json::Value>("anvil_nodeInfo".into(), ()).await,
         Err(error) if is_rpc_method_not_found(&error)

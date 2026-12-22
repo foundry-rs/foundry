@@ -382,3 +382,10 @@ pub(crate) fn symbolic_fixed_len_precompile_output(
     bytes.truncate(output_len);
     SymReturnData::from_byte_exprs(cx, bytes)
 }
+
+/// Returns the SHA256 hash of `input`, as the SHA256 precompile computes it.
+pub(crate) fn sha256_word(input: &[u8]) -> U256 {
+    let output = hash::run_sha256(input, &mut GasTracker::new(u64::MAX))
+        .expect("SHA256 succeeds with unlimited gas");
+    U256::from_be_slice(output.bytes())
+}
