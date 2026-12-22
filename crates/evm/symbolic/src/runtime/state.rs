@@ -3897,19 +3897,7 @@ impl SymbolicWorld {
 
     /// Returns the alias of a symbolic address word: its own or one of an equivalent word.
     fn alias_entry(&self, expr: &SymExpr) -> Option<(&SymExpr, Address)> {
-        let canonical;
-        let lookup = if let Some(mapped) = self.symbolic_address_equivalences.get(expr) {
-            mapped
-        } else if let Some((_, mapped)) = self
-            .symbolic_address_equivalences
-            .iter()
-            .find(|(secondary, _)| expr.symbolic_address_equivalent(secondary))
-        {
-            canonical = mapped.clone();
-            &canonical
-        } else {
-            expr
-        };
+        let lookup = &self.canonical_alias_word(expr);
         self.symbolic_address_aliases
             .get_key_value(lookup)
             .map(|(alias, address)| (alias, *address))
