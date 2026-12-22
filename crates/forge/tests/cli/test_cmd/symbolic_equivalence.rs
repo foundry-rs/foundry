@@ -1991,3 +1991,112 @@ Explored [..]
         );
     }
 }
+
+#[forgetest]
+fn equivalence_aligns_symbolic_create2_placeholders(prj: _, cmd: _) {
+    prj.add_source(
+        "Create2PlaceholderAlign.sol",
+        r#"
+contract Child {
+    uint256 public value;
+
+    event Created(uint256 value);
+
+    constructor(uint256 v) {
+        value = v;
+        emit Created(v);
+    }
+
+    function bump() external {
+        unchecked {
+            value += 1;
+        }
+    }
+}
+
+contract FactorySumSalt {
+    function deploy(uint256 x, uint256 y, uint256 v) external {
+        uint256 s;
+        unchecked {
+            s = x + y;
+        }
+        require(y == 0);
+        new Child{salt: bytes32(s)}(v);
+    }
+}
+
+contract FactoryDirectSalt {
+    function deploy(uint256 x, uint256 y, uint256 v) external {
+        require(y == 0);
+        new Child{salt: bytes32(x)}(v);
+    }
+}
+
+contract FactoryDirectSaltMutatesChild {
+    function deploy(uint256 x, uint256 y, uint256 v) external {
+        require(y == 0);
+        Child child = new Child{salt: bytes32(x)}(v);
+        child.bump();
+    }
+}
+"#,
+    );
+
+    for via_ir in [false, true] {
+        prj.update_config(|config| {
+            config.via_ir = via_ir;
+            config.optimizer = Some(via_ir);
+        });
+        let sum_salt = deployed_bytecode(&mut cmd, "FactorySumSalt");
+        let direct_salt = deployed_bytecode(&mut cmd, "FactoryDirectSalt");
+        let mutates_child = deployed_bytecode(&mut cmd, "FactoryDirectSaltMutatesChild");
+
+        // The two factories compute provably equal CREATE2 addresses from syntactically distinct
+        // salt expressions (`x + y` with `y == 0` vs `x`), so side A and side B allocate distinct
+        // symbolic placeholders. Aligning them proves equivalence including child storage and logs.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &direct_salt,
+                "--sig",
+                "deploy(uint256,uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_success()
+            .stdout_eq(str![[r#"
+Equivalent: no explored input distinguishes the two contracts.
+Explored [..]
+
+"#]]);
+
+        // Negative control: once aligned onto the same account, a post-deploy storage mutation on
+        // the created contract still yields a replay-confirmed counterexample.
+        cmd.forge_fuse()
+            .args([
+                "equivalence",
+                "--code-a",
+                &sum_salt,
+                "--code-b",
+                &mutates_child,
+                "--sig",
+                "deploy(uint256,uint256,uint256)",
+                "--value",
+                "0",
+            ])
+            .assert_failure()
+            .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: returned [..]
+  code-b: returned [..]
+  storage slot 0x0 of [..]: code-a [..], code-b [..]
+Explored [..]
+
+"#]]);
+    }
+}
