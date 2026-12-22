@@ -217,6 +217,8 @@ evm2.opt-level = 3
 evm2-inspectors.opt-level = 3
 
 foundry-cheatcodes.opt-level = 3
+# Instantiates the generic SLH-DSA code, which takes seconds per signature unoptimized.
+foundry-common.opt-level = 3
 foundry-evm.opt-level = 3
 foundry-evm-core.opt-level = 3
 foundry-evm-coverage.opt-level = 3
@@ -228,8 +230,6 @@ ruint.opt-level = 3
 sha2.opt-level = 3
 sha3.opt-level = 3
 keccak.opt-level = 3
-ml-dsa.opt-level = 3
-slh-dsa.opt-level = 3
 
 blst.opt-level = 3
 c-kzg.opt-level = 3
