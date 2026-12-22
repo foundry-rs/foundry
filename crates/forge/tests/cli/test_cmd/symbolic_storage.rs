@@ -1,17 +1,135 @@
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
 use foundry_test_utils::{
-    forgetest_init, str,
+    TestCommand, TestProject, forgetest_init,
+    snapbox::IntoData,
+    str,
     util::{OTHER_SOLC_VERSION, OutputExt},
 };
 
 use super::symbolic_helpers::{
     assert_symbolic, assert_symbolic_witness, json_test_result, read_artifact_ref,
-    symbolic_contract, symbolic_contract_json, symbolic_test, symbolic_test_json,
+    symbolic_contract, symbolic_contract_json, symbolic_test_json,
 };
 
+/// Legacy unsupported-feature messages that storage symbolic execution no longer reports.
+const UNSUPPORTED: [&str; 6] = [
+    "symbolic SHA3",
+    "symbolic SSTORE key",
+    "symbolic SLOAD key",
+    "symbolic vm.store slot",
+    "symbolic vm.load slot",
+    "symbolic Halmos compatibility cheatcode",
+];
+
+/// A `FoldedStore` whose `readFive` reads a slot the optimizer folds, after `five()` is in scope.
+const FOLDED_STORE: &str = r#"
+contract FoldedStore {
+    mapping(uint256 => uint256) public values;
+
+    function set(uint256 key, uint256 value) external {
+        values[key] = value;
+    }
+
+    function readFive() external view returns (uint256) {
+        return values[five()];
+    }
+}
+"#;
+
+const FIVE: &str = r#"
+function five() pure returns (uint256) {
+    return 5;
+}
+"#;
+
+/// Asserts that none of the [`UNSUPPORTED`] messages appear in `stdout`.
+fn assert_absent(stdout: &str) {
+    for reason in UNSUPPORTED {
+        assert!(!stdout.contains(reason), "{stdout}");
+    }
+}
+
+/// Asserts that each of `signatures` in the `contract` suite fails with a counterexample whose
+/// replay confirmed it.
+fn assert_confirmed_counterexamples(cmd: &mut TestCommand, contract: &str, signatures: &[&str]) {
+    let output = cmd
+        .forge_fuse()
+        .args(symbolic_contract_json(contract))
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    for signature in signatures {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{signature}: {result}");
+    }
+}
+
+/// Adds `src/{name}.sol`, whose `pick` branches on `count` distinct literals.
+fn add_literals(prj: &TestProject, name: &str, count: u64) {
+    let literals = (1..=count)
+        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
+        .collect::<String>();
+    prj.add_source(
+        &format!("{name}.sol"),
+        &format!(
+            r#"
+contract {name} {{
+    function pick(uint256 i) external pure returns (uint256) {{
+{literals}        return 0;
+    }}
+}}
+"#
+        ),
+    );
+}
+
+/// Returns a test contract `name` that writes through a symbolic key of a new `FoldedStore` and
+/// expects its folded slot to stay zero.
+fn folded_store_test(name: &str) -> String {
+    format!(
+        r#"
+contract {name} {{
+    FoldedStore store = new FoldedStore();
+
+    function checkFoldedSlotAliases(uint256 key) public {{
+        store.set(key, 1);
+        assert(store.readFive() == 0);
+    }}
+}}
+"#
+    )
+}
+
+/// Replays each counterexample artifact saved under `cache/symbolic/{suite}`, expecting
+/// `expected`, and returns how many there were.
+fn replay_artifacts(
+    prj: &TestProject,
+    cmd: &mut TestCommand,
+    suite: &str,
+    expected: impl IntoData,
+) -> usize {
+    let expected = expected.into_data();
+    let artifacts = std::fs::read_dir(prj.root().join("cache/symbolic").join(suite))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    for artifact in &artifacts {
+        assert_symbolic_witness(cmd.forge_fuse().args([
+            "test",
+            "--replay-symbolic-artifact",
+            artifact.to_str().unwrap(),
+        ]))
+        .failure()
+        .stdout_eq(expected.clone());
+    }
+    artifacts.len()
+}
+
 #[forgetest_init]
-fn symbolic_mapping_storage_finds_counterexample(prj: _, cmd: _) {
+fn symbolic_mapping_array_and_slot_storage_round_trips(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicMappingStorage.t.sol",
         r#"
@@ -27,26 +145,6 @@ contract SymbolicMappingStorage {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkMapping")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicMappingStorage.t.sol:SymbolicMappingStorage
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMapping(address,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-        .get_output()
-        .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic SHA3"), "{stdout}");
-    assert!(!stdout.contains("symbolic SSTORE key"), "{stdout}");
-    assert!(!stdout.contains("symbolic SLOAD key"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_nested_mapping_storage_round_trips(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicNestedMappingStorage.t.sol",
         r#"
@@ -60,24 +158,6 @@ contract SymbolicNestedMappingStorage {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkNestedMapping")))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicNestedMappingStorage.t.sol:SymbolicNestedMappingStorage
-[PASS] checkNestedMapping(address,address,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-        .get_output()
-        .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic SHA3"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_vm_store_load_accepts_symbolic_slot(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicVmStoreLoadSlot.t.sol",
         r#"
@@ -91,25 +171,6 @@ contract SymbolicVmStoreLoadSlot is Test {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkStoreLoad")))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicVmStoreLoadSlot.t.sol:SymbolicVmStoreLoadSlot
-[PASS] checkStoreLoad(bytes32,bytes32) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-        .get_output()
-        .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic vm.store slot"), "{stdout}");
-    assert!(!stdout.contains("symbolic vm.load slot"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_mapping_dynamic_array_storage_round_trips(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicMappingDynamicArrayStorage.t.sol",
         r#"
@@ -130,63 +191,6 @@ contract SymbolicMappingDynamicArrayStorage is Test {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkMappingArray")))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicMappingDynamicArrayStorage.t.sol:SymbolicMappingDynamicArrayStorage
-[PASS] checkMappingArray(address,uint256,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-        .get_output()
-        .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic SHA3"), "{stdout}");
-    assert!(!stdout.contains("symbolic SSTORE key"), "{stdout}");
-    assert!(!stdout.contains("symbolic SLOAD key"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_packed_storage_round_trips(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicPackedStorage.t.sol",
-        r#"
-contract SymbolicPackedStorage {
-    uint128 left;
-    uint128 right;
-    bool flag;
-    address owner;
-
-    function checkPacked(uint128 a, uint128 b, bool enabled, address who) public {
-        left = a;
-        right = b;
-        flag = enabled;
-        owner = who;
-
-        assert(left == a);
-        assert(right == b);
-        assert(flag == enabled);
-        assert(owner == who);
-    }
-}
-"#,
-    );
-
-    assert_symbolic_witness(cmd.args(symbolic_test("checkPacked"))).success().stdout_eq(str![[
-        r#"
-...
-Ran 1 test for test/SymbolicPackedStorage.t.sol:SymbolicPackedStorage
-[PASS] checkPacked(uint128,uint128,bool,address) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#
-    ]]);
-}
-
-#[forgetest_init]
-fn symbolic_erc20_storage_paths_round_trip(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicErc20Storage.t.sol",
         r#"
@@ -205,70 +209,6 @@ contract SymbolicErc20Storage {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkErc20Storage")))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicErc20Storage.t.sol:SymbolicErc20Storage
-[PASS] checkErc20Storage(address,address,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-        .get_output()
-        .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic SHA3"), "{stdout}");
-    assert!(!stdout.contains("symbolic SSTORE key"), "{stdout}");
-    assert!(!stdout.contains("symbolic SLOAD key"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_erc20_transfer_from_storage_paths_do_not_alias(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicErc20TransferFromStorage.t.sol",
-        r#"
-contract SymbolicErc20TransferFromStorage {
-    mapping(address => uint256) balanceOf;
-    mapping(address => mapping(address => uint256)) allowance;
-
-    function checkTransferFromStorage(
-        address owner,
-        address spender,
-        address recipient,
-        uint96 balance,
-        uint96 approval,
-        uint96 amount
-    ) public {
-        balanceOf[owner] = balance;
-        allowance[owner][spender] = approval;
-
-        uint256 beforeTotal = balanceOf[owner] + balanceOf[recipient];
-        if (owner != recipient && amount <= balanceOf[owner] && amount <= allowance[owner][spender]) {
-            allowance[owner][spender] -= amount;
-            balanceOf[owner] -= amount;
-            balanceOf[recipient] += amount;
-
-            assert(balanceOf[owner] + balanceOf[recipient] == beforeTotal);
-            assert(allowance[owner][spender] == uint256(approval) - amount);
-        }
-    }
-}
-"#,
-    );
-
-    assert_symbolic(cmd.args(symbolic_test("checkTransferFromStorage"))).success().stdout_eq(str![
-        [r#"
-...
-Ran 1 test for test/SymbolicErc20TransferFromStorage.t.sol:SymbolicErc20TransferFromStorage
-[PASS] checkTransferFromStorage(address,address,address,uint96,uint96,uint96) ([METRICS])
-...
-"#]
-    ]);
-}
-
-#[forgetest_init]
-fn symbolic_svm_storage_helpers_are_supported(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicSvmStorageHelpers.t.sol",
         r#"
@@ -301,19 +241,188 @@ contract SymbolicSvmStorageHelpers {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_test("checkSvmStorageHelpers")))
-        .success()
-        .stdout_eq(str![[r#"
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract(
+        "^(SymbolicMappingStorage|SymbolicNestedMappingStorage|SymbolicVmStoreLoadSlot|SymbolicMappingDynamicArrayStorage|SymbolicErc20Storage|SymbolicSvmStorageHelpers)$",
+    )))
+    .failure()
+    .stdout_eq(
+        str![[r#"
 ...
+Ran 1 test for test/SymbolicMappingStorage.t.sol:SymbolicMappingStorage
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMapping(address,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicNestedMappingStorage.t.sol:SymbolicNestedMappingStorage
+[PASS] checkNestedMapping(address,address,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicVmStoreLoadSlot.t.sol:SymbolicVmStoreLoadSlot
+[PASS] checkStoreLoad(bytes32,bytes32) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicMappingDynamicArrayStorage.t.sol:SymbolicMappingDynamicArrayStorage
+[PASS] checkMappingArray(address,uint256,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicErc20Storage.t.sol:SymbolicErc20Storage
+[PASS] checkErc20Storage(address,address,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
 Ran 1 test for test/SymbolicSvmStorageHelpers.t.sol:SymbolicSvmStorageHelpers
 [PASS] checkSvmStorageHelpers(bytes32,bytes32) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]])
-        .get_output()
-        .stdout_lossy();
+"#]]
+        .unordered(),
+    )
+    .get_output()
+    .stdout_lossy();
+    assert_absent(&stdout);
+}
 
-    assert!(!stdout.contains("symbolic Halmos compatibility cheatcode"), "{stdout}");
+// Packed members and `transferFrom` paths round trip through storage, and an uninitialized generic
+// or arbitrary storage read is arbitrary. A short `bytes` keeps its length beside its data, so
+// reading it back from storage must fold the length out of a slot whose other bytes are symbolic.
+#[forgetest_init]
+fn symbolic_packed_generic_and_short_bytes_storage(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPackedStorage.t.sol",
+        r#"
+contract SymbolicPackedStorage {
+    uint128 left;
+    uint128 right;
+    bool flag;
+    address owner;
+
+    function checkPacked(uint128 a, uint128 b, bool enabled, address who) public {
+        left = a;
+        right = b;
+        flag = enabled;
+        owner = who;
+
+        assert(left == a);
+        assert(right == b);
+        assert(flag == enabled);
+        assert(owner == who);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicErc20TransferFromStorage.t.sol",
+        r#"
+contract SymbolicErc20TransferFromStorage {
+    mapping(address => uint256) balanceOf;
+    mapping(address => mapping(address => uint256)) allowance;
+
+    function checkTransferFromStorage(
+        address owner,
+        address spender,
+        address recipient,
+        uint96 balance,
+        uint96 approval,
+        uint96 amount
+    ) public {
+        balanceOf[owner] = balance;
+        allowance[owner][spender] = approval;
+
+        uint256 beforeTotal = balanceOf[owner] + balanceOf[recipient];
+        if (owner != recipient && amount <= balanceOf[owner] && amount <= allowance[owner][spender]) {
+            allowance[owner][spender] -= amount;
+            balanceOf[owner] -= amount;
+            balanceOf[recipient] += amount;
+
+            assert(balanceOf[owner] + balanceOf[recipient] == beforeTotal);
+            assert(allowance[owner][spender] == uint256(approval) - amount);
+        }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicGenericStorage.t.sol",
+        r#"
+interface Svm {
+    function setArbitraryStorage(address target) external;
+}
+
+contract SymbolicGenericStorage {
+    address constant SVM_ADDRESS = address(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    mapping(address => uint256) balanceOf;
+
+    /// forge-config: default.symbolic.storage_layout = "generic"
+    function checkNativeGenericStorage(address owner) public view {
+        assert(balanceOf[owner] == 0);
+    }
+
+    function checkSvmArbitraryStorage(address owner) public {
+        Svm(SVM_ADDRESS).setArbitraryStorage(address(this));
+        assert(balanceOf[owner] == 0);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicShortBytesStorage.t.sol",
+        r#"
+contract Token {
+    string public uri;
+
+    function setURI(string memory value) external {
+        uri = value;
+    }
+}
+
+contract SymbolicShortBytesStorage {
+    Token token = new Token();
+
+    function checkUriRoundTrip(string memory value) public {
+        token.setURI(value);
+        bytes memory stored = bytes(token.uri());
+        assert(stored.length == bytes(value).length);
+        assert(stored[1] == bytes(value)[1]);
+    }
+
+    function checkUriWitness(string memory value) public {
+        token.setURI(value);
+        assert(bytes(token.uri())[1] != 0x42);
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract(
+        "^(SymbolicPackedStorage|SymbolicErc20TransferFromStorage|SymbolicGenericStorage|SymbolicShortBytesStorage)$",
+    )))
+    .failure()
+    .stdout_eq(
+        str![[r#"
+...
+Ran 1 test for test/SymbolicPackedStorage.t.sol:SymbolicPackedStorage
+[PASS] checkPacked(uint128,uint128,bool,address) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicErc20TransferFromStorage.t.sol:SymbolicErc20TransferFromStorage
+[PASS] checkTransferFromStorage(address,address,address,uint96,uint96,uint96) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 2 tests for test/SymbolicGenericStorage.t.sol:SymbolicGenericStorage
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNativeGenericStorage(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkSvmArbitraryStorage(address) ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+
+Ran 2 tests for test/SymbolicShortBytesStorage.t.sol:SymbolicShortBytesStorage
+[PASS] checkUriRoundTrip(string) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUriWitness(string) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+        .unordered(),
+    )
+    .get_output()
+    .stdout_lossy();
+    assert_absent(&stdout);
 }
 
 // Once the path fixes a symbolic key, its read uses the concrete slot, and two key terms can
@@ -601,23 +710,16 @@ Suite result: FAILED. 11 passed; 5 failed; 0 skipped; [ELAPSED]
 "#]]);
 
     // Reads of the restored state differ from the reads before it, so the counterexamples replay.
-    let output = cmd
-        .forge_fuse()
-        .args(symbolic_contract_json("SymbolicFixedKeys"))
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    for signature in [
-        "checkFixedKeyAfterStoreInRevertedCall(uint256)",
-        "checkLinkedKeyAfterStoreAndRevertToState(uint256)",
-        "checkReadInRevertedCallBeforeStore(uint256)",
-        "checkSameKeyAfterRevertedStore()",
-    ] {
-        let result = json_test_result(&output, signature);
-        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}: {result}");
-        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{signature}: {result}");
-    }
+    assert_confirmed_counterexamples(
+        &mut cmd,
+        "SymbolicFixedKeys",
+        &[
+            "checkFixedKeyAfterStoreInRevertedCall(uint256)",
+            "checkLinkedKeyAfterStoreAndRevertToState(uint256)",
+            "checkReadInRevertedCallBeforeStore(uint256)",
+            "checkSameKeyAfterRevertedStore()",
+        ],
+    );
 }
 
 // `vm.load` through a symbolic address reads each account only where the address denotes it,
@@ -1215,9 +1317,10 @@ contract SymbolicCopyReadsCopyHook {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReads$")))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReads")))
         .failure()
-        .stdout_eq(str![[r#"
+        .stdout_eq(
+            str![[r#"
 ...
 Ran 20 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReads
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyLoadAtFixedKeyBeforeRevertedStore(uint256) ([METRICS])
@@ -1241,135 +1344,44 @@ Ran 20 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReads
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkReadStoredCopyBeforeRevertedStore() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkSymbolicLoadBeforeRevertedStore(address) ([METRICS])
 Suite result: FAILED. 4 passed; 16 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
 
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsOverwrite")))
-    .failure()
-    .stdout_eq(str![[r#"
-...
 Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsOverwrite
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterLoadOfWrittenSource() ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
 
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsBackend")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
 Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsBackend
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterLoadOfNonzeroSource() ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
 
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsHook$")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
 Ran 4 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsHook
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterHookedSourceWrite() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookOldValueAfterRevertedRead() ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkRevertedHookOldValueIsNoDraw() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkRevertedHookedWriteSavesNoDraw() ([METRICS])
 Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
 
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsSetUpCopyStore$")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
 Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsSetUpCopyStore
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkStoredCopyReadMatchesSourceRead() ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
 
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsSetUpDraw$")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
 Ran 1 test for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsSetUpDraw
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadOfSetUpDraw() ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
 
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsSetUpStore$")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
 Ran 3 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsSetUpStore
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterSourceReadOfSetUpStore() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadAfterSvmRemarkOfSetUpStore() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkCopyReadMatchesSourceReadOfSetUpStore() ([METRICS])
 Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
 
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCopyReadsCopyHook$")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
 Ran 2 tests for test/SymbolicCopyReads.t.sol:SymbolicCopyReadsCopyHook
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookOldValueOfCopyIsNoSourceDraw() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkHookedCopyWriteWritesNoSource() ([METRICS])
 Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_generic_storage_exposes_arbitrary_uninitialized_reads(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicGenericStorage.t.sol",
-        r#"
-interface Svm {
-    function setArbitraryStorage(address target) external;
-}
-
-contract SymbolicGenericStorage {
-    address constant SVM_ADDRESS = address(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
-
-    mapping(address => uint256) balanceOf;
-
-    /// forge-config: default.symbolic.storage_layout = "generic"
-    function checkNativeGenericStorage(address owner) public view {
-        assert(balanceOf[owner] == 0);
-    }
-
-    function checkSvmArbitraryStorage(address owner) public {
-        Svm(SVM_ADDRESS).setArbitraryStorage(address(this));
-        assert(balanceOf[owner] == 0);
-    }
-}
-"#,
-    );
-
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicGenericStorage")))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicGenericStorage.t.sol:SymbolicGenericStorage
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNativeGenericStorage(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkSvmArbitraryStorage(address) ([METRICS])
-Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic SLOAD key"), "{stdout}");
-    assert!(!stdout.contains("symbolic Halmos compatibility cheatcode"), "{stdout}");
+"#]]
+            .unordered(),
+        );
 }
 
 // Initial symbolic storage reads on the same account must be functionally consistent: equal
@@ -1817,30 +1829,23 @@ Suite result: FAILED. 7 passed; 11 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    let output = cmd
-        .forge_fuse()
-        .args(symbolic_contract_json("SymbolicRestoredStorage"))
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    for signature in [
-        "checkConstantKeyAfterRevertedStore(uint256)",
-        "checkCopyAtSymbolicKey(uint256)",
-        "checkDelegatecallAfterRevertedStore(uint256)",
-        "checkGuardedTargetStore(address,uint256)",
-        "checkLiveReadAndStoreBeforeRevertToState(uint256)",
-        "checkLoadAfterRevertedStore(uint256)",
-        "checkNestedReverts(uint256)",
-        "checkOverwriteAfterRevertedRead(uint256)",
-        "checkReadAfterSnapshotThenStore(uint256)",
-        "checkSymbolicSlotStore(uint256,uint256)",
-        "checkTwoRevertedCalls(uint256)",
-    ] {
-        let result = json_test_result(&output, signature);
-        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}: {result}");
-        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{signature}: {result}");
-    }
+    assert_confirmed_counterexamples(
+        &mut cmd,
+        "SymbolicRestoredStorage",
+        &[
+            "checkConstantKeyAfterRevertedStore(uint256)",
+            "checkCopyAtSymbolicKey(uint256)",
+            "checkDelegatecallAfterRevertedStore(uint256)",
+            "checkGuardedTargetStore(address,uint256)",
+            "checkLiveReadAndStoreBeforeRevertToState(uint256)",
+            "checkLoadAfterRevertedStore(uint256)",
+            "checkNestedReverts(uint256)",
+            "checkOverwriteAfterRevertedRead(uint256)",
+            "checkReadAfterSnapshotThenStore(uint256)",
+            "checkSymbolicSlotStore(uint256,uint256)",
+            "checkTwoRevertedCalls(uint256)",
+        ],
+    );
 }
 
 // Forge draws for an arbitrary storage read by rules a symbolic model must follow before it may
@@ -2033,30 +2038,23 @@ Suite result: FAILED. 6 passed; 12 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    let output = cmd
-        .forge_fuse()
-        .args(symbolic_contract_json("SymbolicStorageDrawRules"))
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
-    for signature in [
-        "checkCopyLoadOverwritesStoredSource()",
-        "checkCopyReadAfterSourceWrite()",
-        "checkCopyReadKeepsSourceWrite(uint256)",
-        "checkCopyReadOverwritesRestoredSource()",
-        "checkCopyReadOverwritesStoredSource()",
-        "checkCopyReadOverwritesStoredSourceAtSymbolicKey(uint256)",
-        "checkLoadAfterOverwriteReadKeepsSetUpValue()",
-        "checkLoadIgnoresOverwrite(uint256)",
-        "checkLoadIgnoresOverwriteAtConstantKey()",
-        "checkLoadIgnoresOverwriteBothSymbolic(uint256,uint256)",
-        "checkOverwriteWriteThenRead(uint256)",
-    ] {
-        let result = json_test_result(&output, signature);
-        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{signature}: {result}");
-        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{signature}: {result}");
-    }
+    assert_confirmed_counterexamples(
+        &mut cmd,
+        "SymbolicStorageDrawRules",
+        &[
+            "checkCopyLoadOverwritesStoredSource()",
+            "checkCopyReadAfterSourceWrite()",
+            "checkCopyReadKeepsSourceWrite(uint256)",
+            "checkCopyReadOverwritesRestoredSource()",
+            "checkCopyReadOverwritesStoredSource()",
+            "checkCopyReadOverwritesStoredSourceAtSymbolicKey(uint256)",
+            "checkLoadAfterOverwriteReadKeepsSetUpValue()",
+            "checkLoadIgnoresOverwrite(uint256)",
+            "checkLoadIgnoresOverwriteAtConstantKey()",
+            "checkLoadIgnoresOverwriteBothSymbolic(uint256,uint256)",
+            "checkOverwriteWriteThenRead(uint256)",
+        ],
+    );
 }
 
 // Reading an unwritten mapping at a symbolic key must yield a fresh symbolic
@@ -2465,20 +2463,7 @@ contract SymbolicCustomLayout {
 // source literals, the search would exhaust its budget and leave every run incomplete.
 #[forgetest_init]
 fn symbolic_erc7201_member_slot_skips_folded_mapping_search(prj: _, cmd: _) {
-    let literals = (1..=600u64)
-        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
-        .collect::<String>();
-    prj.add_source(
-        "Literals.sol",
-        &r#"
-contract Literals {
-    function pick(uint256 i) external pure returns (uint256) {
-LITERALS        return 0;
-    }
-}
-"#
-        .replace("LITERALS", &literals),
-    );
+    add_literals(&prj, "Literals", 600);
     prj.add_test(
         "SymbolicNamespacedToken.t.sol",
         r#"
@@ -2600,20 +2585,7 @@ Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 // source literals, the search would exhaust its budget and leave every run incomplete.
 #[forgetest_init]
 fn symbolic_eip1967_slot_skips_folded_mapping_search(prj: _, cmd: _) {
-    let literals = (1..=600u64)
-        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
-        .collect::<String>();
-    prj.add_source(
-        "Literals.sol",
-        &r#"
-contract Literals {
-    function pick(uint256 i) external pure returns (uint256) {
-LITERALS        return 0;
-    }
-}
-"#
-        .replace("LITERALS", &literals),
-    );
+    add_literals(&prj, "Literals", 600);
     prj.add_test(
         "SymbolicProxiedToken.t.sol",
         r#"
@@ -2790,46 +2762,6 @@ contract SymbolicReplayGasHalts {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicReplayOutOfGas",
-        "--gas-limit",
-        "300000",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 3 tests for test/SymbolicReplayOutOfGas.t.sol:SymbolicReplayOutOfGas
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayOutOfGas(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayOutOfGasAtMemoryHalt(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayOutOfGasBeforeMemoryHalt(address) ([METRICS])
-Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-
-    assert_symbolic(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicReplayGasHalts",
-        "--gas-limit",
-        "300000",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 3 tests for test/SymbolicReplayGasHalts.t.sol:SymbolicReplayGasHalts
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayMemoryOutOfGas(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplaySstoreOutOfGas(address) ([METRICS])
-[FAIL: EvmError: MemoryOOG; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7]] checkSoftAssertThenOutOfGas(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-
-    // Concrete execution charges copy gas before it checks `memory_limit`, so the modeled
-    // memory-limit halt replays as out of gas and still confirms and minimizes the model.
     prj.add_test(
         "SymbolicReplayMemoryLimit.t.sol",
         r#"
@@ -2842,6 +2774,36 @@ contract SymbolicReplayMemoryLimit {
 "#,
     );
 
+    assert_symbolic(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "^(SymbolicReplayOutOfGas|SymbolicReplayGasHalts)$",
+        "--gas-limit",
+        "300000",
+    ]))
+    .failure()
+    .stdout_eq(
+        str![[r#"
+...
+Ran 3 tests for test/SymbolicReplayOutOfGas.t.sol:SymbolicReplayOutOfGas
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayOutOfGas(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayOutOfGasAtMemoryHalt(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayOutOfGasBeforeMemoryHalt(address) ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+
+Ran 3 tests for test/SymbolicReplayGasHalts.t.sol:SymbolicReplayGasHalts
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplayMemoryOutOfGas(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of gas] checkReplaySstoreOutOfGas(address) ([METRICS])
+[FAIL: EvmError: MemoryOOG; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[7]] checkSoftAssertThenOutOfGas(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 3 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+        .unordered(),
+    );
+
+    // Concrete execution charges copy gas before it checks `memory_limit`, so the modeled
+    // memory-limit halt replays as out of gas and still confirms and minimizes the model.
     assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicReplayMemoryLimit")))
     .failure()
     .stdout_eq(str![[r#"
@@ -2949,46 +2911,23 @@ fn symbolic_recompiles_cached_artifacts_without_storage_layouts(prj: _, cmd: _) 
     });
     // A source without contracts has an artifact without a layout, which must stay cached.
     prj.add_source("Helpers.sol", "function five() pure returns (uint256) { return 5; }");
-    let source = r#"
-import {five} from "../src/Helpers.sol";
-
-contract FoldedStore {
-    mapping(uint256 => uint256) public values;
-
-    function set(uint256 key, uint256 value) external {
-        values[key] = value;
-    }
-
-    function readFive() external view returns (uint256) {
-        return values[five()];
-    }
-}
-
-contract SymbolicStaleLayout {
-    FoldedStore store = new FoldedStore();
-
-    function checkFoldedSlotAliases(uint256 key) public {
-        store.set(key, 1);
-        assert(store.readFive() == 0);
-    }
-}
-"#;
-    prj.add_test("SymbolicStaleLayout.t.sol", source);
-    let args = ["test", "--symbolic", "--match-contract", "SymbolicStaleLayout"];
-    assert_symbolic_witness(cmd.args(args)).failure().stdout_eq(str![[r#"
+    let source = format!(
+        "import {{five}} from \"../src/Helpers.sol\";\n{FOLDED_STORE}{}",
+        folded_store_test("SymbolicStaleLayout"),
+    );
+    prj.add_test("SymbolicStaleLayout.t.sol", &source);
+    let args = symbolic_contract("SymbolicStaleLayout");
+    let failure = str![[r#"
 ...
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFoldedSlotAliases(uint256) ([METRICS])
 ...
-"#]]);
+"#]];
+    assert_symbolic_witness(cmd.args(args)).failure().stdout_eq(failure.clone());
 
     prj.add_test("SymbolicStaleLayout.t.sol", &format!("{source}// Edited.\n"));
     cmd.forge_fuse().arg("build").assert_success();
 
-    assert_symbolic_witness(cmd.forge_fuse().args(args)).failure().stdout_eq(str![[r#"
-...
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFoldedSlotAliases(uint256) ([METRICS])
-...
-"#]]);
+    assert_symbolic_witness(cmd.forge_fuse().args(args)).failure().stdout_eq(failure);
 
     // The recompiled artifacts have layouts, so the next run reuses them.
     assert_symbolic_witness(cmd.forge_fuse().args(args)).failure().stdout_eq(str![[r#"
@@ -3030,24 +2969,8 @@ fn symbolic_keeps_cached_artifacts_of_other_profiles(prj: _, cmd: _) {
             max_evm_version: Some(EvmVersion::Cancun),
         }];
     });
-    let source = r#"
-function five() pure returns (uint256) {
-    return 5;
-}
-
-contract FoldedStore {
-    mapping(uint256 => uint256) public values;
-
-    function set(uint256 key, uint256 value) external {
-        values[key] = value;
-    }
-
-    function readFive() external view returns (uint256) {
-        return values[five()];
-    }
-}
-"#;
-    prj.add_source("FoldedStore.sol", source);
+    let source = format!("{FIVE}{FOLDED_STORE}");
+    prj.add_source("FoldedStore.sol", &source);
     prj.add_test(
         "Default.t.sol",
         r#"
@@ -3112,41 +3035,14 @@ fn symbolic_recompiles_cached_artifacts_after_source_order_fallback(prj: _, cmd:
         config.optimizer = Some(true);
         config.ast = true;
     });
-    let source = r#"
-pragma solidity ^0.8.24;
-
-function five() pure returns (uint256) {
-    return 5;
-}
-
-contract FoldedStore {
-    mapping(uint256 => uint256) public values;
-
-    function set(uint256 key, uint256 value) external {
-        values[key] = value;
-    }
-
-    function readFive() external view returns (uint256) {
-        return values[five()];
-    }
-}
-"#;
-    prj.add_source("FoldedStore.sol", source);
+    let source = format!("pragma solidity ^0.8.24;\n{FIVE}{FOLDED_STORE}");
+    prj.add_source("FoldedStore.sol", &source);
     prj.add_test(
         "SymbolicFallback.t.sol",
-        r#"
-pragma solidity ^0.8.24;
-import {FoldedStore} from "../src/FoldedStore.sol";
-
-contract SymbolicFallback {
-    FoldedStore store = new FoldedStore();
-
-    function checkFoldedSlotAliases(uint256 key) public {
-        store.set(key, 1);
-        assert(store.readFive() == 0);
-    }
-}
-"#,
+        &format!(
+            "pragma solidity ^0.8.24;\nimport {{FoldedStore}} from \"../src/FoldedStore.sol\";\n{}",
+            folded_store_test("SymbolicFallback"),
+        ),
     );
     prj.add_test(
         "helpers/Base.sol",
@@ -3353,33 +3249,25 @@ contract SymbolicStorageReplay {
 ...
 "#]]);
 
-    let artifact_dir =
-        prj.root().join("cache/symbolic/test_SymbolicStorageReplay_t_sol_SymbolicStorageReplay");
-    let mut artifacts = std::fs::read_dir(artifact_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect::<Vec<_>>();
-    artifacts.sort();
-    assert_eq!(artifacts.len(), 3, "{artifacts:?}");
-    for artifact in artifacts {
-        assert_symbolic_witness(cmd.forge_fuse().args([
-            "test",
-            "--replay-symbolic-artifact",
-            artifact.to_str().unwrap(),
-        ]))
-        .failure()
-        .stdout_eq(str![[r#"
+    let replayed = replay_artifacts(
+        &prj,
+        &mut cmd,
+        "test_SymbolicStorageReplay_t_sol_SymbolicStorageReplay",
+        str![[r#"
 ...
 [FAIL: [..]assertion failed[..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] check[..] ([GAS])
 ...
-"#]]);
-    }
+"#]],
+    );
+    assert_eq!(replayed, 3);
 }
 
 // Two members of a struct in a mapping, `keccak(key, slot)` and `keccak(key', slot) + 1`, do not
 // alias when `key'` is the same value as `key` in another expression, here a masked copy.
+// A nested entry `keccak(id, keccak(key, root) + 1)` does not alias a top-level entry
+// `keccak(other, root)` when `id == other`, for a root at slot 0 and at a fixed namespaced slot.
 #[forgetest_init]
-fn symbolic_struct_member_mapping_roots_do_not_alias(prj: _, cmd: _) {
+fn symbolic_struct_member_and_nested_mapping_roots_do_not_alias(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicStructMemberRoots.t.sol",
         r#"
@@ -3427,23 +3315,6 @@ contract SymbolicStructMemberRoots {
 }
 "#,
     );
-
-    assert_symbolic(cmd.args(symbolic_contract("SymbolicStructMemberRoots")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicStructMemberRoots.t.sol:SymbolicStructMemberRoots
-[PASS] checkOtherMemberKeepsValue(uint256,uint256,uint256,uint256) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkSameMemberOverwritesValue(uint256,uint256,uint256,uint256) ([METRICS])
-Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-// A nested entry `keccak(id, keccak(key, root) + 1)` does not alias a top-level entry
-// `keccak(other, root)` when `id == other`, for a root at slot 0 and at a fixed namespaced slot.
-#[forgetest_init]
-fn symbolic_nested_mapping_entry_does_not_alias_fixed_root_entry(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicNestedFixedRoot.t.sol",
         r#"
@@ -3517,17 +3388,25 @@ contract SymbolicNestedFixedRoot {
 "#,
     );
 
-    assert_symbolic(cmd.args(symbolic_contract("SymbolicNestedFixedRoot")))
+    assert_symbolic(cmd.args(symbolic_contract("^(SymbolicStructMemberRoots|SymbolicNestedFixedRoot)$")))
         .failure()
-        .stdout_eq(str![[r#"
+        .stdout_eq(
+            str![[r#"
 ...
+Ran 2 tests for test/SymbolicStructMemberRoots.t.sol:SymbolicStructMemberRoots
+[PASS] checkOtherMemberKeepsValue(uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkSameMemberOverwritesValue(uint256,uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+
 Ran 3 tests for test/SymbolicNestedFixedRoot.t.sol:SymbolicNestedFixedRoot
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [..]] checkNamespacedInnerOverwritesInner(uint256,uint256,uint256,uint256) ([METRICS])
 [PASS] checkNamespacedTagKeepsInner(uint256,uint256,uint256,uint256,uint32) ([METRICS])
 [PASS] checkSlotZeroTagKeepsInner(uint256,uint256,uint256,uint256,uint32) ([METRICS])
 Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]]
+            .unordered(),
+        );
 }
 
 // A member of an ERC-7201 namespace, `flags.enabled` at `root + 1`, is a fixed slot even though no
@@ -3589,20 +3468,15 @@ contract SymbolicNamespaceMember {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicNamespaceMember",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicNamespaceMember"))).success().stdout_eq(
+        str![[r#"
 ...
 Ran 1 test for test/SymbolicNamespaceMember.t.sol:SymbolicNamespaceMember
 [PASS] checkMemberWriteKeepsFlag(address,uint256,address,uint256,uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]],
+    );
 }
 
 // The optimizer folds the inner mapping root of `cells[7][9]` into a constant. Compared inside a
@@ -3809,20 +3683,7 @@ Suite result: FAILED. 4 passed; 5 failed; 0 skipped; [ELAPSED]
 // incomplete instead of a fixed slot that a write through `values[k1][k2]` never reaches.
 #[forgetest_init]
 fn symbolic_mapping_root_resolution_skips_non_matching_layouts(prj: _, cmd: _) {
-    let literals = (1..=800u64)
-        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
-        .collect::<String>();
-    prj.add_source(
-        "ManyLiterals.sol",
-        &r#"
-contract ManyLiterals {
-    function pick(uint256 i) external pure returns (uint256) {
-LITERALS        return 0;
-    }
-}
-"#
-        .replace("LITERALS", &literals),
-    );
+    add_literals(&prj, "ManyLiterals", 800);
     prj.add_test(
         "SymbolicBudgetSafeMappingRoots.t.sol",
         r#"
@@ -4006,20 +3867,7 @@ Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 // proves disjoint and the folded `values[7][9]` still aliases a write through `values[k1][k2]`.
 #[forgetest_init]
 fn symbolic_folded_root_search_covers_hundreds_of_keys(prj: _, cmd: _) {
-    let literals = (1..=300u64)
-        .map(|i| format!("        if (i == {}) return {};\n", i * 7919, i * 104729))
-        .collect::<String>();
-    prj.add_source(
-        "ManyLiterals.sol",
-        &r#"
-contract ManyLiterals {
-    function pick(uint256 i) external pure returns (uint256) {
-LITERALS        return 0;
-    }
-}
-"#
-        .replace("LITERALS", &literals),
-    );
+    add_literals(&prj, "ManyLiterals", 300);
     prj.add_test(
         "SymbolicRootSearchBudget.t.sol",
         r#"
@@ -4167,27 +4015,17 @@ Suite result: FAILED. 0 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    let artifact_dir = prj
-        .root()
-        .join("cache/symbolic/test_SymbolicKeptStorageReplay_t_sol_SymbolicKeptStorageReplay");
-    let artifacts = std::fs::read_dir(artifact_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect::<Vec<_>>();
-    assert!(!artifacts.is_empty());
-    for artifact in artifacts {
-        assert_symbolic_witness(cmd.forge_fuse().args([
-            "test",
-            "--replay-symbolic-artifact",
-            artifact.to_str().unwrap(),
-        ]))
-        .failure()
-        .stdout_eq(str![[r#"
+    let replayed = replay_artifacts(
+        &prj,
+        &mut cmd,
+        "test_SymbolicKeptStorageReplay_t_sol_SymbolicKeptStorageReplay",
+        str![[r#"
 ...
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] check[..] ([GAS])
 ...
-"#]]);
-    }
+"#]],
+    );
+    assert_ne!(replayed, 0);
 }
 
 // Without a fork, a slot the backend has not loaded holds zero, so a counterexample that reads one
@@ -4380,54 +4218,12 @@ contract SymbolicSeedBudget {
     assert_eq!(result["symbolic"]["solver"]["stats"]["solver_queries"], 3);
 }
 
-// A short `bytes` keeps its length beside its data, so reading it back from storage must fold the
-// length out of a slot whose other bytes are symbolic.
-#[forgetest_init]
-fn symbolic_short_bytes_storage_round_trip(prj: _, cmd: _) {
-    prj.add_test(
-        "SymbolicShortBytesStorage.t.sol",
-        r#"
-contract Token {
-    string public uri;
-
-    function setURI(string memory value) external {
-        uri = value;
-    }
-}
-
-contract SymbolicShortBytesStorage {
-    Token token = new Token();
-
-    function checkUriRoundTrip(string memory value) public {
-        token.setURI(value);
-        bytes memory stored = bytes(token.uri());
-        assert(stored.length == bytes(value).length);
-        assert(stored[1] == bytes(value)[1]);
-    }
-
-    function checkUriWitness(string memory value) public {
-        token.setURI(value);
-        assert(bytes(token.uri())[1] != 0x42);
-    }
-}
-"#,
-    );
-
-    assert_symbolic_witness(cmd.args(symbolic_test("checkUri")))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicShortBytesStorage.t.sol:SymbolicShortBytesStorage
-[PASS] checkUriRoundTrip(string) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUriWitness(string) ([METRICS])
-Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-// Under zero-init, a symbolic key may still name an entry `setUp` wrote at a key the run did not
-// recognize, so a property that entry breaks is not proven, while a counterexample that replays is
-// still preferred and a property it keeps still passes.
+// Under zero-init, an entry `setUp` wrote through a hashed key, such as a `makeAddr` actor or a
+// nested mapping, compares with a symbolic key by the hash `setUp` computed. A symbolic key may
+// still name an entry `setUp` wrote at a slot the run does not recognize, so a property that entry
+// breaks is not proven, while a property it keeps still passes.
+// Arbitrary storage reads of a `setUp` mapping entry prefer a hashed key that does not alias it,
+// while a raw key may still name its slot.
 #[forgetest_init]
 fn symbolic_zero_init_keeps_setup_mapping_entries(prj: _, cmd: _) {
     prj.add_test(
@@ -4461,14 +4257,34 @@ contract SymbolicZeroInitSetupEntries is Test {
     function setUp() public {
         token = new ZeroInitToken();
         token.mint(makeAddr("alice"), 100);
+        vm.prank(makeAddr("bob"));
+        token.approveFixed();
+        // The balance slot of `0x5EED`, written without hashing its key.
+        vm.store(
+            address(token),
+            0x1b60e4b6efa5b3b2081a077a39c73f26d078de36942c6b7d19bb24716589c26f,
+            bytes32(uint256(7))
+        );
     }
 
     function checkSetupBalance(address account) public view {
-        assert(token.balanceOf(account) == 0);
+        assert(token.balanceOf(account) != 100);
+    }
+
+    function checkOnlyAliceBalance(address account) public {
+        assert(account == makeAddr("alice") || token.balanceOf(account) != 100);
+    }
+
+    function checkStoredBalance(address account) public view {
+        assert(token.balanceOf(account) != 7);
     }
 
     function checkConstructorAllowance(address owner, address spender) public view {
         assert(token.allowance(owner, spender) == 0);
+    }
+
+    function checkSetupAllowance(address owner, address spender) public view {
+        assert(token.allowance(owner, spender) != 5);
     }
 
     function checkBalanceWithinSupply(address account) public view {
@@ -4482,30 +4298,6 @@ contract SymbolicZeroInitSetupEntries is Test {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicZeroInitSetupEntries",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 4 tests for test/SymbolicZeroInitSetupEntries.t.sol:SymbolicZeroInitSetupEntries
-[PASS] checkBalanceWithinSupply(address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkConstructorAllowance(address,address) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRunAllowance(address,address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkSetupBalance(address) ([METRICS])
-Suite result: FAILED. 1 passed; 3 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-// Under zero-init, arbitrary storage reads of a `setUp` mapping entry prefer a hashed key that
-// does not alias it, while a raw key may still name its slot.
-#[forgetest_init]
-fn symbolic_zero_init_arbitrary_storage_prefers_replayable_keys(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicZeroInitArbitraryEntries.t.sol",
         r#"
@@ -4556,19 +4348,27 @@ contract SymbolicZeroInitArbitraryEntries is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicZeroInitArbitraryEntries",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicZeroInit")))
+        .failure()
+        .stdout_eq(
+            str![[r#"
 ...
+Ran 7 tests for test/SymbolicZeroInitSetupEntries.t.sol:SymbolicZeroInitSetupEntries
+[PASS] checkBalanceWithinSupply(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkConstructorAllowance(address,address) ([METRICS])
+[PASS] checkOnlyAliceBalance(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRunAllowance(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetupAllowance(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetupBalance(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkStoredBalance(address) ([METRICS])
+Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
+
 Ran 2 tests for test/SymbolicZeroInitArbitraryEntries.t.sol:SymbolicZeroInitArbitraryEntries
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMappingEntry(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRawSlot(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]]
+            .unordered(),
+        );
 }

@@ -4,7 +4,7 @@ use comfy_table::{
     Table,
     presets::{ASCII_FULL, ASCII_MARKDOWN},
 };
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use foundry_cli::{
     opts::{BuildOpts, ProjectPathOpts},
     utils::{FoundryPathExt, LoadConfig, cache_local_signatures, cache_signatures_from_abis},
@@ -204,12 +204,14 @@ impl SelectorsSubcommands {
                 }
 
                 if let Some(contract_path) = &mut first_contract.path {
-                    let target_path = canonicalize_path(&*contract_path)?;
+                    let target_path = canonicalize_path(&*contract_path)
+                        .wrap_err_with(|| format!("could not resolve `{contract_path}`"))?;
                     *contract_path = target_path.to_string_lossy().to_string();
                     compiler = compiler.target_files([target_path]);
                 }
                 if let Some(contract_path) = &mut second_contract.path {
-                    let target_path = canonicalize_path(&*contract_path)?;
+                    let target_path = canonicalize_path(&*contract_path)
+                        .wrap_err_with(|| format!("could not resolve `{contract_path}`"))?;
                     *contract_path = target_path.to_string_lossy().to_string();
                     compiler = compiler.target_files([target_path]);
                 }
@@ -332,12 +334,16 @@ impl SelectorsSubcommands {
                     }
 
                     for event in abi.events() {
-                        let sig = event.signature();
-                        let selector = event.selector();
+                        // Anonymous events have no signature topic, as in `forge inspect`.
+                        let (selector, sig) = if event.anonymous {
+                            (String::new(), format!("{} anonymous", event.signature()))
+                        } else {
+                            (hex::encode_prefixed(event.selector()), event.signature())
+                        };
                         contract_selectors
                             .entry(SelectorType::Event)
                             .or_default()
-                            .push((hex::encode_prefixed(selector), sig));
+                            .push((selector, sig));
                     }
 
                     for error in abi.errors() {
@@ -427,7 +433,7 @@ impl SelectorsSubcommands {
                         }
                     }
 
-                    for event in abi.events() {
+                    for event in abi.events().filter(|event| !event.anonymous) {
                         if event.selector().as_slice().starts_with(selector_bytes.as_slice()) {
                             table.add_row([
                                 "Event",

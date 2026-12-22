@@ -86,7 +86,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc::channel},
+    sync::{Arc, Mutex, Once, mpsc::channel},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
@@ -361,21 +361,37 @@ fn network_passes(
     evm_opts: EvmOpts,
     override_networks: &[NetworkVariant],
 ) -> (NetworkPass, Vec<NetworkPass>) {
-    let multi_network = |pass_network| MultiNetworkConfig {
-        all_override_networks: override_networks.to_vec(),
-        pass_network,
+    let deal_warning = Arc::new(Once::new());
+    let pass = |mut config: Config, mut evm_opts: EvmOpts, pass_network| {
+        if let Some(network) = pass_network {
+            evm_opts.set_explicit_network(network);
+        }
+        // Resolve from the original options so a Tempo default cannot leak into another pass.
+        config.networks = evm_opts.networks;
+        if evm_opts.networks.is_tempo() {
+            if evm_opts.initial_balance_is_default {
+                evm_opts.initial_balance = U256::ZERO;
+            }
+            evm_opts.deal_warning = Some((
+                "vm.deal set a native balance. Tempo has no native token, so payments from this \
+                 balance may succeed only in tests. Use forge-std's deal(token, to, amount) for token payments.",
+                deal_warning.clone(),
+            ));
+        }
+        NetworkPass {
+            config,
+            evm_opts,
+            multi_network: MultiNetworkConfig {
+                all_override_networks: override_networks.to_vec(),
+                pass_network,
+            },
+        }
     };
     let override_passes = override_networks
         .iter()
-        .map(|&network| {
-            let mut evm_opts = evm_opts.clone();
-            evm_opts.set_explicit_network(network);
-            let mut config = config.clone();
-            config.networks = evm_opts.networks;
-            NetworkPass { config, evm_opts, multi_network: multi_network(Some(network)) }
-        })
+        .map(|&network| pass(config.clone(), evm_opts.clone(), Some(network)))
         .collect();
-    (NetworkPass { config, evm_opts, multi_network: multi_network(None) }, override_passes)
+    (pass(config, evm_opts, None), override_passes)
 }
 
 struct CompiledTestProject {
@@ -1600,10 +1616,12 @@ impl TestArgs {
         let mut project = config.create_project(config.cache, true)?;
         let sources = TestInputs::collect(config, test_filter, std::iter::empty()).files;
         // ABI discovery does not need dynamic linking, whose job-specific cache prevents
-        // incremental ABI compilation after edits.
+        // incremental ABI compilation after edits. Discovery only reads test functions, which
+        // artifacts compiled with dynamic linking keep, so it reuses them.
         let output = compile_abi_project_cached(
             &mut project,
             ProjectCompiler::new()
+                .reuse_preprocessed_abis()
                 .external_compilers(config)
                 .allow_empty(test_filter.is_rerun())
                 .files(sources.iter().cloned())
@@ -1708,7 +1726,9 @@ impl TestArgs {
                         test_filter.matches_path(&stripped.source)
                     };
                 }
-                !test_matcher.matches_contract(&empty_filter, &stripped, abi)
+                // Contracts that dynamic test linking adds don't make a file a fixture.
+                (!test_matcher.matches_contract(&empty_filter, &stripped, abi)
+                    && declared_contract_kind(&output, config, &stripped) != Some(None))
                     || test_matcher.matches_contract(test_filter, &stripped, abi)
             })
             .map(|(id, _)| id.source)
@@ -2002,7 +2022,6 @@ impl TestArgs {
         config.fuzz.seed.get_or_insert(U256::ZERO);
 
         evm_opts.infer_network_from_fork().await?;
-        config.networks = evm_opts.networks;
 
         let override_networks = inline_config.referenced_override_networks(&config.profile);
         let (default_pass, override_passes) = network_passes(config, evm_opts, &override_networks);
@@ -2115,9 +2134,11 @@ impl TestArgs {
 
         // Auto-detect network from fork chain ID when not explicitly configured.
         evm_opts.infer_network_from_fork().await?;
-        // Inline configuration starts from this base config. Materialize the inferred execution
-        // network so unrelated inline overrides cannot erase the fork's EVM family.
-        config.networks = evm_opts.networks;
+        let override_networks =
+            execution.inline_config.referenced_override_networks(&config.profile);
+        let is_multi_pass = !override_networks.is_empty();
+        let (NetworkPass { config, evm_opts, multi_network }, override_passes) =
+            network_passes(config, evm_opts, &override_networks);
         let verbosity = evm_opts.verbosity;
 
         let build_info_dir = config.project_paths::<MultiCompilerLanguage>().build_infos;
@@ -2129,25 +2150,14 @@ impl TestArgs {
                 let config_for_mutation = config.clone();
                 let evm_opts_for_mutation = evm_opts.clone();
 
-                // Run each distinct per-test network annotation as a separate pass and merge
-                // results.
-                let override_networks =
-                    execution.inline_config.referenced_override_networks(&config.profile);
-                let is_multi_pass = !override_networks.is_empty();
                 let multi_pass_timer = Instant::now();
-                let (default_pass, override_passes) =
-                    network_passes(config, evm_opts, &override_networks);
-                let default_config = Arc::new(default_pass.config);
-                let default_verbosity = default_pass.evm_opts.verbosity;
+                let default_config = Arc::new(config);
                 let mut runner = self
                     .build_runner::<Net>(
                         default_config.clone(),
-                        default_pass.evm_opts,
+                        evm_opts,
                         output,
-                        TestExecutionOptions {
-                            multi_network: default_pass.multi_network,
-                            ..execution.clone()
-                        },
+                        TestExecutionOptions { multi_network, ..execution.clone() },
                         backend.clone(),
                         ExecutorBuilder::<Net>::new(),
                     )
@@ -2159,7 +2169,7 @@ impl TestArgs {
                     && filter.needs_mutation_replay(&runner.contracts))
                     .then(|| collect_matching_tests(&runner.list_signatures(&filter)));
                 let mut outcome = self
-                    .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
+                    .run_tests_inner(runner, default_config, verbosity, &mut filter, output)
                     .await?;
                 let mut other_outcomes = Vec::new();
                 for pass in override_passes {
@@ -3417,25 +3427,31 @@ fn is_runnable_test_contract(
         return false;
     }
 
+    if let Some(Some(kind)) = declared_contract_kind(output, config, id) {
+        return matches!(kind, SolarContractKind::Contract | SolarContractKind::Library);
+    }
+    true
+}
+
+/// Looks up the kind of the contract `id` names in its source: `None` when the source was not
+/// parsed, and `Some(None)` when it does not declare the contract, such as a helper that dynamic
+/// test linking adds.
+fn declared_contract_kind(
+    output: &ProjectCompileOutput,
+    config: &Config,
+    id: &ArtifactId,
+) -> Option<Option<SolarContractKind>> {
     let contract_name = id.name.split('.').next().unwrap_or(&id.name);
     let path = config.root.join(&id.source);
     let compiler = output.parser().solc().compiler();
     compiler.enter_sequential(|compiler| {
-        if let Some((_, source)) = compiler.gcx().get_ast_source(&path)
-            && let Some(ast) = &source.ast
-            && let Some(contract) = ast.items.iter().find_map(|item| match &item.kind {
-                ItemKind::Contract(contract) if contract.name.as_str() == contract_name => {
-                    Some(contract)
-                }
-                _ => None,
-            })
-        {
-            return matches!(
-                contract.kind,
-                SolarContractKind::Contract | SolarContractKind::Library
-            );
-        }
-        true
+        let (_, source) = compiler.gcx().get_ast_source(&path)?;
+        Some(source.ast.as_ref()?.items.iter().find_map(|item| match &item.kind {
+            ItemKind::Contract(contract) if contract.name.as_str() == contract_name => {
+                Some(contract.kind)
+            }
+            _ => None,
+        }))
     })
 }
 

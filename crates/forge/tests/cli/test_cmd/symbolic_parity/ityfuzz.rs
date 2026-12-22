@@ -1,4 +1,4 @@
-use super::assert_symbolic;
+use super::{assert_symbolic, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -49,9 +49,8 @@ contract IfFuzzSimpleStateBuggy is Test {
     // Magic numbers (1337, 7331, 12345) are forced by the branch structure.
     // Symbolic senders and target addresses are masked via the [SENDER]
     // redaction in `assert_symbolic`.
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "invariant_phaseUnderThree"]))
-        .failure()
-        .stdout_eq(str![[r#"
+    assert_symbolic(cmd.args(symbolic_test("invariant_phaseUnderThree"))).failure().stdout_eq(
+        str![[r#"
 ...
 Failing tests:
 Encountered 1 failing test in test/IfFuzzSimpleStateBuggy.t.sol:IfFuzzSimpleStateBuggy
@@ -68,5 +67,6 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 
 [SEED] (use `--fuzz-seed` to reproduce)
 
-"#]]);
+"#]],
+    );
 }

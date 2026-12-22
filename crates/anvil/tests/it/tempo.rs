@@ -10181,7 +10181,11 @@ async fn test_tempo_fork_applies_source_hardfork_tx_cap() {
 #[cfg(feature = "cli")]
 mod epoch_warning;
 
+mod genesis;
+
 mod set_code;
+
+mod zones;
 
 // A genesis that already has Tempo's tokens but predates OUSD, such as an `--init` genesis exported
 // from an earlier node, still starts, without OUSD.
