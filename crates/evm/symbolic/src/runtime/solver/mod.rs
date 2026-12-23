@@ -843,7 +843,7 @@ impl SmtLibSubprocessSolver {
                 self.query_normalized(cx, &working_smt, want_model, None, congruence.as_ref())?;
             return match first_line(&output) {
                 "sat" => {
-                    if (want_model || output.lines().nth(1).is_some())
+                    if want_model
                         && let Ok(mut model) =
                             parse_model_for_plan(cx, &output, constraints, &working_smt, &plan)
                     {
@@ -1101,7 +1101,14 @@ impl SmtLibSubprocessSolver {
             }
         };
         let base_constraints = congruence.with_const_congruence_axioms(cx, smt_constraints);
+        // Plain `z3` tolerates `(get-model)` after `unsat`, so `is_sat` already passes
+        // `model = true`. For any other solver command (including z3 invoked by path or wrapper),
+        // check-only `is_sat` calls (`model = false`) skip symbolic-length refinement so round 0
+        // never spends a second counted query; refinement runs when a model is requested, using
+        // check-then-model only on refinement rounds (`round > 0`).
+        let fetch_model_eagerly = self.commands()?.iter().all(SolverCommand::is_plain_z3);
         if !congruence.has_symbolic_len_pairs()
+            || (!model && !fetch_model_eagerly)
             || self.has_exhausted_symbolic_len_refinement(smt_constraints)
         {
             return self.run_normalized_query(
@@ -1112,11 +1119,7 @@ impl SmtLibSubprocessSolver {
             );
         }
 
-        // Plain `z3` tolerates `(get-model)` after `unsat`, so refinement rounds can request a
-        // model in one call; for any other solver command (including z3 invoked by path or
-        // wrapper), pass the caller's `model` flag through on round 0 and only use
-        // check-then-model on refinement rounds.
-        let fetch_model_eagerly = self.commands()?.iter().all(SolverCommand::is_plain_z3);
+        debug_assert!(model || fetch_model_eagerly);
         let may_race =
             self.commands()?.len() > 1 || (self.race_int_encoding && int_racer().is_some());
         let ctx = normalize::ConstraintContext::new(base_constraints.as_ref());
@@ -1140,7 +1143,7 @@ impl SmtLibSubprocessSolver {
                 );
             }
 
-            let round_eager = if round == 0 { model } else { fetch_model_eagerly };
+            let round_eager = round == 0 || fetch_model_eagerly;
             let mut output = match self.run_normalized_query(cx, &working, round_eager, None) {
                 Ok(output) => output,
                 Err(SymbolicError::SolverUnknown) if round > 0 => {
@@ -1184,9 +1187,7 @@ impl SmtLibSubprocessSolver {
                     Ok(output) if first_line(&output) == "sat" => output,
                     Ok(output) if first_line(&output) != "unknown" => return Ok(output),
                     Ok(_)
-                    | Err(SymbolicError::SolverUnknown | SymbolicError::SolverQueryLimit(_))
-                        if round > 0 =>
-                    {
+                    | Err(SymbolicError::SolverUnknown | SymbolicError::SolverQueryLimit(_)) => {
                         self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
                         let sat = last_sat.take().expect("refinement round has prior sat");
                         return self.finish_symbolic_len_sat_output(
@@ -1197,16 +1198,6 @@ impl SmtLibSubprocessSolver {
                             validation_constraints,
                             may_race,
                         );
-                    }
-                    Ok(_)
-                    | Err(SymbolicError::SolverUnknown | SymbolicError::SolverQueryLimit(_)) => {
-                        // Round 0 check-only query answered `sat`, and the follow-up model fetch
-                        // returned `unknown` or hit the query limit. Only a check-only caller can
-                        // consume the model-less `"sat"`.
-                        if !model && validation_constraints.is_none() {
-                            return Ok(output);
-                        }
-                        return Err(SymbolicError::SolverUnknown);
                     }
                     Err(err) => return Err(err),
                 };
@@ -2966,8 +2957,8 @@ fn first_line(output: &str) -> &str {
     output.lines().next().unwrap_or_default().trim()
 }
 
-fn path_unsat() -> SymbolicError {
-    SymbolicError::Solver("counterexample path became unsat".to_string())
+const fn path_unsat() -> SymbolicError {
+    SymbolicError::PathUnsat
 }
 
 fn unexpected_response(response: &str) -> SymbolicError {

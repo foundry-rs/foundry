@@ -3424,13 +3424,31 @@ Error: equivalence check incomplete (Stuck): solver model does not satisfy path 
 contract SymLenProveLimit {
     function prove_symLenVsFourByte(uint256 len, uint256 word) external pure {
         assembly {
-            if gt(len, 31) { return(0, 0) }
+            len := and(len, 31)
             mstore(0x80, word)
             let h1 := keccak256(0x80, len)
             let h2 := keccak256(0x80, 4)
+            // First satisfiable SMT branch returns without `model()`, so round-0 check-only
+            // queries must not spend a second counted query.
+            if eq(xor(h1, h2), 1) { return(0, 0) }
             if and(eq(xor(word, shr(1, word)), 0x123456), iszero(eq(xor(h1, h2), 0))) {
                 invalid()
             }
+        }
+    }
+
+    function prove_symLenCongruenceProves(uint256 len, uint256 x, uint256 y) external pure {
+        assembly {
+            if gt(len, 31) { return(0, 0) }
+            mstore(0x80, add(x, y))
+            let h1 := keccak256(0x80, len)
+            mstore(0x80, add(or(x, y), and(x, y)))
+            let h2 := keccak256(0x80, len)
+            mstore(0xa0, h1)
+            let o1 := keccak256(0xa0, 0x20)
+            mstore(0xa0, h2)
+            let o2 := keccak256(0xa0, 0x20)
+            if iszero(eq(xor(o1, o2), 0)) { invalid() }
         }
     }
 }
@@ -3457,5 +3475,25 @@ contract SymLenProveLimit {
             ["prove_symLenVsFourByte(uint256,uint256)"];
         assert_eq!(test_result["symbolic"]["status"], "fail_counterexample", "{prove_json}");
         assert_eq!(test_result["symbolic"]["solver"]["stats"]["solver_queries"], 5, "{prove_json}");
+        assert_eq!(test_result["symbolic"]["solver"]["stats"]["smt_queries"], 3, "{prove_json}");
+
+        let pass_out = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--symbolic-solver",
+                &z3_path,
+                "--match-test",
+                "prove_symLenCongruenceProves",
+                "--json",
+            ])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        let pass_json: serde_json::Value = serde_json::from_str(pass_out.trim()).unwrap();
+        let pass_result = &pass_json["test/SymLenProveLimit.t.sol:SymLenProveLimit"]["test_results"]
+            ["prove_symLenCongruenceProves(uint256,uint256,uint256)"];
+        assert_eq!(pass_result["symbolic"]["status"], "pass", "{pass_json}");
     }
 }

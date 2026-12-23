@@ -448,17 +448,19 @@ impl SymbolicExecutor {
         )?);
         constraints.push(mismatch);
         match self.is_sat_with_state(state_b, &constraints) {
-            Ok(true) => self
-                .materialize_equivalence(
-                    input,
-                    env,
-                    calldata,
-                    (state_a, state_b),
-                    &constraints,
-                    state_a.unknown_calls.len() + state_b.unknown_calls.len(),
-                    settled,
-                )
-                .map(Some),
+            Ok(true) => match self.materialize_equivalence(
+                input,
+                env,
+                calldata,
+                (state_a, state_b),
+                &constraints,
+                state_a.unknown_calls.len() + state_b.unknown_calls.len(),
+                settled,
+            ) {
+                Ok(counterexample) => Ok(Some(counterexample)),
+                Err(SymbolicError::PathUnsat) => Ok(None),
+                Err(err) => Err(err),
+            },
             Ok(false) => Ok(None),
             Err(SymbolicError::SolverUnknown) => {
                 self.defer_solver_unknown();
@@ -973,13 +975,27 @@ impl SymbolicExecutor {
         let with_same_origin = (reads_origin && same_origin.as_const() != Some(false))
             .then(|| [constraints, &[same_origin]].concat())
             .filter(|with| matches!(self.is_sat_with_state(state_b, with), Ok(true)));
-        let model_constraints = with_same_origin.as_deref().unwrap_or(constraints);
         let replayable_storage = state_b.world.replay_storage_symbols();
-        let model = self.solver.model_with_replayable_storage(
-            &mut self.cx,
-            model_constraints,
-            &replayable_storage,
-        )?;
+        let model = match with_same_origin.as_deref() {
+            Some(with) => match self.solver.model_with_replayable_storage(
+                &mut self.cx,
+                with,
+                &replayable_storage,
+            ) {
+                Ok(model) => model,
+                Err(SymbolicError::PathUnsat) => self.solver.model_with_replayable_storage(
+                    &mut self.cx,
+                    constraints,
+                    &replayable_storage,
+                )?,
+                Err(err) => return Err(err),
+            },
+            None => self.solver.model_with_replayable_storage(
+                &mut self.cx,
+                constraints,
+                &replayable_storage,
+            )?,
+        };
         let calldata_bytes = Bytes::from(calldata.model_to_bytes(&mut self.cx, &model)?);
         let args = match input.function {
             Some(_) => calldata.model_to_args(&mut self.cx, &model)?,

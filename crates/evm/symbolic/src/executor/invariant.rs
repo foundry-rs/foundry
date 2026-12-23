@@ -257,6 +257,7 @@ impl SymbolicExecutor {
                                     storage,
                                 });
                             }
+                            Err(SymbolicError::PathUnsat) => {}
                             Err(error) => {
                                 if record_candidate_limitation(limitation, error) {
                                     break 'variants;
@@ -336,21 +337,26 @@ impl SymbolicExecutor {
         Ok(outcomes.pop())
     }
 
-    /// Returns the invariant counterexample of the sequence `steps` that ends in `state`.
+    /// Returns the invariant counterexample of the sequence `steps` that ends in `state`, or
+    /// `None` when deferred refinement proves the failing path unsatisfiable.
     pub(super) fn invariant_counterexample(
         &mut self,
         kind: SymbolicInvariantCounterexampleKind,
         steps: &[SequenceStepTemplate],
         state: &PathState,
         completed_paths: usize,
-    ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
-        let (sequence, storage) = self.materialize_sequence(steps, state, true)?;
-        Ok(SymbolicInvariantRunResult::Counterexample {
+    ) -> Result<Option<SymbolicInvariantRunResult>, SymbolicError> {
+        let (sequence, storage) = match self.materialize_sequence(steps, state, true) {
+            Ok(materialized) => materialized,
+            Err(SymbolicError::PathUnsat) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(Some(SymbolicInvariantRunResult::Counterexample {
             kind,
             sequence,
             storage,
             stats: self.stats_with_paths(completed_paths),
-        })
+        }))
     }
 
     pub(super) fn materialize_sequence(
