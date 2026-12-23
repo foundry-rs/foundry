@@ -2233,6 +2233,78 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+#[cfg(not(target_os = "windows"))]
+#[forgetest_init]
+fn removes_symlinks_instead_of_targets(prj: _, cmd: _) {
+    let root = prj.root();
+    let allowed = root.join("allowed");
+    // Every link has its own target, so that the tests do not affect each other.
+    for name in ["1", "2"] {
+        fs::create_dir_all(allowed.join("dir").join(name)).unwrap();
+        fs::write(allowed.join("dir").join(name).join("nested.txt"), "nested").unwrap();
+        fs::write(allowed.join(name).with_extension("txt"), "first\nsecond").unwrap();
+    }
+    for (target, link) in [
+        ("1.txt", "allowed/file-link"),
+        ("dir/1", "allowed/dir-link"),
+        ("allowed/2.txt", "outside-file-link"),
+        ("allowed/dir/2", "outside-dir-link"),
+    ] {
+        std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+    }
+
+    prj.update_config(|config| {
+        config.fs_permissions = FsPermissions::new(vec![PathPermission::read_write("./allowed")]);
+    });
+    prj.add_test(
+        "RemoveLink.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract RemoveLinkTest is Test {
+    function testRemoveDirLink() public {
+        vm.removeDir("allowed/dir-link", true);
+    }
+
+    function testRemoveFileLink() public {
+        assertEq(vm.readLine("allowed/1.txt"), "first");
+        vm.removeFile("allowed/file-link");
+        assertEq(vm.readLine("allowed/1.txt"), "second");
+    }
+
+    function testRemoveOutsideDirLink() public {
+        vm.removeDir("outside-dir-link", true);
+    }
+
+    function testRemoveOutsideFileLink() public {
+        vm.removeFile("outside-file-link");
+    }
+}
+"#,
+    );
+    cmd.args(["test", "--match-contract", "RemoveLinkTest"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/RemoveLink.t.sol:RemoveLinkTest
+[PASS] testRemoveDirLink() ([GAS])
+[PASS] testRemoveFileLink() ([GAS])
+[FAIL: vm.removeDir: the path outside-dir-link is not allowed to be accessed for write operations] testRemoveOutsideDirLink() ([GAS])
+[FAIL: vm.removeFile: the path outside-file-link is not allowed to be accessed for write operations] testRemoveOutsideFileLink() ([GAS])
+Suite result: FAILED. 2 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert!(!allowed.join("file-link").is_symlink());
+    assert!(!allowed.join("dir-link").is_symlink());
+    assert!(root.join("outside-file-link").is_symlink());
+    assert!(root.join("outside-dir-link").is_symlink());
+    for name in ["1", "2"] {
+        assert!(allowed.join(name).with_extension("txt").is_file());
+        assert!(allowed.join("dir").join(name).join("nested.txt").is_file());
+    }
+}
+
 // tests if evm version is normalized for config output
 #[forgetest]
 fn normalize_config_evm_version(cmd: _) {
