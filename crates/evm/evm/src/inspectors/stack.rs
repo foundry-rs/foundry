@@ -455,6 +455,8 @@ pub struct InspectorStackInner {
     /// inspector.
     pub instrumented_cmp_log: bool,
     pub enable_isolation: bool,
+    /// Move labels out of disposable cheatcode state when collecting the call result.
+    pub(crate) take_labels: bool,
     /// Whether calls into fork contracts prefetch the remote state they are about to read, see
     /// [`Backend::prefetch_call`](foundry_evm_core::backend::Backend::prefetch_call).
     pub fork_prefetch: bool,
@@ -1088,6 +1090,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
                     edge_coverage,
                     log_collector,
                     tempo_labels,
+                    take_labels,
                     tracer,
                     transient_storage_tracer,
                     revert_diag,
@@ -1137,8 +1140,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         InspectorData {
             logs: log_collector.and_then(|logs| logs.into_captured_logs()).unwrap_or_default(),
             labels: {
-                let mut labels =
-                    cheatcodes.as_ref().map(|c| c.core.labels.clone()).unwrap_or_default();
+                let mut labels = match &mut cheatcodes {
+                    Some(c) if take_labels => std::mem::take(&mut c.core.labels),
+                    Some(c) => c.core.labels.clone(),
+                    None => Default::default(),
+                };
                 if let Some(tempo_labels) = tempo_labels {
                     labels.extend(tempo_labels.labels);
                 }

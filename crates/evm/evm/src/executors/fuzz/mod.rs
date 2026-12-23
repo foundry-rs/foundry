@@ -974,6 +974,8 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             replay_target,
         )?;
         let mut executor = self.executor_f.clone();
+        // Stateless calls never commit their cheatcodes back to the worker.
+        executor.inspector_mut().take_labels = true;
         let frontier_limit = if self.config.corpus.capture_branch_frontiers() {
             self.config.corpus.frontier_limit
         } else {
