@@ -64,6 +64,8 @@ fn backend_error(err: impl std::fmt::Display) -> SymbolicError {
 pub struct ExecutorView<'a> {
     pub(crate) backend: &'a dyn AcceptedState,
     pub(crate) spec_id: SpecId,
+    /// Precompiles the configured network adds to those of `spec_id`.
+    pub(crate) network_precompiles: Vec<Address>,
     pub(crate) chain_id: u64,
     pub(crate) memory_limit: u64,
     /// Gas limit of the calls and deployments the executor runs.
@@ -166,6 +168,7 @@ impl<'a> ExecutorView<'a> {
         Self {
             backend,
             spec_id: executor.spec_id().into(),
+            network_precompiles: backend.networks().precompiles(None).into_values().collect(),
             chain_id: overrides
                 .and_then(|overrides| overrides.chain_id)
                 .unwrap_or(evm_env.chain_id()),

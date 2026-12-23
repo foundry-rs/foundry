@@ -181,6 +181,10 @@
         {
           "name": "WebAuthn",
           "description": "A P-256 passkey, signing a WebAuthn assertion (`0x02` signature) with the RP ID\n `localhost` and the origin `http://localhost`."
+        },
+        {
+          "name": "MlDsa65",
+          "description": "A post-quantum ML-DSA-65 key, signing with a `0x0a` signature."
         }
       ]
     }
@@ -839,7 +843,7 @@
         {
           "name": "privateKey",
           "ty": "uint256",
-          "description": "The private key, on secp256k1 or P-256 depending on `keyType`."
+          "description": "The private key, on secp256k1 or P-256 depending on `keyType`, or the 32-byte seed of\n an ML-DSA-65 key."
         }
       ]
     }
@@ -9877,6 +9881,26 @@
     },
     {
       "func": {
+        "id": "publicKeyMlDsa65",
+        "description": "Derives the ML-DSA-65 public key and its Tempo address from the 32-byte seed `privateKey`.",
+        "declaration": "function publicKeyMlDsa65(uint256 privateKey) external pure returns (bytes memory publicKey, address keyAddr);",
+        "visibility": "external",
+        "mutability": "pure",
+        "signature": "publicKeyMlDsa65(uint256)",
+        "selector": "0x22791204",
+        "selectorBytes": [
+          34,
+          121,
+          18,
+          4
+        ]
+      },
+      "group": "crypto",
+      "status": "stable",
+      "safety": "safe"
+    },
+    {
+      "func": {
         "id": "publicKeyP256",
         "description": "Derives secp256r1 public key from the provided `privateKey`.",
         "declaration": "function publicKeyP256(uint256 privateKey) external pure returns (uint256 publicKeyX, uint256 publicKeyY);",
@@ -9889,6 +9913,26 @@
           83,
           148,
           158
+        ]
+      },
+      "group": "crypto",
+      "status": "stable",
+      "safety": "safe"
+    },
+    {
+      "func": {
+        "id": "publicKeySlhDsa128s",
+        "description": "Derives the SLH-DSA-SHAKE-128s public key and its Tempo address from the 64-byte\n`privateKey`.",
+        "declaration": "function publicKeySlhDsa128s(bytes calldata privateKey) external pure returns (bytes32 publicKey, address keyAddr);",
+        "visibility": "external",
+        "mutability": "pure",
+        "signature": "publicKeySlhDsa128s(bytes)",
+        "selector": "0xd9ef76dd",
+        "selectorBytes": [
+          217,
+          239,
+          118,
+          221
         ]
       },
       "group": "crypto",
@@ -11883,6 +11927,26 @@
     },
     {
       "func": {
+        "id": "signMlDsa65",
+        "description": "Signs `digest` with the post-quantum ML-DSA-65 key generated from the 32-byte seed\n`privateKey`.\nReturns a Tempo signature: `0x0a`, the 1952-byte public key and the 3309-byte signature.",
+        "declaration": "function signMlDsa65(uint256 privateKey, bytes32 digest) external pure returns (bytes memory signature);",
+        "visibility": "external",
+        "mutability": "pure",
+        "signature": "signMlDsa65(uint256,bytes32)",
+        "selector": "0x9b5d6639",
+        "selectorBytes": [
+          155,
+          93,
+          102,
+          57
+        ]
+      },
+      "group": "crypto",
+      "status": "stable",
+      "safety": "safe"
+    },
+    {
+      "func": {
         "id": "signP256",
         "description": "Signs `digest` with `privateKey` using the secp256r1 curve.",
         "declaration": "function signP256(uint256 privateKey, bytes32 digest) external pure returns (bytes32 r, bytes32 s);",
@@ -11895,6 +11959,26 @@
           33,
           27,
           64
+        ]
+      },
+      "group": "crypto",
+      "status": "stable",
+      "safety": "safe"
+    },
+    {
+      "func": {
+        "id": "signSlhDsa128s",
+        "description": "Signs `digest` with the post-quantum SLH-DSA-SHAKE-128s key `privateKey`, which is the 64\nbytes `SK.seed || SK.prf || PK.seed || PK.root`.\nReturns a Tempo signature: `0x06`, the 32-byte public key and the 7856-byte signature.",
+        "declaration": "function signSlhDsa128s(bytes calldata privateKey, bytes32 digest) external pure returns (bytes memory signature);",
+        "visibility": "external",
+        "mutability": "pure",
+        "signature": "signSlhDsa128s(bytes,bytes32)",
+        "selector": "0x1fab57c4",
+        "selectorBytes": [
+          31,
+          171,
+          87,
+          196
         ]
       },
       "group": "crypto",

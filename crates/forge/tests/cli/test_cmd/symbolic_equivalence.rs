@@ -2,6 +2,7 @@
 
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_evm::hardfork::TempoHardfork;
+use foundry_evm_networks::NetworkConfigs;
 use foundry_test_utils::{TestCommand, forgetest, str, util::OutputExt};
 
 // Returns `calldataload(4) + 1` with the addition's operands in either order.
@@ -2886,6 +2887,80 @@ contract OriginTernaryChainCopy {
 }
 
 #[forgetest]
+fn equivalence_proves_nested_symbolic_length_keccak_congruence(prj: _, cmd: _) {
+    prj.add_source(
+        "ShortStringDomain.sol",
+        r#"
+contract ShortStringDomainA {
+    string internal _name;
+
+    function domainSeparator() external view returns (bytes32) {
+        return separator();
+    }
+
+    function flippedByte() external view returns (bytes32) {
+        return separator();
+    }
+
+    function extraByte() external view returns (bytes32) {
+        return separator();
+    }
+
+    function separator() internal view returns (bytes32 out) {
+        assembly {
+            let data := sload(_name.slot)
+            if and(data, 1) { revert(0, 0) }
+            let len := shr(1, and(data, 0xff))
+            // The looser bound gives a larger hash buffer than in the other contract.
+            if gt(len, 32) { revert(0, 0) }
+            mstore(0, and(data, not(0xff)))
+            let nameHash := keccak256(0, len)
+            if eq(len, 32) { revert(0, 0) }
+            mstore(0, nameHash)
+            mstore(32, address())
+            out := keccak256(0, 64)
+        }
+    }
+}
+
+contract ShortStringDomainB {
+    string internal _name;
+
+    function domainSeparator() external view returns (bytes32) {
+        return separator(0, 0);
+    }
+
+    function flippedByte() external view returns (bytes32) {
+        return separator(1 << 248, 0);
+    }
+
+    function extraByte() external view returns (bytes32) {
+        return separator(0, 1);
+    }
+
+    function separator(uint256 flip, uint256 extra) internal view returns (bytes32 out) {
+        assembly {
+            let data := sload(_name.slot)
+            if and(data, 1) { revert(0, 0) }
+            let len := div(and(data, 0xff), 2)
+            if gt(len, 31) { revert(0, 0) }
+            // Leaves the length byte in the memory past the string.
+            mstore(0, xor(data, flip))
+            mstore(0, keccak256(0, add(len, extra)))
+            mstore(32, address())
+            out := keccak256(0, 64)
+        }
+    }
+}
+"#,
+    );
+    let [a, b] = deployed_bytecodes(&mut cmd, ["ShortStringDomainA", "ShortStringDomainB"]);
+    assert_equivalent(&mut cmd, &a, &b, &["--sig", "domainSeparator()", "--value", "0"]);
+    not_equivalent(&mut cmd, &a, &b, &["--sig", "flippedByte()", "--value", "0"]);
+    not_equivalent(&mut cmd, &a, &b, &["--sig", "extraByte()", "--value", "0"]);
+}
+
+#[forgetest]
 fn equivalence_unknown_call_balance_order_matches_across_sides(prj: _, cmd: _) {
     prj.add_source(
         "UnknownCallBalanceOrder.sol",
@@ -2925,6 +3000,378 @@ contract CallFixedThenSymbolicB {
         &code_b,
         &["--sig", "run(address,uint256)", "--promise-no-reent", "--value", "0", "--empty-storage"],
     );
+}
+
+#[forgetest]
+fn equivalence_models_codeless_unknown_calls(prj: _, cmd: _) {
+    prj.add_source(
+        "CodelessUnknownCall.sol",
+        r#"
+contract CodeCheckBeforeCall {
+    function voidStaticCall(address target) external view {
+        require(uint160(target) > 0x1000);
+        assembly {
+            if iszero(extcodesize(target)) { revert(0, 0) }
+            let ok := staticcall(gas(), target, 0, 0, 0, 0)
+            if iszero(ok) { revert(0, 0) }
+        }
+    }
+
+    function voidStaticCallPrecompile(address target) external view {
+        require(target == address(2) || target == address(0x2000));
+        assembly {
+            if iszero(extcodesize(target)) { revert(0, 0) }
+            let ok := staticcall(gas(), target, 0, 0, 0, 0)
+            if iszero(ok) { revert(0, 0) }
+        }
+    }
+
+    function voidCall(address target) external payable {
+        require(uint160(target) > 0x1000);
+        assembly {
+            if iszero(extcodesize(target)) { revert(0, 0) }
+            let ok := call(gas(), target, callvalue(), 0, 0, 0, 0)
+            if iszero(ok) { revert(0, 0) }
+        }
+    }
+
+    function missingCodeCheck(address target) external view {
+        require(uint160(target) > 0x1000);
+        assembly {
+            if iszero(extcodesize(target)) { revert(0, 0) }
+            let ok := staticcall(gas(), target, 0, 0, 0, 0)
+            if iszero(ok) { revert(0, 0) }
+        }
+    }
+
+    function codelessZeroValueNoOp(address target, address observer) external returns (uint256 out) {
+        require(uint160(target) > 0x1000);
+        require(target.code.length == 0);
+        assembly {
+            let ok1 := call(gas(), target, 0, 0, 0, 0, 0)
+            if iszero(ok1) { revert(0, 0) }
+            let ok2 := staticcall(gas(), observer, 0, 0, 0, 0x20)
+            if or(iszero(ok2), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            out := mload(0)
+        }
+    }
+
+    function codelessValueChangesWorld(address t1, address t2, address observer) external payable returns (uint256 out) {
+        require(msg.value == 2);
+        require(uint160(t1) > 0x1000 && uint160(t2) > 0x1000 && uint160(observer) > 0x1000);
+        require(t1 != t2 && t1 != observer && t2 != observer);
+        require(t1.code.length == 0 && t2.code.length == 0);
+        assembly {
+            let ok1 := call(gas(), t1, 1, 0, 0, 0, 0)
+            if iszero(ok1) { revert(0, 0) }
+            let ok2 := staticcall(gas(), observer, 0, 0, 0, 0x20)
+            if or(iszero(ok2), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            out := mload(0)
+            let ok3 := call(gas(), t2, 1, 0, 0, 0, 0)
+            if iszero(ok3) { revert(0, 0) }
+        }
+    }
+
+    function deployedByEarlierCall(address target, address factory) external returns (uint256 out) {
+        require(uint160(target) > 0x1000 && uint160(factory) > 0x1000 && target != factory);
+        require(target.code.length == 0);
+        assembly {
+            let ok1 := call(gas(), factory, 0, 0, 0, 0, 0)
+            if iszero(ok1) { revert(0, 0) }
+            let ok2 := staticcall(gas(), target, 0, 0, 0, 0)
+            if iszero(ok2) { revert(0, 0) }
+            out := returndatasize()
+        }
+    }
+}
+
+contract CodeCheckAfterCall {
+    function voidStaticCall(address target) external view {
+        require(uint160(target) > 0x1000);
+        assembly {
+            let ok := staticcall(gas(), target, 0, 0, 0, 0)
+            if iszero(ok) { revert(0, 0) }
+            if iszero(returndatasize()) {
+                if iszero(extcodesize(target)) { revert(0, 0) }
+            }
+        }
+    }
+
+    function voidStaticCallPrecompile(address target) external view {
+        require(target == address(2) || target == address(0x2000));
+        assembly {
+            let ok := staticcall(gas(), target, 0, 0, 0, 0)
+            if iszero(ok) { revert(0, 0) }
+            if iszero(returndatasize()) {
+                if iszero(extcodesize(target)) { revert(0, 0) }
+            }
+        }
+    }
+
+    function voidCall(address target) external payable {
+        require(uint160(target) > 0x1000);
+        assembly {
+            let ok := call(gas(), target, callvalue(), 0, 0, 0, 0)
+            if iszero(ok) { revert(0, 0) }
+            if iszero(returndatasize()) {
+                if iszero(extcodesize(target)) { revert(0, 0) }
+            }
+        }
+    }
+
+    function missingCodeCheck(address target) external view {
+        require(uint160(target) > 0x1000);
+        assembly {
+            let ok := staticcall(gas(), target, 0, 0, 0, 0)
+            if iszero(ok) { revert(0, 0) }
+        }
+    }
+
+    function codelessZeroValueNoOp(address target, address observer) external returns (uint256 out) {
+        require(uint160(target) > 0x1000);
+        require(target.code.length == 0);
+        assembly {
+            let ok2 := staticcall(gas(), observer, 0, 0, 0, 0x20)
+            if or(iszero(ok2), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            out := mload(0)
+        }
+    }
+
+    function codelessValueChangesWorld(address t1, address t2, address observer) external payable returns (uint256 out) {
+        require(msg.value == 2);
+        require(uint160(t1) > 0x1000 && uint160(t2) > 0x1000 && uint160(observer) > 0x1000);
+        require(t1 != t2 && t1 != observer && t2 != observer);
+        require(t1.code.length == 0 && t2.code.length == 0);
+        assembly {
+            let ok1 := call(gas(), t2, 1, 0, 0, 0, 0)
+            if iszero(ok1) { revert(0, 0) }
+            let ok2 := staticcall(gas(), observer, 0, 0, 0, 0x20)
+            if or(iszero(ok2), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            out := mload(0)
+            let ok3 := call(gas(), t1, 1, 0, 0, 0, 0)
+            if iszero(ok3) { revert(0, 0) }
+        }
+    }
+
+    function deployedByEarlierCall(address target, address factory) external returns (uint256 out) {
+        require(uint160(target) > 0x1000 && uint160(factory) > 0x1000 && target != factory);
+        require(target.code.length == 0);
+        assembly {
+            let ok1 := call(gas(), factory, 0, 0, 0, 0, 0)
+            if iszero(ok1) { revert(0, 0) }
+            let ok2 := staticcall(gas(), target, 0, 0, 0, 0)
+            if iszero(ok2) { revert(0, 0) }
+            out := 0
+        }
+    }
+}
+"#,
+    );
+    let [before, after] =
+        deployed_bytecodes(&mut cmd, ["CodeCheckBeforeCall", "CodeCheckAfterCall"]);
+
+    // Checking `EXTCODESIZE(target) != 0` before the call is equivalent to checking it only when
+    // the call returns empty data, because a codeless non-precompile account in the initial world
+    // always succeeds with empty return data and no external side effects (in both code-a / code-b
+    // orders).
+    for (code_a, code_b) in [(&before, &after), (&after, &before)] {
+        assert_equivalent(
+            &mut cmd,
+            code_a,
+            code_b,
+            &["--sig", "voidStaticCall(address)", "--value", "0", "--empty-storage"],
+        );
+        assert_equivalent(
+            &mut cmd,
+            code_a,
+            code_b,
+            &[
+                "--sig",
+                "voidCall(address)",
+                "--promise-no-reent",
+                "--value",
+                "0",
+                "--empty-storage",
+            ],
+        );
+        assert_equivalent(
+            &mut cmd,
+            code_a,
+            code_b,
+            &[
+                "--sig",
+                "voidCall(address)",
+                "--promise-no-reent",
+                "--value",
+                "1",
+                "--empty-storage",
+            ],
+        );
+    }
+
+    // A zero-value call to a codeless non-precompile target leaves `unknown_world` and balances
+    // unchanged, so a subsequent unknown `STATICCALL` observes the same world whether or not the
+    // call happened.
+    assert_equivalent(
+        &mut cmd,
+        &before,
+        &after,
+        &[
+            "--sig",
+            "codelessZeroValueNoOp(address,address)",
+            "--promise-no-reent",
+            "--value",
+            "0",
+            "--empty-storage",
+        ],
+    );
+
+    // Negative control: omitting the post-call `EXTCODESIZE` check diverges on codeless targets.
+    not_equivalent(
+        &mut cmd,
+        &before,
+        &after,
+        &["--sig", "missingCodeCheck(address)", "--value", "0", "--empty-storage"],
+    );
+
+    // Negative control: when a symbolic target can name SHA-256 (`0x02`), excluding active
+    // precompiles from the codeless-call axiom forces the counterexample onto `0x02` (which has
+    // zero `EXTCODESIZE` yet returns 32 bytes) and replays as `Not equivalent`.
+    let precompile_diff = not_equivalent(
+        &mut cmd,
+        &before,
+        &after,
+        &["--sig", "voidStaticCallPrecompile(address)", "--value", "0", "--empty-storage"],
+    );
+    assert!(
+        precompile_diff.contains("0000000000000000000000000000000000000002"),
+        "{precompile_diff}"
+    );
+
+    // Negative control: sending nonzero value to codeless targets in different orders around an
+    // observer leaves caller and final balances identical, so only the `value == 0` gate keeps the
+    // observer from sharing `unknown_world_0` and falsely proving equivalence.
+    equivalence(
+        &mut cmd,
+        &before,
+        &after,
+        &[
+            "--sig",
+            "codelessValueChangesWorld(address,address,address)",
+            "--promise-no-reent",
+            "--value",
+            "2",
+            "--empty-storage",
+        ],
+    )
+    .assert_failure()
+    .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers [..] calls into unknown code[..]
+
+"#]]);
+
+    // Negative control: an earlier state-changing unknown call (`factory`) may deploy code at
+    // `target`, so requiring `call.world == unknown_world_0` prevents treating `target` as still
+    // codeless after the factory call.
+    equivalence(
+        &mut cmd,
+        &before,
+        &after,
+        &[
+            "--sig",
+            "deployedByEarlierCall(address,address)",
+            "--promise-no-reent",
+            "--value",
+            "0",
+            "--empty-storage",
+        ],
+    )
+    .assert_failure()
+    .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers [..] calls into unknown code[..]
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_excludes_chain_precompiles_from_codeless_calls(prj: _, cmd: _) {
+    prj.add_source(
+        "ChainPrecompiles.sol",
+        r#"
+contract CallsPrecompile {
+    function callsSender() external returns (uint256 out) {
+        require(msg.sender.code.length == 0);
+        assembly { out := call(gas(), caller(), 0, 0, 0, 0, 0) }
+    }
+
+    function celoTransfer() external returns (uint256 out) {
+        assembly {
+            if iszero(extcodesize(0xfd)) { out := call(gas(), 0xfd, 0, 0, 0, 0, 0) }
+        }
+    }
+
+    function bscP256Verify() external view returns (uint256 out) {
+        require(block.chainid == 56 && block.timestamp == 1720000000);
+        bytes memory signature =
+            hex"4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d"
+            hex"a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac"
+            hex"36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d60"
+            hex"4aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff3"
+            hex"7618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e";
+        assembly {
+            if iszero(extcodesize(0x100)) {
+                pop(staticcall(gas(), 0x100, add(signature, 0x20), 160, 0, 0))
+                out := returndatasize()
+            }
+        }
+    }
+}
+
+contract AssumesEmptyAccount {
+    function callsSender() external view returns (uint256) {
+        require(msg.sender.code.length == 0);
+        return 1;
+    }
+
+    function celoTransfer() external returns (uint256 out) {
+        assembly {
+            if iszero(extcodesize(0xfd)) { out := 1 }
+        }
+    }
+
+    function bscP256Verify() external view returns (uint256) {
+        require(block.chainid == 56 && block.timestamp == 1720000000);
+        return 0;
+    }
+}
+"#,
+    );
+    prj.update_config(|config| config.evm_version = EvmVersion::Prague);
+    let [calls, assumes] = deployed_bytecodes(&mut cmd, ["CallsPrecompile", "AssumesEmptyAccount"]);
+    let celo_args = ["--sig", "celoTransfer()", "--promise-no-reent", "--value", "0"];
+
+    // The sender is never a precompile, so calling it back needs no exclusion.
+    assert_equivalent(
+        &mut cmd,
+        &calls,
+        &assumes,
+        &["--sig", "callsSender()", "--promise-no-reent", "--value", "0"],
+    );
+
+    // Without Celo's transfer precompile, `0xfd` is an ordinary codeless account.
+    assert_equivalent(&mut cmd, &calls, &assumes, &celo_args);
+
+    // The chain ID is symbolic, so `0x100` may be BSC's `P256VERIFY` before Osaka.
+    let out =
+        not_equivalent(&mut cmd, &calls, &assumes, &["--sig", "bscP256Verify()", "--value", "0"]);
+    assert!(
+        out.contains("0000000000000000000000000000000000000000000000000000000000000020"),
+        "{out}"
+    );
+
+    // Celo's transfer precompile has no code either, but rejects empty input.
+    prj.update_config(|config| config.networks = NetworkConfigs::with_celo());
+    not_equivalent(&mut cmd, &calls, &assumes, &celo_args);
 }
 
 #[forgetest]
@@ -3088,6 +3535,245 @@ Not equivalent: the contracts differ on calldata [..]
   code-a: reverted with no data
   code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
 Explored [..]
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_simplifies_bounded_call_output_mload(prj: _, cmd: _) {
+    prj.add_source(
+        "BoundedCallOutputMload.sol",
+        r#"
+contract ChainedCallScratchZero {
+    uint256 constant REGISTRY = 0x1111;
+
+    function query(uint256 id) external view returns (uint256 out) {
+        assembly {
+            mstore(0x00, 0)
+            mstore(0x80, 0x1111111100000000000000000000000000000000000000000000000000000000)
+            mstore(0x84, id)
+            let ok1 := staticcall(gas(), REGISTRY, 0x80, 0x24, 0x00, 0x20)
+            if or(iszero(ok1), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            let target := and(mload(0x00), 0xffffffffffffffffffffffffffffffffffffffff)
+
+            mstore(0x00, 0)
+            mstore(0x80, 0x2222222200000000000000000000000000000000000000000000000000000000)
+            let ok2 := staticcall(gas(), target, 0x80, 0x04, 0x00, 0x20)
+            if or(iszero(ok2), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            let key := mload(0x00)
+
+            mstore(0x00, 0)
+            mstore(0x80, 0x3333333300000000000000000000000000000000000000000000000000000000)
+            mstore(0x84, key)
+            let ok3 := staticcall(gas(), target, 0x80, 0x24, 0x00, 0x20)
+            if or(iszero(ok3), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            out := mload(0x00)
+        }
+    }
+
+    function shortReturnLeak() external view returns (uint256 out) {
+        assembly {
+            mstore(0x00, 0)
+            let ok := staticcall(gas(), REGISTRY, 0x80, 0x04, 0x00, 0x20)
+            if or(iszero(ok), lt(returndatasize(), 0x1f)) { revert(0, 0) }
+            out := mload(0x00)
+        }
+    }
+}
+
+contract ChainedCallScratchDirty {
+    uint256 constant REGISTRY = 0x1111;
+
+    function query(uint256 id) external view returns (uint256 out) {
+        assembly {
+            mstore(0x00, 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef)
+            mstore(0x80, 0x1111111100000000000000000000000000000000000000000000000000000000)
+            mstore(0x84, id)
+            let ok1 := staticcall(gas(), REGISTRY, 0x80, 0x24, 0x00, 0x20)
+            if or(iszero(ok1), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            let target := and(mload(0x00), 0xffffffffffffffffffffffffffffffffffffffff)
+
+            mstore(0x00, 0xcafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe)
+            mstore(0x80, 0x2222222200000000000000000000000000000000000000000000000000000000)
+            let ok2 := staticcall(gas(), target, 0x80, 0x04, 0x00, 0x20)
+            if or(iszero(ok2), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            let key := mload(0x00)
+
+            mstore(0x00, 0x1234567812345678123456781234567812345678123456781234567812345678)
+            mstore(0x80, 0x3333333300000000000000000000000000000000000000000000000000000000)
+            mstore(0x84, key)
+            let ok3 := staticcall(gas(), target, 0x80, 0x24, 0x00, 0x20)
+            if or(iszero(ok3), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            out := mload(0x00)
+        }
+    }
+
+    function shortReturnLeak() external view returns (uint256 out) {
+        assembly {
+            mstore(0x00, 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef)
+            let ok := staticcall(gas(), REGISTRY, 0x80, 0x04, 0x00, 0x20)
+            if or(iszero(ok), lt(returndatasize(), 0x1f)) { revert(0, 0) }
+            out := mload(0x00)
+        }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "BoundedCallOutputMload.t.sol",
+        r#"
+contract ShortReturnCallee {
+    fallback() external {
+        assembly {
+            let n := and(calldataload(0), 63)
+            return(0, n)
+        }
+    }
+}
+
+contract ShortReturnSoundnessTest {
+    ShortReturnCallee immutable callee = new ShortReturnCallee();
+
+    function callOverDirtyScratch(uint256 n) internal view {
+        address target = address(callee);
+        assembly {
+            mstore(0x00, 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef)
+            mstore(0x80, n)
+            pop(staticcall(gas(), target, 0x80, 0x20, 0x00, 0x20))
+        }
+    }
+
+    function checkExact32OverwritesDirtyScratch(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
+        uint256 out;
+        assembly {
+            if or(flag, lt(returndatasize(), 0x20)) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+
+    function check31LeavesDirtyTrailingByte(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
+        uint256 out;
+        assembly {
+            if or(flag, lt(returndatasize(), 0x1f)) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+
+    function checkNegatedLimbExact32(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
+        uint256 out;
+        assembly {
+            if or(flag, iszero(gt(returndatasize(), 0x1f))) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+
+    function checkNegatedLimb31LeavesDirtyTrailingByte(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
+        uint256 out;
+        assembly {
+            if or(flag, iszero(gt(returndatasize(), 0x1e))) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+
+    function checkOneGuardKeepsDirtyScratch(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
+        uint256 out;
+        assembly {
+            if iszero(eq(or(flag, lt(returndatasize(), 0x20)), 1)) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+
+    function checkRejectedSideKeepsDirtyScratch(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
+        uint256 out;
+        assembly {
+            if iszero(or(flag, lt(returndatasize(), 0x20))) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+}
+"#,
+    );
+    let [clean, dirty] =
+        deployed_bytecodes(&mut cmd, ["ChainedCallScratchZero", "ChainedCallScratchDirty"]);
+
+    // After `returndatasize() >= 32`, `mload(0x00)` collapses every in-bounds return byte to the
+    // return word, discarding the differing pre-call scratch bytes so side B reuses all three
+    // unknown calls directly without path explosion or SMT queries.
+    let res = equivalence(
+        &mut cmd,
+        &clean,
+        &dirty,
+        &["--sig", "query(uint256)", "--value", "0", "--empty-storage", "--json"],
+    )
+    .assert_success()
+    .get_output()
+    .stdout_lossy();
+    let res: serde_json::Value = serde_json::from_str(res.trim()).unwrap();
+    assert_eq!(res["status"], "equivalent", "{res}");
+    assert_eq!(res["stats"]["paths"], 18, "{res}");
+    assert_eq!(res["stats"]["smt_queries"], 0, "{res}");
+
+    // Negative control: checking only `returndatasize() >= 31` leaves byte 31 of `mload(0x00)`
+    // holding pre-call scratch memory when the callee returns 31 bytes, so an off-by-one bound
+    // check (`<=` instead of `<`) would falsely report equivalence.
+    equivalence(
+        &mut cmd,
+        &clean,
+        &dirty,
+        &["--sig", "shortReturnLeak()", "--value", "0", "--empty-storage"],
+    )
+    .assert_failure()
+    .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code[..]
+
+"#]]);
+
+    // Replayable soundness control against a concrete callee that returns `n & 63` zero bytes over
+    // dirty scratch memory, where the symbolic `flag` keeps each guard an unresolved bit-OR:
+    // `returndatasize() >= 32` proves `out == 0` in either spelling of the guard, while
+    // `returndatasize() >= 31`, the side the guard rejects, and a guard equal to one, which only
+    // says that some limb is set, must be refuted.
+    cmd.forge_fuse()
+        .args(["test", "--symbolic", "--match-contract", "ShortReturnSoundnessTest"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+Ran 6 tests for test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] check31LeavesDirtyTrailingByte(uint256,uint256) ([..])
+[PASS] checkExact32OverwritesDirtyScratch(uint256,uint256) ([..] smt: 0, [..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] checkNegatedLimb31LeavesDirtyTrailingByte(uint256,uint256) ([..])
+[PASS] checkNegatedLimbExact32(uint256,uint256) ([..] smt: 0, [..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[..]] checkOneGuardKeepsDirtyScratch(uint256,uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[..]] checkRejectedSideKeepsDirtyScratch(uint256,uint256) ([..])
+Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 2 tests passed, 4 failed, 0 skipped (6 total tests)
+
+Failing tests:
+Encountered 4 failing tests in test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] check31LeavesDirtyTrailingByte(uint256,uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] checkNegatedLimb31LeavesDirtyTrailingByte(uint256,uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[..]] checkOneGuardKeepsDirtyScratch(uint256,uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[..]] checkRejectedSideKeepsDirtyScratch(uint256,uint256) ([..])
+
+Encountered a total of 4 failing tests, 2 tests succeeded
+
+Tip: Run `forge test --rerun` to retry only the 4 failed tests
 
 "#]]);
 }

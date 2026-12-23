@@ -1,4 +1,6 @@
-use super::symbolic_helpers::{assert_symbolic_witness, json_test_result, symbolic_test};
+use super::symbolic_helpers::{
+    assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_test,
+};
 use foundry_test_utils::{forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt};
 
 /// Asserts that the output contains each suite block, in any order of the suites.
@@ -1046,4 +1048,254 @@ contract SymbolicIndependentKeccakBranches {
         addr_result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
         "expected 0 SMT queries for distinct-address branches, got {addr_result}"
     );
+}
+
+// Equal lengths and equal bytes in range make two hashes equal, whatever solver command decides it.
+// Hashes that can differ must not be proved equal.
+#[forgetest_init]
+fn symbolic_length_keccak_congruence(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLengthKeccak.t.sol",
+        r#"
+contract SymbolicLengthKeccak {
+    // Two spellings of `x + y`, which only the solver finds equal.
+    function sums(uint256 x, uint256 y) internal pure returns (uint256 a, uint256 b) {
+        unchecked {
+            (a, b) = (x + y, (x | y) + (x & y));
+        }
+    }
+
+    // Only the solver finds `x`, so the engine cannot guess a counterexample.
+    modifier solved(uint256 x) {
+        require(x ^ (x >> 1) == 0x1234567);
+        _;
+    }
+
+    function hash(uint256[4] memory words, uint256 len) internal pure returns (uint16 h) {
+        assembly {
+            h := and(keccak256(words, len), 0xffff)
+        }
+    }
+
+    function hash(uint256 word, uint256 len) internal pure returns (uint16 h) {
+        assembly {
+            mstore(0, word)
+            h := and(keccak256(0, len), 0xffff)
+        }
+    }
+
+    function checkEqualInputs(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        assert(hash(a, len) == hash(b, len));
+    }
+
+    function checkEqualInputsInTwoPairs(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        assert(hash(a, len) ^ hash(~a, len) == hash(b, len) ^ hash(~b, len));
+    }
+
+    function checkEqualInputsOf128Bytes(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 128);
+        (uint256 a, uint256 b) = sums(x, y);
+        assert(hash([x, y, x, a], len) == hash([x, y, x, b], len));
+    }
+
+    function checkEqualLengths(uint256 x, uint256 y) external pure {
+        (uint256 a, uint256 b) = sums(x, y);
+        assert(hash(x, a & 31) == hash(x, b & 31));
+    }
+
+    function checkEqualToConstantLength(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 8);
+        (uint256 a, uint256 b) = sums(x, y);
+        // Only the solver finds that this leaves a length of 7.
+        require(len % 4 == 3 && len > 4);
+        assert(hash(a, len) == hash(b, 7));
+    }
+
+    function checkBytesPastTheLengthAreIgnored(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 7);
+        assert(hash(x, len) == hash(x ^ (y >> 56), len));
+    }
+
+    function checkEmptyInputs(uint256 len, uint256 len2, uint256 x, uint256 y) external pure {
+        require(len <= 32 && len2 <= 32 && len + len2 == 0);
+        assert(hash(x, len) == hash(y, len2));
+    }
+
+    function checkManyHashesBesideConstantLengths(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        uint16 h;
+        for (uint256 i = 0; i < 70; ++i) {
+            h ^= hash(x ^ i, len);
+        }
+        assert(h & hash(a, 32) == h & hash(b, 32));
+    }
+
+    function checkEqualInputsBesideConstantLengths(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        require(uint256(hash(a, 32)) + hash(b, 32) + hash(~a, 32) + hash(~b, 32) > 5);
+        assert(hash(a, len) == hash(b, len));
+    }
+
+    function checkFindsDifferentLastByte(uint256 len, uint256 x) external pure solved(x) {
+        require(len <= 32);
+        assert(hash(x, len) == hash(x ^ 1, len));
+    }
+
+    function checkFindsDifferentLength(uint256 len, uint256 x) external pure solved(x) {
+        require(len < 32);
+        assert(hash(x, len) == hash(x, len + 1));
+    }
+
+    function checkFindsDifferentConstantLength(uint256 len, uint256 x) external pure solved(x) {
+        require(len <= 8 && len % 4 == 3);
+        assert(hash(x, len) == hash(x, 7));
+    }
+
+    function checkFindsDifferentByteInUnequalBuffers(uint256 len, uint256 x) external pure solved(x) {
+        require(len <= 64);
+        uint16 h = hash([x, 0, 0, 0], len);
+        require(len <= 33);
+        assert(h == hash([x, uint256(1) << 248, 0, 0], len));
+    }
+
+    function checkFindsBugBehindManyPairs(uint256 len, uint256 x, uint256 y, uint256 z)
+        external
+        pure
+        solved(z)
+    {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        for (uint256 i = 0; i < 2; ++i) {
+            uint16 h;
+            for (uint256 j = 0; j < 5; ++j) {
+                unchecked {
+                    h ^= hash(a + 5 * i + j, len) ^ hash(b + 5 * i + j, len);
+                }
+            }
+            if (h != 0) return;
+        }
+        assert(false);
+    }
+
+    function checkBeyond128BytesIsIncomplete(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 129);
+        (uint256 a, uint256 b) = sums(x, y);
+        uint256[5] memory words = [x, y, x, a, 0];
+        uint256 h;
+        uint256 h2;
+        assembly {
+            h := and(keccak256(words, len), 0xffff)
+            mstore(add(words, 0x60), b)
+            h2 := and(keccak256(words, len), 0xffff)
+        }
+        assert(h == h2);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicLengthKeccakUndecided.t.sol",
+        r#"
+abstract contract HardHashes {
+    // The axiom for these two hashes makes each query on them too hard for the timeout.
+    function hashesEqual(uint256 len, uint256 x, uint256 y) internal pure returns (bool equal) {
+        require(len <= 128);
+        uint256[4] memory a;
+        uint256[4] memory b;
+        unchecked {
+            for (uint256 i = 0; i < 4; ++i) {
+                (a[i], b[i]) = (x + y + i, (x | y) + (x & y) + i);
+            }
+        }
+        assembly {
+            equal := eq(and(keccak256(a, len), 0xffff), and(keccak256(b, len), 0xffff))
+        }
+    }
+}
+
+contract HardHashesHandler is HardHashes {
+    uint256 public steps;
+
+    function step(uint256 len, uint256 x, uint256 y) external {
+        if (hashesEqual(len, x, y)) ++steps;
+    }
+}
+
+contract SymbolicLengthKeccakUndecided is HardHashes {
+    HardHashesHandler handler;
+
+    function setUp() public {
+        handler = new HardHashesHandler();
+    }
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(handler);
+    }
+
+    function checkPassesWithoutTheAxiom(uint256 len, uint256 x, uint256 y) external pure {
+        if (hashesEqual(len, x, y)) assert(len <= 128);
+    }
+
+    // The timeout bounds the whole run here, so one undecided query must not use it up.
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 0
+    function invariant_violationIsFound() public view {
+        assert(handler.steps() == 0);
+    }
+}
+"#,
+    );
+
+    // Only the default z3 command returns a model with each answer. Others need a second query.
+    for solver in ["z3 -in -smt2", "z3 -smt2 -in"] {
+        cmd.forge_fuse().args(symbolic_contract("SymbolicLengthKeccak$"));
+        assert_symbolic_witness(cmd.args([
+            "--symbolic-solver-command",
+            solver,
+            "--symbolic-max-solver-queries",
+            "9",
+        ]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 15 tests for test/SymbolicLengthKeccak.t.sol:SymbolicLengthKeccak
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkBeyond128BytesIsIncomplete(uint256,uint256,uint256) ([METRICS])
+[PASS] checkBytesPastTheLengthAreIgnored(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEmptyInputs(uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualInputs(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualInputsBesideConstantLengths(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualInputsInTwoPairs(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualInputsOf128Bytes(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualLengths(uint256,uint256) ([METRICS])
+[PASS] checkEqualToConstantLength(uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsBugBehindManyPairs(uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentByteInUnequalBuffers(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentConstantLength(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentLastByte(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentLength(uint256,uint256) ([METRICS])
+[PASS] checkManyHashesBesideConstantLengths(uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 9 passed; 6 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    }
+
+    cmd.forge_fuse().args(symbolic_contract("SymbolicLengthKeccakUndecided"));
+    assert_symbolic_witness(cmd.args(["--symbolic-timeout", "6"])).failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicLengthKeccakUndecided.t.sol:SymbolicLengthKeccakUndecided
+[PASS] checkPassesWithoutTheAxiom(uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=step(uint256,uint256,uint256) [ARGS]
+ invariant_violationIsFound() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }

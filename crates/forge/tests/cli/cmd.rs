@@ -3,7 +3,10 @@
 use crate::constants::*;
 use foundry_cli::utils::parse_json;
 use foundry_compilers::{
-    artifacts::{ConfigurableContractArtifact, Metadata, remappings::Remapping},
+    artifacts::{
+        ConfigurableContractArtifact, Metadata, output_selection::OutputSelection,
+        remappings::Remapping,
+    },
     solc::Solc,
 };
 use foundry_config::{
@@ -45,7 +48,8 @@ Options:
           Print help (see a summary with '-h')
 
   -j, --threads <THREADS>
-          Number of threads to use. Specifying 0 defaults to the number of logical cores
+          Number of threads to use; also caps parallel solc processes. Specifying 0 defaults to the
+          number of logical cores
           
           [alias: --jobs]
 
@@ -2457,6 +2461,37 @@ fn solar_receives_threads(prj: _, cmd: _) {
     cmd.args(["build", "-j", "3"]).assert_success();
     let args = fs::read_to_string(args).unwrap();
     assert!(args.split_whitespace().any(|arg| arg == "--threads=3"), "{args}");
+}
+
+// Solc parallel compilation parts follow `-j` / `--threads`.
+#[forgetest]
+fn solc_split_respects_threads(prj: _, cmd: _) {
+    for i in 0..3 * OutputSelection::MIN_FILES_PER_PART {
+        prj.add_source(&format!("C{i}.sol"), &format!("contract C{i} {{}}"));
+    }
+
+    let split_parts = |stderr: &str| -> Vec<String> {
+        stderr
+            .lines()
+            .filter(|line| line.contains("compiling output selection in parts"))
+            .map(|line| {
+                line.split_whitespace()
+                    .find(|word| word.starts_with("parts="))
+                    .unwrap_or(line)
+                    .to_string()
+            })
+            .collect()
+    };
+
+    cmd.env("RUST_LOG", "foundry_compilers::compilers::solc=trace");
+    let single = cmd.args(["build", "--force", "-j", "1"]).assert_success();
+    let stderr = String::from_utf8_lossy(&single.get_output().stderr);
+    assert_eq!(split_parts(&stderr), Vec::<String>::new(), "{stderr}");
+
+    cmd.forge_fuse().env("RUST_LOG", "foundry_compilers::compilers::solc=trace");
+    let split = cmd.args(["build", "--force", "-j", "2"]).assert_success();
+    let stderr = String::from_utf8_lossy(&split.get_output().stderr);
+    assert_eq!(split_parts(&stderr), ["parts=2"], "{stderr}");
 }
 
 /// Writes a fake `solar` that reports the solc-compatible `version` and emits only the experimental

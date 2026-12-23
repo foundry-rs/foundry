@@ -5,6 +5,10 @@ use evm2::interpreter::gas::CALL_STIPEND;
 const SECP256K1_ORDER: U256 =
     U256::from_be_bytes(hex!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"));
 
+/// Address of `P256VERIFY`, which Osaka adds and BSC has before it.
+pub(crate) const P256VERIFY_ADDRESS: Address =
+    address!("0x0000000000000000000000000000000000000100");
+
 pub(crate) fn precompile_number_for_spec(address: Address, spec_id: SpecId) -> Option<u8> {
     let (zeros, number) = address.as_slice().split_at(PRECOMPILE_ADDRESS_LEADING_ZEROS);
     if zeros.iter().any(|byte| *byte != 0) {

@@ -808,8 +808,8 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub script_address: Option<Address>,
     /// Signatures identifier for decoding events and functions
     signatures_identifier: OnceLock<Option<SignaturesIdentifier>>,
-    /// Used to determine whether the broadcasted call has dynamic gas limit.
-    pub dynamic_gas_limit: bool,
+    /// Explicit CALL gas before the EIP-150 cap and value transfer stipend.
+    fixed_gas_limit: Option<u64>,
     // Custom execution evm version.
     pub execution_evm_version: Option<SpecFor<FEN>>,
 
@@ -953,7 +953,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             deprecated: Default::default(),
             script_address: Default::default(),
             signatures_identifier: Default::default(),
-            dynamic_gas_limit: Default::default(),
+            fixed_gas_limit: None,
             execution_evm_version: None,
             env_overrides: Default::default(),
             fork_block_number_override_snapshots: Default::default(),
@@ -1527,6 +1527,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             }
         }
 
+        // Consume the CALL operand before a cheatcode can issue a nested call.
+        let fixed_gas_limit = self.fixed_gas_limit.take();
         let target = call.destination;
         // Cheatcodes return the gas they did not spend, as `message_result` does.
         let mut gas = GasTracker::new(call.gas_limit);
@@ -1680,11 +1682,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 
         // Apply our broadcast
         if let Some(broadcast) = &mut self.broadcast {
-            // Additional check as transfers in forge scripts seem to be estimated at 2300
-            // by revm leading to "Intrinsic gas too low" failure when simulated on chain.
-            let is_fixed_gas_limit = call.gas_limit >= 21_000 && !self.dynamic_gas_limit;
-            self.dynamic_gas_limit = false;
-
             // We only apply a broadcast *to a specific depth*.
             //
             // We do this because any subsequent contract calls *must* exist on chain and
@@ -1746,8 +1743,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                         .with_input(input)
                         .with_nonce(nonce)
                         .with_chain_id(chain_id);
-                    if is_fixed_gas_limit {
-                        tx_req.set_gas_limit(call.gas_limit)
+                    if let Some(gas_limit) = fixed_gas_limit {
+                        tx_req.set_gas_limit(gas_limit);
                     }
 
                     let active_delegations = std::mem::take(&mut self.active_delegations);
@@ -3970,15 +3967,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     #[cold]
     fn set_gas_limit_type(&mut self, interpreter: &InterpreterFor<'_, '_, FEN>) {
         match interpreter.opcode() {
-            // Both creation opcodes forward remaining gas, even when rewritten to factory calls.
-            op::CREATE | op::CREATE2 => self.dynamic_gas_limit = true,
             op::CALL => {
                 // If first element of the stack is close to current remaining gas then assume
                 // dynamic gas limit.
-                self.dynamic_gas_limit = try_or_return!(interpreter.stack().peek(0))
-                    >= U256::from(interpreter.gas().remaining().saturating_sub(100))
+                let gas = interpreter.stack().peek(0).map(|gas| gas.saturating_to());
+                let fixed = 21_000..interpreter.gas().remaining().saturating_sub(100);
+                self.fixed_gas_limit = gas.filter(|gas| fixed.contains(gas));
             }
-            _ => self.dynamic_gas_limit = false,
+            _ => self.fixed_gas_limit = None,
         }
     }
 }
