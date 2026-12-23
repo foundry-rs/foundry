@@ -897,6 +897,20 @@ contract SymbolicNestedPreimageCoupling {
         }
     }
 
+    function checkRangePinnedNestedHashesStayCoupled(uint256 x) external pure {
+        // Ranges keep `p` and `q` out of the outer preimages, and their inner hashes never pair, so
+        // only the bounds on both inner outputs can force the outer preimages equal.
+        uint256 p = uint256(keccak256(abi.encode(uint256(1), x))) & 0xff;
+        uint256 q = uint256(keccak256(abi.encode(uint256(2), x))) & 0xff;
+        require(p >= 7 && p <= 7);
+        require(q >= 7 && q <= 7);
+        if ((uint256(keccak256(abi.encode(p, uint256(3)))) & 1) == 0) {
+            if ((uint256(keccak256(abi.encode(q, uint256(3)))) & 1) == 1) {
+                assert(false);
+            }
+        }
+    }
+
     function checkSharedInputSingleHashBranchesStayCoupled(address account) external pure {
         uint256 solHash = uint256(keccak256(abi.encodePacked(bytes1(0xff), account)));
         uint256 asmHash;
@@ -943,13 +957,14 @@ contract SymbolicNestedPreimageCoupling {
     .success()
     .stdout_eq(str![[r#"
 ...
-Ran 5 tests for test/SymbolicNestedPreimageCoupling.t.sol:SymbolicNestedPreimageCoupling
+Ran 6 tests for test/SymbolicNestedPreimageCoupling.t.sol:SymbolicNestedPreimageCoupling
 [PASS] checkConstPreimageCoupling(uint256,uint256) ([METRICS])
 [PASS] checkConstPreimageSeparateBranches(uint256,uint256) ([METRICS])
 [PASS] checkNestedHashRecomputeStaysCoupled(uint256,uint256,uint256) ([METRICS])
 [PASS] checkNestedPreimageCoupling(uint256,uint256) ([METRICS])
+[PASS] checkRangePinnedNestedHashesStayCoupled(uint256) ([METRICS])
 [PASS] checkSharedInputSingleHashBranchesStayCoupled(address) ([METRICS])
-Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

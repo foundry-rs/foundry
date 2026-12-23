@@ -104,7 +104,8 @@ fn preimage_symbols(preimage: &[SymExpr]) -> Vec<Symbol> {
 ///
 /// Nested hashes join a class when they are paired, so outer hashes over differently shaped but
 /// possibly congruent inner hashes still couple, while a chain such as `keccak(keccak(x) + 1)`
-/// does not couple each link with every other through `x`.
+/// does not couple each link with every other through `x`. Outer hashes whose nested hash outputs
+/// constraints restrict also couple, since separate bounds can force distinct nested hashes equal.
 fn congruence_pairs(nodes: &[HashNode], constraints: &[SymBoolExpr]) -> Vec<(usize, usize)> {
     let mut graph = ConstraintSymbolGraph::from_constraints(constraints);
     let node_of_symbol =
@@ -136,9 +137,11 @@ fn congruence_pairs(nodes: &[HashNode], constraints: &[SymBoolExpr]) -> Vec<(usi
             .iter()
             .zip(&preimages)
             .map(|(node, (symbols, nested))| {
+                let nested_symbols =
+                    nested.iter().map(|&idx| nodes[idx].symbol).collect::<Vec<_>>();
                 let nested_classes = nested.iter().map(|&idx| find_root(&mut classes, idx));
                 let nested_classes = nested_classes.collect::<Vec<_>>();
-                graph.coupling_meta(node.symbol, symbols, &nested_classes)
+                graph.coupling_meta(node.symbol, symbols, &nested_symbols, &nested_classes)
             })
             .collect::<Vec<_>>();
         pairs.extend(bucket_pairs(nodes, &buckets, &meta));
@@ -310,6 +313,9 @@ enum CouplingKey {
     ConstrainedOutputComponent(usize),
     /// Active preimages contain nested hashes from the same class of possibly congruent hashes.
     NestedHashClass(usize),
+    /// Active preimages both contain nested hashes whose outputs constraints restrict, which can
+    /// force distinct nested hashes to equal values, such as two outputs each masked into `[7, 7]`.
+    BoundedNestedHash,
 }
 
 /// Connected components of top-level solver variables across normalized constraints.
@@ -321,6 +327,8 @@ struct ConstraintSymbolGraph {
     symbol_index: HashMap<Symbol, usize>,
     preimage_parent: Vec<usize>,
     output_parent: Vec<usize>,
+    /// Symbols that a constraint other than a bare disequality restricts.
+    bounded: HashSet<Symbol>,
     unconstrained_ids: HashMap<Symbol, usize>,
 }
 
@@ -337,6 +345,7 @@ impl ConstraintSymbolGraph {
         let mut preimage_parent = Vec::<usize>::new();
         let mut output_parent = Vec::<usize>::new();
         let mut vars = SymbolicVars::default();
+        let mut bounded = HashSet::<Symbol>::default();
 
         for constraint in constraints {
             vars.clear();
@@ -346,6 +355,9 @@ impl ConstraintSymbolGraph {
                 SymBoolExprKind::Not(inner)
                     if matches!(inner.kind(), SymBoolExprKind::Cmp(SymCmpOp::Eq, _, _))
             );
+            if !is_disequality {
+                bounded.extend(vars.iter().copied());
+            }
             let mut first = None;
             for &var in &vars {
                 let idx = *symbol_index.entry(var).or_insert_with(|| {
@@ -372,7 +384,13 @@ impl ConstraintSymbolGraph {
             let out_root = find_root(&mut output_parent, idx);
             output_parent[idx] = out_root;
         }
-        Self { symbol_index, preimage_parent, output_parent, unconstrained_ids: HashMap::default() }
+        Self {
+            symbol_index,
+            preimage_parent,
+            output_parent,
+            bounded,
+            unconstrained_ids: HashMap::default(),
+        }
     }
 
     fn preimage_component_of(&self, symbol: Symbol) -> Option<usize> {
@@ -387,12 +405,16 @@ impl ConstraintSymbolGraph {
         &mut self,
         output_symbol: Symbol,
         preimage_symbols: &[Symbol],
+        nested_hash_symbols: &[Symbol],
         nested_hash_classes: &[usize],
     ) -> NodeCouplingMeta {
         let is_const_preimage = preimage_symbols.is_empty();
         let output_component = self.output_component_of(output_symbol);
         let mut keys = Vec::with_capacity(preimage_symbols.len() + nested_hash_classes.len() + 2);
         keys.extend(nested_hash_classes.iter().copied().map(CouplingKey::NestedHashClass));
+        if nested_hash_symbols.iter().any(|symbol| self.bounded.contains(symbol)) {
+            keys.push(CouplingKey::BoundedNestedHash);
+        }
         let mut preimage_constrained = is_const_preimage;
         if is_const_preimage {
             keys.push(CouplingKey::ConstPreimage);
