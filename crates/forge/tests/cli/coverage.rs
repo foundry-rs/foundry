@@ -1513,7 +1513,7 @@ contract AContract {
 
         bool flag2;
         if (flag) flag2 = true;
-        else flag2 = false;
+        else delete flag2;
 
         if (flag2) return true;
         else return false;
