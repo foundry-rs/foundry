@@ -288,15 +288,12 @@ fn storage_mapping_slot_words(cx: &mut SymCx, key: &SymExpr) -> Vec<SymExpr> {
 }
 
 /// Returns whether `slot` is a constant that may be a folded mapping entry `keccak(..) + offset`
-/// with no recorded hash base, other than near the root of the chain of `entry`. Below `2^128`
-/// that needs a hash with 128 leading zero or one bits. An ERC-7201 namespace member is a fixed
-/// slot: its root derives from `keccak(keccak(id) - 1)`, so a folded `keccak(key . slot)` entry
-/// landing on it would require a near-collision with the namespace hash, which the hash
-/// assumptions already exclude. Within `2^64` of the chain root, no entry of that chain lands.
+/// with no recorded hash base, other than near the root of the chain of `entry`. A slot that
+/// [`is_fixed_slot`] accepts is never such an entry. Within `2^64` of the chain root, no entry of
+/// that chain lands.
 fn is_unresolved_slot(cx: &mut SymCx, slot: &SymExpr, entry: &SymExpr) -> bool {
     let Some(slot) = slot.as_const() else { return false };
-    slot >= U256::ONE << 128
-        && !cx.is_namespace_slot(slot)
+    !is_fixed_slot(cx, slot)
         && cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_none()
         && !entry
             .storage_mapping_root(cx)
@@ -1812,6 +1809,76 @@ impl SymExpr {
             .fold(0, |mask, index| mask | 1 << index);
         let _ = self.kind.memo().known_bytes.set((bytes.map(Option::unwrap_or_default), known));
         bytes
+    }
+
+    /// Extracts a bounded affine jump table `base + index * stride` whose `index` ranges over at
+    /// most `max_entries` concrete values. Returns `(index, [(index_value, dest_word)])`.
+    pub(crate) fn bounded_jump_table(
+        &self,
+        max_entries: usize,
+    ) -> Option<(Self, Vec<(U256, U256)>)> {
+        let (base, scaled) = match self.kind() {
+            SymExprKind::BinOp(SymBinOp::Add, left, right) => {
+                if let Some(c) = right.as_const() {
+                    (c, left)
+                } else if let Some(c) = left.as_const() {
+                    (c, right)
+                } else {
+                    (U256::ZERO, self)
+                }
+            }
+            _ => (U256::ZERO, self),
+        };
+        let (stride, index) = match scaled.kind() {
+            SymExprKind::BinOp(SymBinOp::Mul, left, right) => {
+                if let Some(c) = right.as_const() {
+                    (c, left)
+                } else if let Some(c) = left.as_const() {
+                    (c, right)
+                } else {
+                    (U256::ONE, scaled)
+                }
+            }
+            SymExprKind::BinOp(SymBinOp::Shl, left, right) => {
+                if let Some(shift) = right.as_const().and_then(|s| usize::try_from(s).ok())
+                    && shift < 256
+                {
+                    (U256::ONE << shift, left)
+                } else {
+                    (U256::ONE, scaled)
+                }
+            }
+            _ => (U256::ONE, scaled),
+        };
+
+        let values: Vec<U256> = match index.kind() {
+            SymExprKind::BinOp(SymBinOp::URem, _, modulus) => {
+                let n = modulus.as_const().and_then(|v| usize::try_from(v).ok())?;
+                if n == 0 || n > max_entries {
+                    return None;
+                }
+                (0..n).map(U256::from).collect()
+            }
+            SymExprKind::BinOp(SymBinOp::And, _, mask) => {
+                let mask = mask.as_const().and_then(|v| usize::try_from(v).ok())?;
+                if mask >= max_entries {
+                    return None;
+                }
+                (0..=mask).filter(|&v| (v & mask) == v).map(U256::from).collect()
+            }
+            _ => {
+                let bits = index.unsigned_bits();
+                if bits == 0 || bits > 8 || (1usize << bits) > max_entries {
+                    return None;
+                }
+                (0..(1usize << bits)).map(U256::from).collect()
+            }
+        };
+        let entries = values
+            .into_iter()
+            .map(|val| (val, base.wrapping_add(val.wrapping_mul(stride))))
+            .collect();
+        Some((index.clone(), entries))
     }
 
     pub(crate) fn unsigned_bits(&self) -> usize {

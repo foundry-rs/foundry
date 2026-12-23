@@ -2115,13 +2115,13 @@ impl PathState {
     }
 
     /// Takes the caller, its word, and the origin for the next call or CREATE, which a prank
-    /// may set. A pranked word names its account only now, once the path fixed what it may.
+    /// may set. Callers resolve prank aliases via [`Self::resolve_prank_addresses`] first; this
+    /// only refreshes any slot that path constraints fixed afterwards.
     pub(crate) fn prank_for_next_call(
         &mut self,
         cx: &mut SymCx,
-        executor: &ExecutorView<'_>,
     ) -> (Address, SymExpr, Option<(Address, SymExpr)>) {
-        self.resolve_prank_addresses(cx, executor);
+        self.refresh_fixed_prank_addresses(cx);
         // Any root call ends an unused single-call prank at this depth, even when it was set by
         // another handler in the same invariant sequence.
         if self.call_depth == 0 {
@@ -2156,40 +2156,96 @@ impl PathState {
             .find_map(|prank| prank.overwrite_error(persistent))
     }
 
-    /// Resolves the pranked caller and origin accounts from their words again, so a word the
-    /// path fixed after the prank, such as one the pranked call forked, names its account.
-    ///
-    /// A word the path leaves free names no known account, but it may still name a precompile
-    /// nothing touched yet, which a call to it decides. Its alias is guarded for those, so the
-    /// state the pranked call writes to its representative account, such as the nonce an
-    /// isolated call bumps, does not make that call report incomplete. On a branch where the
-    /// word names a precompile, reads through the word still see that state; reads through the
-    /// precompile's own address do not.
-    pub(crate) fn resolve_prank_addresses(&mut self, cx: &mut SymCx, executor: &ExecutorView<'_>) {
-        let mut prank = std::mem::take(&mut self.prank);
-        for (address, word) in [
-            &mut prank.next_caller,
-            &mut prank.next_origin,
-            &mut prank.persistent_caller,
-            &mut prank.persistent_origin,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            *address = self.address_or_symbolic_slot(cx, word.clone());
-            // An alias that already holds state, such as a dealt balance, may hold it for a
-            // precompile, so a guard would hide that state from reads through its address.
-            if self.constrained_word(cx, word).is_none() && !self.world.alias_holds_state(word) {
+    /// Resolves a pranked address word to its concrete account or representative symbolic slot,
+    /// guarding a fresh representative against active precompiles not yet ruled out by the path.
+    pub(crate) fn alias_pranked_address(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: SymExpr,
+    ) -> Address {
+        let address = self.address_or_symbolic_slot(cx, word.clone());
+        // An alias that already holds state, such as a dealt balance, may hold it for a
+        // precompile, so a guard would hide that state from reads through its address.
+        if self.constrained_word(cx, &word).is_none() {
+            self.world.record_pranked_address(word.clone());
+            if !self.world.alias_holds_state(&word) {
                 let precompiles = active_precompile_addresses(executor.spec_id)
                     .into_iter()
                     .filter(|precompile| {
-                        let eq = SymBoolExpr::eq_word_const(cx, word, address_word(*precompile));
+                        let eq = SymBoolExpr::eq_word_const(cx, &word, address_word(*precompile));
                         !self.constraints.contains(&eq.not(cx))
                     })
                     .collect::<Vec<_>>();
                 if !precompiles.is_empty() {
-                    self.world.guard_symbolic_address(word, &precompiles, false);
+                    self.world.guard_symbolic_address(&word, &precompiles, false);
                 }
+            }
+        }
+        address
+    }
+
+    /// Returns the account the path already fixes the pranked `word` to.
+    fn fixed_prank_address(&self, cx: &mut SymCx, word: &SymExpr) -> Option<Address> {
+        self.constrained_word(cx, word)
+            .or_else(|| {
+                let addr = word.clone().address_operand(cx);
+                self.constrained_word(cx, &addr)
+            })
+            .map(word_to_address)
+            .or_else(|| self.world.resolve_address(word))
+    }
+
+    /// Points each pranked caller and origin at the account the path fixed its word to since it
+    /// was resolved.
+    fn refresh_fixed_prank_addresses(&mut self, cx: &mut SymCx) {
+        let mut prank = std::mem::take(&mut self.prank);
+        for slot in [
+            &mut prank.next_caller,
+            &mut prank.next_origin,
+            &mut prank.persistent_caller,
+            &mut prank.persistent_origin,
+        ] {
+            if let Some((address, word)) = slot
+                && let Some(fixed) = self.fixed_prank_address(cx, word)
+            {
+                *address = fixed;
+            }
+        }
+        self.prank = prank;
+    }
+
+    /// Resolves the pranked caller and origin accounts from their words again, so a word the
+    /// path fixed after the prank, such as one the pranked call forked, names its account.
+    ///
+    /// A word that writes account state and that the path leaves free names no known account,
+    /// since the pranked call or CREATE forked it first, but it may still name a precompile
+    /// nothing touched yet, which a call to it decides. Its alias is guarded for those, so the
+    /// state written to its representative account, such as the nonce an isolated call bumps,
+    /// does not make that call report incomplete. A word that writes no account state takes no
+    /// alias, so account reads and calls through it stay lazy.
+    pub(crate) fn resolve_prank_addresses(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        writes_caller: bool,
+        writes_origin: bool,
+    ) {
+        let mut prank = std::mem::take(&mut self.prank);
+        for (writes_account, slot) in [
+            (writes_caller, &mut prank.next_caller),
+            (writes_origin, &mut prank.next_origin),
+            (writes_caller, &mut prank.persistent_caller),
+            (writes_origin, &mut prank.persistent_origin),
+        ] {
+            let Some((address, word)) = slot else { continue };
+            if writes_account {
+                *address = self.alias_pranked_address(cx, executor, word.clone());
+            } else if let Some(fixed) = self.fixed_prank_address(cx, word) {
+                *address = fixed;
+            } else {
+                self.world.record_pranked_address(word.clone());
+                *address = word.representative_symbolic_address();
             }
         }
         self.prank = prank;
@@ -3250,12 +3306,27 @@ impl SymbolicPrank {
             || self.persistent_origin.is_some()
     }
 
+    /// Returns the caller words of this prank.
+    pub(crate) fn caller_words(&self) -> impl Iterator<Item = &SymExpr> {
+        [&self.next_caller, &self.persistent_caller].into_iter().flatten().map(|(_, word)| word)
+    }
+
+    /// Returns the origin words of this prank.
+    pub(crate) fn origin_words(&self) -> impl Iterator<Item = &SymExpr> {
+        [&self.next_origin, &self.persistent_origin].into_iter().flatten().map(|(_, word)| word)
+    }
+
     /// Returns the caller and origin words of this prank.
     pub(crate) fn words(&self) -> impl Iterator<Item = &SymExpr> {
         [&self.next_caller, &self.next_origin, &self.persistent_caller, &self.persistent_origin]
             .into_iter()
             .flatten()
             .map(|(_, word)| word)
+    }
+
+    /// Returns whether this prank names `expr` as a caller or origin word.
+    pub(crate) fn mentions_address(&self, expr: &SymExpr) -> bool {
+        self.words().any(|word| word == expr || expr.symbolic_address_equivalent(word))
     }
 }
 
@@ -3346,6 +3417,9 @@ pub(crate) struct SymbolicWorldState {
     /// Secondary symbolic address words proven equal on this path to a canonical key in
     /// `symbolic_address_aliases`.
     symbolic_address_equivalences: HashMap<SymExpr, SymExpr>,
+    /// Symbolic caller or origin words a prank applied without creating an account alias, so a
+    /// call to one still models the outside-candidate branch as an empty account.
+    pranked_symbolic_addresses: HashSet<SymExpr>,
     /// Aliased words that a guarded cheatcode write went through, with the concrete accounts
     /// each may still denote and whether it received every write through the word. Such a word
     /// does not resolve to its representative account, which only stands for it where it names
@@ -3958,6 +4032,51 @@ impl SymbolicWorld {
         self.alias_entry(expr).is_some()
     }
 
+    /// Records a free symbolic caller or origin word that an applied prank kept unaliased.
+    pub(crate) fn record_pranked_address(&mut self, expr: SymExpr) {
+        if expr.as_const().is_none() && !self.is_pranked_address(&expr) {
+            Arc::make_mut(&mut self.state).pranked_symbolic_addresses.insert(expr);
+        }
+    }
+
+    /// Returns whether an applied prank introduced `expr` as a symbolic caller or origin.
+    pub(crate) fn is_pranked_address(&self, expr: &SymExpr) -> bool {
+        self.pranked_symbolic_addresses.contains(expr)
+            || self
+                .pranked_symbolic_addresses
+                .iter()
+                .any(|pranked| expr.symbolic_address_equivalent(pranked))
+    }
+
+    pub(crate) fn has_pranked_addresses(&self) -> bool {
+        !self.pranked_symbolic_addresses.is_empty()
+    }
+
+    /// Returns the unsplit pranked caller and origin words that `expr` mentions, sorted by their
+    /// representative account for deterministic branching.
+    pub(crate) fn pranked_words_in(&self, expr: &SymExpr) -> Vec<SymExpr> {
+        if !self.has_pranked_addresses() {
+            return Vec::new();
+        }
+        let mut vars = SymbolicVars::default();
+        expr.collect_eval_vars(&mut vars);
+        if vars.is_empty() {
+            return Vec::new();
+        }
+        let mut words = self
+            .pranked_symbolic_addresses
+            .iter()
+            .filter(|word| {
+                let mut word_vars = SymbolicVars::default();
+                word.collect_eval_vars(&mut word_vars);
+                word_vars.iter().any(|var| vars.contains(var))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        words.sort_by_key(|word| word.representative_symbolic_address());
+        words
+    }
+
     /// Returns whether the address word `expr` has an alias whose representative account has
     /// code, such as a contract created at a symbolic address.
     pub(crate) fn alias_has_code(&self, expr: &SymExpr) -> bool {
@@ -4143,6 +4262,9 @@ impl SymbolicWorld {
     ) {
         let state = Arc::make_mut(&mut self.state);
         state.symbolic_address_aliases.remove(expr);
+        state
+            .pranked_symbolic_addresses
+            .retain(|pranked| pranked != expr && !expr.symbolic_address_equivalent(pranked));
         state.guarded_symbolic_addresses.remove(expr);
         state
             .symbolic_address_equivalences
@@ -4363,6 +4485,7 @@ impl SymbolicWorld {
         state.symbolic_codehash_accounts.extend(&current.symbolic_codehash_accounts);
         state.state_reads.extend(&current.state_reads);
         state.code_write_history.extend(&current.code_write_history);
+        state.pranked_symbolic_addresses.extend(current.pranked_symbolic_addresses.iter().cloned());
         Some(restored)
     }
 
@@ -5047,6 +5170,7 @@ impl SymbolicWorld {
                 .entry(secondary.clone())
                 .or_insert_with(|| canonical.clone());
         }
+        state.pranked_symbolic_addresses.extend(other.pranked_symbolic_addresses.iter().cloned());
         for (expr, candidates) in &other.guarded_symbolic_addresses {
             let guarded = state.guarded_symbolic_addresses.entry(expr.clone()).or_default();
             for (address, complete) in candidates {
@@ -6020,6 +6144,20 @@ impl SymbolicWorld {
         addresses.sort_unstable();
         addresses.dedup();
         addresses
+    }
+
+    /// Returns the accounts the run touched: those whose code, balance, nonce, or storage it read
+    /// or wrote, and those it created.
+    pub(crate) fn reached_accounts(&self) -> HashSet<Address> {
+        let state = &self.state;
+        let mut accounts = state.created_accounts.clone();
+        accounts.extend(state.code_cache.keys().copied());
+        accounts.extend(state.written_code.iter().copied());
+        accounts.extend(state.balances.keys().copied());
+        accounts.extend(state.nonces.keys().copied());
+        accounts.extend(state.state_reads.iter().copied());
+        accounts.extend(state.storage.iter().map(|write| write.address));
+        accounts
     }
 
     /// Accounts where a guarded storage write alone cannot model `vm.store`: precompiles
