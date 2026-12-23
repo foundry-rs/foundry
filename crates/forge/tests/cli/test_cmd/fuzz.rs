@@ -5487,6 +5487,40 @@ fn gas_report_counts_each_fuzz_sample_once(prj: _, cmd: _) {
 }
 
 #[forgetest_init]
+fn successful_fuzz_labels(prj: _, cmd: _) {
+    prj.add_test(
+        "Labels.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract LabelsTest is Test {
+    function setUp() public {
+        vm.label(address(0x1234), "owner");
+    }
+
+    function testFuzzLabel(uint256) public {
+        vm.label(address(0x1234), "recipient");
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--fuzz-runs", "1", "--json"]).assert_json_stdout(str![[r#"
+{
+  "test/Labels.t.sol:LabelsTest": {
+    "test_results": {
+      "testFuzzLabel(uint256)": {
+        "labeled_addresses": { "0x0000000000000000000000000000000000001234": "recipient" },
+        "...": "{...}"
+      }
+    },
+    "...": "{...}"
+  }
+}
+"#]]);
+}
+
+#[forgetest_init]
 fn fuzz_basic(prj: _, cmd: _) {
     prj.add_test(
         "Fuzz.t.sol",
