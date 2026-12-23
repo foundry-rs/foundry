@@ -3187,27 +3187,60 @@ contract ShortReturnCallee {
 contract ShortReturnSoundnessTest {
     ShortReturnCallee immutable callee = new ShortReturnCallee();
 
-    function checkExact32OverwritesDirtyScratch(uint256 n) external view {
+    function callOverDirtyScratch(uint256 n) internal view {
         address target = address(callee);
-        uint256 out;
         assembly {
             mstore(0x00, 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef)
             mstore(0x80, n)
-            let ok := staticcall(gas(), target, 0x80, 0x20, 0x00, 0x20)
-            if or(iszero(ok), lt(returndatasize(), 0x20)) { return(0, 0) }
+            pop(staticcall(gas(), target, 0x80, 0x20, 0x00, 0x20))
+        }
+    }
+
+    function checkExact32OverwritesDirtyScratch(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
+        uint256 out;
+        assembly {
+            if or(flag, lt(returndatasize(), 0x20)) { return(0, 0) }
             out := mload(0x00)
         }
         assert(out == 0);
     }
 
-    function check31LeavesDirtyTrailingByte(uint256 n) external view {
-        address target = address(callee);
+    function check31LeavesDirtyTrailingByte(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
         uint256 out;
         assembly {
-            mstore(0x00, 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef)
-            mstore(0x80, n)
-            let ok := staticcall(gas(), target, 0x80, 0x20, 0x00, 0x20)
-            if or(iszero(ok), lt(returndatasize(), 0x1f)) { return(0, 0) }
+            if or(flag, lt(returndatasize(), 0x1f)) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+
+    function checkNegatedLimbExact32(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
+        uint256 out;
+        assembly {
+            if or(flag, iszero(gt(returndatasize(), 0x1f))) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+
+    function checkNegatedLimb31LeavesDirtyTrailingByte(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
+        uint256 out;
+        assembly {
+            if or(flag, iszero(gt(returndatasize(), 0x1e))) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+
+    function checkRejectedSideKeepsDirtyScratch(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
+        uint256 out;
+        assembly {
+            if iszero(or(flag, lt(returndatasize(), 0x20))) { return(0, 0) }
             out := mload(0x00)
         }
         assert(out == 0);
@@ -3250,45 +3283,37 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
 
 "#]]);
 
-    // Replayable soundness control: against a concrete callee returning `n & 63` zero bytes over
-    // dirty scratch memory, guarding `returndatasize() >= 32` proves `out == 0`, while guarding
-    // `returndatasize() >= 31` must refute with a concrete counterexample (`n & 63 == 31`).
+    // Replayable soundness control against a concrete callee that returns `n & 63` zero bytes over
+    // dirty scratch memory, where the symbolic `flag` keeps each guard an unresolved bit-OR:
+    // `returndatasize() >= 32` proves `out == 0` in either spelling of the guard, while
+    // `returndatasize() >= 31` and the side the guard rejects must be refuted.
     cmd.forge_fuse()
-        .args([
-            "test",
-            "--symbolic",
-            "--match-contract",
-            "ShortReturnSoundnessTest",
-            "--match-test",
-            "checkExact32OverwritesDirtyScratch",
-        ])
-        .assert_success();
-    cmd.forge_fuse()
-        .args([
-            "test",
-            "--symbolic",
-            "--match-contract",
-            "ShortReturnSoundnessTest",
-            "--match-test",
-            "check31LeavesDirtyTrailingByte",
-        ])
+        .args(["test", "--symbolic", "--match-contract", "ShortReturnSoundnessTest"])
         .assert_failure()
         .stdout_eq(str![[r#"
-No files changed, compilation skipped
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
 
-Ran 1 test for test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
-[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31]] check31LeavesDirtyTrailingByte(uint256) ([..])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+Ran 5 tests for test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] check31LeavesDirtyTrailingByte(uint256,uint256) ([..])
+[PASS] checkExact32OverwritesDirtyScratch(uint256,uint256) ([..] smt: 0, [..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] checkNegatedLimb31LeavesDirtyTrailingByte(uint256,uint256) ([..])
+[PASS] checkNegatedLimbExact32(uint256,uint256) ([..] smt: 0, [..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[..]] checkRejectedSideKeepsDirtyScratch(uint256,uint256) ([..])
+Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
 
-Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
+Ran 1 test suite [ELAPSED]: 2 tests passed, 3 failed, 0 skipped (5 total tests)
 
 Failing tests:
-Encountered 1 failing test in test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
-[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31]] check31LeavesDirtyTrailingByte(uint256) ([..])
+Encountered 3 failing tests in test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] check31LeavesDirtyTrailingByte(uint256,uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] checkNegatedLimb31LeavesDirtyTrailingByte(uint256,uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[..]] checkRejectedSideKeepsDirtyScratch(uint256,uint256) ([..])
 
-Encountered a total of 1 failing tests, 0 tests succeeded
+Encountered a total of 3 failing tests, 2 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --rerun` to retry only the 3 failed tests
 
 "#]]);
 }

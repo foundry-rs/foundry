@@ -109,18 +109,7 @@ impl ConstraintFacts {
             if !known_true.insert(constraint.clone()) {
                 continue;
             }
-            let order = match constraint.kind() {
-                SymBoolExprKind::Cmp(op, left, right) => op.unsigned_order(left, right),
-                // `!(a < b)` is `b <= a`, and `!(a <= b)` is `b < a`.
-                SymBoolExprKind::Not(inner) => match inner.kind() {
-                    SymBoolExprKind::Cmp(op, left, right) => op
-                        .unsigned_order(left, right)
-                        .map(|(small, large, strict)| (large, small, !strict)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some((small, large, strict)) = order {
+            if let Some((small, large, strict)) = asserted_order(constraint, true) {
                 *order_facts.entry((small.clone(), large.clone())).or_default() |= strict;
             }
             match constraint.kind() {
@@ -144,25 +133,15 @@ impl ConstraintFacts {
                                 if !or_seen.insert(term) {
                                     continue;
                                 }
-                                match term.kind() {
-                                    SymExprKind::BinOp(SymBinOp::Or, a, b) => {
-                                        or_stack.push(a);
-                                        or_stack.push(b);
-                                    }
-                                    SymExprKind::Ite(cond, then_expr, else_expr)
-                                        if then_expr.as_const() == Some(U256::ONE)
-                                            && else_expr.as_const() == Some(U256::ZERO) =>
-                                    {
-                                        if let SymBoolExprKind::Cmp(op, l, r) = cond.kind()
-                                            && let Some((small, large, strict)) =
-                                                op.unsigned_order(l, r)
-                                        {
-                                            *order_facts
-                                                .entry((large.clone(), small.clone()))
-                                                .or_default() |= !strict;
-                                        }
-                                    }
-                                    _ => {}
+                                if let SymExprKind::BinOp(SymBinOp::Or, a, b) = term.kind() {
+                                    or_stack.extend([a, b]);
+                                } else if let Some(cond) = term.bool_word_condition()
+                                    && let Some((small, large, strict)) =
+                                        asserted_order(&cond, false)
+                                {
+                                    *order_facts
+                                        .entry((small.clone(), large.clone()))
+                                        .or_default() |= strict;
                                 }
                             }
                         }
@@ -364,6 +343,19 @@ impl ConstraintFacts {
         } else {
             self.neq_classes.contains(&(cl.min(cr), cl.max(cr))).then_some(false)
         }
+    }
+}
+
+/// Returns the `(small, large, strict)` unsigned order that `cond` being `holds` asserts.
+fn asserted_order(cond: &SymBoolExpr, holds: bool) -> Option<(&SymExpr, &SymExpr, bool)> {
+    match cond.kind() {
+        SymBoolExprKind::Cmp(op, left, right) => {
+            let (small, large, strict) = op.unsigned_order(left, right)?;
+            // `!(a < b)` is `b <= a`, and `!(a <= b)` is `b < a`.
+            Some(if holds { (small, large, strict) } else { (large, small, !strict) })
+        }
+        SymBoolExprKind::Not(inner) => asserted_order(inner, !holds),
+        _ => None,
     }
 }
 
