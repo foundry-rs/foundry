@@ -1421,7 +1421,10 @@ impl SymbolicExecutor {
                 let value = match op {
                     opcode::ADDRESS => &state.address_word,
                     opcode::CALLER => &state.caller_word,
-                    opcode::ORIGIN => &state.origin_word,
+                    opcode::ORIGIN => {
+                        state.reads_origin = true;
+                        &state.origin_word
+                    }
                     opcode::CALLVALUE => &state.callvalue,
                     opcode::CHAINID => &state.block.chain_id,
                     opcode::BASEFEE => &state.block.basefee,
