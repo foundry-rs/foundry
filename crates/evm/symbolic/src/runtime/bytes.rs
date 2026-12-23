@@ -266,19 +266,26 @@ impl SymBytes {
         Self::slice(cx, self.clone(), offset, len)
     }
 
-    pub(crate) fn word_at(&self, cx: &mut SymCx, offset: usize) -> SymExpr {
+    pub(crate) fn try_word_at(&self, cx: &mut SymCx, offset: usize) -> Option<SymExpr> {
         if offset >= self.len() {
-            return SymExpr::zero(cx);
+            return Some(SymExpr::zero(cx));
         }
         if let Some(word) = self.word_fragment_at(cx, offset, 32, 0) {
-            return word;
+            return Some(word);
         }
 
         if let SymBytesKind::Slice { bytes, offset: base_offset, len } = self.kind()
             && offset.checked_add(32).is_some_and(|end| end <= *len)
             && let Some(base_offset) = concrete_offset(base_offset, offset)
         {
-            return bytes.word_at(cx, base_offset);
+            return bytes.try_word_at(cx, base_offset);
+        }
+        None
+    }
+
+    pub(crate) fn word_at(&self, cx: &mut SymCx, offset: usize) -> SymExpr {
+        if let Some(word) = self.try_word_at(cx, offset) {
+            return word;
         }
         let bytes = (0..32).map(|idx| self.byte(cx, offset + idx)).collect::<Vec<_>>();
         SymExpr::from_bytes(cx, bytes)
