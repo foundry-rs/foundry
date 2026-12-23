@@ -2,6 +2,7 @@
 
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_evm::hardfork::TempoHardfork;
+use foundry_evm_networks::NetworkConfigs;
 use foundry_test_utils::{TestCommand, forgetest, str, util::OutputExt};
 
 // Returns `calldataload(4) + 1` with the addition's operands in either order.
@@ -3216,6 +3217,87 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
 Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers [..] calls into unknown code[..]
 
 "#]]);
+}
+
+#[forgetest]
+fn equivalence_excludes_chain_precompiles_from_codeless_calls(prj: _, cmd: _) {
+    prj.add_source(
+        "ChainPrecompiles.sol",
+        r#"
+contract CallsPrecompile {
+    function callsSender() external returns (uint256 out) {
+        require(msg.sender.code.length == 0);
+        assembly { out := call(gas(), caller(), 0, 0, 0, 0, 0) }
+    }
+
+    function celoTransfer() external returns (uint256 out) {
+        assembly {
+            if iszero(extcodesize(0xfd)) { out := call(gas(), 0xfd, 0, 0, 0, 0, 0) }
+        }
+    }
+
+    function bscP256Verify() external view returns (uint256 out) {
+        require(block.chainid == 56 && block.timestamp == 1720000000);
+        bytes memory signature =
+            hex"4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d"
+            hex"a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac"
+            hex"36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d60"
+            hex"4aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff3"
+            hex"7618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e";
+        assembly {
+            if iszero(extcodesize(0x100)) {
+                pop(staticcall(gas(), 0x100, add(signature, 0x20), 160, 0, 0))
+                out := returndatasize()
+            }
+        }
+    }
+}
+
+contract AssumesEmptyAccount {
+    function callsSender() external view returns (uint256) {
+        require(msg.sender.code.length == 0);
+        return 1;
+    }
+
+    function celoTransfer() external returns (uint256 out) {
+        assembly {
+            if iszero(extcodesize(0xfd)) { out := 1 }
+        }
+    }
+
+    function bscP256Verify() external view returns (uint256) {
+        require(block.chainid == 56 && block.timestamp == 1720000000);
+        return 0;
+    }
+}
+"#,
+    );
+    prj.update_config(|config| config.evm_version = EvmVersion::Prague);
+    let [calls, assumes] = deployed_bytecodes(&mut cmd, ["CallsPrecompile", "AssumesEmptyAccount"]);
+    let celo_args = ["--sig", "celoTransfer()", "--promise-no-reent", "--value", "0"];
+
+    // The sender is never a precompile, so calling it back needs no exclusion.
+    assert_equivalent(
+        &mut cmd,
+        &calls,
+        &assumes,
+        &["--sig", "callsSender()", "--promise-no-reent", "--value", "0"],
+    );
+
+    // Without Celo's transfer precompile, `0xfd` is an ordinary codeless account.
+    assert_equivalent(&mut cmd, &calls, &assumes, &celo_args);
+
+    // The chain ID is symbolic, so `0x100` may be BSC's `P256VERIFY` before Osaka.
+    let out =
+        not_equivalent(&mut cmd, &calls, &assumes, &["--sig", "bscP256Verify()", "--value", "0"]);
+    assert!(
+        out.contains("0000000000000000000000000000000000000000000000000000000000000020"),
+        "{out}"
+    );
+
+    // Celo's transfer precompile has no code either, but rejects empty input.
+    prj.update_config(|config| config.networks = NetworkConfigs::with_celo());
+    not_equivalent(&mut cmd, &calls, &assumes, &celo_args);
 }
 
 #[forgetest]

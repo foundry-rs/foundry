@@ -799,9 +799,11 @@ The model matches hevm's:
   accounts without known code are symbolic. Unknown external account code sizes
   are bounded by the active fork's contract-size limit from Spurious Dragon
   onward (unbounded before Spurious Dragon). The sender and origin exclude the
-  contracts' own account and active precompiles, and `tx.origin` excludes
-  accounts with invalid deployed code under EIP-3607 (empty code before Prague;
-  empty or a 23-byte EIP-7702 delegation designator from Prague onward).
+  contracts' own account and precompiles: those of the hardfork and the
+  configured network, and `0x100`, which is `P256VERIFY` on BSC before Osaka, as
+  the chain ID is symbolic. `tx.origin` also excludes accounts with invalid
+  deployed code under EIP-3607 (empty code before Prague; empty or a 23-byte
+  EIP-7702 delegation designator from Prague onward).
   Foundry's harness addresses (`vm`, `svm` and Hardhat `console`) are ordinary
   unknown accounts rather than intercepted, and top-frame reverts carrying
   Foundry's `assume`/`skip` magic bytes are compared as ordinary reverts. The
@@ -815,13 +817,13 @@ The model matches hevm's:
   `STATICCALL` is always abstracted. A state-changing `CALL` may re-enter, so
   it stops the check unless `--promise-no-reent` promises that it doesn't; the
   callee then gets the value if it succeeds and may send ether back. When the
-  target is not an active precompile, its `EXTCODESIZE` is zero, and the unknown
-  external world has not changed since the start of the call (so no earlier
-  unknown call could have deployed code there), the call succeeds with empty
-  return data and sends no ether back, leaving unknown external state unchanged
-  if the call value is zero. `EXTCODESIZE` of an unknown account is modeled as
-  constant across unknown calls. `DELEGATECALL` and `CALLCODE` into unknown
-  code stop the check.
+  target is not one of those precompiles, its `EXTCODESIZE` is zero, and the
+  unknown external world has not changed since the start of the call (so no
+  earlier unknown call could have deployed code there), the call succeeds with
+  empty return data and sends no ether back, leaving unknown external state
+  unchanged if the call value is zero. `EXTCODESIZE` of an unknown account is
+  modeled as constant across unknown calls. `DELEGATECALL` and `CALLCODE` into
+  unknown code stop the check.
 - Stack overflow and underflow, invalid jumps and undefined opcodes end the call
   as exceptional halts, and `PUSH` data past the end of code reads as zero.
 - `keccak256` of a region whose size may exceed the modeled bound is a symbol

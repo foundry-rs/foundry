@@ -44,10 +44,10 @@ impl EquivalenceEnv {
         for word in [&address, &caller, &origin, &coinbase] {
             constraints.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ult, word, address_limit));
         }
-        // The programs' own account and active precompiles cannot call or originate transactions
-        // into the programs.
+        // The programs' own account and precompiles cannot call or originate transactions into the
+        // programs.
         let mut excluded_callers = vec![input.address];
-        excluded_callers.extend(active_precompile_addresses(input.executor.spec_id));
+        excluded_callers.extend(possible_precompile_addresses(&input.executor));
         for &excluded in &excluded_callers {
             let excluded = SymExpr::constant(cx, address_word(excluded));
             for word in [&caller, &origin] {
@@ -840,9 +840,9 @@ impl SymbolicExecutor {
     ///
     /// Requiring `call.world == unknown_world_0` ensures an earlier state-changing unknown call
     /// could not have deployed code at the target (zero-value codeless calls still chain because
-    /// the second implication equates `world_after == call.world`). Excluding active precompiles
-    /// ensures symbolic targets that can name a precompile (whose `EXTCODESIZE` is zero) are not
-    /// collapsed to empty-account calls.
+    /// the second implication equates `world_after == call.world`). Excluding possible
+    /// precompiles ensures symbolic targets that can name one (whose `EXTCODESIZE` is zero) are
+    /// not collapsed to empty-account calls.
     ///
     /// Only constrains calls whose target's `codesize_*` symbol appears in `constraints`, so
     /// paths without `EXTCODESIZE` pay nothing.
@@ -865,7 +865,7 @@ impl SymbolicExecutor {
         }
 
         let initial_world = SymExpr::var(&mut self.cx, "unknown_world_0");
-        let precompile_ranges = address_ranges(&active_precompile_addresses(executor.spec_id));
+        let precompile_ranges = address_ranges(&possible_precompile_addresses(executor));
         let mut axioms = Vec::new();
         let mut seen = HashSet::<(SymExpr, SymExpr)>::default();
         for call in calls_a.iter().chain(calls_b) {
@@ -1393,13 +1393,22 @@ fn words_equal(cx: &mut SymCx, a: &SymBytes, b: &SymBytes) -> SymBoolExpr {
     SymBoolExpr::and(cx, same)
 }
 
-/// Coalesces a sorted slice of addresses into inclusive `[lo, hi]` word ranges.
+/// Returns the addresses that may hold a precompile, in address order: those of the hardfork and
+/// the configured network, and `P256VERIFY`, which BSC has before Osaka, as the chain ID is
+/// symbolic.
+fn possible_precompile_addresses(executor: &ExecutorView<'_>) -> Vec<Address> {
+    let mut addresses = active_precompile_addresses(executor.spec_id);
+    addresses.extend_from_slice(&executor.network_precompiles);
+    addresses.push(P256VERIFY_ADDRESS);
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
+/// Coalesces sorted, distinct addresses into inclusive `[lo, hi]` word ranges.
 fn address_ranges(addresses: &[Address]) -> Vec<(U256, U256)> {
-    let mut words = addresses.iter().copied().map(address_word).collect::<Vec<_>>();
-    words.sort_unstable();
-    words.dedup();
-    let mut ranges: Vec<(U256, U256)> = Vec::new();
-    for word in words {
+    let mut ranges = Vec::<(U256, U256)>::new();
+    for word in addresses.iter().copied().map(address_word) {
         if let Some((_, hi)) = ranges.last_mut()
             && *hi + U256::ONE == word
         {
