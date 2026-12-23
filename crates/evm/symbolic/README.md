@@ -979,8 +979,8 @@ Supported compatibility flags are:
 - `--default-array-lengths`
 - `--default-bytes-lengths`
 - `--loop`
-- `--width`
-- `--depth`
+- `--width`, where, like Halmos, `0` means unlimited
+- `--depth`, where, like Halmos, `0` means unlimited
 - `--invariant-depth`
 - `--solver-timeout`, a Foundry alias for `timeout` in seconds
 - `--solver-timeout-assertion`, read as Halmos reads it: milliseconds unless it ends in `ms`,
