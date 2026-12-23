@@ -10,9 +10,10 @@ use crate::eth::backend::{
     },
     mem::in_memory_db::{HistoricalStateCache, PersistentStateDb},
 };
-use alloy_network::Network;
-use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
+use alloy_network::{AnyNetwork, Network};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256, map::AddressMap};
 use evm2::evm::BlockStateAccumulator;
+use foundry_common::provider::RetryProvider;
 use foundry_evm_core::evm::ForkCode;
 use foundry_fork_db::{backend::BlockingMode, cache::MemDb as RemoteState};
 use parking_lot::Mutex;
@@ -196,7 +197,7 @@ impl<N: Network> DatabaseRef for ForkedDatabase<N> {
     }
 }
 
-impl<N: Network> Db for ForkedDatabase<N> {
+impl Db for ForkedDatabase<AnyNetwork> {
     fn insert_account(&mut self, address: Address, account: AccountInfo) {
         self.history.get_mut().record_account(address);
         self.cache_db.insert_account_info(address, account)
@@ -349,7 +350,7 @@ impl<N: Network> MaybeFullDatabase for ForkedDatabase<N> {
     }
 }
 
-impl<N: Network> MaybeForkedDatabase for ForkedDatabase<N> {
+impl MaybeForkedDatabase for ForkedDatabase<AnyNetwork> {
     fn maybe_flush_cache(&self) -> Result<(), String> {
         self.flush_cache();
         Ok(())
@@ -357,6 +358,22 @@ impl<N: Network> MaybeForkedDatabase for ForkedDatabase<N> {
 
     fn maybe_inner(&self) -> Result<&BlockchainDb, String> {
         Ok(self.inner())
+    }
+
+    fn maybe_set_fork_source(
+        &self,
+        provider: RetryProvider,
+        source_id: B256,
+    ) -> Result<(), String> {
+        // The cache keeps the first endpoint's file, so its label must stop matching that
+        // endpoint for good, also after switching back to it.
+        let mut meta = self.db.meta().write();
+        if meta.source_id != Some(source_id) {
+            let previous = meta.source_id.unwrap_or_default();
+            meta.source_id = Some(keccak256([previous, source_id].concat()));
+        }
+        drop(meta);
+        self.cache_db.db.backend.set_provider(provider).map_err(|err| err.to_string())
     }
 }
 
@@ -476,7 +493,6 @@ impl<N: Network> MaybeFullDatabase for ForkDbStateSnapshot<N> {
 mod tests {
     use super::*;
     use crate::eth::backend::{db::BlockchainDbMeta, mem::in_memory_db::MemDb};
-    use alloy_network::AnyNetwork;
     use alloy_primitives::address;
     use alloy_provider::ProviderBuilder;
     use alloy_transport::mock::Asserter;

@@ -1837,7 +1837,7 @@ impl NodeConfig {
         Ok((db, Some(fork), replay))
     }
 
-    fn fork_provider(&self, eth_rpc_url: &str) -> Result<RetryProvider> {
+    pub(crate) fn fork_provider(&self, eth_rpc_url: &str) -> Result<RetryProvider> {
         self.fork_provider_builder(eth_rpc_url)
             .build()
             .wrap_err("failed to establish provider to fork url")
@@ -1881,7 +1881,7 @@ impl NodeConfig {
 
     /// Identifies the source of a fork cache by its URLs and the credentials sent to them, so
     /// caches filled with different credentials are not shared.
-    fn fork_source_id(&self, eth_rpc_url: &str) -> B256 {
+    pub(crate) fn fork_source_id(&self, eth_rpc_url: &str) -> B256 {
         let trusted = self.is_trusted_fork_url(eth_rpc_url);
         let headers = if trusted { self.fork_headers.as_slice() } else { &[] };
         let mut encoded = Vec::new();
