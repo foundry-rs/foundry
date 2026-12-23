@@ -44,10 +44,10 @@ impl EquivalenceEnv {
         for word in [&address, &caller, &origin, &coinbase] {
             constraints.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ult, word, address_limit));
         }
-        // The programs' own account and active precompiles cannot call or originate transactions
-        // into the programs.
+        // The programs' own account and precompiles cannot call or originate transactions into the
+        // programs.
         let mut excluded_callers = vec![input.address];
-        excluded_callers.extend(active_precompile_addresses(input.executor.spec_id));
+        excluded_callers.extend(possible_precompile_addresses(&input.executor));
         for &excluded in &excluded_callers {
             let excluded = SymExpr::constant(cx, address_word(excluded));
             for word in [&caller, &origin] {
@@ -447,6 +447,12 @@ impl SymbolicExecutor {
             &state_b.unknown_calls,
         )?);
         constraints.push(mismatch);
+        constraints.extend(self.codeless_unknown_call_axioms(
+            &input.executor,
+            &constraints,
+            &state_a.unknown_calls,
+            &state_b.unknown_calls,
+        )?);
         match self.is_sat_with_state(state_b, &constraints) {
             Ok(true) => self
                 .materialize_equivalence(
@@ -737,9 +743,11 @@ impl SymbolicExecutor {
                 state.constraints.push(ether_fits);
             }
             if to != caller {
-                let callee = state.world.balance_word(cx, executor, target.clone())?;
-                let callee = SymExpr::binop(cx, SymBinOp::Add, callee, moved);
-                state.world.set_balance_word(to, callee);
+                if moved.as_const() != Some(U256::ZERO) {
+                    let callee = state.world.balance_word(cx, executor, target.clone())?;
+                    let callee = SymExpr::binop(cx, SymBinOp::Add, callee, moved);
+                    state.world.set_balance_word(to, callee);
+                }
                 state.world.record_symbolic_code_account(target.clone(), to);
             }
             let balance = SymExpr::binop(cx, SymBinOp::Add, left, ether_in.clone());
@@ -823,6 +831,110 @@ impl SymbolicExecutor {
             }
         }
         Ok(None)
+    }
+
+    /// Returns constraints encoding that a call into a codeless, non-precompile unknown account
+    /// while the unknown external world is unchanged from the initial state succeeds with empty
+    /// return data and no external side effects (leaving `unknown_world` unchanged when it
+    /// transfers no value).
+    ///
+    /// Requiring `call.world == unknown_world_0` ensures an earlier state-changing unknown call
+    /// could not have deployed code at the target (zero-value codeless calls still chain because
+    /// the second implication equates `world_after == call.world`). Excluding possible
+    /// precompiles ensures symbolic targets that can name one (whose `EXTCODESIZE` is zero) are
+    /// not collapsed to empty-account calls.
+    ///
+    /// Only constrains calls whose target's `codesize_*` symbol appears in `constraints`, so
+    /// paths without `EXTCODESIZE` pay nothing.
+    fn codeless_unknown_call_axioms(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        constraints: &[SymBoolExpr],
+        calls_a: &[UnknownCall],
+        calls_b: &[UnknownCall],
+    ) -> Result<Vec<SymBoolExpr>, SymbolicError> {
+        if calls_a.is_empty() && calls_b.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut path_vars = SymbolicVars::default();
+        for constraint in constraints {
+            constraint.collect_vars(&mut path_vars);
+        }
+        if !path_vars.iter().any(|&sym| self.cx.symbol_name(sym).starts_with("codesize_")) {
+            return Ok(Vec::new());
+        }
+
+        let initial_world = SymExpr::var(&mut self.cx, "unknown_world_0");
+        let precompile_ranges = address_ranges(&possible_precompile_addresses(executor));
+        let mut axioms = Vec::new();
+        let mut seen = HashSet::<(SymExpr, SymExpr)>::default();
+        for call in calls_a.iter().chain(calls_b) {
+            let key = (call.success.clone(), call.output_len.clone());
+            if seen.contains(&key) {
+                continue;
+            }
+            let mut world = call.caller_world.clone();
+            let codesize = world.extcode_size_word(&mut self.cx, executor, call.target.clone())?;
+            let mut cs_vars = SymbolicVars::default();
+            codesize.collect_eval_vars(&mut cs_vars);
+            if !cs_vars.iter().any(|&sym| {
+                path_vars.contains(&sym) && self.cx.symbol_name(sym).starts_with("codesize_")
+            }) {
+                continue;
+            }
+            let no_code = SymBoolExpr::eq_word_const(&mut self.cx, &codesize, U256::ZERO);
+            let target = call.target.clone().address_operand(&mut self.cx);
+            let mut antecedent = Vec::with_capacity(2 + precompile_ranges.len());
+            antecedent.push(no_code);
+            antecedent.push(SymBoolExpr::eq(
+                &mut self.cx,
+                call.world.clone(),
+                initial_world.clone(),
+            ));
+            for &(lo, hi) in &precompile_ranges {
+                if lo == hi {
+                    antecedent.push(
+                        SymBoolExpr::eq_word_const(&mut self.cx, &target, lo).not(&mut self.cx),
+                    );
+                } else {
+                    let below =
+                        SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Ult, &target, lo);
+                    let above =
+                        SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Ugt, &target, hi);
+                    antecedent.push(SymBoolExpr::or(&mut self.cx, vec![below, above]));
+                }
+            }
+            let antecedent = SymBoolExpr::and(&mut self.cx, antecedent);
+            if antecedent.as_const() == Some(false) {
+                continue;
+            }
+            seen.insert(key);
+            let one = SymExpr::one(&mut self.cx);
+            let zero = SymExpr::zero(&mut self.cx);
+            let mut effects = vec![
+                SymBoolExpr::eq(&mut self.cx, call.success.clone(), one),
+                SymBoolExpr::eq(&mut self.cx, call.output_len.clone(), zero.clone()),
+            ];
+            if let Some(ether_in) = &call.ether_in {
+                effects.push(SymBoolExpr::eq(&mut self.cx, ether_in.clone(), zero));
+            }
+            let not_antecedent = antecedent.clone().not(&mut self.cx);
+            let effects = SymBoolExpr::and(&mut self.cx, effects);
+            axioms.push(SymBoolExpr::or(&mut self.cx, vec![not_antecedent, effects]));
+
+            if let Some(world_after) = &call.world_after {
+                let zero_value = SymBoolExpr::eq_word_const(&mut self.cx, &call.value, U256::ZERO);
+                if zero_value.as_const() != Some(false) {
+                    let zero_value_ant =
+                        SymBoolExpr::and(&mut self.cx, vec![antecedent, zero_value]);
+                    let not_ant = zero_value_ant.not(&mut self.cx);
+                    let same_world =
+                        SymBoolExpr::eq(&mut self.cx, world_after.clone(), call.world.clone());
+                    axioms.push(SymBoolExpr::or(&mut self.cx, vec![not_ant, same_world]));
+                }
+            }
+        }
+        Ok(axioms)
     }
 
     /// Returns the constraints that make unknown code one fixed function: the n-th call of A and
@@ -1279,4 +1391,31 @@ fn words_equal(cx: &mut SymCx, a: &SymBytes, b: &SymBytes) -> SymBoolExpr {
         }
     }
     SymBoolExpr::and(cx, same)
+}
+
+/// Returns the addresses that may hold a precompile, in address order: those of the hardfork and
+/// the configured network, and `P256VERIFY`, which BSC has before Osaka, as the chain ID is
+/// symbolic.
+fn possible_precompile_addresses(executor: &ExecutorView<'_>) -> Vec<Address> {
+    let mut addresses = active_precompile_addresses(executor.spec_id);
+    addresses.extend_from_slice(&executor.network_precompiles);
+    addresses.push(P256VERIFY_ADDRESS);
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
+/// Coalesces sorted, distinct addresses into inclusive `[lo, hi]` word ranges.
+fn address_ranges(addresses: &[Address]) -> Vec<(U256, U256)> {
+    let mut ranges = Vec::<(U256, U256)>::new();
+    for word in addresses.iter().copied().map(address_word) {
+        if let Some((_, hi)) = ranges.last_mut()
+            && *hi + U256::ONE == word
+        {
+            *hi = word;
+        } else {
+            ranges.push((word, word));
+        }
+    }
+    ranges
 }
