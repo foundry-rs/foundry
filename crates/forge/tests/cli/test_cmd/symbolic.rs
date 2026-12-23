@@ -13336,6 +13336,115 @@ contract FullPrecisionMulDivTest {
             for { let i := 0 } lt(i, 32) { i := add(i, 1) } { y := or(y, shl(mul(8, sub(31, i)), byte(i, w))) }
         }
         assert(y == w);
+
+        uint256 r;
+        uint256 ry;
+        assembly ("memory-safe") {
+            r := shr(3, x)
+            for { let i := 0 } lt(i, 32) { i := add(i, 1) } { ry := or(ry, shl(mul(8, sub(31, i)), byte(i, r))) }
+        }
+        assert(ry == r);
+
+        uint256 m;
+        uint256 my;
+        assembly ("memory-safe") {
+            m := and(shr(64, x), 0xffffffff)
+            for { let i := 0 } lt(i, 32) { i := add(i, 1) } { my := or(my, shl(mul(8, sub(31, i)), byte(i, m))) }
+        }
+        assert(my == m);
+
+        uint256 sw = uint160(x >> 64);
+        uint256 sr;
+        for (uint256 k; k < 256; k += 8) {
+            sr |= uint256(uint8(sw >> k)) << k;
+        }
+        assert(sr == sw);
+    }
+
+    function proveLeftShiftedWordRebuildsFromBytes(uint256 x) external pure {
+        uint256 ls = x << 4;
+        uint256 lr;
+        for (uint256 k; k < 256; k += 8) {
+            lr |= uint256(uint8(ls >> k)) << k;
+        }
+        assert(lr == ls);
+
+        uint256 ls8 = x << 8;
+        uint256 lr8;
+        for (uint256 k; k < 256; k += 8) {
+            lr8 |= uint256(uint8(ls8 >> k)) << k;
+        }
+        assert(lr8 == ls8);
+
+        uint256 memRebuilt;
+        assembly ("memory-safe") {
+            for { let i := 0 } lt(i, 32) { i := add(i, 1) } {
+                mstore8(i, and(shr(mul(8, sub(31, i)), ls), 0xff))
+            }
+            memRebuilt := mload(0)
+        }
+        assert(memRebuilt == ls);
+
+        uint256 splitWord = x << 32;
+        uint256 splitRebuilt;
+        assembly ("memory-safe") {
+            mstore(0x80, splitWord)
+            mcopy(0xa0, 0x80, 12)
+            mcopy(0xac, 0x8c, 20)
+            splitRebuilt := mload(0xa0)
+        }
+        assert(splitRebuilt == splitWord);
+    }
+
+    function proveShiftedWordRebuildMulMod(uint256 x, uint256 z, uint256 d) external pure {
+        uint256 w = x << 4;
+        uint256 y;
+        for (uint256 k; k < 256; k += 8) {
+            y |= uint256(uint8(w >> k)) << k;
+        }
+        assert(y == w);
+        assert(mulmod(y, z, d) == mulmod(w, z, d));
+    }
+
+    function proveNestedShiftRebuildMulMod(uint256 x, uint256 z, uint256 d) external pure {
+        uint256 w;
+        uint256 y;
+        assembly ("memory-safe") {
+            w := shl(8, shl(4, x))
+            for { let k := 0 } lt(k, 256) { k := add(k, 8) } { y := or(y, shl(k, and(shr(k, w), 0xff))) }
+        }
+        assert(mulmod(y, z, d) == mulmod(w, z, d));
+    }
+
+    function proveThreePieceCopyMulMod(uint256 x, uint256 z, uint256 d) external pure {
+        uint256 w = x << 4;
+        uint256 y;
+        assembly ("memory-safe") {
+            mstore(0x80, w)
+            mcopy(0xa0, 0x80, 3)
+            mcopy(0xa3, 0x83, 10)
+            mcopy(0xad, 0x8d, 19)
+            y := mload(0xa0)
+        }
+        assert(mulmod(y, z, d) == mulmod(w, z, d));
+    }
+
+    function proveRebuildWithByteOfOtherShift(uint256 x) external pure {
+        uint256 w = x << 4;
+        uint256 y;
+        for (uint256 k; k < 256; k += 8) {
+            y |= uint256(uint8((k == 64 ? x << 5 : w) >> k)) << k;
+        }
+        assert(y == w);
+    }
+
+    function proveRebuildWithoutOneByte(uint256 x) external pure {
+        uint256 w = x << 4;
+        uint256 y;
+        for (uint256 k; k < 256; k += 8) {
+            if (k != 64) y |= uint256(uint8(w >> k)) << k;
+        }
+        assert(y == w);
     }
 
     function low128(uint256 x) internal pure returns (uint256 y) {
@@ -13649,6 +13758,10 @@ contract FullPrecisionMulDivTest {
             ("proveNarrowedOperandSpellings", "uint256,uint256,uint256"),
             ("proveBoundedNarrowedOperand", "uint256,uint256,uint256"),
             ("proveShiftedWordRebuildsFromItsBytes", "uint256"),
+            ("proveLeftShiftedWordRebuildsFromBytes", "uint256"),
+            ("proveShiftedWordRebuildMulMod", "uint256,uint256,uint256"),
+            ("proveNestedShiftRebuildMulMod", "uint256,uint256,uint256"),
+            ("proveThreePieceCopyMulMod", "uint256,uint256,uint256"),
         ] {
             assert_pass_without_smt(&output, &format!("{name}({args})"), optimized);
         }
@@ -13667,6 +13780,8 @@ contract FullPrecisionMulDivTest {
             ("proveLoweredZeroCheckWithSwappedBorrow", "uint256,uint256"),
             ("proveNarrowedOperandIsTheOperand", "uint256"),
             ("proveReversedShiftPairIsTheLowMask", "uint256"),
+            ("proveRebuildWithByteOfOtherShift", "uint256"),
+            ("proveRebuildWithoutOneByte", "uint256"),
             ("proveSoladyMulDivPow2DenominatorFitsAsZero", "uint256,uint256"),
             ("proveSolmateGuardedHighWordIsZeroOnlyAtZero", "uint256,uint256"),
             ("proveSolmateGuardKeepsOtherHighWord", "uint256,uint256,uint256"),
