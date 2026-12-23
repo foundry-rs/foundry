@@ -10,61 +10,64 @@ use alloy_provider::Provider;
 use alloy_rpc_types::{BlockNumberOrTag, Index, TransactionRequest};
 use alloy_serde::WithOtherFields;
 use anvil::{NodeConfig, spawn};
+use foundry_common::provider::{RetryProvider, RetryProviderWithSigner};
 use foundry_test_utils::rpc::spawn_rpc_proxy_canned_method;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
+use std::{fmt::Debug, sync::atomic::Ordering};
 
-/// Mines a block holding a single transfer and returns its hash, number and transaction hash.
-async fn mine_block_with_transfer(handle: &anvil::NodeHandle) -> (B256, u64, B256) {
+/// Returns a provider signing with the first dev account, and a one-wei transfer from it.
+fn signer_and_transfer(
+    handle: &anvil::NodeHandle,
+) -> (RetryProviderWithSigner, WithOtherFields<TransactionRequest>) {
     let wallet = handle.dev_wallets().next().unwrap();
     let sender = wallet.address();
     let signer: EthereumWallet = wallet.into();
     let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
+    let tx = TransactionRequest::default()
+        .with_from(sender)
+        .with_to(Address::repeat_byte(0x11))
+        .with_value(U256::ONE);
+    (provider, WithOtherFields::new(tx))
+}
 
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(
-            TransactionRequest::default()
-                .with_from(sender)
-                .with_to(Address::repeat_byte(0x11))
-                .with_value(U256::ONE),
-        ))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+/// Mines a block holding a single transfer and returns its hash, number and transaction hash.
+async fn mine_block_with_transfer(handle: &anvil::NodeHandle) -> (B256, u64, B256) {
+    let (provider, tx) = signer_and_transfer(handle);
+    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
 
     let block = provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
     (block.header.hash, block.header.number, receipt.transaction_hash)
 }
 
+async fn request<P, R>(provider: &RetryProvider, method: &'static str, params: P) -> R
+where
+    P: Serialize + Clone + Debug + Send + Sync + Unpin + 'static,
+    R: DeserializeOwned + Debug + Send + Sync + Unpin + 'static,
+{
+    provider.client().request(method, params).await.unwrap()
+}
+
+fn tx_hash(tx: Option<Value>) -> B256 {
+    tx.expect("expected a transaction")["hash"].as_str().unwrap().parse().unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn transaction_by_block_hash_and_index_matches_the_mined_transaction() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-    let (block_hash, _number, tx_hash) = mine_block_with_transfer(&handle).await;
+    let (block_hash, _number, expected) = mine_block_with_transfer(&handle).await;
     let provider = handle.http_provider();
+    let method = "eth_getTransactionByBlockHashAndIndex";
 
-    let tx: Option<Value> = provider
-        .client()
-        .request("eth_getTransactionByBlockHashAndIndex", (block_hash, Index::from(0)))
-        .await
-        .unwrap();
-    let tx = tx.expect("expected a transaction at index 0");
-    assert_eq!(tx["hash"].as_str().unwrap().parse::<B256>().unwrap(), tx_hash);
+    let tx: Option<Value> = request(&provider, method, (block_hash, Index::from(0))).await;
+    assert_eq!(tx_hash(tx), expected);
 
     // Indexing past the end of the block is not an error.
-    let missing: Option<Value> = provider
-        .client()
-        .request("eth_getTransactionByBlockHashAndIndex", (block_hash, Index::from(1)))
-        .await
-        .unwrap();
+    let missing: Option<Value> = request(&provider, method, (block_hash, Index::from(1))).await;
     assert_eq!(missing, None);
 
-    let unknown_block: Option<Value> = provider
-        .client()
-        .request("eth_getTransactionByBlockHashAndIndex", (B256::random(), Index::from(0)))
-        .await
-        .unwrap();
+    let unknown_block: Option<Value> =
+        request(&provider, method, (B256::random(), Index::from(0))).await;
     assert_eq!(unknown_block, None);
 }
 
@@ -73,85 +76,49 @@ async fn raw_transaction_by_block_and_index_matches_by_hash() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let (block_hash, number, tx_hash) = mine_block_with_transfer(&handle).await;
     let provider = handle.http_provider();
+    let number = BlockNumberOrTag::Number(number);
 
     let expected: Option<Bytes> =
-        provider.client().request("eth_getRawTransactionByHash", (tx_hash,)).await.unwrap();
+        request(&provider, "eth_getRawTransactionByHash", (tx_hash,)).await;
     let expected = expected.expect("expected a raw transaction");
 
-    let by_hash: Option<Bytes> = provider
-        .client()
-        .request("eth_getRawTransactionByBlockHashAndIndex", (block_hash, Index::from(0)))
-        .await
-        .unwrap();
+    let by_hash: Option<Bytes> = request(
+        &provider,
+        "eth_getRawTransactionByBlockHashAndIndex",
+        (block_hash, Index::from(0)),
+    )
+    .await;
     assert_eq!(by_hash, Some(expected.clone()));
 
-    let by_number: Option<Bytes> = provider
-        .client()
-        .request(
-            "eth_getRawTransactionByBlockNumberAndIndex",
-            (BlockNumberOrTag::Number(number), Index::from(0)),
-        )
-        .await
-        .unwrap();
+    let method = "eth_getRawTransactionByBlockNumberAndIndex";
+    let by_number: Option<Bytes> = request(&provider, method, (number, Index::from(0))).await;
     assert_eq!(by_number, Some(expected));
 
     // Out-of-range indices report no transaction rather than failing.
-    let missing: Option<Bytes> = provider
-        .client()
-        .request(
-            "eth_getRawTransactionByBlockNumberAndIndex",
-            (BlockNumberOrTag::Number(number), Index::from(7)),
-        )
-        .await
-        .unwrap();
+    let missing: Option<Bytes> = request(&provider, method, (number, Index::from(7))).await;
     assert_eq!(missing, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_transaction_by_block_number_and_index() {
     let (api, handle) = spawn(NodeConfig::test()).await;
-    let wallet = handle.dev_wallets().next().unwrap();
-    let sender = wallet.address();
-    let signer: EthereumWallet = wallet.into();
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
+    let (provider, tx) = signer_and_transfer(&handle);
     api.anvil_set_auto_mine(false).await.unwrap();
 
-    let pending = provider
-        .send_transaction(WithOtherFields::new(
-            TransactionRequest::default()
-                .with_from(sender)
-                .with_to(Address::repeat_byte(0x11))
-                .with_value(U256::ONE),
-        ))
-        .await
-        .unwrap()
-        .register()
-        .await
-        .unwrap();
-    let tx_hash = *pending.tx_hash();
+    let pending = provider.send_transaction(tx).await.unwrap().register().await.unwrap();
+    let expected_hash = *pending.tx_hash();
+    let provider = handle.http_provider();
+    let pending = (BlockNumberOrTag::Pending, Index::from(0));
 
-    let tx: Option<Value> = provider
-        .client()
-        .request(
-            "eth_getTransactionByBlockNumberAndIndex",
-            (BlockNumberOrTag::Pending, Index::from(0)),
-        )
-        .await
-        .unwrap();
-    let tx = tx.expect("expected a pending transaction at index 0");
-    assert_eq!(tx["hash"].as_str().unwrap().parse::<B256>().unwrap(), tx_hash);
+    let tx: Option<Value> =
+        request(&provider, "eth_getTransactionByBlockNumberAndIndex", pending).await;
+    assert_eq!(tx_hash(tx), expected_hash);
 
     let expected: Option<Bytes> =
-        provider.client().request("eth_getRawTransactionByHash", (tx_hash,)).await.unwrap();
+        request(&provider, "eth_getRawTransactionByHash", (expected_hash,)).await;
     let expected = expected.expect("expected a raw pending transaction");
-    let raw: Option<Bytes> = provider
-        .client()
-        .request(
-            "eth_getRawTransactionByBlockNumberAndIndex",
-            (BlockNumberOrTag::Pending, Index::from(0)),
-        )
-        .await
-        .unwrap();
+    let raw: Option<Bytes> =
+        request(&provider, "eth_getRawTransactionByBlockNumberAndIndex", pending).await;
     assert_eq!(raw, Some(expected));
 }
 
@@ -162,34 +129,18 @@ async fn uncle_endpoints_report_no_uncles() {
 
     api.mine_one().await.unwrap();
     let block = provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
-    let (hash, number) = (block.header.hash, block.header.number);
+    let (hash, number) = (block.header.hash, BlockNumberOrTag::Number(block.header.number));
 
-    let count: U256 =
-        provider.client().request("eth_getUncleCountByBlockHash", (hash,)).await.unwrap();
+    let count: U256 = request(&provider, "eth_getUncleCountByBlockHash", (hash,)).await;
+    assert_eq!(count, U256::ZERO);
+    let count: U256 = request(&provider, "eth_getUncleCountByBlockNumber", (number,)).await;
     assert_eq!(count, U256::ZERO);
 
-    let count: U256 = provider
-        .client()
-        .request("eth_getUncleCountByBlockNumber", (BlockNumberOrTag::Number(number),))
-        .await
-        .unwrap();
-    assert_eq!(count, U256::ZERO);
-
-    let uncle: Option<Value> = provider
-        .client()
-        .request("eth_getUncleByBlockHashAndIndex", (hash, Index::from(0)))
-        .await
-        .unwrap();
+    let uncle: Option<Value> =
+        request(&provider, "eth_getUncleByBlockHashAndIndex", (hash, Index::from(0))).await;
     assert_eq!(uncle, None);
-
-    let uncle: Option<Value> = provider
-        .client()
-        .request(
-            "eth_getUncleByBlockNumberAndIndex",
-            (BlockNumberOrTag::Number(number), Index::from(0)),
-        )
-        .await
-        .unwrap();
+    let uncle: Option<Value> =
+        request(&provider, "eth_getUncleByBlockNumberAndIndex", (number, Index::from(0))).await;
     assert_eq!(uncle, None);
 }
 
@@ -230,14 +181,12 @@ async fn test_fork_uncle_by_index_skips_locally_mined_blocks() {
     api.mine_one().await.unwrap();
     let local = provider.get_block_number().await.unwrap();
 
-    let uncle: Option<Value> = provider
-        .client()
-        .request(
-            "eth_getUncleByBlockNumberAndIndex",
-            (BlockNumberOrTag::Number(local), Index::from(0)),
-        )
-        .await
-        .unwrap();
+    let uncle: Option<Value> = request(
+        &provider,
+        "eth_getUncleByBlockNumberAndIndex",
+        (BlockNumberOrTag::Number(local), Index::from(0)),
+    )
+    .await;
     assert_eq!(uncle, None);
     assert_eq!(calls.load(Ordering::Relaxed), 0, "locally mined block should not be forwarded");
 }
