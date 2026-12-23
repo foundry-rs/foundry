@@ -99,7 +99,19 @@ const WORD: &str = "115792089237316195423570985008687907853269984665640564039457
 const HALF: &str = "57896044618658097711785492504343953926634992332820282019728792003956564819968";
 
 /// Maximum unshared recursion depth accepted by [`IntWriter`] before falling back to bit-vectors.
-const MAX_INT_EXPR_DEPTH: usize = 512;
+///
+/// Deep unshared arithmetic chains (such as `add(div(mul(v, y), 3), x)` repeated thousands of
+/// times) would otherwise exhaust the call stack; `2048` keeps recursion safely within default
+/// 2 MiB test/worker thread stacks in debug builds while still encoding ~680-step unshared chains.
+const MAX_INT_EXPR_DEPTH: usize = 2048;
+
+struct DepthGuard<'a>(&'a Cell<usize>);
+
+impl Drop for DepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
 
 struct IntWriter<'a> {
     cx: &'a SymCx,
@@ -352,12 +364,9 @@ impl IntBounds {
                 }
             }
             SymExprKind::BinOp(SymBinOp::Sub, left, right) => {
-                let (l_min, l_max) = self.cached_interval(left);
-                let (r_min, r_max) = self.cached_interval(right);
-                let no_underflow = l_min >= r_max
-                    || self.order_le.contains(&(right.clone(), left.clone()))
-                    || Self::is_min_of(right, left);
-                if no_underflow {
+                if self.sub_no_underflow(left, right) {
+                    let (l_min, l_max) = self.cached_interval(left);
+                    let (r_min, r_max) = self.cached_interval(right);
                     (l_min.saturating_sub(r_max), l_max.saturating_sub(r_min))
                 } else {
                     (U256::ZERO, U256::MAX)
@@ -458,18 +467,13 @@ struct SignedView {
 }
 
 impl IntWriter<'_> {
-    fn with_depth<T>(
-        &self,
-        f: impl FnOnce() -> Result<T, &'static str>,
-    ) -> Result<T, &'static str> {
+    fn enter_depth(&self) -> Result<DepthGuard<'_>, &'static str> {
         let depth = self.depth.get();
         if depth >= MAX_INT_EXPR_DEPTH {
             return Err("expression depth exceeds integer encoding limit");
         }
         self.depth.set(depth + 1);
-        let res = f();
-        self.depth.set(depth);
-        res
+        Ok(DepthGuard(&self.depth))
     }
 
     fn expr(&self, expr: &SymExpr) -> Result<String, &'static str> {
@@ -480,67 +484,75 @@ impl IntWriter<'_> {
     }
 
     fn expr_kind(&self, expr: &SymExpr) -> Result<String, &'static str> {
-        self.with_depth(|| {
-            if matches!(
-                expr.kind(),
-                SymExprKind::Ite(..)
-                    | SymExprKind::BinOp(
-                        SymBinOp::Add
-                            | SymBinOp::Sub
-                            | SymBinOp::Mul
-                            | SymBinOp::SDiv
-                            | SymBinOp::SRem,
-                        ..
-                    )
-            ) && let Some(view) = self.signed_view(expr)?
-                && view.sign_extended
-            {
-                return self.word_of_signed(&view);
+        let _guard = self.enter_depth()?;
+        if matches!(
+            expr.kind(),
+            SymExprKind::Ite(..)
+                | SymExprKind::BinOp(
+                    SymBinOp::Add | SymBinOp::Sub | SymBinOp::Mul | SymBinOp::SDiv | SymBinOp::SRem,
+                    ..
+                )
+        ) && let Some(view) = self.signed_view(expr)?
+            && view.sign_extended
+        {
+            return self.word_of_signed(&view);
+        }
+        Ok(match expr.kind() {
+            SymExprKind::Const(value) => value.to_string(),
+            SymExprKind::Var(symbol)
+            | SymExprKind::Keccak { name: symbol, .. }
+            | SymExprKind::Hash { name: symbol, .. } => self.cx.symbol_name(*symbol).to_string(),
+            SymExprKind::GasLeft(_) => return Err("gasleft"),
+            SymExprKind::Not(value) => format!("(- {} {})", U256::MAX, self.expr(value)?),
+            SymExprKind::BinOp(op, left, right) => self.binop(*op, left, right)?,
+            SymExprKind::TernOp(op, left, right, modulus) => {
+                self.ternop(*op, left, right, modulus)?
             }
-            Ok(match expr.kind() {
-                SymExprKind::Const(value) => value.to_string(),
-                SymExprKind::Var(symbol)
-                | SymExprKind::Keccak { name: symbol, .. }
-                | SymExprKind::Hash { name: symbol, .. } => {
-                    self.cx.symbol_name(*symbol).to_string()
-                }
-                SymExprKind::GasLeft(_) => return Err("gasleft"),
-                SymExprKind::Not(value) => format!("(- {} {})", U256::MAX, self.expr(value)?),
-                SymExprKind::BinOp(op, left, right) => self.binop(*op, left, right)?,
-                SymExprKind::TernOp(op, left, right, modulus) => {
-                    let (a, b) = (self.expr(left)?, self.expr(right)?);
-                    let value = |m: &str| self.ternop_nonzero(*op, left, right, &a, &b, m);
-                    if self.bounds.interval(modulus).0.is_zero() {
-                        self.with_lets(&[modulus], |[m]| {
-                            Ok(format!("(ite (= {m} 0) 0 {})", value(&m)))
-                        })?
-                    } else {
-                        value(&self.expr(modulus)?)
-                    }
-                }
-                SymExprKind::Ite(cond, left, right) => {
-                    // `ite(x >= y, x - y, else)` and `ite(x < y, then, x - y)` never underflow in
-                    // their guarded arm.
-                    let then_term = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = left.kind()
-                        && !self.plan.expr_visits.get(left).is_some_and(|v| v.binding.is_some())
-                        && Self::cond_implies_ge(cond, l, r)
-                    {
-                        format!("(- {} {})", self.expr(l)?, self.expr(r)?)
-                    } else {
-                        self.expr(left)?
-                    };
-                    let else_term = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = right.kind()
-                        && !self.plan.expr_visits.get(right).is_some_and(|v| v.binding.is_some())
-                        && Self::not_cond_implies_ge(cond, l, r)
-                    {
-                        format!("(- {} {})", self.expr(l)?, self.expr(r)?)
-                    } else {
-                        self.expr(right)?
-                    };
-                    format!("(ite {} {} {})", self.bool(cond)?, then_term, else_term)
-                }
-            })
+            SymExprKind::Ite(cond, left, right) => self.ite(cond, left, right)?,
         })
+    }
+
+    fn ternop(
+        &self,
+        op: SymTernOp,
+        left: &SymExpr,
+        right: &SymExpr,
+        modulus: &SymExpr,
+    ) -> Result<String, &'static str> {
+        let (a, b) = (self.expr(left)?, self.expr(right)?);
+        let value = |m: &str| self.ternop_nonzero(op, left, right, &a, &b, m);
+        if self.bounds.interval(modulus).0.is_zero() {
+            self.with_lets(&[modulus], |[m]| Ok(format!("(ite (= {m} 0) 0 {})", value(&m))))
+        } else {
+            Ok(value(&self.expr(modulus)?))
+        }
+    }
+
+    fn ite(
+        &self,
+        cond: &SymBoolExpr,
+        left: &SymExpr,
+        right: &SymExpr,
+    ) -> Result<String, &'static str> {
+        // `ite(x >= y, x - y, else)` and `ite(x < y, then, x - y)` never underflow in their
+        // guarded arm.
+        let then_term = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = left.kind()
+            && !self.plan.expr_visits.get(left).is_some_and(|v| v.binding.is_some())
+            && Self::cond_implies_ge(cond, l, r)
+        {
+            format!("(- {} {})", self.expr(l)?, self.expr(r)?)
+        } else {
+            self.expr(left)?
+        };
+        let else_term = if let SymExprKind::BinOp(SymBinOp::Sub, l, r) = right.kind()
+            && !self.plan.expr_visits.get(right).is_some_and(|v| v.binding.is_some())
+            && Self::not_cond_implies_ge(cond, l, r)
+        {
+            format!("(- {} {})", self.expr(l)?, self.expr(r)?)
+        } else {
+            self.expr(right)?
+        };
+        Ok(format!("(ite {} {} {})", self.bool(cond)?, then_term, else_term))
     }
 
     fn ternop_nonzero(
@@ -600,17 +612,14 @@ impl IntWriter<'_> {
                 let (_, r_max) = self.bounds.interval(right);
                 if l_max.checked_add(r_max).is_some() {
                     format!("(+ {} {})", self.expr(left)?, self.expr(right)?)
-                } else if let Some(other) = (right.as_const() == Some(U256::MAX))
-                    .then_some(left)
-                    .or_else(|| (left.as_const() == Some(U256::MAX)).then_some(right))
-                {
-                    let (min, _) = self.bounds.interval(other);
+                } else if right.as_const() == Some(U256::MAX) {
+                    let (min, _) = self.bounds.interval(left);
                     if min.is_zero() {
-                        self.with_lets(&[other], |[a]| {
+                        self.with_lets(&[left], |[a]| {
                             Ok(format!("(ite (= {a} 0) {} (- {a} 1))", U256::MAX))
                         })?
                     } else {
-                        format!("(- {} 1)", self.expr(other)?)
+                        format!("(- {} 1)", self.expr(left)?)
                     }
                 } else {
                     format!("(mod (+ {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
@@ -639,10 +648,14 @@ impl IntWriter<'_> {
             SymBinOp::MulHigh => {
                 format!("(div (* {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
             }
-            // A proven nonzero divisor needs no zero case.
-            SymBinOp::UDiv | SymBinOp::URem if !self.bounds.interval(right).0.is_zero() => {
-                let func = if op == SymBinOp::UDiv { "div" } else { "mod" };
-                format!("({func} {} {})", self.expr(left)?, self.expr(right)?)
+            // A proven nonzero divisor needs no zero case for `UDiv`. For `URem`, only elide the
+            // zero guard on nonzero constant divisors: dropping `(ite (= d 0) ...)` on symbolic
+            // `URem` divisors causes z3 5.3.2 to return unknown on `(mod (* a b) d)`.
+            SymBinOp::UDiv if !self.bounds.interval(right).0.is_zero() => {
+                format!("(div {} {})", self.expr(left)?, self.expr(right)?)
+            }
+            SymBinOp::URem if right.as_const().is_some_and(|divisor| !divisor.is_zero()) => {
+                format!("(mod {} {})", self.expr(left)?, self.expr(right)?)
             }
             SymBinOp::UDiv => {
                 let a = self.expr(left)?;
@@ -653,6 +666,19 @@ impl IntWriter<'_> {
             SymBinOp::URem => self.with_lets(&[left, right], |[a, b]| {
                 Ok(format!("(ite (= {b} 0) {a} (mod {a} {b}))"))
             })?,
+            SymBinOp::SDiv | SymBinOp::SRem => self.binop_signed_div_rem(op, left, right)?,
+            SymBinOp::And | SymBinOp::Or | SymBinOp::Xor => self.binop_bitwise(op, left, right)?,
+            SymBinOp::Shl | SymBinOp::Shr | SymBinOp::Sar => self.binop_shift(op, left, right)?,
+        })
+    }
+
+    fn binop_signed_div_rem(
+        &self,
+        op: SymBinOp,
+        left: &SymExpr,
+        right: &SymExpr,
+    ) -> Result<String, &'static str> {
+        match op {
             SymBinOp::SDiv => self.with_lets(&[left, right], |[a, b]| {
                 let (x, y) = (signed(&a), signed(&b));
                 // Truncating division: `sign(x * y) * (|x| div |y|)`.
@@ -661,75 +687,83 @@ impl IntWriter<'_> {
                     "(ite (= {b} 0) (ite (>= {a} {HALF}) 1 {}) (mod (ite (= (>= {a} {HALF}) (>= {b} {HALF})) {q} (- {q})) {WORD}))",
                     U256::MAX
                 ))
-            })?,
-            SymBinOp::SRem => self.with_lets(&[left, right], |[a, b]| {
+            }),
+            _ => self.with_lets(&[left, right], |[a, b]| {
                 let (x, y) = (signed(&a), signed(&b));
                 let r = format!("(mod (abs {x}) (abs {y}))");
                 Ok(format!(
                     "(ite (= {b} 0) {a} (mod (ite (>= {a} {HALF}) (- {r}) {r}) {WORD}))"
                 ))
+            }),
+        }
+    }
+
+    fn binop_bitwise(
+        &self,
+        op: SymBinOp,
+        left: &SymExpr,
+        right: &SymExpr,
+    ) -> Result<String, &'static str> {
+        if let Some(mask) = right.as_const().or_else(|| left.as_const()) {
+            let other = if right.as_const().is_some() { left } else { right };
+            return self.with_lets(&[other], |[x]| bitwise_const(op, &x, mask));
+        }
+        if self.is_bit(left) && self.is_bit(right) {
+            return self.with_lets(&[left, right], |[a, b]| {
+                Ok(match op {
+                    SymBinOp::And => format!("(ite (= {a} 1) {b} 0)"),
+                    SymBinOp::Or => format!("(ite (= {a} 1) 1 {b})"),
+                    _ => format!("(ite (= {a} 1) (- 1 {b}) {b})"),
+                })
+            });
+        }
+        // `bit & y` and `bit | y` for a `0`/`1` word and any word `y`.
+        for (bit, word) in [(left, right), (right, left)] {
+            if self.is_bit(bit) {
+                return self.with_lets(&[bit, word], |[a, y]| {
+                    Ok(match op {
+                        SymBinOp::And => format!("(ite (= {a} 1) (mod {y} 2) 0)"),
+                        SymBinOp::Or => format!("(ite (= {a} 1) (+ {y} (- 1 (mod {y} 2))) {y})"),
+                        _ => format!("(ite (= {a} 1) (+ {y} (- 1 (* 2 (mod {y} 2)))) {y})"),
+                    })
+                });
+            }
+        }
+        Err("bitwise operator between symbolic words")
+    }
+
+    fn binop_shift(
+        &self,
+        op: SymBinOp,
+        left: &SymExpr,
+        right: &SymExpr,
+    ) -> Result<String, &'static str> {
+        let Some(shift) = right.as_const() else {
+            return Err("symbolic shift");
+        };
+        let x = self.expr(left)?;
+        if shift >= U256::from(256) {
+            return Ok(match op {
+                SymBinOp::Sar => format!("(ite (>= {x} {HALF}) {} 0)", U256::MAX),
+                _ => "0".to_string(),
+            });
+        }
+        let shift_usize = usize::try_from(shift).expect("checked shift");
+        let factor = U256::ONE << shift_usize;
+        Ok(match op {
+            SymBinOp::Shl => {
+                let (_, l_max) = self.bounds.interval(left);
+                if l_max.leading_zeros() >= shift_usize {
+                    format!("(* {x} {factor})")
+                } else {
+                    format!("(mod (* {x} {factor}) {WORD})")
+                }
+            }
+            SymBinOp::Shr => format!("(div {x} {factor})"),
+            // Integer `div` floors for a positive divisor, as an arithmetic shift does.
+            _ => self.with_lets(&[left], |[x]| {
+                Ok(format!("(mod (div {} {factor}) {WORD})", signed(&x)))
             })?,
-            SymBinOp::And | SymBinOp::Or | SymBinOp::Xor => {
-                if let Some(mask) = right.as_const().or_else(|| left.as_const()) {
-                    let other = if right.as_const().is_some() { left } else { right };
-                    return self.with_lets(&[other], |[x]| bitwise_const(op, &x, mask));
-                }
-                if self.is_bit(left) && self.is_bit(right) {
-                    return self.with_lets(&[left, right], |[a, b]| {
-                        Ok(match op {
-                            SymBinOp::And => format!("(ite (= {a} 1) {b} 0)"),
-                            SymBinOp::Or => format!("(ite (= {a} 1) 1 {b})"),
-                            _ => format!("(ite (= {a} 1) (- 1 {b}) {b})"),
-                        })
-                    });
-                }
-                // `bit & y` and `bit | y` for a `0`/`1` word and any word `y`.
-                for (bit, word) in [(left, right), (right, left)] {
-                    if self.is_bit(bit) {
-                        return self.with_lets(&[bit, word], |[a, y]| {
-                            Ok(match op {
-                                SymBinOp::And => format!("(ite (= {a} 1) (mod {y} 2) 0)"),
-                                SymBinOp::Or => {
-                                    format!("(ite (= {a} 1) (+ {y} (- 1 (mod {y} 2))) {y})")
-                                }
-                                _ => format!(
-                                    "(ite (= {a} 1) (+ {y} (- 1 (* 2 (mod {y} 2)))) {y})"
-                                ),
-                            })
-                        });
-                    }
-                }
-                return Err("bitwise operator between symbolic words");
-            }
-            SymBinOp::Shl | SymBinOp::Shr | SymBinOp::Sar => {
-                let Some(shift) = right.as_const() else {
-                    return Err("symbolic shift");
-                };
-                let x = self.expr(left)?;
-                if shift >= U256::from(256) {
-                    return Ok(match op {
-                        SymBinOp::Sar => format!("(ite (>= {x} {HALF}) {} 0)", U256::MAX),
-                        _ => "0".to_string(),
-                    });
-                }
-                let shift_usize = usize::try_from(shift).expect("checked shift");
-                let factor = U256::ONE << shift_usize;
-                match op {
-                    SymBinOp::Shl => {
-                        let (_, l_max) = self.bounds.interval(left);
-                        if l_max.leading_zeros() >= shift_usize {
-                            format!("(* {x} {factor})")
-                        } else {
-                            format!("(mod (* {x} {factor}) {WORD})")
-                        }
-                    }
-                    SymBinOp::Shr => format!("(div {x} {factor})"),
-                    // Integer `div` floors for a positive divisor, as an arithmetic shift does.
-                    _ => self.with_lets(&[left], |[x]| {
-                        Ok(format!("(mod (div {} {factor}) {WORD})", signed(&x)))
-                    })?,
-                }
-            }
         })
     }
 
@@ -741,46 +775,45 @@ impl IntWriter<'_> {
     }
 
     fn bool_kind(&self, expr: &SymBoolExpr) -> Result<String, &'static str> {
-        self.with_depth(|| {
-            Ok(match expr.kind() {
-                SymBoolExprKind::Const(value) => value.to_string(),
-                SymBoolExprKind::Not(value) => format!("(not {})", self.bool(value)?),
-                SymBoolExprKind::And(values) => {
-                    let terms = values
-                        .iter()
-                        .map(|value| self.bool(value).map(|term| format!(" {term}")))
-                        .collect::<Result<String, _>>()?;
-                    format!("(and{terms})")
+        let _guard = self.enter_depth()?;
+        Ok(match expr.kind() {
+            SymBoolExprKind::Const(value) => value.to_string(),
+            SymBoolExprKind::Not(value) => format!("(not {})", self.bool(value)?),
+            SymBoolExprKind::And(values) => {
+                let terms = values
+                    .iter()
+                    .map(|value| self.bool(value).map(|term| format!(" {term}")))
+                    .collect::<Result<String, _>>()?;
+                format!("(and{terms})")
+            }
+            SymBoolExprKind::Cmp(
+                op @ (SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt),
+                left,
+                right,
+            ) if let Some(a) = self.signed_view(left)?
+                && let Some(b) = self.signed_view(right)?
+                && (a.sign_extended || b.sign_extended) =>
+            {
+                let func = match op {
+                    SymCmpOp::Eq => "=",
+                    SymCmpOp::Slt => "<",
+                    _ => ">",
+                };
+                format!("({func} {} {})", a.term, b.term)
+            }
+            SymBoolExprKind::Cmp(op, left, right) => {
+                let (a, b) = (self.expr(left)?, self.expr(right)?);
+                match op {
+                    SymCmpOp::Eq => format!("(= {a} {b})"),
+                    SymCmpOp::Ult => format!("(< {a} {b})"),
+                    SymCmpOp::Ugt => format!("(> {a} {b})"),
+                    SymCmpOp::Ule => format!("(<= {a} {b})"),
+                    SymCmpOp::Uge => format!("(>= {a} {b})"),
+                    // `a <s b` iff `a + 2^255 < b + 2^255` modulo `2^256`, a linear form.
+                    SymCmpOp::Slt => format!("(< {} {})", flip_sign(&a), flip_sign(&b)),
+                    SymCmpOp::Sgt => format!("(> {} {})", flip_sign(&a), flip_sign(&b)),
                 }
-                SymBoolExprKind::Cmp(
-                    op @ (SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt),
-                    left,
-                    right,
-                ) if let Some(a) = self.signed_view(left)?
-                    && let Some(b) = self.signed_view(right)?
-                    && (a.sign_extended || b.sign_extended) =>
-                {
-                    let func = match op {
-                        SymCmpOp::Eq => "=",
-                        SymCmpOp::Slt => "<",
-                        _ => ">",
-                    };
-                    format!("({func} {} {})", a.term, b.term)
-                }
-                SymBoolExprKind::Cmp(op, left, right) => {
-                    let (a, b) = (self.expr(left)?, self.expr(right)?);
-                    match op {
-                        SymCmpOp::Eq => format!("(= {a} {b})"),
-                        SymCmpOp::Ult => format!("(< {a} {b})"),
-                        SymCmpOp::Ugt => format!("(> {a} {b})"),
-                        SymCmpOp::Ule => format!("(<= {a} {b})"),
-                        SymCmpOp::Uge => format!("(>= {a} {b})"),
-                        // `a <s b` iff `a + 2^255 < b + 2^255` modulo `2^256`, a linear form.
-                        SymCmpOp::Slt => format!("(< {} {})", flip_sign(&a), flip_sign(&b)),
-                        SymCmpOp::Sgt => format!("(> {} {})", flip_sign(&a), flip_sign(&b)),
-                    }
-                }
-            })
+            }
         })
     }
 
@@ -849,7 +882,8 @@ impl IntWriter<'_> {
         if let Some(view) = self.signed_views.borrow().get(expr) {
             return Ok(view.clone());
         }
-        let view = self.with_depth(|| self.signed_view_kind(expr))?;
+        let _guard = self.enter_depth()?;
+        let view = self.signed_view_kind(expr)?;
         self.signed_views.borrow_mut().insert(expr.clone(), view.clone());
         Ok(view)
     }

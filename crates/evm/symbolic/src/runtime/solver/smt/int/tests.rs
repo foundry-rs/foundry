@@ -52,10 +52,33 @@ fn boundary_words() -> Vec<U256> {
     ]
 }
 
-/// Pins the variables of `expr` to `values` and asserts `r = expr`.
+/// Evaluates `expr` under optional symbolic `assumptions`, then pins the variables to `values`
+/// after encoding so `IntBounds` only sees `assumptions` (never the concrete pins).
 struct Case {
     expr: SymExpr,
+    assumptions: Vec<SymBoolExpr>,
     values: Vec<(SymExpr, U256)>,
+}
+
+impl Case {
+    fn new(expr: SymExpr, values: Vec<(SymExpr, U256)>) -> Self {
+        Self { expr, assumptions: Vec::new(), values }
+    }
+
+    fn with_assumptions(
+        expr: SymExpr,
+        assumptions: Vec<SymBoolExpr>,
+        values: Vec<(SymExpr, U256)>,
+    ) -> Self {
+        Self { expr, assumptions, values }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Z3Outcome {
+    Sat(U256),
+    Unsat,
+    Unknown,
 }
 
 #[test]
@@ -74,7 +97,7 @@ fn int_encoding_matches_bit_vectors_on_random_expressions() {
     while cases.len() < samples {
         let expr = generator.word(DEPTH);
         let values = vars.iter().map(|var| (var.clone(), generator.rng.word())).collect();
-        cases.push(Case { expr, values });
+        cases.push(Case::new(expr, values));
     }
     assert_same_values(&mut cx, &cases, &format!("seed {seed:#x}"));
 }
@@ -95,29 +118,29 @@ fn int_encoding_matches_bit_vectors_on_boundary_operands() {
                 // Symbolic and constant right operands take different encodings.
                 for right in [&y, &constant] {
                     let expr = cx.mk_expr_kind(SymExprKind::BinOp(op, x.clone(), right.clone()));
-                    cases.push(Case { expr, values: pinned.clone() });
+                    cases.push(Case::new(expr, pinned.clone()));
                 }
             }
             for op in [SymBinOp::And, SymBinOp::Or, SymBinOp::Xor] {
                 let expr = cx.mk_expr_kind(SymExprKind::BinOp(op, x.clone(), constant.clone()));
-                cases.push(Case { expr, values: pinned.clone() });
+                cases.push(Case::new(expr, pinned.clone()));
             }
             for op in CMP_OPS {
                 let cond = cx.mk_bool_kind(SymBoolExprKind::Cmp(op, x.clone(), y.clone()));
                 let (one, zero) = (SymExpr::constant(&mut cx, U256::ONE), SymExpr::zero(&mut cx));
                 let expr = cx.mk_expr_kind(SymExprKind::Ite(cond, one, zero));
-                cases.push(Case { expr, values: pinned.clone() });
+                cases.push(Case::new(expr, pinned.clone()));
             }
         }
         for &shift in &shifts {
             let shift = cx.mk_expr_kind(SymExprKind::Const(shift));
             for op in [SymBinOp::Shl, SymBinOp::Shr, SymBinOp::Sar] {
                 let expr = cx.mk_expr_kind(SymExprKind::BinOp(op, x.clone(), shift.clone()));
-                cases.push(Case { expr, values: vec![(x.clone(), a)] });
+                cases.push(Case::new(expr, vec![(x.clone(), a)]));
             }
         }
         let expr = cx.mk_expr_kind(SymExprKind::Not(x.clone()));
-        cases.push(Case { expr, values: vec![(x.clone(), a)] });
+        cases.push(Case::new(expr, vec![(x.clone(), a)]));
     }
     // Arithmetic and comparisons over sign-extended operands, as Solidity emits for `intN`, read
     // their signed values: words around the bounds of `int24`, of `int248` and of a word.
@@ -148,12 +171,12 @@ fn int_encoding_matches_bit_vectors_on_boundary_operands() {
                 for (left, right) in [(&sx, &sy), (&sx, &constant), (&constant, &sy)] {
                     for op in [SymCmpOp::Eq, SymCmpOp::Slt, SymCmpOp::Sgt] {
                         let expr = compare(&mut cx, op, left, right);
-                        cases.push(Case { expr, values: pinned.clone() });
+                        cases.push(Case::new(expr, pinned.clone()));
                     }
                     for op in ARITH_OPS {
                         let expr =
                             cx.mk_expr_kind(SymExprKind::BinOp(op, left.clone(), right.clone()));
-                        cases.push(Case { expr, values: pinned.clone() });
+                        cases.push(Case::new(expr, pinned.clone()));
                     }
                 }
                 // A sum, difference or product with a large constant must not claim a signed
@@ -165,7 +188,7 @@ fn int_encoding_matches_bit_vectors_on_boundary_operands() {
                     let divided =
                         cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::SDiv, value, sy.clone()));
                     for expr in [compared, divided] {
-                        cases.push(Case { expr, values: pinned.clone() });
+                        cases.push(Case::new(expr, pinned.clone()));
                     }
                 }
             }
@@ -180,7 +203,7 @@ fn int_encoding_matches_bit_vectors_on_boundary_operands() {
         let next = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, counter.clone(), one.clone()));
         counter = cx.mk_expr_kind(SymExprKind::Ite(cond, next, counter));
     }
-    cases.push(Case { expr: counter, values: vec![(y.clone(), U256::from(17))] });
+    cases.push(Case::new(counter, vec![(y.clone(), U256::from(17))]));
     // Ternary operators over a smaller domain, with symbolic and constant moduli.
     let small = [0usize, 1, 3, 6, 8, 11].map(|index| words[index]);
     for &a in &small {
@@ -196,7 +219,7 @@ fn int_encoding_matches_bit_vectors_on_boundary_operands() {
                             y.clone(),
                             modulus.clone(),
                         ));
-                        cases.push(Case { expr, values: pinned.clone() });
+                        cases.push(Case::new(expr, pinned.clone()));
                     }
                 }
             }
@@ -206,7 +229,7 @@ fn int_encoding_matches_bit_vectors_on_boundary_operands() {
 }
 
 #[test]
-fn int_encoding_elides_non_wrapping_mods_and_matches_bit_vectors_with_symbolic_bounds() {
+fn int_encoding_matches_bit_vectors_with_symbolic_bounds() {
     let mut cx = SymCx::new();
     let (a, b, d, r) = (
         SymExpr::var(&mut cx, "a"),
@@ -236,11 +259,11 @@ fn int_encoding_elides_non_wrapping_mods_and_matches_bit_vectors_with_symbolic_b
         out
     };
 
-    // Bounded Add, Sub, Mul, Shl, UDiv, URem, MulDiv, and guarded Ite/min subtractions omit
+    // Bounded Add, Sub, Mul, Shl, UDiv, MulDiv, and guarded Ite/min subtractions omit
     // `(mod ... 2^256)` and `(ite (= d 0) ...)`.
     let prod = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Mul, a.clone(), b.clone()));
     let sum = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, prod, a.clone()));
-    let shifted = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Shl, b.clone(), eight));
+    let shifted = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Shl, b.clone(), eight.clone()));
     let quot = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::UDiv, sum, d.clone()));
     let diff = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Sub, a.clone(), b.clone()));
     let muldiv =
@@ -251,25 +274,43 @@ fn int_encoding_elides_non_wrapping_mods_and_matches_bit_vectors_with_symbolic_b
     let d_ge_a = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Uge, d.clone(), a.clone()));
     let d_minus_a = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Sub, d.clone(), a.clone()));
     let guarded_ite = cx.mk_expr_kind(SymExprKind::Ite(d_ge_a, d_minus_a, zero));
+    let bounded_assumptions = vec![a_small, b_small, d_nonzero.clone(), a_ge_b];
     for expr in [&quot, &diff, &muldiv, &sub_min, &guarded_ite, &shifted] {
-        let constraints = vec![
-            a_small.clone(),
-            b_small.clone(),
-            d_nonzero.clone(),
-            a_ge_b.clone(),
-            cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, r.clone(), expr.clone())),
-        ];
+        let mut constraints = bounded_assumptions.clone();
+        constraints.push(cx.mk_bool_kind(SymBoolExprKind::Cmp(
+            SymCmpOp::Eq,
+            r.clone(),
+            expr.clone(),
+        )));
         let query = encode(&cx, &constraints);
         assert!(!query.contains("(mod "), "unexpected mod 2^256 in:\n{query}");
         assert!(!query.contains("(ite (= d 0)"), "unexpected zero-divisor guard in:\n{query}");
     }
 
+    // Symbolic URem divisors keep their zero guard even when proven nonzero (dropping it degrades
+    // z3 on `(mod (* a b) d)`), while nonzero constant divisors omit it.
+    let urem_sym = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::URem, a.clone(), d.clone()));
+    let urem_sym_eq =
+        cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, r.clone(), urem_sym.clone()));
+    let urem_sym_query = encode(&cx, &[d_nonzero, urem_sym_eq]);
+    assert!(
+        urem_sym_query.contains("(ite (= d 0)"),
+        "symbolic URem divisor must keep zero guard:\n{urem_sym_query}"
+    );
+    let urem_const = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::URem, a.clone(), eight));
+    let urem_const_eq = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, r.clone(), urem_const));
+    let urem_const_query = encode(&cx, &[urem_const_eq]);
+    assert!(
+        !urem_const_query.contains("(ite (= "),
+        "constant nonzero URem divisor should omit zero guard:\n{urem_const_query}"
+    );
+
     // Overflowing or possibly-zero boundary cases MUST keep `mod 2^256` and the zero guard.
     let a_wrap = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ule, a.clone(), pow128.clone()));
     let b_wrap = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ule, b.clone(), pow128));
     let wrap_mul = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Mul, a.clone(), b.clone()));
-    let wrap_eq = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, r.clone(), wrap_mul));
-    let wrap_query = encode(&cx, &[a_wrap, b_wrap, wrap_eq]);
+    let wrap_eq = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, r.clone(), wrap_mul.clone()));
+    let wrap_query = encode(&cx, &[a_wrap.clone(), b_wrap.clone(), wrap_eq]);
     assert!(
         wrap_query.contains(&format!("(mod (* a b) {WORD})")),
         "2^128 * 2^128 can wrap:\n{wrap_query}"
@@ -282,10 +323,12 @@ fn int_encoding_elides_non_wrapping_mods_and_matches_bit_vectors_with_symbolic_b
         "unguarded divisor must keep zero check:\n{div_query}"
     );
 
-    // Differential soundness on boundary assignments WITH symbolic range/order/contradictory
-    // assumptions (including cases where `a - b` or `a * b` wraps and cases with contradictory
-    // direct bounds).
+    // Differential soundness on boundary assignments with symbolic range/order assumptions encoded
+    // before concrete pins are appended, so `IntBounds` exercises actual range reasoning.
     let mut cases = Vec::new();
+    let max_const = cx.mk_expr_kind(SymExprKind::Const(U256::MAX));
+    let add_max = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, a.clone(), max_const));
+    let sub_one = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Sub, a.clone(), one.clone()));
     let sample_vals = [
         U256::ZERO,
         U256::ONE,
@@ -294,20 +337,26 @@ fn int_encoding_elides_non_wrapping_mods_and_matches_bit_vectors_with_symbolic_b
         U256::ONE << 128,
         U256::MAX,
     ];
+    let wrap_assumptions = vec![a_wrap, b_wrap];
     for &av in &sample_vals {
         for &bv in &sample_vals {
             for &dv in &[U256::ZERO, U256::ONE, U256::from(3), U256::MAX] {
                 let pinned = vec![(a.clone(), av), (b.clone(), bv), (d.clone(), dv)];
-                for expr in [&sub_min, &guarded_ite, &muldiv, &shifted] {
-                    cases.push(Case { expr: expr.clone(), values: pinned.clone() });
+                for expr in [&sub_min, &guarded_ite, &muldiv, &shifted, &add_max, &sub_one] {
+                    cases.push(Case::new(expr.clone(), pinned.clone()));
                 }
-                let max_const = cx.mk_expr_kind(SymExprKind::Const(U256::MAX));
-                let add_max =
-                    cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, a.clone(), max_const));
-                let sub_one =
-                    cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Sub, a.clone(), one.clone()));
-                cases.push(Case { expr: add_max, values: pinned.clone() });
-                cases.push(Case { expr: sub_one, values: pinned });
+                for expr in [&quot, &diff, &muldiv, &sub_min, &guarded_ite, &shifted, &urem_sym] {
+                    cases.push(Case::with_assumptions(
+                        expr.clone(),
+                        bounded_assumptions.clone(),
+                        pinned.clone(),
+                    ));
+                }
+                cases.push(Case::with_assumptions(
+                    wrap_mul.clone(),
+                    wrap_assumptions.clone(),
+                    pinned,
+                ));
             }
         }
     }
@@ -336,12 +385,30 @@ fn int_encoding_elides_non_wrapping_mods_and_matches_bit_vectors_with_symbolic_b
         .expect("z3 runs");
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "unsat");
 
-    // Deep arithmetic chains must not overflow the stack in `IntBounds` or `write_int_query`.
+    // Deep arithmetic chains must not overflow the stack in `IntBounds` or `write_int_query`, and
+    // moderate chains within the recursion budget still encode cleanly.
     let x = SymExpr::var(&mut cx, "deep_x");
     let y = SymExpr::var(&mut cx, "deep_y");
     let three = cx.mk_expr_kind(SymExprKind::Const(U256::from(3)));
-    let mut deep = x.clone();
-    for _ in 0..2_000 {
+    let mut medium = x.clone();
+    for _ in 0..500 {
+        let prod = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Mul, medium, y.clone()));
+        let quot = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::UDiv, prod, three.clone()));
+        medium = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, quot, x.clone()));
+    }
+    let deep_r = SymExpr::var(&mut cx, "deep_r");
+    let medium_eq =
+        cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, deep_r.clone(), medium.clone()));
+    let mut medium_vars = SymbolicVars::default();
+    medium_eq.collect_vars(&mut medium_vars);
+    let mut medium_out = String::new();
+    assert!(
+        write_int_query(&cx, &mut medium_out, &medium_vars, &[medium_eq]).is_ok(),
+        "500-step chain (~1500 levels) should fit within MAX_INT_EXPR_DEPTH"
+    );
+
+    let mut deep = medium;
+    for _ in 0..1_500 {
         let prod = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Mul, deep, y.clone()));
         let quot = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::UDiv, prod, three.clone()));
         deep = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, quot, x.clone()));
@@ -353,7 +420,6 @@ fn int_encoding_elides_non_wrapping_mods_and_matches_bit_vectors_with_symbolic_b
         cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Ule, y, one)),
     ]);
     assert_eq!(bounded_deep.interval(&deep), (U256::ZERO, U256::ONE));
-    let deep_r = SymExpr::var(&mut cx, "deep_r");
     let deep_eq = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, deep_r, deep));
     let mut deep_vars = SymbolicVars::default();
     deep_eq.collect_vars(&mut deep_vars);
@@ -369,14 +435,7 @@ fn assert_same_values(cx: &mut SymCx, cases: &[Case], label: &str) {
     let r = SymExpr::var(cx, "r");
     let mut checked = Vec::new();
     for case in cases {
-        let mut constraints = case
-            .values
-            .iter()
-            .map(|(var, value)| {
-                let value = cx.mk_expr_kind(SymExprKind::Const(*value));
-                cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, var.clone(), value))
-            })
-            .collect::<Vec<_>>();
+        let mut constraints = case.assumptions.clone();
         constraints.push(cx.mk_bool_kind(SymBoolExprKind::Cmp(
             SymCmpOp::Eq,
             r.clone(),
@@ -386,11 +445,28 @@ fn assert_same_values(cx: &mut SymCx, cases: &[Case], label: &str) {
         for constraint in &constraints {
             constraint.collect_vars(&mut vars);
         }
+        for (var, _) in &case.values {
+            let SymExprKind::Var(symbol) = var.kind() else {
+                panic!("case pin must be a variable");
+            };
+            vars.insert(*symbol);
+        }
         let mut int_query = String::new();
         if write_int_query(cx, &mut int_query, &vars, &constraints).is_err() {
             continue;
         }
-        checked.push((case, bv_query(cx, &vars, &constraints), int_query));
+        let mut bv = bv_query(cx, &vars, &constraints);
+        // Append concrete pins after encoding so `IntBounds` only sees `case.assumptions` and
+        // never collapses variable intervals to singletons during encoding.
+        for (var, value) in &case.values {
+            let SymExprKind::Var(symbol) = var.kind() else {
+                panic!("case pin must be a variable");
+            };
+            let name = cx.symbol_name(*symbol);
+            let _ = writeln!(bv, "(assert (= {name} (_ bv{value} 256)))");
+            let _ = writeln!(int_query, "(assert (= {name} {value}))");
+        }
+        checked.push((case, bv, int_query));
     }
     assert!(checked.len() * 2 > cases.len(), "{label}: most cases must be encodable");
     let (mut bv, mut int) = (Vec::new(), Vec::new());
@@ -407,11 +483,26 @@ fn assert_same_values(cx: &mut SymCx, cases: &[Case], label: &str) {
     }
     assert_eq!(bv.len(), checked.len(), "{label}: bit-vector answers");
     assert_eq!(int.len(), checked.len(), "{label}: integer answers");
+    let sat_with_assumptions = checked
+        .iter()
+        .zip(&bv)
+        .filter(|((case, ..), outcome)| {
+            !case.assumptions.is_empty() && matches!(outcome, Z3Outcome::Sat(_))
+        })
+        .count();
+    if checked.iter().any(|(case, ..)| !case.assumptions.is_empty()) {
+        assert!(sat_with_assumptions > 0, "{label}: expected satisfiable assumed cases");
+    }
     let mismatches = checked
         .iter()
         .map(|(case, ..)| case)
         .zip(bv.iter().zip(&int))
-        .filter(|(_, (bv, int))| bv.is_none() || bv != int)
+        .filter(|(case, (bv, int))| {
+            **bv == Z3Outcome::Unknown
+                || **int == Z3Outcome::Unknown
+                || (case.assumptions.is_empty() && !matches!(bv, Z3Outcome::Sat(_)))
+                || bv != int
+        })
         .map(|(case, (bv, int))| {
             format!("{:?} with {:?}: bit-vector {bv:?}, integer {int:?}", case.expr, case.values)
         })
@@ -449,9 +540,8 @@ fn bv_query(cx: &SymCx, vars: &SymbolicVars, constraints: &[SymBoolExpr]) -> Str
     out
 }
 
-/// Runs a script of `(check-sat) (get-value (r))` blocks and returns `r` per block, or `None`
-/// when the block was not `sat`.
-fn z3_values(script: &str) -> Vec<Option<U256>> {
+/// Runs a script of `(check-sat) (get-value (r))` blocks and returns the outcome per block.
+fn z3_values(script: &str) -> Vec<Z3Outcome> {
     let mut child = Command::new("z3")
         .args(["-in", "-smt2"])
         .stdin(Stdio::piped())
@@ -467,11 +557,13 @@ fn z3_values(script: &str) -> Vec<Option<U256>> {
     let output = String::from_utf8(output.stdout).unwrap();
     let mut values = Vec::new();
     for line in output.lines().map(str::trim) {
-        if matches!(line, "unsat" | "unknown") {
-            values.push(None);
+        if line == "unsat" {
+            values.push(Z3Outcome::Unsat);
+        } else if line == "unknown" {
+            values.push(Z3Outcome::Unknown);
         } else if let Some(atom) = line.strip_prefix("((r ").map(|rest| rest.trim_end_matches(')'))
         {
-            values.push(Some(match atom.strip_prefix("#x") {
+            values.push(Z3Outcome::Sat(match atom.strip_prefix("#x") {
                 Some(hex) => U256::from_str_radix(hex, 16).unwrap(),
                 None => U256::from_str_radix(atom, 10).unwrap(),
             }));
