@@ -66,6 +66,7 @@ jiff.workspace = true
 memchr.workspace = true
 num-format.workspace = true
 path-slash.workspace = true
+rayon.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 semver.workspace = true
