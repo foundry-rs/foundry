@@ -134,9 +134,11 @@ pub(crate) fn prepare_fork_transaction_replay(
                 transaction.tx_hash()
             );
             #[cfg(feature = "monad")]
-            let sender = if trust_monad_protocol_sender
-                && source_transaction.from() == monad_evm2::staking::constants::SYSTEM_ADDRESS
-            {
+            let trusted_sender = trust_monad_protocol_sender
+                && source_transaction.from() == monad_evm2::staking::constants::SYSTEM_ADDRESS;
+            #[cfg(not(feature = "monad"))]
+            let trusted_sender = false;
+            let sender = if trusted_sender {
                 source_transaction.from()
             } else {
                 transaction.recover_signer().wrap_err_with(|| {
@@ -147,13 +149,6 @@ pub(crate) fn prepare_fork_transaction_replay(
                     )
                 })?
             };
-            #[cfg(not(feature = "monad"))]
-            let sender = transaction.recover_signer().wrap_err_with(|| {
-                format!(
-                    "failed to recover sender for source transaction {source_transaction_hash} at \
-                     index {source_index} in block {source_hash} ({source_number})"
-                )
-            })?;
             Ok(Some(HistoricalReplayTransaction {
                 transaction: Recovered::new_unchecked(transaction, sender),
                 source_index,

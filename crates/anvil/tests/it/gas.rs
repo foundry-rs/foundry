@@ -8,7 +8,7 @@ use alloy_eips::{
     eip7825::MAX_TX_GAS_LIMIT_OSAKA as TX_GAS_LIMIT_CAP,
 };
 use alloy_genesis::Genesis;
-use alloy_network::{EthereumWallet, ReceiptResponse, TransactionBuilder};
+use alloy_network::{AnyNetwork, EthereumWallet, Network, ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{Address, B256, Bytes, U64, U256, bytes, uint};
 use alloy_provider::{PendingTransactionBuilder, Provider};
 use alloy_rpc_types::{
@@ -25,25 +25,57 @@ use anvil::{
     },
     spawn,
 };
+use foundry_common::provider::RetryProvider;
 use foundry_evm_core::constants::HARDHAT_CONSOLE_ADDRESS;
 use foundry_evm_networks::arbitrum;
 use std::time::Duration;
 
 const GAS_TRANSFER: u64 = 21_000;
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_gas_limit_applied_from_config() {
-    let (api, _handle) = spawn(NodeConfig::test().with_gas_limit(Some(10_000_000))).await;
+/// Asserts that an RPC result failed with the given JSON-RPC error code and message.
+macro_rules! assert_rpc_error {
+    ($result:expr, $code:expr, $message:expr) => {{
+        let err = $result.unwrap_err();
+        let err = err.as_error_resp().unwrap();
+        assert_eq!((err.code, err.message.as_ref()), ($code, $message));
+    }};
+}
 
-    assert_eq!(api.gas_limit(), uint!(10_000_000_U256));
+async fn latest_base_fee<P: Provider<AnyNetwork>>(provider: &P) -> u64 {
+    provider.get_block(BlockId::latest()).await.unwrap().unwrap().header.base_fee_per_gas.unwrap()
+}
+
+async fn send_and_wait<P: Provider<AnyNetwork>>(
+    provider: &P,
+    tx: TransactionRequest,
+) -> <AnyNetwork as Network>::ReceiptResponse {
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap()
+}
+
+async fn assert_receipts_succeeded(provider: &RetryProvider, hashes: &[B256]) {
+    for hash in hashes {
+        let receipt = provider.get_transaction_receipt(*hash).await.unwrap().unwrap();
+        assert!(receipt.status(), "{hash}");
+    }
+}
+
+async fn wait_for_receipt(
+    provider: &RetryProvider,
+    hash: B256,
+) -> <AnyNetwork as Network>::ReceiptResponse {
+    PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_gas_limit_disabled_from_config() {
-    let (api, _handle) = spawn(NodeConfig::test().disable_block_gas_limit(true)).await;
-
-    // see https://github.com/foundry-rs/foundry/pull/8933
-    assert_eq!(api.gas_limit(), U256::from(U64::MAX));
+async fn test_gas_limit_from_config() {
+    for (name, config, expected) in [
+        ("applied", NodeConfig::test().with_gas_limit(Some(10_000_000)), uint!(10_000_000_U256)),
+        // see https://github.com/foundry-rs/foundry/pull/8933
+        ("disabled", NodeConfig::test().disable_block_gas_limit(true), U256::from(U64::MAX)),
+    ] {
+        let (api, _handle) = spawn(config).await;
+        assert_eq!(api.gas_limit(), expected, "{name}");
+    }
 }
 
 // Calls without a gas limit run out of gas instead of forever when the block gas limit is
@@ -64,8 +96,7 @@ async fn test_gas_limit_disabled_caps_calls_without_gas() {
     assert!(provider.estimate_gas(tx.clone().into()).await.is_err());
 
     let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
-    let receipt =
-        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    let receipt = wait_for_receipt(&provider, hash).await;
     assert!(!receipt.status());
     assert_eq!(receipt.gas_used, 1 << 30);
 }
@@ -76,40 +107,17 @@ async fn test_basefee_full_block() {
         NodeConfig::test().with_base_fee(Some(INITIAL_BASE_FEE)).with_gas_limit(Some(GAS_TRANSFER)),
     )
     .await;
-
-    let wallet = handle.dev_wallets().next().unwrap();
-    let signer: EthereumWallet = wallet.clone().into();
-
+    let signer: EthereumWallet = handle.dev_wallets().next().unwrap().into();
     let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
-
     let tx = TransactionRequest::default().to(Address::random()).with_value(U256::from(1337));
-    let tx = WithOtherFields::new(tx);
 
-    provider.send_transaction(tx.clone()).await.unwrap().get_receipt().await.unwrap();
-
-    let base_fee = provider
-        .get_block(BlockId::latest())
-        .await
-        .unwrap()
-        .unwrap()
-        .header
-        .base_fee_per_gas
-        .unwrap();
-
-    provider.send_transaction(tx.clone()).await.unwrap().get_receipt().await.unwrap();
-
-    let next_base_fee = provider
-        .get_block(BlockId::latest())
-        .await
-        .unwrap()
-        .unwrap()
-        .header
-        .base_fee_per_gas
-        .unwrap();
-
-    assert!(next_base_fee > base_fee);
+    send_and_wait(&provider, tx.clone()).await;
+    let base_fee = latest_base_fee(&provider).await;
+    send_and_wait(&provider, tx).await;
+    let next_base_fee = latest_base_fee(&provider).await;
 
     // max increase, full block
+    assert!(next_base_fee > base_fee);
     assert_eq!(next_base_fee, INITIAL_BASE_FEE + 125_000_000);
 }
 
@@ -121,72 +129,32 @@ async fn test_basefee_half_block() {
             .with_gas_limit(Some(GAS_TRANSFER * 2)),
     )
     .await;
-
-    let wallet = handle.dev_wallets().next().unwrap();
-    let signer: EthereumWallet = wallet.clone().into();
-
+    let signer: EthereumWallet = handle.dev_wallets().next().unwrap().into();
     let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
 
-    let tx = TransactionRequest::default().to(Address::random()).with_value(U256::from(1337));
-    let tx = WithOtherFields::new(tx);
-
-    provider.send_transaction(tx.clone()).await.unwrap().get_receipt().await.unwrap();
-
-    let tx = TransactionRequest::default().to(Address::random()).with_value(U256::from(1337));
-    let tx = WithOtherFields::new(tx);
-
-    provider.send_transaction(tx.clone()).await.unwrap().get_receipt().await.unwrap();
-
-    let next_base_fee = provider
-        .get_block(BlockId::latest())
-        .await
-        .unwrap()
-        .unwrap()
-        .header
-        .base_fee_per_gas
-        .unwrap();
+    for _ in 0..2 {
+        let tx = TransactionRequest::default().to(Address::random()).with_value(U256::from(1337));
+        send_and_wait(&provider, tx).await;
+    }
 
     // unchanged, half block
-    assert_eq!(next_base_fee, { INITIAL_BASE_FEE });
+    assert_eq!(latest_base_fee(&provider).await, INITIAL_BASE_FEE);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_basefee_empty_block() {
     let (api, handle) = spawn(NodeConfig::test().with_base_fee(Some(INITIAL_BASE_FEE))).await;
-
-    let wallet = handle.dev_wallets().next().unwrap();
-    let signer: EthereumWallet = wallet.clone().into();
-
+    let signer: EthereumWallet = handle.dev_wallets().next().unwrap().into();
     let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
 
     let tx = TransactionRequest::default().with_to(Address::random()).with_value(U256::from(1337));
-    let tx = WithOtherFields::new(tx);
+    send_and_wait(&provider, tx).await;
+    let base_fee = latest_base_fee(&provider).await;
 
-    provider.send_transaction(tx.clone()).await.unwrap().get_receipt().await.unwrap();
-
-    let base_fee = provider
-        .get_block(BlockId::latest())
-        .await
-        .unwrap()
-        .unwrap()
-        .header
-        .base_fee_per_gas
-        .unwrap();
-
-    // mine empty block
     api.mine_one().await.unwrap();
 
-    let next_base_fee = provider
-        .get_block(BlockId::latest())
-        .await
-        .unwrap()
-        .unwrap()
-        .header
-        .base_fee_per_gas
-        .unwrap();
-
     // empty block, decreased base fee
-    assert!(next_base_fee < base_fee);
+    assert!(latest_base_fee(&provider).await < base_fee);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -345,11 +313,10 @@ async fn priced_calls_without_gas_limit_are_capped_by_allowance_on(config: NodeC
     // cannot pay for any transaction still fails the funds check.
     let unfunded = request.clone().from(Address::repeat_byte(0x12));
     for request in [request.gas_limit(200_000), unfunded] {
-        let error = provider.call(WithOtherFields::new(request)).await.unwrap_err();
-        let error = error.as_error_resp().unwrap();
-        assert_eq!(
-            (error.code, error.message.as_ref()),
-            (-32003, "Insufficient funds for gas * price + value")
+        assert_rpc_error!(
+            provider.call(WithOtherFields::new(request)).await,
+            -32003,
+            "Insufficient funds for gas * price + value"
         );
     }
 }
@@ -570,40 +537,21 @@ async fn test_estimate_gas_empty_data() {
     let from = accounts[0];
     let to = accounts[1];
 
-    let tx_without_data =
-        TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE);
+    let mut gas = Vec::new();
+    for input in [None, Some(vec![]), Some(vec![0x12, 0x34])] {
+        let mut tx =
+            TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE);
+        if let Some(input) = input {
+            tx = tx.with_input(input);
+        }
+        gas.push(
+            api.estimate_gas(WithOtherFields::new(tx), None, Default::default()).await.unwrap(),
+        );
+    }
 
-    let gas_without_data = api
-        .estimate_gas(WithOtherFields::new(tx_without_data), None, Default::default())
-        .await
-        .unwrap();
-
-    let tx_with_empty_data = TransactionRequest::default()
-        .with_from(from)
-        .with_to(to)
-        .with_value(U256::ONE)
-        .with_input(vec![]);
-
-    let gas_with_empty_data = api
-        .estimate_gas(WithOtherFields::new(tx_with_empty_data), None, Default::default())
-        .await
-        .unwrap();
-
-    let tx_with_data = TransactionRequest::default()
-        .with_from(from)
-        .with_to(to)
-        .with_value(U256::ONE)
-        .with_input(vec![0x12, 0x34]);
-
-    let gas_with_data = api
-        .estimate_gas(WithOtherFields::new(tx_with_data), None, Default::default())
-        .await
-        .unwrap();
-
-    assert_eq!(gas_without_data, U256::from(GAS_TRANSFER));
-    assert_eq!(gas_with_empty_data, U256::from(GAS_TRANSFER));
-    assert!(gas_with_data > U256::from(GAS_TRANSFER));
-    assert_eq!(gas_without_data, gas_with_empty_data);
+    // Without data and with empty data cost a plain transfer.
+    assert_eq!(gas[..2], [U256::from(GAS_TRANSFER); 2]);
+    assert!(gas[2] > U256::from(GAS_TRANSFER));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -651,38 +599,21 @@ async fn test_estimate_gas_block_precompile() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_estimate_gas_simple_transfer_checks_funds() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let to = handle.dev_accounts().next().unwrap();
-    let from = Address::random();
-
-    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE);
-    let err =
-        api.estimate_gas(WithOtherFields::new(tx), None, Default::default()).await.unwrap_err();
-
-    assert!(err.to_string().contains("Insufficient funds for gas * price + value"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_estimate_gas_simple_transfer_without_from_uses_transfer_fast_path() {
+async fn test_estimate_gas_without_from_uses_transfer_fast_path() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let to = handle.dev_accounts().next().unwrap();
 
-    let tx = TransactionRequest::default().with_to(to).with_value(U256::ONE);
-    let gas = api.estimate_gas(WithOtherFields::new(tx), None, Default::default()).await.unwrap();
-
-    assert_eq!(gas, U256::from(GAS_TRANSFER));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_estimate_gas_without_from_with_gas_price_uses_transfer_fast_path() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let to = handle.dev_accounts().next().unwrap();
-
-    let tx = TransactionRequest::default().with_to(to).with_gas_price(INITIAL_BASE_FEE as u128);
-    let gas = api.estimate_gas(WithOtherFields::new(tx), None, Default::default()).await.unwrap();
-
-    assert_eq!(gas, U256::from(GAS_TRANSFER));
+    for (name, tx) in [
+        ("value", TransactionRequest::default().with_to(to).with_value(U256::ONE)),
+        (
+            "gas price",
+            TransactionRequest::default().with_to(to).with_gas_price(INITIAL_BASE_FEE as u128),
+        ),
+    ] {
+        let gas =
+            api.estimate_gas(WithOtherFields::new(tx), None, Default::default()).await.unwrap();
+        assert_eq!(gas, U256::from(GAS_TRANSFER), "{name}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -704,14 +635,18 @@ async fn test_estimate_gas_without_from_with_gas_price_does_not_fund_caller() {
     ));
 }
 
+// A simple transfer from an unfunded sender is checked for funds, also with a `feeToken` outside
+// Tempo.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_estimate_gas_fee_token_does_not_skip_funds_check_outside_tempo() {
+async fn test_estimate_gas_simple_transfer_checks_funds() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let to = handle.dev_accounts().next().unwrap();
-    let from = Address::random();
 
-    let tx: WithOtherFields<TransactionRequest> = WithOtherFields {
-        inner: TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE),
+    let transfer = || {
+        TransactionRequest::default().with_from(Address::random()).with_to(to).with_value(U256::ONE)
+    };
+    let fee_token = WithOtherFields {
+        inner: transfer(),
         other: [(
             "feeToken".to_string(),
             serde_json::json!("0x20c0000000000000000000000000000000000001"),
@@ -719,9 +654,10 @@ async fn test_estimate_gas_fee_token_does_not_skip_funds_check_outside_tempo() {
         .into_iter()
         .collect(),
     };
-    let err = api.estimate_gas(tx, None, Default::default()).await.unwrap_err();
-
-    assert!(err.to_string().contains("Insufficient funds for gas * price + value"));
+    for (name, tx) in [("plain", WithOtherFields::new(transfer())), ("fee token", fee_token)] {
+        let err = api.estimate_gas(tx, None, Default::default()).await.unwrap_err();
+        assert!(err.to_string().contains("Insufficient funds for gas * price + value"), "{name}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -960,13 +896,7 @@ async fn test_estimate_gas_transfers_across_hardforks() {
             let short = tx.clone().with_gas_limit(expected - 1);
             assert!(provider.estimate_gas(WithOtherFields::new(short)).await.is_err());
 
-            let receipt = provider
-                .send_transaction(WithOtherFields::new(tx.with_gas_limit(expected)))
-                .await
-                .unwrap()
-                .get_receipt()
-                .await
-                .unwrap();
+            let receipt = send_and_wait(&provider, tx.with_gas_limit(expected)).await;
             assert!(receipt.status());
             assert_eq!(receipt.gas_used, expected);
         }
@@ -992,13 +922,7 @@ async fn test_estimate_gas_create_without_nonce_amsterdam() {
             expected
         );
 
-        let receipt = provider
-            .send_transaction(WithOtherFields::new(tx.with_gas_limit(expected)))
-            .await
-            .unwrap()
-            .get_receipt()
-            .await
-            .unwrap();
+        let receipt = send_and_wait(&provider, tx.with_gas_limit(expected)).await;
         assert!(receipt.status());
         assert_eq!(receipt.gas_used, expected);
     }
@@ -1064,13 +988,7 @@ async fn test_amsterdam_state_gas_reservoir() {
         let output = provider.call(WithOtherFields::new(tx.clone())).await.unwrap();
         assert_eq!(U256::from_be_slice(&output), expected_gasleft);
 
-        let receipt = provider
-            .send_transaction(WithOtherFields::new(tx.clone()))
-            .await
-            .unwrap()
-            .get_receipt()
-            .await
-            .unwrap();
+        let receipt = send_and_wait(&provider, tx.clone()).await;
         assert!(receipt.status());
         assert_eq!(provider.get_storage_at(contract, U256::ZERO).await.unwrap(), expected_gasleft);
 
@@ -1079,13 +997,7 @@ async fn test_amsterdam_state_gas_reservoir() {
             .with_deploy_code(large_deploy_code.clone());
         let estimate = provider.estimate_gas(WithOtherFields::new(deploy.clone())).await.unwrap();
         assert!(estimate > TX_GAS_LIMIT_CAP, "{estimate}");
-        let receipt = provider
-            .send_transaction(WithOtherFields::new(deploy.with_gas_limit(estimate)))
-            .await
-            .unwrap()
-            .get_receipt()
-            .await
-            .unwrap();
+        let receipt = send_and_wait(&provider, deploy.with_gas_limit(estimate)).await;
         assert!(receipt.status());
         assert_eq!(receipt.gas_used, estimate);
 
@@ -1118,26 +1030,19 @@ async fn gas_limit_below_calldata_floor() {
             .with_gas_limit(50_000),
     );
 
-    let err = provider.call(tx.clone()).await.unwrap_err();
-    let err = err.as_error_resp().unwrap();
-    assert_eq!(err.code, -32000);
-    assert_eq!(err.message, "intrinsic gas too low");
-
-    let err = provider.estimate_gas(tx.clone()).await.unwrap_err();
-    let err = err.as_error_resp().unwrap();
-    assert_eq!(err.code, -32003);
-    assert_eq!(err.message, "Out of gas: gas required exceeds allowance: 50000");
-
-    let err = provider.send_transaction(tx.clone()).await.unwrap_err();
-    let err = err.as_error_resp().unwrap();
-    assert_eq!(err.code, -32000);
-    assert_eq!(err.message, "intrinsic gas too low");
-
+    assert_rpc_error!(provider.call(tx.clone()).await, -32000, "intrinsic gas too low");
+    assert_rpc_error!(
+        provider.estimate_gas(tx.clone()).await,
+        -32003,
+        "Out of gas: gas required exceeds allowance: 50000"
+    );
+    assert_rpc_error!(provider.send_transaction(tx.clone()).await, -32000, "intrinsic gas too low");
     // Below the calldata intrinsic gas, which is lower than the floor.
-    let err = provider.send_transaction(tx.with_gas_limit(30_000)).await.unwrap_err();
-    let err = err.as_error_resp().unwrap();
-    assert_eq!(err.code, -32000);
-    assert_eq!(err.message, "intrinsic gas too low");
+    assert_rpc_error!(
+        provider.send_transaction(tx.with_gas_limit(30_000)).await,
+        -32000,
+        "intrinsic gas too low"
+    );
     assert_eq!(provider.get_block_number().await.unwrap(), 0);
 }
 
@@ -1151,46 +1056,38 @@ async fn access_list_gas_retains_ethereum_floor_and_refunds() {
 
     // STOP leaves the calldata floor above execution consumption.
     api.anvil_set_code(contract, bytes!("00")).await.unwrap();
-    let request = WithOtherFields::new(
-        TransactionRequest::default()
-            .from(sender)
-            .to(contract)
-            .gas_limit(200_000)
-            .input(Bytes::from(vec![1; 1000]).into()),
-    );
-    let access_list = provider.create_access_list(&request).await.unwrap();
-    assert_eq!(access_list.error, None);
-    assert_eq!(access_list.gas_used, U256::from(61_000));
-    let balance_before = provider.get_balance(sender).await.unwrap();
-    let receipt = provider.send_transaction(request).await.unwrap().get_receipt().await.unwrap();
-    assert!(receipt.status());
-    assert_eq!(U256::from(receipt.gas_used()), access_list.gas_used);
-    assert_eq!(
-        balance_before - provider.get_balance(sender).await.unwrap(),
-        U256::from(receipt.gas_used()) * U256::from(receipt.effective_gas_price())
-    );
-    let block = provider.get_block_by_hash(receipt.block_hash().unwrap()).await.unwrap().unwrap();
-    assert_eq!(block.header.gas_used, receipt.gas_used());
+    let request = TransactionRequest::default()
+        .from(sender)
+        .to(contract)
+        .gas_limit(200_000)
+        .input(Bytes::from(vec![1; 1000]).into());
+    assert_access_list_gas_is_charged(&provider, sender, request, 61_000, false).await;
 
     // Clearing an existing slot refunds 4,800 gas with the generated access list applied.
     api.anvil_set_code(contract, bytes!("5f5f5500")).await.unwrap();
     api.anvil_set_storage_at(contract, U256::ZERO, B256::with_last_byte(1)).await.unwrap();
-    let request = WithOtherFields::new(
-        TransactionRequest::default().from(sender).to(contract).gas_limit(200_000),
-    );
+    let request = TransactionRequest::default().from(sender).to(contract).gas_limit(200_000);
+    assert_access_list_gas_is_charged(&provider, sender, request, 23_404, true).await;
+}
+
+/// Asserts that `eth_createAccessList` reports `gas_used`, and that mining the request, with the
+/// generated access list if `apply`, uses and charges exactly that gas.
+async fn assert_access_list_gas_is_charged(
+    provider: &RetryProvider,
+    sender: Address,
+    request: TransactionRequest,
+    gas_used: u64,
+    apply: bool,
+) {
+    let request = WithOtherFields::new(request);
     let access_list = provider.create_access_list(&request).await.unwrap();
     assert_eq!(access_list.error, None);
-    assert_eq!(access_list.gas_used, U256::from(23_404));
+    assert_eq!(access_list.gas_used, U256::from(gas_used));
+    let request = if apply { request.with_access_list(access_list.access_list) } else { request };
     let balance_before = provider.get_balance(sender).await.unwrap();
-    let receipt = provider
-        .send_transaction(request.with_access_list(access_list.access_list))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = provider.send_transaction(request).await.unwrap().get_receipt().await.unwrap();
     assert!(receipt.status());
-    assert_eq!(U256::from(receipt.gas_used()), access_list.gas_used);
+    assert_eq!(receipt.gas_used(), gas_used);
     assert_eq!(
         balance_before - provider.get_balance(sender).await.unwrap(),
         U256::from(receipt.gas_used()) * U256::from(receipt.effective_gas_price())
@@ -1242,8 +1139,7 @@ async fn test_send_transaction_estimates_gas_on_pending_block() {
     let tx = TransactionRequest::default().with_from(from).with_to(contract);
     let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
 
-    let receipt =
-        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    let receipt = wait_for_receipt(&provider, hash).await;
     assert!(receipt.status());
 }
 
@@ -1269,8 +1165,7 @@ async fn test_send_transaction_replacement_estimates_gas_without_replaced_tx() {
         .unwrap();
     api.mine_one().await.unwrap();
 
-    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
-    assert!(receipt.status());
+    assert_receipts_succeeded(&provider, &[hash]).await;
 }
 
 // A transaction from another sender that the pool orders after this one is not executed before
@@ -1294,10 +1189,7 @@ async fn test_send_transaction_estimates_gas_without_later_ordered_tx() {
     let high = high.await.unwrap();
     api.mine_one().await.unwrap();
 
-    for hash in [high, low] {
-        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
-        assert!(receipt.status());
-    }
+    assert_receipts_succeeded(&provider, &[high, low]).await;
 }
 
 // A transaction is estimated before the post-block transitions of the block it is mined in, such
@@ -1323,10 +1215,7 @@ async fn test_send_transaction_estimates_gas_before_request_queue_drain() {
     let second = api.send_transaction(WithOtherFields::new(request)).await.unwrap();
     api.mine_one().await.unwrap();
 
-    for hash in [first, second] {
-        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
-        assert!(receipt.status());
-    }
+    assert_receipts_succeeded(&provider, &[first, second]).await;
 }
 
 // A transaction is estimated after the sender's pending transactions with lower nonces, such as
@@ -1347,10 +1236,7 @@ async fn test_send_transaction_estimates_gas_after_sender_pending_txs() {
     let call = api.send_transaction(WithOtherFields::new(call)).await.unwrap();
     api.mine_one().await.unwrap();
 
-    for hash in [deploy, call] {
-        let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
-        assert!(receipt.status());
-    }
+    assert_receipts_succeeded(&provider, &[deploy, call]).await;
 }
 
 // A transaction sent without fees is filled with a zero tip when the minimum tip is disabled.
@@ -1365,8 +1251,7 @@ async fn test_send_transaction_without_fees_on_zero_fee_chain() {
     let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(1));
     let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
 
-    let receipt =
-        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
+    let receipt = wait_for_receipt(&provider, hash).await;
     assert!(receipt.status());
 }
 
@@ -1392,13 +1277,7 @@ async fn test_arbitrum_osaka_lifts_tx_gas_limit_cap() {
         if reset {
             api.anvil_reset(None).await.unwrap();
         }
-        let receipt = provider
-            .send_transaction(WithOtherFields::new(tx.clone()))
-            .await
-            .unwrap()
-            .get_receipt()
-            .await
-            .unwrap();
+        let receipt = send_and_wait(&provider, tx.clone()).await;
         assert!(receipt.status());
     }
 }
@@ -1470,25 +1349,13 @@ async fn amsterdam_fee_history_rewards_cover_header_gas_above_receipts() {
     let deploy = TransactionRequest::default()
         .from(from)
         .with_deploy_code(bytes!("60016000556004601160003960046000f35f5f5500"));
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(deploy))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send_and_wait(&provider, deploy).await;
     let clear = TransactionRequest::default()
         .from(from)
         .to(receipt.contract_address.unwrap())
         .gas_limit(100_000)
         .max_priority_fee_per_gas(1_000_000_000);
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(clear))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send_and_wait(&provider, clear).await;
 
     let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
     assert!(receipt.status());
