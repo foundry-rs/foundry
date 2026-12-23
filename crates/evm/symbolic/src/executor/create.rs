@@ -397,15 +397,27 @@ impl SymbolicExecutor {
     }
 
     /// Fails a CREATE before its frame runs, such as on an insufficient balance or an address
-    /// collision. Like Forge's `create_end`, a pending `vm.expectRevert` is consumed with a depth
-    /// error, because nothing ran below the cheatcode. Reports `Unsupported` where Forge would
-    /// instead match the failure like a revert.
+    /// collision.
     pub(super) fn fail_create_before_frame(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &mut PathState,
     ) -> Result<(), SymbolicError> {
-        state.return_data = match state.expected_revert.take() {
+        state.return_data = self.create_failure_before_frame_data(executor, state)?;
+        state.stack.push(SymExpr::zero(&mut self.cx))?;
+        Ok(())
+    }
+
+    /// Returns the data a CREATE or `vm.deployCode` that fails before its frame runs returns.
+    /// Like Forge's `create_end`, a pending `vm.expectRevert` is consumed with a depth error,
+    /// because nothing ran below the cheatcode. Reports `Unsupported` where Forge would instead
+    /// match the failure like a revert.
+    pub(super) fn create_failure_before_frame_data(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+    ) -> Result<SymReturnData, SymbolicError> {
+        Ok(match state.expected_revert.take() {
             None => SymReturnData::empty(&mut self.cx),
             // Here Forge's depth check is skipped or already passed, so it matches the failure
             // like a revert.
@@ -418,9 +430,7 @@ impl SymbolicExecutor {
                 &mut self.cx,
                 "call didn't revert at a lower depth than cheatcode call depth",
             ),
-        };
-        state.stack.push(SymExpr::zero(&mut self.cx))?;
-        Ok(())
+        })
     }
 }
 
