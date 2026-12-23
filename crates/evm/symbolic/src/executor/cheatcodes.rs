@@ -2740,12 +2740,12 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(vec![level]))
             }
             projectRootCall::SELECTOR => {
-                self.stateless_retry_safe = false;
-                let root = std::env::current_dir()
-                    .map_err(|_| SymbolicError::Unsupported("symbolic vm.projectRoot"))?;
+                let cheatcodes = executor
+                    .cheatcodes
+                    .ok_or(SymbolicError::Unsupported("symbolic vm.projectRoot"))?;
                 Ok(CheatcodeOutcome::ContinueData(abi_concrete_bytes_return(
                     &mut self.cx,
-                    root.display().to_string().as_bytes(),
+                    cheatcodes.config.root.display().to_string().as_bytes(),
                 )))
             }
             unixTimeCall::SELECTOR => {
