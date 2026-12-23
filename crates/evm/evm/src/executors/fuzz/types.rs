@@ -3,7 +3,6 @@ use alloy_primitives::{
     Bytes, Log,
     map::{AddressHashMap, HashMap},
 };
-use evm2::interpreter::InstrStop;
 use foundry_evm_core::{Breakpoints, evm::FoundryEvmNetwork};
 use foundry_evm_coverage::HitMaps;
 use foundry_evm_fuzz::{BasicTxDetails, FuzzCase};
@@ -33,8 +32,6 @@ pub struct CaseOutcome {
 pub struct CounterExampleOutcome<FEN: FoundryEvmNetwork> {
     /// Minimal reproduction test case for failing test.
     pub counterexample: (BasicTxDetails, RawCallResult<FEN>),
-    /// The status of the call.
-    pub exit_reason: Option<InstrStop>,
     /// Breakpoints char pc map.
     pub breakpoints: Breakpoints,
 }

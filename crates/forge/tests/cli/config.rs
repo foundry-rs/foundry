@@ -93,6 +93,7 @@ prompt_timeout = 120
 sender = "0x1804c8ab1f12e6bbf3894d4083f33e07309d1f38"
 tx_origin = "0x1804c8ab1f12e6bbf3894d4083f33e07309d1f38"
 initial_balance = "0xffffffffffffffffffffffff"
+deny_tempo_native_value = false
 block_number = 1
 fork_state_by_number = false
 gas_limit = 1073741824
@@ -449,6 +450,7 @@ fn can_extract_config_values(prj: _, cmd: _) {
         sender: address!("00a329c0648769A73afAc7F9381D08FB43dBEA72"),
         tx_origin: address!("00a329c0648769A73afAc7F9F81E08FB43dBEA72"),
         initial_balance: U256::from(0xffffffffffffffffffffffffu128),
+        deny_tempo_native_value: true,
         block_number: U256::from(10),
         fork_block_number: Some(200),
         fork_state_by_number: true,
@@ -2552,6 +2554,7 @@ fn test_default_config(prj: _, cmd: _) {
   "sender": "0x1804c8ab1f12e6bbf3894d4083f33e07309d1f38",
   "tx_origin": "0x1804c8ab1f12e6bbf3894d4083f33e07309d1f38",
   "initial_balance": "0xffffffffffffffffffffffff",
+  "deny_tempo_native_value": false,
   "block_number": 1,
   "fork_block_number": null,
   "fork_state_by_number": false,
