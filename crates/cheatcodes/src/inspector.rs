@@ -2258,7 +2258,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         self.pending_gas_price = opcode == op::GASPRICE && self.gas_price.is_some();
 
         if self.broadcast.is_some() {
-            self.fixed_gas_limit = Self::fixed_call_gas_limit(interp);
+            self.set_gas_limit_type(interp);
         }
 
         // Broadcasting changes outgoing calls, not the caller of the script's current frame.
@@ -3965,14 +3965,17 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     }
 
     #[cold]
-    fn fixed_call_gas_limit(interp: &InterpreterFor<'_, '_, FEN>) -> Option<u64> {
-        if interp.opcode() != op::CALL {
-            return None;
+    fn set_gas_limit_type(&mut self, interpreter: &InterpreterFor<'_, '_, FEN>) {
+        match interpreter.opcode() {
+            op::CALL => {
+                // If first element of the stack is close to current remaining gas then assume
+                // dynamic gas limit.
+                let gas = interpreter.stack().peek(0).map(|gas| gas.saturating_to());
+                let fixed = 21_000..interpreter.gas().remaining().saturating_sub(100);
+                self.fixed_gas_limit = gas.filter(|gas| fixed.contains(gas));
+            }
+            _ => self.fixed_gas_limit = None,
         }
-
-        // Estimate transfers below 21,000 gas and calls forwarding nearly all remaining gas.
-        let gas = interp.stack().peek(0)?.saturating_to::<u64>();
-        (21_000..interp.gas().remaining().saturating_sub(100)).contains(&gas).then_some(gas)
     }
 }
 
