@@ -792,12 +792,17 @@ The model matches hevm's:
 - The sender, the origin, the call value (unless `--value` fixes it), the
   block number, timestamp, prevrandao, gas limit, base fee, chain ID and
   coinbase, the gas price, and the balances, code sizes and code hashes of
-  accounts without known code are symbolic. Foundry's harness addresses (`vm`,
-  `svm` and Hardhat `console`) are ordinary unknown accounts rather than
-  intercepted, and top-frame reverts carrying Foundry's `assume`/`skip` magic
-  bytes are compared as ordinary reverts. The contracts run at one fixed
-  address, so an address read from calldata can be their own, where each sees
-  its own code.
+  accounts without known code are symbolic. Unknown external account code sizes
+  are bounded by the active fork's contract-size limit from Spurious Dragon
+  onward (unbounded before Spurious Dragon). The sender and origin exclude the
+  contracts' own account and active precompiles, and `tx.origin` excludes
+  accounts with invalid deployed code under EIP-3607 (empty code before Prague;
+  empty or a 23-byte EIP-7702 delegation designator from Prague onward).
+  Foundry's harness addresses (`vm`, `svm` and Hardhat `console`) are ordinary
+  unknown accounts rather than intercepted, and top-frame reverts carrying
+  Foundry's `assume`/`skip` magic bytes are compared as ordinary reverts. The
+  contracts run at one fixed address, so an address read from calldata can be
+  their own, where each sees its own code.
 - Each code reads its own unconstrained `GAS`.
 - Calls into unknown code answer with fresh success flags and return data (at
   most `--max-returndata` bytes), as one fixed unknown function of the call's
@@ -820,15 +825,19 @@ those inputs out, which compares the codes modulo gas as hevm and the Solidity
 optimizer do.
 
 A counterexample is replayed through the concrete executor with the model's
-environment and pre-state, and printed with both results and every storage
-slot, balance, nonce and code that differs; the command then exits with a
-non-zero status. A model that plain execution does not reproduce, such as one
-that answers calls into unknown code, depends on `GAS`, or needs `tx.origin` to
-differ from the sender, is reported as an incomplete check, never as a
-counterexample. `--json` prints the same result as JSON. `Equivalent` is scoped
-to the modeled EVM surface and the configured bounds (calldata and return-data
-sizes, loop iterations, depth and paths); a check that cannot finish reports an
-incomplete result instead.
+environment and pre-state—including zero-filled placeholder bytecode (or a
+23-byte EIP-7702 delegation designator for `tx.origin` on Prague+) and
+pre-state nonces for external accounts—and printed with both results and every
+storage slot, balance, nonce and code that differs; the command then exits with
+a non-zero status. A model that plain execution does not reproduce, such as one
+that answers calls into unknown code, depends on `GAS`, constrains
+`EXTCODEHASH` of unknown non-empty code (which placeholder bytecode cannot
+match), or needs `tx.origin` to differ from the sender on a path that reads
+`ORIGIN`, is reported as an incomplete check, never as a counterexample.
+`--json` prints the same result as JSON. `Equivalent` is scoped to the modeled
+EVM surface and the configured bounds (calldata and return-data sizes, loop
+iterations, depth and paths); a check that cannot finish reports an incomplete
+result instead.
 
 ## Configuration
 

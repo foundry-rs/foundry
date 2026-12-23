@@ -17,7 +17,7 @@ use alloy_signer_local::{
 use alloy_sol_types::{SolCall, SolInterface};
 use base64::prelude::*;
 use evm2::{
-    EvmFeatures, SpecId,
+    EvmFeatures, SpecId, Version,
     bytecode::{Bytecode, JumpTable},
     constants::{CALL_DEPTH_LIMIT, EIP7702_BYTECODE_LEN},
     interpreter::{GasTracker, op as opcode},
@@ -497,6 +497,12 @@ pub struct SymbolicEquivalenceEnv {
     /// Starting balances of the accounts the counterexample reads, keyed by the account that
     /// stands for them in the check.
     pub balances: Vec<(Address, U256)>,
+    /// Starting runtime bytecode of external accounts whose code size the counterexample
+    /// constrained to be non-empty, keyed by their concrete address in the counterexample.
+    pub code: Vec<(Address, Bytes)>,
+    /// Non-zero starting nonces of accounts whose `EXTCODEHASH` the counterexample constrained
+    /// to be non-empty without code or balance.
+    pub nonces: Vec<(Address, u64)>,
 }
 
 /// Outcome of a symbolic equivalence check.
@@ -522,6 +528,11 @@ pub enum SymbolicEquivalenceResult {
         unknown_calls: usize,
         /// Whether a path read `GAS`, which the model chooses freely.
         reads_gas: bool,
+        /// Whether a path read `ORIGIN`, which concrete replay equates to `env.caller`.
+        reads_origin: bool,
+        /// Whether the counterexample constrains `EXTCODEHASH` of unknown non-empty code to a
+        /// value other than the hash of replay's zero-filled placeholder bytecode.
+        unknown_codehash: bool,
         /// Execution counters collected before the counterexample was found.
         stats: SymbolicStats,
     },
@@ -652,4 +663,11 @@ enum DeferredIncomplete {
 
 const fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+/// Returns whether `code` may reside at `tx.origin` on `spec_id` under EIP-3607 and EIP-7702.
+pub fn is_valid_origin_code(spec_id: SpecId, code: &Bytecode) -> bool {
+    code.is_empty()
+        || (spec_id >= SpecId::PRAGUE
+            && (code.is_eip7702() || Bytecode::new_eip7702_raw(code.original_bytes()).is_ok()))
 }
