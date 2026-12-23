@@ -1213,6 +1213,8 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 
 // A chain of hashes over the previous hash shares every earlier preimage. Naming and searching such
 // expressions must stay linear in the chain length; before the fix, six rounds ran out of memory.
+// Each link's overflow check stays solvable without SMT because hash congruence does not couple
+// links through the shared seed.
 #[forgetest_init]
 fn symbolic_chained_keccak_stays_linear(prj: _, cmd: _) {
     prj.add_test(
@@ -1234,7 +1236,43 @@ contract SymbolicKeccakChain {
 
     cmd.args(symbolic_test("checkKeccakChain")).assert_success().stdout_eq(str![[r#"
 ...
-[PASS] checkKeccakChain(uint256) [..]
+[PASS] checkKeccakChain(uint256) (paths: 17, queries: [..], smt: 0, [..])
+...
+"#]]);
+}
+
+// Repeated squaring shares each round's word twice, so the word's tree doubles every round while
+// its DAG stays linear. Collecting the solver variables of a constraint over it must visit each
+// shared node once; walking it as a tree hung before the solver was ever asked. The verdict depends
+// on the solver, so only finishing is asserted.
+#[forgetest_init]
+fn symbolic_squaring_chain_constraint_stays_linear(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSquaringChain.t.sol",
+        r#"
+contract SymbolicSquaringChain {
+    /// forge-config: default.symbolic.timeout = 1
+    function checkSquaringChain(uint256 x, uint256 y) external pure {
+        uint256 acc = x;
+        unchecked {
+            for (uint256 i; i < 40; ++i) {
+                acc = (acc * acc) ^ y;
+            }
+        }
+        uint256 h = uint256(keccak256(abi.encode(y)));
+        if (((acc ^ h) & 1) == 0) {
+            if ((h & 2) == 0) {
+                assert(acc != 12345);
+            }
+        }
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_test("checkSquaringChain")).assert().stdout_eq(str![[r#"
+...
+[..] checkSquaringChain(uint256,uint256) [..]
 ...
 "#]]);
 }

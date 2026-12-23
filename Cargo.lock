@@ -284,18 +284,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alloy-eip5792"
-version = "2.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b81afd41c5796ff838dac84b7607615cbd34bfcc3f736e6ab24d1026921dc94"
-dependencies = [
- "alloy-primitives",
- "alloy-serde",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "alloy-eip7702"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1394,7 +1382,6 @@ version = "1.11.0"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
- "alloy-eip5792",
  "alloy-eips",
  "alloy-network",
  "alloy-primitives",
@@ -6478,6 +6465,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tungstenite",
  "url",
  "wait-timeout",
  "walkdir",

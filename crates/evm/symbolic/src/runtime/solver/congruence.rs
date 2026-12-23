@@ -24,13 +24,13 @@ use std::{borrow::Cow, collections::BTreeMap};
 /// over-approximate direction while preventing `O(K^2)` formula blowup on unrolled hash loops.
 const MAX_CONGRUENCE_PAIRS: usize = 512;
 
-/// Maximum number of candidate preimage-compatibility pair checks performed per query.
+/// Maximum number of candidate preimage-compatibility pair checks performed per planning round.
 const MAX_CONGRUENCE_PAIR_CHECKS: usize = 2_048;
 
 /// Maximum preimage buffer size for symbolic-length `Keccak` congruence axioms.
 const MAX_SYMBOLIC_LEN_CONGRUENCE_BYTES: usize = 128;
 
-/// Maximum number of candidate symbolic-length `Keccak` congruence pair checks per query.
+/// Maximum number of candidate symbolic-length `Keccak` congruence pair checks per planning round.
 const MAX_SYMBOLIC_LEN_CONGRUENCE_PAIR_CHECKS: usize = 2_048;
 
 /// Maximum number of lazy symbolic-length `Keccak` congruence axioms emitted across CEGAR rounds.
@@ -103,9 +103,11 @@ impl HashNode {
         &self.bytes[self.preimage.clone()]
     }
 
+    /// Returns the variables in the preimage and symbolic length as the SMT writer sees them, with
+    /// nested hashes as their output symbols.
     fn preimage_symbols(&self) -> Vec<Symbol> {
         let mut symbols = SymbolicVars::default();
-        let _ = visit_unique::<()>(
+        let _ = visit_unique_solver::<()>(
             self.preimage().iter().chain(self.sym_len.iter()),
             std::iter::empty(),
             |expr| {
@@ -137,9 +139,14 @@ fn collect_hashes(constraints: &[SymBoolExpr]) -> Vec<HashNode> {
 type HashPair = (usize, usize);
 
 /// Computes candidate `(left, right)` pairs of same-algorithm hashes whose preimages can coincide
-/// and that are coupled through `constraints` (sharing an active preimage symbol or constraint
-/// component, having linked output symbols with constrained preimages, or pairing a constant
-/// preimage with a constrained one).
+/// and that share a symbol, constraint component, or class of possibly congruent nested hashes,
+/// whose constrained outputs are linked by top-level constraints, or where a constant-preimage hash
+/// can match a constrained or output-linked symbolic hash.
+///
+/// Nested hashes join a class when they are paired, so outer hashes over differently shaped but
+/// possibly congruent inner hashes still couple, while a chain such as `keccak(keccak(x) + 1)`
+/// does not couple each link with every other through `x`. Outer hashes whose nested hash outputs
+/// constraints restrict also couple, since separate bounds can force distinct nested hashes equal.
 ///
 /// Returns `(const_pairs, sym_pairs)` with separate pair-check budgets so bounded symbolic-length
 /// `Keccak` hashes can never starve constant-length `Keccak`, `SHA256`, or `RIPEMD160` pairs.
@@ -149,9 +156,16 @@ fn congruence_pairs(
     constraints: &[SymBoolExpr],
 ) -> (Vec<HashPair>, Vec<HashPair>) {
     let mut graph = ConstraintSymbolGraph::from_constraints(constraints);
-    let meta = nodes
+    let node_of_symbol =
+        nodes.iter().enumerate().map(|(idx, node)| (node.symbol, idx)).collect::<HashMap<_, _>>();
+    let preimages = nodes
         .iter()
-        .map(|node| graph.coupling_meta(node.symbol, &node.preimage_symbols()))
+        .map(|node| {
+            let symbols = node.preimage_symbols();
+            let nested = symbols.iter().filter_map(|symbol| node_of_symbol.get(symbol).copied());
+            let nested = nested.collect::<Vec<_>>();
+            (symbols, nested)
+        })
         .collect::<Vec<_>>();
     let mut const_buckets = BTreeMap::<(&'static str, usize), Vec<usize>>::new();
     let mut sym_keccak = Vec::new();
@@ -163,92 +177,139 @@ fn congruence_pairs(
             const_buckets.entry((node.algorithm, node.preimage.len())).or_default().push(idx);
         }
     }
+    let mut nested_nodes =
+        preimages.iter().flat_map(|(_, nested)| nested).copied().collect::<Vec<_>>();
+    nested_nodes.sort_unstable();
+    nested_nodes.dedup();
 
-    let mut const_pairs = Vec::new();
-    let mut const_checks = 0usize;
-    'const_buckets: for bucket in const_buckets.values() {
-        for component in partition_bucket_by_coupling(bucket, &meta) {
+    // Each round re-plans with the classes of the nested hashes paired so far. Keys only depend on
+    // which nested hashes share a class, so planning stops once a round joins no two of them.
+    let mut classes = (0..nodes.len()).collect::<Vec<_>>();
+    let mut const_pairs = IndexSet::<HashPair>::default();
+    let mut sym_pairs = IndexSet::<HashPair>::default();
+    loop {
+        let meta = nodes
+            .iter()
+            .zip(&preimages)
+            .map(|(node, (symbols, nested))| {
+                let nested_symbols =
+                    nested.iter().map(|&idx| nodes[idx].symbol).collect::<Vec<_>>();
+                let nested_classes = nested.iter().map(|&idx| find_root(&mut classes, idx));
+                let nested_classes = nested_classes.collect::<Vec<_>>();
+                graph.coupling_meta(node.symbol, symbols, &nested_symbols, &nested_classes)
+            })
+            .collect::<Vec<_>>();
+        const_pairs.extend(bucket_pairs(nodes, &const_buckets, &meta));
+        sym_pairs.extend(symbolic_len_pairs(nodes, &const_buckets, &sym_keccak, &meta));
+        let roots_before =
+            nested_nodes.iter().map(|&idx| find_root(&mut classes, idx)).collect::<Vec<_>>();
+        for &(a, b) in const_pairs.iter().chain(&sym_pairs) {
+            union_roots(&mut classes, a, b);
+        }
+        let mut root_before_of = HashMap::<usize, usize>::default();
+        let joined = nested_nodes.iter().zip(roots_before).any(|(&idx, before)| {
+            *root_before_of.entry(find_root(&mut classes, idx)).or_insert(before) != before
+        });
+        if !joined {
+            return (const_pairs.into_iter().collect(), sym_pairs.into_iter().collect());
+        }
+    }
+}
+
+/// Pairs coupled constant-length hashes within each bucket under the pair-check cap.
+fn bucket_pairs(
+    nodes: &[HashNode],
+    buckets: &BTreeMap<(&'static str, usize), Vec<usize>>,
+    meta: &[NodeCouplingMeta],
+) -> Vec<HashPair> {
+    let mut pairs = Vec::new();
+    let mut pair_checks = 0usize;
+    for bucket in buckets.values() {
+        for component in partition_bucket_by_coupling(bucket, meta) {
             for (pos, &a) in component.iter().enumerate() {
                 for &b in &component[pos + 1..] {
-                    if const_checks >= MAX_CONGRUENCE_PAIR_CHECKS {
-                        break 'const_buckets;
+                    if pair_checks >= MAX_CONGRUENCE_PAIR_CHECKS {
+                        return pairs;
                     }
-                    const_checks += 1;
+                    pair_checks += 1;
                     if nodes_couple(&meta[a], &meta[b])
                         && !has_constant_byte_mismatch(nodes[a].preimage(), nodes[b].preimage())
                     {
-                        const_pairs.push((a, b));
+                        pairs.push((a, b));
+                    }
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// Pairs coupled bounded symbolic-length `Keccak` hashes with constant-length `Keccak` hashes and
+/// with each other under their own pair-check cap, placing the symbolic-length node first.
+fn symbolic_len_pairs(
+    nodes: &[HashNode],
+    const_buckets: &BTreeMap<(&'static str, usize), Vec<usize>>,
+    sym_keccak: &[usize],
+    meta: &[NodeCouplingMeta],
+) -> Vec<HashPair> {
+    let mut pairs = Vec::new();
+    if sym_keccak.is_empty() {
+        return pairs;
+    }
+    let mut pair_checks = 0usize;
+    // Symbolic/constant `Keccak` pairs first (cheaper antecedents and smaller budgets).
+    for (&(algorithm, const_len), const_bucket) in const_buckets {
+        if algorithm != "keccak256" || const_len > MAX_SYMBOLIC_LEN_CONGRUENCE_BYTES {
+            continue;
+        }
+        let eligible_sym = sym_keccak
+            .iter()
+            .copied()
+            .filter(|&idx| nodes[idx].preimage.len() >= const_len)
+            .collect::<Vec<_>>();
+        if eligible_sym.is_empty() {
+            continue;
+        }
+        let mut combined = Vec::with_capacity(eligible_sym.len() + const_bucket.len());
+        combined.extend_from_slice(&eligible_sym);
+        combined.extend_from_slice(const_bucket);
+        for component in partition_bucket_by_coupling(&combined, meta) {
+            let (comp_sym, comp_const) =
+                component.into_iter().partition::<Vec<_>, _>(|&idx| nodes[idx].sym_len.is_some());
+            for &sym_idx in &comp_sym {
+                for &const_idx in &comp_const {
+                    if pair_checks >= MAX_SYMBOLIC_LEN_CONGRUENCE_PAIR_CHECKS {
+                        return pairs;
+                    }
+                    pair_checks += 1;
+                    if nodes_couple(&meta[sym_idx], &meta[const_idx])
+                        && !has_constant_byte_mismatch(
+                            &nodes[sym_idx].preimage()[..const_len],
+                            nodes[const_idx].preimage(),
+                        )
+                    {
+                        pairs.push((sym_idx, const_idx));
                     }
                 }
             }
         }
     }
 
-    let mut sym_pairs = Vec::new();
-    if !sym_keccak.is_empty() {
-        let mut sym_checks = 0usize;
-        // Symbolic/constant `Keccak` pairs first (cheaper antecedents and smaller budgets).
-        'sym_const: for (&(algorithm, const_len), const_bucket) in &const_buckets {
-            if algorithm != "keccak256" || const_len > MAX_SYMBOLIC_LEN_CONGRUENCE_BYTES {
-                continue;
-            }
-            let eligible_sym = sym_keccak
-                .iter()
-                .copied()
-                .filter(|&idx| nodes[idx].preimage.len() >= const_len)
-                .collect::<Vec<_>>();
-            if eligible_sym.is_empty() {
-                continue;
-            }
-            let mut combined = Vec::with_capacity(eligible_sym.len() + const_bucket.len());
-            combined.extend_from_slice(&eligible_sym);
-            combined.extend_from_slice(const_bucket);
-            for component in partition_bucket_by_coupling(&combined, &meta) {
-                let mut comp_sym = Vec::new();
-                let mut comp_const = Vec::new();
-                for idx in component {
-                    if nodes[idx].sym_len.is_some() {
-                        comp_sym.push(idx);
-                    } else {
-                        comp_const.push(idx);
-                    }
+    // Symbolic/symbolic `Keccak` pairs.
+    for component in partition_bucket_by_coupling(sym_keccak, meta) {
+        for (pos, &a) in component.iter().enumerate() {
+            for &b in &component[pos + 1..] {
+                if pair_checks >= MAX_SYMBOLIC_LEN_CONGRUENCE_PAIR_CHECKS {
+                    return pairs;
                 }
-                for &sym_idx in &comp_sym {
-                    for &const_idx in &comp_const {
-                        if sym_checks >= MAX_SYMBOLIC_LEN_CONGRUENCE_PAIR_CHECKS {
-                            break 'sym_const;
-                        }
-                        sym_checks += 1;
-                        if nodes_couple(&meta[sym_idx], &meta[const_idx])
-                            && !has_constant_byte_mismatch(
-                                &nodes[sym_idx].preimage()[..const_len],
-                                nodes[const_idx].preimage(),
-                            )
-                        {
-                            sym_pairs.push((sym_idx, const_idx));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Symbolic/symbolic `Keccak` pairs.
-        'sym_sym: for component in partition_bucket_by_coupling(&sym_keccak, &meta) {
-            for (pos, &a) in component.iter().enumerate() {
-                for &b in &component[pos + 1..] {
-                    if sym_checks >= MAX_SYMBOLIC_LEN_CONGRUENCE_PAIR_CHECKS {
-                        break 'sym_sym;
-                    }
-                    sym_checks += 1;
-                    if nodes_couple(&meta[a], &meta[b]) {
-                        sym_pairs.push((a, b));
-                    }
+                pair_checks += 1;
+                if nodes_couple(&meta[a], &meta[b]) {
+                    pairs.push((a, b));
                 }
             }
         }
     }
-
-    (const_pairs, sym_pairs)
+    pairs
 }
 
 /// Precomputed reachable hashes and candidate congruent pairs for one normalized constraint set,
@@ -444,6 +505,11 @@ enum CouplingKey {
     /// Output hash symbols are linked by top-level constraints and both active preimages mention
     /// at least one symbol constrained at top level.
     ConstrainedOutputComponent(usize),
+    /// Active preimages contain nested hashes from the same class of possibly congruent hashes.
+    NestedHashClass(usize),
+    /// Active preimages both contain nested hashes whose outputs constraints restrict, which can
+    /// force distinct nested hashes to equal values, such as two outputs each masked into `[7, 7]`.
+    BoundedNestedHash,
 }
 
 /// Connected components of top-level solver variables across normalized constraints.
@@ -455,6 +521,8 @@ struct ConstraintSymbolGraph {
     symbol_index: HashMap<Symbol, usize>,
     preimage_parent: Vec<usize>,
     output_parent: Vec<usize>,
+    /// Symbols that a constraint other than a bare disequality restricts.
+    bounded: HashSet<Symbol>,
     unconstrained_ids: HashMap<Symbol, usize>,
 }
 
@@ -471,6 +539,7 @@ impl ConstraintSymbolGraph {
         let mut preimage_parent = Vec::<usize>::new();
         let mut output_parent = Vec::<usize>::new();
         let mut vars = SymbolicVars::default();
+        let mut bounded = HashSet::<Symbol>::default();
 
         for constraint in constraints {
             vars.clear();
@@ -480,6 +549,9 @@ impl ConstraintSymbolGraph {
                 SymBoolExprKind::Not(inner)
                     if matches!(inner.kind(), SymBoolExprKind::Cmp(SymCmpOp::Eq, _, _))
             );
+            if !is_disequality {
+                bounded.extend(vars.iter().copied());
+            }
             let mut first = None;
             for &var in &vars {
                 let idx = *symbol_index.entry(var).or_insert_with(|| {
@@ -506,7 +578,13 @@ impl ConstraintSymbolGraph {
             let out_root = find_root(&mut output_parent, idx);
             output_parent[idx] = out_root;
         }
-        Self { symbol_index, preimage_parent, output_parent, unconstrained_ids: HashMap::default() }
+        Self {
+            symbol_index,
+            preimage_parent,
+            output_parent,
+            bounded,
+            unconstrained_ids: HashMap::default(),
+        }
     }
 
     fn preimage_component_of(&self, symbol: Symbol) -> Option<usize> {
@@ -521,10 +599,16 @@ impl ConstraintSymbolGraph {
         &mut self,
         output_symbol: Symbol,
         preimage_symbols: &[Symbol],
+        nested_hash_symbols: &[Symbol],
+        nested_hash_classes: &[usize],
     ) -> NodeCouplingMeta {
         let is_const_preimage = preimage_symbols.is_empty();
         let output_component = self.output_component_of(output_symbol);
-        let mut keys = Vec::with_capacity(preimage_symbols.len() + 2);
+        let mut keys = Vec::with_capacity(preimage_symbols.len() + nested_hash_classes.len() + 2);
+        keys.extend(nested_hash_classes.iter().copied().map(CouplingKey::NestedHashClass));
+        if nested_hash_symbols.iter().any(|symbol| self.bounded.contains(symbol)) {
+            keys.push(CouplingKey::BoundedNestedHash);
+        }
         let mut preimage_constrained = is_const_preimage;
         if is_const_preimage {
             keys.push(CouplingKey::ConstPreimage);

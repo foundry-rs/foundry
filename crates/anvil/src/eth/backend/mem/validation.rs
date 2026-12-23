@@ -191,21 +191,16 @@ where
         if let FoundryTxEnvelope::Eip8130(signed) = tx.transaction.as_ref() {
             let body = signed.tx();
             let now = self.eip8130_pool_timestamp_ms();
-            signed
-                .validate_admission_static(self.chain_id().to())
-                .map_err(|error| BlockchainError::Eip8130TransactionRejected(error.to_string()))?;
-            signed
-                .validate_timestamp(now)
-                .map_err(|error| BlockchainError::Eip8130TransactionRejected(error.to_string()))?;
+            let rejected = |error: &dyn std::fmt::Display| {
+                BlockchainError::Eip8130TransactionRejected(error.to_string())
+            };
+            signed.validate_admission_static(self.chain_id().to()).map_err(|e| rejected(&e))?;
+            signed.validate_timestamp(now).map_err(|e| rejected(&e))?;
             // Authentication reads no state, so it runs before the nonce checks, which let a
             // future-nonce transaction into the queue without executing it.
             ResolvedSender::resolve(signed)
                 .and_then(|sender| TransactionAuthorizer::authorize(signed, sender))
-                .map_err(|error| BlockchainError::Eip8130TransactionRejected(error.to_string()))?;
-
-            let rejected = |error: &dyn std::fmt::Display| {
-                BlockchainError::Eip8130TransactionRejected(error.to_string())
-            };
+                .map_err(|e| rejected(&e))?;
 
             let channel_nonce = if body.nonce_key == TxBaseConstants::NONCE_KEY_MAX {
                 None
@@ -379,10 +374,7 @@ where
         }
 
         // Deposits, EIP-8130 and Tempo AA have their own sender and nonce rules.
-        #[cfg(any(feature = "base", feature = "optimism"))]
-        let is_deposit_tx = pending.transaction.as_ref().is_deposit();
-        #[cfg(not(any(feature = "base", feature = "optimism")))]
-        let is_deposit_tx = false;
+        let is_deposit_tx = is_deposit(pending.transaction.as_ref());
         #[cfg(feature = "base")]
         let is_eip8130_tx = pending.transaction.as_ref().is_eip8130();
         #[cfg(not(feature = "base"))]

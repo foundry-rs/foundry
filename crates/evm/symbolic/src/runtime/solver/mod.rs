@@ -1871,48 +1871,14 @@ fn remove_witnessed_isolated_hash_constraints(
 
 /// Collects variables as the SMT writer sees them, stopping at opaque hash leaves.
 pub(super) fn collect_solver_vars(constraint: &SymBoolExpr, vars: &mut SymbolicVars) -> bool {
-    fn visit_bool(expr: &SymBoolExpr, vars: &mut SymbolicVars) -> bool {
-        match expr.kind() {
-            SymBoolExprKind::Const(_) => false,
-            SymBoolExprKind::Not(expr) => visit_bool(expr, vars),
-            SymBoolExprKind::And(exprs) => {
-                let mut contains_hash = false;
-                for expr in exprs.iter() {
-                    contains_hash |= visit_bool(expr, vars);
-                }
-                contains_hash
-            }
-            SymBoolExprKind::Cmp(_, left, right) => {
-                visit_word(left, vars) | visit_word(right, vars)
-            }
-        }
-    }
-
-    fn visit_word(expr: &SymExpr, vars: &mut SymbolicVars) -> bool {
-        match expr.kind() {
-            SymExprKind::Const(_) => false,
-            SymExprKind::Var(symbol) | SymExprKind::GasLeft(symbol) => {
-                vars.insert(*symbol);
-                false
-            }
-            SymExprKind::Keccak { name, .. } | SymExprKind::Hash { name, .. } => {
-                vars.insert(*name);
-                true
-            }
-            SymExprKind::Not(expr) => visit_word(expr, vars),
-            SymExprKind::BinOp(_, left, right) => visit_word(left, vars) | visit_word(right, vars),
-            SymExprKind::TernOp(_, left, right, modulus) => {
-                visit_word(left, vars) | visit_word(right, vars) | visit_word(modulus, vars)
-            }
-            SymExprKind::Ite(condition, then_expr, else_expr) => {
-                visit_bool(condition, vars)
-                    | visit_word(then_expr, vars)
-                    | visit_word(else_expr, vars)
-            }
-        }
-    }
-
-    visit_bool(constraint, vars)
+    let mut contains_hash = false;
+    let _ = visit_unique_solver::<()>(std::iter::empty(), std::iter::once(constraint), |expr| {
+        contains_hash |=
+            matches!(expr.kind(), SymExprKind::Keccak { .. } | SymExprKind::Hash { .. });
+        vars.extend(expr.kind().get_var());
+        ControlFlow::Continue(())
+    });
+    contains_hash
 }
 
 #[derive(Clone, Debug, Default)]

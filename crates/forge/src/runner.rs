@@ -2238,6 +2238,18 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             return self.result;
         }
 
+        if self.evm_opts.deny_native_value
+            && (kind.is_symbolic_test()
+                || (kind.is_invariant_test()
+                    && self.config.symbolic.enabled
+                    && !is_optimization_invariant(func)))
+        {
+            self.result.single_fail(Some(
+                "--tempo.deny-native-value is not supported with symbolic execution".into(),
+            ));
+            return self.result;
+        }
+
         match kind {
             TestFunctionKind::UnitTest { .. } => self.run_unit_test(func),
             TestFunctionKind::FuzzTest { .. } => self.run_fuzz_test(func),
