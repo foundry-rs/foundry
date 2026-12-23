@@ -409,9 +409,9 @@ impl SymbolicExecutor {
     }
 
     /// Returns the data a CREATE or `vm.deployCode` that fails before its frame runs returns.
-    /// Like Forge's `create_end`, a pending `vm.expectRevert` is consumed with a depth error,
-    /// because nothing ran below the cheatcode. Reports `Unsupported` where Forge would instead
-    /// match the failure like a revert.
+    /// Like Forge's `create_end`, a pending `vm.expectRevert` is consumed with a depth error
+    /// when no frame ran below the one that set it. Reports `Unsupported` where Forge would
+    /// instead match the failure like a revert.
     pub(super) fn create_failure_before_frame_data(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -421,7 +421,11 @@ impl SymbolicExecutor {
             None => SymReturnData::empty(&mut self.cx),
             // Here Forge's depth check is skipped or already passed, so it matches the failure
             // like a revert.
-            Some(expected) if executor.internal_expect_revert || expected.matched_any() => {
+            Some(expected)
+                if executor.internal_expect_revert
+                    || expected.matched_any()
+                    || expected.deeper_frame_ran() =>
+            {
                 return Err(SymbolicError::Unsupported(
                     "symbolic vm.expectRevert on CREATE that fails before running",
                 ));

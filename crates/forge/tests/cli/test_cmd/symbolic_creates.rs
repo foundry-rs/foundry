@@ -2228,6 +2228,20 @@ contract SymbolicDeployCodeArgs is Test {
             assert(false);
         } catch {}
     }
+
+    // So does a native CREATE, which returns `address(1)`.
+    function checkExpectRevertCreateValueAfterDeeperFrame() public {
+        vm.deal(address(this), 100);
+        bytes memory code = type(Empty).creationCode;
+        vm.expectRevert();
+        vm.assumeNoRevert();
+        try this.alwaysRevert() {} catch {}
+        address created;
+        assembly {
+            created := create(101, add(code, 32), mload(code))
+        }
+        assert(created == address(0));
+    }
 }
 
 contract Reverting {
@@ -2309,9 +2323,10 @@ Ran 7 tests for test/SymbolicComputeCreateAddresses.t.sol:SymbolicComputeCreateA
 [PASS] checkSymbolicComputeCreateAddressDeployer(address,uint64) ([METRICS])
 Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 
-Ran 9 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
+Ran 10 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
 [PASS] checkExpectRevertValue(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert on vm.deployCode that fails before running] checkExpectRevertValueAfterDeeperFrame() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert on CREATE that fails before running] checkExpectRevertCreateValueAfterDeeperFrame() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert on CREATE that fails before running] checkExpectRevertValueAfterDeeperFrame() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkHugeArtifactLength(uint256) ([METRICS])
 [PASS] checkPrankedPayerAndRevert(uint256) ([METRICS])
 [PASS] checkSymbolicArgs(uint256) ([METRICS])
@@ -2319,7 +2334,7 @@ Ran 9 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkTruncatedArgs(uint256) ([METRICS])
 [PASS] checkValue(uint256) ([METRICS])
 [PASS] checkValueNoArgs() ([METRICS])
-Suite result: FAILED. 5 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 5 passed; 5 failed; 0 skipped; [ELAPSED]
 
 Ran 4 tests for test/SymbolicDeployCodeCollision.t.sol:SymbolicDeployCodeCollision
 [PASS] checkCaughtCollision() ([METRICS])

@@ -565,7 +565,7 @@ impl SymbolicExecutor {
                 invalid,
                 &out_offset,
                 out_size,
-                |s, failure| s.deploy_code_failure_data(executor, failure),
+                |s, failure| s.create_failure_before_frame_data(executor, failure),
             )? {
                 return Ok(StepOutcome::Continue);
             }
@@ -574,7 +574,7 @@ impl SymbolicExecutor {
         let nonce = state.world.nonce(executor, creator)?;
         // EIP-2681: the create fails at a `u64::MAX` creator nonce, so the cheatcode reverts.
         if nonce == u64::MAX {
-            let return_data = self.deploy_code_failure_data(executor, state)?;
+            let return_data = self.create_failure_before_frame_data(executor, state)?;
             revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
             return Ok(StepOutcome::Continue);
         }
@@ -586,7 +586,7 @@ impl SymbolicExecutor {
         // Like Forge, an address collision fails the CREATE after the nonce bump.
         if failure_world.has_code_or_nonce(&mut self.cx, executor, created)? {
             state.world = failure_world;
-            let return_data = self.deploy_code_failure_data(executor, state)?;
+            let return_data = self.create_failure_before_frame_data(executor, state)?;
             revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
             return Ok(StepOutcome::Continue);
         }
@@ -805,22 +805,6 @@ impl SymbolicExecutor {
         }
 
         Ok(self.resume_parent_paths(state, worklist, parents))
-    }
-
-    /// Returns the data a `vm.deployCode` whose CREATE fails before its frame runs reverts with.
-    /// Unlike a native CREATE, Forge matches such a failure like a revert once a deeper frame
-    /// passed its depth check, so that case reports `Unsupported`.
-    fn deploy_code_failure_data(
-        &mut self,
-        executor: &ExecutorView<'_>,
-        state: &mut PathState,
-    ) -> Result<SymReturnData, SymbolicError> {
-        if state.expected_revert.as_ref().is_some_and(ExpectedRevert::deeper_frame_ran) {
-            return Err(SymbolicError::Unsupported(
-                "symbolic vm.expectRevert on vm.deployCode that fails before running",
-            ));
-        }
-        self.create_failure_before_frame_data(executor, state)
     }
 
     pub(super) fn observe_expected_create(
