@@ -1241,6 +1241,42 @@ contract SymbolicKeccakChain {
 "#]]);
 }
 
+// Repeated squaring shares each round's word twice, so the word's tree doubles every round while
+// its DAG stays linear. Collecting the solver variables of a constraint over it must visit each
+// shared node once; walking it as a tree hung before the solver was ever asked. The verdict depends
+// on the solver, so only finishing is asserted.
+#[forgetest_init]
+fn symbolic_squaring_chain_constraint_stays_linear(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSquaringChain.t.sol",
+        r#"
+contract SymbolicSquaringChain {
+    /// forge-config: default.symbolic.timeout = 1
+    function checkSquaringChain(uint256 x, uint256 y) external pure {
+        uint256 acc = x;
+        unchecked {
+            for (uint256 i; i < 40; ++i) {
+                acc = (acc * acc) ^ y;
+            }
+        }
+        uint256 h = uint256(keccak256(abi.encode(y)));
+        if (((acc ^ h) & 1) == 0) {
+            if ((h & 2) == 0) {
+                assert(acc != 12345);
+            }
+        }
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_test("checkSquaringChain")).assert().stdout_eq(str![[r#"
+...
+[..] checkSquaringChain(uint256,uint256) [..]
+...
+"#]]);
+}
+
 // Decoding a returned `bytes` of symbolic length loads its memory pointer byte by byte. Once the
 // solver normalizer applies `n <= 1`, those bytes collapse to `((p >> 8) << 8) | p`, which is `p`.
 // Folding it lets reads resolve against writes at `p`; without the fold this check issues 35 SMT
