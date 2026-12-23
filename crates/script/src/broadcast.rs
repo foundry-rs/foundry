@@ -50,9 +50,10 @@ use foundry_common::{
     },
     shell,
     tempo::{
-        TempoSponsor, active_tempo_hardfork,
+        TempoAccountSigner, TempoSponsor, active_tempo_hardfork,
         configurable_account::{
-            ConfigurableAccountSigner, detect_configurable_account, select_owners,
+            ConfigurableAccountSigner, detect_configurable_account, largest_quorum_spec,
+            select_owners,
         },
         estimate_sponsored_gas, explain_fee_allowance_error, inferred_fee_token, is_lane_nonce_key,
         lane_nonce, maybe_print_fee_token, resolve_and_set_fee_token, sets_user_fee_token,
@@ -86,7 +87,7 @@ pub enum SendTransactionKind<'a, N: Network> {
     Browser(N::TransactionRequest, &'a BrowserSigner<N>),
     Signed(N::TxEnvelope),
     AccessKey(N::TransactionRequest, Box<TempoAccountsWallet>),
-    ConfigurableAccount(N::TransactionRequest, &'a ConfigurableAccountSigner),
+    ConfigurableAccount(N::TransactionRequest, &'a TempoAccountSigner),
     /// A configurable account transaction that is saved for its owners to approve, not sent.
     OfflineOwners(N::TransactionRequest, &'a OfflineOwners),
     PreparedRaw(Bytes, TxHash),
@@ -257,7 +258,7 @@ where
                 PreparedTransaction::Raw(payload, envelope.trie_hash())
             }
             Self::ConfigurableAccount(tx, account) => {
-                let payload = Bytes::from(tx.sign_with_configurable_account(account).await?);
+                let payload = Bytes::from(tx.sign_with_tempo_account(account).await?);
                 let envelope = N::TxEnvelope::decode_2718_exact(&payload)?;
                 PreparedTransaction::Raw(payload, envelope.trie_hash())
             }
@@ -741,7 +742,7 @@ pub enum SendTransactionsKind<N: Network> {
         eth_wallets: AddressHashMap<EthereumWallet>,
         browser: Option<BrowserSigner<N>>,
         access_keys: HashMap<SignerScope, TempoAccountsWallet>,
-        configurable_accounts: HashMap<SignerScope, ConfigurableAccountSigner>,
+        configurable_accounts: HashMap<SignerScope, TempoAccountSigner>,
         offline_owners: HashMap<SignerScope, OfflineOwners>,
     },
 }
@@ -1016,7 +1017,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                 )
                                 .await?
                                 .is_some();
-                            if explicit || own_key_is_account {
+                            let account = if explicit || own_key_is_account {
                                 let tempo = if explicit { tempo } else { &own_key_tempo };
                                 tempo
                                     .configurable_account_owners(
@@ -1029,13 +1030,14 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     .await?
                             } else {
                                 None
-                            }
+                            };
+                            account.map(|account| (provider, account))
                         }
                         _ => None,
                     };
                     // Owners that are not local approve the account's transactions elsewhere.
                     match account {
-                        Some((account, config, keys)) => {
+                        Some((provider, (account, config, keys))) => {
                             if select_owners(&config, |owner| {
                                 keys.iter().any(|key| key.address() == *owner)
                             })
@@ -1043,11 +1045,13 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             {
                                 configurable_accounts.insert(
                                     scope,
-                                    ConfigurableAccountSigner::new(account, config, keys, "")?,
+                                    ConfigurableAccountSigner::new(account, config, keys, "")?
+                                        .into(),
                                 );
                             } else {
+                                let quorum = largest_quorum_spec(&provider, account, &config).await;
                                 offline_owners
-                                    .insert(scope, OfflineOwners { account, config, keys });
+                                    .insert(scope, OfflineOwners { account, config, quorum, keys });
                             }
                         }
                         None if missing => missing_scopes.push(scope),

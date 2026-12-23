@@ -8,8 +8,7 @@ use crate::{
     cmd::{
         auth::{confirm_and_build, confirm_and_build_with_tempo_wallet},
         send::{
-            SendOptions, cast_send, cast_send_with_configurable_account,
-            cast_send_with_tempo_wallet,
+            SendOptions, cast_send, cast_send_with_account_signer, cast_send_with_tempo_wallet,
         },
     },
     tempo,
@@ -83,11 +82,11 @@ impl BatchSendArgs {
         let (mut signer, tempo_access_key) =
             tempo::resolve_session_or_wallet_signer(&tx.tempo, &send_tx.eth.wallet, chain.id())
                 .await?;
-        let configurable_account = if unlocked || tempo_access_key.is_some() {
-            tempo::ensure_no_configurable_account(&tx.tempo, "--unlocked or a Tempo access key")?;
+        let account_signer = if unlocked || tempo_access_key.is_some() {
+            tempo::ensure_no_account_signer(&tx.tempo, "--unlocked or a Tempo access key")?;
             None
         } else {
-            tempo::resolve_configurable_account::<TempoNetwork>(
+            tempo::resolve_account_signer::<TempoNetwork>(
                 &tx.tempo,
                 &config,
                 &send_tx.eth.wallet,
@@ -108,7 +107,7 @@ impl BatchSendArgs {
 
         let builder = CastTxBuilder::<TempoNetwork, _, _>::new(&provider, tx, &config).await?;
         let mut builder = with_batch_calls(&calls, builder, &provider).await?;
-        if let Some(account) = &configurable_account {
+        if let Some(account) = &account_signer {
             account.prepare_request::<TempoNetwork>(builder.tx_mut());
         }
         tempo::print_expires(expires_at)?;
@@ -128,13 +127,13 @@ impl BatchSendArgs {
                 return Ok(());
             };
             cast_send_with_tempo_wallet(&provider, tx_request, &prepared, &send_opts).await?;
-        } else if let Some(account) = &configurable_account {
+        } else if let Some(account) = &account_signer {
             let Some(tx_request) =
                 confirm_and_build(builder, account.sender(), force, lane, false).await?
             else {
                 return Ok(());
             };
-            cast_send_with_configurable_account(&provider, tx_request, account, &send_opts).await?;
+            cast_send_with_account_signer(&provider, tx_request, account, &send_opts).await?;
         } else {
             let (signer, _) = tx::resolve_send_signer(signer, &send_tx.eth).await?;
             let Some(tx_request) = confirm_and_build(builder, &signer, force, lane, false).await?

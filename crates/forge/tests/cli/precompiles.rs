@@ -1,8 +1,9 @@
 //! Contains various tests for `forge test` with precompiles.
 
 use alloy_chains::NamedChain;
-use alloy_primitives::{B256, U256};
+use alloy_primitives::{B256, U256, hex};
 use anvil::{NodeConfig, spawn};
+use foundry_common::tempo::pq::{PqKeyType, PqSigningKey};
 use foundry_evm_networks::NetworkConfigs;
 use foundry_test_utils::{
     rpc::{self, next_rpc_endpoint},
@@ -815,6 +816,125 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]]);
+}
+
+// Signatures made by the post-quantum cheatcodes verify in the T15 precompiles, and their private
+// keys stay out of traces.
+#[forgetest_init]
+fn tempo_t15_post_quantum_signatures_verify(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.networks = NetworkConfigs::with_tempo();
+        config.hardfork = Some("tempo:T15".parse::<foundry_config::FoundryHardfork>().unwrap());
+    });
+    let slh_dsa_key = PqSigningKey::random(PqKeyType::SlhDsa128s).private_key();
+
+    prj.add_test(
+        "TempoT15PostQuantum.t.sol",
+        &r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "forge-std/Test.sol";
+
+interface TempoVm {
+    struct ConfigurableAccountOwner { address owner; uint8 weight; }
+    struct ConfigurableAccountConfig { bytes32 salt; uint64 version; uint8 threshold; ConfigurableAccountOwner[] owners; }
+    enum OwnerKeyType { Secp256k1, P256, WebAuthn, MlDsa65 }
+    struct OwnerKey { OwnerKeyType keyType; uint256 privateKey; }
+
+    function deriveConfigurableAccount(ConfigurableAccountConfig calldata config) external pure returns (address account);
+    function configurableAccountDigest(address account, uint64 version, bytes32 digest) external pure returns (bytes32);
+    function encodeConfigurableAccountSignature(address account, ConfigurableAccountConfig calldata config, bytes[] calldata ownerSignatures) external pure returns (bytes memory signature);
+    function signConfigurableAccount(OwnerKey[] calldata ownerKeys, address account, ConfigurableAccountConfig calldata config, bytes32 digest) external pure returns (bytes memory signature);
+    function signMlDsa65(uint256 privateKey, bytes32 digest) external pure returns (bytes memory signature);
+    function publicKeyMlDsa65(uint256 privateKey) external pure returns (bytes memory publicKey, address keyAddr);
+    function signSlhDsa128s(bytes calldata privateKey, bytes32 digest) external pure returns (bytes memory signature);
+    function publicKeySlhDsa128s(bytes calldata privateKey) external pure returns (bytes32 publicKey, address keyAddr);
+}
+
+interface ISignatureVerifier {
+    function recover(bytes32 hash, bytes calldata signature) external view returns (address signer);
+    function verify(address signer, bytes32 hash, bytes calldata signature) external view returns (bool);
+    function verifyConfigurableAccount(address account, bytes32 hash, bytes calldata signature) external view returns (bool);
+}
+
+contract TempoT15PostQuantumTest is Test {
+    TempoVm constant tempoVm = TempoVm(address(bytes20(uint160(uint256(keccak256("hevm cheat code"))))));
+    ISignatureVerifier constant verifier = ISignatureVerifier(address(bytes20(hex"5165300000000000000000000000000000000000")));
+
+    uint256 constant ML_DSA_KEY = 0xCA5E;
+    bytes constant SLH_DSA_KEY = hex"<slh-dsa-key>";
+    bytes32 digest = keccak256("tempo t15 post-quantum");
+
+    function test_ml_dsa_65_signature_verifies() public view {
+        (bytes memory publicKey, address signer) = tempoVm.publicKeyMlDsa65(ML_DSA_KEY);
+        bytes memory signature = tempoVm.signMlDsa65(ML_DSA_KEY, digest);
+        assertEq(publicKey.length, 1952);
+        assertEq(signature.length, 1 + 1952 + 3309);
+        assertEq(uint8(signature[0]), 0x0a);
+        assertEq(verifier.recover(digest, signature), signer);
+        assertFalse(verifier.verify(address(this), digest, signature));
+    }
+
+    function test_slh_dsa_128s_signature_verifies() public view {
+        (bytes32 publicKey, address signer) = tempoVm.publicKeySlhDsa128s(SLH_DSA_KEY);
+        bytes memory signature = tempoVm.signSlhDsa128s(SLH_DSA_KEY, digest);
+        // The private key ends with the public key.
+        assertEq(publicKey, bytes32(vm.parseBytes("0x<slh-dsa-public-key>")));
+        assertEq(signature.length, 1 + 32 + 7856);
+        assertEq(uint8(signature[0]), 0x06);
+        assertEq(verifier.recover(digest, signature), signer);
+        assertFalse(verifier.verify(address(this), digest, signature));
+    }
+
+    function test_owners_sign_for_configurable_account() public view {
+        (, address mlDsaOwner) = tempoVm.publicKeyMlDsa65(ML_DSA_KEY);
+        (, address slhDsaOwner) = tempoVm.publicKeySlhDsa128s(SLH_DSA_KEY);
+        TempoVm.ConfigurableAccountConfig memory config;
+        config.threshold = 1;
+        config.owners = new TempoVm.ConfigurableAccountOwner[](2);
+        bool mlDsaFirst = mlDsaOwner < slhDsaOwner;
+        config.owners[mlDsaFirst ? 0 : 1] = TempoVm.ConfigurableAccountOwner(mlDsaOwner, 1);
+        config.owners[mlDsaFirst ? 1 : 0] = TempoVm.ConfigurableAccountOwner(slhDsaOwner, 1);
+        address account = tempoVm.deriveConfigurableAccount(config);
+
+        TempoVm.OwnerKey[] memory keys = new TempoVm.OwnerKey[](1);
+        keys[0] = TempoVm.OwnerKey(TempoVm.OwnerKeyType.MlDsa65, ML_DSA_KEY);
+        bytes memory signature = tempoVm.signConfigurableAccount(keys, account, config, digest);
+        assertTrue(verifier.verifyConfigurableAccount(account, digest, signature));
+
+        bytes[] memory approvals = new bytes[](1);
+        approvals[0] = tempoVm.signSlhDsa128s(
+            SLH_DSA_KEY, tempoVm.configurableAccountDigest(account, 0, digest)
+        );
+        signature = tempoVm.encodeConfigurableAccountSignature(account, config, approvals);
+        assertTrue(verifier.verifyConfigurableAccount(account, digest, signature));
+    }
+}
+   "#
+        .replace("<slh-dsa-key>", &hex::encode(&slh_dsa_key))
+        .replace("<slh-dsa-public-key>", &hex::encode(&slh_dsa_key[32..])),
+    );
+
+    cmd.args(["test", "--mc", "TempoT15PostQuantumTest"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 3 tests for test/TempoT15PostQuantum.t.sol:TempoT15PostQuantumTest
+[PASS] test_ml_dsa_65_signature_verifies() ([GAS])
+[PASS] test_owners_sign_for_configurable_account() ([GAS])
+[PASS] test_slh_dsa_128s_signature_verifies() ([GAS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    let traces = cmd
+        .forge_fuse()
+        .args(["test", "--mc", "TempoT15PostQuantumTest", "-vvvvv"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert!(traces.contains(r#"signSlhDsa128s("<pk>", "#), "{traces}");
+    assert!(traces.contains(r#"signMlDsa65("<pk>", "#), "{traces}");
+    assert!(!traces.contains(&hex::encode(&slh_dsa_key[..32])), "{traces}");
 }
 
 // tests transfer using celo precompile.

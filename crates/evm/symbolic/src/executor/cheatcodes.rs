@@ -3789,7 +3789,8 @@ impl SymbolicExecutor {
     }
 }
 
-/// Bounds the concrete accounts a cheatcode write through a free symbolic address forks over.
+/// Bounds the concrete accounts a cheatcode write through a free symbolic address, or a CALL that
+/// sends value to a symbolic target, forks over.
 pub(super) const MAX_FREE_ADDRESS_ALIAS_CANDIDATES: usize = 32;
 
 /// Returns the ABI of the project contract or interface named `name`, in source file `file` when

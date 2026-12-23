@@ -66,6 +66,7 @@ jiff.workspace = true
 memchr.workspace = true
 num-format.workspace = true
 path-slash.workspace = true
+rayon.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 semver.workspace = true
@@ -88,6 +89,8 @@ ciborium.workspace = true
 flate2.workspace = true
 tempo-alloy.workspace = true
 tempo-primitives.workspace = true
+ml-dsa.workspace = true
+slh-dsa.workspace = true
 mpp.workspace = true
 foundry-wallets = { workspace = true, features = ["browser", "tempo"] }
 alloy-signer-local = { workspace = true, features = ["mnemonic-all-languages"] }

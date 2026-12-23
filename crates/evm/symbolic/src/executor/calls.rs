@@ -2069,39 +2069,76 @@ impl SymbolicExecutor {
                 candidates.push(CHEATCODE_ADDRESS);
             }
             candidates.extend(active_precompiles(executor.spec_id).as_map().addresses());
-            // Known concrete accounts (including codeless ones) need candidate branches whenever a
-            // symbolic CALL transfers value—covering targets equal to a stateless prank word even
-            // when built via arithmetic or `Ite`—or when `expectCall`/`mockFunction` hooks may
-            // observe a codeless callee.
-            if (matches!(kind, CallKind::Call) && sends_value)
+        }
+        // Only the real cheatcode address uses Forge's decoder. The compatibility address is an
+        // ordinary call target unless its selector names a symbolic-VM operation.
+        let cheatcode_condition = (self.equivalence.is_none()
+            && matches!(kind, CallKind::Call | CallKind::StaticCall))
+        .then(|| {
+            let address = SymExpr::constant(&mut self.cx, address_word(CHEATCODE_ADDRESS));
+            SymBoolExpr::eq(&mut self.cx, target.clone(), address)
+        });
+        // Known concrete accounts, including codeless ones, need candidate branches whenever a
+        // symbolic CALL transfers value, covering targets equal to a stateless prank word even
+        // when built via arithmetic or `Ite`, or when `expectCall`/`mockFunction` hooks may
+        // observe a codeless callee. Such an account is only a candidate where the target may be
+        // none of the other candidates.
+        if self.equivalence.is_none()
+            && ((matches!(kind, CallKind::Call) && sends_value)
                 || !state.expected_calls.is_empty()
-                || !state.function_mocks.is_empty()
-            {
-                let alias_candidates = state
-                    .world
-                    .concrete_alias_candidates(executor)
-                    .into_iter()
-                    .filter(|&address| address != CHEATCODE_ADDRESS)
-                    .collect::<Vec<_>>();
-                if alias_candidates
-                    .iter()
-                    .filter(|address| !is_precompile_for_spec(**address, executor.spec_id))
-                    .count()
-                    > MAX_FREE_ADDRESS_ALIAS_CANDIDATES
-                {
-                    let Some(fixed) = self.constrained_word_with_solver(state, &target)? else {
-                        return Err(SymbolicError::Unsupported(
-                            "symbolic CALL target with too many alias candidates",
-                        ));
-                    };
-                    let eq = SymBoolExpr::eq_word_const(&mut self.cx, &target, fixed);
-                    state.constraints.push(eq);
-                    let fixed_address = word_to_address(fixed);
-                    if fixed_address != CHEATCODE_ADDRESS {
-                        candidates.push(fixed_address);
+                || !state.function_mocks.is_empty())
+        {
+            let mut known = state
+                .world
+                .concrete_alias_candidates(executor)
+                .into_iter()
+                .filter(|address| *address != CHEATCODE_ADDRESS && !candidates.contains(address))
+                .collect::<Vec<_>>();
+            if !known.is_empty() {
+                let mut outside_constraints = state.constraints.clone();
+                for address in &candidates {
+                    let condition =
+                        state.world.symbolic_address_condition(&mut self.cx, &target, *address);
+                    outside_constraints.push(condition.not(&mut self.cx));
+                }
+                outside_constraints.extend(
+                    cheatcode_condition
+                        .iter()
+                        .cloned()
+                        .map(|condition| condition.not(&mut self.cx)),
+                );
+                // Where the target can only be one of the candidates, no known account needs a
+                // branch. Above the cap, only the known accounts the target can equal count.
+                if self.is_sat_with_state(state, &outside_constraints)? {
+                    if known.len() > MAX_FREE_ADDRESS_ALIAS_CANDIDATES {
+                        let mut feasible = Vec::new();
+                        for address in known {
+                            let mut constraints = outside_constraints.clone();
+                            constraints.push(SymBoolExpr::eq_word_const(
+                                &mut self.cx,
+                                &target,
+                                address_word(address),
+                            ));
+                            if self.is_sat_with_state(state, &constraints)? {
+                                feasible.push(address);
+                            }
+                        }
+                        known = feasible;
                     }
-                } else {
-                    candidates.extend(alias_candidates);
+                    if known.len() > MAX_FREE_ADDRESS_ALIAS_CANDIDATES {
+                        let Some(fixed) = self.constrained_word_with_solver(state, &target)? else {
+                            return Err(SymbolicError::Unsupported(
+                                "symbolic CALL target with too many alias candidates",
+                            ));
+                        };
+                        let eq = SymBoolExpr::eq_word_const(&mut self.cx, &target, fixed);
+                        state.constraints.push(eq);
+                        if word_to_address(fixed) != CHEATCODE_ADDRESS {
+                            candidates.push(word_to_address(fixed));
+                        }
+                    } else {
+                        candidates.extend(known);
+                    }
                 }
             }
         }
@@ -2112,14 +2149,6 @@ impl SymbolicExecutor {
             .iter()
             .map(|address| state.world.symbolic_address_condition(&mut self.cx, &target, *address))
             .collect::<Vec<_>>();
-        // Only the real cheatcode address uses Forge's decoder. The compatibility address is an
-        // ordinary call target unless its selector names a symbolic-VM operation.
-        let cheatcode_condition = (self.equivalence.is_none()
-            && matches!(kind, CallKind::Call | CallKind::StaticCall))
-        .then(|| {
-            let address = SymExpr::constant(&mut self.cx, address_word(CHEATCODE_ADDRESS));
-            SymBoolExpr::eq(&mut self.cx, target.clone(), address)
-        });
         let mut outside_constraints = state.constraints.clone();
         outside_constraints.extend(
             candidate_constraints

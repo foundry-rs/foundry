@@ -75,7 +75,7 @@ impl AccessListArgs {
         let config = self.rpc.load_config()?;
         // `--curl` stops at the first request, before the sender is resolved.
         if config.eth_rpc_curl {
-            tempo::ensure_no_configurable_account(
+            tempo::ensure_no_account_signer(
                 &self.tx.tempo,
                 "--browser, --curl or a Tempo access key",
             )?;

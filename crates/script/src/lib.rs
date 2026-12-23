@@ -556,6 +556,11 @@ impl ScriptArgs {
             self.tempo.configurable_access_key.is_none(),
             "--tempo.configurable-access-key is not supported by forge script; use cast send"
         );
+        eyre::ensure!(
+            self.tempo.pq_key.is_none(),
+            "--tempo.pq-key is not supported by forge script; use cast send, or --tempo.owner for \
+             a post-quantum owner of a configurable account"
+        );
 
         if let Some(dir) = &self.dump {
             ensure_dump_dir(dir)?;

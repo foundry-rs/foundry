@@ -1,4 +1,4 @@
-use crate::tempo::configurable_account::ConfigurableAccountSigner;
+use crate::tempo::TempoAccountSigner;
 use alloy_consensus::{
     BlobTransactionSidecar, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant,
 };
@@ -18,7 +18,7 @@ use tempo_alloy::{
 };
 use tempo_primitives::{
     TempoTxType,
-    transaction::{Call, TempoSignedAuthorization},
+    transaction::{Call, SignatureType, TempoSignedAuthorization},
 };
 
 #[cfg(feature = "base")]
@@ -229,6 +229,9 @@ pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
         self
     }
 
+    /// Set the type of the key whose signature gas estimation models for a Tempo transaction.
+    fn set_key_type(&mut self, _key_type: SignatureType) {}
+
     /// Set the configurable account owner quorum that gas estimation models for the sender of a
     /// Tempo transaction signed with a `0x05` signature.
     fn set_configurable_account_simulation(&mut self, _spec: ConfigurableAccountSimulationSpec) {}
@@ -323,13 +326,13 @@ pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
         )))
     }
 
-    /// Sign a prepared request as a Tempo configurable account with its owners' approvals.
-    fn sign_with_configurable_account(
+    /// Sign a prepared request as a Tempo configurable account or with a post-quantum key.
+    fn sign_with_tempo_account(
         self,
-        _signer: &ConfigurableAccountSigner,
+        _signer: &TempoAccountSigner,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send {
         std::future::ready(Err(eyre::eyre!(
-            "Tempo configurable accounts are not supported for this network"
+            "Tempo account signers are not supported for this network"
         )))
     }
 }
@@ -558,6 +561,10 @@ impl FoundryTransactionBuilder<TempoNetwork> for TempoTransactionRequest {
         self.key_id = Some(key_id);
     }
 
+    fn set_key_type(&mut self, key_type: SignatureType) {
+        self.key_type = Some(key_type);
+    }
+
     fn set_configurable_account_simulation(&mut self, spec: ConfigurableAccountSimulationSpec) {
         self.configurable_account_simulation = Some(spec);
     }
@@ -624,10 +631,7 @@ impl FoundryTransactionBuilder<TempoNetwork> for TempoTransactionRequest {
         wallet.sign_request(self).await.map(|envelope| envelope.encoded_2718()).map_err(Into::into)
     }
 
-    async fn sign_with_configurable_account(
-        self,
-        signer: &ConfigurableAccountSigner,
-    ) -> Result<Vec<u8>> {
+    async fn sign_with_tempo_account(self, signer: &TempoAccountSigner) -> Result<Vec<u8>> {
         signer.sign_request(self).await.map(|envelope| envelope.encoded_2718())
     }
 }

@@ -7115,6 +7115,16 @@ Error: --sponsor-url is not supported by forge script; use --tempo.sponsor with 
 "#]]);
 }
 
+#[forgetest]
+fn script_rejects_post_quantum_key(cmd: _) {
+    cmd.args(["script", "script/Counter.s.sol", "--tempo.pq-key", "ml-dsa-65+env://KEY"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: --tempo.pq-key is not supported by forge script; use cast send, or --tempo.owner for a post-quantum owner of a configurable account
+
+"#]]);
+}
+
 #[forgetest_init]
 async fn script_batch_rejects_non_tempo_network(prj: _, cmd: _) {
     let script = prj.add_source(
@@ -11636,10 +11646,11 @@ contract CaOfflineScript is Script {
              2:\n{transactions}\n\nOwners of {account} that have not approved every transaction: \
              {} (weight 1), {} (weight 1)\n\nEach owner signs every digest without hashing it \
              again, with `cast wallet sign --no-hash <DIGEST>` and their wallet options \
-             (`--p256 --private-key <KEY>` for a raw P-256 owner), or with a passkey: a WebAuthn \
-             assertion whose challenge is the digest, saved as JSON with the credential's public \
-             key. Then send the transactions by running the same command with `--resume` instead \
-             of `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. An \
+             (`--p256 --private-key <KEY>` for a raw P-256 owner, `--key-type <TYPE> --private-key \
+             <KEY>` for a post-quantum owner), or with a passkey: a WebAuthn assertion whose \
+             challenge is the digest, saved as JSON with the credential's public key. Then send \
+             the transactions by running the same command with `--resume` instead of \
+             `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. An \
              owner can also resume with their own key, given with `--tempo.owner`, \
              `--private-key` or a keystore, which approves the transactions directly. Approvals \
              are kept once given, so they can be collected over several runs.\n",
@@ -12705,13 +12716,16 @@ contract SimpleScript {
     function run() external {
         vm.startBroadcast();
         (bool success, ) = address(0).call("");
-        success;
+        (bool sent,) = address(0xBEEF).call{gas: 21_000, value: 1 wei}("");
+        (bool sentWithData,) = address(0xBEEF).call{gas: 21_000, value: 1 wei}(hex"01");
+        require(success && sent && sentWithData);
     }
 }
    "#,
     );
     let (_api, handle) = spawn(NodeConfig::test()).await;
 
+    // Both transfers succeed locally. Only the one without calldata fits in 21,000 gas.
     cmd.args([
         "script",
         "SimpleScript",
@@ -12719,13 +12733,23 @@ contract SimpleScript {
         &handle.http_endpoint(),
         "--sender",
         "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-        "--skip-simulation",
+        "--hardfork",
+        "prague",
         "--json",
     ])
-    .assert_success()
+    .assert_failure()
     .stdout_eq(
         str![[r#"
 {"success":true,"...":"{...}"}
+{"success":false,"errors":[{"code":"script.error","message":"[..]transaction validation error: call [GAS_COST] exceeds the [GAS_LIMIT]","...":"{...}"}],"...":"{...}"}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    cmd.arg("--skip-simulation").assert_success().stdout_eq(
+        str![[r#"
+{"success":true,"broadcastable_transactions":[{"value":"0x0","...":"{...}"},{"gas":"0x5208","value":"0x1","input":"0x","...":"{...}"},{"gas":"0x5208","value":"0x1","input":"0x01","...":"{...}"}],"...":"{...}"}
 {"status":"success","transactions":"[..]/broadcast/Foo.sol/31337/dry-run/run-latest.json","sensitive":"[..]/cache/Foo.sol/31337/dry-run/run-latest.json"}
 
 "#]]

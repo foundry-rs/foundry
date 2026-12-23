@@ -217,6 +217,8 @@ evm2.opt-level = 3
 evm2-inspectors.opt-level = 3
 
 foundry-cheatcodes.opt-level = 3
+# Instantiates the generic SLH-DSA code, which takes seconds per signature unoptimized.
+foundry-common.opt-level = 3
 foundry-evm.opt-level = 3
 foundry-evm-core.opt-level = 3
 foundry-evm-coverage.opt-level = 3
@@ -373,14 +375,14 @@ evm2-inspectors = { version = "1.0.0", features = [
 ] }
 evm2-macros = "1.0.0"
 # Tempo, using upstream reth and evm2.
-tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "8c4131971885bf48bb981bb9c9d7e982d435c81a", default-features = false }
-tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "8c4131971885bf48bb981bb9c9d7e982d435c81a", default-features = false, features = [
+tempo-evm = { git = "https://github.com/tempoxyz/tempo", rev = "828aec76b431ed1651511ccb6f903334babf468f", default-features = false }
+tempo-hardfork = { git = "https://github.com/tempoxyz/tempo", rev = "828aec76b431ed1651511ccb6f903334babf468f", default-features = false, features = [
     "serde",
     "std",
 ] }
-tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "8c4131971885bf48bb981bb9c9d7e982d435c81a", default-features = false }
+tempo-precompiles = { git = "https://github.com/tempoxyz/tempo", rev = "828aec76b431ed1651511ccb6f903334babf468f", default-features = false }
 # Must match tempoxyz/tempo's reth-evm rev.
-reth-evm = { git = "https://github.com/paradigmxyz/reth", rev = "68bff693a84f95b57159ba9f8a4e4e108e5f1aae", features = [
+reth-evm = { git = "https://github.com/paradigmxyz/reth", rev = "9932dde7fa99edac61055d81ce446c76cb5ef99a", features = [
     "account-ext",
 ] }
 # Op and Base evm2 type families, on foundry-rs/evm2-networks at `ccfa1ba`.
@@ -558,12 +560,15 @@ mpp = { git = "https://github.com/tempoxyz/mpp-rs", rev = "3a8f11bc8466735388aeb
     "reqwest-rustls-tls",
     "ws",
 ] }
-tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "8c4131971885bf48bb981bb9c9d7e982d435c81a", default-features = false, features = [
+tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "828aec76b431ed1651511ccb6f903334babf468f", default-features = false, features = [
     "serde",
 ] }
-tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "8c4131971885bf48bb981bb9c9d7e982d435c81a", default-features = false }
-tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "8c4131971885bf48bb981bb9c9d7e982d435c81a" }
-tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "8c4131971885bf48bb981bb9c9d7e982d435c81a", default-features = false }
+tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "828aec76b431ed1651511ccb6f903334babf468f", default-features = false }
+tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "828aec76b431ed1651511ccb6f903334babf468f" }
+# Must match tempoxyz/tempo's post-quantum signature crates.
+ml-dsa = { version = "0.1.3", default-features = false, features = ["zeroize"] }
+slh-dsa = { version = "0.2.0", default-features = false, features = ["zeroize"] }
+tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "828aec76b431ed1651511ccb6f903334babf468f", default-features = false }
 
 # Tempo consensus certificate primitives.
 commonware-codec = { version = "=2026.11.0", default-features = false }

@@ -231,6 +231,10 @@ impl Config {
             .restrictions(self.restrictions(&paths)?)
             .settings(settings)
             .paths(paths)
+            // Uses the active Rayon pool rather than global `-j` directly, so callers running in
+            // a scoped worker pool (such as `forge mutate`'s per-mutant compilation) inherit that
+            // pool's thread count.
+            .solc_jobs(rayon::current_num_threads())
             .ignore_error_codes(
                 self.ignored_error_codes.iter().copied().map(Into::into).chain(solar_codes),
             )

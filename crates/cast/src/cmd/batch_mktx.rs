@@ -106,14 +106,14 @@ impl BatchMakeTxArgs {
             }
         }
 
-        let configurable_account = if raw_unsigned || ethsign || tempo_access_key.is_some() {
-            tempo::ensure_no_configurable_account(
+        let account_signer = if raw_unsigned || ethsign || tempo_access_key.is_some() {
+            tempo::ensure_no_account_signer(
                 &tx.tempo,
                 "--raw-unsigned, --ethsign or a Tempo access key",
             )?;
             None
         } else {
-            tempo::resolve_configurable_account::<TempoNetwork>(
+            tempo::resolve_account_signer::<TempoNetwork>(
                 &tx.tempo,
                 &config,
                 &eth.wallet,
@@ -124,7 +124,7 @@ impl BatchMakeTxArgs {
 
         let builder = CastTxBuilder::<TempoNetwork, _, _>::new(&provider, tx, &config).await?;
         let mut tx_builder = with_batch_calls(&calls, builder, &provider).await?;
-        if let Some(account) = &configurable_account {
+        if let Some(account) = &account_signer {
             account.prepare_request::<TempoNetwork>(tx_builder.tx_mut());
         }
         tempo::print_expires(expires_at)?;
@@ -168,14 +168,14 @@ impl BatchMakeTxArgs {
             tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(prepared.account()))
                 .await?;
             tx.sign_with_tempo_wallet(&prepared).await?
-        } else if let Some(account) = &configurable_account {
+        } else if let Some(account) = &account_signer {
             let from = account.sender();
             let Some(mut tx) = confirm_and_build(tx_builder, from, force, lane, false).await?
             else {
                 return Ok(());
             };
             tempo::resolve_and_print_fee_token(fee_provider, &mut tx, Some(from)).await?;
-            tx.sign_with_configurable_account(account).await?
+            tx.sign_with_tempo_account(account).await?
         } else {
             let (signer, from) = tx::resolve_send_signer(signer, &eth).await?;
             let Some(mut tx) = confirm_and_build(tx_builder, &signer, force, lane, false).await?
