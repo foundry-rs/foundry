@@ -2884,3 +2884,45 @@ contract OriginTernaryChainCopy {
     assert_eq!(merged["status"], "equivalent", "{merged}");
     assert!(merged["stats"]["paths"].as_u64().unwrap() <= 4, "{merged}");
 }
+
+#[forgetest]
+fn equivalence_unknown_call_balance_order_matches_across_sides(prj: _, cmd: _) {
+    prj.add_source(
+        "UnknownCallBalanceOrder.sol",
+        r#"
+contract CallFixedThenSymbolicA {
+    address constant FIXED = address(0x1111111111111111111111111111111111111111);
+
+    function run(address receiver, uint256 amount) external {
+        (bool ok1,) = FIXED.call("");
+        require(ok1);
+        (bool ok2,) = receiver.call{value: amount}("");
+        require(ok2);
+    }
+}
+
+contract CallFixedThenSymbolicB {
+    address constant FIXED = address(0x1111111111111111111111111111111111111111);
+
+    function run(address receiver, uint256 amount) external {
+        (bool ok1,) = FIXED.call("");
+        if (!ok1) revert();
+        (bool ok2,) = receiver.call{value: amount}("");
+        if (!ok2) revert();
+    }
+}
+"#,
+    );
+    let [code_a, code_b] =
+        deployed_bytecodes(&mut cmd, ["CallFixedThenSymbolicA", "CallFixedThenSymbolicB"]);
+
+    // Side B inherits side A's `symbolic_code_accounts`, which already includes `receiver`. Reading
+    // `FIXED`'s pre-state balance on side B must only wrap accounts recorded before `FIXED`, not
+    // `receiver`, otherwise `FIXED == receiver` produces a spurious balance mismatch.
+    assert_equivalent(
+        &mut cmd,
+        &code_a,
+        &code_b,
+        &["--sig", "run(address,uint256)", "--promise-no-reent", "--value", "0", "--empty-storage"],
+    );
+}

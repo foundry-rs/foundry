@@ -5084,7 +5084,17 @@ impl SymbolicWorld {
         skip_account: Address,
         mut result: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
-        let earlier = self.symbolic_code_accounts.clone();
+        // Match `unknown_code_value`'s canonical first-seen order: only wrap accounts recorded
+        // strictly before this account so side B (which inherits side A's `symbolic_code_accounts`)
+        // builds the same pre-state balance expression for accounts side A already touched.
+        let limit = self
+            .symbolic_code_accounts
+            .iter()
+            .position(|(existing_word, existing_account)| {
+                *existing_account == skip_account || *existing_word == *address_expr
+            })
+            .unwrap_or(self.symbolic_code_accounts.len());
+        let earlier = self.symbolic_code_accounts[..limit].to_vec();
         for (earlier_word, earlier_account) in earlier.into_iter().rev() {
             if earlier_account == skip_account || earlier_word == *address_expr {
                 continue;
