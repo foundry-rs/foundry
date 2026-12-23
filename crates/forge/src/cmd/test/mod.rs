@@ -373,8 +373,8 @@ fn network_passes(
             if evm_opts.initial_balance_is_default {
                 evm_opts.initial_balance = U256::ZERO;
             }
-            evm_opts.native_value_diagnostic = Some("native value transfer not allowed on Tempo");
-            evm_opts.deny_native_value = deny_tempo_native_value;
+            evm_opts.native_value_rejection =
+                Some(("native value transfer not allowed on Tempo", deny_tempo_native_value));
             evm_opts.deal_warning = Some((
                 "vm.deal set a native balance. Tempo has no native token, so payments from this \
                  balance may succeed only in tests. Use forge-std's deal(token, to, amount) for token payments.",
@@ -624,9 +624,7 @@ pub struct TestArgs {
     #[arg(long, env = "FORGE_SNAPSHOT_EMIT")]
     gas_snapshot_emit: Option<bool>,
 
-    /// Fail Tempo tests that successfully send native value in a call or contract creation.
-    ///
-    /// Setting a balance with `vm.deal` alone still only warns.
+    /// Fail Tempo tests on successful native payments, including contract creation.
     #[arg(long)]
     deny_tempo_native_value: bool,
 

@@ -1470,13 +1470,13 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub skip_payloads: Vec<Bytes>,
     /// Owned post-call backend, excluding `state_changeset`. Adopted only on commit.
     pub(crate) post_execution_backend: Option<Box<Backend<FEN>>>,
-    /// Message of the first `vm.assert*` cheatcode that failed during this call, even if the call
-    /// reverted later.
+    /// Message of the first cheatcode or runner assertion that failed during this call, even if
+    /// the call reverted later.
     ///
     /// Moved out of the cheatcode state on conversion, like `skip_payloads`, so it resets per
     /// call.
     pub failed_assertion: Option<String>,
-    /// Presentation-only context for a test that bubbled an empty native payment revert.
+    /// Additional context for an empty test revert after a rejected payment.
     pub native_value_revert: Option<&'static str>,
     /// Value-independent identity of how this call failed, recorded only while
     /// [`InspectorStack::collect_failure_identity`] is set: its failed assertions and failed
@@ -1566,18 +1566,21 @@ impl<FEN: FoundryEvmNetwork> RawCallResult<FEN> {
         SkipReason::decode(&self.result)
     }
 
+    /// Keep the empty payload intact for replay and add context only when reporting it.
+    fn payment_error(&self) -> Option<String> {
+        let hint = self.native_value_revert?;
+        (self.exit_reason == Some(InstrStop::Revert) && self.result.is_empty())
+            .then(|| format!("EvmError: Revert ({hint})"))
+    }
+
     /// Converts the result of the call into an `EvmError`.
     pub fn into_evm_error(self, rd: Option<&RevertDecoder>) -> EvmError<FEN> {
         if let Some(reason) = self.skip_reason() {
             return EvmError::Skip(reason);
         }
-        let mut reason = rd.unwrap_or_default().decode(&self.result, self.exit_reason);
-        if self.exit_reason == Some(InstrStop::Revert)
-            && self.result.is_empty()
-            && let Some(hint) = self.native_value_revert
-        {
-            reason = format!("{reason} ({hint})");
-        }
+        let reason = self
+            .payment_error()
+            .unwrap_or_else(|| rd.unwrap_or_default().decode(&self.result, self.exit_reason));
         EvmError::Execution(Box::new(self.into_execution_error(reason)))
     }
 
@@ -1941,13 +1944,14 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         failure_halt,
         failure_provenance,
     };
-    // Settle test diagnostics once per execution, before setup commits the inspector.
-    // Nested calls keep their actual EVM status and return data.
+    // Settle once per execution, before setup commits the inspector.
     if let Some(cheats) = &mut raw.cheatcodes {
         raw.native_value_revert = cheats.native_value_revert.take();
         if let Some(reason) = cheats.unexpected_native_value.take()
             && !raw.reverted
         {
+            // Invariant handlers can ignore ordinary reverts.
+            raw.failed_assertion.get_or_insert_with(|| reason.to_owned());
             raw.reverted = true;
             raw.exit_reason = Some(InstrStop::Revert);
             raw.result = foundry_cheatcodes::Error::encode(reason);

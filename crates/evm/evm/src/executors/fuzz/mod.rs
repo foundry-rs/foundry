@@ -503,8 +503,10 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             .calldata
             .get(4..)
             .map_or_else(Vec::new, |data| func.abi_decode_input(data).unwrap_or_default());
-        result.reason =
-            rd.maybe_decode(&call.result, call.exit_reason).filter(|reason| !reason.is_empty());
+        result.reason = call
+            .payment_error()
+            .or_else(|| rd.maybe_decode(&call.result, call.exit_reason))
+            .filter(|reason| !reason.is_empty());
         result.labels.clone_from(&call.labels);
         result.traces.clone_from(&call.traces);
         result.debug_bytecodes.clone_from(&call.debug_bytecodes);
@@ -607,6 +609,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             let reason = call
                 .skip_reason()
                 .map(|reason| reason.to_string())
+                .or_else(|| call.payment_error())
                 .or_else(|| rd.maybe_decode(&call.result, call.exit_reason));
             result.reason = reason;
             let args = tx
@@ -1200,7 +1203,10 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                         }
                         worker.failure_run = fuzz_run;
 
-                        let reason = rd.maybe_decode(&outcome.1.result, status);
+                        let reason = outcome
+                            .1
+                            .payment_error()
+                            .or_else(|| rd.maybe_decode(&outcome.1.result, status));
                         if self.config.show_logs {
                             worker.logs.extend(outcome.1.logs.clone());
                         } else {

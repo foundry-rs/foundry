@@ -1519,6 +1519,12 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             );
             outcome
         };
+        // An invalid payment never enters the child EVM. Keep the caller's gas and empty data.
+        if !message.value.is_zero()
+            && self.cheatcodes.as_deref_mut().is_some_and(|c| c.reject_native_value(message))
+        {
+            return not_executed(Bytes::new());
+        }
         let tx = match TypesFor::<FEN>::tx_from_request(request) {
             Ok(tx) => tx,
             Err(err) => return not_executed(err.to_string().into_bytes().into()),

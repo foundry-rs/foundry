@@ -1485,6 +1485,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let tx_origin = interp.host().tx_env().origin;
         let curr_depth = usize::from(call.depth);
         let is_root = curr_depth == self.root_depth;
+        self.native_value_revert = None;
         self.start_created_accounts_frame(is_root, CreatedAccountsFrameKind::Call, curr_depth);
         if is_root {
             self.root_call_target = Some(call.destination);
@@ -2604,27 +2605,24 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
-    /// Observe the original outcome before an expected revert can turn it into a success.
+    /// Reject isolated payments and explain unfunded calls without changing their return data.
+    pub fn reject_native_value(&mut self, call: &MessageFor<FEN>) -> bool {
+        let rejection = self.core.config.evm_opts.native_value_rejection;
+        if usize::from(call.depth) == self.root_depth + 1 && self.expected_revert.is_none() {
+            self.native_value_revert = rejection.map(|(reason, _)| reason);
+        }
+        rejection.is_some()
+    }
+
     fn observe_native_value(&mut self, call: &MessageFor<FEN>, outcome: &MessageResultFor<FEN>) {
-        let payment =
-            !call.value.is_zero() && (call.kind == MessageKind::Call || call.kind.is_create());
-        if !payment && self.native_value_revert.is_none() {
+        if call.value.is_zero() || (call.kind != MessageKind::Call && !call.kind.is_create()) {
             return;
         }
-        let config = &self.core.config;
-        let Some(reason) = config.evm_opts.native_value_diagnostic else { return };
-        if usize::from(call.depth) == self.root_depth + 1 {
-            // An isolated transaction rejection is an empty revert. A regular unfunded
-            // payment fails before entering the callee.
-            let rejected = outcome.stop == InstrStop::OutOfFunds
-                || (config.isolate
-                    && call.kind != MessageKind::Create2
-                    && outcome.stop == InstrStop::Revert
-                    && outcome.output.is_empty());
-            self.native_value_revert =
-                (payment && rejected && self.expected_revert.is_none()).then_some(reason);
-        }
-        if payment && outcome.is_success() && config.evm_opts.deny_native_value {
+        if outcome.stop == InstrStop::OutOfFunds {
+            self.reject_native_value(call);
+        } else if outcome.is_success()
+            && let Some((reason, true)) = self.core.config.evm_opts.native_value_rejection
+        {
             self.unexpected_native_value = Some(reason);
         }
     }
@@ -2673,8 +2671,6 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         if !cheatcode_call {
             self.restore_call_overrides(curr_depth, tx_origin);
             self.observe_native_value(call, outcome);
-        } else {
-            self.native_value_revert = None;
         }
 
         // Handle assume no revert cheatcode.
@@ -2916,6 +2912,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let curr_depth = usize::from(input.depth);
         let creator = self.take_create_creator(interp, input);
         let is_root = curr_depth == self.root_depth;
+        self.native_value_revert = None;
         self.start_created_accounts_frame(is_root, CreatedAccountsFrameKind::Create, curr_depth);
         if is_root {
             self.root_call_target = None;
