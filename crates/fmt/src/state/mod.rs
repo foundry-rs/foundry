@@ -513,8 +513,11 @@ impl<'sess> State<'sess, '_> {
         self.print_word(")");
     }
 
-    /// Account for brace spacing, ignoring literal and comment text.
-    fn brace_spacing_delta(
+    /// Account for brace spacing and repeated whitespace, ignoring literal and comment text.
+    ///
+    /// The printer puts at most one space between tokens, so a run of spaces or tabs in the
+    /// source, such as alignment padding, is measured as one column.
+    fn spacing_delta(
         &self,
         line: &str,
         in_block_comment: &mut bool,
@@ -553,6 +556,17 @@ impl<'sess> State<'sess, '_> {
                 delimiter @ (b'\'' | b'"') => {
                     *quote = Some(delimiter);
                     i += 1;
+                }
+                b' ' | b'\t' => {
+                    let end = bytes[i..]
+                        .iter()
+                        .position(|b| !matches!(b, b' ' | b'\t'))
+                        .map_or(bytes.len(), |n| i + n);
+                    // The caller already trims the spaces next to a block comment.
+                    if !bytes[..i].ends_with(b"*/") && !bytes[end..].starts_with(b"/*") {
+                        delta -= (end - i - 1) as isize;
+                    }
+                    i = end;
                 }
                 b'{' | b'}' => {
                     let inner = if bytes[i] == b'{' {
@@ -682,8 +696,8 @@ impl<'sess> State<'sess, '_> {
                         break;
                     }
                 }
-                let brace_delta = self.brace_spacing_delta(line, &mut in_block_comment, &mut quote);
-                size = size.saturating_add_signed(brace_delta);
+                let spacing_delta = self.spacing_delta(line, &mut in_block_comment, &mut quote);
+                size = size.saturating_add_signed(spacing_delta);
 
                 // Next line requires a line break if this one:
                 // - ends with a bracket and fmt config forces bracket spacing.

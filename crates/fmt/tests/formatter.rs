@@ -1885,3 +1885,32 @@ fn variable_layout_measures_printed_int_types() {
     assert_eq!(format(source, path, config.clone()), expected);
     assert_eq!(format(expected, path, config), expected);
 }
+
+#[test]
+fn layout_measures_repeated_whitespace_as_one_space() {
+    // The padding after `gasInstructionCount` is printed as one space. Measured as written, the
+    // expression looks too wide for a line of its own, so the first pass split it and the second
+    // pass, reading the single space, moved it to its own line.
+    let source = r#"contract C {
+    function f() internal pure returns (uint256) {
+        unchecked {
+            return gasInstructionCount        * GAS_INSTRUCTION_SIZE
+                + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        }
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() internal pure returns (uint256) {
+        unchecked {
+            return
+                gasInstructionCount * GAS_INSTRUCTION_SIZE + gasDropOffInstructionCount * GAS_DROP_OFF_INSTRUCTION_SIZE;
+        }
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
