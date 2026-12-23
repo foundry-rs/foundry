@@ -48,7 +48,7 @@ use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
 /// Returns the gas limit and the gas used of the last transaction in the latest block, and
 /// checks that it succeeded.
-async fn last_tx_gas(provider: &RetryProvider) -> (u64, u64) {
+pub(super) async fn last_tx_gas(provider: &RetryProvider) -> (u64, u64) {
     let block = provider.get_block_number().await.unwrap();
     let receipts = provider.get_block_receipts(block.into()).await.unwrap().unwrap();
     let receipt = receipts.last().unwrap();
@@ -57,7 +57,7 @@ async fn last_tx_gas(provider: &RetryProvider) -> (u64, u64) {
     (tx.gas_limit(), receipt.gas_used())
 }
 
-fn json_data(output: &str) -> serde_json::Value {
+pub(super) fn json_data(output: &str) -> serde_json::Value {
     let envelope: serde_json::Value = parse_json(output.trim()).expect("command emits JSON");
     assert_eq!(envelope["success"], true, "unexpected JSON envelope: {envelope}");
     envelope["data"].clone()
@@ -337,7 +337,7 @@ Error: [..] is not registered yet. Pass --tempo.config to estimate its registrat
         .stderr_eq(str![[r#"
 Error: [..] is a Tempo configurable account that needs owner weight 2, but the local owner keys [..] reach weight 1. Its owners are [..]. Pass additional signing keys with --tempo.owner, or collect the owners' approvals:
   cast mktx 0xAACC000000000000000000000000000000000000 [..] --from [..] --raw-unsigned --tempo.digest
-then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
+then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner or `--key-type` for a post-quantum owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
 
 "#]]);
 
@@ -377,7 +377,7 @@ then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owne
                 .args(["--from", &account, "--rpc-url", &rpc])
                 .assert_failure()
                 .stderr_eq(str![[r#"
-Error: signature 2 does not verify against the owner digest [..]; owners sign it with `cast wallet sign --no-hash [..]`, adding `--p256` for a raw P-256 owner
+Error: signature 2 does not verify against the owner digest [..]; owners sign it with `cast wallet sign --no-hash [..]`, adding `--p256` for a raw P-256 owner or `--key-type` for a post-quantum owner
 
 "#]]);
             let assertion = prj.root().join("passkey-assertion.json");
@@ -525,7 +525,7 @@ async fn tempo_t14_wallet_owners_remove_and_threshold(cmd: _) {
         .stderr_eq(str![[r#"
 Error: 0xC114fe44bdC44dDE8b76b033D0C49ab350a80B20 is a Tempo configurable account that needs owner weight 3, but the local owner keys 0x77952Ce83Ca3cad9F7AdcFabeDA85Bd2F1f52008 reach weight 1. Its owners are [..]. Pass additional signing keys with --tempo.owner, or collect the owners' approvals:
   cast mktx 0xAACC000000000000000000000000000000000000 [..] --from 0xC114fe44bdC44dDE8b76b033D0C49ab350a80B20 --raw-unsigned --tempo.digest
-then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
+then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner or `--key-type` for a post-quantum owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
 
 "#]]);
 }
@@ -580,7 +580,7 @@ async fn tempo_t14_wallet_owners_set(cmd: _) {
         .stderr_eq(str![[r#"
 Error: [..] is a Tempo configurable account that needs owner weight 2, but the local owner keys [..] reach weight 1. Its owners are [..]. Pass additional signing keys with --tempo.owner, or collect the owners' approvals:
   cast mktx 0xAACC000000000000000000000000000000000000 [..] --from [..] --raw-unsigned --tempo.digest
-then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
+then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner or `--key-type` for a post-quantum owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
 
 "#]]);
     cmd.cast_fuse().args(set).args(owners).args(old_quorum).args(options).assert_success();

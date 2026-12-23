@@ -52,7 +52,8 @@ use foundry_common::{
     tempo::{
         TempoSponsor, active_tempo_hardfork,
         configurable_account::{
-            ConfigurableAccountSigner, detect_configurable_account, select_owners,
+            ConfigurableAccountSigner, detect_configurable_account, largest_quorum_spec,
+            select_owners,
         },
         estimate_sponsored_gas, explain_fee_allowance_error, inferred_fee_token, is_lane_nonce_key,
         lane_nonce, maybe_print_fee_token, resolve_and_set_fee_token, sets_user_fee_token,
@@ -1016,7 +1017,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                 )
                                 .await?
                                 .is_some();
-                            if explicit || own_key_is_account {
+                            let account = if explicit || own_key_is_account {
                                 let tempo = if explicit { tempo } else { &own_key_tempo };
                                 tempo
                                     .configurable_account_owners(
@@ -1029,13 +1030,14 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     .await?
                             } else {
                                 None
-                            }
+                            };
+                            account.map(|account| (provider, account))
                         }
                         _ => None,
                     };
                     // Owners that are not local approve the account's transactions elsewhere.
                     match account {
-                        Some((account, config, keys)) => {
+                        Some((provider, (account, config, keys))) => {
                             if select_owners(&config, |owner| {
                                 keys.iter().any(|key| key.address() == *owner)
                             })
@@ -1046,8 +1048,9 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     ConfigurableAccountSigner::new(account, config, keys, "")?,
                                 );
                             } else {
+                                let quorum = largest_quorum_spec(&provider, account, &config).await;
                                 offline_owners
-                                    .insert(scope, OfflineOwners { account, config, keys });
+                                    .insert(scope, OfflineOwners { account, config, quorum, keys });
                             }
                         }
                         None if missing => missing_scopes.push(scope),

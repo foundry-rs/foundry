@@ -162,8 +162,8 @@ pub enum KeychainSubcommand {
         /// The key address to authorize.
         key_address: Address,
 
-        /// Signature type: secp256k1, p256, webauthn, or configurable (a configurable account as
-        /// the access key, T14).
+        /// Signature type: secp256k1, p256, webauthn, configurable (a configurable account as the
+        /// access key, T14), or a post-quantum ml-dsa-65 or slh-dsa-128s key (T15).
         #[arg(default_value = "secp256k1", value_parser = parse_signature_type)]
         key_type: SignatureType,
 
@@ -480,8 +480,9 @@ pub struct KeyAuthorizationArgs {
     /// Key address to authorize.
     key_address: Address,
 
-    /// Type of access key being authorized: secp256k1, p256, webauthn, or configurable (a
-    /// configurable account as the access key, T14).
+    /// Type of access key being authorized: secp256k1, p256, webauthn, configurable (a
+    /// configurable account as the access key, T14), or a post-quantum ml-dsa-65 or slh-dsa-128s
+    /// key (T15).
     /// The root signature type is determined by the configured signer.
     #[arg(long, default_value = "secp256k1", value_parser = parse_auth_signature_type)]
     key_type: AuthSignatureType,
@@ -604,8 +605,11 @@ fn parse_auth_signature_type(s: &str) -> Result<AuthSignatureType, String> {
         "p256" => Ok(AuthSignatureType::P256),
         "webauthn" => Ok(AuthSignatureType::WebAuthn),
         "configurable" | "configurableaccount" => Ok(AuthSignatureType::ConfigurableAccount),
+        "mldsa65" | "ml-dsa-65" => Ok(AuthSignatureType::MlDsa65),
+        "slhdsa128" | "slh-dsa-128s" => Ok(AuthSignatureType::SlhDsa128s),
         _ => Err(format!(
-            "unknown signature type: {s} (expected secp256k1, p256, webauthn, or configurable)"
+            "unknown signature type: {s} (expected secp256k1, p256, webauthn, configurable, \
+             ml-dsa-65, or slh-dsa-128s)"
         )),
     }
 }
@@ -2591,6 +2595,14 @@ async fn run_authorize(
             &provider,
             TempoHardfork::T14,
             "a configurable account access key requires the Tempo T14 hardfork",
+        )
+        .await?;
+    }
+    if matches!(key_type, SignatureType::MlDsa65 | SignatureType::SlhDsa128) {
+        require_hardfork(
+            &provider,
+            TempoHardfork::T15,
+            "a post-quantum access key requires the Tempo T15 hardfork",
         )
         .await?;
     }

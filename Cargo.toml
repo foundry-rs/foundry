@@ -217,6 +217,8 @@ evm2.opt-level = 3
 evm2-inspectors.opt-level = 3
 
 foundry-cheatcodes.opt-level = 3
+# Instantiates the generic SLH-DSA code, which takes seconds per signature unoptimized.
+foundry-common.opt-level = 3
 foundry-evm.opt-level = 3
 foundry-evm-core.opt-level = 3
 foundry-evm-coverage.opt-level = 3
@@ -563,6 +565,9 @@ tempo-primitives = { git = "https://github.com/tempoxyz/tempo", rev = "828aec76b
 ] }
 tempo-alloy = { git = "https://github.com/tempoxyz/tempo", rev = "828aec76b431ed1651511ccb6f903334babf468f", default-features = false }
 tempo-contracts = { git = "https://github.com/tempoxyz/tempo", rev = "828aec76b431ed1651511ccb6f903334babf468f" }
+# Must match tempoxyz/tempo's post-quantum signature crates.
+ml-dsa = { version = "0.1.3", default-features = false, features = ["zeroize"] }
+slh-dsa = { version = "0.2.0", default-features = false, features = ["zeroize"] }
 tempo-dkg-onchain-artifacts = { git = "https://github.com/tempoxyz/tempo", rev = "828aec76b431ed1651511ccb6f903334babf468f", default-features = false }
 
 # Tempo consensus certificate primitives.

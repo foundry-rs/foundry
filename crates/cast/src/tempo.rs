@@ -22,7 +22,7 @@ use foundry_common::{
     provider::{ProviderBuilder, RetryProvider, fee::fill_transaction_gas_fees},
     shell,
     tempo::{
-        configurable_account::{ConfigurableAccountSigner, simulation_spec},
+        configurable_account::{ConfigurableAccountSigner, largest_quorum_spec},
         is_tempo_hardfork_active, maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
@@ -530,8 +530,8 @@ where
 
 /// Returns the Tempo configurable account that sends for `sender`, which is `sender` itself or the
 /// account linked to its keystore, with the owner quorum that gas estimation models: the local
-/// owners when they reach the threshold, as `cast send` signs, otherwise the largest quorum of
-/// maximum-size `WebAuthn` approvals. `signer` is the wallet signer the sender already resolved,
+/// owners when they reach the threshold, as `cast send` signs, otherwise the largest quorum
+/// ([`largest_quorum_spec`]). `signer` is the wallet signer the sender already resolved,
 /// and the account's configuration is read at `block`, where the estimate runs.
 pub(crate) async fn configurable_account_simulation<N: Network>(
     tempo: &TempoOpts,
@@ -575,7 +575,7 @@ where
     };
     let spec = match ConfigurableAccountSigner::new(account, config.clone(), keys, "") {
         Ok(signer) => signer.simulation_spec(),
-        Err(_) => simulation_spec(account, &config, &[]),
+        Err(_) => largest_quorum_spec(&provider, account, &config).await,
     };
     Ok(Some((account, spec)))
 }

@@ -16,7 +16,7 @@ use tempo_primitives::transaction::{PrimitiveSignature, TempoSignature};
 #[command(
     next_help_heading = "Tempo configurable account",
     mut_arg("tempo_configurable_account", |arg| {
-        arg.conflicts_with_all(["browser", "p256", "tempo_access_key"])
+        arg.conflicts_with_all(["browser", "p256", "key_type", "tempo_access_key"])
             .long_help("Sign as this configurable account with its current owner quorum (Tempo T14).")
     }),
     mut_arg("tempo_config", |arg| arg.requires("tempo_configurable_account")),
@@ -58,7 +58,8 @@ impl ConfigurableSignOpts {
     }
 }
 
-/// Verifies ECDSA locally and configurable account approvals against the current commitment.
+/// Verifies ECDSA and post-quantum signatures locally and configurable account approvals against
+/// the current commitment.
 pub(super) async fn verify(
     address: Address,
     hash: B256,
@@ -72,6 +73,9 @@ pub(super) async fn verify(
         TempoSignature::Primitive(PrimitiveSignature::Secp256k1(sig)) => {
             Ok(sig.recover_address_from_prehash(&hash)? == address)
         }
+        TempoSignature::Primitive(
+            sig @ (PrimitiveSignature::MlDsa65(_) | PrimitiveSignature::SlhDsa128s(_)),
+        ) => Ok(sig.recover_signer(&hash).is_ok_and(|signer| signer == address)),
         TempoSignature::ConfigurableAccount(_) => {
             let (_, provider) = tempo_provider(rpc)?;
             match ISignatureVerifier::new(SIGNATURE_VERIFIER_ADDRESS, provider)
@@ -90,6 +94,6 @@ pub(super) async fn verify(
                 ),
             }
         }
-        _ => eyre::bail!("expected an ECDSA or Tempo configurable account signature"),
+        _ => eyre::bail!("expected an ECDSA, post-quantum or Tempo configurable account signature"),
     }
 }
