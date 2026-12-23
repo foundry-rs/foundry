@@ -44,9 +44,34 @@ impl EquivalenceEnv {
         for word in [&address, &caller, &origin, &coinbase] {
             constraints.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ult, word, address_limit));
         }
-        // The programs' own account is distinct from the accounts that call them.
-        for word in [&caller, &origin] {
-            constraints.push(SymBoolExpr::eq(cx, address.clone(), word.clone()).not(cx));
+        // The programs' own account and active precompiles cannot call or originate transactions
+        // into the programs.
+        let mut excluded_callers = vec![input.address];
+        excluded_callers.extend(active_precompile_addresses(input.executor.spec_id));
+        for &excluded in &excluded_callers {
+            let excluded = SymExpr::constant(cx, address_word(excluded));
+            for word in [&caller, &origin] {
+                constraints.push(SymBoolExpr::eq(cx, excluded.clone(), word.clone()).not(cx));
+            }
+        }
+        // Pre-existing accounts with non-EIP-7702 deployed contract code (such as the EIP-2935
+        // history storage predeploy on Prague+) cannot originate transactions under EIP-3607.
+        for &account in &input.executor.account_addresses {
+            if excluded_callers.contains(&account) {
+                continue;
+            }
+            let invalid_origin = input
+                .executor
+                .backend
+                .basic(account)
+                .ok()
+                .flatten()
+                .and_then(|info| info.code)
+                .is_some_and(|code| !is_valid_origin_code(input.executor.spec_id, &code));
+            if invalid_origin {
+                let excluded = SymExpr::constant(cx, address_word(account));
+                constraints.push(SymBoolExpr::eq(cx, excluded, origin.clone()).not(cx));
+            }
         }
         let timestamp = SymExpr::var(cx, "env_timestamp");
         let number = SymExpr::var(cx, "env_number");
@@ -90,6 +115,8 @@ struct SymbolicEquivalenceCounterexample {
     storage: Vec<SymbolicStorageAssignment>,
     env: SymbolicEquivalenceEnv,
     unknown_calls: usize,
+    reads_origin: bool,
+    unknown_codehash: bool,
 }
 
 impl SymbolicExecutor {
@@ -144,6 +171,8 @@ impl SymbolicExecutor {
                 env: Box::new(counterexample.env),
                 unknown_calls: counterexample.unknown_calls,
                 reads_gas,
+                reads_origin: counterexample.reads_origin,
+                unknown_codehash: counterexample.unknown_codehash,
                 stats,
             },
             Ok(None) => match self.deferred_incomplete() {
@@ -458,6 +487,10 @@ impl SymbolicExecutor {
         root.world.install_code(input.address, code.clone());
         root.world.enable_symbolic_accounts();
         root.world.alias_symbolic_address(env.caller.clone(), input.sender);
+        root.world.set_origin_word(env.origin.clone());
+        if input.executor.spec_id >= SpecId::SPURIOUS_DRAGON {
+            root.world.set_non_empty_nonce_words(vec![env.caller.clone(), env.origin.clone()]);
+        }
 
         root.frame.address_word = env.address.clone();
         root.frame.caller_word = env.caller.clone();
@@ -704,9 +737,10 @@ impl SymbolicExecutor {
                 state.constraints.push(ether_fits);
             }
             if to != caller {
-                let callee = state.world.balance_word_for_address(cx, executor, to)?;
+                let callee = state.world.balance_word(cx, executor, target.clone())?;
                 let callee = SymExpr::binop(cx, SymBinOp::Add, callee, moved);
                 state.world.set_balance_word(to, callee);
+                state.world.record_symbolic_code_account(target.clone(), to);
             }
             let balance = SymExpr::binop(cx, SymBinOp::Add, left, ether_in.clone());
             state.world.set_balance_word(caller, balance);
@@ -933,10 +967,17 @@ impl SymbolicExecutor {
         unknown_calls: usize,
         settled: bool,
     ) -> Result<SymbolicEquivalenceCounterexample, SymbolicError> {
+        let reads_origin = state_a.reads_origin || state_b.reads_origin;
+        // Prefer a model with `caller == origin`, which replay can reproduce faithfully.
+        let same_origin = SymBoolExpr::eq(&mut self.cx, env.caller.clone(), env.origin.clone());
+        let with_same_origin = (reads_origin && same_origin.as_const() != Some(false))
+            .then(|| [constraints, &[same_origin]].concat())
+            .filter(|with| matches!(self.is_sat_with_state(state_b, with), Ok(true)));
+        let model_constraints = with_same_origin.as_deref().unwrap_or(constraints);
         let replayable_storage = state_b.world.replay_storage_symbols();
         let model = self.solver.model_with_replayable_storage(
             &mut self.cx,
-            constraints,
+            model_constraints,
             &replayable_storage,
         )?;
         let calldata_bytes = Bytes::from(calldata.model_to_bytes(&mut self.cx, &model)?);
@@ -950,7 +991,9 @@ impl SymbolicExecutor {
         };
         let address =
             |expr: &SymExpr| -> Result<Address, SymbolicError> { Ok(word_to_address(word(expr)?)) };
+        let env_address = address(&env.address)?;
         let caller = address(&env.caller)?;
+        let origin = address(&env.origin)?;
         let mut balances = Vec::new();
         for account in union(
             vec![input.sender, input.address],
@@ -964,10 +1007,107 @@ impl SymbolicExecutor {
             let balance = SymExpr::var(&mut self.cx, &format!("balance_{account:?}"));
             balances.push((account, word(&balance)?));
         }
+
+        // Cap placeholder allocations on pre-Spurious Dragon forks where runtime code size is
+        // unbounded so an arbitrarily large solver witness cannot OOM concrete replay.
+        const MAX_UNBOUNDED_REPLAY_CODE_SIZE: usize = 64 * 1024;
+        let max_code_size =
+            input.executor.max_symbolic_code_size().unwrap_or(MAX_UNBOUNDED_REPLAY_CODE_SIZE);
+        let mut world_check = state_b.world.clone();
+        let mut seen_code_accounts = HashSet::<Address>::default();
+        let mut seen_balance_accounts = HashSet::<Address>::default();
+        let mut code = Vec::new();
+        let mut nonces = Vec::new();
+        let mut unknown_codehash = false;
+        for (addr_expr, raw_account) in
+            union(state_a.world.symbolic_code_accounts(), state_b.world.symbolic_code_accounts())
+        {
+            let concrete = address(&addr_expr)?;
+            if concrete == env_address
+                || !world_check.is_unknown_account(&mut self.cx, &input.executor, concrete)?
+            {
+                continue;
+            }
+            if !seen_code_accounts.insert(concrete) {
+                continue;
+            }
+            seen_balance_accounts.insert(concrete);
+            let balance = SymExpr::var(&mut self.cx, &format!("balance_{raw_account:?}"));
+            let bal = word(&balance)?;
+            if !bal.is_zero()
+                && concrete != caller
+                && concrete != input.sender
+                && !balances.iter().any(|(account, _)| *account == concrete)
+            {
+                balances.push((concrete, bal));
+            }
+            let codesize = SymExpr::var(&mut self.cx, &format!("codesize_{raw_account:?}"));
+            let size =
+                usize::try_from(word(&codesize)?).unwrap_or(max_code_size).min(max_code_size);
+            if size > 0 {
+                // The model only lets `tx.origin` hold an EIP-7702 designator; anything else is
+                // rejected by replay.
+                let designator = concrete == origin
+                    && input.executor.spec_id >= SpecId::PRAGUE
+                    && size == EIP7702_BYTECODE_LEN;
+                debug_assert!(
+                    concrete != origin || designator,
+                    "invalid tx.origin code size {size}"
+                );
+                let placeholder = if designator {
+                    Bytecode::new_eip7702(Address::ZERO).original_bytes()
+                } else {
+                    Bytes::from(vec![0u8; size])
+                };
+                if state_a.world.has_symbolic_codehash(raw_account)
+                    || state_b.world.has_symbolic_codehash(raw_account)
+                {
+                    let codehash = SymExpr::var(&mut self.cx, &format!("codehash_{raw_account:?}"));
+                    let modeled = word(&codehash)?;
+                    let actual = U256::from_be_bytes(keccak256(&placeholder).0);
+                    if modeled != actual {
+                        unknown_codehash = true;
+                    }
+                }
+                code.push((concrete, placeholder));
+            } else {
+                let nonce = SymExpr::var(&mut self.cx, &format!("nonce_{raw_account:?}"));
+                let nonce = u64::try_from(word(&nonce)?).unwrap_or(u64::MAX);
+                let pre_nonce = if concrete == caller { nonce.saturating_sub(1) } else { nonce };
+                if pre_nonce > 0 {
+                    nonces.push((concrete, pre_nonce));
+                }
+            }
+        }
+        for (addr_expr, raw_account) in
+            union(state_a.world.symbolic_balance_reads(), state_b.world.symbolic_balance_reads())
+        {
+            let concrete = address(&addr_expr)?;
+            if !seen_balance_accounts.insert(concrete)
+                || concrete == env_address
+                || concrete == caller
+                || concrete == input.sender
+                || balances.iter().any(|(account, _)| *account == concrete)
+                || state_a.world.created_account_addresses().contains(&concrete)
+                || state_b.world.created_account_addresses().contains(&concrete)
+                || state_a.world.is_destroyed(concrete)
+                || state_b.world.is_destroyed(concrete)
+            {
+                continue;
+            }
+            let balance = SymExpr::var(&mut self.cx, &format!("balance_{raw_account:?}"));
+            let bal = word(&balance)?;
+            if !bal.is_zero() {
+                balances.push((concrete, bal));
+            }
+        }
+        code.sort_unstable_by_key(|(account, _)| *account);
+        nonces.sort_unstable_by_key(|(account, _)| *account);
+
         let env = SymbolicEquivalenceEnv {
-            address: address(&env.address)?,
+            address: env_address,
             caller,
-            origin: address(&env.origin)?,
+            origin,
             value: word(&env.value)?,
             timestamp: word(&env.timestamp)?,
             number: word(&env.number)?,
@@ -979,6 +1119,8 @@ impl SymbolicExecutor {
             coinbase: address(&env.coinbase)?,
             gas_price: word(&env.gas_price)?,
             balances,
+            code,
+            nonces,
         };
         Ok(SymbolicEquivalenceCounterexample {
             calldata: calldata_bytes,
@@ -986,6 +1128,8 @@ impl SymbolicExecutor {
             storage,
             env,
             unknown_calls,
+            reads_origin,
+            unknown_codehash,
         })
     }
 }

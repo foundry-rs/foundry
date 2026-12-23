@@ -146,8 +146,6 @@ impl<N: Network> Backend<N> {
         deposit: Option<DepositParts>,
     ) -> Result<PreparedTx, BlockchainError> {
         let sender = request.from.unwrap_or_default();
-        #[cfg(not(any(feature = "base", feature = "optimism")))]
-        let _ = deposit;
         #[cfg(any(feature = "base", feature = "optimism"))]
         if let Some(deposit) = deposit {
             let tx = op_alloy_consensus::TxDeposit {
@@ -434,7 +432,7 @@ impl<N: Network> Backend<N> {
     where
         N::ReceiptEnvelope: TxReceipt<Log = alloy_primitives::Log>,
     {
-        match request {
+        let (request, deposit) = match request {
             FoundryTransactionRequest::Tempo(tempo_request) => {
                 self.ensure_tempo_active()?;
                 let mut tempo_request = *tempo_request;
@@ -454,13 +452,13 @@ impl<N: Network> Backend<N> {
                 );
                 let (tx, simulated_tempo_tx) =
                     self.build_tempo_request_env(state, tempo_request, &fees)?;
-                Ok(PreparedCall {
+                return Ok(PreparedCall {
                     evm_env,
                     tx,
                     simulated_tempo_tx: Some(simulated_tempo_tx),
                     #[cfg(feature = "base")]
                     simulated_envelope: None,
-                })
+                });
             }
             #[cfg(feature = "base")]
             FoundryTransactionRequest::Base(request) => {
@@ -503,12 +501,12 @@ impl<N: Network> Backend<N> {
                 let envelope = FoundryTxEnvelope::Eip8130(simulation.signed);
                 let mut tx = PreparedTx::simulated(envelope.clone(), sender);
                 tx.eip8130_sender_actor_id = Some(sender.into_word());
-                Ok(PreparedCall {
+                return Ok(PreparedCall {
                     evm_env,
                     tx,
                     simulated_tempo_tx: None,
                     simulated_envelope: Some(envelope),
-                })
+                });
             }
             FoundryTransactionRequest::Ethereum(mut request)
             | FoundryTransactionRequest::Celo(foundry_primitives::Cip64TransactionRequest {
@@ -524,16 +522,7 @@ impl<N: Network> Backend<N> {
                     let nonce = tempo_nonce(state, request.from.unwrap_or_default(), U256::ZERO)?;
                     request.nonce = (self.is_tempo() || nonce != u64::MAX).then_some(nonce);
                 }
-                let (evm_env, fees) =
-                    self.build_call_env_with_base(&request, &fee_details, block_env, base_evm_env);
-                let tx = self.build_call_tx(request, &fees, None)?;
-                Ok(PreparedCall {
-                    evm_env,
-                    tx,
-                    simulated_tempo_tx: None,
-                    #[cfg(feature = "base")]
-                    simulated_envelope: None,
-                })
+                (request, None)
             }
             #[cfg(any(feature = "base", feature = "optimism"))]
             FoundryTransactionRequest::Op(request) => {
@@ -555,19 +544,19 @@ impl<N: Network> Backend<N> {
                         })
                     })
                     .transpose()?;
-                let request = request.inner;
-                let (evm_env, fees) =
-                    self.build_call_env_with_base(&request, &fee_details, block_env, base_evm_env);
-                let tx = self.build_call_tx(request, &fees, deposit)?;
-                Ok(PreparedCall {
-                    evm_env,
-                    tx,
-                    simulated_tempo_tx: None,
-                    #[cfg(feature = "base")]
-                    simulated_envelope: None,
-                })
+                (request.inner, deposit)
             }
-        }
+        };
+        let (evm_env, fees) =
+            self.build_call_env_with_base(&request, &fee_details, block_env, base_evm_env);
+        let tx = self.build_call_tx(request, &fees, deposit)?;
+        Ok(PreparedCall {
+            evm_env,
+            tx,
+            simulated_tempo_tx: None,
+            #[cfg(feature = "base")]
+            simulated_envelope: None,
+        })
     }
 
     /// Executes a prepared call with `inspector`.

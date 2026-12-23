@@ -3,7 +3,7 @@ use crate::{
     StorageInfo,
     eth::{
         backend::notifications::{ChainNotification, ChainNotifications},
-        error::ToRpcResponseResult,
+        error::{BlockchainError, ToRpcResponseResult},
     },
     pubsub::{filter_logs_ref, filter_removed_logs},
 };
@@ -12,10 +12,7 @@ use alloy_network::{AnyRpcTransaction, Network};
 use alloy_primitives::{TxHash, map::HashMap};
 use alloy_rpc_types::{Filter, FilteredParams, Log};
 use anvil_core::eth::subscription::SubscriptionId;
-use anvil_rpc::{
-    error::{ErrorCode, RpcError},
-    response::ResponseResult,
-};
+use anvil_rpc::response::ResponseResult;
 use futures::{Stream, StreamExt, channel::mpsc::Receiver};
 use std::{
     pin::Pin,
@@ -114,11 +111,7 @@ where
             }
         }
         warn!(target: "node::filter", "No filter found for {}", id);
-        ResponseResult::error(RpcError {
-            code: ErrorCode::ServerError(-32000),
-            message: "filter not found".into(),
-            data: None,
-        })
+        Err::<(), _>(BlockchainError::FilterNotFound).to_rpc_result()
     }
 }
 

@@ -62,18 +62,23 @@ where
                     .await?;
                 return Ok(result);
             }
-            Some(BlockRequest::Number(bn)) => Some(BlockNumber::Number(bn)),
+            Some(BlockRequest::Number(number)) => Some(number),
             None => None,
         };
-        let block_number = self.convert_block_number(block_number);
-        let current_number = self.best_number();
+        let (block_number, current_number) = self.mined_block_number(block_number)?;
+        self.with_mined_database_at(block_number, current_number, f).await
+    }
 
-        // Reject requests for future blocks that don't exist yet
+    /// Resolves a mined block request to its number, returned with the current best number.
+    ///
+    /// Rejects requests for future blocks that don't exist yet.
+    fn mined_block_number(&self, number: Option<u64>) -> Result<(u64, u64), BlockchainError> {
+        let block_number = self.convert_block_number(number.map(BlockNumber::Number));
+        let current_number = self.best_number();
         if block_number > current_number {
             return Err(BlockchainError::BlockOutOfRange(current_number, block_number));
         }
-
-        self.with_mined_database_at(block_number, current_number, f).await
+        Ok((block_number, current_number))
     }
 
     async fn with_mined_database_at<T>(
@@ -197,15 +202,10 @@ where
                     )
                     .await?;
             }
-            Some(BlockRequest::Number(number)) => Some(BlockNumber::Number(number)),
+            Some(BlockRequest::Number(number)) => Some(number),
             None => None,
         };
-        let block_number = self.convert_block_number(block_number);
-        let current_number = self.best_number();
-
-        if block_number > current_number {
-            return Err(BlockchainError::BlockOutOfRange(current_number, block_number));
-        }
+        let (block_number, current_number) = self.mined_block_number(block_number)?;
 
         #[cfg(feature = "monad")]
         let context = if self.is_monad() {
