@@ -59,10 +59,7 @@ use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use foundry_fork_db::AccountFetchPolicy;
 use foundry_primitives::{FoundryHeader, FoundryTxReceipt};
 use futures::{StreamExt, TryStreamExt};
-use parking_lot::{
-    RawRwLock, RwLock,
-    lock_api::{RwLockReadGuard, RwLockWriteGuard},
-};
+use parking_lot::RwLock;
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 use tempo_primitives::transaction::ConfigurableAccountConfig;
 use tokio::sync::RwLock as AsyncRwLock;
@@ -227,14 +224,6 @@ impl<N: Network> ClientFork<N> {
         self.config.read().provider.clone()
     }
 
-    fn storage_read(&self) -> RwLockReadGuard<'_, RawRwLock, ForkedStorage<N>> {
-        self.storage.read()
-    }
-
-    fn storage_write(&self) -> RwLockWriteGuard<'_, RawRwLock, ForkedStorage<N>> {
-        self.storage.write()
-    }
-
     /// Returns the fee history  `eth_feeHistory`
     pub async fn fee_history(
         &self,
@@ -316,13 +305,13 @@ impl<N: Network> ClientFork<N> {
     }
 
     pub async fn logs(&self, filter: &Filter) -> Result<Vec<Log>, TransportError> {
-        if let Some(logs) = self.storage_read().logs.get(filter).cloned() {
+        if let Some(logs) = self.storage.read().logs.get(filter).cloned() {
             return Ok(logs);
         }
 
         let logs = self.provider().get_logs(filter).await?;
 
-        let mut storage = self.storage_write();
+        let mut storage = self.storage.write();
         storage.logs.insert(filter.clone(), logs.clone());
         Ok(logs)
     }
@@ -333,7 +322,7 @@ impl<N: Network> ClientFork<N> {
         blocknumber: u64,
     ) -> Result<Bytes, TransportError> {
         trace!(target: "backend::fork", "get_code={:?}", address);
-        if let Some(code) = self.storage_read().code_at.get(&(address, blocknumber)).cloned() {
+        if let Some(code) = self.storage.read().code_at.get(&(address, blocknumber)).cloned() {
             return Ok(code);
         }
 
@@ -341,7 +330,7 @@ impl<N: Network> ClientFork<N> {
 
         let code = self.provider().get_code_at(address).block_id(block_id).await?;
 
-        let mut storage = self.storage_write();
+        let mut storage = self.storage.write();
         storage.code_at.insert((address, blocknumber), code.clone());
 
         Ok(code)
@@ -434,7 +423,7 @@ impl<N: Network> ClientFork<N> {
         &self,
         hash: B256,
     ) -> Result<Option<Vec<Trace>>, TransportError> {
-        if let Some(traces) = self.storage_read().transaction_traces.get(&hash).cloned() {
+        if let Some(traces) = self.storage.read().transaction_traces.get(&hash).cloned() {
             return Ok(Some(traces));
         }
 
@@ -444,7 +433,7 @@ impl<N: Network> ClientFork<N> {
             .await?;
 
         if let Some(traces) = &traces {
-            self.storage_write().transaction_traces.insert(hash, traces.clone());
+            self.storage.write().transaction_traces.insert(hash, traces.clone());
         }
 
         Ok(traces)
@@ -482,7 +471,8 @@ impl<N: Network> ClientFork<N> {
         opts: GethDebugTracingOptions,
     ) -> Result<GethTrace, TransportError> {
         if let Some(trace) = self
-            .storage_read()
+            .storage
+            .read()
             .geth_transaction_traces
             .get(&hash)
             .and_then(|traces| traces.iter().find(|(cached_opts, _)| cached_opts == &opts))
@@ -493,7 +483,7 @@ impl<N: Network> ClientFork<N> {
 
         let trace = self.provider().debug_trace_transaction(hash, opts.clone()).await?;
 
-        let mut storage = self.storage_write();
+        let mut storage = self.storage.write();
         let traces = storage.geth_transaction_traces.entry(hash).or_default();
         if !traces.iter().any(|(cached_opts, _)| cached_opts == &opts) {
             traces.push((opts, trace.clone()));
@@ -536,7 +526,8 @@ impl<N: Network> ClientFork<N> {
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult>, TransportError> {
         if let Some(traces) = self
-            .storage_read()
+            .storage
+            .read()
             .geth_block_traces
             .get(&block_hash)
             .and_then(|traces| traces.iter().find(|(cached_opts, _)| cached_opts == &opts))
@@ -548,7 +539,7 @@ impl<N: Network> ClientFork<N> {
         let trace_results =
             self.provider().debug_trace_block_by_hash(block_hash, opts.clone()).await?;
 
-        let mut storage = self.storage_write();
+        let mut storage = self.storage.write();
         let traces = storage.geth_block_traces.entry(block_hash).or_default();
         if !traces.iter().any(|(cached_opts, _)| cached_opts == &opts) {
             traces.push((opts, trace_results.clone()));
@@ -571,14 +562,14 @@ impl<N: Network> ClientFork<N> {
     }
 
     pub async fn trace_block(&self, number: u64) -> Result<Vec<Trace>, TransportError> {
-        if let Some(traces) = self.storage_read().block_traces.get(&number).cloned() {
+        if let Some(traces) = self.storage.read().block_traces.get(&number).cloned() {
             return Ok(traces);
         }
 
         let traces =
             self.provider().trace_block(number.into()).await?.into_iter().collect::<Vec<_>>();
 
-        let mut storage = self.storage_write();
+        let mut storage = self.storage.write();
         storage.block_traces.insert(number, traces.clone());
 
         Ok(traces)
@@ -755,13 +746,13 @@ impl<N: Network> ClientFork<N> {
         hash: B256,
     ) -> Result<Option<N::TransactionResponse>, TransportError> {
         trace!(target: "backend::fork", "transaction_by_hash={:?}", hash);
-        if let tx @ Some(_) = self.storage_read().transactions.get(&hash).cloned() {
+        if let tx @ Some(_) = self.storage.read().transactions.get(&hash).cloned() {
             return Ok(tx);
         }
 
         let tx = self.provider().get_transaction_by_hash(hash).await?;
         if let Some(tx) = tx.clone() {
-            let mut storage = self.storage_write();
+            let mut storage = self.storage.write();
             storage.transactions.insert(hash, tx);
         }
         Ok(tx)
@@ -771,7 +762,7 @@ impl<N: Network> ClientFork<N> {
         &self,
         hash: B256,
     ) -> Result<Option<N::BlockResponse>, TransportError> {
-        if let Some(mut block) = self.storage_read().blocks.get(&hash).cloned() {
+        if let Some(mut block) = self.storage.read().blocks.get(&hash).cloned() {
             block.transactions_mut().convert_to_hashes();
             return Ok(Some(block));
         }
@@ -788,7 +779,7 @@ impl<N: Network> ClientFork<N> {
     ) -> Result<Option<N::BlockResponse>, TransportError> {
         // Release the read guard before `convert_to_full_block` reacquires it. A writer queued
         // between the two acquisitions would otherwise deadlock this thread.
-        let block = self.storage_read().blocks.get(&hash).cloned();
+        let block = self.storage.read().blocks.get(&hash).cloned();
         if let Some(block) = block
             && let Some(block) = self.convert_to_full_block(block)
         {
@@ -801,13 +792,7 @@ impl<N: Network> ClientFork<N> {
         &self,
         block_number: u64,
     ) -> Result<Option<N::BlockResponse>, TransportError> {
-        // Read both maps through one guard. Reacquiring the read lock while holding it deadlocks
-        // when a writer queues in between.
-        let block = {
-            let storage = self.storage_read();
-            storage.hashes.get(&block_number).and_then(|hash| storage.blocks.get(hash).cloned())
-        };
-        if let Some(mut block) = block {
+        if let Some(mut block) = self.cached_block_by_number(block_number) {
             block.transactions_mut().convert_to_hashes();
             return Ok(Some(block));
         }
@@ -823,13 +808,8 @@ impl<N: Network> ClientFork<N> {
         &self,
         block_number: u64,
     ) -> Result<Option<N::BlockResponse>, TransportError> {
-        // See `block_by_number`. The guard must also be released before `convert_to_full_block`
-        // reacquires it.
-        let block = {
-            let storage = self.storage_read();
-            storage.hashes.get(&block_number).and_then(|hash| storage.blocks.get(hash).cloned())
-        };
-        if let Some(block) = block
+        // The read guard must be released before `convert_to_full_block` reacquires it.
+        if let Some(block) = self.cached_block_by_number(block_number)
             && let Some(block) = self.convert_to_full_block(block)
         {
             return Ok(Some(block));
@@ -858,6 +838,14 @@ impl<N: Network> ClientFork<N> {
         Ok(None)
     }
 
+    /// Returns the cached block `block_number`.
+    fn cached_block_by_number(&self, block_number: u64) -> Option<N::BlockResponse> {
+        // Read both maps through one guard. Reacquiring the read lock while holding it deadlocks
+        // when a writer queues in between.
+        let storage = self.storage.read();
+        storage.hashes.get(&block_number).and_then(|hash| storage.blocks.get(hash).cloned())
+    }
+
     /// Converts a block of hashes into a full block
     fn convert_to_full_block(&self, mut block: N::BlockResponse) -> Option<N::BlockResponse> {
         let storage = self.storage.read();
@@ -874,7 +862,7 @@ impl<N: Network> ClientFork<N> {
     fn cache_block(&self, block: &N::BlockResponse) {
         let hash = block.header().hash();
         let block_number = block.header().number();
-        let mut storage = self.storage_write();
+        let mut storage = self.storage.write();
         if let BlockTransactions::Full(txs) = block.transactions() {
             storage.transactions.extend(txs.iter().map(|tx| (tx.tx_hash(), tx.clone())));
         }
@@ -890,14 +878,14 @@ impl<N: Network> ClientFork<N> {
         commitment: B256,
     ) -> eyre::Result<ConfigurableAccountConfig> {
         let key = (account, commitment);
-        if let Some(config) = self.storage_read().configurable_account_configs.get(&key).cloned() {
+        if let Some(config) = self.storage.read().configurable_account_configs.get(&key).cloned() {
             return Ok(config);
         }
 
         let config =
             config_from_logs(&*self.provider(), account, commitment, self.block_number()).await?;
 
-        self.storage_write().configurable_account_configs.insert(key, config.clone());
+        self.storage.write().configurable_account_configs.insert(key, config.clone());
         Ok(config)
     }
 }
@@ -923,16 +911,7 @@ impl ClientFork {
         {
             return Err(BlockchainError::DataUnavailable);
         }
-        if number > self.canonical_fork_anchor(&provider, fork_number, fork_hash).await? {
-            return Err(BlockchainError::BlockNotFound);
-        }
-        let canonical = provider
-            .get_block_by_number(number.into())
-            .await?
-            .ok_or(BlockchainError::BlockNotFound)?;
-        if canonical.header().hash() != hash {
-            return Err(BlockchainError::BlockNotFound);
-        }
+        self.ensure_canonical(&provider, number, hash, fork_number, fork_hash).await?;
         let traces = provider.trace_block(number.into()).await?;
         // A reorg between resolution and tracing must never return a replacement block's traces.
         if traces
@@ -948,62 +927,62 @@ impl ClientFork {
             return Err(BlockchainError::DataUnavailable);
         }
         // Recheck both identities after tracing, without using cached headers.
-        if number > self.canonical_fork_anchor(&provider, fork_number, fork_hash).await? {
-            return Err(BlockchainError::BlockNotFound);
-        }
-        let canonical = provider
-            .get_block_by_number(number.into())
-            .await?
-            .ok_or(BlockchainError::BlockNotFound)?;
-        if canonical.header().hash() != hash {
-            return Err(BlockchainError::BlockNotFound);
-        }
+        self.ensure_canonical(&provider, number, hash, fork_number, fork_hash).await?;
         Ok(traces)
     }
 
-    /// Returns the newest block number at which the upstream chain still matches the fork's chain.
+    /// Ensures block `number` with `hash` is canonical upstream and still on the fork's chain.
     ///
-    /// A reorg that replaced only the fork root keeps its parent canonical, so the blocks below the
-    /// root stay available. A deeper reorg can't be checked without the root's ancestors, so it
-    /// fails. The root header is cached on first use, so a later reorg that drops it upstream can
-    /// still be checked.
-    async fn canonical_fork_anchor(
+    /// The fork's chain matches upstream up to the fork root, or up to its parent after a reorg
+    /// that replaced only the root. A deeper reorg can't be checked without the root's ancestors,
+    /// so it fails. The root header is cached on first use, so a later reorg that drops it
+    /// upstream can still be checked.
+    async fn ensure_canonical(
         &self,
         provider: &RetryProvider<AnyNetwork>,
+        number: u64,
+        hash: B256,
         fork_number: u64,
         fork_hash: B256,
-    ) -> Result<u64, BlockchainError> {
+    ) -> Result<(), BlockchainError> {
         let root = self.root_header().await?.ok_or(BlockchainError::BlockNotFound)?;
-        let tip = provider
-            .get_block_by_number(fork_number.into())
-            .await?
-            .ok_or(BlockchainError::BlockNotFound)?;
-        if tip.header().hash() == fork_hash {
-            return Ok(fork_number);
-        }
-        let parent_number = fork_number.checked_sub(1).ok_or(BlockchainError::BlockNotFound)?;
-        let parent = provider
-            .get_block_by_number(parent_number.into())
-            .await?
-            .ok_or(BlockchainError::BlockNotFound)?;
-        if parent.header().hash() != root.parent_hash() {
+        let block_hash = async |number: u64| {
+            Ok::<_, BlockchainError>(
+                provider
+                    .get_block_by_number(number.into())
+                    .await?
+                    .ok_or(BlockchainError::BlockNotFound)?
+                    .header()
+                    .hash(),
+            )
+        };
+        let anchor = if block_hash(fork_number).await? == fork_hash {
+            fork_number
+        } else {
+            let parent_number = fork_number.checked_sub(1).ok_or(BlockchainError::BlockNotFound)?;
+            if block_hash(parent_number).await? != root.parent_hash() {
+                return Err(BlockchainError::BlockNotFound);
+            }
+            parent_number
+        };
+        if number > anchor || block_hash(number).await? != hash {
             return Err(BlockchainError::BlockNotFound);
         }
-        Ok(parent_number)
+        Ok(())
     }
 
     pub async fn transaction_receipt(
         &self,
         hash: B256,
     ) -> Result<Option<FoundryTxReceipt>, BlockchainError> {
-        if let Some(receipt) = self.storage_read().transaction_receipts.get(&hash).cloned() {
+        if let Some(receipt) = self.storage.read().transaction_receipts.get(&hash).cloned() {
             return Ok(Some(receipt));
         }
 
         if let Some(receipt) = self.provider().get_transaction_receipt(hash).await? {
             let receipt = FoundryTxReceipt::try_from(receipt)
                 .map_err(|_| BlockchainError::FailedToDecodeReceipt)?;
-            let mut storage = self.storage_write();
+            let mut storage = self.storage.write();
             storage.transaction_receipts.insert(hash, receipt.clone());
             return Ok(Some(receipt));
         }
@@ -1015,7 +994,7 @@ impl ClientFork {
         &self,
         number: u64,
     ) -> Result<Option<Vec<FoundryTxReceipt>>, BlockchainError> {
-        if let receipts @ Some(_) = self.storage_read().block_receipts.get(&number).cloned() {
+        if let receipts @ Some(_) = self.storage.read().block_receipts.get(&number).cloned() {
             return Ok(receipts);
         }
 
@@ -1036,7 +1015,7 @@ impl ClientFork {
                 .transpose()?;
 
             if let Some(receipts) = receipts.clone() {
-                let mut storage = self.storage_write();
+                let mut storage = self.storage.write();
                 storage.block_receipts.insert(number, receipts);
             }
 
@@ -1075,7 +1054,7 @@ impl ClientFork {
     ) -> Result<Option<AnyRpcBlock>, TransportError> {
         let block_hash = block.header().hash();
         let block_number = block.header().number();
-        if let Some(uncles) = self.storage_read().uncles.get(&block_hash) {
+        if let Some(uncles) = self.storage.read().uncles.get(&block_hash) {
             return Ok(uncles.get(index).cloned());
         }
 
@@ -1088,7 +1067,7 @@ impl ClientFork {
             };
             uncles.push(uncle);
         }
-        self.storage_write().uncles.insert(block_hash, uncles.clone());
+        self.storage.write().uncles.insert(block_hash, uncles.clone());
         Ok(uncles.get(index).cloned())
     }
 
@@ -1098,7 +1077,7 @@ impl ClientFork {
             let config = self.config.read();
             (config.block_number, config.block_hash, config.provider.clone())
         };
-        let cached = self.storage_read().blocks.get(&hash).cloned();
+        let cached = self.storage.read().blocks.get(&hash).cloned();
         let was_cached = cached.is_some();
         let block = if let Some(block) = cached {
             block
