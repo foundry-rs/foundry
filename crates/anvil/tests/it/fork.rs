@@ -3953,6 +3953,46 @@ async fn test_fork_reset_after_set_rpc_url_does_not_reuse_old_cache() {
     let _ = std::fs::remove_dir_all(cache_dir);
 }
 
+// After `anvil_setRpcUrl`, state the fork has not read yet comes from the new endpoint, and is
+// not cached as the previous endpoint's.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_reads_uncached_state_from_set_rpc_url() {
+    let address = Address::random();
+    let timestamp = 1_000_000u64;
+    let chain_id =
+        u64::from_be_bytes(address.as_slice()[12..].try_into().unwrap()) % 1_000_000 + 1_000_000;
+    let cache_dir = Config::foundry_chain_cache_dir(chain_id).unwrap();
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    async {
+        let origin = |balance: u64| {
+            NodeConfig::test()
+                .with_chain_id(Some(chain_id))
+                .with_genesis_timestamp(Some(timestamp))
+                .with_funded_accounts([(address, U256::from(balance))].into_iter().collect())
+        };
+        let (_first_origin_api, first_origin_handle) = spawn(origin(1337)).await;
+        let (_second_origin_api, second_origin_handle) = spawn(origin(42)).await;
+        let fork_config = NodeConfig::test()
+            .with_chain_id(Some(chain_id))
+            .with_eth_rpc_url(Some(first_origin_handle.http_endpoint()));
+        let (api, handle) = spawn(fork_config).await;
+
+        let provider = handle.http_provider();
+
+        api.anvil_set_rpc_url(second_origin_handle.http_endpoint()).await.unwrap();
+        assert_eq!(provider.get_balance(address).await.unwrap(), U256::from(42));
+
+        // State read from the new endpoint is not cached as the first endpoint's, also after
+        // switching back to it.
+        api.anvil_set_rpc_url(first_origin_handle.http_endpoint()).await.unwrap();
+        api.anvil_reset(Some(Forking::default())).await.unwrap();
+        assert_eq!(provider.get_balance(address).await.unwrap(), U256::from(1337));
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(cache_dir);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_reset_invalidates_cache_for_same_url_anvil_identity_change() {
     let address = Address::random();

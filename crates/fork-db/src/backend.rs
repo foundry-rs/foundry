@@ -402,6 +402,8 @@ enum BackendRequest<N: Network = AnyNetwork> {
     PrefetchAccessList(Box<(TransactionRequest, Option<StateOverride>, B256)>),
     /// Sets the pinned block to fetch data from
     SetPinnedBlock(BlockId),
+    /// Replaces the provider that fetches data
+    SetProvider(DynProvider<N>),
     /// Removes an account, or one of its storage slots, from the cache and drops prefetched values
     /// and in-flight prefetches
     Evict(Address, Option<U256>),
@@ -606,6 +608,11 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 self.block_id = Some(block_id);
                 self.block_anchor = None;
                 self.block_generation = self.block_generation.wrapping_add(1);
+            }
+            BackendRequest::SetProvider(provider) => {
+                // Reads issued from now on must not join fetches of the previous provider.
+                self.drop_prefetched();
+                self.provider = provider;
             }
             BackendRequest::Evict(address, slot) => {
                 // In the same step, so a response already received for the old generation cannot
@@ -1847,6 +1854,15 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
     pub fn set_pinned_block(&self, block: impl Into<BlockId>) -> eyre::Result<()> {
         eyre::ensure!(!self.exact, "exact fork backends must be replaced instead of re-pinned");
         let req = BackendRequest::SetPinnedBlock(block.into());
+        self.backend.unbounded_send(req).map_err(|e| eyre::eyre!("{:?}", e))
+    }
+
+    /// Replaces the provider that fetches data, for an endpoint that serves the same chain.
+    ///
+    /// Fetches already in flight finish on the previous provider, but later reads do not wait
+    /// for them.
+    pub fn set_provider<P: Provider<N> + 'static>(&self, provider: P) -> eyre::Result<()> {
+        let req = BackendRequest::SetProvider(provider.erased());
         self.backend.unbounded_send(req).map_err(|e| eyre::eyre!("{:?}", e))
     }
 

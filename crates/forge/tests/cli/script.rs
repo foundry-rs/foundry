@@ -144,6 +144,17 @@ Error: transaction to 0x000000000000000000000000000000000000bEEF has no code; pa
 }
 
 #[forgetest]
+fn script_missing_file_names_path(cmd: _) {
+    cmd.args(["script", "src/Missing.sol:Foo"]).assert_failure().stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
+}
+
+#[forgetest]
 fn script_slow_help_explains_presimulation(cmd: _) {
     cmd.args(["script", "--help"]).assert_success().stderr_eq(str![""]).stdout_eq(str![[r#"
 ...
@@ -10026,7 +10037,7 @@ contract SetStorageViaRpc {
 // tests that `--unlocked` cannot be combined with any remote signer
 #[forgetest]
 fn script_unlocked_conflicts_with_remote_signers(cmd: _) {
-    for signer in ["--aws", "--gcp", "--turnkey"] {
+    for signer in ["--aws", "--gcp", "--turnkey", "--azure"] {
         cmd.forge_fuse()
             .args(["script", "Foo", "--unlocked", "--sender"])
             .args(["0x0000000000000000000000000000000000000001", signer])

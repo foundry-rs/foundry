@@ -634,8 +634,10 @@ The arms may follow jumps to constant destinations and branches on constant
 conditions, but not backward jumps while `symbolic.loop` is set. Arms that
 touch memory, storage, calldata, or gas, divide, call, or branch on a symbolic
 condition still fork. So does a branch whose condition is already fixed by the
-path constraints; one whose arms leave different concrete words in a stack slot,
-also `0` or `1`, such as a return address or an allocation size; one whose
+path constraints, including by an earlier unsigned comparison of the same two
+words or of their low bits when both fit, as `a > b` is under `a < b`; one whose
+arms leave different concrete words in a stack slot, also `0` or `1`, such as a
+return address or an allocation size; one whose
 condition or differing words multiply two symbolic words, divide, read the
 remaining gas, or pin a symbolic input to a nonzero constant, which the solver
 passes decide best on separate paths; and one whose merged word would grow
@@ -645,6 +647,10 @@ needs or benefits from a concrete value — such as a jump destination, `BLOBHAS
 index, storage key, memory offset or size, or concrete cheatcode argument — and
 path constraints reduce its `Ite` arms to concrete values, the executor forks on
 the selection condition so each branch executes with the concrete operand.
+Before a query reaches the SMT solver, it is also normalized under each value of
+the condition of its first `Ite`; one that is false under both, such as a
+mismatch of words built from both arms of one merged branch, is unsatisfiable
+without an SMT call.
 Branches are also not merged while a branch-target search has not yet reached
 its target.
 

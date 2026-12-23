@@ -77,18 +77,13 @@ impl SymbolicExecutor {
             // word runs out of gas before the limit check.
             None if executor.max_initcode_size < usize::MAX => {
                 let mut over_limit = state.constraints.clone();
-                over_limit.push(SymBoolExpr::cmp_word_const(
-                    &mut self.cx,
-                    SymCmpOp::Ugt,
-                    &size,
-                    U256::from(executor.max_initcode_size),
-                ));
-                over_limit.push(SymBoolExpr::cmp_word_const(
-                    &mut self.cx,
-                    SymCmpOp::Ule,
-                    &size,
-                    U256::from(usize::MAX),
-                ));
+                over_limit.extend(
+                    [(SymCmpOp::Ugt, executor.max_initcode_size), (SymCmpOp::Ule, usize::MAX)].map(
+                        |(op, bound)| {
+                            SymBoolExpr::cmp_word_const(&mut self.cx, op, &size, U256::from(bound))
+                        },
+                    ),
+                );
                 if self.is_sat_with_state(state, &over_limit)? {
                     return Err(SymbolicError::Unsupported(
                         "symbolic CREATE initcode size beyond the EIP-3860 limit",
@@ -167,23 +162,14 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Continue);
         }
 
-        let initcode = match &size {
-            BoundedCopySize::Concrete(size) => {
-                if let Some(offset) = state.constrained_usize(&mut self.cx, &offset) {
-                    let bytes = state.memory.read_bytes(&mut self.cx, offset, *size);
-                    SymCode::from_bytes(&mut self.cx, bytes)
-                } else {
-                    SymCode::from_memory_offset(&mut self.cx, &state.memory, offset, *size)
-                }
-            }
-            BoundedCopySize::Symbolic { size, max_size } => SymCode::from_memory_symbolic_size(
-                &mut self.cx,
-                &state.memory,
-                offset,
-                size.clone(),
-                *max_size,
-            ),
+        let bytes = if let BoundedCopySize::Concrete(len) = &size
+            && let Some(offset) = state.constrained_usize(&mut self.cx, &offset)
+        {
+            state.memory.read_bytes(&mut self.cx, offset, *len)
+        } else {
+            size.read_from_memory(&mut self.cx, &state.memory, offset)
         };
+        let initcode = SymCode::from_bytes(&mut self.cx, bytes);
         let nonce = state.world.nonce(executor, creator)?;
         if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
             return Ok(StepOutcome::Continue);
@@ -457,9 +443,9 @@ pub(super) fn runtime_has_rejected_prefix(
     if spec_id < SpecId::LONDON || runtime.len() == 0 {
         return Ok(false);
     }
-    let first_byte = runtime.byte(cx, 0);
-    let Some(first_byte) = first_byte.as_const() else {
-        return Err(SymbolicError::Unsupported("CREATE with symbolic runtime prefix not modeled"));
-    };
+    let first_byte = runtime
+        .byte(cx, 0)
+        .as_const()
+        .ok_or(SymbolicError::Unsupported("CREATE with symbolic runtime prefix not modeled"))?;
     Ok(first_byte == U256::from(0xef))
 }
