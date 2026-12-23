@@ -2249,7 +2249,9 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 // With `symbolic_call_targets`, a symbolic CALL target may name a known account without code, such
 // as one `vm.deal` funded: a call that sends value credits that account, and a call that sends none
-// leaves its balance visible through the target.
+// leaves its balance visible through the target. With more such accounts than the cap, a target
+// that can only be a contract, that names none of them, or that the solver fixes, still runs, with
+// or without symbolic targets.
 #[forgetest_init]
 fn symbolic_call_target_keeps_known_accounts(prj: _, cmd: _) {
     prj.add_test(
@@ -2296,10 +2298,66 @@ contract SymbolicCallKnownAccounts is Test {
         vm.assume(uint160(to) > 0x1000 && to.code.length == 0);
     }
 }
+
+contract KnownAccountsReceiver {
+    receive() external payable {}
+}
+
+contract SymbolicCallManyKnownAccounts is Test {
+    KnownAccountsReceiver first;
+    KnownAccountsReceiver second;
+
+    function setUp() public {
+        vm.deal(address(this), 100);
+        for (uint160 i = 0; i < 40; i++) {
+            vm.deal(address(0x10000 + i), 1);
+        }
+        first = new KnownAccountsReceiver();
+        second = new KnownAccountsReceiver();
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkContractTarget(bool useFirst) public {
+        address to = useFirst ? address(first) : address(second);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+        assert(to.balance == 1);
+    }
+
+    function checkCodeTarget(address to) public {
+        callCodeTarget(to);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkCodeTargetWithSymbolicTargets(address to) public {
+        callCodeTarget(to);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkTargetAwayFromKnownAccounts(address to) public {
+        vm.assume(uint160(to) >= 0x20000 && uint160(to) <= type(uint64).max);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok && address(this).balance == 99);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkSolverFixedTarget(address to) public {
+        vm.assume(uint160(to) >= 0x10005 && uint160(to) <= 0x10005);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+        assert(to.balance == 2);
+    }
+
+    function callCodeTarget(address to) internal {
+        vm.assume(to.code.length > 0 && to != address(this) && to != address(vm));
+        (bool ok,) = to.call{value: 1}("");
+        assert(address(this).balance == (ok ? 99 : 100));
+    }
+}
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCallKnownAccounts")))
+    assert_symbolic_witness(cmd.args(symbolic_contract("^SymbolicCall(Known|ManyKnown)Accounts$")))
         .failure()
         .stdout_eq(
             str![[r#"
@@ -2307,6 +2365,12 @@ contract SymbolicCallKnownAccounts is Test {
 [PASS] checkValueCallCreditsTarget(address,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkValueCallToDealtAccount(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkZeroValueCallToDealtAccount(address) ([METRICS])
+...
+[PASS] checkCodeTarget(address) ([METRICS])
+[PASS] checkCodeTargetWithSymbolicTargets(address) ([METRICS])
+[PASS] checkContractTarget(bool) ([METRICS])
+[PASS] checkSolverFixedTarget(address) ([METRICS])
+[PASS] checkTargetAwayFromKnownAccounts(address) ([METRICS])
 ...
 "#]]
             .unordered(),
