@@ -200,13 +200,7 @@ impl Backend<FoundryNetwork> {
 
                     let mut bundle_results = Vec::with_capacity(transactions.len());
                     for request in transactions {
-                        let fee_details = FeeDetails::new(
-                            request.gas_price,
-                            request.max_fee_per_gas,
-                            request.max_priority_fee_per_gas,
-                            request.max_fee_per_blob_gas,
-                        )?
-                        .or_zero_fees();
+                        let fee_details = FeeDetails::for_call(&request)?;
                         let PreparedCall { evm_env, mut tx, simulated_tempo_tx, .. } = self
                             .prepare_call_env_from_base(
                                 &cache_db,
@@ -625,13 +619,7 @@ impl Backend<FoundryNetwork> {
                         }
                     }
 
-                    let fee_details = FeeDetails::new(
-                        request.gas_price,
-                        request.max_fee_per_gas,
-                        request.max_priority_fee_per_gas,
-                        request.max_fee_per_blob_gas,
-                    )?
-                    .or_zero_fees();
+                    let fee_details = FeeDetails::for_call(&request)?;
 
                     let PreparedCall {
                         mut evm_env,

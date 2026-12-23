@@ -263,11 +263,7 @@ impl<T> Pool<T> {
         };
         trace!(target: "txpool", "Dropped transactions: {:?}", removed.iter().map(|tx| tx.hash()).collect::<Vec<_>>());
 
-        if removed.is_empty() {
-            None
-        } else {
-            removed.into_iter().find(|t| *t.pending_transaction.hash() == tx)
-        }
+        removed.into_iter().find(|t| *t.pending_transaction.hash() == tx)
     }
 
     /// Notifies listeners if the transaction was added to the ready queue.
@@ -438,16 +434,13 @@ impl<T: Transaction + Clone> Pool<T> {
 impl<T: Transaction + Clone> Pool<T> {
     /// Removes every transaction with the given EIP-2718 type.
     pub fn clear_transaction_type(&self, tx_type: u8) -> Vec<Arc<PoolTransaction<T>>> {
-        let hashes = {
-            let pool = self.inner.read();
-            pool.pending_transactions
-                .transactions()
-                .chain(pool.ready_transactions(self.base_fee()))
-                .filter_map(|tx| {
-                    (tx.pending_transaction.transaction.ty() == tx_type).then_some(tx.hash())
-                })
-                .collect()
-        };
+        let hashes = self
+            .all_transactions()
+            .into_iter()
+            .filter_map(|tx| {
+                (tx.pending_transaction.transaction.ty() == tx_type).then_some(tx.hash())
+            })
+            .collect();
         self.remove_invalid(hashes)
     }
 }
@@ -662,7 +655,7 @@ impl<T: Transaction> PoolInner<T> {
         // added while removing current transaction. in which case we move this transaction back to
         // the pending queue
         if ready.removed.iter().any(|tx| *tx.hash() == hash) {
-            self.ready_transactions.clear_transactions(&ready.promoted);
+            self.ready_transactions.remove_with_markers(ready.promoted.clone(), None);
             return Err(PoolError::CyclicTransaction);
         }
 

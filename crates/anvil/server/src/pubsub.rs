@@ -247,32 +247,26 @@ where
                 && pin.processing.len() < MAX_PROCESSING_REQUESTS
             {
                 match pin.connection.poll_next_unpin(cx) {
-                    Poll::Ready(Some(req)) => match req {
-                        Ok(Some(req)) => {
-                            pin.process_request(Ok(req));
-                        }
-                        Err(err) => match err {
-                            RequestError::Axum(err) => {
-                                trace!(target: "rpc", ?err, "client disconnected");
-                                return Poll::Ready(());
-                            }
-                            RequestError::Io(err) => {
-                                // A read error, such as a partial message at EOF, ends reads only,
-                                // so the requests already read are still answered.
-                                trace!(target: "rpc", ?err, "client read failed");
-                                pin.read_closed = true;
-                                break;
-                            }
-                            RequestError::Serde(err) => {
-                                pin.process_request(Err(err));
-                            }
-                            RequestError::Disconnect => {
-                                trace!(target: "rpc", "client disconnected");
-                                return Poll::Ready(());
-                            }
-                        },
-                        _ => {}
-                    },
+                    Poll::Ready(Some(Ok(Some(req)))) => pin.process_request(Ok(req)),
+                    Poll::Ready(Some(Ok(None))) => {}
+                    Poll::Ready(Some(Err(RequestError::Axum(err)))) => {
+                        trace!(target: "rpc", ?err, "client disconnected");
+                        return Poll::Ready(());
+                    }
+                    Poll::Ready(Some(Err(RequestError::Io(err)))) => {
+                        // A read error, such as a partial message at EOF, ends reads only, so the
+                        // requests already read are still answered.
+                        trace!(target: "rpc", ?err, "client read failed");
+                        pin.read_closed = true;
+                        break;
+                    }
+                    Poll::Ready(Some(Err(RequestError::Serde(err)))) => {
+                        pin.process_request(Err(err))
+                    }
+                    Poll::Ready(Some(Err(RequestError::Disconnect))) => {
+                        trace!(target: "rpc", "client disconnected");
+                        return Poll::Ready(());
+                    }
                     Poll::Ready(None) => {
                         pin.read_closed = true;
                         break;
