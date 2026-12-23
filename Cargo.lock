@@ -3484,7 +3484,6 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "clap",
- "comfy-table",
  "dirs",
  "ephyra",
  "evm2",

@@ -5,10 +5,6 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
 use clap::Parser;
-use comfy_table::{
-    Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
 use eyre::Result;
 use foundry_block_explorers::contract::Metadata as ContractMetadata;
 use foundry_cli::{
@@ -451,12 +447,7 @@ async fn fetch_and_print_storage<P: Provider<AnyNetwork>>(
         return Ok(());
     }
 
-    let mut table = Table::new();
-    table.load_style(if shell::is_markdown() {
-        ASCII_MARKDOWN
-    } else {
-        ASCII_FULL.with_rounded_corners()
-    });
+    let mut table = shell::table();
     table.set_header(["Name", "Type", "Slot", "Offset", "Bytes", "Value", "Hex Value", "Contract"]);
     for (slot, value) in layout.storage.iter().zip(values) {
         let storage_type = layout.types.get(&slot.storage_type);

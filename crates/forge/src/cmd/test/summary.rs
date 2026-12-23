@@ -1,8 +1,5 @@
 use crate::cmd::test::TestOutcome;
-use comfy_table::{
-    Cell, Color, Row, Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
+use comfy_table::{Cell, Color, Row, Table};
 use foundry_common::shell;
 use foundry_evm::executors::invariant::InvariantMetrics;
 use itertools::Itertools;
@@ -58,7 +55,7 @@ impl TestSummaryReport<'_> {
     }
 
     fn format_table_output(&self) -> Table {
-        let mut table = new_table();
+        let mut table = shell::table();
         let mut row = Row::from(vec![
             Cell::new("Test Suite"),
             Cell::new("Passed").fg(Color::Green),
@@ -93,17 +90,6 @@ impl TestSummaryReport<'_> {
     }
 }
 
-/// Creates a table styled for the current shell output format.
-fn new_table() -> Table {
-    let mut table = Table::new();
-    if shell::is_markdown() {
-        table.load_style(ASCII_MARKDOWN);
-    } else {
-        table.load_style(ASCII_FULL.with_rounded_corners());
-    }
-    table
-}
-
 /// Helper function to create the invariant metrics table.
 ///
 /// ╭-----------------------+----------------+-------+---------+----------╮
@@ -120,7 +106,7 @@ fn new_table() -> Table {
 pub(crate) fn format_invariant_metrics_table(
     test_metrics: &HashMap<String, InvariantMetrics>,
 ) -> Table {
-    let mut table = new_table();
+    let mut table = shell::table();
     table.set_header(vec![
         Cell::new("Contract"),
         Cell::new("Selector"),
