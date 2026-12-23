@@ -77,11 +77,10 @@ where
         evm_env.block_env.blob_excess_gas_and_price = current_excess_blob_gas_and_price;
         evm_env.block_env.timestamp = U256::from(timestamp);
 
-        let mut prevrandao_input = [0u8; 40];
-        prevrandao_input[..32].copy_from_slice(best_hash.as_slice());
-        prevrandao_input[32..].copy_from_slice(&block_number.to_le_bytes());
         evm_env.block_env.prevrandao = Some(
-            self.cheats.take_next_block_prevrandao().unwrap_or_else(|| keccak256(prevrandao_input)),
+            self.cheats
+                .take_next_block_prevrandao()
+                .unwrap_or_else(|| derive_prevrandao(best_hash, block_number, None)),
         );
 
         let mut replay_env = evm_env.clone();
@@ -245,14 +244,7 @@ where
                 let mined_tx = MinedTransaction { info, receipt, block_hash, block_number };
                 storage.transactions.insert(mined_tx.info.transaction_hash, mined_tx);
             }
-
-            if let Some(transaction_block_keeper) = self.transaction_block_keeper
-                && storage.blocks.len() > transaction_block_keeper
-            {
-                let to_clear = block_number
-                    .saturating_sub(transaction_block_keeper.try_into().unwrap_or(u64::MAX));
-                storage.remove_block_transactions_by_number(to_clear)
-            }
+            storage.prune_block_transactions(self.transaction_block_keeper, block_number);
         }
 
         #[cfg(feature = "monad")]
@@ -272,18 +264,9 @@ where
             self.fees.set_optimism_base_fee_rules(header.extra_data());
         }
         let next_block_base_fee = self.fees.get_next_block_base_fee_from_header(&header);
-        let blob_params = self.fees.blob_params();
-        let next_block_excess_blob_gas = self.networks.next_block_blob_excess_gas(
-            blob_params,
-            header.excess_blob_gas.unwrap_or_default(),
-            header.blob_gas_used.unwrap_or_default(),
-            header.base_fee_per_gas.unwrap_or_default(),
-        );
+        let next_block_blob_fees = self.next_block_blob_fees(&header);
         self.fees.set_base_fee(next_block_base_fee);
-        self.fees.set_blob_excess_gas_and_price(BlobExcessGasAndPrice::new(
-            next_block_excess_blob_gas,
-            blob_params.update_fraction as u64,
-        ));
+        self.fees.set_blob_excess_gas_and_price(next_block_blob_fees);
         drop(db);
         self.notify_on_new_block(header.into_inner(), block_hash);
 
@@ -578,17 +561,14 @@ where
                 }
 
                 #[cfg(feature = "base")]
-                let (protocol_transactions, system_transaction_count) = {
-                    let mut transactions = self.base_system_transactions(
+                let (protocol_transactions, system_transaction_count) = self
+                    .with_base_system_transactions(
                         &**db,
                         block_number,
                         block_timestamp,
                         best_hash,
+                        pool_transactions,
                     )?;
-                    let system_transaction_count = transactions.len();
-                    transactions.extend(pool_transactions);
-                    (transactions, system_transaction_count)
-                };
                 #[cfg(not(feature = "base"))]
                 let protocol_transactions = pool_transactions;
 
@@ -743,16 +723,7 @@ where
 
                 let header = &block_info.block.header;
                 let next_block_base_fee = self.fees.get_next_block_base_fee_from_header(header);
-                let next_block_excess_blob_gas = self.networks.next_block_blob_excess_gas(
-                    self.fees.blob_params(),
-                    header.excess_blob_gas.unwrap_or_default(),
-                    header.blob_gas_used.unwrap_or_default(),
-                    header.base_fee_per_gas.unwrap_or_default(),
-                );
-                let next_block_blob_fees = BlobExcessGasAndPrice::new(
-                    next_block_excess_blob_gas,
-                    self.fees.blob_params().update_fraction as u64,
-                );
+                let next_block_blob_fees = self.next_block_blob_fees(header);
 
                 (
                     db,
@@ -871,14 +842,7 @@ where
                 storage.transactions.insert(mined_tx.info.transaction_hash, mined_tx);
             }
 
-            // remove old transactions that exceed the transaction block keeper
-            if let Some(transaction_block_keeper) = self.transaction_block_keeper
-                && storage.blocks.len() > transaction_block_keeper
-            {
-                let to_clear = block_number
-                    .saturating_sub(transaction_block_keeper.try_into().unwrap_or(u64::MAX));
-                storage.remove_block_transactions_by_number(to_clear)
-            }
+            storage.prune_block_transactions(self.transaction_block_keeper, block_number);
 
             // Live execution readers acquire the database read lock before cloning the block
             // environment, next-block fee state, and canonical head. Publish the complete snapshot
@@ -998,20 +962,16 @@ where
 
             let new_transactions = &transactions[state.executed..];
             #[cfg(feature = "base")]
-            let (new_transactions, system_transaction_count) = {
-                let mut system_transactions = if first {
-                    self.base_system_transactions(
-                        &**db,
-                        block_number,
-                        evm_env.block_env.timestamp.saturating_to(),
-                        parent_hash,
-                    )?
-                } else {
-                    Vec::new()
-                };
-                let count = system_transactions.len();
-                system_transactions.extend_from_slice(new_transactions);
-                (system_transactions, count)
+            let (new_transactions, system_transaction_count) = if first {
+                self.with_base_system_transactions(
+                    &**db,
+                    block_number,
+                    evm_env.block_env.timestamp.saturating_to(),
+                    parent_hash,
+                    new_transactions.iter().cloned(),
+                )?
+            } else {
+                (new_transactions.to_vec(), 0)
             };
             let inspector_tx_config = InspectorTxConfig {
                 print_traces: false,
@@ -1142,17 +1102,13 @@ where
         let mut cache_db = CacheDB::new(&**db);
 
         #[cfg(feature = "base")]
-        let (pool_transactions, system_transaction_count) = {
-            let mut transactions = self.base_system_transactions(
-                &**db,
-                block_number,
-                evm_env.block_env.timestamp.saturating_to(),
-                parent_hash,
-            )?;
-            let system_transaction_count = transactions.len();
-            transactions.extend(pool_transactions);
-            (transactions, system_transaction_count)
-        };
+        let (pool_transactions, system_transaction_count) = self.with_base_system_transactions(
+            &**db,
+            block_number,
+            evm_env.block_env.timestamp.saturating_to(),
+            parent_hash,
+            pool_transactions,
+        )?;
         // Read the next block's beacon root override without consuming it, so the pending block
         // sees the root the next mined block will use.
         let parent_beacon_block_root = Some(

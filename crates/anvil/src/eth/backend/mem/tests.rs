@@ -1,5 +1,8 @@
 use super::*;
-use crate::{eth::backend::db::BlockchainDbMeta, spawn};
+use crate::{
+    eth::{EthApi, backend::db::BlockchainDbMeta},
+    spawn,
+};
 use alloy_network::TransactionBuilder;
 use alloy_provider::Provider;
 use alloy_rpc_types::Block;
@@ -8,7 +11,7 @@ use tempfile::tempdir;
 #[cfg(not(feature = "base"))]
 use evm2::bytecode::Bytecode;
 
-#[cfg(feature = "base")]
+#[cfg(any(feature = "base", feature = "monad"))]
 use foundry_evm_traces::CallTraceDecoderBuilder;
 
 fn test_cache_db(root: &Path) -> (BlockchainDb, PathBuf) {
@@ -171,6 +174,21 @@ fn test_endpoint_identity(
     }
 }
 
+/// Pauses mining after its database commit until the returned hook is resumed.
+fn install_mining_commit_hook(api: &EthApi<FoundryNetwork>) -> MiningCommitHook {
+    let hook =
+        MiningCommitHook { reached: Arc::new(Notify::new()), resume: Arc::new(Notify::new()) };
+    *api.backend.mining_commit_hook.lock() = Some(hook.clone());
+    hook
+}
+
+/// Sends `tx`, mines a block and asserts it holds the transaction.
+async fn assert_mines(api: &EthApi<FoundryNetwork>, tx: WithOtherFields<TransactionRequest>) {
+    let hash = api.send_transaction(tx).await.unwrap();
+    api.mine_one().await.unwrap();
+    assert!(api.transaction_receipt(hash).await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn eip3607_is_opt_in_until_impersonation() {
     for enabled in [false, true] {
@@ -200,9 +218,7 @@ async fn eip3607_impersonation_during_mining() {
     api.anvil_set_code(sender, vec![0x00].into()).await.unwrap();
     api.anvil_set_balance(sender, U256::from(u64::MAX)).await.unwrap();
 
-    let hook =
-        MiningCommitHook { reached: Arc::new(Notify::new()), resume: Arc::new(Notify::new()) };
-    *api.backend.mining_commit_hook.lock() = Some(hook.clone());
+    let hook = install_mining_commit_hook(&api);
     let mining_api = api.clone();
     let mining = tokio::spawn(async move { mining_api.mine_one().await });
     hook.reached.notified().await;
@@ -212,9 +228,7 @@ async fn eip3607_impersonation_during_mining() {
     *api.backend.mining_commit_hook.lock() = None;
 
     let tx = TransactionRequest::default().from(sender).to(Address::random());
-    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
-    api.mine_one().await.unwrap();
-    assert!(api.transaction_receipt(hash).await.unwrap().is_some());
+    assert_mines(&api, WithOtherFields::new(tx)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -257,9 +271,7 @@ async fn eip3607_checks_sends_but_allows_contract_calls() {
 
     let delegation = Bytecode::new_eip7702(Address::random()).original_bytes();
     api.anvil_set_code(sender, delegation).await.unwrap();
-    let hash = api.send_transaction(tx).await.unwrap();
-    api.mine_one().await.unwrap();
-    assert!(api.transaction_receipt(hash).await.unwrap().is_some());
+    assert_mines(&api, tx).await;
 }
 
 #[tokio::test]
@@ -273,9 +285,7 @@ async fn eip3607_mines_impersonated_contract_after_reset() {
     api.anvil_set_code(sender, vec![0x00].into()).await.unwrap();
     api.anvil_set_balance(sender, U256::from(u64::MAX)).await.unwrap();
     let tx = TransactionRequest::default().from(sender).to(Address::random());
-    let hash = api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
-    api.mine_one().await.unwrap();
-    assert!(api.transaction_receipt(hash).await.unwrap().is_some());
+    assert_mines(&api, WithOtherFields::new(tx)).await;
 }
 
 #[tokio::test]
@@ -344,9 +354,7 @@ async fn live_execution_snapshot_is_coherent_during_mining() {
 
     // Pause mining after the database commit but before canonical publication without locking
     // storage, so an incorrectly unblocked pending reader can observe the old parent.
-    let hook =
-        MiningCommitHook { reached: Arc::new(Notify::new()), resume: Arc::new(Notify::new()) };
-    *api.backend.mining_commit_hook.lock() = Some(hook.clone());
+    let hook = install_mining_commit_hook(&api);
     drop(db_guard);
     let mining = tokio::spawn(mining);
     hook.reached.notified().await;
@@ -393,9 +401,7 @@ async fn read_head_balance_while_mining(config: NodeConfig) -> U256 {
 
     // Pause mining after the next block's state is committed while it still holds the
     // database write lock and before it publishes the new head.
-    let hook =
-        MiningCommitHook { reached: Arc::new(Notify::new()), resume: Arc::new(Notify::new()) };
-    *api.backend.mining_commit_hook.lock() = Some(hook.clone());
+    let hook = install_mining_commit_hook(&api);
     let mining_api = api.clone();
     let mining = tokio::spawn(async move { mining_api.mine_one().await });
     hook.reached.notified().await;
@@ -598,83 +604,66 @@ fn fork_cache_source_invalidates_only_same_url_authoritative_replacements() {
 
 #[tokio::test]
 async fn test_deterministic_block_mining() {
-    // Test that mine_block produces deterministic block hashes with same initial conditions
-    let genesis_timestamp = 1743944919u64;
+    // Two backends with the same initial conditions mine blocks with the same hashes.
+    let config = || NodeConfig::test().with_genesis_timestamp(1743944919u64.into());
+    let (api_a, _handle_a) = spawn(config()).await;
+    let (api_b, _handle_b) = spawn(config()).await;
 
-    // Create two identical backends
-    let config_a = NodeConfig::test().with_genesis_timestamp(genesis_timestamp.into());
-    let config_b = NodeConfig::test().with_genesis_timestamp(genesis_timestamp.into());
+    let mut hashes = Vec::new();
+    for round in 1..=2 {
+        let outcome_a = api_a.backend.mine_block(vec![]).await.unwrap();
+        let outcome_b = api_b.backend.mine_block(vec![]).await.unwrap();
+        assert_eq!(outcome_a.block_number, outcome_b.block_number, "block {round}");
 
-    let (api_a, _handle_a) = spawn(config_a).await;
-    let (api_b, _handle_b) = spawn(config_b).await;
-
-    // Mine empty blocks (no transactions) on both backends
-    let outcome_a_1 = api_a.backend.mine_block(vec![]).await.unwrap();
-    let outcome_b_1 = api_b.backend.mine_block(vec![]).await.unwrap();
-
-    // Both should mine the same block number
-    assert_eq!(outcome_a_1.block_number, outcome_b_1.block_number);
-
-    // Get the actual blocks to compare hashes
-    let block_a_1 = api_a.block_by_number(outcome_a_1.block_number.into()).await.unwrap().unwrap();
-    let block_b_1 = api_b.block_by_number(outcome_b_1.block_number.into()).await.unwrap().unwrap();
-
-    // The block hashes should be identical
-    assert_eq!(
-        block_a_1.header.hash, block_b_1.header.hash,
-        "Block hashes should be deterministic. Got {} vs {}",
-        block_a_1.header.hash, block_b_1.header.hash
-    );
-
-    // Mine another block to ensure it remains deterministic
-    let outcome_a_2 = api_a.backend.mine_block(vec![]).await.unwrap();
-    let outcome_b_2 = api_b.backend.mine_block(vec![]).await.unwrap();
-
-    let block_a_2 = api_a.block_by_number(outcome_a_2.block_number.into()).await.unwrap().unwrap();
-    let block_b_2 = api_b.block_by_number(outcome_b_2.block_number.into()).await.unwrap().unwrap();
-
-    assert_eq!(
-        block_a_2.header.hash, block_b_2.header.hash,
-        "Second block hashes should also be deterministic. Got {} vs {}",
-        block_a_2.header.hash, block_b_2.header.hash
-    );
+        let block_a = api_a.block_by_number(outcome_a.block_number.into()).await.unwrap().unwrap();
+        let block_b = api_b.block_by_number(outcome_b.block_number.into()).await.unwrap().unwrap();
+        assert_eq!(
+            block_a.header.hash, block_b.header.hash,
+            "Block {round} hashes should be deterministic. Got {} vs {}",
+            block_a.header.hash, block_b.header.hash
+        );
+        hashes.push(block_a.header.hash);
+    }
 
     // Ensure the blocks are different (sanity check)
-    assert_ne!(
-        block_a_1.header.hash, block_a_2.header.hash,
-        "Different blocks should have different hashes"
-    );
+    assert_ne!(hashes[0], hashes[1], "Different blocks should have different hashes");
+}
+
+#[cfg(feature = "monad")]
+fn monad_nine() -> NodeConfig {
+    NodeConfig::test_monad()
+        .with_hardfork(Some(foundry_evm_hardforks::MonadHardfork::MonadNine.into()))
+}
+
+/// Sends one wei from `from` to `to` and waits for the receipt.
+#[cfg(feature = "monad")]
+async fn monad_transfer(
+    provider: &foundry_common::provider::RetryProvider,
+    from: Address,
+    to: Address,
+    nonce: Option<u64>,
+) -> alloy_network::AnyTransactionReceipt {
+    let mut tx = alloy_rpc_types::TransactionRequest::default().with_from(from).with_to(to);
+    if let Some(nonce) = nonce {
+        tx = tx.with_nonce(nonce);
+    }
+    let tx = tx.with_value(U256::ONE);
+    provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap()
 }
 
 #[cfg(feature = "monad")]
 #[tokio::test]
 async fn monad_load_state_rebuilds_participant_cache() {
-    let config = || {
-        NodeConfig::test_monad()
-            .with_hardfork(Some(foundry_evm_hardforks::MonadHardfork::MonadNine.into()))
-    };
-    let (api, handle) = spawn(config()).await;
+    let (api, handle) = spawn(monad_nine()).await;
     let provider = handle.http_provider();
     let accounts = provider.get_accounts().await.unwrap();
     let sender = accounts[0];
 
-    let receipt = provider
-        .send_transaction(
-            alloy_rpc_types::TransactionRequest::default()
-                .with_from(sender)
-                .with_to(accounts[1])
-                .with_value(U256::ONE)
-                .into(),
-        )
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = monad_transfer(&provider, sender, accounts[1], None).await;
     let block_hash = receipt.block_hash.unwrap();
     let state = api.serialized_state(false).await.unwrap();
 
-    let (loaded_api, _handle) = spawn(config()).await;
+    let (loaded_api, _handle) = spawn(monad_nine()).await;
     loaded_api.backend.load_state(state).await.unwrap();
 
     let storage = loaded_api.backend.blockchain.storage.read();
@@ -685,42 +674,14 @@ async fn monad_load_state_rebuilds_participant_cache() {
 #[cfg(feature = "monad")]
 #[tokio::test]
 async fn monad_load_state_restores_pruned_participant_cache() {
-    let config = || {
-        NodeConfig::test_monad()
-            .with_hardfork(Some(foundry_evm_hardforks::MonadHardfork::MonadNine.into()))
-            .with_transaction_block_keeper(Some(1usize))
-    };
+    let config = || monad_nine().with_transaction_block_keeper(Some(1usize));
     let (api, handle) = spawn(config()).await;
     let provider = handle.http_provider();
     let accounts = provider.get_accounts().await.unwrap();
     let sender = accounts[0];
 
-    let first_receipt = provider
-        .send_transaction(
-            alloy_rpc_types::TransactionRequest::default()
-                .with_from(sender)
-                .with_to(accounts[1])
-                .with_value(U256::ONE)
-                .into(),
-        )
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
-    let second_receipt = provider
-        .send_transaction(
-            alloy_rpc_types::TransactionRequest::default()
-                .with_from(sender)
-                .with_to(accounts[1])
-                .with_value(U256::ONE)
-                .into(),
-        )
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let first_receipt = monad_transfer(&provider, sender, accounts[1], None).await;
+    let second_receipt = monad_transfer(&provider, sender, accounts[1], None).await;
     let first_block_hash = first_receipt.block_hash.unwrap();
     let second_block_hash = second_receipt.block_hash.unwrap();
 
@@ -757,11 +718,7 @@ async fn monad_load_state_restores_pruned_participant_cache() {
 #[cfg(feature = "monad")]
 #[tokio::test]
 async fn monad_load_state_rejection_is_atomic() {
-    let config = || {
-        NodeConfig::test_monad()
-            .with_hardfork(Some(foundry_evm_hardforks::MonadHardfork::MonadNine.into()))
-            .with_transaction_block_keeper(Some(1usize))
-    };
+    let config = || monad_nine().with_transaction_block_keeper(Some(1usize));
     let (source_api, source_handle) = spawn(config()).await;
     let source_provider = source_handle.http_provider();
     let accounts = source_provider.get_accounts().await.unwrap();
@@ -769,20 +726,7 @@ async fn monad_load_state_rejection_is_atomic() {
 
     source_api.anvil_set_balance(sentinel, U256::from(123)).await.unwrap();
     for nonce in 0..2 {
-        source_provider
-            .send_transaction(
-                alloy_rpc_types::TransactionRequest::default()
-                    .with_from(accounts[0])
-                    .with_to(accounts[1])
-                    .with_nonce(nonce)
-                    .with_value(U256::ONE)
-                    .into(),
-            )
-            .await
-            .unwrap()
-            .get_receipt()
-            .await
-            .unwrap();
+        monad_transfer(&source_provider, accounts[0], accounts[1], Some(nonce)).await;
     }
 
     let mut invalid_state = source_api.serialized_state(false).await.unwrap();
@@ -831,35 +775,31 @@ async fn trace_decoder_follows_executed_hardfork_for_cross_namespace_override() 
     assert!(Arc::ptr_eq(&decoder, &api.backend.call_trace_decoder()));
 }
 
+/// Spawns `config`, plants a decoder built for the `stale` hardfork and returns the decoder the
+/// backend hands out afterwards.
+#[cfg(any(feature = "base", feature = "monad"))]
+async fn refreshed_trace_decoder(
+    config: NodeConfig,
+    stale: FoundryHardfork,
+) -> Arc<CallTraceDecoder> {
+    let (api, _) = spawn(config).await;
+    let stale = CallTraceDecoderBuilder::new().with_hardfork(Some(stale)).build();
+    *api.backend.call_trace_decoder.write() = Arc::new(stale);
+    api.backend.call_trace_decoder()
+}
+
 #[cfg(feature = "monad")]
 #[tokio::test]
 async fn monad_trace_decoder_follows_resolved_hardfork() {
-    let (monad_eight, _) = spawn(
-        NodeConfig::test_monad()
-            .with_hardfork(Some(foundry_evm_hardforks::MonadHardfork::MonadEight.into())),
-    )
-    .await;
-    let stale_monad_nine = foundry_evm_traces::CallTraceDecoderBuilder::new()
-        .with_hardfork(Some(foundry_evm_hardforks::MonadHardfork::MonadNine.into()))
-        .build();
-    *monad_eight.backend.call_trace_decoder.write() = Arc::new(stale_monad_nine);
+    use foundry_evm_hardforks::MonadHardfork::{MonadEight, MonadNine};
 
-    let decoder = monad_eight.backend.call_trace_decoder();
-    assert_eq!(decoder.hardfork(), Some(foundry_evm_hardforks::MonadHardfork::MonadEight.into()));
+    let config = |hardfork: FoundryHardfork| NodeConfig::test_monad().with_hardfork(Some(hardfork));
+    let decoder = refreshed_trace_decoder(config(MonadEight.into()), MonadNine.into()).await;
+    assert_eq!(decoder.hardfork(), Some(MonadEight.into()));
     assert!(!decoder.labels.contains_key(&monad_evm2::reserve_balance::RESERVE_BALANCE_ADDRESS));
 
-    let (monad_nine, _) = spawn(
-        NodeConfig::test_monad()
-            .with_hardfork(Some(foundry_evm_hardforks::MonadHardfork::MonadNine.into())),
-    )
-    .await;
-    let stale_monad_eight = foundry_evm_traces::CallTraceDecoderBuilder::new()
-        .with_hardfork(Some(foundry_evm_hardforks::MonadHardfork::MonadEight.into()))
-        .build();
-    *monad_nine.backend.call_trace_decoder.write() = Arc::new(stale_monad_eight);
-
-    let decoder = monad_nine.backend.call_trace_decoder();
-    assert_eq!(decoder.hardfork(), Some(foundry_evm_hardforks::MonadHardfork::MonadNine.into()));
+    let decoder = refreshed_trace_decoder(config(MonadNine.into()), MonadEight.into()).await;
+    assert_eq!(decoder.hardfork(), Some(MonadNine.into()));
     assert_eq!(
         decoder
             .labels
@@ -872,24 +812,15 @@ async fn monad_trace_decoder_follows_resolved_hardfork() {
 #[cfg(feature = "base")]
 #[tokio::test]
 async fn base_trace_decoder_follows_resolved_upgrade() {
-    let (azul, _) =
-        spawn(NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Azul.into()))).await;
-    let stale_beryl =
-        CallTraceDecoderBuilder::new().with_hardfork(Some(BaseUpgrade::Beryl.into())).build();
-    *azul.backend.call_trace_decoder.write() = Arc::new(stale_beryl);
-
-    let decoder = azul.backend.call_trace_decoder();
+    let config = |upgrade: BaseUpgrade| NodeConfig::test_base().with_hardfork(Some(upgrade.into()));
+    let decoder =
+        refreshed_trace_decoder(config(BaseUpgrade::Azul), BaseUpgrade::Beryl.into()).await;
     assert_eq!(decoder.hardfork(), Some(BaseUpgrade::Azul.into()));
     assert!(!decoder.labels.values().any(|label| label == "B20Factory"));
     assert!(!decoder.labels.values().any(|label| label == "ActivationRegistry"));
 
-    let (beryl, _) =
-        spawn(NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()))).await;
-    let stale_azul =
-        CallTraceDecoderBuilder::new().with_hardfork(Some(BaseUpgrade::Azul.into())).build();
-    *beryl.backend.call_trace_decoder.write() = Arc::new(stale_azul);
-
-    let decoder = beryl.backend.call_trace_decoder();
+    let decoder =
+        refreshed_trace_decoder(config(BaseUpgrade::Beryl), BaseUpgrade::Azul.into()).await;
     assert_eq!(decoder.hardfork(), Some(BaseUpgrade::Beryl.into()));
     assert!(decoder.labels.values().any(|label| label == "B20Factory"));
     assert!(decoder.labels.values().any(|label| label == "ActivationRegistry"));
