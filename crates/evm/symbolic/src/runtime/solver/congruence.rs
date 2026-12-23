@@ -192,11 +192,11 @@ fn congruence_pairs(
             *root_before_of.entry(find_root(&mut classes, idx)).or_insert(before) != before
         });
         if !joined {
-            // Constant lengths go first, as they need no clause per byte. Two symbolic lengths are
-            // likeliest to be equal when they are the same expression.
+            // Hashes of the same length expression are the likeliest to be equal. Then come
+            // constant lengths, as they need no clause per byte.
             symbolic_len_pairs.sort_by_key(|&(a, b)| {
                 let len = &nodes[b].symbolic_len;
-                (len.is_some(), *len != nodes[a].symbolic_len)
+                (*len != nodes[a].symbolic_len, len.is_some())
             });
             return (pairs.into_iter().collect(), symbolic_len_pairs.into_iter().collect());
         }

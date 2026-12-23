@@ -169,6 +169,9 @@ pub(crate) struct SmtLibSubprocessSolver {
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
     /// Normalized constraint sets on which the hard-arithmetic witness search found nothing.
     hard_arith_fallback_misses: HashSet<Vec<SymBoolExpr>>,
+    /// Whether a query of this run was undecided with its symbolic-length hash axioms. Later ones
+    /// then go without them instead of waiting again.
+    skip_symbolic_len_axioms: bool,
     sat_queries: usize,
     model_queries: usize,
     sat_cache_hits: usize,
@@ -210,6 +213,7 @@ impl SmtLibSubprocessSolver {
             sat_cache: HashMap::default(),
             model_cache: HashMap::default(),
             hard_arith_fallback_misses: HashSet::default(),
+            skip_symbolic_len_axioms: false,
             sat_queries: 0,
             model_queries: 0,
             sat_cache_hits: 0,
@@ -249,12 +253,13 @@ impl SmtLibSubprocessSolver {
         }
     }
 
-    /// Clears cached expression keys tied to a previous symbolic context.
+    /// Clears cached expression keys and solver experience tied to a previous symbolic context.
     pub(crate) fn clear_context_caches(&mut self) {
         self.normalization_cache.clear();
         self.sat_cache.clear();
         self.model_cache.clear();
         self.hard_arith_fallback_misses.clear();
+        self.skip_symbolic_len_axioms = false;
     }
 
     /// Sets when the current run times out, or `None` for no wall-clock limit.
@@ -1036,6 +1041,7 @@ impl SmtLibSubprocessSolver {
         validation_constraints: Option<&[SymBoolExpr]>,
         congruence: Option<&CongruencePlan>,
     ) -> Result<String, SymbolicError> {
+        let mut timeout = self.query_timeout()?;
         let build_started = Instant::now();
         let owned_congruence;
         let congruence = match congruence {
@@ -1046,16 +1052,28 @@ impl SmtLibSubprocessSolver {
             }
         };
         let smt_constraints = congruence.with_hash_congruence_axioms(cx, smt_constraints);
-        let extended = congruence.with_symbolic_len_axioms(cx, &smt_constraints);
+        let extended = (!self.skip_symbolic_len_axioms)
+            .then(|| congruence.with_symbolic_len_axioms(cx, &smt_constraints));
         self.smt_build_time += build_started.elapsed();
-        let output = self.query_portfolio(cx, &extended, model, validation_constraints);
-        // Symbolic-length axioms can make a query too hard that is easy without them. Dropping
-        // them is sound: it can only turn an infeasible query into a feasible one.
-        if matches!(extended, std::borrow::Cow::Owned(_))
-            && is_unknown(&output)
-            && self.begin_query().is_ok()
-        {
-            return self.query_portfolio(cx, &smt_constraints, model, validation_constraints);
+        if let Some(std::borrow::Cow::Owned(extended)) = extended {
+            // These axioms can make a query too hard that is easy without them, so they get half of
+            // its time. Dropping them is sound: it can only turn an infeasible query into a
+            // feasible one.
+            let half = timeout.map(|timeout| timeout.div_ceil(2));
+            let output = self.query_portfolio(cx, &extended, half, model, validation_constraints);
+            if !is_unknown(&output) || self.begin_query().is_err() {
+                return output;
+            }
+            self.skip_symbolic_len_axioms = true;
+            timeout = self.query_timeout()?;
+        }
+        let output =
+            self.query_portfolio(cx, &smt_constraints, timeout, model, validation_constraints);
+        if is_unknown(&output) && self.unknown_deadline.is_none() {
+            self.unknown_deadline = self
+                .timeout
+                .filter(|timeout| *timeout > 0)
+                .map(|timeout| Instant::now() + Duration::from_secs(timeout.into()));
         }
         output
     }
@@ -1065,10 +1083,10 @@ impl SmtLibSubprocessSolver {
         &mut self,
         cx: &mut SymCx,
         smt_constraints: &[SymBoolExpr],
+        timeout: Option<u32>,
         model: bool,
         validation_constraints: Option<&[SymBoolExpr]>,
     ) -> Result<String, SymbolicError> {
-        let timeout = self.query_timeout()?;
         self.smt_queries += 1;
         let build_started = Instant::now();
         let mut vars = SymbolicVars::default();
@@ -1218,12 +1236,6 @@ impl SmtLibSubprocessSolver {
                 "{}",
                 format_solver_portfolio_summaries(&result.summaries)
             );
-        }
-        if is_unknown(&result.output) && self.unknown_deadline.is_none() {
-            self.unknown_deadline = self
-                .timeout
-                .filter(|timeout| *timeout > 0)
-                .map(|timeout| Instant::now() + Duration::from_secs(timeout.into()));
         }
         result.output
     }

@@ -1135,6 +1135,13 @@ contract SymbolicLengthKeccak {
         assert(h & hash(a, 32) == h & hash(b, 32));
     }
 
+    function checkEqualInputsBesideConstantLengths(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        require(uint256(hash(a, 32)) + hash(b, 32) + hash(~a, 32) + hash(~b, 32) > 5);
+        assert(hash(a, len) == hash(b, len));
+    }
+
     function checkFindsDifferentLastByte(uint256 len, uint256 x) external pure solved(x) {
         require(len <= 32);
         assert(hash(x, len) == hash(x ^ 1, len));
@@ -1150,7 +1157,7 @@ contract SymbolicLengthKeccak {
         assert(hash(x, len) == hash(x, 7));
     }
 
-    function checkFindsByteBeyondTheSmallerBuffer(uint256 len, uint256 x) external pure solved(x) {
+    function checkFindsDifferentByteInUnequalBuffers(uint256 len, uint256 x) external pure solved(x) {
         require(len <= 64);
         uint16 h = hash([x, 0, 0, 0], len);
         require(len <= 33);
@@ -1193,11 +1200,11 @@ contract SymbolicLengthKeccak {
 "#,
     );
     prj.add_test(
-        "SymbolicLengthKeccakHardGuard.t.sol",
+        "SymbolicLengthKeccakUndecided.t.sol",
         r#"
-contract SymbolicLengthKeccakHardGuard {
-    // The axiom for these two hashes makes each query on `h` too hard for the timeout.
-    function checkUndecidedAxiomDoesNotBlockProof(uint256 len, uint256 x, uint256 y) external pure {
+abstract contract HardHashes {
+    // The axiom for these two hashes makes each query on them too hard for the timeout.
+    function hashesEqual(uint256 len, uint256 x, uint256 y) internal pure returns (bool equal) {
         require(len <= 128);
         uint256[4] memory a;
         uint256[4] memory b;
@@ -1206,14 +1213,41 @@ contract SymbolicLengthKeccakHardGuard {
                 (a[i], b[i]) = (x + y + i, (x | y) + (x & y) + i);
             }
         }
-        uint256 h;
-        uint256 h2;
         assembly {
-            h := and(keccak256(a, len), 0xffff)
-            h2 := and(keccak256(b, len), 0xffff)
+            equal := eq(and(keccak256(a, len), 0xffff), and(keccak256(b, len), 0xffff))
         }
-        if (h != h2) return;
-        assert(len <= 128);
+    }
+}
+
+contract HardHashesHandler is HardHashes {
+    uint256 public steps;
+
+    function step(uint256 len, uint256 x, uint256 y) external {
+        if (hashesEqual(len, x, y)) ++steps;
+    }
+}
+
+contract SymbolicLengthKeccakUndecided is HardHashes {
+    HardHashesHandler handler;
+
+    function setUp() public {
+        handler = new HardHashesHandler();
+    }
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(handler);
+    }
+
+    function checkPassesWithoutTheAxiom(uint256 len, uint256 x, uint256 y) external pure {
+        if (hashesEqual(len, x, y)) assert(len <= 128);
+    }
+
+    // The timeout bounds the whole run here, so one undecided query must not use it up.
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 0
+    function invariant_violationIsFound() public view {
+        assert(handler.steps() == 0);
     }
 }
 "#,
@@ -1231,30 +1265,37 @@ contract SymbolicLengthKeccakHardGuard {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 14 tests for test/SymbolicLengthKeccak.t.sol:SymbolicLengthKeccak
+Ran 15 tests for test/SymbolicLengthKeccak.t.sol:SymbolicLengthKeccak
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkBeyond128BytesIsIncomplete(uint256,uint256,uint256) ([METRICS])
 [PASS] checkBytesPastTheLengthAreIgnored(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEmptyInputs(uint256,uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualInputs(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualInputsBesideConstantLengths(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualInputsInTwoPairs(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualInputsOf128Bytes(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualLengths(uint256,uint256) ([METRICS])
 [PASS] checkEqualToConstantLength(uint256,uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsBugBehindManyPairs(uint256,uint256,uint256,uint256) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsByteBeyondTheSmallerBuffer(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentByteInUnequalBuffers(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentConstantLength(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentLastByte(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentLength(uint256,uint256) ([METRICS])
 [PASS] checkManyHashesBesideConstantLengths(uint256,uint256,uint256) ([METRICS])
-Suite result: FAILED. 8 passed; 6 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 9 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
     }
 
-    cmd.forge_fuse().args(symbolic_contract("SymbolicLengthKeccakHardGuard"));
-    assert_symbolic(cmd.args(["--symbolic-timeout", "2"])).success().stdout_eq(str![[r#"
+    cmd.forge_fuse().args(symbolic_contract("SymbolicLengthKeccakUndecided"));
+    assert_symbolic_witness(cmd.args(["--symbolic-timeout", "6"])).failure().stdout_eq(str![[r#"
 ...
-[PASS] checkUndecidedAxiomDoesNotBlockProof(uint256,uint256,uint256) ([METRICS])
+Ran 2 tests for test/SymbolicLengthKeccakUndecided.t.sol:SymbolicLengthKeccakUndecided
+[PASS] checkPassesWithoutTheAxiom(uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=step(uint256,uint256,uint256) [ARGS]
+ invariant_violationIsFound() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
