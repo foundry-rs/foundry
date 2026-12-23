@@ -4,6 +4,7 @@
 
 use crate::{
     DEFAULT_USER_AGENT, REQUEST_TIMEOUT,
+    errors::dedup_chain,
     provider::{
         json_rpc_error_code,
         mpp::transport::{LazyMppHttpTransport, lazy_mpp_ws_connect},
@@ -19,6 +20,7 @@ use alloy_transport::{
 };
 use alloy_transport_ipc::IpcConnect;
 use alloy_transport_ws::WsConnect;
+use eyre::Chain;
 use regex::{Captures, Regex};
 use reqwest::header::{HeaderName, HeaderValue};
 use std::{
@@ -53,7 +55,7 @@ pub enum InnerTransport {
     /// HTTP transport with lazy MPP 402 handling.
     ///
     /// Unless MPP is disabled, for known Tempo endpoints the MPP layer additionally
-    /// runs the `wallet.tempo.xyz` device-code flow on a 402 when no local access key
+    /// runs Tempo ID's device login on a 402 when no local access key
     /// is configured (see [`crate::tempo::ensure_access_key`]).
     Http(LazyMppHttpTransport),
     /// WebSocket transport
@@ -465,20 +467,15 @@ fn redact_http_transport_error(error: TransportError, endpoint: &Url) -> Transpo
     };
     let safe_endpoint = redact_url(endpoint.as_str());
 
-    let mut message = String::new();
-    let mut transient = false;
-    let mut error: Option<&(dyn StdError + 'static)> = Some(source.as_ref());
-    while let Some(source) = error {
-        if !message.is_empty() {
-            message.push_str(": ");
-        }
-        message.push_str(&source.to_string());
-        if let Some(error) = source.downcast_ref::<reqwest::Error>() {
-            transient |=
-                error.is_connect() || error.is_timeout() || error.is_request() || error.is_body();
-        }
-        error = source.source();
-    }
+    let source: &(dyn StdError + 'static) = source.as_ref();
+    // An error that shows its source in its own message, as mpp's payment errors do, would
+    // otherwise repeat it.
+    let message = dedup_chain(source).join(": ");
+    let transient = Chain::new(source).any(|source| {
+        source.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+            error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
+        })
+    });
     let message = HTTP_URL_RE.replace_all(&message, |captures: &Captures<'_>| {
         let candidate = &captures[0];
         let Ok(url) = Url::parse(candidate) else { return candidate.to_owned() };
@@ -629,9 +626,14 @@ fn url_to_file_path(url: &Url) -> Result<PathBuf, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::mpp::transport::LazyAccountsProvider;
     use alloy_json_rpc::{Id as RpcId, Request};
     use alloy_transport::SharedTransportError;
     use axum::{Json, Router, routing::post};
+    use mpp::{
+        client::PaymentProvider,
+        protocol::core::{Base64UrlJson, IntentName, MethodName, PaymentChallenge},
+    };
     use reqwest::header::HeaderMap;
     use serde_json::{Value, json};
     use std::time::Duration;
@@ -674,6 +676,51 @@ mod tests {
         assert!(!report.contains("password"));
         assert!(!report.contains("private-api-key"));
         assert!(!report.contains("secret"));
+    }
+
+    /// Wraps a payment error as mpp's HTTP transport does.
+    #[derive(Debug, Error)]
+    #[error("MPP HTTP request to https://rpc.mpp.tempo.xyz/ failed")]
+    struct MppHttpRequestError(#[source] mpp::client::HttpError);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unpaid_402_shows_login_guidance_once() {
+        let _guard = crate::tempo::test_env_mutex().lock().await;
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { std::env::set_var(crate::tempo::TEMPO_HOME_ENV, directory.path()) };
+        let challenge = PaymentChallenge::new(
+            "test",
+            "rpc.mpp.tempo.xyz",
+            MethodName::new("tempo"),
+            IntentName::new("charge"),
+            Base64UrlJson::from_value(&json!({
+                "amount": "1000",
+                "currency": "0x20c0000000000000000000000000000000000000",
+                "recipient": "0x0000000000000000000000000000000000000001",
+                "methodDetails": {"chainId": 42431}
+            }))
+            .unwrap(),
+        );
+        // An empty store has no key that can pay, which mpp reports as a payment error.
+        let provider = LazyAccountsProvider::new("https://rpc.mpp.tempo.xyz".to_owned(), true);
+        let payment = provider.pay(&challenge).await.unwrap_err();
+        // SAFETY: serialized with every other test that mutates TEMPO_HOME.
+        unsafe { std::env::remove_var(crate::tempo::TEMPO_HOME_ENV) };
+
+        // mpp shows the payment error in its own message and as its source.
+        let error = TransportErrorKind::custom(MppHttpRequestError(
+            mpp::client::HttpError::Payment(payment),
+        ));
+        let endpoint = Url::parse("https://rpc.mpp.tempo.xyz").unwrap();
+        assert_eq!(
+            redact_http_transport_error(error, &endpoint).to_string(),
+            "MPP HTTP request to https://rpc.mpp.tempo.xyz/ failed: payment failed: Invalid \
+             configuration: RPC endpoint returned HTTP 402 Payment Required, but Foundry's Tempo \
+             Accounts store has no access key that can pay it\n\nAuthorize an access key \
+             with:\n  cast tempo login --chain-id 42431\n\nIn a headless environment, use:\n  \
+             cast tempo login --chain-id 42431 --no-browser"
+        );
     }
 
     #[test]

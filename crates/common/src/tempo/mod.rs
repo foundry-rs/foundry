@@ -758,12 +758,10 @@ pub async fn maybe_signer(
         Some(TempoWalletSpec::AccessKey { root_account, signer }) => {
             Some(TempoAccountsWallet::from_secp256k1(root_account, signer, None))
         }
-        Some(TempoWalletSpec::Store { from }) => {
-            match TempoAccountsWallet::try_from_default_store()? {
-                Some(store) if store.has_account(from)? => Some(store),
-                _ => None,
-            }
-        }
+        Some(TempoWalletSpec::Store { from }) => match try_tempo_accounts_wallet()? {
+            Some(store) if store.has_account(from)? => Some(store),
+            _ => None,
+        },
     };
     let tempo_wallet = match chain_id {
         Some(chain_id) => tempo_wallet.map(|wallet| wallet.with_chain_id(chain_id)),

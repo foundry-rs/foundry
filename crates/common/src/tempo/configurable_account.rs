@@ -41,7 +41,7 @@ use std::{
 };
 use tempo_alloy::{
     TempoNetwork,
-    accounts::{TempoAccessKey, TempoAccountsStore, TempoAccountsWallet},
+    accounts::{TempoAccessKey, TempoAccountsWallet},
     contracts::precompiles::{
         CONFIGURABLE_ACCOUNT_ADDRESS,
         IConfigurableAccount::{
@@ -765,7 +765,7 @@ pub fn stored_owner_keys(
     config: &ConfigurableAccountConfig,
 ) -> Vec<ConfigurableAccountOwnerKey> {
     let stored = || -> Result<Vec<ConfigurableAccountOwnerKey>> {
-        let Some(store) = TempoAccountsStore::try_open_default()? else { return Ok(Vec::new()) };
+        let Some(store) = super::try_open_tempo_accounts_store()? else { return Ok(Vec::new()) };
         let wallet = TempoAccountsWallet::from_store(store.path())?;
         Ok(store
             .access_keys()?
