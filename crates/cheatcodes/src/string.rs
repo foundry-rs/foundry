@@ -196,9 +196,9 @@ fn parse_value_fallback(s: &str, ty: &DynSolType) -> Option<Result<DynSolValue, 
         {
             return Some(Err("missing hex prefix (\"0x\") for hex string"));
         }
-        DynSolType::FixedBytes(_) | DynSolType::Bytes
-            if !s.starts_with("0x") && hex::check_raw(s) =>
-        {
+        // The parser takes hex without "0x" except for an empty string, so adding the prefix only
+        // helps an empty `bytes` value; any other failure keeps the parser's own error.
+        DynSolType::Bytes if s.is_empty() => {
             return Some(Err("missing hex prefix (\"0x\") for hex string"));
         }
         _ => {}
