@@ -169,10 +169,6 @@ pub(crate) struct SmtLibSubprocessSolver {
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
     /// Normalized constraint sets on which the hard-arithmetic witness search found nothing.
     hard_arith_fallback_misses: HashSet<Vec<SymBoolExpr>>,
-    /// Normalized constraint sets whose symbolic-length Keccak refinement hit its round or query
-    /// cap, kept so a later `model()` call on the same path skips refinement instead of flipping
-    /// a fallback `sat` into `unsat`.
-    symbolic_len_refine_exhausted: HashSet<Vec<SymBoolExpr>>,
     sat_queries: usize,
     model_queries: usize,
     sat_cache_hits: usize,
@@ -214,7 +210,6 @@ impl SmtLibSubprocessSolver {
             sat_cache: HashMap::default(),
             model_cache: HashMap::default(),
             hard_arith_fallback_misses: HashSet::default(),
-            symbolic_len_refine_exhausted: HashSet::default(),
             sat_queries: 0,
             model_queries: 0,
             sat_cache_hits: 0,
@@ -260,7 +255,6 @@ impl SmtLibSubprocessSolver {
         self.sat_cache.clear();
         self.model_cache.clear();
         self.hard_arith_fallback_misses.clear();
-        self.symbolic_len_refine_exhausted.clear();
     }
 
     /// Sets when the current run times out, or `None` for no wall-clock limit.
@@ -1032,56 +1026,8 @@ impl SmtLibSubprocessSolver {
             .any(|(cached_key, result)| !*result && sorted_bool_exprs_are_subset(cached_key, key))
     }
 
-    /// Returns whether an already-exhausted symbolic-length refinement constraint set is a subset
-    /// of `key`.
-    fn has_exhausted_symbolic_len_refinement(&self, key: &[SymBoolExpr]) -> bool {
-        self.symbolic_len_refine_exhausted.contains(key)
-            || self
-                .symbolic_len_refine_exhausted
-                .iter()
-                .any(|exhausted| sorted_bool_exprs_are_subset(exhausted, key))
-    }
-
-    fn record_exhausted_symbolic_len_refinement(&mut self, key: Vec<SymBoolExpr>) {
-        if self.symbolic_len_refine_exhausted.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
-            self.symbolic_len_refine_exhausted.insert(key);
-        }
-    }
-
-    /// Validates a `sat` output returned by `query_normalized` when the caller supplied
-    /// `validation_constraints`, retrying through `run_normalized_query` when racing solvers
-    /// could have produced a non-bit-vector invalid model.
-    fn finish_symbolic_len_sat_output(
-        &mut self,
-        cx: &mut SymCx,
-        retry_constraints: &[SymBoolExpr],
-        output: String,
-        model: bool,
-        validation_constraints: Option<&[SymBoolExpr]>,
-        may_race: bool,
-    ) -> Result<String, SymbolicError> {
-        if let Some(validation) = validation_constraints {
-            match parse_and_validate_model(cx, &output, validation) {
-                Ok(_) => return Ok(output),
-                Err(err) => {
-                    if may_race {
-                        self.begin_query()?;
-                        return self.run_normalized_query(
-                            cx,
-                            retry_constraints,
-                            model,
-                            Some(validation),
-                        );
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        Ok(output)
-    }
-
-    /// Sends already-normalized constraints to the configured solver portfolio, lazily refining
-    /// bounded symbolic-length `Keccak` congruence axioms only when a solver model violates one.
+    /// Sends already-normalized constraints with their hash congruence axioms to the configured
+    /// solver portfolio.
     fn query_normalized(
         &mut self,
         cx: &mut SymCx,
@@ -1090,8 +1036,7 @@ impl SmtLibSubprocessSolver {
         validation_constraints: Option<&[SymBoolExpr]>,
         congruence: Option<&CongruencePlan>,
     ) -> Result<String, SymbolicError> {
-        const MAX_SYMBOLIC_LEN_CEGAR_ROUNDS: usize = 4;
-
+        let build_started = Instant::now();
         let owned_congruence;
         let congruence = match congruence {
             Some(plan) => plan,
@@ -1100,162 +1045,23 @@ impl SmtLibSubprocessSolver {
                 &owned_congruence
             }
         };
-        let base_constraints = congruence.with_const_congruence_axioms(cx, smt_constraints);
-        // Plain `z3` tolerates `(get-model)` after `unsat`, so `is_sat` already passes
-        // `model = true`. For any other solver command (including z3 invoked by path or wrapper),
-        // check-only `is_sat` calls (`model = false`) skip symbolic-length refinement so round 0
-        // never spends a second counted query; refinement runs when a model is requested, using
-        // check-then-model only on refinement rounds (`round > 0`).
-        let fetch_model_eagerly = self.commands()?.iter().all(SolverCommand::is_plain_z3);
-        if !congruence.has_symbolic_len_pairs()
-            || (!model && !fetch_model_eagerly)
-            || self.has_exhausted_symbolic_len_refinement(smt_constraints)
+        let smt_constraints = congruence.with_hash_congruence_axioms(cx, smt_constraints);
+        let extended = congruence.with_symbolic_len_axioms(cx, &smt_constraints);
+        self.smt_build_time += build_started.elapsed();
+        let output = self.query_portfolio(cx, &extended, model, validation_constraints);
+        // Symbolic-length axioms can make a query too hard that is easy without them. Dropping
+        // them is sound: it can only turn an infeasible query into a feasible one.
+        if matches!(extended, std::borrow::Cow::Owned(_))
+            && is_unknown(&output)
+            && self.begin_query().is_ok()
         {
-            return self.run_normalized_query(
-                cx,
-                base_constraints.as_ref(),
-                model,
-                validation_constraints,
-            );
+            return self.query_portfolio(cx, &smt_constraints, model, validation_constraints);
         }
-
-        debug_assert!(model || fetch_model_eagerly);
-        let may_race =
-            self.commands()?.len() > 1 || (self.race_int_encoding && int_racer().is_some());
-        let ctx = normalize::ConstraintContext::new(base_constraints.as_ref());
-        let mut working = base_constraints.as_ref().to_vec();
-        let mut added_pairs = HashSet::<(usize, usize)>::default();
-        let mut seen_axioms = working.iter().cloned().collect::<HashSet<_>>();
-        let mut abstracted = HashMap::<SymExpr, SymExpr>::default();
-        let mut last_sat: Option<String> = None;
-
-        for round in 0..=MAX_SYMBOLIC_LEN_CEGAR_ROUNDS {
-            if round > 0 && self.begin_query().is_err() {
-                self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
-                let sat = last_sat.take().expect("refinement round has prior sat");
-                return self.finish_symbolic_len_sat_output(
-                    cx,
-                    base_constraints.as_ref(),
-                    sat,
-                    model,
-                    validation_constraints,
-                    may_race,
-                );
-            }
-
-            let round_eager = round == 0 || fetch_model_eagerly;
-            let mut output = match self.run_normalized_query(cx, &working, round_eager, None) {
-                Ok(output) => output,
-                Err(SymbolicError::SolverUnknown) if round > 0 => {
-                    self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
-                    let sat = last_sat.take().expect("refinement round has prior sat");
-                    return self.finish_symbolic_len_sat_output(
-                        cx,
-                        base_constraints.as_ref(),
-                        sat,
-                        model,
-                        validation_constraints,
-                        may_race,
-                    );
-                }
-                Err(err) => return Err(err),
-            };
-            let status = first_line(&output);
-            if status != "sat" {
-                if status == "unknown"
-                    && round > 0
-                    && let Some(sat) = last_sat.take()
-                {
-                    self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
-                    return self.finish_symbolic_len_sat_output(
-                        cx,
-                        base_constraints.as_ref(),
-                        sat,
-                        model,
-                        validation_constraints,
-                        may_race,
-                    );
-                }
-                return Ok(output);
-            }
-            if !round_eager {
-                let model_result = match self.begin_query() {
-                    Ok(()) => self.run_normalized_query(cx, &working, true, None),
-                    Err(err) => Err(err),
-                };
-                output = match model_result {
-                    Ok(output) if first_line(&output) == "sat" => output,
-                    Ok(output) if first_line(&output) != "unknown" => return Ok(output),
-                    Ok(_)
-                    | Err(SymbolicError::SolverUnknown | SymbolicError::SolverQueryLimit(_)) => {
-                        self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
-                        let sat = last_sat.take().expect("refinement round has prior sat");
-                        return self.finish_symbolic_len_sat_output(
-                            cx,
-                            base_constraints.as_ref(),
-                            sat,
-                            model,
-                            validation_constraints,
-                            may_race,
-                        );
-                    }
-                    Err(err) => return Err(err),
-                };
-            }
-            let mut vars = SymbolicVars::default();
-            for constraint in &working {
-                constraint.collect_vars(&mut vars);
-            }
-            congruence.collect_symbolic_len_vars(&mut vars);
-            let parsed = parse_model_for_vars(cx, &output, vars)?;
-            let (new_axioms, capped) = congruence.violated_symbolic_len_axioms(
-                cx,
-                &ctx,
-                &parsed,
-                &mut abstracted,
-                &mut added_pairs,
-                &mut seen_axioms,
-            );
-            if new_axioms.is_empty() {
-                if capped {
-                    self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
-                    return self.finish_symbolic_len_sat_output(
-                        cx,
-                        base_constraints.as_ref(),
-                        output,
-                        model,
-                        validation_constraints,
-                        may_race,
-                    );
-                }
-                return self.finish_symbolic_len_sat_output(
-                    cx,
-                    &working,
-                    output,
-                    model,
-                    validation_constraints,
-                    may_race,
-                );
-            }
-            if round == MAX_SYMBOLIC_LEN_CEGAR_ROUNDS {
-                self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
-                return self.finish_symbolic_len_sat_output(
-                    cx,
-                    base_constraints.as_ref(),
-                    output,
-                    model,
-                    validation_constraints,
-                    may_race,
-                );
-            }
-            last_sat = Some(output);
-            working.extend(new_axioms);
-        }
-        unreachable!("loop returns on final round")
+        output
     }
 
-    /// Runs a single SMT query with `smt_constraints` already expanded with congruence axioms.
-    fn run_normalized_query(
+    /// Sends `smt_constraints` to the configured solver portfolio as they are.
+    fn query_portfolio(
         &mut self,
         cx: &mut SymCx,
         smt_constraints: &[SymBoolExpr],
@@ -1413,11 +1219,7 @@ impl SmtLibSubprocessSolver {
                 format_solver_portfolio_summaries(&result.summaries)
             );
         }
-        let unknown = match &result.output {
-            Ok(output) => output.lines().next().is_some_and(|line| line.trim() == "unknown"),
-            Err(err) => matches!(err, SymbolicError::SolverUnknown),
-        };
-        if unknown && self.unknown_deadline.is_none() {
+        if is_unknown(&result.output) && self.unknown_deadline.is_none() {
             self.unknown_deadline = self
                 .timeout
                 .filter(|timeout| *timeout > 0)
@@ -2957,8 +2759,15 @@ fn first_line(output: &str) -> &str {
     output.lines().next().unwrap_or_default().trim()
 }
 
-const fn path_unsat() -> SymbolicError {
-    SymbolicError::PathUnsat
+fn is_unknown(output: &Result<String, SymbolicError>) -> bool {
+    match output {
+        Ok(output) => first_line(output) == "unknown",
+        Err(err) => matches!(err, SymbolicError::SolverUnknown),
+    }
+}
+
+fn path_unsat() -> SymbolicError {
+    SymbolicError::Solver("counterexample path became unsat".to_string())
 }
 
 fn unexpected_response(response: &str) -> SymbolicError {

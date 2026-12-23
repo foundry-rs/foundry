@@ -6,11 +6,12 @@
 //! preimages have different expression shapes, or `ecrecover`) is lowered to SMT as an opaque
 //! 256-bit variable. Before emitting an SMT query, we collect every transitively reachable hash
 //! node with a constant-length preimage and assert `(preimage_a == preimage_b) => (sym_a == sym_b)`
-//! over their underlying solver symbols. Bounded symbolic-length `Keccak` nodes (preimage buffer at
-//! most [`MAX_SYMBOLIC_LEN_CONGRUENCE_BYTES`] bytes) are planned in a separate bucket and refined
-//! lazily only when a solver model violates a candidate pair. Symbolic-length `Keccak` buffers
-//! above [`MAX_SYMBOLIC_LEN_CONGRUENCE_BYTES`] and symbolic-length precompile hashes get no axioms,
-//! which only leaves them unconstrained.
+//! over their underlying solver symbols.
+//!
+//! A `Keccak` node with a symbolic length and a buffer of at most [`MAX_SYMBOLIC_LEN_BYTES`] bytes
+//! gets axioms too, which also require equal lengths and only compare the bytes in range. Each of
+//! those can take a clause per buffer byte, so a query only gets the few most promising ones. Other
+//! hashes of symbolic-length preimages get none, which only leaves them unconstrained.
 
 use super::{
     normalize::{ConstraintContext, normalize_bool_for_solver},
@@ -27,112 +28,79 @@ const MAX_CONGRUENCE_PAIRS: usize = 512;
 /// Maximum number of candidate preimage-compatibility pair checks performed per planning round.
 const MAX_CONGRUENCE_PAIR_CHECKS: usize = 2_048;
 
-/// Maximum preimage buffer size for symbolic-length `Keccak` congruence axioms.
-const MAX_SYMBOLIC_LEN_CONGRUENCE_BYTES: usize = 128;
+/// Largest preimage buffer of a symbolic-length `Keccak` hash that gets congruence axioms.
+const MAX_SYMBOLIC_LEN_BYTES: usize = 128;
 
-/// Maximum number of candidate symbolic-length `Keccak` congruence pair checks per planning round.
-const MAX_SYMBOLIC_LEN_CONGRUENCE_PAIR_CHECKS: usize = 2_048;
+/// Maximum number of symbolic-length congruence axioms emitted for a single SMT query.
+const MAX_SYMBOLIC_LEN_PAIRS: usize = 4;
 
-/// Maximum number of lazy symbolic-length `Keccak` congruence axioms emitted across CEGAR rounds.
-const MAX_SYMBOLIC_LEN_CONGRUENCE_PAIRS: usize = 8;
+/// The indices of two hashes that may read the same bytes. A symbolic-length one comes first.
+type HashPair = (usize, usize);
 
-/// Maximum number of lazy symbolic-length vs symbolic-length `Keccak` congruence axioms emitted
-/// across CEGAR rounds. Each such pair adds up to [`MAX_SYMBOLIC_LEN_CONGRUENCE_BYTES`]
-/// length-guarded byte clauses, so capping them deterministically prevents bit-vector blowup
-/// without relying on wall-clock budgets.
-const MAX_SYMBOLIC_LEN_SYM_SYM_PAIRS: usize = 4;
-
-/// Maximum number of lazy symbolic-length vs symbolic-length `Keccak` congruence axioms emitted in
-/// a single refinement round, so a model that collapses unrelated hashes (e.g. at length 0) tries
-/// the highest-priority pairs before adding cross-pairs.
-const MAX_SYMBOLIC_LEN_SYM_SYM_PAIRS_PER_ROUND: usize = 2;
-
-/// A reachable `Keccak` or `Hash` node whose preimage is constant-length or a bounded
-/// symbolic-length `Keccak` buffer.
+/// A reachable `Keccak` or `Hash` node whose preimage has a constant length, or a `Keccak` node
+/// that reads a symbolic number of bytes from a small buffer.
 struct HashNode {
     symbol: Symbol,
     /// `keccak256` for `Keccak` nodes, otherwise the precompile name.
     algorithm: &'static str,
     bytes: Arc<[SymExpr]>,
-    /// The range of `bytes` the hash reads (or the full bounded buffer when `sym_len` is `Some`).
+    /// The range of `bytes` the hash reads, or the whole buffer for a symbolic length.
     preimage: std::ops::Range<usize>,
-    /// Symbolic length for bounded symbolic-length `Keccak` nodes, or `None` when constant-length.
-    sym_len: Option<SymExpr>,
+    /// How many bytes of the buffer the hash reads, when that is symbolic.
+    symbolic_len: Option<SymExpr>,
 }
 
 impl HashNode {
-    /// Returns the node for `expr` when it is a constant-length hash or a bounded
-    /// symbolic-length `Keccak` hash.
+    /// Returns the node for `expr` when it is a hash whose preimage can be compared.
     fn new(expr: &SymExpr) -> Option<Self> {
-        match expr.kind() {
-            SymExprKind::Keccak { name, len, bytes } => {
-                if let Some(const_len) = len.as_const() {
-                    let end = usize::try_from(const_len).ok()?;
-                    return (end <= bytes.len()).then(|| Self {
-                        symbol: *name,
-                        algorithm: "keccak256",
-                        bytes: bytes.clone(),
-                        preimage: 0..end,
-                        sym_len: None,
-                    });
-                }
-                (bytes.len() <= MAX_SYMBOLIC_LEN_CONGRUENCE_BYTES).then(|| Self {
-                    symbol: *name,
-                    algorithm: "keccak256",
-                    bytes: bytes.clone(),
-                    preimage: 0..bytes.len(),
-                    sym_len: Some(len.clone()),
-                })
-            }
+        let (symbol, algorithm, bytes, start, len) = match expr.kind() {
+            SymExprKind::Keccak { name, len, bytes } => (*name, "keccak256", bytes, 0, len),
             // Sized precompiles store `[len, payload...]`.
             SymExprKind::Hash { name, algorithm, bytes }
                 if matches!(*algorithm, "ecrecover" | "sha256" | "ripemd160") =>
             {
-                let const_len = bytes.first()?.as_const()?;
-                let end = 1 + usize::try_from(const_len).ok()?;
-                (end <= bytes.len()).then(|| Self {
+                (*name, *algorithm, bytes, 1, bytes.first()?)
+            }
+            // Chunked precompiles (`blake2f`, `modexp`) read every stored byte.
+            SymExprKind::Hash { name, algorithm, bytes } => {
+                return Some(Self {
                     symbol: *name,
                     algorithm,
                     bytes: bytes.clone(),
-                    preimage: 1..end,
-                    sym_len: None,
-                })
+                    preimage: 0..bytes.len(),
+                    symbolic_len: None,
+                });
             }
-            // Chunked precompiles (`blake2f`, `modexp`) read every stored byte.
-            SymExprKind::Hash { name, algorithm, bytes } => Some(Self {
-                symbol: *name,
-                algorithm,
-                bytes: bytes.clone(),
-                preimage: 0..bytes.len(),
-                sym_len: None,
-            }),
-            _ => None,
-        }
+            _ => return None,
+        };
+        let (end, symbolic_len) = match len.as_const() {
+            Some(len) => (start + usize::try_from(len).ok()?, None),
+            None if algorithm == "keccak256" && bytes.len() <= MAX_SYMBOLIC_LEN_BYTES => {
+                (bytes.len(), Some(len.clone()))
+            }
+            None => return None,
+        };
+        (end <= bytes.len()).then(|| Self {
+            symbol,
+            algorithm,
+            bytes: bytes.clone(),
+            preimage: start..end,
+            symbolic_len,
+        })
     }
 
     fn preimage(&self) -> &[SymExpr] {
         &self.bytes[self.preimage.clone()]
     }
 
-    /// Returns the variables in the preimage and symbolic length as the SMT writer sees them, with
-    /// nested hashes as their output symbols.
-    fn preimage_symbols(&self) -> Vec<Symbol> {
-        let mut symbols = SymbolicVars::default();
-        let _ = visit_unique_solver::<()>(
-            self.preimage().iter().chain(self.sym_len.iter()),
-            std::iter::empty(),
-            |expr| {
-                symbols.extend(expr.kind().get_var());
-                ControlFlow::Continue(())
-            },
-        );
-        symbols.into_iter().collect()
+    /// Returns the expressions that decide which bytes the hash reads.
+    fn inputs(&self) -> impl Iterator<Item = &SymExpr> {
+        self.preimage().iter().chain(&self.symbolic_len)
     }
 }
 
-/// Collects all reachable hash nodes with constant-length preimages or bounded symbolic-length
-/// `Keccak` preimages in deterministic depth-first order, descending transitively into preimage
-/// bytes and lengths and deduplicating by solver symbol.
+/// Collects all reachable hash nodes whose preimages can be compared in deterministic depth-first
+/// order, descending transitively into preimages and deduplicating by solver symbol.
 fn collect_hashes(constraints: &[SymBoolExpr]) -> Vec<HashNode> {
     let mut nodes = Vec::<HashNode>::new();
     let mut seen = HashSet::<Symbol>::default();
@@ -147,22 +115,29 @@ fn collect_hashes(constraints: &[SymBoolExpr]) -> Vec<HashNode> {
     nodes
 }
 
-type HashPair = (usize, usize);
+/// Returns the variables that `node` hashes as the SMT writer sees them, with nested hashes as
+/// their output symbols.
+fn preimage_symbols(node: &HashNode) -> Vec<Symbol> {
+    let mut symbols = SymbolicVars::default();
+    let _ = visit_unique_solver::<()>(node.inputs(), std::iter::empty(), |expr| {
+        symbols.extend(expr.kind().get_var());
+        ControlFlow::Continue(())
+    });
+    symbols.into_iter().collect()
+}
 
-/// Computes candidate `(left, right)` pairs of same-algorithm hashes whose preimages can coincide
-/// and that share a symbol, constraint component, or class of possibly congruent nested hashes,
-/// whose constrained outputs are linked by top-level constraints, or where a constant-preimage hash
-/// can match a constrained or output-linked symbolic hash.
+/// Computes candidate `(left, right)` pairs of same-algorithm, same-length hashes whose preimages
+/// share a symbol, constraint component, or class of possibly congruent nested hashes, whose
+/// constrained outputs are linked by top-level constraints, or where a constant-preimage hash can
+/// match a constrained or output-linked symbolic hash.
 ///
 /// Nested hashes join a class when they are paired, so outer hashes over differently shaped but
 /// possibly congruent inner hashes still couple, while a chain such as `keccak(keccak(x) + 1)`
 /// does not couple each link with every other through `x`. Outer hashes whose nested hash outputs
 /// constraints restrict also couple, since separate bounds can force distinct nested hashes equal.
 ///
-/// Returns `(const_pairs, sym_pairs)` with separate pair-check budgets, so checking bounded
-/// symbolic-length `Keccak` pairs does not spend the budget of constant-length pairs. Classes
-/// joined by symbolic-length pairs can still add constant-length outer candidates.
-/// Symbolic/constant pairs always place the symbolic-length node first.
+/// Returns the pairs of constant-length hashes, and separately those with a symbolic-length hash,
+/// so that neither uses up the other's budget.
 fn congruence_pairs(
     nodes: &[HashNode],
     constraints: &[SymBoolExpr],
@@ -173,21 +148,15 @@ fn congruence_pairs(
     let preimages = nodes
         .iter()
         .map(|node| {
-            let symbols = node.preimage_symbols();
+            let symbols = preimage_symbols(node);
             let nested = symbols.iter().filter_map(|symbol| node_of_symbol.get(symbol).copied());
             let nested = nested.collect::<Vec<_>>();
             (symbols, nested)
         })
         .collect::<Vec<_>>();
-    let mut const_buckets = BTreeMap::<(&'static str, usize), Vec<usize>>::new();
-    let mut sym_keccak = Vec::new();
-    for (idx, node) in nodes.iter().enumerate() {
-        if node.sym_len.is_some() {
-            debug_assert_eq!(node.algorithm, "keccak256");
-            sym_keccak.push(idx);
-        } else {
-            const_buckets.entry((node.algorithm, node.preimage.len())).or_default().push(idx);
-        }
+    let mut buckets = BTreeMap::<(&'static str, usize), Vec<usize>>::new();
+    for (idx, node) in nodes.iter().enumerate().filter(|(_, node)| node.symbolic_len.is_none()) {
+        buckets.entry((node.algorithm, node.preimage.len())).or_default().push(idx);
     }
     let mut nested_nodes =
         preimages.iter().flat_map(|(_, nested)| nested).copied().collect::<Vec<_>>();
@@ -197,8 +166,8 @@ fn congruence_pairs(
     // Each round re-plans with the classes of the nested hashes paired so far. Keys only depend on
     // which nested hashes share a class, so planning stops once a round joins no two of them.
     let mut classes = (0..nodes.len()).collect::<Vec<_>>();
-    let mut const_pairs = IndexSet::<HashPair>::default();
-    let mut sym_pairs = IndexSet::<HashPair>::default();
+    let mut pairs = IndexSet::<HashPair>::default();
+    let mut symbolic_len_pairs = IndexSet::<HashPair>::default();
     loop {
         let meta = nodes
             .iter()
@@ -211,11 +180,11 @@ fn congruence_pairs(
                 graph.coupling_meta(node.symbol, symbols, &nested_symbols, &nested_classes)
             })
             .collect::<Vec<_>>();
-        const_pairs.extend(bucket_pairs(nodes, &const_buckets, &meta));
-        sym_pairs.extend(symbolic_len_pairs(nodes, &const_buckets, &sym_keccak, &meta));
+        pairs.extend(bucket_pairs(nodes, &buckets, &meta));
+        symbolic_len_pairs.extend(coupled_symbolic_len_pairs(nodes, &meta));
         let roots_before =
             nested_nodes.iter().map(|&idx| find_root(&mut classes, idx)).collect::<Vec<_>>();
-        for &(a, b) in const_pairs.iter().chain(&sym_pairs) {
+        for &(a, b) in pairs.iter().chain(&symbolic_len_pairs) {
             union_roots(&mut classes, a, b);
         }
         let mut root_before_of = HashMap::<usize, usize>::default();
@@ -223,12 +192,18 @@ fn congruence_pairs(
             *root_before_of.entry(find_root(&mut classes, idx)).or_insert(before) != before
         });
         if !joined {
-            return (const_pairs.into_iter().collect(), sym_pairs.into_iter().collect());
+            // Constant lengths go first, as they need no clause per byte. Two symbolic lengths are
+            // likeliest to be equal when they are the same expression.
+            symbolic_len_pairs.sort_by_key(|&(a, b)| {
+                let len = &nodes[b].symbolic_len;
+                (len.is_some(), *len != nodes[a].symbolic_len)
+            });
+            return (pairs.into_iter().collect(), symbolic_len_pairs.into_iter().collect());
         }
     }
 }
 
-/// Pairs coupled constant-length hashes within each bucket under the pair-check cap.
+/// Pairs coupled hashes within each bucket under the pair-check cap.
 fn bucket_pairs(
     nodes: &[HashNode],
     buckets: &BTreeMap<(&'static str, usize), Vec<usize>>,
@@ -256,95 +231,50 @@ fn bucket_pairs(
     pairs
 }
 
-/// Pairs coupled bounded symbolic-length `Keccak` hashes with constant-length `Keccak` hashes and
-/// with each other under their own pair-check cap, placing the symbolic-length node first.
-fn symbolic_len_pairs(
-    nodes: &[HashNode],
-    const_buckets: &BTreeMap<(&'static str, usize), Vec<usize>>,
-    sym_keccak: &[usize],
-    meta: &[NodeCouplingMeta],
-) -> Vec<HashPair> {
+/// Pairs coupled `Keccak` hashes of which at least one has a symbolic length, under a pair-check
+/// cap of their own.
+fn coupled_symbolic_len_pairs(nodes: &[HashNode], meta: &[NodeCouplingMeta]) -> Vec<HashPair> {
     let mut pairs = Vec::new();
-    if sym_keccak.is_empty() {
+    if nodes.iter().all(|node| node.symbolic_len.is_none()) {
         return pairs;
     }
+    let bucket = (0..nodes.len()).filter(|&idx| {
+        nodes[idx].algorithm == "keccak256" && nodes[idx].preimage.len() <= MAX_SYMBOLIC_LEN_BYTES
+    });
+    let bucket = bucket.collect::<Vec<_>>();
     let mut pair_checks = 0usize;
-    // Symbolic/constant `Keccak` pairs first (cheaper antecedents and smaller budgets).
-    for (&(algorithm, const_len), const_bucket) in const_buckets {
-        if algorithm != "keccak256" || const_len > MAX_SYMBOLIC_LEN_CONGRUENCE_BYTES {
-            continue;
-        }
-        let eligible_sym = sym_keccak
-            .iter()
-            .copied()
-            .filter(|&idx| nodes[idx].preimage.len() >= const_len)
-            .collect::<Vec<_>>();
-        if eligible_sym.is_empty() {
-            continue;
-        }
-        let mut combined = Vec::with_capacity(eligible_sym.len() + const_bucket.len());
-        combined.extend_from_slice(&eligible_sym);
-        combined.extend_from_slice(const_bucket);
-        for component in partition_bucket_by_coupling(&combined, meta) {
-            let (comp_sym, comp_const) =
-                component.into_iter().partition::<Vec<_>, _>(|&idx| nodes[idx].sym_len.is_some());
-            for &sym_idx in &comp_sym {
-                for &const_idx in &comp_const {
-                    if pair_checks >= MAX_SYMBOLIC_LEN_CONGRUENCE_PAIR_CHECKS {
-                        return pairs;
-                    }
-                    pair_checks += 1;
-                    if nodes_couple(&meta[sym_idx], &meta[const_idx])
-                        && !has_constant_byte_mismatch(
-                            &nodes[sym_idx].preimage()[..const_len],
-                            nodes[const_idx].preimage(),
-                        )
-                    {
-                        pairs.push((sym_idx, const_idx));
-                    }
-                }
-            }
-        }
-    }
-
-    // Symbolic/symbolic `Keccak` pairs: prefer pairs with identical length expressions so
-    // corresponding hashes refine before coincidental equal-length cross-pairs (e.g. both 0).
-    let mut same_len = Vec::new();
-    let mut diff_len = Vec::new();
-    for component in partition_bucket_by_coupling(sym_keccak, meta) {
-        for (pos, &a) in component.iter().enumerate() {
-            for &b in &component[pos + 1..] {
-                if pair_checks >= MAX_SYMBOLIC_LEN_CONGRUENCE_PAIR_CHECKS {
-                    pairs.extend(same_len);
-                    pairs.extend(diff_len);
+    for component in partition_bucket_by_coupling(&bucket, meta) {
+        let (symbolic, constant) =
+            component.into_iter().partition::<Vec<_>, _>(|&idx| nodes[idx].symbolic_len.is_some());
+        for (pos, &a) in symbolic.iter().enumerate() {
+            for &b in constant.iter().chain(&symbolic[pos + 1..]) {
+                if pair_checks >= MAX_CONGRUENCE_PAIR_CHECKS {
                     return pairs;
                 }
                 pair_checks += 1;
-                if nodes_couple(&meta[a], &meta[b]) {
-                    if nodes[a].sym_len == nodes[b].sym_len {
-                        same_len.push((a, b));
-                    } else {
-                        diff_len.push((a, b));
-                    }
+                let (left, right) = (&nodes[a], &nodes[b]);
+                // Every byte of a constant-length hash is read, so all of them have to match.
+                let comparable = right.symbolic_len.is_some()
+                    || (right.preimage.len() <= left.preimage.len()
+                        && !has_constant_byte_mismatch(left.preimage(), right.preimage()));
+                if comparable && nodes_couple(&meta[a], &meta[b]) {
+                    pairs.push((a, b));
                 }
             }
         }
     }
-    pairs.extend(same_len);
-    pairs.extend(diff_len);
     pairs
 }
 
 /// Precomputed reachable hashes and candidate congruent pairs for one normalized constraint set,
 /// shared across isolated-hash pruning, constraint-group splitting, and SMT axiom emission.
-///
-/// Constant-length pairs are emitted eagerly before solving, while bounded symbolic-length
-/// `Keccak` pairs are refined lazily only when a solver model violates one.
 #[derive(Default)]
 pub(super) struct CongruencePlan {
     nodes: Vec<HashNode>,
-    const_pairs: Vec<(usize, usize)>,
-    sym_pairs: Vec<(usize, usize)>,
+    /// Pairs of constant-length hashes.
+    pairs: Vec<HashPair>,
+    /// Pairs with a symbolic-length hash, most promising first.
+    symbolic_len_pairs: Vec<HashPair>,
 }
 
 impl CongruencePlan {
@@ -353,22 +283,17 @@ impl CongruencePlan {
         if nodes.len() < 2 {
             return Self::default();
         }
-        let (const_pairs, sym_pairs) = congruence_pairs(&nodes, constraints);
-        Self { nodes, const_pairs, sym_pairs }
-    }
-
-    /// Returns whether this plan includes candidate symbolic-length `Keccak` congruence pairs.
-    pub(super) const fn has_symbolic_len_pairs(&self) -> bool {
-        !self.sym_pairs.is_empty()
+        let (pairs, symbolic_len_pairs) = congruence_pairs(&nodes, constraints);
+        Self { nodes, pairs, symbolic_len_pairs }
     }
 
     /// Returns the hash symbols that may participate in a congruence axiom, so isolated-hash
     /// pruning does not drop a constraint coupled through functional congruence.
     pub(super) fn coupled_hash_symbols(&self) -> HashSet<Symbol> {
         let mut coupled = self
-            .const_pairs
+            .pairs
             .iter()
-            .chain(&self.sym_pairs)
+            .chain(&self.symbolic_len_pairs)
             .flat_map(|&(a, b)| [self.nodes[a].symbol, self.nodes[b].symbol])
             .collect::<HashSet<_>>();
         // A hash symbol that appears at top level in only one constraint can still constrain a
@@ -377,7 +302,7 @@ impl CongruencePlan {
             .nodes
             .iter()
             .filter(|node| coupled.contains(&node.symbol))
-            .flat_map(|node| node.preimage().iter().chain(node.sym_len.iter()))
+            .flat_map(HashNode::inputs)
             .collect::<Vec<_>>();
         let _ = visit_unique::<()>(preimages, std::iter::empty(), |expr| {
             if let SymExprKind::Keccak { name, .. } | SymExprKind::Hash { name, .. } = expr.kind() {
@@ -395,7 +320,7 @@ impl CongruencePlan {
         first_with_var: &HashMap<Symbol, usize>,
         parent: &mut [usize],
     ) {
-        for &(a, b) in self.const_pairs.iter().chain(&self.sym_pairs) {
+        for &(a, b) in self.pairs.iter().chain(&self.symbolic_len_pairs) {
             if let (Some(&ia), Some(&ib)) = (
                 first_with_var.get(&self.nodes[a].symbol),
                 first_with_var.get(&self.nodes[b].symbol),
@@ -405,36 +330,32 @@ impl CongruencePlan {
         }
     }
 
-    /// Collects all solver symbols referenced by symbolic-length congruence pairs so model parsing
-    /// captures every hash output, length, and preimage input needed to detect violations.
-    pub(super) fn collect_symbolic_len_vars(&self, vars: &mut SymbolicVars) {
-        let mut visited_nodes = HashSet::<usize>::default();
-        for &pair in &self.sym_pairs {
-            for idx in <[usize; 2]>::from(pair) {
-                if !visited_nodes.insert(idx) {
-                    continue;
-                }
-                let node = &self.nodes[idx];
-                vars.insert(node.symbol);
-                let _ = visit_unique::<()>(
-                    node.preimage().iter().chain(node.sym_len.iter()),
-                    std::iter::empty(),
-                    |expr| {
-                        vars.extend(expr.kind().get_var());
-                        ControlFlow::Continue(())
-                    },
-                );
-            }
-        }
-    }
-
-    /// Appends eager pairwise functional-congruence axioms for constant-length hash pairs.
-    pub(super) fn with_const_congruence_axioms<'a>(
+    /// Appends pairwise functional-congruence axioms for the planned constant-length hash pairs.
+    pub(super) fn with_hash_congruence_axioms<'a>(
         &self,
         cx: &mut SymCx,
         smt_constraints: &'a [SymBoolExpr],
     ) -> Cow<'a, [SymBoolExpr]> {
-        if self.const_pairs.is_empty() {
+        self.with_axioms(cx, smt_constraints, &self.pairs, MAX_CONGRUENCE_PAIRS)
+    }
+
+    /// Appends functional-congruence axioms for the most promising symbolic-length hash pairs.
+    pub(super) fn with_symbolic_len_axioms<'a>(
+        &self,
+        cx: &mut SymCx,
+        smt_constraints: &'a [SymBoolExpr],
+    ) -> Cow<'a, [SymBoolExpr]> {
+        self.with_axioms(cx, smt_constraints, &self.symbolic_len_pairs, MAX_SYMBOLIC_LEN_PAIRS)
+    }
+
+    fn with_axioms<'a>(
+        &self,
+        cx: &mut SymCx,
+        smt_constraints: &'a [SymBoolExpr],
+        pairs: &[HashPair],
+        max_axioms: usize,
+    ) -> Cow<'a, [SymBoolExpr]> {
+        if pairs.is_empty() {
             return Cow::Borrowed(smt_constraints);
         }
 
@@ -442,13 +363,13 @@ impl CongruencePlan {
         let mut abstracted = HashMap::<SymExpr, SymExpr>::default();
         let mut axioms = Vec::new();
         let mut seen_axioms = smt_constraints.iter().cloned().collect::<HashSet<_>>();
-        for &(a, b) in &self.const_pairs {
-            if axioms.len() >= MAX_CONGRUENCE_PAIRS {
+        for &(a, b) in pairs {
+            if axioms.len() >= max_axioms {
                 break;
             }
             let (left, right) = (&self.nodes[a], &self.nodes[b]);
             let mut conditions = Vec::new();
-            if !congruence_pair_eq(cx, left, right, &mut abstracted, &mut conditions) {
+            if !congruence_preimage_eq(cx, left, right, &mut abstracted, &mut conditions) {
                 continue;
             }
             let same = SymBoolExpr::and(cx, conditions);
@@ -470,74 +391,6 @@ impl CongruencePlan {
         out.extend_from_slice(smt_constraints);
         out.extend(axioms);
         Cow::Owned(out)
-    }
-
-    /// Evaluates candidate symbolic-length `Keccak` pairs under `model` and returns congruence
-    /// axioms only for pairs whose concrete preimages coincide while their solver hash symbols
-    /// differ, plus whether any violated pair was skipped because the per-query axiom cap was
-    /// reached.
-    pub(super) fn violated_symbolic_len_axioms(
-        &self,
-        cx: &mut SymCx,
-        ctx: &ConstraintContext,
-        model: &SymbolicModel,
-        abstracted: &mut HashMap<SymExpr, SymExpr>,
-        added_pairs: &mut HashSet<(usize, usize)>,
-        seen_axioms: &mut HashSet<SymBoolExpr>,
-    ) -> (Vec<SymBoolExpr>, bool) {
-        let mut axioms = Vec::new();
-        let mut capped = false;
-        let mut evaluator = ModelEvaluator::new(model);
-        let mut sym_sym_added = added_pairs
-            .iter()
-            .filter(|&&(a, b)| self.nodes[a].sym_len.is_some() && self.nodes[b].sym_len.is_some())
-            .count();
-        let mut sym_sym_this_round = 0usize;
-        for &(a, b) in &self.sym_pairs {
-            if added_pairs.contains(&(a, b)) {
-                continue;
-            }
-            let (left, right) = (&self.nodes[a], &self.nodes[b]);
-            let is_sym_sym = left.sym_len.is_some() && right.sym_len.is_some();
-            if added_pairs.len() >= MAX_SYMBOLIC_LEN_CONGRUENCE_PAIRS {
-                if pair_violated_by_model(cx, left, right, model, &mut evaluator, abstracted) {
-                    capped = true;
-                    break;
-                }
-                continue;
-            }
-            if is_sym_sym && sym_sym_added >= MAX_SYMBOLIC_LEN_SYM_SYM_PAIRS {
-                if pair_violated_by_model(cx, left, right, model, &mut evaluator, abstracted) {
-                    capped = true;
-                }
-                continue;
-            }
-            if is_sym_sym && sym_sym_this_round >= MAX_SYMBOLIC_LEN_SYM_SYM_PAIRS_PER_ROUND {
-                continue;
-            }
-            if !pair_violated_by_model(cx, left, right, model, &mut evaluator, abstracted) {
-                continue;
-            }
-            added_pairs.insert((a, b));
-            if is_sym_sym {
-                sym_sym_added += 1;
-                sym_sym_this_round += 1;
-            }
-            let mut conditions = Vec::new();
-            if !congruence_pair_eq(cx, left, right, abstracted, &mut conditions) {
-                continue;
-            }
-            let same = SymBoolExpr::and(cx, conditions);
-            let var_a = SymExpr::get_var(cx, left.symbol);
-            let var_b = SymExpr::get_var(cx, right.symbol);
-            let consequent = SymBoolExpr::eq(cx, var_a, var_b);
-            if let Some(axiom) = emit_implication(cx, ctx, same, consequent)
-                && seen_axioms.insert(axiom.clone())
-            {
-                axioms.push(axiom);
-            }
-        }
-        (axioms, capped)
     }
 }
 
@@ -787,116 +640,11 @@ fn has_constant_byte_mismatch(left: &[SymExpr], right: &[SymExpr]) -> bool {
     left.iter().zip(right).any(|(a, b)| a.as_const().zip(b.as_const()).is_some_and(|(a, b)| a != b))
 }
 
-/// Returns whether `model` assigns distinct output symbols to `left` and `right` while their
-/// SMT-abstracted preimages evaluate to the same active length (within both buffers) and identical
-/// active bytes.
-fn pair_violated_by_model(
-    cx: &mut SymCx,
-    left: &HashNode,
-    right: &HashNode,
-    model: &SymbolicModel,
-    evaluator: &mut ModelEvaluator<'_, SymbolicModel>,
-    abstracted: &mut HashMap<SymExpr, SymExpr>,
-) -> bool {
-    let val_a = model.get(&left.symbol).copied().unwrap_or(U256::ZERO);
-    let val_b = model.get(&right.symbol).copied().unwrap_or(U256::ZERO);
-    if val_a == val_b {
-        return false;
-    }
-    let eval_len = |node: &HashNode,
-                    cx: &mut SymCx,
-                    evaluator: &mut ModelEvaluator<'_, SymbolicModel>,
-                    abstracted: &mut HashMap<SymExpr, SymExpr>|
-     -> Option<usize> {
-        match &node.sym_len {
-            None => Some(node.preimage.len()),
-            Some(sym_len) => {
-                let abs = abstract_hash_leaves(cx, sym_len, abstracted);
-                usize::try_from(evaluator.eval_word(&abs).ok()?).ok()
-            }
-        }
-    };
-    let Some(len_a) = eval_len(left, cx, evaluator, abstracted) else {
-        return false;
-    };
-    let Some(len_b) = eval_len(right, cx, evaluator, abstracted) else {
-        return false;
-    };
-    let min_cap = left.preimage.len().min(right.preimage.len());
-    if len_a != len_b || len_a > min_cap {
-        return false;
-    }
-    let left_bytes = left.preimage();
-    let right_bytes = right.preimage();
-    for idx in 0..len_a {
-        let lb = match &left.sym_len {
-            Some(sym_len) => sized_in_range_byte(&left_bytes[idx], idx, sym_len),
-            None => &left_bytes[idx],
-        };
-        let rb = match &right.sym_len {
-            Some(sym_len) => sized_in_range_byte(&right_bytes[idx], idx, sym_len),
-            None => &right_bytes[idx],
-        };
-        if lb == rb {
-            continue;
-        }
-        let abs_l = abstract_hash_leaves(cx, lb, abstracted);
-        let abs_r = abstract_hash_leaves(cx, rb, abstracted);
-        let Ok(lv) = evaluator.eval_word(&abs_l) else {
-            return false;
-        };
-        let Ok(rv) = evaluator.eval_word(&abs_r) else {
-            return false;
-        };
-        if lv.byte(0) != rv.byte(0) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Appends preimage-equality antecedent conjuncts for a candidate `(left, right)` hash pair,
-/// returning `false` when the pair is trivially incompatible.
-fn congruence_pair_eq(
-    cx: &mut SymCx,
-    left: &HashNode,
-    right: &HashNode,
-    abstracted: &mut HashMap<SymExpr, SymExpr>,
-    conditions: &mut Vec<SymBoolExpr>,
-) -> bool {
-    match (&left.sym_len, &right.sym_len) {
-        (None, None) => {
-            congruence_bytes_eq(cx, left.preimage(), right.preimage(), abstracted, conditions)
-        }
-        (Some(sym_len), None) => congruence_sym_const_eq(
-            cx,
-            sym_len,
-            left.preimage(),
-            right.preimage(),
-            abstracted,
-            conditions,
-        ),
-        (None, Some(_)) => {
-            unreachable!("symbolic/constant congruence pairs always place the symbolic node first")
-        }
-        (Some(left_len), Some(right_len)) => congruence_sym_sym_eq(
-            cx,
-            left_len,
-            left.preimage(),
-            right_len,
-            right.preimage(),
-            abstracted,
-            conditions,
-        ),
-    }
-}
-
-/// Strips the `ite(idx < len, source, _)` guard that `SymBytesKind::Sized` wraps around byte
-/// `idx`.
+/// Returns the byte that a hash of `len` bytes reads at `idx`, without the
+/// `ite(idx < len, byte, 0)` that zeroes a sized buffer past its length.
 ///
-/// Soundness: callers may only invoke this under an antecedent that implies `idx < len` (either
-/// `len == const_len` with `idx < const_len`, or guarded by `len <= idx || ...`).
-fn sized_in_range_byte<'a>(byte: &'a SymExpr, idx: usize, len: &SymExpr) -> &'a SymExpr {
+/// The result only equals `byte` where `idx < len`.
+fn byte_in_range<'a>(byte: &'a SymExpr, idx: usize, len: &SymExpr) -> &'a SymExpr {
     if let SymExprKind::Ite(cond, then_expr, _) = byte.kind()
         && let SymBoolExprKind::Cmp(op, left, right) = cond.kind()
         && let Some((small, large, true)) = op.unsigned_order(left, right)
@@ -908,77 +656,40 @@ fn sized_in_range_byte<'a>(byte: &'a SymExpr, idx: usize, len: &SymExpr) -> &'a 
     byte
 }
 
-/// Builds the preimage-equality antecedent comparing a bounded symbolic-length `Keccak` against a
-/// constant-length `Keccak`: `sym_len == const_len` and equality of bytes `0..const_len`.
-fn congruence_sym_const_eq(
+/// Adds the conditions under which `left` and `right` hash the same bytes, or returns `false` when
+/// constant bytes rule it out.
+fn congruence_preimage_eq(
     cx: &mut SymCx,
-    sym_len: &SymExpr,
-    sym_bytes: &[SymExpr],
-    const_bytes: &[SymExpr],
+    left: &HashNode,
+    right: &HashNode,
     abstracted: &mut HashMap<SymExpr, SymExpr>,
     conditions: &mut Vec<SymBoolExpr>,
 ) -> bool {
-    let const_len = const_bytes.len();
-    if sym_bytes.len() < const_len {
-        return false;
-    }
-    let abs_len = abstract_hash_leaves(cx, sym_len, abstracted);
-    let len_eq = SymBoolExpr::eq_word_const(cx, &abs_len, U256::from(const_len));
-    match len_eq.as_const() {
-        Some(false) => return false,
-        Some(true) => {}
-        None => conditions.push(len_eq),
-    }
-    let unwrapped = (0..const_len)
-        .map(|idx| sized_in_range_byte(&sym_bytes[idx], idx, sym_len).clone())
-        .collect::<Vec<_>>();
-    congruence_bytes_eq(cx, &unwrapped, const_bytes, abstracted, conditions)
-}
+    let Some(left_len) = &left.symbolic_len else {
+        return congruence_bytes_eq(cx, left.preimage(), right.preimage(), abstracted, conditions);
+    };
+    let len = abstract_hash_leaves(cx, left_len, abstracted);
+    let Some(right_len) = &right.symbolic_len else {
+        let read = right.preimage.len();
+        conditions.push(SymBoolExpr::eq_word_const(cx, &len, U256::from(read)));
+        let left = left.preimage()[..read].iter().enumerate();
+        let left = left.map(|(idx, byte)| byte_in_range(byte, idx, left_len).clone());
+        let left = left.collect::<Vec<_>>();
+        return congruence_bytes_eq(cx, &left, right.preimage(), abstracted, conditions);
+    };
 
-/// Builds the preimage-equality antecedent comparing two bounded symbolic-length `Keccak` nodes:
-/// `left_len == right_len`, `left_len <= min_cap`, and `left_len <= idx || byte_eq(idx)` for each
-/// `idx < min_cap`.
-fn congruence_sym_sym_eq(
-    cx: &mut SymCx,
-    left_len: &SymExpr,
-    left_bytes: &[SymExpr],
-    right_len: &SymExpr,
-    right_bytes: &[SymExpr],
-    abstracted: &mut HashMap<SymExpr, SymExpr>,
-    conditions: &mut Vec<SymBoolExpr>,
-) -> bool {
-    let min_cap = left_bytes.len().min(right_bytes.len());
-    let abs_left_len = abstract_hash_leaves(cx, left_len, abstracted);
-    let abs_right_len = abstract_hash_leaves(cx, right_len, abstracted);
-    let len_eq = SymBoolExpr::eq(cx, abs_left_len.clone(), abs_right_len);
-    match len_eq.as_const() {
-        Some(false) => return false,
-        Some(true) => {}
-        None => conditions.push(len_eq),
-    }
-    let in_cap = SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &abs_left_len, U256::from(min_cap));
-    match in_cap.as_const() {
-        Some(false) => return false,
-        Some(true) => {}
-        None => conditions.push(in_cap),
-    }
-    for idx in 0..min_cap {
-        let left_byte = sized_in_range_byte(&left_bytes[idx], idx, left_len);
-        let right_byte = sized_in_range_byte(&right_bytes[idx], idx, right_len);
-        if left_byte == right_byte {
-            continue;
-        }
-        let eq = congruence_word_eq(cx, left_byte, right_byte, abstracted);
-        if eq.as_const() == Some(true) {
-            continue;
-        }
-        let out_of_range =
-            SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &abs_left_len, U256::from(idx));
-        let cond = SymBoolExpr::or(cx, vec![out_of_range, eq]);
-        match cond.as_const() {
-            Some(false) => return false,
-            Some(true) => {}
-            None => conditions.push(cond),
+    let other_len = abstract_hash_leaves(cx, right_len, abstracted);
+    conditions.push(SymBoolExpr::eq(cx, len.clone(), other_len));
+    // Bytes past the smaller buffer are not compared, so the hashes must not read any.
+    let compared = U256::from(left.preimage.len().min(right.preimage.len()));
+    conditions.push(SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &len, compared));
+    for (idx, (left, right)) in left.preimage().iter().zip(right.preimage()).enumerate() {
+        let left = byte_in_range(left, idx, left_len);
+        let right = byte_in_range(right, idx, right_len);
+        if left != right {
+            let unread = SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &len, U256::from(idx));
+            let eq = congruence_word_eq(cx, left, right, abstracted);
+            conditions.push(SymBoolExpr::or(cx, vec![unread, eq]));
         }
     }
     true

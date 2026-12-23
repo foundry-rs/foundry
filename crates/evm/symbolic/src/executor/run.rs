@@ -677,9 +677,6 @@ impl SymbolicExecutor {
                         let (SymbolicConcreteInput { args, calldata }, model) =
                             match self.materialize_root_input(input.function, &state, true) {
                                 Ok(materialized) => materialized,
-                                // Deferred refinement during model extraction proved this failing
-                                // path unsatisfiable.
-                                Err(SymbolicError::PathUnsat) => break,
                                 // Other paths may still fail with a model that validates.
                                 Err(SymbolicError::InvalidKeccakModel) => {
                                     self.defer_incomplete(
@@ -841,7 +838,7 @@ impl SymbolicExecutor {
     ) -> Result<Option<SymbolicConcreteInput>, SymbolicError> {
         match self.materialize_root_input(function, state, false) {
             Ok((input, _)) => Ok(Some(input)),
-            Err(SymbolicError::InvalidKeccakModel | SymbolicError::PathUnsat) => Ok(None),
+            Err(SymbolicError::InvalidKeccakModel) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -998,15 +995,13 @@ impl SymbolicExecutor {
             after_invariant_for(0),
             &mut completed_paths,
         )? {
-            if outcome.failed
-                && let Some(result) = self.invariant_counterexample(
+            if outcome.failed {
+                return self.invariant_counterexample(
                     SymbolicInvariantCounterexampleKind::Predicate,
                     &initial.steps,
                     &outcome.state,
                     completed_paths,
-                )?
-            {
-                return Ok(result);
+                );
             }
         }
 
@@ -1068,27 +1063,21 @@ impl SymbolicExecutor {
 
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
-                                        if let Some(result) = self.invariant_counterexample(
+                                        return self.invariant_counterexample(
                                             SymbolicInvariantCounterexampleKind::Handler,
                                             &steps,
                                             &outcome.state,
                                             completed_paths,
-                                        )? {
-                                            return Ok(result);
-                                        }
-                                        continue;
+                                        );
                                     }
                                     CallStatus::Revert | CallStatus::ExceptionalHalt => {
                                         if input.fail_on_revert {
-                                            if let Some(result) = self.invariant_counterexample(
+                                            return self.invariant_counterexample(
                                                 SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
                                                 &outcome.state,
                                                 completed_paths,
-                                            )? {
-                                                return Ok(result);
-                                            }
-                                            continue;
+                                            );
                                         }
                                         // A reverted top-level call cannot change persistent
                                         // state, but it still consumes one invariant sequence
@@ -1117,15 +1106,12 @@ impl SymbolicExecutor {
                                         &mut completed_paths,
                                     )? {
                                         if invariant_outcome.failed {
-                                            if let Some(result) = self.invariant_counterexample(
+                                            return self.invariant_counterexample(
                                                 SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
                                                 &invariant_outcome.state,
                                                 completed_paths,
-                                            )? {
-                                                return Ok(result);
-                                            }
-                                            continue;
+                                            );
                                         }
                                         let mut state = post_state.clone();
                                         state.take_noncommitting_check_state(

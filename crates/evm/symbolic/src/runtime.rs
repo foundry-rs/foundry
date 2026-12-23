@@ -146,10 +146,6 @@ pub enum SymbolicError {
     /// The solver model failed path constraints that rely on the symbolic Keccak heuristic.
     #[error("solver model does not satisfy path constraints involving symbolic Keccak heuristic")]
     InvalidKeccakModel,
-    /// A path that passed an earlier feasibility check proved unsatisfiable during model
-    /// extraction.
-    #[error("solver error: counterexample path became unsat")]
-    PathUnsat,
 }
 
 impl SymbolicError {
@@ -164,7 +160,6 @@ impl SymbolicError {
             | Self::InvalidKeccakModel => SymbolicStopReason::Stuck,
             Self::SolverUnknown | Self::Timeout(_) => SymbolicStopReason::Timeout,
             Self::Solver(_)
-            | Self::PathUnsat
             | Self::MissingAccount(_)
             | Self::MissingCode(_)
             | Self::Backend(_)
