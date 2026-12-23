@@ -97,6 +97,7 @@ use anvil_core::{
         EthRequest, TempoConsensusQuery,
         block::{Block, BlockInfo, canonical_block},
         transaction::{MaybeImpersonatedTransaction, PendingTransaction},
+        validity::ValidityPredicate,
     },
     types::{NodeBlobParams, ReorgOptions, TempoCreateTokenRequest, TransactionData},
 };
@@ -143,6 +144,10 @@ use tokio::{
 #[cfg(feature = "base")]
 use crate::eth::backend::mem::eip8130_max_fee_charge;
 #[cfg(feature = "base")]
+use alloy_eips::eip7702::constants::EIP7702_DELEGATION_DESIGNATOR;
+#[cfg(feature = "base")]
+use anvil_core::eth::validity::SendRawTransactionValidityOptions;
+#[cfg(feature = "base")]
 use anvil_core::types::{BaseTransactionStatus, BaseTransactionStatusResponse};
 #[cfg(feature = "base")]
 use base_common_base_tx::{IntrinsicGas, NonceManagerSlots as NonceManagerStorage};
@@ -152,6 +157,8 @@ use base_common_consensus::{
 };
 #[cfg(feature = "base")]
 use base_common_rpc_types::{BaseTransactionRequest, TxBaseNonce};
+#[cfg(feature = "base")]
+use foundry_evm_hardforks::BaseUpgrade;
 
 /// The client version: `anvil/v{major}.{minor}.{patch}`
 pub const CLIENT_VERSION: &str = concat!("anvil/v", env!("CARGO_PKG_VERSION"));
@@ -2539,6 +2546,10 @@ impl EthApi<FoundryNetwork> {
             EthRequest::EthSendRawTransactionConditional(tx, condition) => {
                 self.send_raw_transaction_conditional(tx, condition).await.to_rpc_result()
             }
+            #[cfg(feature = "base")]
+            EthRequest::BaseSendRawTransactionValidity(tx, options) => {
+                self.send_raw_transaction_validity(tx, options).await.to_rpc_result()
+            }
             EthRequest::EthSignRawTransaction(tx) => {
                 self.sign_raw_transaction(tx).await.to_rpc_result()
             }
@@ -3496,6 +3507,15 @@ impl EthApi<FoundryNetwork> {
     /// Handler for ETH RPC call: `eth_sendRawTransaction`
     pub async fn send_raw_transaction(&self, tx: Bytes) -> Result<TxHash> {
         rpc_info!("eth_sendRawTransaction");
+        self.send_raw_transaction_with_validity(tx, Vec::new()).await
+    }
+
+    /// Sends a signed transaction that is only included where `validity` holds.
+    async fn send_raw_transaction_with_validity(
+        &self,
+        tx: Bytes,
+        validity: Vec<ValidityPredicate>,
+    ) -> Result<TxHash> {
         if tx.is_empty() {
             return Err(BlockchainError::EmptyRawTransactionData);
         }
@@ -3552,7 +3572,45 @@ impl EthApi<FoundryNetwork> {
             BlockchainError::RecoveryError(error)
         })?;
 
-        self.add_pending_transaction(pending_transaction).await
+        self.add_pending_transaction_with_validity(pending_transaction, validity).await
+    }
+
+    /// Sends a signed transaction that is only included where its validity predicates hold: at
+    /// the state the transaction would execute on, in the block being built.
+    ///
+    /// A transaction whose predicates don't hold stays in the pool until the block-number bound
+    /// they must carry has passed, which can lie at most [`MAX_VALIDITY_EXPIRY_SECS`] of Base block
+    /// time ahead. The predicate signature is not checked.
+    ///
+    /// [`MAX_VALIDITY_EXPIRY_SECS`]: anvil_core::eth::validity::MAX_VALIDITY_EXPIRY_SECS
+    ///
+    /// Handler for RPC call: `base_sendRawTransactionValidity`
+    #[cfg(feature = "base")]
+    pub async fn send_raw_transaction_validity(
+        &self,
+        tx: Bytes,
+        options: SendRawTransactionValidityOptions,
+    ) -> Result<TxHash> {
+        rpc_info!("base_sendRawTransactionValidity");
+        if !self.backend.is_base() {
+            return Err(RpcError::invalid_params(
+                "base_sendRawTransactionValidity is only supported on Base networks",
+            )
+            .into());
+        }
+        let next_block = self.backend.best_number().saturating_add(1);
+        // Base measures the expiry window at its own block time, which drops from 2 seconds to
+        // 200 milliseconds with Denim, including for the block that activates it.
+        let next_timestamp = self.backend.eip8130_pool_timestamp().saturating_add(2);
+        let block_interval_millis =
+            if self.backend.base_upgrade_at_timestamp(next_timestamp) >= BaseUpgrade::Denim {
+                200
+            } else {
+                2_000
+            };
+        ValidityPredicate::validate_batch(&options.validity, next_block, block_interval_millis)
+            .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+        self.send_raw_transaction_with_validity(tx, options.validity).await
     }
 
     /// Sends a signed transaction with an ignored transaction condition.
@@ -5777,10 +5835,46 @@ impl EthApi<FoundryNetwork> {
         &self,
         pending_transaction: PendingTransaction<FoundryTxEnvelope>,
     ) -> Result<TxHash> {
+        self.add_pending_transaction_with_validity(pending_transaction, Vec::new()).await
+    }
+
+    /// Adds the given transaction to the pool, to be included where `validity` holds.
+    async fn add_pending_transaction_with_validity(
+        &self,
+        pending_transaction: PendingTransaction<FoundryTxEnvelope>,
+        validity: Vec<ValidityPredicate>,
+    ) -> Result<TxHash> {
         let _mining = self.backend.lock_mining().await;
         self.backend.validate_pool_transaction(&pending_transaction).await?;
 
         let from = *pending_transaction.sender();
+        // Like Base, keep delegation out of validity transactions: reject one that delegates an
+        // account or comes from a delegated sender.
+        #[cfg(feature = "base")]
+        if !validity.is_empty() {
+            let transaction = pending_transaction.transaction.as_ref();
+            let delegates = transaction.authorization_list().is_some()
+                || matches!(
+                    transaction,
+                    FoundryTxEnvelope::Eip8130(tx) if !tx.tx().account_changes.is_empty()
+                );
+            if delegates
+                || self
+                    .backend
+                    .get_code(from, None)
+                    .await?
+                    .starts_with(&EIP7702_DELEGATION_DESIGNATOR)
+            {
+                return Err(RpcError {
+                    code: ErrorCode::ServerError(-32000),
+                    message: "validity predicates are not allowed on EIP-7702 transactions or \
+                              delegated senders"
+                        .into(),
+                    data: None,
+                }
+                .into());
+            }
+        }
         #[cfg(feature = "base")]
         let base_markers = self.eip8130_nonce_markers(&pending_transaction).await?;
         #[cfg(not(feature = "base"))]
@@ -5801,8 +5895,14 @@ impl EthApi<FoundryNetwork> {
 
         debug_assert!(requires != provides);
         let priority = self.transaction_priority(&pending_transaction.transaction);
-        let pool_transaction =
-            PoolTransaction { requires, provides, pending_transaction, priority, is_replay: false };
+        let pool_transaction = PoolTransaction {
+            requires,
+            provides,
+            pending_transaction,
+            priority,
+            is_replay: false,
+            validity,
+        };
         let tx = self.pool.add_transaction(pool_transaction)?;
         trace!(target: "node", "Added transaction: [{:?}] sender={:?}", tx.hash(), from);
         Ok(*tx.hash())

@@ -35,6 +35,7 @@ fn redact_params(method: &str, params: &serde_json::Value) -> serde_json::Value 
         "eth_sendRawTransaction"
         | "eth_sendRawTransactionSync"
         | "eth_sendRawTransactionConditional"
+        | "base_sendRawTransactionValidity"
         | "eth_signRawTransaction"
         | "anvil_classifyTransaction"
         | "trace_rawTransaction" => {
@@ -318,6 +319,7 @@ mod tests {
             "eth_sendRawTransaction",
             "eth_sendRawTransactionSync",
             "eth_sendRawTransactionConditional",
+            "base_sendRawTransactionValidity",
             "eth_signRawTransaction",
             "anvil_classifyTransaction",
             "trace_rawTransaction",
