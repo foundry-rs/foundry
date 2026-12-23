@@ -12706,13 +12706,16 @@ contract SimpleScript {
     function run() external {
         vm.startBroadcast();
         (bool success, ) = address(0).call("");
-        success;
+        (bool sent,) = address(0xBEEF).call{gas: 21_000, value: 1 wei}("");
+        (bool sentWithData,) = address(0xBEEF).call{gas: 21_000, value: 1 wei}(hex"01");
+        require(success && sent && sentWithData);
     }
 }
    "#,
     );
     let (_api, handle) = spawn(NodeConfig::test()).await;
 
+    // Both transfers succeed locally. Only the one without calldata fits in 21,000 gas.
     cmd.args([
         "script",
         "SimpleScript",
@@ -12720,13 +12723,23 @@ contract SimpleScript {
         &handle.http_endpoint(),
         "--sender",
         "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-        "--skip-simulation",
+        "--hardfork",
+        "prague",
         "--json",
     ])
-    .assert_success()
+    .assert_failure()
     .stdout_eq(
         str![[r#"
 {"success":true,"...":"{...}"}
+{"success":false,"errors":[{"code":"script.error","message":"[..]transaction validation error: call [GAS_COST] exceeds the [GAS_LIMIT]","...":"{...}"}],"...":"{...}"}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    cmd.arg("--skip-simulation").assert_success().stdout_eq(
+        str![[r#"
+{"success":true,"broadcastable_transactions":[{"value":"0x0","...":"{...}"},{"gas":"0x5208","value":"0x1","input":"0x","...":"{...}"},{"gas":"0x5208","value":"0x1","input":"0x01","...":"{...}"}],"...":"{...}"}
 {"status":"success","transactions":"[..]/broadcast/Foo.sol/31337/dry-run/run-latest.json","sensitive":"[..]/cache/Foo.sol/31337/dry-run/run-latest.json"}
 
 "#]]
