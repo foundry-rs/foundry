@@ -2250,8 +2250,8 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 // With `symbolic_call_targets`, a symbolic CALL target may name a known account without code, such
 // as one `vm.deal` funded: a call that sends value credits that account, and a call that sends none
 // leaves its balance visible through the target. With more such accounts than the cap, a target
-// that can only be a contract, that names none of them, or that the solver fixes, still runs, with
-// or without symbolic targets.
+// that can only be a contract, that names none or few of them, or that the solver fixes, still
+// runs, with or without symbolic targets.
 #[forgetest_init]
 fn symbolic_call_target_keeps_known_accounts(prj: _, cmd: _) {
     prj.add_test(
@@ -2341,6 +2341,13 @@ contract SymbolicCallManyKnownAccounts is Test {
     }
 
     /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkTargetAboveDealtAccounts(address to) public {
+        vm.assume(uint160(to) > 0x200000 && to != address(this) && to.code.length == 0);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
     function checkSolverFixedTarget(address to) public {
         vm.assume(uint160(to) >= 0x10005 && uint160(to) <= 0x10005);
         (bool ok,) = to.call{value: 1}("");
@@ -2370,6 +2377,7 @@ contract SymbolicCallManyKnownAccounts is Test {
 [PASS] checkCodeTargetWithSymbolicTargets(address) ([METRICS])
 [PASS] checkContractTarget(bool) ([METRICS])
 [PASS] checkSolverFixedTarget(address) ([METRICS])
+[PASS] checkTargetAboveDealtAccounts(address) ([METRICS])
 [PASS] checkTargetAwayFromKnownAccounts(address) ([METRICS])
 ...
 "#]]

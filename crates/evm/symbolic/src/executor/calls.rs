@@ -2095,24 +2095,23 @@ impl SymbolicExecutor {
                         .cloned()
                         .map(|condition| condition.not(&mut self.cx)),
                 );
-                // Where the target can only be one of the candidates, or none of the known
-                // accounts, no known account needs a branch.
+                // Where the target can only be one of the candidates, no known account needs a
+                // branch. Above the cap, only the known accounts the target can equal count.
                 if self.is_sat_with_state(state, &outside_constraints)? {
                     if known.len() > MAX_FREE_ADDRESS_ALIAS_CANDIDATES {
-                        let names_known = known
-                            .iter()
-                            .map(|address| {
-                                SymBoolExpr::eq_word_const(
-                                    &mut self.cx,
-                                    &target,
-                                    address_word(*address),
-                                )
-                            })
-                            .collect();
-                        outside_constraints.push(SymBoolExpr::or(&mut self.cx, names_known));
-                        if !self.is_sat_with_state(state, &outside_constraints)? {
-                            known.clear();
+                        let mut feasible = Vec::new();
+                        for address in known {
+                            let mut constraints = outside_constraints.clone();
+                            constraints.push(SymBoolExpr::eq_word_const(
+                                &mut self.cx,
+                                &target,
+                                address_word(address),
+                            ));
+                            if self.is_sat_with_state(state, &constraints)? {
+                                feasible.push(address);
+                            }
                         }
+                        known = feasible;
                     }
                     if known.len() > MAX_FREE_ADDRESS_ALIAS_CANDIDATES {
                         let Some(fixed) = self.constrained_word_with_solver(state, &target)? else {
