@@ -1,4 +1,4 @@
-use super::*;
+use super::{cheatcodes::MAX_FREE_ADDRESS_ALIAS_CANDIDATES, *};
 use alloy_sol_types::{SolType, sol_data};
 use foundry_cheatcodes_spec::Vm::{VmCalls, labelCall};
 use foundry_common::ErrorExt;
@@ -2049,6 +2049,8 @@ impl SymbolicExecutor {
             return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
         }
         let mut candidates = state.world.symbolic_call_targets(&mut self.cx, executor)?;
+        let sends_value = matches!(kind, CallKind::Call | CallKind::CallCode)
+            && state.constrained_word(&mut self.cx, &value).is_none_or(|value| !value.is_zero());
         // An equivalence check abstracts a target that is no known contract as one unknown
         // function of the call's inputs, which also covers precompiles and cheatcode addresses.
         if self.equivalence.is_none() {
@@ -2057,6 +2059,32 @@ impl SymbolicExecutor {
                 candidates.push(CHEATCODE_ADDRESS);
             }
             candidates.extend(active_precompiles(executor.spec_id).as_map().addresses());
+            // A transfer to a known account without code, such as one `vm.deal` funded, changes
+            // that account's balance, which the outside branch's placeholder account would hide.
+            if matches!(kind, CallKind::Call) && sends_value {
+                let known = state
+                    .world
+                    .concrete_alias_candidates(executor)
+                    .into_iter()
+                    .filter(|address| {
+                        *address != CHEATCODE_ADDRESS && !candidates.contains(address)
+                    })
+                    .collect::<Vec<_>>();
+                if known.len() > MAX_FREE_ADDRESS_ALIAS_CANDIDATES {
+                    let Some(fixed) = self.constrained_word_with_solver(state, &target)? else {
+                        return Err(SymbolicError::Unsupported(
+                            "symbolic CALL target with too many alias candidates",
+                        ));
+                    };
+                    let eq = SymBoolExpr::eq_word_const(&mut self.cx, &target, fixed);
+                    state.constraints.push(eq);
+                    if word_to_address(fixed) != CHEATCODE_ADDRESS {
+                        candidates.push(word_to_address(fixed));
+                    }
+                } else {
+                    candidates.extend(known);
+                }
+            }
         }
         candidates.sort();
         candidates.dedup();
@@ -2150,7 +2178,9 @@ impl SymbolicExecutor {
                         &out_size,
                     )?);
                 }
-            } else if matches!(kind, CallKind::Call | CallKind::CallCode) {
+            } else if sends_value {
+                // A call that sends no value leaves the target untouched, so its state keeps
+                // showing the known account the target may name.
                 let transfer_to = if matches!(kind, CallKind::Call) {
                     // A failed transfer would report this placeholder, not the symbolic target, as
                     // the reverter.

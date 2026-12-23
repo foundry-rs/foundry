@@ -2246,3 +2246,69 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     .stdout_lossy();
     assert!(stdout.contains("(paths: 1,"), "{stdout}");
 }
+
+// With `symbolic_call_targets`, a symbolic CALL target may name a known account without code, such
+// as one `vm.deal` funded: a call that sends value credits that account, and a call that sends none
+// leaves its balance visible through the target.
+#[forgetest_init]
+fn symbolic_call_target_keeps_known_accounts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCallKnownAccounts.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicCallKnownAccounts is Test {
+    address constant ALICE = address(0xA11CE);
+
+    function setUp() public {
+        vm.deal(address(this), 100);
+        vm.deal(ALICE, 2 ** 95);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkValueCallToDealtAccount(address to) public {
+        assumeEmptyAccount(to);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+        assert(to.balance < 2 ** 90);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkZeroValueCallToDealtAccount(address to) public {
+        assumeEmptyAccount(to);
+        (bool ok,) = to.call("");
+        assert(ok);
+        assert(to.balance < 2 ** 90);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkValueCallCreditsTarget(address to, uint256 value) public {
+        assumeEmptyAccount(to);
+        value %= 50;
+        uint256 before = to.balance;
+        (bool ok,) = to.call{value: value}("");
+        assert(ok);
+        assert(to.balance == before + value);
+    }
+
+    function assumeEmptyAccount(address to) internal view {
+        vm.assume(to != address(this) && to != address(vm));
+        vm.assume(uint160(to) > 0x1000 && to.code.length == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicCallKnownAccounts")))
+        .failure()
+        .stdout_eq(
+            str![[r#"
+...
+[PASS] checkValueCallCreditsTarget(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkValueCallToDealtAccount(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkZeroValueCallToDealtAccount(address) ([METRICS])
+...
+"#]]
+            .unordered(),
+        );
+}
