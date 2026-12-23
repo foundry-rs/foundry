@@ -756,7 +756,7 @@ impl WalletSubcommands {
                     let sig = if let Some(typed_data) = &typed_data {
                         wallet.sign_dynamic_typed_data(typed_data).await?
                     } else if no_hash {
-                        wallet.sign_hash(&hex::decode(&message)?[..].try_into()?).await?
+                        wallet.sign_hash(&message_hash(&message, None, true)?).await?
                     } else {
                         wallet.sign_message(&hex_str_to_bytes(&message)?).await?
                     };
