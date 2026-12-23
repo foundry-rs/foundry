@@ -332,24 +332,20 @@ impl ForkCacheNamespace {
     }
 
     fn invalidate(&self) -> Result<(), BlockchainError> {
+        let inspect_err = |err: std::io::Error| {
+            BlockchainError::Internal(format!(
+                "failed to inspect fork cache at {}: {err}",
+                self.chain_cache_dir.display()
+            ))
+        };
         let entries = match std::fs::read_dir(&self.chain_cache_dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(BlockchainError::Internal(format!(
-                    "failed to inspect fork cache at {}: {err}",
-                    self.chain_cache_dir.display()
-                )));
-            }
+            Err(err) => return Err(inspect_err(err)),
         };
 
         for entry in entries {
-            let entry = entry.map_err(|err| {
-                BlockchainError::Internal(format!(
-                    "failed to inspect fork cache at {}: {err}",
-                    self.chain_cache_dir.display()
-                ))
-            })?;
+            let entry = entry.map_err(inspect_err)?;
             let file_type = entry.file_type().map_err(|err| {
                 BlockchainError::Internal(format!(
                     "failed to inspect fork cache entry at {}: {err}",
@@ -618,6 +614,10 @@ pub(crate) struct ReorgBlockState {
 type DepositParts = foundry_primitives::DepositTransactionParts;
 #[cfg(not(any(feature = "base", feature = "optimism")))]
 type DepositParts = std::convert::Infallible;
+
+/// Pool transactions in block order.
+#[cfg(feature = "base")]
+type PoolTransactions = Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>;
 
 /// EIP-2780 base cost of a transaction.
 const EIP2780_TX_BASE_COST: u64 = 12_000;
@@ -1283,6 +1283,7 @@ impl<T> BlockRequest<T> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct StateSnapshot {
     block_number: u64,
     block_hash: B256,
@@ -1888,20 +1889,26 @@ impl<N: Network> Backend<N> {
         })
     }
 
-    /// Builds the required deposits from the same parent state used to prepare the clock.
+    /// Prepends to `transactions` the required deposits, built from the same parent state used to
+    /// prepare the clock, and returns how many it prepended.
     #[cfg(feature = "base")]
-    fn base_system_transactions(
+    fn with_base_system_transactions(
         &self,
         db: &dyn DatabaseRef,
         block_number: u64,
         timestamp: u64,
         parent_hash: B256,
-    ) -> Result<Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>, DatabaseError> {
-        if self.is_base() && self.base_upgrade() >= BaseUpgrade::Denim {
-            base::system_transactions(db, block_number, timestamp, parent_hash, self.is_fork())
+        transactions: impl IntoIterator<Item = Arc<PoolTransaction<FoundryTxEnvelope>>>,
+    ) -> Result<(PoolTransactions, usize), DatabaseError> {
+        let mut system_transactions = if self.is_base() && self.base_upgrade() >= BaseUpgrade::Denim
+        {
+            base::system_transactions(db, block_number, timestamp, parent_hash, self.is_fork())?
         } else {
-            Ok(Vec::new())
-        }
+            Vec::new()
+        };
+        let count = system_transactions.len();
+        system_transactions.extend(transactions);
+        Ok((system_transactions, count))
     }
 
     /// Returns the head timestamp snapshot used for EIP-8130 pool admission.
@@ -2295,8 +2302,7 @@ impl<N: Network> Backend<N> {
         &self,
         parent: &impl BlockHeader,
     ) -> (u64, BlobExcessGasAndPrice) {
-        let blob_params = self.fees.blob_params();
-        let update_fraction = blob_params.update_fraction as u64;
+        let update_fraction = self.fees.blob_params().update_fraction as u64;
         let is_fork_root =
             self.get_fork().is_some_and(|fork| fork.block_number() == parent.number());
         if is_fork_root || (!self.is_fork() && parent.number() == self.genesis_number()) {
@@ -2311,20 +2317,24 @@ impl<N: Network> Backend<N> {
             };
             return (base_fee, BlobExcessGasAndPrice::new(excess_blob_gas, update_fraction));
         }
-        let base_fee = parent.base_fee_per_gas().unwrap_or_default();
-        let excess_blob_gas = parent.excess_blob_gas().unwrap_or_default();
-        let next_base_fee = if base_fee == 0 {
+        let next_base_fee = if parent.base_fee_per_gas().unwrap_or_default() == 0 {
             0
         } else {
             self.fees.calculate_next_block_base_fee_from_header(parent)
         };
-        let next_excess_blob_gas = self.networks.next_block_blob_excess_gas(
+        (next_base_fee, self.next_block_blob_fees(parent))
+    }
+
+    /// Returns the blob excess gas and price that the child of `parent` inherits.
+    fn next_block_blob_fees(&self, parent: &impl BlockHeader) -> BlobExcessGasAndPrice {
+        let blob_params = self.fees.blob_params();
+        let excess_blob_gas = self.networks.next_block_blob_excess_gas(
             blob_params,
-            excess_blob_gas,
+            parent.excess_blob_gas().unwrap_or_default(),
             parent.blob_gas_used().unwrap_or_default(),
-            base_fee,
+            parent.base_fee_per_gas().unwrap_or_default(),
         );
-        (next_base_fee, BlobExcessGasAndPrice::new(next_excess_blob_gas, update_fraction))
+        BlobExcessGasAndPrice::new(excess_blob_gas, blob_params.update_fraction as u64)
     }
 
     /// Returns the environment for the next block
@@ -2966,6 +2976,15 @@ impl<N: Network> Backend<N> {
     fn tempo_proof_states(&self) -> Option<Arc<RwLock<InMemoryBlockStates>>> {
         self.blockchain.storage.read().tempo.as_ref().map(|tempo| Arc::clone(&tempo.proof_states))
     }
+
+    /// Removes the in-memory and on-disk states of `removed_blocks`, including Tempo proof states.
+    fn remove_block_states(&self, removed_blocks: &[Block]) {
+        let removed_hashes: Vec<_> = removed_blocks.iter().map(|b| b.header.hash_slow()).collect();
+        self.states.write().remove_block_states(&removed_hashes);
+        if let Some(states) = self.tempo_proof_states() {
+            states.write().remove_block_states(&removed_hashes);
+        }
+    }
 }
 
 impl<N: Network> Backend<N>
@@ -3285,14 +3304,8 @@ impl Backend<FoundryNetwork> {
         token_address: Address,
         balance: U256,
     ) -> DatabaseResult<bool> {
-        self.with_tempo_storage(|| {
-            if !TIP20Factory::new().is_tip20(token_address).map_err(tempo_db_err)? {
-                return Ok(false);
-            }
-
-            let mut token = TIP20Token::from_address(token_address).map_err(tempo_db_err)?;
-            token.balances[address].write(balance).map_err(tempo_db_err)?;
-            Ok(true)
+        self.with_tip20_token(token_address, |token| {
+            token.balances[address].write(balance).map_err(tempo_db_err)
         })
         .await
     }
@@ -3305,14 +3318,8 @@ impl Backend<FoundryNetwork> {
         token_address: Address,
         amount: U256,
     ) -> DatabaseResult<bool> {
-        self.with_tempo_storage(|| {
-            if !TIP20Factory::new().is_tip20(token_address).map_err(tempo_db_err)? {
-                return Ok(false);
-            }
-
-            let mut token = TIP20Token::from_address(token_address).map_err(tempo_db_err)?;
-            token.allowances[owner][spender].write(amount).map_err(tempo_db_err)?;
-            Ok(true)
+        self.with_tip20_token(token_address, |token| {
+            token.allowances[owner][spender].write(amount).map_err(tempo_db_err)
         })
         .await
     }
@@ -3365,6 +3372,25 @@ impl Backend<FoundryNetwork> {
             error => tempo_db_err(error),
         })
     }
+
+    /// Runs `f` on the TIP-20 token at `token_address`, or returns `false` if no TIP-20 token is
+    /// deployed there (Tempo-only).
+    async fn with_tip20_token(
+        &self,
+        token_address: Address,
+        f: impl FnOnce(&mut TIP20Token) -> DatabaseResult<()>,
+    ) -> DatabaseResult<bool> {
+        self.with_tempo_storage(|| {
+            if !TIP20Factory::new().is_tip20(token_address).map_err(tempo_db_err)? {
+                return Ok(false);
+            }
+
+            let mut token = TIP20Token::from_address(token_address).map_err(tempo_db_err)?;
+            f(&mut token)?;
+            Ok(true)
+        })
+        .await
+    }
 }
 
 /// Returns the genesis environment Tempo precompiles are initialized in.
@@ -3389,7 +3415,7 @@ fn get_pool_transactions_nonce(
     pool_transactions: &[Arc<PoolTransaction<FoundryTxEnvelope>>],
     address: Address,
 ) -> Option<u64> {
-    if let Some(highest_nonce) = pool_transactions
+    pool_transactions
         .iter()
         .filter(|tx| {
             *tx.pending_transaction.sender() == address
@@ -3397,11 +3423,7 @@ fn get_pool_transactions_nonce(
         })
         .map(|tx| tx.pending_transaction.nonce())
         .max()
-    {
-        let tx_count = highest_nonce.saturating_add(1);
-        return Some(tx_count);
-    }
-    None
+        .map(|highest_nonce| highest_nonce.saturating_add(1))
 }
 
 /// Replaces the cached hash of a [`Signed`] transaction, preserving the inner tx and signature.
@@ -3461,41 +3483,29 @@ pub(crate) fn transaction_build_with_block_hash(
 
     #[cfg(any(feature = "base", feature = "optimism"))]
     if let FoundryTxEnvelope::Deposit(deposit_tx) = eth_transaction.as_ref() {
-        let dep_tx = deposit_tx;
-
-        let ser = serde_json::to_value(dep_tx).expect("could not serialize TxDeposit");
-        let maybe_deposit_fields = OtherFields::try_from(ser);
-
-        match maybe_deposit_fields {
-            Ok(mut fields) => {
-                fields.remove("hash");
-                fields.remove("from");
-                // Add zeroed signature fields for backwards compatibility
-                // https://specs.optimism.io/protocol/deposits.html#the-deposited-transaction-type
-                fields.insert("v".to_string(), serde_json::to_value("0x0").unwrap());
-                fields.insert("r".to_string(), serde_json::to_value(B256::ZERO).unwrap());
-                fields.insert(String::from("s"), serde_json::to_value(B256::ZERO).unwrap());
-                fields.insert(String::from("nonce"), serde_json::to_value("0x0").unwrap());
-
-                let inner = UnknownTypedTransaction::new(AnyTxType(DEPOSIT_TX_TYPE_ID), fields);
-
-                let envelope = AnyTxEnvelope::Unknown(UnknownTxEnvelope {
-                    hash: tx_hash.unwrap_or_else(|| eth_transaction.hash()),
-                    inner,
-                });
-
-                return build_rpc_transaction(
-                    envelope,
-                    mined_from.unwrap_or(deposit_tx.from),
-                    block,
-                    info,
-                    None,
-                );
-            }
-            Err(_) => {
-                error!(target: "backend", "failed to serialize deposit transaction");
-            }
+        let ser = serde_json::to_value(deposit_tx).expect("could not serialize TxDeposit");
+        if let Ok(mut fields) = OtherFields::try_from(ser) {
+            fields.remove("hash");
+            fields.remove("from");
+            // Add zeroed signature fields for backwards compatibility
+            // https://specs.optimism.io/protocol/deposits.html#the-deposited-transaction-type
+            fields.insert("v".to_string(), serde_json::to_value("0x0").unwrap());
+            fields.insert("r".to_string(), serde_json::to_value(B256::ZERO).unwrap());
+            fields.insert(String::from("s"), serde_json::to_value(B256::ZERO).unwrap());
+            fields.insert(String::from("nonce"), serde_json::to_value("0x0").unwrap());
+            let envelope = AnyTxEnvelope::Unknown(UnknownTxEnvelope {
+                hash: tx_hash.unwrap_or_else(|| eth_transaction.hash()),
+                inner: UnknownTypedTransaction::new(AnyTxType(DEPOSIT_TX_TYPE_ID), fields),
+            });
+            return build_rpc_transaction(
+                envelope,
+                mined_from.unwrap_or(deposit_tx.from),
+                block,
+                info,
+                None,
+            );
         }
+        error!(target: "backend", "failed to serialize deposit transaction");
     }
 
     #[cfg(feature = "base")]
@@ -3550,24 +3560,15 @@ pub(crate) fn transaction_build_with_block_hash(
     if let FoundryTxEnvelope::Tempo(tempo_tx) = eth_transaction.as_ref() {
         let from = mined_from.unwrap_or_else(|| eth_transaction.recover().unwrap_or_default());
         let ser = serde_json::to_value(tempo_tx).expect("could not serialize Tempo transaction");
-        let maybe_tempo_fields = OtherFields::try_from(ser);
-
-        match maybe_tempo_fields {
-            Ok(mut fields) => {
-                fields.remove("hash");
-                let inner = UnknownTypedTransaction::new(AnyTxType(TEMPO_TX_TYPE_ID), fields);
-
-                let envelope = AnyTxEnvelope::Unknown(UnknownTxEnvelope {
-                    hash: tx_hash.unwrap_or_else(|| eth_transaction.hash()),
-                    inner,
-                });
-
-                return build_rpc_transaction(envelope, from, block, info, None);
-            }
-            Err(_) => {
-                error!(target: "backend", "failed to serialize tempo transaction");
-            }
+        if let Ok(mut fields) = OtherFields::try_from(ser) {
+            fields.remove("hash");
+            let envelope = AnyTxEnvelope::Unknown(UnknownTxEnvelope {
+                hash: tx_hash.unwrap_or_else(|| eth_transaction.hash()),
+                inner: UnknownTypedTransaction::new(AnyTxType(TEMPO_TX_TYPE_ID), fields),
+            });
+            return build_rpc_transaction(envelope, from, block, info, None);
         }
+        error!(target: "backend", "failed to serialize tempo transaction");
     }
 
     let from = mined_from.unwrap_or_else(|| eth_transaction.recover().unwrap_or_default());

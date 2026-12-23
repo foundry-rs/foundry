@@ -835,6 +835,7 @@ interface Vm {
     function assume(bool condition) external pure;
     function unixTime() external returns (uint256);
     function deployCode(string calldata artifact, bytes calldata args) external returns (address);
+    function projectRoot() external view returns (string memory);
 }
 
 contract SymbolicConversionTarget {
@@ -859,9 +860,11 @@ contract SymbolicCreatedConversion {
 contract SymbolicDeferredExternalCall {
     Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
     SymbolicConversionTarget target;
+    string root;
 
     function setUp() public {
         target = new SymbolicConversionTarget();
+        root = vm.projectRoot();
     }
 
     /// forge-config: default.symbolic.timeout = 5
@@ -888,6 +891,14 @@ contract SymbolicDeferredExternalCall {
             abi.encode(base, coefficient)
         );
         assert(SymbolicCreatedConversion(created).value() > 0);
+    }
+
+    /// forge-config: default.symbolic.timeout = 5
+    function checkProjectRootConversion(uint256 base, uint256 coefficient) external view {
+        assert(keccak256(bytes(vm.projectRoot())) == keccak256(bytes(root)));
+        vm.assume(base > 0 && base < 1_000);
+        vm.assume(coefficient >= 10 && coefficient <= 100);
+        assert(target.convert(base, coefficient) > 0);
     }
 
     /// forge-config: default.symbolic.timeout = 5
@@ -922,6 +933,21 @@ contract SymbolicDeferredExternalCall {
         assert_eq!(result["symbolic"]["status"], "pass");
         assert!(result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap() > 0);
     }
+
+    // `vm.projectRoot` returns the configured root, not the working directory, so it matches
+    // Forge under `--root` and does not block the retry.
+    let output = cmd
+        .forge_fuse()
+        .current_dir(prj.root().parent().unwrap())
+        .args(["test", "--symbolic", "--json", "--optimize", "--match-test"])
+        .arg("checkProjectRootConversion")
+        .root_arg()
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "checkProjectRootConversion(uint256,uint256)");
+    assert_eq!(result["symbolic"]["status"], "pass");
 
     let output = forge_stdout(
         &mut cmd,
@@ -8694,7 +8720,7 @@ contract SymbolicRoundedUpFee {
 // of two quotients over five inputs. The local witness search must cover five variables so both
 // branches are found reachable instead of falling to the solver, which returns unknown. A
 // five-variable branch without a witness must still reach the solver: a nested call cannot defer it
-// once `vm.projectRoot` rules out the stateless retry. Five-input queries whose hard arithmetic
+// once `vm.unixTime` rules out the stateless retry. Five-input queries whose hard arithmetic
 // fits in four search slots keep the narrower search, which completes a bound-defined fifth input
 // and defers a miss behind paths that already have witnesses.
 #[forgetest_init]
@@ -8746,7 +8772,7 @@ contract SymbolicMinRatio {
 
 interface Vm {
     function assume(bool condition) external pure;
-    function projectRoot() external view returns (string memory);
+    function unixTime() external view returns (uint256);
 }
 
 contract Rounded {
@@ -8790,7 +8816,7 @@ contract SymbolicMinRatioNested {
     Parity parity = new Parity();
 
     function checkNestedBranchWithoutRetry(uint8 a, uint8 b, uint8 c, uint8 d, uint8 e) public view {
-        vm.projectRoot();
+        vm.unixTime();
         parity.check(a, b, c, d, e);
     }
 }

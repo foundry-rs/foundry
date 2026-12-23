@@ -2171,6 +2171,763 @@ Explored [..]
 }
 
 #[forgetest]
+fn equivalence_masks_dirty_upper_bits_on_target_operands(prj: _, cmd: _) {
+    prj.add_source(
+        "Managed.sol",
+        r#"
+interface Authority {
+    function canCall(address user, address target, bytes4 sig) external view returns (bool);
+}
+
+contract ManagedMasked {
+    Authority public authority;
+
+    function restricted() external view returns (bool) {
+        Authority auth = authority;
+        if (address(auth).code.length == 0) return false;
+        return auth.canCall(msg.sender, address(this), msg.sig);
+    }
+}
+
+contract ManagedUnmasked {
+    uint256 authoritySlot;
+
+    function restricted() external view returns (bool allowed) {
+        bytes4 sig = msg.sig;
+        assembly {
+            let raw := sload(0)
+            if iszero(iszero(extcodesize(raw))) {
+                let ptr := mload(0x40)
+                mstore(ptr, 0xb700961300000000000000000000000000000000000000000000000000000000)
+                mstore(add(ptr, 0x04), caller())
+                mstore(add(ptr, 0x24), address())
+                mstore(add(ptr, 0x44), sig)
+                let ok := staticcall(gas(), raw, ptr, 0x64, 0x00, 0x20)
+                if iszero(ok) {
+                    returndatacopy(0x00, 0x00, returndatasize())
+                    revert(0x00, returndatasize())
+                }
+                if lt(returndatasize(), 0x20) { revert(0x00, 0x00) }
+                let value := mload(0x00)
+                if gt(value, 1) { revert(0x00, 0x00) }
+                allowed := value
+            }
+        }
+    }
+}
+"#,
+    );
+    let [masked, unmasked] = deployed_bytecodes(&mut cmd, ["ManagedMasked", "ManagedUnmasked"]);
+
+    assert_equivalent(&mut cmd, &masked, &unmasked, &["--sig", "restricted()"]);
+
+    // Constrain `sload(0) & ADDRESS_MASK == 0x1234` while leaving bits 160..255 unconstrained,
+    // then compare `extcodesize(0x1234)` against `extcodesize(sload(0))`.
+    let fixed_concrete = "0x5f5473ffffffffffffffffffffffffffffffffffffffff16611234146022575f5ffd5b6112343b5f5260205ff3";
+    let fixed_unmasked = "0x5f5473ffffffffffffffffffffffffffffffffffffffff16611234146022575f5ffd5b5f543b5f5260205ff3";
+    assert_equivalent(&mut cmd, fixed_concrete, fixed_unmasked, &["--calldata-lengths", "0"]);
+
+    // Constrain `sload(0) & ADDRESS_MASK == 0x1234` while leaving bits 160..255 unconstrained,
+    // then compare `selfdestruct(0x1234)` against `selfdestruct(sload(0))`.
+    let sd_concrete =
+        "0x5f5473ffffffffffffffffffffffffffffffffffffffff16611234146022575f5ffd5b611234ff";
+    let sd_unmasked =
+        "0x5f5473ffffffffffffffffffffffffffffffffffffffff16611234146022575f5ffd5b5f54ff";
+    assert_equivalent(&mut cmd, sd_concrete, sd_unmasked, &["--calldata-lengths", "0"]);
+}
+
+#[forgetest]
+fn equivalence_replays_symbolic_external_code_size(prj: _, cmd: _) {
+    prj.add_source(
+        "InitializerTarget.sol",
+        r#"
+contract InitializerPreserveUpper {
+    address authority;
+
+    function init(address target) external {
+        require(target.code.length != 0);
+        authority = target;
+    }
+}
+
+contract InitializerOverwriteWord {
+    uint256 authoritySlot;
+
+    function init(address target) external {
+        require(target.code.length != 0);
+        assembly {
+            sstore(0, and(target, 0xffffffffffffffffffffffffffffffffffffffff))
+        }
+    }
+}
+
+contract InitializerOverwriteByCodehash {
+    uint256 authoritySlot;
+
+    function init(address target) external {
+        bytes32 hash = target.codehash;
+        require(hash != bytes32(0) && hash != keccak256(""));
+        assembly {
+            sstore(0, and(target, 0xffffffffffffffffffffffffffffffffffffffff))
+        }
+    }
+}
+"#,
+    );
+    let [preserve, overwrite, by_codehash] = deployed_bytecodes(
+        &mut cmd,
+        ["InitializerPreserveUpper", "InitializerOverwriteWord", "InitializerOverwriteByCodehash"],
+    );
+
+    // The solver may pick any target with code.
+    let found = equivalence(&mut cmd, &preserve, &overwrite, &["--sig", "init(address)", "--json"])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let found: serde_json::Value = serde_json::from_str(found.trim()).unwrap();
+    assert_eq!(found["status"], "not_equivalent", "{found}");
+    assert_eq!(found["code_a"]["success"], true, "{found}");
+    assert_eq!(found["code_b"]["success"], true, "{found}");
+    assert_eq!(found["storage"][0]["slot"], "0x0", "{found}");
+    let target = found["args"][0].as_str().unwrap().to_lowercase();
+    assert!(found["env"]["code_sizes"][&target].as_u64() > Some(0), "{found}");
+
+    // Checking `code.length != 0` is equivalent to EIP-1052 `codehash != 0 && codehash !=
+    // keccak256("")`.
+    assert_equivalent(&mut cmd, &overwrite, &by_codehash, &["--sig", "init(address)"]);
+}
+
+#[forgetest]
+fn equivalence_replays_drained_eoa_and_harness_accounts(prj: _, cmd: _) {
+    prj.add_source(
+        "Eip1052Accounts.sol",
+        r#"
+contract DrainedEoaCheck {
+    function check(address target) external view returns (bool) {
+        return target.codehash == keccak256("") && target.balance == 0;
+    }
+}
+
+contract AlwaysFalse {
+    function check(address) external pure returns (bool) {
+        return false;
+    }
+}
+
+contract AlwaysTrue {
+    function check(address) external pure returns (bool) {
+        return true;
+    }
+}
+
+contract CodehashZero {
+    function check(address target) external view returns (bool) {
+        return target.codehash == bytes32(0);
+    }
+}
+
+contract ZeroBalanceAndCode {
+    function check(address target) external view returns (bool) {
+        return target.balance == 0 && target.code.length == 0;
+    }
+}
+
+contract ConsoleCodehashZero {
+    address constant CONSOLE = 0x000000000000000000636F6e736F6c652e6c6f67;
+
+    function check(address) external view returns (bool) {
+        return CONSOLE.codehash == bytes32(0);
+    }
+}
+"#,
+    );
+    let [drained_eoa, always_false, always_true, codehash_zero, zero_bal_code, console_hash] =
+        deployed_bytecodes(
+            &mut cmd,
+            [
+                "DrainedEoaCheck",
+                "AlwaysFalse",
+                "AlwaysTrue",
+                "CodehashZero",
+                "ZeroBalanceAndCode",
+                "ConsoleCodehashZero",
+            ],
+        );
+
+    // A drained EOA (`balance == 0 && codesize == 0 && nonce > 0`) has `codehash == keccak256("")`.
+    equivalence(&mut cmd, &drained_eoa, &always_false, &["--sig", "check(address)"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value [..], block [..], timestamp [..]
+  pre-state nonce of [..]: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+    let drained_json =
+        equivalence(&mut cmd, &drained_eoa, &always_false, &["--sig", "check(address)", "--json"])
+            .assert_failure()
+            .get_output()
+            .stdout_lossy();
+    let drained_json: serde_json::Value = serde_json::from_str(drained_json.trim()).unwrap();
+    assert_eq!(drained_json["status"], "not_equivalent");
+    assert!(
+        drained_json["env"]["nonces"].as_object().is_some_and(
+            |nonces| !nonces.is_empty() && nonces.values().all(|n| n.as_u64() > Some(0))
+        ),
+        "{drained_json}"
+    );
+
+    // `t.codehash == 0` differs from `t.balance == 0 && t.code.length == 0` on a drained EOA.
+    equivalence(&mut cmd, &codehash_zero, &zero_bal_code, &["--sig", "check(address)"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value [..], block [..], timestamp [..]
+  pre-state nonce of [..]: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+
+    // Hardhat console may be funded or drained.
+    equivalence(&mut cmd, &console_hash, &always_true, &["--sig", "check(address)"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+...
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+
+    // Specific non-empty unknown `EXTCODEHASH` equality explains why zero-filled placeholder code
+    // cannot replay the arbitrary preimage.
+    equivalence(&mut cmd, "0x5f353f6005145f5260205ff3", "0x60205ff3", &["--calldata-lengths", "32"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample [..] did not replay concretely; it constrains EXTCODEHASH of unknown non-empty code (replay installs zero-filled placeholder bytecode)[..]
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_keeps_active_precompile_codesize_zero(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Osaka);
+    prj.add_source(
+        "PrecompileCodeSize.sol",
+        r#"
+contract PrecompileCheck {
+    function check(address target) external view returns (uint256) {
+        if (target.code.length != 0) {
+            if (target == address(0x01) || target == address(0x0a) || target == address(0x100)) {
+                return 1;
+            }
+        }
+        if (address(0x01).code.length != 0) {
+            return 2;
+        }
+        uint256 bal = target.balance;
+        bytes32 hash = target.codehash;
+        if (target == address(0x01)) {
+            if (bal == 0 && hash != bytes32(0)) {
+                return 3;
+            }
+            if (bal != 0 && hash != keccak256("")) {
+                return 4;
+            }
+        }
+        return 0;
+    }
+}
+
+contract AlwaysZero {
+    function check(address) external view returns (uint256) {
+        return 0;
+    }
+}
+"#,
+    );
+    let [check, zero] = deployed_bytecodes(&mut cmd, ["PrecompileCheck", "AlwaysZero"]);
+
+    assert_equivalent(&mut cmd, &check, &zero, &["--sig", "check(address)"]);
+}
+
+#[forgetest]
+fn equivalence_enforces_cancun_origin_codesize_and_preserves_contract_caller(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Cancun);
+    prj.add_source(
+        "OriginAndSenderCode.sol",
+        r#"
+contract OriginHasCode {
+    function check() external view returns (bool) {
+        return tx.origin.code.length > 0;
+    }
+}
+
+contract SenderHasCode {
+    function check() external view returns (bool) {
+        return msg.sender.code.length > 0;
+    }
+}
+
+contract SubcallTarget {
+    function check() external view returns (bool) {
+        return msg.sender != tx.origin && msg.sender.code.length > 0 && tx.origin.code.length == 0;
+    }
+}
+
+contract CallsTargetContract {
+    function check() external returns (bool) {
+        SubcallTarget target = new SubcallTarget();
+        return target.check();
+    }
+}
+
+contract CreatesOnlyAndFalse {
+    function check() external returns (bool) {
+        new SubcallTarget();
+        return false;
+    }
+}
+
+contract AlwaysFalse {
+    function check() external pure returns (bool) {
+        return false;
+    }
+}
+
+contract SenderCodeReadsOriginA {
+    function check() external view returns (uint256) {
+        if (msg.sender.code.length == 0) {
+            return 0;
+        }
+        return tx.origin.code.length > 0 ? 1 : 2;
+    }
+}
+
+contract SenderCodeReadsOriginB {
+    function check() external view returns (uint256) {
+        if (msg.sender.code.length == 0) {
+            return 0;
+        }
+        return tx.origin.code.length > 0 ? 4 : 3;
+    }
+}
+"#,
+    );
+    let [
+        origin_has_code,
+        sender_has_code,
+        calls_target,
+        creates_only,
+        always_false,
+        sender_origin_a,
+        sender_origin_b,
+    ] = deployed_bytecodes(
+        &mut cmd,
+        [
+            "OriginHasCode",
+            "SenderHasCode",
+            "CallsTargetContract",
+            "CreatesOnlyAndFalse",
+            "AlwaysFalse",
+            "SenderCodeReadsOriginA",
+            "SenderCodeReadsOriginB",
+        ],
+    );
+
+    // On Cancun, EIP-3607 forbids deployed code at `tx.origin`, so `tx.origin.code.length > 0` is
+    // unreachable and equivalent to `false`.
+    assert_equivalent(&mut cmd, &origin_has_code, &always_false, &["--sig", "check()"]);
+
+    // A contract calling the contract under test (`msg.sender != tx.origin`) can still have
+    // deployed code on Cancun and replays concretely.
+    let sender_json =
+        equivalence(&mut cmd, &sender_has_code, &always_false, &["--sig", "check()", "--json"])
+            .assert_failure()
+            .get_output()
+            .stdout_lossy();
+    let sender_json: serde_json::Value = serde_json::from_str(sender_json.trim()).unwrap();
+    assert_eq!(sender_json["status"], "not_equivalent", "{sender_json}");
+    let caller = sender_json["env"]["caller"].as_str().unwrap();
+    let origin = sender_json["env"]["origin"].as_str().unwrap();
+    assert_ne!(caller, origin, "{sender_json}");
+    assert!(
+        sender_json["env"]["code_sizes"][caller].as_u64().is_some_and(|len| len > 0),
+        "{sender_json}"
+    );
+    assert!(sender_json["env"]["code_sizes"][origin].is_null(), "{sender_json}");
+
+    // When a contract calls another contract during the transaction, the callee observes
+    // `msg.sender != tx.origin`, `msg.sender.code.length > 0`, and `tx.origin.code.length == 0`.
+    equivalence(&mut cmd, &calls_target, &creates_only, &["--sig", "check()"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ()
+  sender [..], value [..], block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // When a top-level counterexample requires a contract caller (`env.caller != env.origin`) and
+    // also reads `ORIGIN`, concrete replay sends the transaction from `env.caller` (setting
+    // `tx.origin = env.caller`) and cannot faithfully replay `tx.origin`, so it stays incomplete.
+    equivalence(&mut cmd, &sender_origin_a, &sender_origin_b, &["--sig", "check()"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample [..] did not replay concretely; it needs tx.origin to differ from the sender
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_allows_eip7702_origin_only_at_designator_length_on_osaka(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Osaka);
+    prj.add_source(
+        "OsakaOriginCode.sol",
+        r#"
+contract OriginHasAnyCode {
+    function check() external view returns (bool) {
+        return tx.origin.code.length > 0;
+    }
+}
+
+contract OriginHasOneByteCode {
+    function check() external view returns (bool) {
+        return tx.origin.code.length == 1;
+    }
+}
+
+contract DirectOriginHasLongCode {
+    function g(address) external view returns (bool) {
+        return msg.sender == tx.origin && tx.origin.code.length > 23;
+    }
+}
+
+contract OriginHasLongCode {
+    function check() external view returns (bool) {
+        return tx.origin.code.length > 23;
+    }
+}
+
+contract OriginIsHistoryStorage {
+    address constant HISTORY_STORAGE = 0x0000F90827F1C53a10cb7A02335B175320002935;
+
+    function check() external view returns (bool) {
+        return tx.origin == HISTORY_STORAGE;
+    }
+}
+
+contract SenderHasLongCode {
+    function check() external view returns (bool) {
+        return msg.sender.code.length > 23;
+    }
+}
+
+contract AlwaysFalse {
+    function check() external pure returns (bool) {
+        return false;
+    }
+
+    function g(address) external pure returns (bool) {
+        return false;
+    }
+}
+"#,
+    );
+    let [any_code, one_byte, direct_long, origin_long, origin_history, sender_long, always_false] =
+        deployed_bytecodes(
+            &mut cmd,
+            [
+                "OriginHasAnyCode",
+                "OriginHasOneByteCode",
+                "DirectOriginHasLongCode",
+                "OriginHasLongCode",
+                "OriginIsHistoryStorage",
+                "SenderHasLongCode",
+                "AlwaysFalse",
+            ],
+        );
+
+    // On Osaka (EIP-7702), `tx.origin` cannot have arbitrary 1-byte contract code...
+    assert_equivalent(&mut cmd, &one_byte, &always_false, &["--sig", "check()"]);
+
+    // ...nor can `tx.origin` be placed on Prague+'s predeployed 68-byte EIP-2935 history storage
+    // contract (`0x0000F90827F1C53a10cb7A02335B175320002935`), whether `msg.sender == tx.origin`
+    // or not, or when tested by address directly.
+    assert_equivalent(&mut cmd, &direct_long, &always_false, &["--sig", "g(address)"]);
+    assert_equivalent(&mut cmd, &origin_long, &always_false, &["--sig", "check()"]);
+    assert_equivalent(&mut cmd, &origin_history, &always_false, &["--sig", "check()"]);
+
+    // A contract `msg.sender` (`msg.sender != tx.origin`) with >23 bytes of code still replays.
+    let sender_long_json =
+        equivalence(&mut cmd, &sender_long, &always_false, &["--sig", "check()", "--json"])
+            .assert_failure()
+            .get_output()
+            .stdout_lossy();
+    let sender_long_json: serde_json::Value =
+        serde_json::from_str(sender_long_json.trim()).unwrap();
+    assert_eq!(sender_long_json["status"], "not_equivalent", "{sender_long_json}");
+    assert_ne!(
+        sender_long_json["env"]["caller"], sender_long_json["env"]["origin"],
+        "{sender_long_json}"
+    );
+
+    // ...and an EOA with a 23-byte EIP-7702 delegation designator can originate a transaction and
+    // replays legally with EIP-3607 enabled.
+    let osaka_json =
+        equivalence(&mut cmd, &any_code, &always_false, &["--sig", "check()", "--json"])
+            .assert_failure()
+            .get_output()
+            .stdout_lossy();
+    let osaka_json: serde_json::Value = serde_json::from_str(osaka_json.trim()).unwrap();
+    assert_eq!(osaka_json["status"], "not_equivalent", "{osaka_json}");
+    let origin = osaka_json["env"]["origin"].as_str().unwrap();
+    assert_eq!(osaka_json["env"]["code_sizes"][origin].as_u64(), Some(23), "{osaka_json}");
+}
+
+#[forgetest]
+fn equivalence_leaves_unknown_codesize_unbounded_before_spurious_dragon(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Homestead);
+    // `gt(extcodesize(calldataload(0)), 24576)` vs `false` (no PUSH0 on Homestead).
+    let gt_eip170 = "0x6000353b6160001060005260206000f3";
+    let always_false = "0x600060005260206000f3";
+
+    // On Homestead (before EIP-170), unknown code size is not capped at 24576.
+    let found =
+        equivalence(&mut cmd, gt_eip170, always_false, &["--calldata-lengths", "32", "--json"])
+            .assert_failure()
+            .get_output()
+            .stdout_lossy();
+    let found: serde_json::Value = serde_json::from_str(found.trim()).unwrap();
+    assert_eq!(found["status"], "not_equivalent", "{found}");
+    assert!(
+        found["env"]["code_sizes"]
+            .as_object()
+            .is_some_and(|sizes| sizes.values().any(|size| size.as_u64() > Some(24576))),
+        "{found}"
+    );
+}
+
+#[forgetest]
+fn equivalence_tracks_post_transfer_balance_and_codehash_for_aliased_accounts(prj: _, cmd: _) {
+    prj.add_source(
+        "PostTransferAlias.sol",
+        r#"
+contract CodehashAfterTransfer {
+    function check(address e, address c) external returns (bool) {
+        bytes32 h1 = e.codehash;
+        (bool ok,) = c.call{value: 1}("");
+        bytes32 h2 = c.codehash;
+        require(ok && e == c && h1 == bytes32(0) && h2 != bytes32(0));
+        return true;
+    }
+}
+
+contract BalanceAfterTransfer {
+    function check(address e, address c, address x) external returns (bool) {
+        bytes32 h1 = e.codehash;
+        (bool ok,) = c.call{value: 1}("");
+        require(ok && x == e && e == c && h1 == bytes32(0) && x.balance == 1);
+        return true;
+    }
+}
+
+contract AlwaysRevertTwo {
+    function check(address, address) external pure returns (bool) {
+        revert();
+    }
+}
+
+contract AlwaysRevertThree {
+    function check(address, address, address) external pure returns (bool) {
+        revert();
+    }
+}
+"#,
+    );
+    let [codehash_after, balance_after, revert_two, revert_three] = deployed_bytecodes(
+        &mut cmd,
+        ["CodehashAfterTransfer", "BalanceAfterTransfer", "AlwaysRevertTwo", "AlwaysRevertThree"],
+    );
+
+    // Sending 1 wei to an empty account `c == e` changes `c.codehash` from 0 to keccak256("").
+    equivalence(
+        &mut cmd,
+        &codehash_after,
+        &revert_two,
+        &["--sig", "check(address,address)", "--promise-no-reent"],
+    )
+    .assert_failure()
+    .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value [..], block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: reverted with no data
+...
+Explored [..]
+
+"#]]);
+
+    // Reading `x.balance` with `x == e == c` after transferring 1 wei to `c` sees the updated
+    // balance rather than `e`'s pre-state balance.
+    equivalence(
+        &mut cmd,
+        &balance_after,
+        &revert_three,
+        &["--sig", "check(address,address,address)", "--promise-no-reent"],
+    )
+    .assert_failure()
+    .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  args:   ([..])
+  sender [..], value [..], block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: reverted with no data
+...
+Explored [..]
+
+"#]]);
+}
+
+#[forgetest]
+fn equivalence_tracks_origin_read_per_path(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Cancun);
+    prj.add_source(
+        "OriginOtherPath.sol",
+        r#"
+contract OriginOnUnrelatedPathA {
+    function check(bool branch) external view returns (bool) {
+        if (branch) {
+            return tx.origin == address(0);
+        }
+        return msg.sender.code.length > 0;
+    }
+}
+
+contract OriginOnUnrelatedPathB {
+    function check(bool branch) external view returns (bool) {
+        if (branch) {
+            return tx.origin == address(0);
+        }
+        return false;
+    }
+}
+
+contract OriginTernaryChain {
+    function mix(uint16 mask) external view returns (uint256 acc) {
+        unchecked {
+            for (uint256 i = 0; i < 10; i++) {
+                address picked = ((mask >> i) & 1) == 0 ? tx.origin : msg.sender;
+                acc ^= uint256(uint160(picked)) << i;
+            }
+        }
+    }
+}
+
+// Same code under another name, so its bytecode differs and the check really runs.
+contract OriginTernaryChainCopy {
+    function mix(uint16 mask) external view returns (uint256 acc) {
+        unchecked {
+            for (uint256 i = 0; i < 10; i++) {
+                address picked = ((mask >> i) & 1) == 0 ? tx.origin : msg.sender;
+                acc ^= uint256(uint160(picked)) << i;
+            }
+        }
+    }
+}
+"#,
+    );
+    let [code_a, code_b, ternary_chain, ternary_chain_copy] = deployed_bytecodes(
+        &mut cmd,
+        [
+            "OriginOnUnrelatedPathA",
+            "OriginOnUnrelatedPathB",
+            "OriginTernaryChain",
+            "OriginTernaryChainCopy",
+        ],
+    );
+
+    // `branch == true` reads `ORIGIN`, but the differing path (`branch == false`) does not, so a
+    // contract-caller counterexample with `caller != origin` still replays faithfully.
+    let found = equivalence(&mut cmd, &code_a, &code_b, &["--sig", "check(bool)", "--json"])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let found: serde_json::Value = serde_json::from_str(found.trim()).unwrap();
+    assert_eq!(found["status"], "not_equivalent", "{found}");
+    assert_ne!(found["env"]["caller"], found["env"]["origin"], "{found}");
+
+    // Pure `c ? tx.origin : msg.sender` diamonds still merge in equivalence instead of forking
+    // exponentially on every ternary.
+    let merged = equivalence(
+        &mut cmd,
+        &ternary_chain,
+        &ternary_chain_copy,
+        &["--sig", "mix(uint16)", "--value", "0", "--json"],
+    )
+    .assert_success()
+    .get_output()
+    .stdout_lossy();
+    let merged: serde_json::Value = serde_json::from_str(merged.trim()).unwrap();
+    assert_eq!(merged["status"], "equivalent", "{merged}");
+    assert!(merged["stats"]["paths"].as_u64().unwrap() <= 4, "{merged}");
+}
+
+#[forgetest]
+fn equivalence_unknown_call_balance_order_matches_across_sides(prj: _, cmd: _) {
+    prj.add_source(
+        "UnknownCallBalanceOrder.sol",
+        r#"
+contract CallFixedThenSymbolicA {
+    address constant FIXED = address(0x1111111111111111111111111111111111111111);
+
+    function run(address receiver, uint256 amount) external {
+        (bool ok1,) = FIXED.call("");
+        require(ok1);
+        (bool ok2,) = receiver.call{value: amount}("");
+        require(ok2);
+    }
+}
+
+contract CallFixedThenSymbolicB {
+    address constant FIXED = address(0x1111111111111111111111111111111111111111);
+
+    function run(address receiver, uint256 amount) external {
+        (bool ok1,) = FIXED.call("");
+        if (!ok1) revert();
+        (bool ok2,) = receiver.call{value: amount}("");
+        if (!ok2) revert();
+    }
+}
+"#,
+    );
+    let [code_a, code_b] =
+        deployed_bytecodes(&mut cmd, ["CallFixedThenSymbolicA", "CallFixedThenSymbolicB"]);
+
+    // Side B inherits side A's `symbolic_code_accounts`, which already includes `receiver`. Reading
+    // `FIXED`'s pre-state balance on side B must only wrap accounts recorded before `FIXED`, not
+    // `receiver`, otherwise `FIXED == receiver` produces a spurious balance mismatch.
+    assert_equivalent(
+        &mut cmd,
+        &code_a,
+        &code_b,
+        &["--sig", "run(address,uint256)", "--promise-no-reent", "--value", "0", "--empty-storage"],
+    );
+}
+
+#[forgetest]
 fn equivalence_canonicalizes_packed_bitfield_extractions(prj: _, cmd: _) {
     prj.add_source(
         "BitfieldExtract.sol",

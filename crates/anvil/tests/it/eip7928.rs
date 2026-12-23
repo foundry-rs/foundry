@@ -18,11 +18,34 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types::{BlockId, BlockNumberOrTag, TransactionRequest};
 use alloy_serde::WithOtherFields;
-use anvil::{NodeConfig, spawn};
+use anvil::{NodeConfig, NodeHandle, eth::EthApi, spawn};
 use foundry_evm_hardforks::EthereumHardfork;
+use foundry_primitives::FoundryNetwork;
 use foundry_test_utils::rpc::spawn_rpc_proxy_canned_method;
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+fn amsterdam() -> NodeConfig {
+    NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))
+}
+
+fn canned() -> Value {
+    json!({ "blockAccessList": [] })
+}
+
+/// Spawns an upstream node behind a proxy that answers `method` with [`canned`], returning the
+/// node, the proxy URL, and the number of answered calls.
+async fn canned_upstream(
+    method: &'static str,
+) -> ((EthApi<FoundryNetwork>, NodeHandle), String, Arc<AtomicUsize>) {
+    let origin = spawn(NodeConfig::test()).await;
+    let (proxy, calls) =
+        spawn_rpc_proxy_canned_method(origin.1.http_endpoint(), method, canned()).await;
+    (origin, proxy, calls)
+}
 
 /// The four endpoints, paired with the params each takes for a block that exists.
 async fn assert_all_null<N: Network>(provider: &impl Provider<N>, hash: B256, number: u64) {
@@ -65,8 +88,7 @@ async fn block_access_list_is_null_before_amsterdam() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn locally_mined_amsterdam_block_has_access_list() {
-    let (api, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+    let (api, handle) = spawn(amsterdam()).await;
     let provider = handle.http_provider();
 
     api.mine_one().await.unwrap();
@@ -100,8 +122,7 @@ async fn locally_mined_amsterdam_block_has_access_list() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn locally_mined_transactions_use_ordered_bal_indices() {
-    let (api, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+    let (api, handle) = spawn(amsterdam()).await;
     let provider = handle.http_provider();
     api.anvil_set_auto_mine(false).await.unwrap();
     let accounts = provider.get_accounts().await.unwrap();
@@ -142,8 +163,7 @@ fn storage_indices(account: &AccountChanges) -> Vec<BlockAccessIndex> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn locally_mined_block_access_list_records_every_phase() {
-    let (api, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+    let (api, handle) = spawn(amsterdam()).await;
     let provider = handle.http_provider();
     api.anvil_set_auto_mine(false).await.unwrap();
     let sender = handle.dev_wallets().next().unwrap().address();
@@ -222,8 +242,7 @@ async fn locally_mined_block_access_list_records_every_phase() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reverting_snapshot_removes_local_block_access_list() {
-    let (api, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Amsterdam.into()))).await;
+    let (api, handle) = spawn(amsterdam()).await;
     let snapshot = api.evm_snapshot().await.unwrap();
     api.mine_one().await.unwrap();
     let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
@@ -261,14 +280,7 @@ async fn block_access_list_rejects_out_of_range_blocks() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_block_access_list_forwards_pre_fork_blocks() {
-    let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
-    let canned = json!({ "blockAccessList": [] });
-    let (proxy, calls) = spawn_rpc_proxy_canned_method(
-        origin_handle.http_endpoint(),
-        "eth_getBlockAccessList",
-        canned.clone(),
-    )
-    .await;
+    let (_origin, proxy, calls) = canned_upstream("eth_getBlockAccessList").await;
 
     let (_api, handle) =
         spawn(NodeConfig::test().with_eth_rpc_url(Some(proxy)).with_no_bal(true)).await;
@@ -281,19 +293,14 @@ async fn test_fork_block_access_list_forwards_pre_fork_blocks() {
         .request("eth_getBlockAccessList", (BlockId::number(fork_block),))
         .await
         .unwrap();
-    assert_eq!(forwarded, Some(canned));
+    assert_eq!(forwarded, Some(canned()));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_block_access_list_skips_locally_mined_blocks() {
-    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
-    let (fork_url, upstream_calls) = spawn_rpc_proxy_canned_method(
-        origin.http_endpoint(),
-        "eth_getBlockAccessListByBlockNumber",
-        json!({"blockAccessList": []}),
-    )
-    .await;
+    let (_origin, fork_url, upstream_calls) =
+        canned_upstream("eth_getBlockAccessListByBlockNumber").await;
     let (api, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
 
     api.mine_one().await.unwrap();
@@ -309,13 +316,8 @@ async fn test_fork_block_access_list_skips_locally_mined_blocks() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_block_access_list_by_hash_skips_locally_mined_blocks() {
-    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
-    let (fork_url, upstream_calls) = spawn_rpc_proxy_canned_method(
-        origin.http_endpoint(),
-        "eth_getBlockAccessListByBlockHash",
-        json!({"blockAccessList": []}),
-    )
-    .await;
+    let (_origin, fork_url, upstream_calls) =
+        canned_upstream("eth_getBlockAccessListByBlockHash").await;
     let (api, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
 
     api.mine_one().await.unwrap();
@@ -330,17 +332,12 @@ async fn test_fork_block_access_list_by_hash_skips_locally_mined_blocks() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_block_access_list_by_hash_forwards_unknown_blocks() {
-    let (_origin_api, origin) = spawn(NodeConfig::test()).await;
-    let (fork_url, upstream_calls) = spawn_rpc_proxy_canned_method(
-        origin.http_endpoint(),
-        "eth_getBlockAccessListByBlockHash",
-        json!({"blockAccessList": []}),
-    )
-    .await;
+    let (_origin, fork_url, upstream_calls) =
+        canned_upstream("eth_getBlockAccessListByBlockHash").await;
     let (api, _handle) = spawn(NodeConfig::test().with_eth_rpc_url(Some(fork_url))).await;
 
     let access_list = api.block_access_list_by_hash(B256::random()).await.unwrap();
 
-    assert_eq!(access_list, Some(json!({"blockAccessList": []})));
+    assert_eq!(access_list, Some(canned()));
     assert_eq!(upstream_calls.load(Ordering::Relaxed), 1);
 }

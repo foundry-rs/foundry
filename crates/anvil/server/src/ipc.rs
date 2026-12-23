@@ -84,13 +84,9 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         fn on_request(msg: io::Result<String>) -> Result<Option<Request>, RequestError> {
-            let text = msg?;
-            Ok(Some(serde_json::from_str(&text)?))
+            Ok(Some(serde_json::from_str(&msg?)?))
         }
-        match ready!(self.project().0.poll_next(cx)) {
-            Some(req) => Poll::Ready(Some(on_request(req))),
-            _ => Poll::Ready(None),
-        }
+        Poll::Ready(ready!(self.project().0.poll_next(cx)).map(on_request))
     }
 }
 

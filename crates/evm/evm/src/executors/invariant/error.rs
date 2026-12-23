@@ -137,10 +137,11 @@ impl<'a> InvariantRunCtx<'a> {
         {
             return message.clone();
         }
-        let revert_reason = RevertDecoder::new()
+        let rd = RevertDecoder::new()
             .with_abis(self.targeted_contracts.targets().values().map(|c| &c.abi))
-            .with_abi(self.contract.abi)
-            .decode(call_result.result.as_ref(), call_result.exit_reason);
+            .with_abi(self.contract.abi);
+        let revert_reason =
+            call_result.revert_reason(&rd).unwrap_or_else(|| EMPTY_REVERT_DATA.to_owned());
         // Non-reverting assertion failures surface through Foundry's failure flags, not
         // revert data — fall back so invariant output is not blank.
         let needs_fallback = matches!(revert_reason.as_str(), "" | EMPTY_REVERT_DATA);
