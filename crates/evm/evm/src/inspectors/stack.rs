@@ -1641,6 +1641,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             cheats.root_call_target = root_call_target;
         }
 
+        if let Err(err) = &executed
+            && let Some(cheats) = self.cheatcodes.as_deref_mut()
+        {
+            cheats.record_payment_failure(message, err);
+        }
         let executed = match executed {
             Ok(executed) => executed,
             // An underfunded create fails in its frame, without a nonce increment,

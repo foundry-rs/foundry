@@ -10413,6 +10413,95 @@ contract SymbolicArtifactLookup is Test {
     assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
 }
 
+// Like Forge, a failed artifact lookup reverts the cheatcode instead of stopping execution.
+#[forgetest_init]
+fn symbolic_missing_artifact_reverts_cheatcode(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMissingArtifact.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface VmStaticDeploy {
+    function deployCode(string calldata) external view returns (address);
+}
+
+contract StaticDeployer {
+    function tryDeploy(string memory what) external view returns (bool ok, uint256 len) {
+        try VmStaticDeploy(address(uint160(uint256(keccak256("hevm cheat code"))))).deployCode(
+            what
+        ) returns (address) {
+            ok = true;
+        } catch (bytes memory err) {
+            len = err.length;
+        }
+    }
+}
+
+contract Small {}
+
+contract SymbolicMissingArtifact is Test {
+    function checkMissingArtifactReverts() public {
+        try vm.getCode("Missing.sol:Missing") returns (bytes memory) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "vm.getCode: no matching artifact found")));
+        }
+        try vm.getDeployedCode("Missing.sol:Missing") returns (bytes memory) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "vm.getDeployedCode: no matching artifact found")));
+        }
+        try vm.deployCode("Missing.sol:Missing") returns (address) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "vm.deployCode: no matching artifact found")));
+        }
+    }
+
+    function checkMissingArtifactFails() public {
+        vm.deployCode("Missing.sol:Missing");
+    }
+
+    // Like Forge, a static `vm.deployCode` reverts with no data before the artifact lookup, also
+    // when the STATICCALL comes from a non-static frame.
+    function checkStaticDeployCodeRevertsEmpty() public {
+        VmStaticDeploy svm = VmStaticDeploy(address(vm));
+        uint64 nonce = vm.getNonce(address(this));
+        try svm.deployCode("Missing.sol:Missing") returns (address) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(err.length == 0);
+        }
+        try svm.deployCode("SymbolicMissingArtifact.t.sol:Small") returns (address) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(err.length == 0);
+        }
+        assert(vm.getNonce(address(this)) == nonce);
+
+        StaticDeployer deployer = new StaticDeployer();
+        (bool ok, uint256 len) = deployer.tryDeploy("SymbolicMissingArtifact.t.sol:Small");
+        assert(!ok && len == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicMissingArtifact")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/SymbolicMissingArtifact.t.sol:SymbolicMissingArtifact
+[FAIL: vm.deployCode: no matching artifact found; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMissingArtifactFails() ([METRICS])
+[PASS] checkMissingArtifactReverts() ([METRICS])
+[PASS] checkStaticDeployCodeRevertsEmpty() ([METRICS])
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_cheatcodes_alias_touched_codeless_accounts(prj: _, cmd: _) {
     prj.add_test(

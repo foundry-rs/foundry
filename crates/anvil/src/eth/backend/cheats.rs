@@ -61,11 +61,7 @@ impl CheatsManager {
 
     /// Returns true if the `addr` is currently impersonated
     pub fn is_impersonated(&self, addr: Address) -> bool {
-        if self.auto_impersonate_accounts() {
-            true
-        } else {
-            self.state.read().impersonated_accounts.contains(&addr)
-        }
+        self.auto_impersonate_accounts() || self.state.read().impersonated_accounts.contains(&addr)
     }
 
     /// Returns true is auto impersonation is enabled

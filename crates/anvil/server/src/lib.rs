@@ -38,17 +38,14 @@ fn redact_params(method: &str, params: &serde_json::Value) -> serde_json::Value 
         | "eth_signRawTransaction"
         | "anvil_classifyTransaction"
         | "trace_rawTransaction" => {
-            if let Some(array) = params.as_array() {
-                if array.is_empty() {
-                    params.clone()
-                } else {
-                    // Keep the first param as "[SIGNED_TX]" for visibility that a tx was sent
-                    let mut redacted = vec![serde_json::Value::String("[SIGNED_TX]".to_string())];
-                    // Keep other params (e.g., timeout, conditional) visible as they're not
-                    // sensitive
-                    redacted.extend(array.iter().skip(1).cloned());
-                    serde_json::Value::Array(redacted)
-                }
+            if let Some(array) = params.as_array()
+                && !array.is_empty()
+            {
+                // Keep the first param as "[SIGNED_TX]" for visibility that a tx was sent
+                let mut redacted = vec![serde_json::Value::String("[SIGNED_TX]".to_string())];
+                // Keep other params (e.g., timeout, conditional) visible as they're not sensitive
+                redacted.extend(array.iter().skip(1).cloned());
+                serde_json::Value::Array(redacted)
             } else {
                 params.clone()
             }
