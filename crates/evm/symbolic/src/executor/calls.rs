@@ -1144,6 +1144,8 @@ impl SymbolicExecutor {
                             state,
                             worklist,
                             used_paths,
+                            // Like Forge, a STATICCALL makes the cheatcode call static too.
+                            state.is_static || matches!(kind, CallKind::StaticCall),
                             selector,
                             concrete_in_offset,
                             &in_size_word,

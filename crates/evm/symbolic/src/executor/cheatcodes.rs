@@ -423,6 +423,7 @@ impl SymbolicExecutor {
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         used_paths: usize,
+        is_static: bool,
         selector: [u8; 4],
         in_offset: usize,
         input_size: &SymExpr,
@@ -490,6 +491,7 @@ impl SymbolicExecutor {
             state,
             worklist,
             used_paths,
+            is_static,
             artifact,
             constructor_args,
             value,
@@ -506,21 +508,28 @@ impl SymbolicExecutor {
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         used_paths: usize,
+        is_static: bool,
         artifact: String,
         constructor_args: SymBytes,
         value: SymExpr,
         out_offset: SymExpr,
         out_size: &BoundedCopySize,
     ) -> Result<StepOutcome, SymbolicError> {
-        if state.is_static {
-            state.first_failed_callee.get_or_insert(CHEATCODE_ADDRESS);
-            state.first_reverted_callee.get_or_insert(CHEATCODE_ADDRESS);
-            state.reverter.get_or_insert(CHEATCODE_ADDRESS);
-            state.return_data = SymReturnData::empty(&mut self.cx);
-            return Ok(StepOutcome::Revert);
+        // Like Forge, a static cheatcode call reverts with no data before the artifact lookup.
+        if is_static {
+            let return_data = SymReturnData::empty(&mut self.cx);
+            revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
+            return Ok(StepOutcome::Continue);
         }
 
-        let artifact = artifact_code(executor, &artifact, false)?;
+        let artifact = artifact_code(&mut self.cx, executor, "deployCode", &artifact, false)?;
+        let artifact = match artifact {
+            Ok(artifact) => artifact,
+            Err(return_data) => {
+                revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
+                return Ok(StepOutcome::Continue);
+            }
+        };
         // Like Forge, initcode above the EIP-3860 limit fails the cheatcode before it takes a
         // prank or changes any state.
         if artifact
@@ -555,26 +564,17 @@ impl SymbolicExecutor {
         };
 
         // Like Forge, a creator that cannot pay the value fails the CREATE before it bumps the
-        // nonce, and the cheatcode reverts with no data.
+        // nonce, and the cheatcode reverts with the data of a CREATE that fails before its frame.
         if state.constrained_word(&mut self.cx, &value).is_none_or(|value| !value.is_zero()) {
             let balance = state.balance(&mut self.cx, executor, creator)?;
             let invalid = SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ult, balance, value.clone());
-            // Forge settles a `vm.expectRevert` against the failed CREATE.
-            if state.expected_revert.is_some()
-                && invalid.as_const() != Some(false)
-                && self.constraints_with_condition(state, invalid.clone())?.1
-            {
-                return Err(SymbolicError::Unsupported(
-                    "vm.expectRevert on a vm.deployCode that cannot pay its value",
-                ));
-            }
             if self.fork_cheatcode_revert(
                 state,
                 worklist,
                 invalid,
                 &out_offset,
                 out_size,
-                |s, _| SymReturnData::empty(&mut s.cx),
+                |s, failure| s.create_failure_before_frame_data(executor, failure),
             )? {
                 return Ok(StepOutcome::Continue);
             }
@@ -583,7 +583,7 @@ impl SymbolicExecutor {
         let nonce = state.world.nonce(executor, creator)?;
         // EIP-2681: the create fails at a `u64::MAX` creator nonce, so the cheatcode reverts.
         if nonce == u64::MAX {
-            let return_data = SymReturnData::empty(&mut self.cx);
+            let return_data = self.create_failure_before_frame_data(executor, state)?;
             revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
             return Ok(StepOutcome::Continue);
         }
@@ -592,17 +592,10 @@ impl SymbolicExecutor {
 
         let mut failure_world = state.world.clone();
         failure_world.increment_nonce(executor, creator)?;
-        // Like Forge, an address collision fails the CREATE after the nonce bump, and the
-        // cheatcode reverts with no data.
+        // Like Forge, an address collision fails the CREATE after the nonce bump.
         if failure_world.has_code_or_nonce(&mut self.cx, executor, created)? {
-            // Forge settles a `vm.expectRevert` against the failed CREATE.
-            if state.expected_revert.is_some() {
-                return Err(SymbolicError::Unsupported(
-                    "vm.expectRevert on a vm.deployCode address collision",
-                ));
-            }
             state.world = failure_world;
-            let return_data = SymReturnData::empty(&mut self.cx);
+            let return_data = self.create_failure_before_frame_data(executor, state)?;
             revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
             return Ok(StepOutcome::Continue);
         }
@@ -1417,7 +1410,7 @@ impl SymbolicExecutor {
             invalid,
             out_offset,
             out_size,
-            |this, _| error_string_return_data(&mut this.cx, message),
+            |this, _| Ok(error_string_return_data(&mut this.cx, message)),
         )?;
         Ok(reverted.then_some(StepOutcome::Continue))
     }
@@ -2198,9 +2191,15 @@ impl SymbolicExecutor {
             }
             getCodeCall::SELECTOR | getDeployedCodeCall::SELECTOR => {
                 let artifact = read_string(&mut self.cx, 0, "symbolic vm.getCode")?;
-                let code =
-                    artifact_code(executor, &artifact, selector == getDeployedCodeCall::SELECTOR)?;
-                Ok(CheatcodeOutcome::ContinueData(abi_concrete_bytes_return(&mut self.cx, &code)))
+                let deployed = selector == getDeployedCodeCall::SELECTOR;
+                let name = if deployed { "getDeployedCode" } else { "getCode" };
+                Ok(match artifact_code(&mut self.cx, executor, name, &artifact, deployed)? {
+                    Ok(code) => CheatcodeOutcome::ContinueData(abi_concrete_bytes_return(
+                        &mut self.cx,
+                        &code,
+                    )),
+                    Err(return_data) => CheatcodeOutcome::Revert(return_data),
+                })
             }
             dealCall::SELECTOR => {
                 let (target, word) = read_abi_address_word_or_symbolic_slot_arg(
@@ -2756,12 +2755,12 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(vec![level]))
             }
             projectRootCall::SELECTOR => {
-                self.stateless_retry_safe = false;
-                let root = std::env::current_dir()
-                    .map_err(|_| SymbolicError::Unsupported("symbolic vm.projectRoot"))?;
+                let cheatcodes = executor
+                    .cheatcodes
+                    .ok_or(SymbolicError::Unsupported("symbolic vm.projectRoot"))?;
                 Ok(CheatcodeOutcome::ContinueData(abi_concrete_bytes_return(
                     &mut self.cx,
-                    root.display().to_string().as_bytes(),
+                    cheatcodes.config.root.display().to_string().as_bytes(),
                 )))
             }
             unixTimeCall::SELECTOR => {
@@ -3554,7 +3553,7 @@ impl SymbolicExecutor {
         invalid: SymBoolExpr,
         out_offset: &SymExpr,
         out_size: &BoundedCopySize,
-        revert_data: impl FnOnce(&mut Self, &PathState) -> SymReturnData,
+        revert_data: impl FnOnce(&mut Self, &mut PathState) -> Result<SymReturnData, SymbolicError>,
     ) -> Result<bool, SymbolicError> {
         let (invalid_constraints, invalid_sat) =
             self.constraints_with_condition(state, invalid.clone())?;
@@ -3565,7 +3564,7 @@ impl SymbolicExecutor {
         if let Some(valid_constraints) = self.constraints_for_condition(state, valid)? {
             let mut revert_state = state.clone();
             revert_state.constraints = invalid_constraints;
-            let return_data = revert_data(self, &revert_state);
+            let return_data = revert_data(self, &mut revert_state)?;
             revert_cheatcode_call(
                 &mut self.cx,
                 &mut revert_state,
@@ -3577,7 +3576,7 @@ impl SymbolicExecutor {
             state.constraints = valid_constraints;
             return Ok(false);
         }
-        let return_data = revert_data(self, state);
+        let return_data = revert_data(self, state)?;
         revert_cheatcode_call(&mut self.cx, state, out_offset.clone(), out_size, return_data)?;
         Ok(true)
     }

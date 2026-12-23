@@ -21,6 +21,7 @@ struct ArmJumpdest {
     pc: usize,
     stack: SymStack,
     steps: usize,
+    reads_origin: bool,
 }
 
 impl SymbolicExecutor {
@@ -43,6 +44,7 @@ impl SymbolicExecutor {
         let stack = state.stack.clone();
         let return_data = state.return_data.clone();
         let constraints = state.constraints.len();
+        let reads_origin = state.reads_origin;
 
         let mut fallthrough_jumpdests = Vec::new();
         self.run_pure_arm(executor, code, state, used_paths, |jumpdest| {
@@ -51,6 +53,7 @@ impl SymbolicExecutor {
         });
         state.stack = stack.clone();
         state.pc = dest;
+        state.reads_origin = reads_origin;
         let mut join = None;
         self.run_pure_arm(executor, code, state, used_paths, |jumpdest| {
             join = fallthrough_jumpdests
@@ -63,10 +66,11 @@ impl SymbolicExecutor {
         });
 
         // The arms only ran stack opcodes, which leave the constraints alone; a failed step may
-        // have cleared the return data.
+        // have cleared the return data or flipped `reads_origin`.
         let pure = state.constraints.len() == constraints;
         state.constraints.truncate(constraints);
         state.return_data = return_data;
+        state.reads_origin = reads_origin;
         state.stack = stack;
         state.pc = fallthrough;
         let Some((taken_arm, index)) = join.filter(|_| pure) else { return false };
@@ -80,6 +84,7 @@ impl SymbolicExecutor {
         trace!(join = taken_arm.pc, merged_words, "JUMPI merged pure diamond");
         state.stack = merged;
         state.pc = taken_arm.pc;
+        state.reads_origin = fallthrough_arm.reads_origin || taken_arm.reads_origin;
         // Either forked path would have run its arm's instructions, so the depth limit still
         // counts the longer arm.
         state.depth = state.depth.saturating_add(taken_arm.steps.max(fallthrough_arm.steps));
@@ -103,7 +108,12 @@ impl SymbolicExecutor {
                 return;
             };
             if op == opcode::JUMPDEST
-                && on_jumpdest(ArmJumpdest { pc: state.pc, stack: state.stack.clone(), steps })
+                && on_jumpdest(ArmJumpdest {
+                    pc: state.pc,
+                    stack: state.stack.clone(),
+                    steps,
+                    reads_origin: state.reads_origin,
+                })
             {
                 return;
             }

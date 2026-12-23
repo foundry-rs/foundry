@@ -73,10 +73,8 @@ impl PubSubEthRpcHandler {
             }
             EthPubSub::EthSubscribe(kind, raw_params) => {
                 let filter = match &*raw_params {
-                    Params::None => None,
                     Params::Logs(filter) => Some(filter.clone()),
-                    Params::Bool(_) => None,
-                    Params::TransactionReceipts(_) => None,
+                    Params::None | Params::Bool(_) | Params::TransactionReceipts(_) => None,
                 };
                 let params = FilteredParams::new(filter.map(|b| *b));
 
@@ -128,23 +126,19 @@ impl PubSubEthRpcHandler {
                     }
                     SubscriptionKind::TransactionReceipts => {
                         trace!(target: "rpc::ws", "received transaction receipts subscription");
-                        match *raw_params {
-                            Params::None => EthSubscription::TransactionReceipts(
-                                self.api.transaction_receipts_subscription(Default::default()),
-                                id.clone(),
-                            ),
-                            Params::TransactionReceipts(filter) => {
-                                EthSubscription::TransactionReceipts(
-                                    self.api.transaction_receipts_subscription(filter),
-                                    id.clone(),
-                                )
-                            }
+                        let filter = match *raw_params {
+                            Params::None => Default::default(),
+                            Params::TransactionReceipts(filter) => filter,
                             _ => {
                                 return ResponseResult::Error(RpcError::invalid_params(
                                     "Expected transactionReceipts params",
                                 ));
                             }
-                        }
+                        };
+                        EthSubscription::TransactionReceipts(
+                            self.api.transaction_receipts_subscription(filter),
+                            id.clone(),
+                        )
                     }
                     SubscriptionKind::Syncing => {
                         trace!(target: "rpc::ws", "received syncing subscription");

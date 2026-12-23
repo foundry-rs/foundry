@@ -4,37 +4,43 @@ use crate::{
     abi::SimpleStorage,
     utils::{http_provider_with_signer, ws_provider_with_signer},
 };
-use alloy_network::{EthereumWallet, TransactionBuilder};
+use alloy_network::{AnyNetwork, EthereumWallet, TransactionBuilder};
 use alloy_primitives::{Address, B256, bytes, map::B256HashSet};
 use alloy_provider::Provider;
 use alloy_rpc_types::{BlockId, BlockNumberOrTag, Filter, FilteredParams, Log, TransactionRequest};
 use alloy_serde::WithOtherFields;
-use anvil::{NodeConfig, pubsub::filter_logs, spawn};
+use anvil::{NodeConfig, NodeHandle, pubsub::filter_logs, spawn};
 use anvil_core::types::ReorgOptions;
+use foundry_common::provider::RetryProviderWithSigner;
 use futures::StreamExt;
 use serde_json::json;
+
+type Storage = SimpleStorage::SimpleStorageInstance<RetryProviderWithSigner, AnyNetwork>;
+
+/// Deploys `SimpleStorage` from the first dev account, which emits one `ValueChanged` log, and
+/// returns the account's signer, its HTTP provider, the account, and the contract.
+async fn deploy_storage(
+    handle: &NodeHandle,
+) -> (EthereumWallet, RetryProviderWithSigner, Address, Storage) {
+    let wallet = handle.dev_wallets().next().unwrap();
+    let account = wallet.address();
+    let signer = EthereumWallet::from(wallet);
+    let provider = http_provider_with_signer(&handle.http_endpoint(), signer.clone());
+    let contract =
+        SimpleStorage::deploy(provider.clone(), "initial value".to_string()).await.unwrap();
+    (signer, provider, account, contract)
+}
+
+/// Mines a `setValue(value)` call from `account`.
+async fn set_value(contract: &Storage, account: Address, value: String) {
+    contract.setValue(value).from(account).send().await.unwrap().get_receipt().await.unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_past_events() {
     let (api, handle) = spawn(NodeConfig::test()).await;
-
-    let wallet = handle.dev_wallets().next().unwrap();
-    let account = wallet.address();
-    let signer: EthereumWallet = wallet.into();
-
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
-
-    let contract =
-        SimpleStorage::deploy(provider.clone(), "initial value".to_string()).await.unwrap();
-    let _ = contract
-        .setValue("hi".to_string())
-        .from(account)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let (_, provider, account, contract) = deploy_storage(&handle).await;
+    set_value(&contract, account, "hi".to_string()).await;
     let simple_storage_address = *contract.address();
 
     let filter = Filter::new()
@@ -56,7 +62,6 @@ async fn get_past_events() {
     assert_eq!(logs.len(), 2);
 
     // and we can fetch the events at a block hash
-    // let hash = provider.get_block(1).await.unwrap().unwrap().hash.unwrap();
     let hash =
         provider.get_block_by_number(BlockNumberOrTag::from(1)).await.unwrap().unwrap().header.hash;
 
@@ -81,15 +86,7 @@ async fn get_past_events() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_all_events() {
     let (api, handle) = spawn(NodeConfig::test()).await;
-
-    let wallet = handle.dev_wallets().next().unwrap();
-    let account = wallet.address();
-    let signer: EthereumWallet = wallet.into();
-
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
-
-    let contract =
-        SimpleStorage::deploy(provider.clone(), "initial value".to_string()).await.unwrap();
+    let (_, provider, account, contract) = deploy_storage(&handle).await;
 
     api.anvil_set_auto_mine(false).await.unwrap();
 
@@ -191,22 +188,14 @@ async fn get_block_receipts_assigns_log_indices() {
 #[tokio::test(flavor = "multi_thread")]
 async fn watch_events() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-
-    let wallet = handle.dev_wallets().next().unwrap();
-    let account = wallet.address();
-    let signer: EthereumWallet = wallet.into();
-
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer.clone());
-
-    let contract1 =
-        SimpleStorage::deploy(provider.clone(), "initial value".to_string()).await.unwrap();
+    let (signer, provider, account, contract1) = deploy_storage(&handle).await;
 
     // Spawn the event listener.
     let event1 = contract1.event_filter::<SimpleStorage::ValueChanged>();
     let mut stream1 = event1.watch().await.unwrap().into_stream();
 
     // Also set up a subscription for the same thing.
-    let ws = ws_provider_with_signer(&handle.ws_endpoint(), signer.clone());
+    let ws = ws_provider_with_signer(&handle.ws_endpoint(), signer);
     let contract2 = SimpleStorage::new(*contract1.address(), ws);
     let event2 = contract2.event_filter::<SimpleStorage::ValueChanged>();
     let mut stream2 = event2.watch().await.unwrap().into_stream();
@@ -215,15 +204,7 @@ async fn watch_events() {
 
     let starting_block_number = provider.get_block_number().await.unwrap();
     for i in 0..num_tx {
-        contract1
-            .setValue(i.to_string())
-            .from(account)
-            .send()
-            .await
-            .unwrap()
-            .get_receipt()
-            .await
-            .unwrap();
+        set_value(&contract1, account, i.to_string()).await;
 
         let log = stream1.next().await.unwrap().unwrap();
         let log2 = stream2.next().await.unwrap().unwrap();
@@ -246,29 +227,13 @@ async fn watch_events() {
 #[tokio::test(flavor = "multi_thread")]
 async fn get_filter_changes_reorg_removed() {
     let (api, handle) = spawn(NodeConfig::test()).await;
-
-    let wallet = handle.dev_wallets().next().unwrap();
-    let account = wallet.address();
-    let signer: EthereumWallet = wallet.into();
-
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
-
-    let contract =
-        SimpleStorage::deploy(provider.clone(), "initial value".to_string()).await.unwrap();
+    let (_, provider, account, contract) = deploy_storage(&handle).await;
 
     // install a log filter for the contract
     let filter = Filter::new().address(*contract.address());
     let filter_id: String = provider.client().request("eth_newFilter", (filter,)).await.unwrap();
 
-    let _ = contract
-        .setValue("hi".to_string())
-        .from(account)
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    set_value(&contract, account, "hi".to_string()).await;
 
     let changes: Vec<Log> =
         provider.client().request("eth_getFilterChanges", (filter_id.clone(),)).await.unwrap();
@@ -299,48 +264,43 @@ async fn get_filter_changes_reorg_removed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn get_logs_unknown_block_hash_returns_error() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
+async fn get_logs_invalid_filters_return_errors() {
+    // Each case mines `mined` blocks and builds its filter from the resulting head.
+    type FilterAt = fn(u64) -> Filter;
+    let cases: [(&str, u64, FilterAt, &str); 3] = [
+        (
+            "unknown block hash",
+            0,
+            |_| Filter::new().at_block_hash(B256::with_last_byte(1)),
+            "unknown block",
+        ),
+        (
+            "future to block",
+            0,
+            |best| Filter::new().from_block(0).to_block(best + 1),
+            "BlockOutOfRangeError",
+        ),
+        (
+            "reversed block range",
+            1,
+            |_| Filter::new().from_block(1).to_block(0),
+            "invalid block range params",
+        ),
+    ];
+    for (name, mined, filter, expected) in cases {
+        let (api, handle) = spawn(NodeConfig::test()).await;
+        let provider = handle.http_provider();
+        for _ in 0..mined {
+            api.mine_one().await.unwrap();
+        }
+        let best = provider.get_block_number().await.unwrap();
 
-    let unknown_hash = B256::with_last_byte(1);
-    let filter = Filter::new().at_block_hash(unknown_hash);
-
-    let err = provider.get_logs(&filter).await.unwrap_err();
-    assert!(
-        err.to_string().contains("unknown block"),
-        "expected `unknown block` in error, got: {err}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn get_logs_future_to_block_returns_error() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-
-    let best = provider.get_block_number().await.unwrap();
-    let filter = Filter::new().from_block(0).to_block(best + 1);
-
-    let err = provider.get_logs(&filter).await.unwrap_err();
-    assert!(
-        err.to_string().contains("BlockOutOfRangeError"),
-        "expected `BlockOutOfRangeError` in error, got: {err}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn get_logs_reversed_block_range_returns_error() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-    api.mine_one().await.unwrap();
-
-    let filter = Filter::new().from_block(1).to_block(0);
-
-    let err = provider.get_logs(&filter).await.unwrap_err();
-    assert!(
-        err.to_string().contains("invalid block range params"),
-        "expected `invalid block range params` in error, got: {err}"
-    );
+        let err = provider.get_logs(&filter(best)).await.unwrap_err();
+        assert!(
+            err.to_string().contains(expected),
+            "{name}: expected `{expected}` in error, got: {err}"
+        );
+    }
 }
 
 // Like geth, `topics: [null]` requires a first topic, so it skips LOG0 logs.

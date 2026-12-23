@@ -53,6 +53,17 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+/// Hash used for `prevrandao` and parent beacon block root overrides.
+const OVERRIDE_HASH: B256 =
+    b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+
+/// Returns the latest block of `api`.
+macro_rules! latest_block {
+    ($api:expr) => {
+        $api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap()
+    };
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_resets_allow_celo_as_a_non_monad_source() {
     let (_ethereum_api, ethereum_origin) = spawn(NodeConfig::test()).await;
@@ -165,7 +176,7 @@ async fn can_set_block_gas_limit() {
     assert!(api.evm_set_block_gas_limit(block_gas_limit).unwrap());
     // Mine a new block, and check the new block gas limit
     api.mine_one().await.unwrap();
-    let latest_block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let latest_block = latest_block!(api);
     assert_eq!(block_gas_limit.to::<u64>(), latest_block.header.gas_limit);
 }
 
@@ -647,9 +658,14 @@ async fn test_set_storage_on_empty_account_kept_until_creation() {
     assert_eq!(api.storage_at(deleted, U256::ZERO, None).await.unwrap(), B256::ZERO);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn can_get_node_info() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
+/// Spawns a node with `config` and asserts its node info at genesis.
+async fn assert_genesis_node_info(
+    config: NodeConfig,
+    hard_fork: impl Into<String>,
+    environment: NodeEnvironment,
+    network: &str,
+) {
+    let (api, handle) = spawn(config).await;
 
     let node_info = api.anvil_node_info().await.unwrap();
 
@@ -657,29 +673,39 @@ async fn can_get_node_info() {
 
     let block_number = provider.get_block_number().await.unwrap();
     let block = provider.get_block(BlockId::from(block_number)).await.unwrap().unwrap();
-    let hard_fork = NodeConfig::test().get_hardfork().name();
 
     let expected_node_info = NodeInfo {
         current_block_number: 0_u64,
         current_block_timestamp: block.header.timestamp,
         current_block_hash: block.header.hash,
-        hard_fork,
+        hard_fork: hard_fork.into(),
         transaction_order: "fees".to_owned(),
-        environment: NodeEnvironment {
-            base_fee: U256::from_str("0x3b9aca00").unwrap().to(),
-            chain_id: 0x7a69,
-            gas_limit: U256::from_str("0x1c9c380").unwrap().to(),
-            gas_price: U256::from_str("0x77359400").unwrap().to(),
-        },
+        environment,
         fork_config: NodeForkConfig {
             fork_url: None,
             fork_block_number: None,
             fork_retry_backoff: None,
         },
-        network: Some("ethereum".to_string()),
+        network: Some(network.to_string()),
     };
 
     assert_eq!(node_info.inner, expected_node_info);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_node_info() {
+    assert_genesis_node_info(
+        NodeConfig::test(),
+        NodeConfig::test().get_hardfork().name(),
+        NodeEnvironment {
+            base_fee: U256::from_str("0x3b9aca00").unwrap().to(),
+            chain_id: 0x7a69,
+            gas_limit: U256::from_str("0x1c9c380").unwrap().to(),
+            gas_price: U256::from_str("0x77359400").unwrap().to(),
+        },
+        "ethereum",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -819,23 +845,23 @@ async fn test_fork_revert_next_block_timestamp() {
 
     // Mine a new block, and check the new block gas limit
     api.mine_one().await.unwrap();
-    let latest_block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let latest_block = latest_block!(api);
 
     let state_snapshot = api.evm_snapshot().await.unwrap();
     api.mine_one().await.unwrap();
     api.evm_revert(state_snapshot).await.unwrap();
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert_eq!(block, latest_block);
 
     api.mine_one().await.unwrap();
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert!(block.header.timestamp >= latest_block.header.timestamp);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_revert_invalidates_newer_snapshots() {
     let (api, _handle) = spawn(NodeConfig::test()).await;
-    let initial_block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let initial_block = latest_block!(api);
 
     let first_snapshot = api.evm_snapshot().await.unwrap();
     api.mine_one().await.unwrap();
@@ -844,14 +870,14 @@ async fn test_revert_invalidates_newer_snapshots() {
     assert!(api.evm_revert(first_snapshot).await.unwrap());
     assert!(!api.evm_revert(second_snapshot).await.unwrap());
 
-    let latest_block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let latest_block = latest_block!(api);
     assert_eq!(latest_block, initial_block);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_revert_restores_time_offset() {
     let (api, _handle) = spawn(NodeConfig::test()).await;
-    let initial = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let initial = latest_block!(api);
 
     api.evm_increase_time(U256::from(100)).await.unwrap();
     let snapshot = api.evm_snapshot().await.unwrap();
@@ -859,7 +885,7 @@ async fn test_revert_restores_time_offset() {
     assert!(api.evm_revert(snapshot).await.unwrap());
     api.mine_one().await.unwrap();
 
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert!(block.header.timestamp >= initial.header.timestamp + 100);
     assert!(block.header.timestamp < initial.header.timestamp + 200);
 }
@@ -867,7 +893,7 @@ async fn test_revert_restores_time_offset() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_revert_restores_next_block_timestamp() {
     let (api, _handle) = spawn(NodeConfig::test()).await;
-    let initial = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let initial = latest_block!(api);
     let next_timestamp = initial.header.timestamp + 1_000;
 
     api.evm_set_next_block_timestamp(next_timestamp).unwrap();
@@ -876,7 +902,7 @@ async fn test_revert_restores_next_block_timestamp() {
     assert!(api.evm_revert(snapshot).await.unwrap());
     api.mine_one().await.unwrap();
 
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert_eq!(block.header.timestamp, next_timestamp);
 }
 
@@ -887,13 +913,13 @@ async fn test_revert_restores_next_block_base_fee() {
     let state_snapshot = api.evm_snapshot().await.unwrap();
 
     api.mine_one().await.unwrap();
-    let first_block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let first_block = latest_block!(api);
     assert_ne!(api.base_fee().unwrap(), base_fee);
     api.evm_revert(state_snapshot).await.unwrap();
     assert_eq!(api.base_fee().unwrap(), base_fee);
 
     api.mine_one().await.unwrap();
-    let remined_block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let remined_block = latest_block!(api);
     assert_eq!(remined_block.header.base_fee_per_gas, first_block.header.base_fee_per_gas);
 }
 
@@ -904,17 +930,17 @@ async fn test_revert_restores_next_block_base_fee() {
 async fn test_set_next_block_prevrandao() {
     let (api, _handle) = spawn(NodeConfig::test()).await;
 
-    let prevrandao = b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+    let prevrandao = OVERRIDE_HASH;
 
     api.anvil_set_next_block_prevrandao(prevrandao).await.unwrap();
     api.mine_one().await.unwrap();
 
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert_eq!(block.header.mix_hash, Some(prevrandao));
 
     // the override only applies to a single block: the next block uses the default derivation
     api.mine_one().await.unwrap();
-    let next = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let next = latest_block!(api);
     assert_ne!(next.header.mix_hash, Some(prevrandao));
 }
 
@@ -937,25 +963,8 @@ async fn test_set_next_block_prevrandao_evm() {
     let difficulty = multicall.getCurrentBlockDifficulty().call().await.unwrap();
     assert_eq!(difficulty, Into::<U256>::into(prevrandao));
 
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert_eq!(block.header.mix_hash, Some(prevrandao));
-}
-
-// Tests that a `prevrandao` override set via `anvil_setNextBlockPrevRandao` but not yet mined is
-// dropped by `anvil_reset`, so the pending value cannot leak into a block mined after the reset.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_set_next_block_prevrandao_cleared_on_reset() {
-    let (api, _handle) = spawn(NodeConfig::test()).await;
-
-    let prevrandao = b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
-
-    api.anvil_set_next_block_prevrandao(prevrandao).await.unwrap();
-    // resetting must drop the pending override before it is consumed by a block
-    api.anvil_reset(None).await.unwrap();
-    api.mine_one().await.unwrap();
-
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
-    assert_ne!(block.header.mix_hash, Some(prevrandao));
 }
 
 // Tests that `anvil_reset` without an explicit genesis timestamp resumes at the wall clock instead
@@ -972,7 +981,7 @@ async fn test_reset_with_implicit_genesis_follows_wall_clock() {
 
     let reset_genesis = api.block_by_number(BlockNumberOrTag::Earliest).await.unwrap().unwrap();
     assert_eq!(reset_genesis.header.hash, genesis.header.hash);
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert!(
         block.header.timestamp >= now,
         "block {} behind wall clock {now}",
@@ -983,7 +992,7 @@ async fn test_reset_with_implicit_genesis_follows_wall_clock() {
     let (api, _handle) = spawn(NodeConfig::test().with_genesis_timestamp(Some(now - 3600))).await;
     api.anvil_reset(None).await.unwrap();
     api.mine_one().await.unwrap();
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert!(
         block.header.timestamp < now - 3000,
         "block {} jumped to wall clock",
@@ -992,27 +1001,32 @@ async fn test_reset_with_implicit_genesis_follows_wall_clock() {
 }
 
 // Tests that a `prevrandao` override set via `anvil_setNextBlockPrevRandao` but not yet mined is
-// dropped by `evm_revert`, so the pending value cannot leak into a block mined after the revert.
+// dropped by `anvil_reset` and by `evm_revert`, so the pending value cannot leak into a block mined
+// afterwards.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_set_next_block_prevrandao_cleared_on_revert() {
-    let (api, _handle) = spawn(NodeConfig::test()).await;
+async fn test_set_next_block_prevrandao_cleared_on_reset_and_revert() {
+    for reset in [true, false] {
+        let (api, _handle) = spawn(NodeConfig::test()).await;
 
-    let prevrandao = b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+        let state_snapshot = if reset { None } else { Some(api.evm_snapshot().await.unwrap()) };
+        api.anvil_set_next_block_prevrandao(OVERRIDE_HASH).await.unwrap();
+        match state_snapshot {
+            None => api.anvil_reset(None).await.unwrap(),
+            Some(snapshot) => {
+                api.evm_revert(snapshot).await.unwrap();
+            }
+        }
+        api.mine_one().await.unwrap();
 
-    let state_snapshot = api.evm_snapshot().await.unwrap();
-    api.anvil_set_next_block_prevrandao(prevrandao).await.unwrap();
-    // reverting must drop the pending override before it is consumed by a block
-    api.evm_revert(state_snapshot).await.unwrap();
-    api.mine_one().await.unwrap();
-
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
-    assert_ne!(block.header.mix_hash, Some(prevrandao));
+        let block = latest_block!(api);
+        assert_ne!(block.header.mix_hash, Some(OVERRIDE_HASH), "reset: {reset}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_set_next_block_prevrandao_restored_on_revert() {
     let (api, _handle) = spawn(NodeConfig::test()).await;
-    let prevrandao = b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+    let prevrandao = OVERRIDE_HASH;
 
     api.anvil_set_next_block_prevrandao(prevrandao).await.unwrap();
     let state_snapshot = api.evm_snapshot().await.unwrap();
@@ -1020,7 +1034,7 @@ async fn test_set_next_block_prevrandao_restored_on_revert() {
     assert!(api.evm_revert(state_snapshot).await.unwrap());
     api.mine_one().await.unwrap();
 
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert_eq!(block.header.mix_hash, Some(prevrandao));
 }
 
@@ -1031,11 +1045,11 @@ async fn test_set_next_block_parent_beacon_block_root() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
-    let root = b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+    let root = OVERRIDE_HASH;
     api.anvil_set_next_block_parent_beacon_block_root(root).await.unwrap();
     api.mine_one().await.unwrap();
 
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert_eq!(block.header.parent_beacon_block_root, Some(root));
     let stored = provider
         .call(WithOtherFields::new(
@@ -1049,7 +1063,7 @@ async fn test_set_next_block_parent_beacon_block_root() {
     assert_eq!(stored, Bytes::from(root.0));
 
     api.mine_one().await.unwrap();
-    let next = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let next = latest_block!(api);
     assert_eq!(next.header.parent_beacon_block_root, Some(B256::ZERO));
 }
 
@@ -1060,11 +1074,11 @@ async fn test_set_next_block_parent_beacon_block_root_pending() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
-    let root = b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+    let root = OVERRIDE_HASH;
     api.anvil_set_next_block_parent_beacon_block_root(root).await.unwrap();
     // Pin the next timestamp: the pending block and the pending call each read it, and the
     // EIP-4788 contract stores the root under it.
-    let latest = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let latest = latest_block!(api);
     api.evm_set_next_block_timestamp(latest.header.timestamp + 100).unwrap();
 
     let pending = api.block_by_number(BlockNumberOrTag::Pending).await.unwrap().unwrap();
@@ -1081,7 +1095,7 @@ async fn test_set_next_block_parent_beacon_block_root_pending() {
     assert_eq!(stored, Bytes::from(root.0));
 
     api.mine_one().await.unwrap();
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert_eq!(block.header.parent_beacon_block_root, Some(root));
 }
 
@@ -1090,9 +1104,9 @@ async fn test_set_next_block_parent_beacon_block_root_pending() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_set_next_block_parent_beacon_block_root_reset_and_revert() {
     let (api, _handle) = spawn(NodeConfig::test()).await;
-    let root = b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+    let root = OVERRIDE_HASH;
     let mined_root = async || {
-        let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+        let block = latest_block!(api);
         block.header.parent_beacon_block_root
     };
 
@@ -1120,11 +1134,11 @@ async fn test_set_next_block_parent_beacon_block_root_reset_and_revert() {
 async fn test_set_next_block_parent_beacon_block_root_pre_cancun() {
     let config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Shanghai.into()));
     let (api, _handle) = spawn(config).await;
-    let root = b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+    let root = OVERRIDE_HASH;
     api.anvil_set_next_block_parent_beacon_block_root(root).await.unwrap();
     api.mine_one().await.unwrap();
 
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert_eq!(block.header.parent_beacon_block_root, None);
 }
 
@@ -1137,7 +1151,7 @@ async fn test_fork_revert_call_latest_block_timestamp() {
 
     // Mine a new block, and check the new block gas limit
     api.mine_one().await.unwrap();
-    let latest_block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let latest_block = latest_block!(api);
 
     let state_snapshot = api.evm_snapshot().await.unwrap();
     api.mine_one().await.unwrap();
@@ -1479,7 +1493,7 @@ async fn assert_failed_mining_is_atomic(failure: FinalizationFailure) {
         }
     }
 
-    let genesis = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let genesis = latest_block!(api);
     let best_hash = api.backend.best_hash();
     let base_fee = api.base_fee().unwrap();
     let blob_fee = api.excess_blob_gas_and_price().unwrap();
@@ -1502,7 +1516,7 @@ async fn assert_failed_mining_is_atomic(failure: FinalizationFailure) {
         }
     }
 
-    let latest = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let latest = latest_block!(api);
     assert_eq!(api.backend.best_number(), 0);
     assert_eq!(api.backend.best_hash(), best_hash);
     assert_eq!(latest.header.hash, genesis.header.hash);
@@ -1540,8 +1554,8 @@ async fn assert_failed_mining_is_atomic(failure: FinalizationFailure) {
 
     api.mine_one().await.unwrap();
     clean_api.mine_one().await.unwrap();
-    let recovered = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
-    let clean = clean_api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let recovered = latest_block!(api);
+    let clean = latest_block!(clean_api);
     assert_eq!(recovered.header.state_root, clean.header.state_root);
 }
 
@@ -1557,7 +1571,7 @@ async fn malformed_deposit_request_rolls_back_mining() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn manual_mining_rpcs_preserve_controls_on_failure() {
-    let prevrandao = b256!("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+    let prevrandao = OVERRIDE_HASH;
     for method in ["anvil_mine", "evm_mine", "evm_mine_detailed"] {
         let config = NodeConfig::test()
             .with_hardfork(Some(EthereumHardfork::Prague.into()))
@@ -1566,7 +1580,7 @@ async fn manual_mining_rpcs_preserve_controls_on_failure() {
         let provider = handle.http_provider();
         let withdrawals = address!("0x00000961ef480eb55e80d19ad83579a64c007002");
         api.anvil_set_code(withdrawals, Bytes::from_static(&[0x5f, 0x5f, 0xfd])).await.unwrap();
-        let genesis = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+        let genesis = latest_block!(api);
         let next_timestamp = genesis.header.timestamp + 100;
         api.evm_set_next_block_timestamp(next_timestamp).unwrap();
         api.anvil_set_next_block_prevrandao(prevrandao).await.unwrap();
@@ -1593,13 +1607,13 @@ async fn manual_mining_rpcs_preserve_controls_on_failure() {
 
         api.anvil_set_code(withdrawals, Bytes::new()).await.unwrap();
         api.mine_one().await.unwrap();
-        let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+        let block = latest_block!(api);
         assert_eq!(block.header.timestamp, next_timestamp, "{method}");
         assert_eq!(block.header.mix_hash, Some(prevrandao), "{method}");
 
         api.evm_increase_time(U256::ONE).await.unwrap();
         api.mine_one().await.unwrap();
-        let following = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+        let following = latest_block!(api);
         assert_ne!(following.header.mix_hash, Some(prevrandao), "{method}");
         assert_eq!(following.header.timestamp, next_timestamp + 1, "{method}");
     }
@@ -1634,13 +1648,13 @@ async fn failed_anvil_mine_preserves_interval_adjustment() {
     let (api, _) = spawn(config).await;
     let withdrawals = address!("0x00000961ef480eb55e80d19ad83579a64c007002");
     api.anvil_set_code(withdrawals, Bytes::from_static(&[0x5f, 0x5f, 0xfd])).await.unwrap();
-    let genesis = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let genesis = latest_block!(api);
     api.evm_set_block_timestamp_interval(17).unwrap();
 
     api.anvil_mine(Some(U256::from(2)), Some(U256::from(60))).await.unwrap_err();
     api.anvil_set_code(withdrawals, Bytes::new()).await.unwrap();
     api.mine_one().await.unwrap();
-    let block = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let block = latest_block!(api);
     assert_eq!(block.header.timestamp, genesis.header.timestamp + 17);
     assert!(api.evm_remove_block_timestamp_interval().unwrap());
 }
@@ -2165,7 +2179,7 @@ async fn test_mine_blk_with_prev_timestamp() {
     let init_number = init_blk.header.number;
     let init_timestamp = init_blk.header.timestamp;
 
-    // mock timestamp
+    // Increasing the time by 0 seconds gives the next block the previous block's timestamp.
     api.evm_set_next_block_timestamp(init_timestamp).unwrap();
 
     api.mine_one().await.unwrap();
@@ -2190,32 +2204,7 @@ async fn test_mine_blk_with_prev_timestamp() {
     let third_blk_timestamp = block.header.timestamp;
 
     assert_eq!(third_blk_num, init_number + 2);
-    assert_ne!(third_blk_timestamp, next_blk_timestamp);
     assert!(third_blk_timestamp > next_blk_timestamp);
-}
-
-// increase time by 0 seconds i.e next_block_timestamp = prev_block_timestamp
-#[tokio::test(flavor = "multi_thread")]
-async fn test_increase_time_by_zero() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-
-    let init_blk = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
-
-    let init_number = init_blk.header.number;
-    let init_timestamp = init_blk.header.timestamp;
-
-    api.evm_set_next_block_timestamp(init_timestamp).unwrap();
-
-    api.mine_one().await.unwrap();
-
-    let block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
-
-    let next_blk_num = block.header.number;
-    let next_blk_timestamp = block.header.timestamp;
-
-    assert_eq!(next_blk_num, init_number + 1);
-    assert_eq!(next_blk_timestamp, init_timestamp);
 }
 
 // evm_mine(MineOptions::Timestamp(prev_block_timestamp))
@@ -2429,37 +2418,18 @@ async fn test_anvil_reset_fork_to_non_fork() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_get_node_info_tempo_t0() {
-    let config = NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T0.into()));
-    let (api, handle) = spawn(config).await;
-
-    let node_info = api.anvil_node_info().await.unwrap();
-
-    let provider = handle.http_provider();
-
-    let block_number = provider.get_block_number().await.unwrap();
-    let block = provider.get_block(BlockId::from(block_number)).await.unwrap().unwrap();
-
-    let expected_node_info = NodeInfo {
-        current_block_number: 0_u64,
-        current_block_timestamp: block.header.timestamp,
-        current_block_hash: block.header.hash,
-        hard_fork: "T0".to_string(),
-        transaction_order: "fees".to_owned(),
-        environment: NodeEnvironment {
+    assert_genesis_node_info(
+        NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T0.into())),
+        "T0",
+        NodeEnvironment {
             base_fee: 10_000_000_000,
             chain_id: 31337,
             gas_limit: 500_000_000,
             gas_price: 11_000_000_000,
         },
-        fork_config: NodeForkConfig {
-            fork_url: None,
-            fork_block_number: None,
-            fork_retry_backoff: None,
-        },
-        network: Some("tempo".to_string()),
-    };
-
-    assert_eq!(node_info.inner, expected_node_info);
+        "tempo",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2477,74 +2447,36 @@ async fn can_get_node_info_tempo_t5_from_chain_timestamp() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_get_node_info_tempo_t1() {
-    let config = NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T1.into()));
-    let (api, handle) = spawn(config).await;
-
-    let node_info = api.anvil_node_info().await.unwrap();
-
-    let provider = handle.http_provider();
-
-    let block_number = provider.get_block_number().await.unwrap();
-    let block = provider.get_block(BlockId::from(block_number)).await.unwrap().unwrap();
-
-    let expected_node_info = NodeInfo {
-        current_block_number: 0_u64,
-        current_block_timestamp: block.header.timestamp,
-        current_block_hash: block.header.hash,
-        hard_fork: "T1".to_string(),
-        transaction_order: "fees".to_owned(),
-        environment: NodeEnvironment {
+    assert_genesis_node_info(
+        NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T1.into())),
+        "T1",
+        NodeEnvironment {
             base_fee: 20_000_000_000,
             chain_id: 31337,
             gas_limit: 500_000_000,
             gas_price: 21_000_000_000,
         },
-        fork_config: NodeForkConfig {
-            fork_url: None,
-            fork_block_number: None,
-            fork_retry_backoff: None,
-        },
-        network: Some("tempo".to_string()),
-    };
-
-    assert_eq!(node_info.inner, expected_node_info);
+        "tempo",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[cfg(feature = "monad")]
 async fn can_get_node_info_monad() {
-    let config = NodeConfig::test_monad()
-        .with_hardfork(Some(foundry_evm_hardforks::MonadHardfork::MonadEight.into()));
-    let (api, handle) = spawn(config).await;
-
-    let node_info = api.anvil_node_info().await.unwrap();
-
-    let provider = handle.http_provider();
-
-    let block_number = provider.get_block_number().await.unwrap();
-    let block = provider.get_block(BlockId::from(block_number)).await.unwrap().unwrap();
-
-    let expected_node_info = NodeInfo {
-        current_block_number: 0_u64,
-        current_block_timestamp: block.header.timestamp,
-        current_block_hash: block.header.hash,
-        hard_fork: "MonadEight".to_string(),
-        transaction_order: "fees".to_owned(),
-        environment: NodeEnvironment {
+    assert_genesis_node_info(
+        NodeConfig::test_monad()
+            .with_hardfork(Some(foundry_evm_hardforks::MonadHardfork::MonadEight.into())),
+        "MonadEight",
+        NodeEnvironment {
             base_fee: U256::from_str("0x3b9aca00").unwrap().to(),
             chain_id: 31337,
             gas_limit: 30_000_000,
             gas_price: U256::from_str("0x77359400").unwrap().to(),
         },
-        fork_config: NodeForkConfig {
-            fork_url: None,
-            fork_block_number: None,
-            fork_retry_backoff: None,
-        },
-        network: Some("monad".to_string()),
-    };
-
-    assert_eq!(node_info.inner, expected_node_info);
+        "monad",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -4,7 +4,7 @@ use alloy_eips::{
     eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
     eip7251::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
 };
-use alloy_network::TransactionBuilder;
+use alloy_network::{AnyNetwork, Network, TransactionBuilder};
 use alloy_primitives::{Address, B256, Bytes, U256, address, bytes};
 use alloy_provider::Provider;
 use alloy_rpc_types::{
@@ -18,7 +18,8 @@ use alloy_rpc_types::{
 };
 use alloy_serde::WithOtherFields;
 use anvil::{
-    NodeConfig, PrecompileFactory,
+    NodeConfig, NodeHandle, PrecompileFactory,
+    eth::EthApi,
     evm::{
         DynPrecompile, GasTracker, PrecompileError, PrecompileId, PrecompileInput,
         PrecompileOutput, PrecompileResult,
@@ -26,6 +27,7 @@ use anvil::{
     spawn,
 };
 use foundry_evm_hardforks::{EthereumHardfork, TempoHardfork};
+use foundry_primitives::FoundryNetwork;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -37,6 +39,41 @@ use foundry_evm_hardforks::OpHardfork;
 use foundry_evm_networks::NetworkConfigs;
 
 const REPLAY_PRE_EXECUTION_ERROR: &str = "replay pre-execution sentinel";
+
+fn prague() -> NodeConfig {
+    NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()))
+}
+
+fn call_tracer() -> GethDebugTracingOptions {
+    GethDebugTracingOptions::default().with_tracer(GethDebugBuiltInTracerType::CallTracer.into())
+}
+
+/// Simulates one empty block on top of the latest block.
+async fn simulate_empty_block(api: &EthApi<FoundryNetwork>) {
+    api.simulate_v1(
+        SimulatePayload { block_state_calls: vec![SimBlock::default()], ..Default::default() },
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+/// Mines a value transfer between the first two dev accounts.
+async fn mine_transfer(handle: &NodeHandle) -> <AnyNetwork as Network>::ReceiptResponse {
+    let mut wallets = handle.dev_wallets();
+    let from = wallets.next().unwrap().address();
+    let to = wallets.next().unwrap().address();
+    handle
+        .http_provider()
+        .send_transaction(WithOtherFields::new(
+            TransactionRequest::default().from(from).to(to).value(U256::ONE),
+        ))
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap()
+}
 
 fn dyn_precompile(
     f: impl Fn(PrecompileInput<'_>, &mut GasTracker) -> PrecompileResult + Send + Sync + 'static,
@@ -98,9 +135,8 @@ impl PrecompileFactory for OrderedBlockStartPrecompiles {
 #[tokio::test(flavor = "multi_thread")]
 async fn ethereum_block_start_transitions_use_consensus_order() {
     let order = Arc::new(AtomicUsize::new(0));
-    let node_config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Prague.into()))
-        .with_precompile_factory(OrderedBlockStartPrecompiles(Arc::clone(&order)));
+    let node_config =
+        prague().with_precompile_factory(OrderedBlockStartPrecompiles(Arc::clone(&order)));
     let (api, _) = spawn(node_config).await;
 
     api.mine_one().await.unwrap();
@@ -109,47 +145,28 @@ async fn ethereum_block_start_transitions_use_consensus_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn tempo_spec_id_does_not_enable_ethereum_block_transitions() {
-    let order = Arc::new(AtomicUsize::new(0));
-    let node_config = NodeConfig::test_tempo()
-        .with_hardfork(Some(TempoHardfork::Genesis.into()))
-        .with_precompile_factory(OrderedBlockStartPrecompiles(Arc::clone(&order)));
-    let (api, handle) = spawn(node_config).await;
+async fn non_ethereum_spec_ids_do_not_enable_ethereum_block_transitions() {
+    for (name, config) in [
+        ("tempo", NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::Genesis.into()))),
+        #[cfg(feature = "optimism")]
+        (
+            "optimism",
+            NodeConfig::test()
+                .with_networks(NetworkConfigs::with_optimism())
+                .with_hardfork(Some(OpHardfork::Isthmus.into())),
+        ),
+    ] {
+        let order = Arc::new(AtomicUsize::new(0));
+        let node_config =
+            config.with_precompile_factory(OrderedBlockStartPrecompiles(Arc::clone(&order)));
+        let (api, handle) = spawn(node_config).await;
 
-    handle.http_provider().get_block_by_number(BlockNumberOrTag::Pending).await.unwrap();
-    api.simulate_v1(
-        SimulatePayload { block_state_calls: vec![SimBlock::default()], ..Default::default() },
-        None,
-    )
-    .await
-    .unwrap();
+        handle.http_provider().get_block_by_number(BlockNumberOrTag::Pending).await.unwrap();
+        simulate_empty_block(&api).await;
+        api.mine_one().await.unwrap();
 
-    api.mine_one().await.unwrap();
-
-    assert_eq!(order.load(Ordering::SeqCst), 0);
-}
-
-#[cfg(feature = "optimism")]
-#[tokio::test(flavor = "multi_thread")]
-async fn optimism_spec_id_does_not_enable_ethereum_block_transitions() {
-    let order = Arc::new(AtomicUsize::new(0));
-    let node_config = NodeConfig::test()
-        .with_networks(NetworkConfigs::with_optimism())
-        .with_hardfork(Some(OpHardfork::Isthmus.into()))
-        .with_precompile_factory(OrderedBlockStartPrecompiles(Arc::clone(&order)));
-    let (api, handle) = spawn(node_config).await;
-
-    handle.http_provider().get_block_by_number(BlockNumberOrTag::Pending).await.unwrap();
-    api.simulate_v1(
-        SimulatePayload { block_state_calls: vec![SimBlock::default()], ..Default::default() },
-        None,
-    )
-    .await
-    .unwrap();
-
-    api.mine_one().await.unwrap();
-
-    assert_eq!(order.load(Ordering::SeqCst), 0);
+        assert_eq!(order.load(Ordering::SeqCst), 0, "{name}");
+    }
 }
 
 #[derive(Debug)]
@@ -175,20 +192,14 @@ impl PrecompileFactory for CountingPostBlockPrecompiles {
 #[tokio::test(flavor = "multi_thread")]
 async fn complete_block_paths_run_post_transitions_once() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let node_config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Prague.into()))
-        .with_precompile_factory(CountingPostBlockPrecompiles(Arc::clone(&calls)));
+    let node_config =
+        prague().with_precompile_factory(CountingPostBlockPrecompiles(Arc::clone(&calls)));
     let (api, handle) = spawn(node_config).await;
 
     handle.http_provider().get_block_by_number(BlockNumberOrTag::Pending).await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-    api.simulate_v1(
-        SimulatePayload { block_state_calls: vec![SimBlock::default()], ..Default::default() },
-        None,
-    )
-    .await
-    .unwrap();
+    simulate_empty_block(&api).await;
     assert_eq!(calls.load(Ordering::SeqCst), 4);
 
     api.mine_one().await.unwrap();
@@ -198,23 +209,10 @@ async fn complete_block_paths_run_post_transitions_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn transaction_prefix_replay_does_not_drain_post_block_queues() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let node_config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Prague.into()))
-        .with_precompile_factory(CountingPostBlockPrecompiles(Arc::clone(&calls)));
+    let node_config =
+        prague().with_precompile_factory(CountingPostBlockPrecompiles(Arc::clone(&calls)));
     let (api, handle) = spawn(node_config).await;
-    let provider = handle.http_provider();
-    let mut wallets = handle.dev_wallets();
-    let from = wallets.next().unwrap().address();
-    let to = wallets.next().unwrap().address();
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(
-            TransactionRequest::default().from(from).to(to).value(U256::ONE),
-        ))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = mine_transfer(&handle).await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     calls.store(0, Ordering::SeqCst);
 
@@ -229,18 +227,25 @@ async fn transaction_prefix_replay_does_not_drain_post_block_queues() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn eip2935_contract_deployed_at_genesis() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
-    let (_api, handle) = spawn(node_config).await;
+async fn eip2935_genesis_deployment() {
+    let (_api, handle) = spawn(prague()).await;
     let provider = http_provider(&handle.http_endpoint());
-
     let code = provider.get_code_at(HISTORY_STORAGE_ADDRESS).await.unwrap();
     assert!(!code.is_empty(), "EIP-2935 history storage contract should be deployed at genesis");
+    // No system call runs at genesis, so no parent hash is written into its storage.
+    let slot = provider.get_storage_at(HISTORY_STORAGE_ADDRESS, U256::ZERO).await.unwrap();
+    assert_eq!(slot, U256::ZERO, "No hash should be stored in the contract at genesis");
+
+    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
+    let (_api, handle) = spawn(node_config).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let code = provider.get_code_at(HISTORY_STORAGE_ADDRESS).await.unwrap();
+    assert!(code.is_empty(), "EIP-2935 contract should NOT be deployed before Prague");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn eip2935_stores_parent_block_hash() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
+    let node_config = prague();
     let (api, handle) = spawn(node_config).await;
     let provider = http_provider(&handle.http_endpoint());
 
@@ -268,32 +273,10 @@ async fn eip2935_stores_parent_block_hash() {
     assert_eq!(stored_hash, block1_hash, "EIP-2935 contract should store parent block hash");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn eip2935_no_system_call_on_genesis() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
-    let (_api, handle) = spawn(node_config).await;
-    let provider = http_provider(&handle.http_endpoint());
-
-    // At genesis (block 0), the contract should exist but no system call should have
-    // written any parent hash into its storage. Check raw storage slot 0 directly.
-    let slot = provider.get_storage_at(HISTORY_STORAGE_ADDRESS, U256::ZERO).await.unwrap();
-    assert_eq!(slot, U256::ZERO, "No hash should be stored in the contract at genesis");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn eip2935_not_deployed_before_prague() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
-    let provider = http_provider(&handle.http_endpoint());
-
-    let code = provider.get_code_at(HISTORY_STORAGE_ADDRESS).await.unwrap();
-    assert!(code.is_empty(), "EIP-2935 contract should NOT be deployed before Prague");
-}
-
 // Failing EIP-2935 and EIP-4788 system calls do not invalidate the block.
 #[tokio::test(flavor = "multi_thread")]
 async fn failing_block_start_system_calls_do_not_stop_mining() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
+    let node_config = prague();
     let (api, _handle) = spawn(node_config).await;
     // The history contract reverts and the beacon roots contract loops until out of gas.
     api.anvil_set_code(HISTORY_STORAGE_ADDRESS, bytes!("5f5ffd")).await.unwrap();
@@ -305,7 +288,7 @@ async fn failing_block_start_system_calls_do_not_stop_mining() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn eip2935_local_block_replay_applies_pre_execution_changes() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
+    let node_config = prague();
     let (api, handle) = spawn(node_config).await;
     let provider = handle.http_provider();
     let probe = address!("0000000000000000000000000000000000001000");
@@ -373,8 +356,7 @@ async fn eip2935_local_block_replay_applies_pre_execution_changes() {
         .storage;
     assert_eq!(storage.get(&B256::ZERO), Some(&Delta::changed(B256::ZERO, parent.header.hash)));
 
-    let options = GethDebugTracingOptions::default()
-        .with_tracer(GethDebugBuiltInTracerType::CallTracer.into());
+    let options = call_tracer();
     let result = api
         .backend
         .debug_trace_transaction(receipt.transaction_hash, options.clone())
@@ -399,24 +381,11 @@ async fn eip2935_local_block_replay_applies_pre_execution_changes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn eip2935_local_block_replay_propagates_pre_execution_errors() {
     let fail = Arc::new(AtomicBool::new(false));
-    let node_config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Prague.into()))
-        .with_precompile_factory(FailingHistoryPrecompile(Arc::clone(&fail)));
+    let node_config = prague().with_precompile_factory(FailingHistoryPrecompile(Arc::clone(&fail)));
     let (api, handle) = spawn(node_config).await;
     let provider = handle.http_provider();
 
-    let mut wallets = handle.dev_wallets();
-    let from = wallets.next().unwrap().address();
-    let to = wallets.next().unwrap().address();
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(
-            TransactionRequest::default().from(from).to(to).value(U256::ONE),
-        ))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = mine_transfer(&handle).await;
     let block_number = receipt.block_number.unwrap();
     api.mine_one().await.unwrap();
     let empty_block_number = provider.get_block_number().await.unwrap();
@@ -453,8 +422,7 @@ async fn eip2935_local_block_replay_propagates_pre_execution_errors() {
         assert!(response.message.contains(REPLAY_PRE_EXECUTION_ERROR), "{response:?}");
     }
 
-    let options = GethDebugTracingOptions::default()
-        .with_tracer(GethDebugBuiltInTracerType::CallTracer.into());
+    let options = call_tracer();
     let error = api
         .backend
         .debug_trace_transaction(receipt.transaction_hash, options.clone())
@@ -512,8 +480,7 @@ async fn geth_block_replay_discards_partial_results_on_execution_error() {
     let block_number = provider.get_block_number().await.unwrap();
     fail.store(true, Ordering::SeqCst);
 
-    let options = GethDebugTracingOptions::default()
-        .with_tracer(GethDebugBuiltInTracerType::CallTracer.into());
+    let options = call_tracer();
     let mut expected = Vec::new();
     for hash in hashes {
         expected.push(match api.backend.debug_trace_transaction(hash, options.clone()).await {
@@ -537,8 +504,7 @@ async fn geth_block_replay_discards_partial_results_on_execution_error() {
 /// store the same values a local chain does.
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_system_calls_store_parent_hash_and_beacon_root() {
-    let (origin_api, origin_handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()))).await;
+    let (origin_api, origin_handle) = spawn(prague()).await;
     for _ in 0..3 {
         origin_api.mine_one().await.unwrap();
     }
