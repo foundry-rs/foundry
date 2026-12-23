@@ -6393,6 +6393,7 @@ abstract contract FuzzCaseIsolation is Test {
     uint256 counter;
 
     function setUp() public virtual {
+        vm.label(TARGET, "owner");
         counter = 7;
         vm.warp(123);
         vm.roll(456);
@@ -6408,11 +6409,13 @@ abstract contract FuzzCaseIsolation is Test {
 
     function testFuzzRejectedCaseIsolation(bool accept) public {
         checkAndMutate();
+        vm.label(TARGET, accept ? "recipient" : "rejected");
         // Rejection must discard both EVM writes and cheatcode environment and prank changes.
         vm.assume(accept);
     }
 
     function checkAndMutate() internal {
+        assertEq(vm.getLabel(TARGET), "owner");
         require(counter == 7, "case storage leaked");
         require(block.timestamp == 123, "case timestamp leaked");
         require(block.number == 456, "case block leaked");
@@ -6470,6 +6473,21 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
 
+"#]]);
+
+    cmd.arg("--json").assert_json_stdout(str![[r#"
+{
+  "test/FuzzCaseIsolation.t.sol:LocalFuzzCaseIsolationTest": {
+    "test_results": {
+      "testFuzzRejectedCaseIsolation(bool)": {
+        "labeled_addresses": { "0x0000000000000000000000000000000000010000": "recipient" },
+        "...": "{...}"
+      },
+      "...": "{...}"
+    },
+    "...": "{...}"
+  }
+}
 "#]]);
 }
 
