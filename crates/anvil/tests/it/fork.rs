@@ -110,6 +110,11 @@ pub fn fork_of(url: String) -> NodeConfig {
     NodeConfig::test().with_eth_rpc_url(Some(url))
 }
 
+/// Like [`fork_of`], but a failed upstream request reaches the backend without being retried first.
+fn unretried_fork_of(url: String) -> NodeConfig {
+    fork_of(url).fork_request_retries(Some(0))
+}
+
 const fn fork_at(json_rpc_url: Option<String>, block_number: Option<u64>) -> Option<Forking> {
     Some(Forking { json_rpc_url, block_number })
 }
@@ -5593,7 +5598,8 @@ async fn test_fork_automine_retries_after_upstream_storage_error() {
         spawn_rpc_proxy_failing_method_when_enabled(origin.http_endpoint(), "eth_getStorageAt")
             .await;
     let (_api, handle) =
-        spawn(fork_of(fork_url).with_hardfork(Some(EthereumHardfork::Prague.into()))).await;
+        spawn(unretried_fork_of(fork_url).with_hardfork(Some(EthereumHardfork::Prague.into())))
+            .await;
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
     let nonce = provider.get_transaction_count(from).await.unwrap();
@@ -5619,7 +5625,7 @@ async fn test_fork_automine_retries_tx_after_upstream_account_error() {
     let to = Address::random();
     let (fork_url, fail_account) =
         spawn_rpc_proxy_unreachable_account(origin.http_endpoint(), to).await;
-    let (api, handle) = spawn(fork_of(fork_url)).await;
+    let (api, handle) = spawn(unretried_fork_of(fork_url)).await;
     let provider = handle.http_provider();
     let from = handle.dev_accounts().next().unwrap();
     let nonce = provider.get_transaction_count(from).await.unwrap();
@@ -5650,7 +5656,7 @@ async fn test_fork_drops_unrelated_invalid_tx_after_deferred_fork_error() {
     let to = Address::random();
     let (fork_url, fail_account) =
         spawn_rpc_proxy_unreachable_account(origin.http_endpoint(), to).await;
-    let (api, handle) = spawn(fork_of(fork_url)).await;
+    let (api, handle) = spawn(unretried_fork_of(fork_url)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let mut accounts = handle.dev_accounts();

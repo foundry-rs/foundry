@@ -1914,6 +1914,7 @@ async fn base_denim_fork_reset_omits_upstream_response() {
     let (api, _handle) = spawn(
         base(BaseUpgrade::Denim)
             .with_eth_rpc_url(Some(fork_url))
+            .fork_request_retries(Some(0))
             .with_fork_block_number(Some(1u64))
             .with_no_storage_caching(true),
     )
@@ -1993,7 +1994,8 @@ async fn base_eip8130_fork_drops_expired_tx_after_deferred_fork_error() {
     let target = Address::random();
     let (fork_url, fail_account) =
         spawn_rpc_proxy_unreachable_account(source_handle.http_endpoint(), target).await;
-    let (api, handle) = spawn(config.with_eth_rpc_url(Some(fork_url))).await;
+    let (api, handle) =
+        spawn(config.with_eth_rpc_url(Some(fork_url)).fork_request_retries(Some(0))).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let now = api.anvil_node_info().await.unwrap().current_block_timestamp;

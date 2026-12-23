@@ -9562,7 +9562,10 @@ async fn test_tempo_fork_drops_expired_tx_after_deferred_fork_error() {
         "eth_getStorageAt",
     )
     .await;
-    let (api, handle) = spawn(NodeConfig::test_tempo().with_eth_rpc_url(Some(fork_url))).await;
+    let (api, handle) = spawn(
+        NodeConfig::test_tempo().with_eth_rpc_url(Some(fork_url)).fork_request_retries(Some(0)),
+    )
+    .await;
     let provider = handle.http_provider();
     api.anvil_set_auto_mine(false).await.unwrap();
     let accounts = provider.get_accounts().await.unwrap();
