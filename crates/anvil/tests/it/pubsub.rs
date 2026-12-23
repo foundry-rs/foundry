@@ -38,46 +38,6 @@ sol!(
     EmitLogs,
     "test-data/emit_logs.json"
 );
-// FIXME: Use .legacy() in tx when implemented in alloy
-#[tokio::test(flavor = "multi_thread")]
-async fn test_sub_logs_legacy() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let wallet = handle.dev_wallets().next().unwrap();
-    let provider = connect_pubsub(&handle.ws_endpoint()).await;
-
-    let msg = "First Message".to_string();
-    let contract_addr = EmitLogs::deploy_builder(provider.clone(), msg.clone())
-        .from(wallet.address())
-        .deploy()
-        .await
-        .unwrap();
-    let contract = EmitLogs::new(contract_addr, provider.clone());
-
-    let val = contract.getValue().call().await.unwrap();
-    assert_eq!(val, msg);
-
-    // subscribe to events from the contract
-    let filter = Filter::new().address(contract.address().to_owned());
-    let logs_sub = provider.subscribe_logs(&filter).await.unwrap();
-
-    // send a tx triggering an event
-    // FIXME: Use .legacy() in tx
-    let receipt = contract
-        .setValue("Next Message".to_string())
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
-
-    let mut logs_sub = logs_sub.into_stream();
-    // get the emitted event
-    let log = logs_sub.next().await.unwrap();
-
-    // ensure the log in the receipt is the same as received via subscription stream
-    assert_eq!(receipt.inner.logs()[0], log);
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sub_logs() {
@@ -225,44 +185,6 @@ async fn test_sub_logs_reorg_removed() {
     assert!(!tx_hashes.contains(&first_log.transaction_hash.unwrap()));
     assert!(!tx_hashes.contains(&second_log.transaction_hash.unwrap()));
     assert!(tx_hashes.contains(&new_log.transaction_hash.unwrap()));
-}
-
-// FIXME: Use legacy() in tx when implemented in alloy
-#[tokio::test(flavor = "multi_thread")]
-async fn test_filters_legacy() {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let wallet = handle.dev_wallets().next().unwrap();
-    let provider =
-        connect_pubsub_with_wallet(&handle.ws_endpoint(), EthereumWallet::from(wallet.clone()))
-            .await;
-
-    let from = wallet.address();
-
-    let msg = "First Message".to_string();
-
-    // FIXME: Use legacy() in tx when implemented in alloy
-    let contract = EmitLogs::deploy(provider.clone(), msg.clone()).await.unwrap();
-
-    let stream = contract.ValueChanged_filter().subscribe().await.unwrap();
-
-    // send a tx triggering an event
-    // FIXME: Use legacy() in tx when implemented in alloy
-    let _receipt = contract
-        .setValue("Next Message".to_string())
-        .send()
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
-
-    let mut log = stream.into_stream();
-    // get the emitted event
-    let (value_changed, _log) = log.next().await.unwrap().unwrap();
-
-    assert_eq!(value_changed.author, from);
-    assert_eq!(value_changed.oldValue, "First Message".to_string());
-    assert_eq!(value_changed.newValue, "Next Message".to_string());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -452,7 +374,7 @@ async fn test_sub_new_heads_fast() {
 mod backpressure {
     use super::*;
     use alloy_provider::RootProvider;
-    use alloy_rpc_types::{FilteredParams, TransactionReceipt};
+    use alloy_rpc_types::{FilteredParams, Log, TransactionReceipt};
     use anvil::{
         NodeHandle,
         eth::EthApi,
@@ -461,6 +383,23 @@ mod backpressure {
     use anvil_core::eth::subscription::SubscriptionId;
     use foundry_primitives::FoundryNetwork;
     use std::task::{Context, Poll, Waker};
+
+    fn notification(log: &Log) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eth_subscription",
+            "params": {"subscription": 1, "result": log},
+        })
+    }
+
+    async fn next_matching(
+        subscription: &mut EthSubscription<FoundryNetwork>,
+    ) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(5), subscription.next())
+            .await
+            .expect("matching notification was not delivered")
+            .expect("subscription ended before its matching block")
+    }
 
     struct LogsFixture {
         api: EthApi<FoundryNetwork>,
@@ -554,17 +493,9 @@ mod backpressure {
 
         let receipt = fixture.emit("matching notification").await;
         assert_eq!(receipt.block_number, Some(matching_block));
-        let notification = tokio::time::timeout(Duration::from_secs(5), subscriptions[0].1.next())
-            .await
-            .expect("matching notification was not delivered")
-            .expect("subscription ended before its matching block");
         assert_eq!(
-            notification,
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "eth_subscription",
-                "params": {"subscription": 1, "result": receipt.inner.logs()[0]},
-            })
+            next_matching(&mut subscriptions[0].1).await,
+            notification(&receipt.inner.logs()[0])
         );
     }
 
@@ -593,13 +524,6 @@ mod backpressure {
         let api = &fixture.api;
         let mut logs = fixture.logs(Filter::new().address(*fixture.contract.address()));
         let snapshot = api.evm_snapshot().await.unwrap();
-        let notification = |log| {
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "eth_subscription",
-                "params": {"subscription": 1, "result": log},
-            })
-        };
         let mut next = async || {
             tokio::time::timeout(Duration::from_secs(5), logs.next())
                 .await
@@ -609,7 +533,7 @@ mod backpressure {
 
         let delivered = fixture.emit("delivered notification").await;
         let mut delivered = delivered.inner.logs()[0].clone();
-        assert_eq!(next().await, notification(delivered.clone()));
+        assert_eq!(next().await, notification(&delivered));
 
         let skipped = fixture.emit("skipped notification").await;
         assert!(api.evm_revert(snapshot).await.unwrap());
@@ -617,9 +541,9 @@ mod backpressure {
 
         // Only the delivered log is removed; the skipped block's log was never delivered.
         delivered.removed = true;
-        assert_eq!(next().await, notification(delivered));
+        assert_eq!(next().await, notification(&delivered));
         let receipt = fixture.emit("live notification").await;
-        assert_eq!(next().await, notification(receipt.inner.logs()[0].clone()));
+        assert_eq!(next().await, notification(&receipt.inner.logs()[0]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -670,18 +594,7 @@ mod backpressure {
         assert_eq!(logs.poll_next_unpin(&mut cx), Poll::Pending);
 
         let receipt = fixture.emit("matching notification").await;
-        let notification = tokio::time::timeout(Duration::from_secs(5), logs.next())
-            .await
-            .expect("matching notification was not delivered")
-            .expect("subscription ended before its matching block");
-        assert_eq!(
-            notification,
-            serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "eth_subscription",
-                "params": {"subscription": 1, "result": receipt.inner.logs()[0]},
-            })
-        );
+        assert_eq!(next_matching(&mut logs).await, notification(&receipt.inner.logs()[0]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -735,18 +648,7 @@ mod backpressure {
             .unwrap();
         assert_eq!(receipt.inner.logs().len(), 1);
         for (_, subscription) in &mut subscriptions {
-            let notification = tokio::time::timeout(Duration::from_secs(5), subscription.next())
-                .await
-                .expect("matching notification was not delivered")
-                .expect("subscription ended before its matching block");
-            assert_eq!(
-                notification,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "eth_subscription",
-                    "params": {"subscription": 1, "result": receipt.inner.logs()[0]},
-                })
-            );
+            assert_eq!(next_matching(subscription).await, notification(&receipt.inner.logs()[0]));
         }
     }
 
@@ -856,14 +758,7 @@ mod backpressure {
 
             let task = tokio::spawn(connection);
             let mut lines = BufReader::new(client).lines();
-            for expected in [
-                filler,
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "eth_subscription",
-                    "params": {"subscription": 1, "result": receipt.inner.logs()[0]},
-                }),
-            ] {
+            for expected in [filler, notification(&receipt.inner.logs()[0])] {
                 let notification = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
                     .await
                     .expect("IPC notification was lost while its receipts were pruned")

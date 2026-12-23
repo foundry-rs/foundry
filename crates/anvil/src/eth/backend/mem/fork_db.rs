@@ -4,14 +4,14 @@ use crate::eth::backend::{
     db::{
         AccountInfo, AccountState, BlockEnv, BlockchainDb, Bytecode, CacheDB, DatabaseError,
         DatabaseRef, DatabaseResult, Db, DbAccount, EmptyDb, MaybeForkedDatabase,
-        MaybeFullDatabase, RevertStateSnapshotAction, SerializableAccountRecord, SerializableBlock,
+        MaybeFullDatabase, RevertStateSnapshotAction, SerializableBlock,
         SerializableHistoricalStates, SerializableState, SerializableTransaction, SharedBackend,
         StateDb, StateSnapshot, StateSnapshots, cache_block_hash,
     },
-    mem::in_memory_db::{HistoricalStateCache, PersistentStateDb},
+    mem::in_memory_db::{HistoricalStateCache, PersistentStateDb, dump_cache_db},
 };
 use alloy_network::{AnyNetwork, Network};
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256, map::AddressMap};
+use alloy_primitives::{Address, B256, U256, keccak256, map::AddressMap};
 use evm2::evm::BlockStateAccumulator;
 use foundry_common::provider::RetryProvider;
 use foundry_evm_core::evm::ForkCode;
@@ -232,46 +232,7 @@ impl Db for ForkedDatabase<AnyNetwork> {
         transactions: Vec<SerializableTransaction>,
         historical_states: Option<SerializableHistoricalStates>,
     ) -> DatabaseResult<Option<SerializableState>> {
-        let accounts = self
-            .cache_db
-            .cache
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.account_state != AccountState::NotExisting)
-            .map(|(address, account)| -> DatabaseResult<_> {
-                let code = match &account.info.code {
-                    Some(code) => code.clone(),
-                    None => self.cache_db.code_by_hash_ref(account.info.code_hash)?,
-                };
-                Ok((
-                    *address,
-                    SerializableAccountRecord {
-                        nonce: account.info.nonce,
-                        balance: account.info.balance,
-                        code: code.original_bytes(),
-                        extension: Bytes::copy_from_slice(&account.info.extension),
-                        storage: account
-                            .storage
-                            .iter()
-                            .map(|(k, v)| ((*k).into(), (*v).into()))
-                            .collect(),
-                    },
-                ))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Some(SerializableState {
-            block: Some(at),
-            accounts,
-            best_block_number: Some(best_number),
-            blocks,
-            transactions,
-            #[cfg(feature = "monad")]
-            monad_block_participants: Default::default(),
-            #[cfg(feature = "monad")]
-            monad_block_replay_profiles: Default::default(),
-            historical_states,
-            fork_replayed_blocks: Default::default(),
-        }))
+        dump_cache_db(&self.cache_db, at, best_number, blocks, transactions, historical_states)
     }
 
     fn snapshot_state(&mut self) -> U256 {

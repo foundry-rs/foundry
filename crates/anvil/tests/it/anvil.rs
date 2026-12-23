@@ -3,13 +3,15 @@
 use alloy_consensus::EMPTY_ROOT_HASH;
 use alloy_eips::BlockNumberOrTag;
 use alloy_network::{ReceiptResponse, TransactionBuilder};
-use alloy_primitives::{Address, B256, U256, bytes, hex};
+use alloy_primitives::{Address, B256, Bytes, U256, address, bytes, hex};
 use alloy_provider::Provider;
 use alloy_rpc_types::{BlockId, BlockOverrides, TransactionRequest};
 use alloy_sol_types::SolCall;
-use anvil::{NodeConfig, spawn};
+use anvil::{NodeConfig, eth::EthApi, spawn};
+use foundry_common::provider::RetryProvider;
 use foundry_evm_core::precompiles::P256_VERIFY;
 use foundry_evm_hardforks::EthereumHardfork;
+use foundry_primitives::FoundryNetwork;
 
 const BSC_MAINNET_CHAIN_ID: u64 = 56;
 const BSC_MAINNET_HABER_TIMESTAMP: u64 = 1_718_863_500;
@@ -22,6 +24,50 @@ const P256_INPUT: [u8; 160] = hex!(
 );
 // Copies calldata into memory, calls P256, and stores its returned word in slot zero.
 const P256_CALLER_CODE: [u8; 26] = hex!("366000600037602060003660006101005afa5060005160005500");
+
+alloy_sol_types::sol! {
+    #[sol(rpc)]
+    contract TestRecover {
+        function testRecover(bytes32 hash, uint8 v, bytes32 r, bytes32 s, address expected) external pure {
+            address recovered = ecrecover(hash, v, r, s);
+            require(recovered == expected, "ecrecover failed: address mismatch");
+        }
+    }
+}
+
+const TEST_RECOVER_CODE: Bytes = bytes!(
+    "60808060405234601557610125908161001a8239f35b5f80fdfe60808060405260043610156011575f80fd5b5f3560e01c63bff0b743146023575f80fd5b3460eb5760a036600319011260eb5760243560ff811680910360eb576084356001600160a01b038116929083900360eb5760805f916020936004358252848201526044356040820152606435606082015282805260015afa1560e0575f516001600160a01b031603609057005b60405162461bcd60e51b815260206004820152602260248201527f65637265636f766572206661696c65643a2061646472657373206d69736d61746044820152610c6d60f31b6064820152608490fd5b6040513d5f823e3d90fd5b5f80fdfea264697066735822122006368b42bca31c97f2c409a1cc5186dc899d4255ecc28db7bbb0ad285dc82ae464736f6c634300081c0033"
+);
+
+fn bsc_config(hardfork: EthereumHardfork) -> NodeConfig {
+    NodeConfig::test()
+        .with_chain_id(Some(BSC_MAINNET_CHAIN_ID))
+        .with_hardfork(Some(hardfork.into()))
+}
+
+/// Asserts that calling P256 with [`P256_INPUT`] returns a valid signature.
+async fn assert_p256_call(provider: &RetryProvider) {
+    let tx = TransactionRequest::default().with_to(P256_VERIFY).with_input(P256_INPUT);
+    let output = provider.call(tx.into()).await.unwrap();
+    assert_eq!(output.as_ref(), B256::with_last_byte(1).as_slice());
+}
+
+fn has_p256(api: &EthApi<FoundryNetwork>) -> bool {
+    api.config().unwrap().current.precompiles.values().any(|&address| address == P256_VERIFY)
+}
+
+/// Makes `ecrecover` return a fixed address for a fake signature and returns the
+/// `testRecover` arguments.
+async fn impersonate_fake_signature(
+    api: &EthApi<FoundryNetwork>,
+) -> (B256, u8, B256, B256, Address) {
+    let sig = hex::decode("11".repeat(65)).unwrap();
+    let r = B256::from_slice(&sig[0..32]);
+    let s = B256::from_slice(&sig[32..64]);
+    let expected = address!("0x1234567890123456789012345678901234567890");
+    api.anvil_impersonate_signature(sig.clone().into(), expected).await.unwrap();
+    (B256::random(), sig[64], r, s, expected)
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_handle_releases_http_listener() {
@@ -254,19 +300,14 @@ async fn test_can_set_genesis_timestamp() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bsc_haber_p256_is_available_for_calls_and_mining() {
     let (api, handle) = spawn(
-        NodeConfig::test()
-            .with_chain_id(Some(BSC_MAINNET_CHAIN_ID))
-            .with_hardfork(Some(EthereumHardfork::Cancun.into()))
+        bsc_config(EthereumHardfork::Cancun)
             .with_genesis_timestamp(Some(BSC_MAINNET_HABER_TIMESTAMP)),
     )
     .await;
     let provider = handle.http_provider();
 
     let tx = TransactionRequest::default().with_to(P256_VERIFY).with_input(P256_INPUT);
-    assert_eq!(
-        api.config().unwrap().current.precompiles.values().find(|&&address| address == P256_VERIFY),
-        Some(&P256_VERIFY)
-    );
+    assert!(has_p256(&api));
     for block in [BlockId::latest(), BlockId::number(0_u64), BlockId::pending()] {
         let output = provider.call(tx.clone().into()).block(block).await.unwrap();
         assert_eq!(output.as_ref(), B256::with_last_byte(1).as_slice());
@@ -296,9 +337,7 @@ async fn bsc_haber_p256_is_available_for_calls_and_mining() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bsc_fork_execution_chain_override_preserves_p256() {
     let (_origin_api, origin_handle) = spawn(
-        NodeConfig::test()
-            .with_chain_id(Some(BSC_MAINNET_CHAIN_ID))
-            .with_hardfork(Some(EthereumHardfork::Cancun.into()))
+        bsc_config(EthereumHardfork::Cancun)
             .with_genesis_timestamp(Some(BSC_MAINNET_HABER_TIMESTAMP)),
     )
     .await;
@@ -312,54 +351,27 @@ async fn bsc_fork_execution_chain_override_preserves_p256() {
     let provider = handle.http_provider();
 
     assert_eq!(provider.get_chain_id().await.unwrap(), 1);
-    assert!(
-        api.config().unwrap().current.precompiles.values().any(|&address| address == P256_VERIFY)
-    );
-    let output = provider
-        .call(TransactionRequest::default().with_to(P256_VERIFY).with_input(P256_INPUT).into())
-        .await
-        .unwrap();
-    assert_eq!(output.as_ref(), B256::with_last_byte(1).as_slice());
+    assert!(has_p256(&api));
+    assert_p256_call(&provider).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bsc_default_timestamp_enables_p256_immediately() {
-    let (api, handle) = spawn(
-        NodeConfig::test()
-            .with_chain_id(Some(BSC_MAINNET_CHAIN_ID))
-            .with_hardfork(Some(EthereumHardfork::Cancun.into())),
-    )
-    .await;
-    let provider = handle.http_provider();
+    let (api, handle) = spawn(bsc_config(EthereumHardfork::Cancun)).await;
 
-    assert!(
-        api.config().unwrap().current.precompiles.values().any(|&address| address == P256_VERIFY)
-    );
-    let output = provider
-        .call(TransactionRequest::default().with_to(P256_VERIFY).with_input(P256_INPUT).into())
-        .await
-        .unwrap();
-    assert_eq!(output.as_ref(), B256::with_last_byte(1).as_slice());
+    assert!(has_p256(&api));
+    assert_p256_call(&handle.http_provider()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bsc_pre_haber_eth_config_omits_p256() {
     let (api, _handle) = spawn(
-        NodeConfig::test()
-            .with_chain_id(Some(BSC_MAINNET_CHAIN_ID))
-            .with_hardfork(Some(EthereumHardfork::Osaka.into()))
+        bsc_config(EthereumHardfork::Osaka)
             .with_genesis_timestamp(Some(BSC_MAINNET_HABER_TIMESTAMP - 1)),
     )
     .await;
 
-    assert!(
-        !api.config()
-            .unwrap()
-            .current
-            .precompiles
-            .values()
-            .any(|&address| { address == P256_VERIFY })
-    );
+    assert!(!has_p256(&api));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -514,32 +526,13 @@ async fn test_blockhash_of_missing_block_is_zero() {
 async fn test_anvil_recover_signature() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
-    alloy_sol_types::sol! {
-    #[sol(rpc)]
-        contract TestRecover {
-            function testRecover(bytes32 hash, uint8 v, bytes32 r, bytes32 s, address expected) external pure {
-                address recovered = ecrecover(hash, v, r, s);
-                require(recovered == expected, "ecrecover failed: address mismatch");
-            }
-        }
-    }
-    let bytecode = hex::decode(
-        "0x60808060405234601557610125908161001a8239f35b5f80fdfe60808060405260043610156011575f80fd5b5f3560e01c63bff0b743146023575f80fd5b3460eb5760a036600319011260eb5760243560ff811680910360eb576084356001600160a01b038116929083900360eb5760805f916020936004358252848201526044356040820152606435606082015282805260015afa1560e0575f516001600160a01b031603609057005b60405162461bcd60e51b815260206004820152602260248201527f65637265636f766572206661696c65643a2061646472657373206d69736d61746044820152610c6d60f31b6064820152608490fd5b6040513d5f823e3d90fd5b5f80fdfea264697066735822122006368b42bca31c97f2c409a1cc5186dc899d4255ecc28db7bbb0ad285dc82ae464736f6c634300081c0033",
-    ).unwrap();
-
-    let tx = TransactionRequest::default().with_deploy_code(bytecode);
+    let tx = TransactionRequest::default().with_deploy_code(TEST_RECOVER_CODE);
     let receipt = provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
     let contract_address = receipt.contract_address().unwrap();
     let contract = TestRecover::new(contract_address, &provider);
 
-    let sig = alloy_primitives::hex::decode("11".repeat(65)).unwrap();
-    let r = B256::from_slice(&sig[0..32]);
-    let s = B256::from_slice(&sig[32..64]);
-    let v = sig[64];
-    let fake_hash = B256::random();
-    let expected = alloy_primitives::address!("0x1234567890123456789012345678901234567890");
-    api.anvil_impersonate_signature(sig.clone().into(), expected).await.unwrap();
-    let result = contract.testRecover(fake_hash, v, r, s, expected).call().await;
+    let (hash, v, r, s, expected) = impersonate_fake_signature(&api).await;
+    let result = contract.testRecover(hash, v, r, s, expected).call().await;
     assert!(result.is_ok(), "ecrecover failed: {:?}", result.err());
 }
 
@@ -547,30 +540,11 @@ async fn test_anvil_recover_signature() {
 async fn test_fake_signature_transaction() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
-    alloy_sol_types::sol! {
-    #[sol(rpc)]
-        contract TestRecover {
-            function testRecover(bytes32 hash, uint8 v, bytes32 r, bytes32 s, address expected) external pure {
-                address recovered = ecrecover(hash, v, r, s);
-                require(recovered == expected, "ecrecover failed: address mismatch");
-            }
-        }
-    }
-    let bytecode = hex::decode(
-        "0x60808060405234601557610125908161001a8239f35b5f80fdfe60808060405260043610156011575f80fd5b5f3560e01c63bff0b743146023575f80fd5b3460eb5760a036600319011260eb5760243560ff811680910360eb576084356001600160a01b038116929083900360eb5760805f916020936004358252848201526044356040820152606435606082015282805260015afa1560e0575f516001600160a01b031603609057005b60405162461bcd60e51b815260206004820152602260248201527f65637265636f766572206661696c65643a2061646472657373206d69736d61746044820152610c6d60f31b6064820152608490fd5b6040513d5f823e3d90fd5b5f80fdfea264697066735822122006368b42bca31c97f2c409a1cc5186dc899d4255ecc28db7bbb0ad285dc82ae464736f6c634300081c0033",
-    ).unwrap();
-
-    let tx = TransactionRequest::default().with_deploy_code(bytecode);
+    let tx = TransactionRequest::default().with_deploy_code(TEST_RECOVER_CODE);
     let _receipt = provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
 
-    let sig = alloy_primitives::hex::decode("11".repeat(65)).unwrap();
-    let r = B256::from_slice(&sig[0..32]);
-    let s = B256::from_slice(&sig[32..64]);
-    let v = sig[64];
-    let fake_hash = B256::random();
-    let expected = alloy_primitives::address!("0x1234567890123456789012345678901234567890");
-    api.anvil_impersonate_signature(sig.clone().into(), expected).await.unwrap();
-    let calldata = TestRecover::testRecoverCall { hash: fake_hash, v, r, s, expected }.abi_encode();
+    let (hash, v, r, s, expected) = impersonate_fake_signature(&api).await;
+    let calldata = TestRecover::testRecoverCall { hash, v, r, s, expected }.abi_encode();
     let tx = TransactionRequest::default().with_input(calldata);
     let pending = provider.send_transaction(tx.into()).await.unwrap();
     let result = pending.get_receipt().await;

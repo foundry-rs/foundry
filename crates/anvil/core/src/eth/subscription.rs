@@ -38,28 +38,8 @@ impl fmt::Debug for SubscriptionId {
     }
 }
 
-/// Provides random hex identifier with a certain length
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct HexIdProvider {
-    len: usize,
-}
-
-impl HexIdProvider {
-    /// Generates a random hex encoded Id
-    pub fn generate(&self) -> String {
-        let id: String =
-            (&mut rng()).sample_iter(Alphanumeric).map(char::from).take(self.len).collect();
-        hex::encode_prefixed(id)
-    }
-}
-
-impl Default for HexIdProvider {
-    fn default() -> Self {
-        Self { len: 16 }
-    }
-}
-
 /// Returns a new random hex identifier
 pub fn hex_id() -> String {
-    HexIdProvider::default().generate()
+    let id: String = (&mut rng()).sample_iter(Alphanumeric).map(char::from).take(16).collect();
+    hex::encode_prefixed(id)
 }
