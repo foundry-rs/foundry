@@ -9,7 +9,10 @@ use crate::{
 };
 use alloy_consensus::TxReceipt;
 use alloy_network::{AnyRpcTransaction, Network};
-use alloy_primitives::{TxHash, map::HashMap};
+use alloy_primitives::{
+    TxHash,
+    map::{B256Set, HashMap},
+};
 use alloy_rpc_types::{Filter, FilteredParams, Log};
 use anvil_core::eth::subscription::SubscriptionId;
 use anvil_rpc::response::ResponseResult;
@@ -212,20 +215,31 @@ where
     /// Returns all the logs since the last time this filter was polled
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Vec<Log> {
         let mut logs = self.historic.take().unwrap_or_default();
+        // Unwinds queue their removed logs before dropping blocks, so a block found missing here
+        // has its removed logs in this same drain.
+        let mut skipped = B256Set::default();
         while let Poll::Ready(Some(notification)) = self.blocks.poll_next_unpin(cx) {
             match notification {
                 ChainNotification::Block(block) => {
-                    if let Some(block_logs) =
-                        self.storage.with_block_and_receipts(block.hash, |block, receipts| {
-                            filter_logs_ref(block, receipts, &self.filter)
-                        })
-                    {
-                        logs.extend(block_logs)
+                    match self.storage.with_block_and_receipts(block.hash, |block, receipts| {
+                        filter_logs_ref(block, receipts, &self.filter)
+                    }) {
+                        Some(block_logs) => {
+                            skipped.remove(&block.hash);
+                            logs.extend(block_logs)
+                        }
+                        // The block was unwound before this poll, so its logs were never
+                        // returned and its removed logs are dropped too.
+                        None => {
+                            skipped.insert(block.hash);
+                        }
                     }
                 }
-                ChainNotification::RemovedLogs(removed) => {
-                    logs.extend(filter_removed_logs(&removed, &self.filter))
-                }
+                ChainNotification::RemovedLogs(removed) => logs.extend(
+                    filter_removed_logs(&removed, &self.filter)
+                        .into_iter()
+                        .filter(|log| !log.block_hash.is_some_and(|hash| skipped.contains(&hash))),
+                ),
             }
         }
         logs
