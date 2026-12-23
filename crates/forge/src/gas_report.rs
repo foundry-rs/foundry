@@ -5,10 +5,7 @@ use crate::{
     traces::{CallTraceArena, CallTraceDecoder, CallTraceNode},
 };
 use alloy_primitives::{Address, map::HashSet};
-use comfy_table::{
-    Cell, CellAlignment, Color, Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
+use comfy_table::{Cell, CellAlignment, Color, Table};
 use foundry_common::{TestFunctionExt, calc, get_contract_name, shell};
 use foundry_evm::traces::CallKind;
 use serde::{Deserialize, Serialize};
@@ -229,12 +226,7 @@ fn format_table_output(contract: &ContractInfo, name: &str) -> Table {
         }
     };
 
-    let mut table = Table::new();
-    if shell::is_markdown() {
-        table.load_style(ASCII_MARKDOWN);
-    } else {
-        table.load_style(ASCII_FULL.with_rounded_corners());
-    }
+    let mut table = shell::table();
     table.set_header(vec![Cell::new(format!("{name} Contract")).fg(Color::Magenta)]);
     table.add_row(vec![
         Cell::new("Deployment Cost").fg(Color::Cyan),

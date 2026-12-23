@@ -12,8 +12,8 @@ use alloy_eips::{
     eip7840::BlobParams,
 };
 use alloy_network::{
-    AnyRpcTransaction, AnyTxEnvelope, EthereumWallet, ReceiptResponse, TransactionBuilder,
-    TransactionBuilder4844,
+    AnyNetwork, AnyRpcTransaction, AnyTxEnvelope, EthereumWallet, ReceiptResponse,
+    TransactionBuilder, TransactionBuilder4844,
 };
 use alloy_primitives::{Address, B256, Bytes, U256, b256};
 use alloy_provider::{Provider, ProviderBuilder};
@@ -21,16 +21,45 @@ use alloy_rpc_types::{Authorization, BlockId, TransactionRequest, trace::parity:
 use alloy_serde::WithOtherFields;
 use alloy_signer::SignerSync;
 use anvil::{NodeConfig, eth::backend::env::BlobExcessGasAndPrice, spawn};
+use foundry_common::provider::RetryProvider;
 use foundry_evm_hardforks::EthereumHardfork;
 use foundry_test_utils::rpc;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::timeout;
 
+fn config(hardfork: EthereumHardfork) -> NodeConfig {
+    NodeConfig::test().with_hardfork(Some(hardfork.into()))
+}
+
+fn build_sidecar(data: &[u8]) -> BlobTransactionSidecar {
+    SidecarBuilder::<SimpleCoder>::from_slice(data).build().unwrap()
+}
+
+/// A blob transaction with nonce 0, priced at the node's suggested fees.
+async fn blob_tx(
+    provider: &RetryProvider,
+    from: Address,
+    to: Address,
+    sidecar: BlobTransactionSidecar,
+) -> WithOtherFields<TransactionRequest> {
+    let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
+    let gas_price = provider.get_gas_price().await.unwrap();
+    WithOtherFields::new(
+        TransactionRequest::default()
+            .with_from(from)
+            .with_to(to)
+            .with_nonce(0)
+            .with_max_fee_per_blob_gas(gas_price + 1)
+            .with_max_fee_per_gas(eip1559_est.max_fee_per_gas)
+            .with_max_priority_fee_per_gas(eip1559_est.max_priority_fee_per_gas)
+            .with_blob_sidecar_4844(sidecar),
+    )
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn non_blob_receipt_omits_blob_fields() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = handle.dev_accounts().collect::<Vec<_>>();
 
@@ -43,31 +72,16 @@ async fn non_blob_receipt_omits_blob_fields() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_send_eip4844_transaction() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (api, handle) = spawn(node_config).await;
+    let (api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
 
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
     let from = wallets[0].address();
     let to = wallets[1].address();
     let provider = http_provider(&handle.http_endpoint());
 
-    let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
-    let gas_price = provider.get_gas_price().await.unwrap();
-
-    let sidecar: SidecarBuilder<SimpleCoder> = SidecarBuilder::from_slice(b"Hello World");
-
-    let sidecar = sidecar.build().unwrap();
-    let tx = TransactionRequest::default()
-        .with_from(from)
-        .with_to(to)
-        .with_nonce(0)
-        .with_max_fee_per_blob_gas(gas_price + 1)
-        .with_max_fee_per_gas(eip1559_est.max_fee_per_gas)
-        .with_max_priority_fee_per_gas(eip1559_est.max_priority_fee_per_gas)
-        .with_blob_sidecar_4844(sidecar)
-        .value(U256::from(5));
-
-    let tx = WithOtherFields::new(tx);
+    let sidecar = build_sidecar(b"Hello World");
+    let mut tx = blob_tx(&provider, from, to, sidecar).await;
+    tx.value = Some(U256::from(5));
 
     let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
 
@@ -126,8 +140,7 @@ async fn can_send_eip4844_transaction_fork() {
     let alice = accounts[0];
     let bob = accounts[1];
 
-    let sidecar: SidecarBuilder<SimpleCoder> = SidecarBuilder::from_slice(b"Blobs are fun!");
-    let sidecar: BlobTransactionSidecar = sidecar.build().unwrap();
+    let sidecar = build_sidecar(b"Blobs are fun!");
 
     let tx = TransactionRequest::default()
         .with_from(alice)
@@ -153,8 +166,7 @@ async fn can_send_eip4844_transaction_eth_send_transaction() {
     let alice = accounts[0];
     let bob = accounts[1];
 
-    let sidecar: SidecarBuilder<SimpleCoder> = SidecarBuilder::from_slice(b"Blobs are fun!");
-    let sidecar: BlobTransactionSidecar = sidecar.build().unwrap();
+    let sidecar = build_sidecar(b"Blobs are fun!");
 
     let tx = TransactionRequest::default()
         .with_from(alice)
@@ -171,7 +183,7 @@ async fn can_send_eip4844_transaction_eth_send_transaction() {
 // <https://github.com/foundry-rs/foundry/issues/13217>
 #[tokio::test(flavor = "multi_thread")]
 async fn can_send_eip4844_transaction_with_eip7594_sidecar_format() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Osaka.into()));
+    let node_config = config(EthereumHardfork::Osaka);
     let (api, handle) = spawn(node_config).await;
     let provider = ProviderBuilder::new().connect(handle.http_endpoint().as_str()).await.unwrap();
     let accounts = provider.get_accounts().await.unwrap();
@@ -193,8 +205,7 @@ async fn can_send_eip4844_transaction_with_eip7594_sidecar_format() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_send_multiple_blobs_in_one_tx() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
 
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
 
@@ -203,23 +214,9 @@ async fn can_send_multiple_blobs_in_one_tx() {
 
     let provider = http_provider(&handle.http_endpoint());
 
-    let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
-    let gas_price = provider.get_gas_price().await.unwrap();
-
     let large_data = vec![1u8; DATA_GAS_PER_BLOB as usize * 5]; // 131072 is DATA_GAS_PER_BLOB and also BYTE_PER_BLOB
-    let sidecar: SidecarBuilder<SimpleCoder> = SidecarBuilder::from_slice(&large_data);
-
-    let sidecar = sidecar.build().unwrap();
-
-    let tx = TransactionRequest::default()
-        .with_from(from)
-        .with_to(to)
-        .with_nonce(0)
-        .with_max_fee_per_blob_gas(gas_price + 1)
-        .with_max_fee_per_gas(eip1559_est.max_fee_per_gas)
-        .with_max_priority_fee_per_gas(eip1559_est.max_priority_fee_per_gas)
-        .with_blob_sidecar_4844(sidecar);
-    let tx = WithOtherFields::new(tx);
+    let sidecar = build_sidecar(&large_data);
+    let tx = blob_tx(&provider, from, to, sidecar).await;
 
     let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
 
@@ -229,8 +226,7 @@ async fn can_send_multiple_blobs_in_one_tx() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cannot_exceed_six_blobs() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
 
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
 
@@ -239,23 +235,9 @@ async fn cannot_exceed_six_blobs() {
 
     let provider = http_provider(&handle.http_endpoint());
 
-    let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
-    let gas_price = provider.get_gas_price().await.unwrap();
-
     let large_data = vec![1u8; DATA_GAS_PER_BLOB as usize * 6]; // 131072 is DATA_GAS_PER_BLOB and also BYTE_PER_BLOB
-    let sidecar: SidecarBuilder<SimpleCoder> = SidecarBuilder::from_slice(&large_data);
-
-    let sidecar = sidecar.build().unwrap();
-
-    let tx = TransactionRequest::default()
-        .with_from(from)
-        .with_to(to)
-        .with_nonce(0)
-        .with_max_fee_per_blob_gas(gas_price + 1)
-        .with_max_fee_per_gas(eip1559_est.max_fee_per_gas)
-        .with_max_priority_fee_per_gas(eip1559_est.max_priority_fee_per_gas)
-        .with_blob_sidecar_4844(sidecar);
-    let tx = WithOtherFields::new(tx);
+    let sidecar = build_sidecar(&large_data);
+    let tx = blob_tx(&provider, from, to, sidecar).await;
 
     let err = provider.send_transaction(tx).await.unwrap_err();
 
@@ -264,8 +246,7 @@ async fn cannot_exceed_six_blobs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_mine_blobs_when_exceeds_max_blobs() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (api, handle) = spawn(node_config).await;
+    let (api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
 
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
@@ -335,8 +316,7 @@ async fn can_mine_blobs_when_exceeds_max_blobs() {
 /// Blob txs deferred because the block ran out of blob gas must be auto mined in the next block.
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_mine_retries_blob_tx_exceeding_max_blobs() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (api, handle) = spawn(node_config).await;
+    let (api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
 
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
@@ -352,7 +332,7 @@ async fn auto_mine_retries_blob_tx_exceeding_max_blobs() {
     let mut pending = Vec::new();
     for (nonce, blob_data_len) in [3, 2].into_iter().enumerate() {
         let data = vec![1u8; DATA_GAS_PER_BLOB as usize * blob_data_len];
-        let sidecar = SidecarBuilder::<SimpleCoder>::from_slice(&data).build().unwrap();
+        let sidecar = build_sidecar(&data);
         let tx = TransactionRequest::default()
             .with_from(from)
             .with_to(to)
@@ -379,8 +359,7 @@ async fn auto_mine_retries_blob_tx_exceeding_max_blobs() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_check_blob_fields_on_genesis() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
 
     let provider = http_provider(&handle.http_endpoint());
 
@@ -390,67 +369,28 @@ async fn can_check_blob_fields_on_genesis() {
     assert_eq!(block.header.excess_blob_gas, Some(0));
 }
 
-#[expect(clippy::disallowed_macros)]
 #[tokio::test(flavor = "multi_thread")]
 async fn can_correctly_estimate_blob_gas_with_recommended_fillers() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
+    assert_estimates_blob_gas_with_recommended_fillers(http_provider(&handle.http_endpoint()))
+        .await;
+}
 
-    let provider = http_provider(&handle.http_endpoint());
-
-    let accounts = provider.get_accounts().await.unwrap();
-    let alice = accounts[0];
-    let bob = accounts[1];
-
-    let sidecar: SidecarBuilder<SimpleCoder> = SidecarBuilder::from_slice(b"Blobs are fun!");
-    let sidecar = sidecar.build().unwrap();
-
-    let tx = TransactionRequest::default().with_to(bob).with_blob_sidecar_4844(sidecar);
-    let tx = WithOtherFields::new(tx);
-
-    // Send the transaction and wait for the broadcast.
-    let pending_tx = provider.send_transaction(tx).await.unwrap();
-
-    println!("Pending transaction... {}", pending_tx.tx_hash());
-
-    // Wait for the transaction to be included and get the receipt.
-    let receipt = pending_tx.get_receipt().await.unwrap();
-
-    // Grab the processed transaction.
-    let tx = provider.get_transaction_by_hash(receipt.transaction_hash).await.unwrap().unwrap();
-
-    println!(
-        "Transaction included in block {}",
-        receipt.block_number.expect("Failed to get block number")
-    );
-
-    assert!(tx.max_fee_per_blob_gas().unwrap() >= BLOB_TX_MIN_BLOB_GASPRICE);
-    assert_eq!(receipt.from, alice);
-    assert_eq!(receipt.to, Some(bob));
-    assert_eq!(
-        receipt.blob_gas_used.expect("Expected to be EIP-4844 transaction"),
-        DATA_GAS_PER_BLOB
-    );
+#[tokio::test(flavor = "multi_thread")]
+async fn can_correctly_estimate_blob_gas_with_recommended_fillers_with_signer() {
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
+    let wallet: EthereumWallet = handle.dev_wallets().next().unwrap().into();
+    let provider = http_provider_with_signer(&handle.http_endpoint(), wallet);
+    assert_estimates_blob_gas_with_recommended_fillers(provider).await;
 }
 
 #[expect(clippy::disallowed_macros)]
-#[tokio::test(flavor = "multi_thread")]
-async fn can_correctly_estimate_blob_gas_with_recommended_fillers_with_signer() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
-
-    let signer = handle.dev_wallets().next().unwrap();
-    let wallet: EthereumWallet = signer.clone().into();
-
-    let provider = http_provider_with_signer(&handle.http_endpoint(), wallet);
-
+async fn assert_estimates_blob_gas_with_recommended_fillers(provider: impl Provider<AnyNetwork>) {
     let accounts = provider.get_accounts().await.unwrap();
     let alice = accounts[0];
     let bob = accounts[1];
 
-    let sidecar: SidecarBuilder<SimpleCoder> = SidecarBuilder::from_slice(b"Blobs are fun!");
-    let sidecar = sidecar.build().unwrap();
-
+    let sidecar = build_sidecar(b"Blobs are fun!");
     let tx = TransactionRequest::default().with_to(bob).with_blob_sidecar_4844(sidecar);
     let tx = WithOtherFields::new(tx);
 
@@ -481,8 +421,7 @@ async fn can_correctly_estimate_blob_gas_with_recommended_fillers_with_signer() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rejects_malformed_eip4844_transaction() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
 
     let err = handle.http_provider().send_raw_transaction(&[EIP4844_TX_TYPE_ID]).await.unwrap_err();
 
@@ -493,9 +432,7 @@ async fn rejects_malformed_eip4844_transaction() {
 #[tokio::test]
 async fn can_bypass_sidecar_requirement() {
     crate::init_tracing();
-    let node_config = NodeConfig::test()
-        .with_hardfork(Some(EthereumHardfork::Cancun.into()))
-        .with_auto_impersonate(true);
+    let node_config = config(EthereumHardfork::Cancun).with_auto_impersonate(true);
     let (api, handle) = spawn(node_config).await;
     let provider = http_provider(&handle.http_endpoint());
 
@@ -540,31 +477,16 @@ async fn can_bypass_sidecar_requirement() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_get_blobs_by_versioned_hash() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
-    let (api, handle) = spawn(node_config).await;
+    let (api, handle) = spawn(config(EthereumHardfork::Prague)).await;
 
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
     let from = wallets[0].address();
     let to = wallets[1].address();
     let provider = http_provider(&handle.http_endpoint());
 
-    let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
-    let gas_price = provider.get_gas_price().await.unwrap();
-
-    let sidecar: SidecarBuilder<SimpleCoder> = SidecarBuilder::from_slice(b"Hello World");
-
-    let sidecar: BlobTransactionSidecar = sidecar.build().unwrap();
-    let tx = TransactionRequest::default()
-        .with_from(from)
-        .with_to(to)
-        .with_nonce(0)
-        .with_max_fee_per_blob_gas(gas_price + 1)
-        .with_max_fee_per_gas(eip1559_est.max_fee_per_gas)
-        .with_max_priority_fee_per_gas(eip1559_est.max_priority_fee_per_gas)
-        .with_blob_sidecar_4844(sidecar.clone())
-        .value(U256::from(5));
-
-    let tx = WithOtherFields::new(tx);
+    let sidecar = build_sidecar(b"Hello World");
+    let mut tx = blob_tx(&provider, from, to, sidecar.clone()).await;
+    tx.value = Some(U256::from(5));
 
     let _receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
 
@@ -576,31 +498,16 @@ async fn can_get_blobs_by_versioned_hash() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_get_blobs_by_tx_hash() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
-    let (api, handle) = spawn(node_config).await;
+    let (api, handle) = spawn(config(EthereumHardfork::Prague)).await;
 
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
     let from = wallets[0].address();
     let to = wallets[1].address();
     let provider = http_provider(&handle.http_endpoint());
 
-    let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
-    let gas_price = provider.get_gas_price().await.unwrap();
-
-    let sidecar: SidecarBuilder<SimpleCoder> = SidecarBuilder::from_slice(b"Hello World");
-
-    let sidecar: BlobTransactionSidecar = sidecar.build().unwrap();
-    let tx = TransactionRequest::default()
-        .with_from(from)
-        .with_to(to)
-        .with_nonce(0)
-        .with_max_fee_per_blob_gas(gas_price + 1)
-        .with_max_fee_per_gas(eip1559_est.max_fee_per_gas)
-        .with_max_priority_fee_per_gas(eip1559_est.max_priority_fee_per_gas)
-        .with_blob_sidecar_4844(sidecar.clone())
-        .value(U256::from(5));
-
-    let tx = WithOtherFields::new(tx);
+    let sidecar = build_sidecar(b"Hello World");
+    let mut tx = blob_tx(&provider, from, to, sidecar.clone()).await;
+    tx.value = Some(U256::from(5));
     let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
     let hash = receipt.transaction_hash;
     api.anvil_set_auto_mine(true).await.unwrap();
@@ -610,13 +517,11 @@ async fn can_get_blobs_by_tx_hash() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn simulate_v1_derives_blob_hashes_from_sidecars() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
     let contract = Address::with_last_byte(0x42);
-    let sidecar: BlobTransactionSidecar =
-        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let versioned_hash = sidecar.versioned_hash_for_blob(0).unwrap();
     let request = TransactionRequest::default()
         .with_from(accounts[0])
@@ -649,8 +554,7 @@ async fn simulate_v1_derives_blob_hashes_from_sidecars() {
 // calls with a cap and non-blob calls see the block's blob base fee.
 #[tokio::test(flavor = "multi_thread")]
 async fn call_defaults_blob_fee_cap_to_zero() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (api, handle) = spawn(node_config).await;
+    let (api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
 
@@ -662,8 +566,7 @@ async fn call_defaults_blob_fee_cap_to_zero() {
     let blob_base_fee = U256::from(provider.get_blob_base_fee().await.unwrap());
     assert!(!blob_base_fee.is_zero());
 
-    let sidecar: BlobTransactionSidecar =
-        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let blob_call = TransactionRequest {
         from: Some(accounts[0]),
         to: Some(contract.into()),
@@ -715,13 +618,11 @@ async fn call_defaults_blob_fee_cap_to_zero() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn simulate_v1_defaults_blob_fee_cap_to_zero() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
     let contract = Address::with_last_byte(0x42);
-    let sidecar: BlobTransactionSidecar =
-        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let request = TransactionRequest {
         from: Some(accounts[0]),
         to: Some(contract.into()),
@@ -830,7 +731,7 @@ async fn simulate_v1_defaults_blob_fee_cap_to_zero() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn simulate_v1_executes_the_canonical_transaction_type() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Berlin.into()));
+    let node_config = config(EthereumHardfork::Berlin);
     let (_api, handle) = spawn(node_config).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
@@ -853,13 +754,11 @@ async fn simulate_v1_executes_the_canonical_transaction_type() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn simulate_v1_only_accounts_blobs_for_canonical_eip4844_transactions() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Prague)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let sidecar: BlobTransactionSidecar =
-        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let authorization =
         Authorization { chain_id: U256::from(31337), address: accounts[2], nonce: 0 };
     let signature = wallets[1].sign_hash_sync(&authorization.signature_hash()).unwrap();
@@ -886,12 +785,10 @@ async fn simulate_v1_only_accounts_blobs_for_canonical_eip4844_transactions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn simulate_v1_uses_canonical_blob_transaction_root() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
-    let sidecar: BlobTransactionSidecar =
-        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let request = TransactionRequest {
         from: Some(accounts[0]),
         to: Some(accounts[1].into()),
@@ -917,12 +814,10 @@ async fn simulate_v1_uses_canonical_blob_transaction_root() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn simulate_v1_rejects_cumulative_blob_gas_overflow() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
-    let sidecar: BlobTransactionSidecar =
-        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let versioned_hash = sidecar.versioned_hash_for_blob(0).unwrap();
     let full_request = TransactionRequest {
         from: Some(accounts[0]),
@@ -967,8 +862,7 @@ async fn simulate_v1_uses_bpo_blob_gas_limits() {
         let (_api, handle) = spawn(node_config).await;
         let provider = http_provider(&handle.http_endpoint());
         let accounts = provider.get_accounts().await.unwrap();
-        let sidecar: BlobTransactionSidecar =
-            SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+        let sidecar = build_sidecar(b"Hello World");
         let versioned_hash = sidecar.versioned_hash_for_blob(0).unwrap();
         let request = |blob_count| TransactionRequest {
             from: Some(accounts[0]),
@@ -994,14 +888,7 @@ async fn simulate_v1_uses_bpo_blob_gas_limits() {
             format!("0x{:x}", blob_params.max_blob_gas_per_block())
         );
 
-        let mut over_limit_calls = (0..max_blobs.div_ceil(blob_params.max_blobs_per_tx as usize))
-            .map(|idx| {
-                request(
-                    (max_blobs - idx * blob_params.max_blobs_per_tx as usize)
-                        .min(blob_params.max_blobs_per_tx as usize),
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut over_limit_calls = calls;
         over_limit_calls.push(request(1));
         let payload = json!({"blockStateCalls": [{"calls": over_limit_calls}]});
         let response: Result<Value, _> =
@@ -1022,8 +909,7 @@ async fn simulate_v1_updates_blob_schedule_at_bpo_timestamp() {
     let (_api, handle) = spawn(node_config).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
-    let sidecar: BlobTransactionSidecar =
-        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let versioned_hash = sidecar.versioned_hash_for_blob(0).unwrap();
     let request = |blob_count| TransactionRequest {
         from: Some(accounts[0]),
@@ -1053,12 +939,10 @@ async fn simulate_v1_updates_blob_schedule_at_bpo_timestamp() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn simulate_v1_advances_excess_blob_gas() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (_api, handle) = spawn(node_config).await;
+    let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
-    let sidecar: BlobTransactionSidecar =
-        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let versioned_hash = sidecar.versioned_hash_for_blob(0).unwrap();
     let request = |blob_count| TransactionRequest {
         from: Some(accounts[0]),
@@ -1086,8 +970,7 @@ async fn simulate_v1_advances_excess_blob_gas() {
 // only for requests that execute as blob transactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn estimate_gas_reserves_blob_fee() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
-    let (api, handle) = spawn(node_config).await;
+    let (api, handle) = spawn(config(EthereumHardfork::Prague)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
@@ -1116,8 +999,7 @@ async fn estimate_gas_reserves_blob_fee() {
 
     // A sidecar-only request reserves the blob fee for the hashes its sidecar commits to. Input
     // data keeps it off the plain transfer path, so the balance caps the estimate.
-    let sidecar: BlobTransactionSidecar =
-        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let tx = TransactionRequest {
         max_fee_per_blob_gas: Some(2_000_000_000),
         blob_versioned_hashes: None,
@@ -1143,8 +1025,7 @@ async fn estimate_gas_reserves_blob_fee() {
 // A legacy gas price prices a blob call, with its blob fee cap priced separately.
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_blob_call_runs_at_gas_price() {
-    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
-    let (api, handle) = spawn(node_config).await;
+    let (api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
 
@@ -1153,8 +1034,7 @@ async fn legacy_blob_call_runs_at_gas_price() {
     api.anvil_set_code(contract, Bytes::from_static(&[0x3a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]))
         .await
         .unwrap();
-    let sidecar: BlobTransactionSidecar =
-        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let gas_price = 2_000_000_000u128;
     let request = WithOtherFields::new(TransactionRequest {
         from: Some(accounts[0]),
@@ -1176,7 +1056,7 @@ async fn legacy_blob_call_runs_at_gas_price() {
 // Prague's update fraction gives 7 wei while Cancun's would give 19 wei.
 #[tokio::test(flavor = "multi_thread")]
 async fn blob_fees_use_active_blob_params() {
-    let node_config = || NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
+    let node_config = || config(EthereumHardfork::Prague);
     let (api, handle) = spawn(node_config()).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
@@ -1187,7 +1067,7 @@ async fn blob_fees_use_active_blob_params() {
         blob_update_fraction,
     ));
 
-    let sidecar = SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let tx = TransactionRequest::default()
         .with_from(accounts[0])
         .with_to(accounts[1])
@@ -1220,8 +1100,7 @@ async fn rejects_blob_fee_cap_without_blob_hashes() {
         max_fee_per_blob_gas: Some(1),
         ..Default::default()
     };
-    let sidecar: BlobTransactionSidecar =
-        SidecarBuilder::<SimpleCoder>::from_slice(b"Hello World").build().unwrap();
+    let sidecar = build_sidecar(b"Hello World");
     let empty_sidecar = BlobTransactionSidecar::new(vec![], vec![], vec![]);
     let all = ["eth_call", "eth_estimateGas", "eth_createAccessList"].as_slice();
 

@@ -24,11 +24,30 @@ use std::{
     thread,
 };
 
+const HASH: B256 = B256::repeat_byte(1);
+
+const ADDRESS: Address = Address::repeat_byte(1);
+
 fn database(hash: B256) -> BlockchainDb {
     BlockchainDb::new(
         BlockchainDbMeta::new(BlockEnv::default(), "http://localhost:8545".to_string())
             .with_fork_identity(hash, B256::ZERO),
         None,
+    )
+}
+
+fn assert_cache_empty(db: &BlockchainDb) {
+    assert!(db.accounts().read().is_empty());
+    assert!(db.storage().read().is_empty());
+}
+
+fn rpc_block(hash: B256, header: AnyHeader, transactions: Vec<B256>) -> AnyRpcBlock {
+    AnyRpcBlock::new(
+        Block::new(
+            AnyRpcHeader { hash, inner: header, ..Default::default() },
+            BlockTransactions::Hashes(transactions),
+        )
+        .into(),
     )
 }
 
@@ -81,24 +100,22 @@ fn fork_config(asserter: Asserter, block_hash: B256) -> ClientForkConfig {
 
 #[tokio::test]
 async fn fork_bal_skips_ineligible_sources_and_mismatched_cache() {
-    let hash = B256::repeat_byte(1);
     for (mutable, multiple, wrong_block) in
         [(true, false, false), (false, true, false), (false, false, true)]
     {
         let asserter = Asserter::new();
-        let mut config = fork_config(asserter.clone(), hash);
+        let mut config = fork_config(asserter.clone(), HASH);
         config.state_is_mutable = mutable;
         if multiple {
             config.fork_urls.push("http://localhost:8546".to_string());
         }
         asserter.push_success(&serde_json::Value::Null);
-        let db = database(if wrong_block { B256::ZERO } else { hash });
+        let db = database(if wrong_block { B256::ZERO } else { HASH });
 
         config.prefill_cache(&db).await;
 
         assert_eq!(asserter.read_q().len(), 1, "ineligible sources must not issue prefill RPCs");
-        assert!(db.accounts().read().is_empty());
-        assert!(db.storage().read().is_empty());
+        assert_cache_empty(&db);
     }
 }
 
@@ -138,8 +155,6 @@ fn rpc_error(asserter: &Asserter, code: i64) {
 
 #[tokio::test]
 async fn fork_bal_prefill_validates_before_caching() {
-    let hash = B256::repeat_byte(1);
-    let address = Address::repeat_byte(1);
     for (bad_commitment, wrong_hash, identity_code) in [
         (false, false, -32601),
         (true, false, -32601),
@@ -148,29 +163,23 @@ async fn fork_bal_prefill_validates_before_caching() {
         (false, false, 0),
     ] {
         let asserter = Asserter::new();
-        let config = fork_config(asserter.clone(), hash);
-        let bal = vec![complete_account(address, bytes!("6000")).with_storage_change(
+        let config = fork_config(asserter.clone(), HASH);
+        let bal = vec![complete_account(ADDRESS, bytes!("6000")).with_storage_change(
             SlotChanges::new(U256::ONE, vec![StorageChange::new(index(1), U256::ONE)]),
         )];
-        let block = AnyRpcBlock::new(
-            Block::new(
-                AnyRpcHeader {
-                    hash: if wrong_hash { B256::ZERO } else { hash },
-                    inner: AnyHeader {
-                        number: config.block_number,
-                        timestamp: config.timestamp,
-                        block_access_list_hash: Some(if bad_commitment {
-                            B256::ZERO
-                        } else {
-                            compute_block_access_list_hash(&bal)
-                        }),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                BlockTransactions::Hashes(vec![B256::repeat_byte(2)]),
-            )
-            .into(),
+        let block = rpc_block(
+            if wrong_hash { B256::ZERO } else { HASH },
+            AnyHeader {
+                number: config.block_number,
+                timestamp: config.timestamp,
+                block_access_list_hash: Some(if bad_commitment {
+                    B256::ZERO
+                } else {
+                    compute_block_access_list_hash(&bal)
+                }),
+                ..Default::default()
+            },
+            vec![B256::repeat_byte(2)],
         );
         asserter.push_success(&bal);
         asserter.push_success(&block);
@@ -181,18 +190,17 @@ async fn fork_bal_prefill_validates_before_caching() {
                 rpc_error(&asserter, identity_code);
             }
         }
-        let db = database(hash);
+        let db = database(HASH);
 
         config.prefill_cache(&db).await;
 
         assert!(asserter.read_q().is_empty());
         if bad_commitment || wrong_hash || identity_code != -32601 {
-            assert!(db.accounts().read().is_empty());
-            assert!(db.storage().read().is_empty());
+            assert_cache_empty(&db);
         } else {
-            assert_eq!(db.storage().read()[&address][&U256::ONE], U256::ONE);
+            assert_eq!(db.storage().read()[&ADDRESS][&U256::ONE], U256::ONE);
             let accounts = db.accounts().read();
-            let account = &accounts[&address];
+            let account = &accounts[&ADDRESS];
             assert_eq!(account.balance, U256::from(42));
             assert_eq!(account.nonce, 3);
             assert_eq!(account.code.as_ref().unwrap(), &bytes!("6000"));
@@ -202,10 +210,9 @@ async fn fork_bal_prefill_validates_before_caching() {
 
 #[tokio::test]
 async fn fork_bal_unavailable_does_not_fetch_block_or_change_cache() {
-    let hash = B256::repeat_byte(1);
     for error in [None, Some(-32603), Some(-32601)] {
         let asserter = Asserter::new();
-        let config = fork_config(asserter.clone(), hash);
+        let config = fork_config(asserter.clone(), HASH);
         if let Some(code) = error {
             rpc_error(&asserter, code);
         }
@@ -214,7 +221,7 @@ async fn fork_bal_unavailable_does_not_fetch_block_or_change_cache() {
         }
         // A following response must stay untouched when no BAL is available.
         asserter.push_success(&serde_json::Value::Null);
-        let db = database(hash);
+        let db = database(HASH);
         db.storage().write().entry(Address::ZERO).or_default().insert(U256::ZERO, U256::ONE);
         let storage = db.storage().read().clone();
 
@@ -228,11 +235,9 @@ async fn fork_bal_unavailable_does_not_fetch_block_or_change_cache() {
 
 #[test]
 fn fork_bal_seed_preserves_storage_boundaries() {
-    let hash = B256::repeat_byte(1);
-    let address = Address::repeat_byte(1);
     let slot = U256::ONE;
     let system_slot = U256::from(2);
-    let account = AccountChanges::new(address)
+    let account = AccountChanges::new(ADDRESS)
         .with_storage_change(SlotChanges::new(
             slot,
             vec![
@@ -245,39 +250,36 @@ fn fork_bal_seed_preserves_storage_boundaries() {
             system_slot,
             vec![StorageChange::new(index(0), U256::from(5))],
         ));
-    let db = database(hash);
+    let db = database(HASH);
 
     cache_bal(db.db(), vec![account]);
 
     let storage = db.storage().read();
-    assert_eq!(storage[&address][&slot], U256::ZERO);
-    assert_eq!(storage[&address][&system_slot], U256::from(5));
+    assert_eq!(storage[&ADDRESS][&slot], U256::ZERO);
+    assert_eq!(storage[&ADDRESS][&system_slot], U256::from(5));
     assert!(db.accounts().read().is_empty());
 
     let post_execution_slot = U256::from(3);
-    let post_execution = AccountChanges::new(address).with_storage_change(SlotChanges::new(
+    let post_execution = AccountChanges::new(ADDRESS).with_storage_change(SlotChanges::new(
         post_execution_slot,
         vec![StorageChange::new(index(1), U256::from(42))],
     ));
-    let db = database(hash);
+    let db = database(HASH);
     validate_bal(&vec![post_execution.clone()], 0, None).unwrap();
     cache_bal(db.db(), vec![post_execution]);
-    assert_eq!(db.storage().read()[&address][&post_execution_slot], U256::from(42));
+    assert_eq!(db.storage().read()[&ADDRESS][&post_execution_slot], U256::from(42));
 }
 
 #[test]
 fn fork_bal_seed_leaves_partial_accounts_and_reads_unknown() {
-    let hash = B256::repeat_byte(1);
-    let address = Address::repeat_byte(1);
-    let account = AccountChanges::new(address)
+    let account = AccountChanges::new(ADDRESS)
         .with_balance_change(BalanceChange::new(index(1), U256::from(42)))
         .with_storage_read(U256::from(2));
-    let db = database(hash);
+    let db = database(HASH);
 
     cache_bal(db.db(), vec![account]);
 
-    assert!(db.accounts().read().is_empty());
-    assert!(db.storage().read().is_empty());
+    assert_cache_empty(&db);
 }
 
 fn complete_account(address: Address, code: Bytes) -> AccountChanges {
@@ -289,9 +291,7 @@ fn complete_account(address: Address, code: Bytes) -> AccountChanges {
 
 #[test]
 fn fork_bal_seed_preserves_cached_values_and_merges_slots() {
-    let hash = B256::repeat_byte(1);
-    let address = Address::repeat_byte(1);
-    let account = complete_account(address, Bytes::new())
+    let account = complete_account(ADDRESS, Bytes::new())
         .with_storage_change(SlotChanges::new(
             U256::ONE,
             vec![StorageChange::new(index(1), U256::from(11))],
@@ -300,20 +300,20 @@ fn fork_bal_seed_preserves_cached_values_and_merges_slots() {
             U256::from(2),
             vec![StorageChange::new(index(1), U256::from(22))],
         ));
-    let db = database(hash);
+    let db = database(HASH);
     let cached_account =
         foundry_fork_db::AccountInfo { balance: U256::from(99), ..Default::default() };
-    db.accounts().write().insert(address, cached_account.clone());
+    db.accounts().write().insert(ADDRESS, cached_account.clone());
     db.storage().write().insert(
-        address,
+        ADDRESS,
         [(U256::ONE, U256::from(101)), (U256::from(3), U256::from(303))].into_iter().collect(),
     );
 
     cache_bal(db.db(), vec![account]);
 
-    assert_eq!(db.accounts().read()[&address], cached_account);
+    assert_eq!(db.accounts().read()[&ADDRESS], cached_account);
     assert_eq!(
-        db.storage().read()[&address],
+        db.storage().read()[&ADDRESS],
         [
             (U256::ONE, U256::from(101)),
             (U256::from(2), U256::from(22)),
@@ -326,17 +326,16 @@ fn fork_bal_seed_preserves_cached_values_and_merges_slots() {
 
 #[test]
 fn fork_bal_seed_keeps_final_account_code() {
-    let address = Address::repeat_byte(1);
     let delegation = bytes!("ef01000000000000000000000000000000000000000042");
     for code in [bytes!("6000"), delegation, Bytes::new()] {
         let db = database(B256::ZERO);
-        let account = complete_account(address, bytes!("6001"))
+        let account = complete_account(ADDRESS, bytes!("6001"))
             .with_code_change(CodeChange::new(index(2), code.clone()));
 
         cache_bal(db.db(), vec![account]);
 
         let accounts = db.accounts().read();
-        let account = &accounts[&address];
+        let account = &accounts[&ADDRESS];
         assert_eq!(account.balance, U256::from(42));
         assert_eq!(account.nonce, 3);
         assert_eq!(account.code_hash, alloy_primitives::keccak256(&code));
@@ -346,8 +345,7 @@ fn fork_bal_seed_keeps_final_account_code() {
 
 #[test]
 fn fork_bal_seed_rejects_invalid_structure_hash_and_bytecode() {
-    let address = Address::repeat_byte(1);
-    let valid = vec![complete_account(address, Bytes::new())];
+    let valid = vec![complete_account(ADDRESS, Bytes::new())];
     let commitment = compute_block_access_list_hash(&valid);
     assert!(validate_bal(&valid, 1, Some(commitment)).is_ok());
     assert!(validate_bal(&valid, 1, Some(B256::ZERO)).is_err());
@@ -355,7 +353,7 @@ fn fork_bal_seed_rejects_invalid_structure_hash_and_bytecode() {
     let duplicate_accounts = vec![valid[0].clone(), valid[0].clone()];
     assert!(validate_bal(&duplicate_accounts, 1, None).is_err());
     // Invalid code must discard the seed even for an incomplete account or an earlier write.
-    let invalid_code = AccountChanges::new(address)
+    let invalid_code = AccountChanges::new(ADDRESS)
         .with_code_change(CodeChange::new(index(0), bytes!("ef0100")))
         .with_code_change(CodeChange::new(index(1), Bytes::new()));
     assert!(validate_bal(&vec![invalid_code], 1, None).is_err());
@@ -365,24 +363,13 @@ fn fork_bal_seed_rejects_invalid_structure_hash_and_bytecode() {
 /// queued between the two acquisitions deadlocks them.
 #[test]
 fn fork_cached_block_reads_do_not_deadlock_with_writers() {
-    let hash = B256::repeat_byte(1);
     let db: Box<dyn Db> = Box::new(MemDb::default());
-    let fork = ClientFork::new(fork_config(Asserter::new(), hash), Arc::new(AsyncRwLock::new(db)));
-    let block = AnyRpcBlock::new(
-        Block::new(
-            AnyRpcHeader {
-                hash,
-                inner: AnyHeader { number: 1, ..Default::default() },
-                ..Default::default()
-            },
-            BlockTransactions::Hashes(vec![]),
-        )
-        .into(),
-    );
+    let fork = ClientFork::new(fork_config(Asserter::new(), HASH), Arc::new(AsyncRwLock::new(db)));
+    let block = rpc_block(HASH, AnyHeader { number: 1, ..Default::default() }, vec![]);
     {
         let mut storage = fork.storage.write();
-        storage.hashes.insert(1, hash);
-        storage.blocks.insert(hash, block);
+        storage.hashes.insert(1, HASH);
+        storage.blocks.insert(HASH, block);
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -399,7 +386,7 @@ fn fork_cached_block_reads_do_not_deadlock_with_writers() {
         for _ in 0..10_000 {
             assert!(block_on(fork.block_by_number(1)).unwrap().is_some());
             assert!(block_on(fork.block_by_number_full(1)).unwrap().is_some());
-            assert!(block_on(fork.block_by_hash_full(hash)).unwrap().is_some());
+            assert!(block_on(fork.block_by_hash_full(HASH)).unwrap().is_some());
         }
         tx.send(()).unwrap();
     });

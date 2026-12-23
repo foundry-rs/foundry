@@ -44,44 +44,25 @@ const TRANSACTION_LOOKBACK: u64 = 8;
 const SERVICE_REFUSALS: &[&str] =
     &["rate limit", "too many requests", "usage limit", "limit exceeded", "quota", "capacity"];
 
-#[tokio::test(flavor = "multi_thread")]
-async fn flaky_test_fork_arbitrum() {
-    assert_can_fork(NamedChain::Arbitrum).await;
+/// Defines one multi-threaded test per chain that runs [`assert_can_fork`].
+macro_rules! fork_chain_tests {
+    ($($name:ident => $chain:ident),* $(,)?) => {$(
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $name() {
+            assert_can_fork(NamedChain::$chain).await;
+        }
+    )*};
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn flaky_test_fork_base() {
-    assert_can_fork(NamedChain::Base).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn flaky_test_fork_celo() {
-    assert_can_fork(NamedChain::Celo).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn flaky_test_fork_gnosis() {
-    assert_can_fork(NamedChain::Gnosis).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn flaky_test_fork_hyperliquid() {
-    assert_can_fork(NamedChain::Hyperliquid).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn flaky_test_fork_optimism() {
-    assert_can_fork(NamedChain::Optimism).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn flaky_test_fork_polygon() {
-    assert_can_fork(NamedChain::Polygon).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn flaky_test_fork_robinhood() {
-    assert_can_fork(NamedChain::Robinhood).await;
+fork_chain_tests! {
+    flaky_test_fork_arbitrum => Arbitrum,
+    flaky_test_fork_base => Base,
+    flaky_test_fork_celo => Celo,
+    flaky_test_fork_gnosis => Gnosis,
+    flaky_test_fork_hyperliquid => Hyperliquid,
+    flaky_test_fork_optimism => Optimism,
+    flaky_test_fork_polygon => Polygon,
+    flaky_test_fork_robinhood => Robinhood,
 }
 
 /// Forks `chain` at its latest block and exercises the RPC surface fork mode depends on.

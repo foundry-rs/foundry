@@ -912,6 +912,25 @@ fn cmp_upper_bound_usize(
 pub(crate) fn visit_unique<'a, B>(
     words: impl IntoIterator<Item = &'a SymExpr>,
     conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
+    visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    visit_unique_nodes(words, conditions, true, visitor)
+}
+
+/// Like [`visit_unique`], but visits `Keccak` and `Hash` nodes without their preimage bytes, as
+/// the SMT writer sees them.
+pub(crate) fn visit_unique_solver<'a, B>(
+    words: impl IntoIterator<Item = &'a SymExpr>,
+    conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
+    visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    visit_unique_nodes(words, conditions, false, visitor)
+}
+
+fn visit_unique_nodes<'a, B>(
+    words: impl IntoIterator<Item = &'a SymExpr>,
+    conditions: impl IntoIterator<Item = &'a SymBoolExpr>,
+    hash_bytes: bool,
     mut visitor: impl FnMut(&SymExpr) -> ControlFlow<B>,
 ) -> ControlFlow<B> {
     enum Node<'a> {
@@ -951,6 +970,7 @@ pub(crate) fn visit_unique<'a, B>(
                 visitor(expr)?;
                 match expr.kind() {
                     SymExprKind::Const(_) | SymExprKind::Var(_) | SymExprKind::GasLeft(_) => {}
+                    SymExprKind::Keccak { .. } | SymExprKind::Hash { .. } if !hash_bytes => {}
                     SymExprKind::Keccak { len, bytes, .. } => {
                         pending.extend(bytes.iter().rev().map(Node::Word));
                         pending.push(Node::Word(len));

@@ -203,7 +203,7 @@ fn resolve_empty_special_functions(
 }
 
 /// A function's source ID and byte range.
-type FunctionKey = (usize, u32, u32);
+pub(crate) type FunctionKey = (usize, u32, u32);
 
 /// What a function can run by referencing it.
 #[derive(Clone, Debug)]
@@ -775,6 +775,7 @@ impl<'ast> ast::Visit<'ast> for SourceVisitor<'_> {
         match &expr.kind {
             ExprKind::Assign(..)
             | ExprKind::Unary(..)
+            | ExprKind::Delete(..)
             | ExprKind::Binary(..)
             | ExprKind::Ternary(..) => {
                 self.push_stmt(expr.span);
@@ -1582,14 +1583,12 @@ impl SourceAnalysis {
         })
     }
 
-    /// Returns whether a function named `name` can run the function that holds `loc`, through
-    /// calls, references to its value, and the modifiers that functions apply. An overloaded or
-    /// virtual name stands for every function with that name, and functions of sources that the
-    /// report leaves out take part with their references.
-    pub(crate) fn function_reaches(&self, name: &str, loc: &SourceLocation) -> bool {
-        self.function_holding(loc.source_id, &loc.bytes).is_some_and(|target| {
-            self.reaches_function(self.functions.get(name).cloned().unwrap_or_default(), target)
-        })
+    /// Returns whether a function named `name` can run the function `target`, through calls,
+    /// references to its value, and the modifiers that functions apply. An overloaded or virtual
+    /// name stands for every function with that name, and functions of sources that the report
+    /// leaves out take part with their references.
+    pub(crate) fn function_reaches(&self, name: &str, target: FunctionKey) -> bool {
+        self.reaches_function(self.functions.get(name).cloned().unwrap_or_default(), target)
     }
 
     /// Returns whether the function with the body that holds the source range can run the
@@ -1609,7 +1608,11 @@ impl SourceAnalysis {
     }
 
     /// Returns the key of the innermost named function with a body that holds the source range.
-    fn function_holding(&self, source: usize, bytes: &Range<u32>) -> Option<FunctionKey> {
+    pub(crate) fn function_holding(
+        &self,
+        source: usize,
+        bytes: &Range<u32>,
+    ) -> Option<FunctionKey> {
         self.functions
             .values()
             .flatten()
@@ -2072,15 +2075,17 @@ mod tests {
                 functions: named,
                 ..Default::default()
             };
-            let loc = analysis
+            let loc = &analysis
                 .all_items
                 .iter()
                 .find(|item| matches!(&item.kind, CoverageItemKind::Function { name } if &**name == target))
                 .unwrap()
-                .loc
-                .clone();
+                .loc;
+            let target = analysis.function_holding(loc.source_id, &loc.bytes).unwrap();
             result.extend(
-                functions.iter().map(|name| (name.to_string(), analysis.function_reaches(name, &loc))),
+                functions
+                    .iter()
+                    .map(|name| (name.to_string(), analysis.function_reaches(name, target))),
             );
         });
         result
@@ -2154,8 +2159,8 @@ mod tests {
             .collect(),
             ..Default::default()
         };
-        assert!(analysis.function_reaches("run", &hook));
-        assert!(!analysis.function_reaches("other", &hook));
+        assert!(analysis.function_reaches("run", callee_key(&hook)));
+        assert!(!analysis.function_reaches("other", callee_key(&hook)));
     }
 
     #[test]

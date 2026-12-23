@@ -214,6 +214,7 @@ impl SymbolicExecutor {
         state: &PathState,
         expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
+        let expr = expr.address_operand(&mut self.cx);
         if expr.as_const().is_some() || state.world.alias_holds_state(&expr) {
             return Ok(expr);
         }
@@ -320,7 +321,9 @@ impl SymbolicExecutor {
             out_of_range,
             &out_offset,
             out_size,
-            |this, reverted| this.bound_revert_data(reverted, &value, min_word, max_word, signed),
+            |this, reverted| {
+                Ok(this.bound_revert_data(reverted, &value, min_word, max_word, signed))
+            },
         )? {
             return Ok(Some(StepOutcome::Continue));
         }

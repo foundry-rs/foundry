@@ -27,7 +27,8 @@ use foundry_common::{
     shell,
     tempo::{
         configurable_account::ConfigurableAccountSigner, estimate_sponsored_gas,
-        explain_fee_allowance_error, maybe_print_fee_token, resolve_and_set_fee_token,
+        explain_fee_allowance_error, is_lane_nonce_key, lane_nonce, maybe_print_fee_token,
+        resolve_and_set_fee_token,
     },
 };
 use foundry_compilers::{
@@ -580,9 +581,16 @@ impl CreateArgs {
             deployer.tx.convert_create_to_call();
         }
 
-        // Fetch defaults from provider for values not specified by user.
+        // Fetch defaults from provider for values not specified by user. A 2D nonce lane has its
+        // own counter.
         if self.tx.nonce.is_none() && !self.tx.tempo.expiring_nonce {
-            deployer.tx.set_nonce(provider.get_transaction_count(deployer_address).await?);
+            let nonce_key = deployer.tx.nonce_key().unwrap_or_default();
+            let nonce = if is_lane_nonce_key(nonce_key) {
+                lane_nonce(provider.as_ref(), deployer_address, nonce_key).await?
+            } else {
+                provider.get_transaction_count(deployer_address).await?
+            };
+            deployer.tx.set_nonce(nonce);
         }
 
         maybe_print_resolved_lane(resolved_lane.as_ref(), deployer.tx.nonce().unwrap_or_default())?;

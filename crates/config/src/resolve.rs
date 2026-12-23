@@ -44,10 +44,13 @@ impl std::error::Error for UnresolvedEnvVarError {
 
 /// Replaces all Env var placeholders in the input string with the values they hold
 pub fn interpolate(input: &str) -> Result<String, UnresolvedEnvVarError> {
-    let mut res = input.to_string();
+    let mut res = String::with_capacity(input.len());
+    let mut last_end = 0;
 
-    // loop over all placeholders in the input and replace them one by one
+    // copy the input and replace each placeholder at its own position, so that a value that
+    // contains `${var}` itself is never matched
     for caps in RE_PLACEHOLDER.captures_iter(input) {
+        let outer = caps.name("outer").unwrap();
         let var = &caps["inner"];
         let value = env::var(var).map_err(|source| UnresolvedEnvVarError {
             unresolved: input.to_string(),
@@ -55,8 +58,11 @@ pub fn interpolate(input: &str) -> Result<String, UnresolvedEnvVarError> {
             source,
         })?;
 
-        res = res.replacen(&caps["outer"], &value, 1);
+        res.push_str(&input[last_end..outer.start()]);
+        res.push_str(&value);
+        last_end = outer.end();
     }
+    res.push_str(&input[last_end..]);
     Ok(res)
 }
 
@@ -78,6 +84,26 @@ mod tests {
         let cap = RE_PLACEHOLDER.captures(val).unwrap();
         assert_eq!(cap.name("outer").unwrap().as_str(), "${API_KEY}");
         assert_eq!(cap.name("inner").unwrap().as_str(), "API_KEY");
+    }
+
+    #[test]
+    fn interpolate_keeps_placeholders_in_values() {
+        let outer = "_CONFIG_INTERPOLATE_OUTER";
+        let inner = "_CONFIG_INTERPOLATE_INNER";
+        let outer_value = format!("${{{inner}}}");
+        unsafe {
+            env::set_var(outer, &outer_value);
+            env::set_var(inner, "x");
+        }
+
+        // The value of `outer` is copied as is, and the later `${inner}` is still replaced.
+        let res = interpolate(&format!("a ${{{outer}}} b ${{ {inner} }} c ${{{inner}}} d"));
+
+        unsafe {
+            env::remove_var(outer);
+            env::remove_var(inner);
+        }
+        assert_eq!(res.unwrap(), format!("a {outer_value} b x c x d"));
     }
 
     #[test]

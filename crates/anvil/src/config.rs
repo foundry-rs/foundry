@@ -497,75 +497,28 @@ Chain ID
             );
         }
 
+        let mut section = |title: &str, value: String| {
+            let _ = write!(s, "\n{title}\n==================\n\n{}\n", value.green());
+        };
         if SpecId::from(self.get_hardfork()).enables(SpecId::LONDON) {
-            let _ = write!(
-                s,
-                r#"
-Base Fee
-==================
-
-{}
-"#,
-                self.get_base_fee().green()
-            );
+            section("Base Fee", self.get_base_fee().to_string());
         } else {
-            let _ = write!(
-                s,
-                r#"
-Gas Price
-==================
-
-{}
-"#,
-                self.get_gas_price().green()
-            );
+            section("Gas Price", self.get_gas_price().to_string());
         }
-
-        let _ = write!(
-            s,
-            r#"
-Gas Limit
-==================
-
-{}
-"#,
-            {
-                if self.disable_block_gas_limit {
-                    "Disabled".to_string()
+        let gas_limit = if self.disable_block_gas_limit {
+            "Disabled".to_string()
+        } else {
+            self.gas_limit.map(|l| l.to_string()).unwrap_or_else(|| {
+                if self.fork_choice.is_some() {
+                    "Forked".to_string()
                 } else {
-                    self.gas_limit.map(|l| l.to_string()).unwrap_or_else(|| {
-                        if self.fork_choice.is_some() {
-                            "Forked".to_string()
-                        } else {
-                            self.gas_limit().to_string()
-                        }
-                    })
+                    self.gas_limit().to_string()
                 }
-            }
-            .green()
-        );
-
-        let _ = write!(
-            s,
-            r#"
-Genesis Timestamp
-==================
-
-{}
-"#,
-            self.get_genesis_timestamp().green()
-        );
-
-        let _ = write!(
-            s,
-            r#"
-Genesis Number
-==================
-
-{}
-"#,
-            self.get_genesis_number().green()
-        );
+            })
+        };
+        section("Gas Limit", gas_limit);
+        section("Genesis Timestamp", self.get_genesis_timestamp().to_string());
+        section("Genesis Number", self.get_genesis_number().to_string());
 
         s
     }
@@ -588,12 +541,9 @@ Genesis Number
             wallet_description.insert("mnemonic".to_string(), phrase);
         };
 
-        let gas_limit = match self.gas_limit {
-            // if we have a disabled flag we should max out the limit
-            Some(_) | None if self.disable_block_gas_limit => Some(u64::MAX.to_string()),
-            Some(limit) => Some(limit.to_string()),
-            _ => None,
-        };
+        // If we have a disabled flag we should max out the limit.
+        let gas_limit = if self.disable_block_gas_limit { Some(u64::MAX) } else { self.gas_limit }
+            .map(|limit| limit.to_string());
 
         if let Some(fork) = fork {
             json!({
@@ -986,12 +936,9 @@ impl NodeConfig {
     }
 
     pub(crate) fn update_wallet_chain_id(&mut self, chain_id: u64) {
-        self.genesis_accounts.iter_mut().for_each(|wallet| {
+        for wallet in self.genesis_accounts.iter_mut().chain(&mut self.signer_accounts) {
             *wallet = wallet.clone().with_chain_id(Some(chain_id));
-        });
-        self.signer_accounts.iter_mut().for_each(|wallet| {
-            *wallet = wallet.clone().with_chain_id(Some(chain_id));
-        })
+        }
     }
 
     /// Sets the gas limit
@@ -1245,16 +1192,11 @@ impl NodeConfig {
 
     /// Sets the `eth_rpc_url` to use when forking (single endpoint convenience).
     #[must_use]
-    pub fn with_eth_rpc_url<U: Into<String>>(mut self, eth_rpc_url: Option<U>) -> Self {
-        if let Some(url) = eth_rpc_url {
-            let fork_urls = vec![url.into()];
-            if self.fork_urls != fork_urls {
-                self.fork_endpoint_is_anvil = false;
-            }
-            self.trusted_fork_urls = fork_urls.clone();
-            self.fork_urls = fork_urls;
+    pub fn with_eth_rpc_url<U: Into<String>>(self, eth_rpc_url: Option<U>) -> Self {
+        match eth_rpc_url {
+            Some(url) => self.with_fork_urls(vec![url.into()]),
+            None => self,
         }
-        self
     }
 
     /// Sets the fork URLs for load-balanced multi-endpoint forking.
@@ -1496,11 +1438,8 @@ impl NodeConfig {
 
     /// Enable Tempo network features.
     #[must_use]
-    pub fn with_tempo(mut self) -> Self {
-        self.networks = NetworkConfigs::with_tempo();
-        self.inferred_fork_network = None;
-        self.chain_id_network_base = None;
-        self
+    pub fn with_tempo(self) -> Self {
+        self.with_networks(NetworkConfigs::with_tempo())
     }
 
     /// Sets the account used to sponsor Tempo fee-payer requests.
@@ -1557,21 +1496,15 @@ impl NodeConfig {
     /// Enable Monad network features.
     #[cfg(feature = "monad")]
     #[must_use]
-    pub fn with_monad(mut self) -> Self {
-        self.networks = NetworkConfigs::with_monad();
-        self.inferred_fork_network = None;
-        self.chain_id_network_base = None;
-        self
+    pub fn with_monad(self) -> Self {
+        self.with_networks(NetworkConfigs::with_monad())
     }
 
     /// Enable Base network features.
     #[cfg(feature = "base")]
     #[must_use]
-    pub fn with_base(mut self) -> Self {
-        self.networks = NetworkConfigs::with_base();
-        self.inferred_fork_network = None;
-        self.chain_id_network_base = None;
-        self
+    pub fn with_base(self) -> Self {
+        self.with_networks(NetworkConfigs::with_base())
     }
 
     /// Sets the Base activation-registry administrator override.
@@ -1585,11 +1518,8 @@ impl NodeConfig {
     /// Enable Optimism network features.
     #[cfg(feature = "optimism")]
     #[must_use]
-    pub fn with_optimism(mut self) -> Self {
-        self.networks = NetworkConfigs::with_optimism();
-        self.inferred_fork_network = None;
-        self.chain_id_network_base = None;
-        self
+    pub fn with_optimism(self) -> Self {
+        self.with_networks(NetworkConfigs::with_optimism())
     }
 
     /// Makes the node silent to not emit anything on stdout
@@ -1696,7 +1626,15 @@ impl NodeConfig {
 
         let (db, fork, fork_transaction_replay) =
             if let Some(eth_rpc_url) = self.fork_urls.first().cloned() {
-                self.setup_fork_db_with_replay(eth_rpc_url, &mut evm_env, &fees).await?
+                let (db, config, replay) = self
+                    .setup_fork_db_config_with_replay(eth_rpc_url, &mut evm_env, &fees, None)
+                    .await?;
+                if !self.no_bal && !self.no_fork_node_info {
+                    config.prefill_cache(db.inner()).await;
+                }
+                let db: Arc<TokioRwLock<Box<dyn Db>>> = Arc::new(TokioRwLock::new(Box::new(db)));
+                let fork = ClientFork::new(config, Arc::clone(&db));
+                (db, Some(fork), replay)
             } else {
                 let track_history = self.prune_history.is_state_history_supported();
                 let db: Arc<TokioRwLock<Box<dyn Db>>> =
@@ -1803,41 +1741,7 @@ impl NodeConfig {
         Ok((backend, fork_transaction_replay))
     }
 
-    /// Configures everything related to forking based on the passed `eth_rpc_url`:
-    ///  - returning a tuple of a [ForkedDatabase] wrapped in an [Arc] [RwLock](TokioRwLock) and
-    ///    [ClientFork] wrapped in an [Option] which can be used in a [Backend](mem::Backend) to
-    ///    fork from.
-    ///  - modifying some parameters of the passed `env`
-    ///  - mutating some members of `self`
-    pub async fn setup_fork_db(
-        &mut self,
-        eth_rpc_url: String,
-        evm_env: &mut EvmEnv,
-        fees: &FeeManager,
-    ) -> Result<(Arc<TokioRwLock<Box<dyn Db>>>, Option<ClientFork>)> {
-        let (db, fork, replay) = self.setup_fork_db_with_replay(eth_rpc_url, evm_env, fees).await?;
-        eyre::ensure!(replay.is_none(), "transaction-hash fork replay requires full node startup");
-        Ok((db, fork))
-    }
-
-    async fn setup_fork_db_with_replay(
-        &mut self,
-        eth_rpc_url: String,
-        evm_env: &mut EvmEnv,
-        fees: &FeeManager,
-    ) -> Result<(Arc<TokioRwLock<Box<dyn Db>>>, Option<ClientFork>, Option<ForkTransactionReplay>)>
-    {
-        let (db, config, replay) =
-            self.setup_fork_db_config_with_replay(eth_rpc_url, evm_env, fees, None).await?;
-        if !self.no_bal && !self.no_fork_node_info {
-            config.prefill_cache(db.inner()).await;
-        }
-        let db: Arc<TokioRwLock<Box<dyn Db>>> = Arc::new(TokioRwLock::new(Box::new(db)));
-        let fork = ClientFork::new(config, Arc::clone(&db));
-        Ok((db, Some(fork), replay))
-    }
-
-    fn fork_provider(&self, eth_rpc_url: &str) -> Result<RetryProvider> {
+    pub(crate) fn fork_provider(&self, eth_rpc_url: &str) -> Result<RetryProvider> {
         self.fork_provider_builder(eth_rpc_url)
             .build()
             .wrap_err("failed to establish provider to fork url")
@@ -1881,7 +1785,7 @@ impl NodeConfig {
 
     /// Identifies the source of a fork cache by its URLs and the credentials sent to them, so
     /// caches filled with different credentials are not shared.
-    fn fork_source_id(&self, eth_rpc_url: &str) -> B256 {
+    pub(crate) fn fork_source_id(&self, eth_rpc_url: &str) -> B256 {
         let trusted = self.is_trusted_fork_url(eth_rpc_url);
         let headers = if trusted { self.fork_headers.as_slice() } else { &[] };
         let mut encoded = Vec::new();
@@ -2234,26 +2138,6 @@ impl NodeConfig {
         endpoint_identity: ForkEndpointIdentity,
     ) -> bool {
         endpoint_identity.is_authoritative() || self.fork_urls.len() > 1
-    }
-
-    /// Configures everything related to forking based on the passed `eth_rpc_url`:
-    ///  - returning a tuple of a [ForkedDatabase] and [ClientForkConfig] which can be used to build
-    ///    a [ClientFork] to fork from.
-    ///  - modifying some parameters of the passed `env`
-    ///  - mutating some members of `self`
-    pub async fn setup_fork_db_config(
-        &mut self,
-        eth_rpc_url: String,
-        evm_env: &mut EvmEnv,
-        fees: &FeeManager,
-    ) -> Result<(ForkedDatabase<AnyNetwork>, ClientForkConfig)> {
-        let (db, config, replay) =
-            self.setup_fork_db_config_with_replay(eth_rpc_url, evm_env, fees, None).await?;
-        eyre::ensure!(replay.is_none(), "transaction-hash fork replay requires full node startup");
-        if !self.no_bal && !self.no_fork_node_info {
-            config.prefill_cache(db.inner()).await;
-        }
-        Ok((db, config))
     }
 
     /// Configures a replacement fork while preserving the already-instantiated execution profile.
@@ -2674,15 +2558,12 @@ latest block number: {latest_block}"
         block: &B,
         gas_limit: Option<u64>,
     ) -> u64 {
-        if !self.disable_block_gas_limit {
-            if let Some(gas_limit) = gas_limit {
-                return gas_limit;
-            } else if block.header().gas_limit() > 0 {
-                return block.header().gas_limit();
-            }
+        if self.disable_block_gas_limit {
+            return u64::MAX;
         }
-
-        u64::MAX
+        gas_limit
+            .or_else(|| Some(block.header().gas_limit()).filter(|&limit| limit > 0))
+            .unwrap_or(u64::MAX)
     }
 
     /// Restores user-provided gas settings after leaving fork mode.
@@ -2774,6 +2655,8 @@ async fn derive_block_and_replay(
             let replay = validate_fork_transaction_replay(
                 *transaction_hash,
                 &transaction,
+                transaction_block_hash,
+                transaction_block_number,
                 transaction_block,
             )?;
             Ok((transaction_block_number.saturating_sub(1), Some(replay)))
@@ -2784,16 +2667,12 @@ async fn derive_block_and_replay(
 fn validate_fork_transaction_replay(
     transaction_hash: TxHash,
     transaction: &alloy_network::AnyRpcTransaction,
+    transaction_block_hash: B256,
+    transaction_block_number: BlockNumber,
     source_block: AnyRpcBlock,
 ) -> eyre::Result<ForkTransactionReplay> {
     let source_hash = source_block.header.hash;
     let source_number = source_block.header.number;
-    let transaction_block_hash = transaction.block_hash().ok_or_else(|| {
-        eyre::eyre!("fork transaction {transaction_hash} is not mined (no block hash)")
-    })?;
-    let transaction_block_number = transaction.block_number().ok_or_else(|| {
-        eyre::eyre!("fork transaction {transaction_hash} is not mined (no block number)")
-    })?;
 
     eyre::ensure!(
         source_hash == transaction_block_hash,
@@ -2889,14 +2768,7 @@ pub struct PruneStateHistoryConfig {
 impl PruneStateHistoryConfig {
     /// Returns `true` if writing state history is supported
     pub const fn is_state_history_supported(&self) -> bool {
-        if !self.enabled {
-            return true;
-        }
-
-        match self.max_memory_history {
-            Some(limit) => limit > 0,
-            None => false,
-        }
+        !self.enabled || matches!(self.max_memory_history, Some(limit) if limit > 0)
     }
 
     /// Returns true if this setting was enabled.

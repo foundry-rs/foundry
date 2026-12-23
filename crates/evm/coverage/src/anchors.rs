@@ -1,5 +1,5 @@
 use super::{CoverageItemKind, ExecutionAnchor, ItemAnchor, ItemAnchors, SourceLocation};
-use crate::analysis::{BranchKind, IfArms, SourceAnalysis, TernaryArms, UniqueCallee};
+use crate::analysis::{BranchKind, FunctionKey, IfArms, SourceAnalysis, TernaryArms, UniqueCallee};
 use alloy_primitives::{
     U256,
     map::rustc_hash::{FxHashMap, FxHashSet},
@@ -8,7 +8,11 @@ use evm2::interpreter::opcode::{OpCode, op as opcode};
 use eyre::ensure;
 use foundry_compilers::artifacts::sourcemap::{Jump, SourceElement, SourceMap};
 use foundry_evm_core::{bytecode::InstIter, ic::IcPcMap};
-use std::{cell::OnceCell, ops::Range, sync::Arc};
+use std::{
+    cell::{OnceCell, RefCell},
+    ops::Range,
+    sync::Arc,
+};
 
 impl ItemAnchor {
     fn from_instruction(
@@ -60,7 +64,7 @@ pub fn find_anchors(
 ) -> ItemAnchors {
     let mut anchors = ItemAnchors::default();
     let index = AnchorIndex::new(bytecode, source_map, ic_pc_map);
-    let reach = Reach { analysis, selectors: function_selectors };
+    let reach = Reach::new(analysis, function_selectors);
     // Path 0 is the fallthrough and path 1 the jump target, unless `swapped`. The jump target
     // counts the jump's executions minus its fallthrough's.
     let select_branch =
@@ -83,6 +87,11 @@ pub fn find_anchors(
                 return None;
             }
             let anchor_loc = item.anchor_loc.as_ref().unwrap_or(&item.loc);
+            // A function checks its own entry for shared code.
+            let check_shared = |found| match item.kind {
+                CoverageItemKind::Function { .. } => Ok(found),
+                _ => index.edge_unshared(found, anchor_loc, &reach),
+            };
             let recover = || {
                 let hints = analysis.anchor_hints(item_id)?;
                 if let Some(guard) = &hints.revert_guard
@@ -112,7 +121,8 @@ pub fn find_anchors(
                         .if_edge(item_id, path_id, &item.loc, arms, &|callee| {
                             analysis.callee_calls(callee)
                         })
-                        .or_else(recover);
+                        .or_else(recover)
+                        .and_then(|found| check_shared(found).ok());
                 }
             }
             match item.kind {
@@ -161,7 +171,8 @@ pub fn find_anchors(
                     .map(|(anchor, entries)| (anchor, None, entries)),
                 _ => index.simple(item_id, anchor_loc).map(|anchor| (anchor, None, vec![])),
             }
-            .or_else(|error| recover().ok_or(error))
+            .and_then(check_shared)
+            .or_else(|error| recover().ok_or(error).and_then(check_shared))
             .inspect_err(|err| warn!(%item, %err, "could not find anchor"))
             .ok()
         })
@@ -245,15 +256,33 @@ struct Reach<'a> {
     analysis: &'a SourceAnalysis,
     /// The selectors and names of the contract's external functions.
     selectors: &'a [([u8; 4], Arc<str>)],
+    /// Whether the external function with the selector can run the function, which every item in
+    /// the function asks again.
+    known: RefCell<FxHashMap<([u8; 4], FunctionKey), bool>>,
 }
 
-impl Reach<'_> {
-    /// Returns whether the external function with the selector can run the function that holds
+impl<'a> Reach<'a> {
+    fn new(analysis: &'a SourceAnalysis, selectors: &'a [([u8; 4], Arc<str>)]) -> Self {
+        Self { analysis, selectors, known: RefCell::default() }
+    }
+
+    /// Returns those of the `selectors` whose external function cannot run the function that holds
     /// `loc`.
-    fn selector(&self, selector: [u8; 4], loc: &SourceLocation) -> bool {
-        self.selectors
+    fn foreign(&self, selectors: &[[u8; 4]], loc: &SourceLocation) -> Vec<[u8; 4]> {
+        let function = self.analysis.function_holding(loc.source_id, &loc.bytes);
+        let mut known = self.known.borrow_mut();
+        let mut reaches = |selector, function| {
+            *known.entry((selector, function)).or_insert_with(|| {
+                self.selectors.iter().any(|(other, name)| {
+                    *other == selector && self.analysis.function_reaches(name, function)
+                })
+            })
+        };
+        selectors
             .iter()
-            .any(|(known, name)| *known == selector && self.analysis.function_reaches(name, loc))
+            .copied()
+            .filter(|&selector| !function.is_some_and(|function| reaches(selector, function)))
+            .collect()
     }
 }
 
@@ -625,11 +654,7 @@ impl<'a> AnchorIndex<'a> {
         if selectors.len() <= 1 {
             return Ok((anchor, vec![]));
         }
-        let foreign = selectors
-            .iter()
-            .copied()
-            .filter(|&selector| !reach.selector(selector, loc))
-            .collect::<Vec<_>>();
+        let foreign = reach.foreign(selectors, loc);
         if foreign.is_empty() {
             return Ok((anchor, vec![]));
         }
@@ -642,6 +667,35 @@ impl<'a> AnchorIndex<'a> {
                 "the code of {loc} is shared by external functions that do not call its function"
             )
         })
+    }
+
+    /// Applies [`Self::unshared`] to the anchor of an item. An anchor that counts a taken edge
+    /// counts the executions of its jump, which cannot be told apart when other functions run the
+    /// jump's code, so it gets no count. Any other anchor counts without the entries of those
+    /// functions.
+    fn edge_unshared(
+        &self,
+        found: EdgeAnchor,
+        loc: &SourceLocation,
+        reach: &Reach<'_>,
+    ) -> eyre::Result<EdgeAnchor> {
+        if let (anchor, Some(jump), _) = &found {
+            let at_jump = ItemAnchor { instruction: *jump, item_id: anchor.item_id };
+            ensure!(
+                self.unshared(at_jump, loc, reach)?.1.is_empty(),
+                "the branch of {loc} is shared"
+            );
+            return Ok(found);
+        }
+        let (anchor, _, mut entries) = found;
+        let (anchor, shared) = self.unshared(anchor, loc, reach)?;
+        // The path may already count without the entries of foreign functions.
+        for entry in shared {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        Ok((anchor, None, entries))
     }
 
     /// Returns the jumps that enter the block of the instruction `ic` from functions that cannot
@@ -675,7 +729,7 @@ impl<'a> AnchorIndex<'a> {
             }
             if reach.analysis.span_reaches(source, &bytes, loc)? {
                 // A jump in code that other functions also run enters for them too.
-                if self.selectors_reaching(push + 1).iter().any(|&s| !reach.selector(s, loc)) {
+                if !reach.foreign(self.selectors_reaching(push + 1), loc).is_empty() {
                     return None;
                 }
             } else {
@@ -2310,11 +2364,7 @@ mod tests {
             assert_eq!(index.simple(0, &loc).unwrap().instruction, 0);
             assert_eq!(
                 index
-                    .function(
-                        0,
-                        &loc,
-                        &Reach { analysis: &SourceAnalysis::default(), selectors: &[] }
-                    )
+                    .function(0, &loc, &Reach::new(&SourceAnalysis::default(), &[]))
                     .unwrap()
                     .0
                     .instruction,
@@ -2420,11 +2470,7 @@ mod tests {
             let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
             assert_eq!(
                 index
-                    .function(
-                        0,
-                        &loc,
-                        &Reach { analysis: &SourceAnalysis::default(), selectors: &[] }
-                    )
+                    .function(0, &loc, &Reach::new(&SourceAnalysis::default(), &[]))
                     .unwrap()
                     .0
                     .instruction,
@@ -2440,7 +2486,7 @@ mod tests {
         let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
         assert_eq!(
             index
-                .function(0, &loc, &Reach { analysis: &SourceAnalysis::default(), selectors: &[] })
+                .function(0, &loc, &Reach::new(&SourceAnalysis::default(), &[]))
                 .unwrap()
                 .0
                 .instruction,
