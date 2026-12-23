@@ -6478,6 +6478,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tungstenite",
  "url",
  "wait-timeout",
  "walkdir",
