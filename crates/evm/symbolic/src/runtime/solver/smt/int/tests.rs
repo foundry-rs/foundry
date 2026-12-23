@@ -262,7 +262,7 @@ fn int_encoding_matches_bit_vectors_with_symbolic_bounds() {
     // Bounded Add, Sub, Mul, Shl, UDiv, MulDiv, and guarded Ite/min subtractions omit
     // `(mod ... 2^256)` and `(ite (= d 0) ...)`.
     let prod = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Mul, a.clone(), b.clone()));
-    let sum = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, prod, a.clone()));
+    let sum = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Add, prod.clone(), a.clone()));
     let shifted = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Shl, b.clone(), eight.clone()));
     let quot = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::UDiv, sum, d.clone()));
     let diff = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::Sub, a.clone(), b.clone()));
@@ -296,6 +296,20 @@ fn int_encoding_matches_bit_vectors_with_symbolic_bounds() {
     assert!(
         urem_sym_query.contains("(ite (= d 0)"),
         "symbolic URem divisor must keep zero guard:\n{urem_sym_query}"
+    );
+    // A product that cannot wrap keeps `mod 2^256` as the dividend of a symbolic URem divisor,
+    // where z3 5.1.0 often times out on the bare product.
+    let urem_prod = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::URem, prod, d.clone()));
+    let mut urem_prod_constraints = bounded_assumptions.clone();
+    urem_prod_constraints.push(cx.mk_bool_kind(SymBoolExprKind::Cmp(
+        SymCmpOp::Eq,
+        r.clone(),
+        urem_prod.clone(),
+    )));
+    let urem_prod_query = encode(&cx, &urem_prod_constraints);
+    assert!(
+        urem_prod_query.contains(&format!("(mod (* a b) {WORD})")),
+        "product under a symbolic URem divisor must keep mod 2^256:\n{urem_prod_query}"
     );
     let urem_const = cx.mk_expr_kind(SymExprKind::BinOp(SymBinOp::URem, a.clone(), eight));
     let urem_const_eq = cx.mk_bool_kind(SymBoolExprKind::Cmp(SymCmpOp::Eq, r.clone(), urem_const));
@@ -345,7 +359,9 @@ fn int_encoding_matches_bit_vectors_with_symbolic_bounds() {
                 for expr in [&sub_min, &guarded_ite, &muldiv, &shifted, &add_max, &sub_one] {
                     cases.push(Case::new(expr.clone(), pinned.clone()));
                 }
-                for expr in [&quot, &diff, &muldiv, &sub_min, &guarded_ite, &shifted, &urem_sym] {
+                for expr in
+                    [&quot, &diff, &muldiv, &sub_min, &guarded_ite, &shifted, &urem_sym, &urem_prod]
+                {
                     cases.push(Case::with_assumptions(
                         expr.clone(),
                         bounded_assumptions.clone(),
