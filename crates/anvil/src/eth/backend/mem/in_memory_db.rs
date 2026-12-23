@@ -160,16 +160,14 @@ impl HistoricalStateCache {
                 continue;
             };
 
-            let mut storage = if dirty.reset_storage {
+            let storage = if dirty.reset_storage {
                 account.storage.iter().map(|(slot, value)| (*slot, *value)).collect()
             } else {
-                state
+                let mut storage = state
                     .accounts
                     .get(&address)
                     .map(|account| account.storage.clone())
-                    .unwrap_or_default()
-            };
-            if !dirty.reset_storage {
+                    .unwrap_or_default();
                 for slot in dirty.storage {
                     if let Some(value) = account.storage.get(&slot) {
                         storage.insert(slot, *value);
@@ -177,7 +175,8 @@ impl HistoricalStateCache {
                         storage.remove(&slot);
                     }
                 }
-            }
+                storage
+            };
 
             let info = account_info_with_code(&account.info, &cache.contracts);
             if let Some(code) = &info.code {
@@ -569,45 +568,7 @@ impl Db for MemDb {
         transactions: Vec<SerializableTransaction>,
         historical_states: Option<SerializableHistoricalStates>,
     ) -> DatabaseResult<Option<SerializableState>> {
-        let accounts = self
-            .inner
-            .cache
-            .accounts
-            .clone()
-            .into_iter()
-            .filter(|(_, v)| v.account_state != AccountState::NotExisting)
-            .map(|(k, v)| -> DatabaseResult<_> {
-                let code = if let Some(code) = v.info.code {
-                    code
-                } else {
-                    self.inner.code_by_hash_ref(v.info.code_hash)?
-                };
-                Ok((
-                    k,
-                    SerializableAccountRecord {
-                        nonce: v.info.nonce,
-                        balance: v.info.balance,
-                        code: code.original_bytes(),
-                        extension: Bytes::copy_from_slice(&v.info.extension),
-                        storage: v.storage.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
-                    },
-                ))
-            })
-            .collect::<Result<_, _>>()?;
-
-        Ok(Some(SerializableState {
-            block: Some(at),
-            accounts,
-            best_block_number: Some(best_number),
-            blocks,
-            transactions,
-            #[cfg(feature = "monad")]
-            monad_block_participants: Default::default(),
-            #[cfg(feature = "monad")]
-            monad_block_replay_profiles: Default::default(),
-            historical_states,
-            fork_replayed_blocks: Default::default(),
-        }))
+        dump_cache_db(&self.inner, at, best_number, blocks, transactions, historical_states)
     }
 
     /// Creates a new snapshot
@@ -679,6 +640,56 @@ impl MaybeForkedDatabase for MemDb {
     fn maybe_inner(&self) -> Result<&BlockchainDb, String> {
         Err("not supported".to_string())
     }
+}
+
+/// Dumps the existing accounts of `db`, with their code and storage, as a [`SerializableState`].
+pub(crate) fn dump_cache_db<D: DatabaseRef>(
+    db: &CacheDB<D>,
+    at: BlockEnv,
+    best_number: u64,
+    blocks: Vec<SerializableBlock>,
+    transactions: Vec<SerializableTransaction>,
+    historical_states: Option<SerializableHistoricalStates>,
+) -> DatabaseResult<Option<SerializableState>> {
+    let accounts = db
+        .cache
+        .accounts
+        .iter()
+        .filter(|(_, account)| account.account_state != AccountState::NotExisting)
+        .map(|(address, account)| -> DatabaseResult<_> {
+            let code = match &account.info.code {
+                Some(code) => code.clone(),
+                None => db.code_by_hash_ref(account.info.code_hash)?,
+            };
+            Ok((
+                *address,
+                SerializableAccountRecord {
+                    nonce: account.info.nonce,
+                    balance: account.info.balance,
+                    code: code.original_bytes(),
+                    extension: Bytes::copy_from_slice(&account.info.extension),
+                    storage: account
+                        .storage
+                        .iter()
+                        .map(|(k, v)| ((*k).into(), (*v).into()))
+                        .collect(),
+                },
+            ))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Some(SerializableState {
+        block: Some(at),
+        accounts,
+        best_block_number: Some(best_number),
+        blocks,
+        transactions,
+        #[cfg(feature = "monad")]
+        monad_block_participants: Default::default(),
+        #[cfg(feature = "monad")]
+        monad_block_replay_profiles: Default::default(),
+        historical_states,
+        fork_replayed_blocks: Default::default(),
+    }))
 }
 
 #[cfg(test)]

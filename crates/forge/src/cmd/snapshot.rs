@@ -2,10 +2,7 @@ use super::test;
 use crate::result::{SuiteTestResult, TestKindReport, TestOutcome};
 use alloy_primitives::{U256, map::HashMap};
 use clap::{Parser, ValueHint, builder::RangedU64ValueParser};
-use comfy_table::{
-    Cell, Color, Row, Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
+use comfy_table::{Cell, Color, Row, Table};
 use eyre::{Context, Result};
 use foundry_cli::utils::STATIC_FUZZ_SEED;
 use foundry_common::shell;
@@ -434,12 +431,7 @@ fn write_to_gas_snapshot_file(
 }
 
 fn build_gas_snapshot_table(tests: &[GasSnapshotEntry]) -> Table {
-    let mut table = Table::new();
-    if shell::is_markdown() {
-        table.load_style(ASCII_MARKDOWN);
-    } else {
-        table.load_style(ASCII_FULL.with_rounded_corners());
-    }
+    let mut table = shell::table();
 
     table.set_header(vec![
         Cell::new("Contract").fg(Color::Cyan),

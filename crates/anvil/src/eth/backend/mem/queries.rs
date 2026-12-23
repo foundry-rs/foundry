@@ -159,8 +159,6 @@ impl<N: Network> Backend<N> {
         }
 
         let code_hash = B256::from_slice(&key_bytes[1..33]);
-
-        // Use the existing debug_code_by_hash method to retrieve the bytecode
         self.debug_code_by_hash(code_hash, None).await
     }
 
@@ -173,10 +171,7 @@ impl<N: Network> Backend<N> {
         &self,
         number: BlockNumber,
     ) -> Option<Vec<AnyRpcTransaction>> {
-        if let Some(block) = self.get_block(number) {
-            return self.mined_transactions_in_block(&block);
-        }
-        None
+        self.get_block(number).and_then(|block| self.mined_transactions_in_block(&block))
     }
 
     /// Returns all transactions given a block
@@ -260,9 +255,7 @@ impl<N: Network> Backend<N> {
 
         let mut block = WithOtherFields { inner: block, other };
 
-        // If Arbitrum, apply chain specifics to converted block.
         if arbitrum::is_arbitrum_chain(self.protocol_chain_id()) {
-            // Set `l1BlockNumber` field.
             block.other.insert(
                 "l1BlockNumber".to_string(),
                 serde_json::json!(self.evm_block_number(number)),

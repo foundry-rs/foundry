@@ -2516,6 +2516,19 @@
       "description": "The balance, in wei, given to each test contract and to the accounts that deploy and call\nit.\n\nForge tests on Tempo default to zero because Tempo has no native token. An explicit\nbalance overrides this default. Scripts keep the configured balance.\nForge sets it on the test contract before deployment, so it is available in the\nconstructor, and then resets the test `sender` and Forge's internal caller and library\ndeployer accounts to it. Write it as a decimal or hexadecimal string, such as\n`\"0xffffffffffffffffffffffff\"`; TOML integers are rejected. The `--initial-balance` flag\noverrides it."
     },
     {
+      "key": "deny_tempo_native_value",
+      "section": null,
+      "type": "boolean",
+      "table": false,
+      "default": "false",
+      "env": [
+        "FOUNDRY_DENY_TEMPO_NATIVE_VALUE",
+        "DAPP_DENY_TEMPO_NATIVE_VALUE",
+        "DAPP_TEST_DENY_TEMPO_NATIVE_VALUE"
+      ],
+      "description": "Fail Tempo tests that successfully use nonzero native value.\n\n`forge test` and `forge fuzz run` check `CALL`, `CALLCODE`, `CREATE` and `CREATE2`,\nignoring rolled-back operations. Funding an account with `vm.deal` alone is allowed.\nSymbolic tests do not support this check. Use `--tempo.deny-native-value=false` to\ndisable it for a single run."
+    },
+    {
       "key": "block_number",
       "section": null,
       "type": "integer or string",

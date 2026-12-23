@@ -28,7 +28,6 @@ use foundry_common::serde_helpers::deserialize_u64_seq_opt;
 pub mod block;
 pub mod subscription;
 pub mod transaction;
-pub mod wallet;
 
 pub mod serde_helpers;
 use self::serde_helpers::*;
@@ -1399,6 +1398,8 @@ mod tests {
             EthRequest::Rollback(depth) => assert_eq!(depth, None),
             req => panic!("unexpected request: {req:?}"),
         }
+        // Like other u64 params, rollback rejects negative zero.
+        assert!(parse(r#"{"method": "anvil_rollback", "params": [-0]}"#).is_err());
 
         assert!(
             parse(r#"{"method": "anvil_setIntervalMining", "params": ["0x10000000000000000"]}"#)

@@ -1124,6 +1124,14 @@ pub struct Config {
     /// overrides it.
     #[serde(deserialize_with = "crate::deserialize_u256")]
     pub initial_balance: U256,
+    /// Fail Tempo tests that successfully use nonzero native value.
+    ///
+    /// `forge test` and `forge fuzz run` check `CALL`, `CALLCODE`, `CREATE` and `CREATE2`,
+    /// ignoring rolled-back operations. Funding an account with `vm.deal` alone is allowed.
+    /// Symbolic tests do not support this check. Use `--tempo.deny-native-value=false` to
+    /// disable it for a single run.
+    #[serde(default)]
+    pub deny_tempo_native_value: bool,
     /// The `block.number` value during local EVM execution.
     ///
     /// When forking, the fork block's number is used instead. The `--block-number` flag overrides
@@ -2542,6 +2550,7 @@ impl Default for Config {
             sender: Self::DEFAULT_SENDER,
             tx_origin: Self::DEFAULT_SENDER,
             initial_balance: Self::DEFAULT_INITIAL_BALANCE,
+            deny_tempo_native_value: false,
             block_number: U256::ONE,
             fork_block_number: None,
             fork_state_by_number: false,

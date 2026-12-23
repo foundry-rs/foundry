@@ -8,7 +8,7 @@ use alloy_consensus::{
 use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams, eip2718::Encodable2718};
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_network::{
-    EthereumWallet, NetworkTransactionBuilder, ReceiptResponse, TransactionBuilder,
+    AnyNetwork, EthereumWallet, NetworkTransactionBuilder, ReceiptResponse, TransactionBuilder,
     TransactionBuilder4844,
 };
 use alloy_primitives::{Address, B256, Bloom, Bytes, TxHash, TxKind, U256, address, b256, bytes};
@@ -18,12 +18,12 @@ use alloy_rpc_types::{
 };
 use alloy_serde::{OtherFields, WithOtherFields};
 use anvil::{
-    NodeConfig,
+    NodeConfig, NodeHandle,
     eth::{fees::INITIAL_BASE_FEE, pool::transactions::TransactionOrder},
     spawn,
 };
 use axum::{Json, Router, routing::post};
-use foundry_common::provider::redact_url;
+use foundry_common::provider::{RetryProvider, redact_url};
 use foundry_evm_hardforks::OpHardfork;
 use foundry_evm_networks::NetworkConfigs;
 use foundry_primitives::FoundryReceiptEnvelope;
@@ -36,6 +36,35 @@ use std::collections::BTreeMap;
 
 #[cfg(feature = "base")]
 use foundry_evm_hardforks::BaseUpgrade;
+
+const GAS_TRANSFER: u64 = 21_000;
+const L1_BLOCK: Address = address!("0x4200000000000000000000000000000000000015");
+
+fn optimism() -> NodeConfig {
+    NodeConfig::test().with_networks(NetworkConfigs::with_optimism())
+}
+
+/// The OP fields of a system deposit with a zero source hash that mints nothing.
+fn system_deposit_fields() -> OtherFields {
+    let op_fields = OpTransactionFields {
+        source_hash: Some(B256::ZERO),
+        mint: Some(0),
+        is_system_tx: Some(true),
+        deposit_receipt_version: None,
+    };
+    serde_json::to_value(op_fields).unwrap().try_into().unwrap()
+}
+
+/// The `L1Block` slot 8 value that sets the Jovian DA footprint gas scalar.
+fn da_footprint_scalar_slot(scalar: u16) -> B256 {
+    let mut slot = [0u8; 32];
+    slot[18..20].copy_from_slice(&scalar.to_be_bytes());
+    B256::from(slot)
+}
+
+async fn latest_base_fee<P: Provider<AnyNetwork>>(provider: &P) -> u64 {
+    provider.get_block(BlockId::latest()).await.unwrap().unwrap().header.base_fee_per_gas.unwrap()
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn inferred_optimism_forks_require_op_stack_source_resets() {
@@ -136,16 +165,7 @@ async fn test_deposits_not_supported_if_optimism_disabled() {
         .with_value(U256::from(1234))
         .with_gas_limit(21000);
 
-    let op_fields = OpTransactionFields {
-        source_hash: Some(B256::ZERO),
-        mint: Some(0),
-        is_system_tx: Some(true),
-        deposit_receipt_version: None,
-    };
-
-    let other = serde_json::to_value(op_fields).unwrap().try_into().unwrap();
-
-    let tx = WithOtherFields { inner: tx, other };
+    let tx = WithOtherFields { inner: tx, other: system_deposit_fields() };
 
     let err = provider.send_transaction(tx).await.unwrap_err();
     let s = err.to_string();
@@ -155,8 +175,7 @@ async fn test_deposits_not_supported_if_optimism_disabled() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_send_value_deposit_transaction() {
     // enable the Optimism flag
-    let (api, handle) =
-        spawn(NodeConfig::test().with_networks(NetworkConfigs::with_optimism())).await;
+    let (api, handle) = spawn(optimism()).await;
 
     let accounts: Vec<_> = handle.dev_wallets().collect();
     let signer: EthereumWallet = accounts[0].clone().into();
@@ -168,20 +187,12 @@ async fn test_send_value_deposit_transaction() {
     let send_value = U256::from(1234);
     let before_balance_to = provider.get_balance(to).await.unwrap();
 
-    let op_fields = OpTransactionFields {
-        source_hash: Some(B256::ZERO),
-        mint: Some(0),
-        is_system_tx: Some(true),
-        deposit_receipt_version: None,
-    };
-
-    let other = serde_json::to_value(op_fields).unwrap().try_into().unwrap();
     let tx = TransactionRequest::default()
         .with_from(from)
         .with_to(to)
         .with_value(send_value)
         .with_gas_limit(21000);
-    let tx: WithOtherFields<TransactionRequest> = WithOtherFields { inner: tx, other };
+    let tx = WithOtherFields { inner: tx, other: system_deposit_fields() };
 
     let pending = provider.send_transaction(tx).await.unwrap().register().await.unwrap();
 
@@ -200,18 +211,11 @@ async fn test_send_value_deposit_transaction() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_tempo_fields_do_not_override_op_deposit_classification() {
-    let (_api, handle) =
-        spawn(NodeConfig::test().with_networks(NetworkConfigs::with_optimism())).await;
+    let (_api, handle) = spawn(optimism()).await;
     let provider = handle.http_provider();
     let accounts: Vec<_> = handle.dev_wallets().collect();
 
-    let op_fields = OpTransactionFields {
-        source_hash: Some(B256::ZERO),
-        mint: Some(0),
-        is_system_tx: Some(true),
-        deposit_receipt_version: None,
-    };
-    let mut other = OtherFields::try_from(serde_json::to_value(op_fields).unwrap()).unwrap();
+    let mut other = system_deposit_fields();
     other.insert("calls".to_string(), json!([]));
     let tx = WithOtherFields {
         inner: TransactionRequest::default()
@@ -226,20 +230,14 @@ async fn test_tempo_fields_do_not_override_op_deposit_classification() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_call_does_not_charge_operator_fee() {
-    let (api, handle) = spawn(
-        NodeConfig::test()
-            .with_networks(NetworkConfigs::with_optimism())
-            .with_hardfork(Some(OpHardfork::Isthmus.into())),
-    )
-    .await;
+    let (api, handle) = spawn(optimism().with_hardfork(Some(OpHardfork::Isthmus.into()))).await;
     let provider = handle.http_provider();
     let caller = Address::random();
     let target = Address::random();
-    let l1_block = address!("0x4200000000000000000000000000000000000015");
     let mut operator_fee_params = [0u8; 32];
     operator_fee_params[24..].copy_from_slice(&1_351_351_351_351u64.to_be_bytes());
 
-    api.anvil_set_storage_at(l1_block, U256::from(8), B256::from(operator_fee_params))
+    api.anvil_set_storage_at(L1_BLOCK, U256::from(8), B256::from(operator_fee_params))
         .await
         .unwrap();
     api.anvil_set_code(target, Bytes::from_static(&[0x00])).await.unwrap();
@@ -289,12 +287,7 @@ async fn test_call_does_not_charge_operator_fee() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simulated_op_deposit_receipt_root_includes_canyon_fields() {
-    let (_api, handle) = spawn(
-        NodeConfig::test()
-            .with_networks(NetworkConfigs::with_optimism())
-            .with_hardfork(Some(OpHardfork::Canyon.into())),
-    )
-    .await;
+    let (_api, handle) = spawn(optimism().with_hardfork(Some(OpHardfork::Canyon.into()))).await;
     let provider = handle.http_provider();
     let accounts: Vec<_> = handle.dev_wallets().collect();
     let response = provider
@@ -384,37 +377,30 @@ async fn mine_deposit_receipt_after_two_transfers(config: NodeConfig) -> Value {
         .unwrap()
 }
 
+// From Regolith, a mined deposit receipt reports the pre-execution nonce and receipt version.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_mined_deposit_receipt_uses_pre_execution_nonce() {
-    let receipt = mine_deposit_receipt_after_two_transfers(
-        NodeConfig::test().with_networks(NetworkConfigs::with_optimism()),
-    )
-    .await;
+async fn test_mined_deposit_receipt_metadata() {
+    for (name, config, nonce, version) in [
+        ("default", optimism(), json!("0x2"), json!("0x1")),
+        (
+            "bedrock",
+            optimism().with_hardfork(Some(OpHardfork::Bedrock.into())),
+            Value::Null,
+            Value::Null,
+        ),
+    ] {
+        let receipt = mine_deposit_receipt_after_two_transfers(config).await;
 
-    assert_eq!(receipt["type"], json!("0x7E"));
-    assert_eq!(receipt["depositNonce"], json!("0x2"));
-    assert_eq!(receipt["depositReceiptVersion"], json!("0x1"));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_mined_deposit_receipt_omits_metadata_before_regolith() {
-    let receipt = mine_deposit_receipt_after_two_transfers(
-        NodeConfig::test()
-            .with_networks(NetworkConfigs::with_optimism())
-            .with_hardfork(Some(OpHardfork::Bedrock.into())),
-    )
-    .await;
-
-    assert_eq!(receipt["type"], json!("0x7E"));
-    assert_eq!(receipt["depositNonce"], Value::Null);
-    assert_eq!(receipt["depositReceiptVersion"], Value::Null);
+        assert_eq!(receipt["type"], json!("0x7E"), "{name}");
+        assert_eq!(receipt["depositNonce"], nonce, "{name}");
+        assert_eq!(receipt["depositReceiptVersion"], version, "{name}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_send_value_raw_deposit_transaction() {
     // enable the Optimism flag
-    let (api, handle) =
-        spawn(NodeConfig::test().with_networks(NetworkConfigs::with_optimism())).await;
+    let (api, handle) = spawn(optimism()).await;
 
     let accounts: Vec<_> = handle.dev_wallets().collect();
     let signer: EthereumWallet = accounts[0].clone().into();
@@ -435,15 +421,7 @@ async fn test_send_value_raw_deposit_transaction() {
         .with_gas_limit(21_000)
         .with_max_fee_per_gas(20_000_000_000)
         .with_max_priority_fee_per_gas(1_000_000_000);
-
-    let op_fields = OpTransactionFields {
-        source_hash: Some(B256::ZERO),
-        mint: Some(0),
-        is_system_tx: Some(true),
-        deposit_receipt_version: None,
-    };
-    let other = serde_json::to_value(op_fields).unwrap().try_into().unwrap();
-    let tx = WithOtherFields { inner: tx, other };
+    let tx = WithOtherFields { inner: tx, other: system_deposit_fields() };
     let tx_envelope: alloy_network::AnyTxEnvelope = tx.build(&signer).await.unwrap();
     let mut tx_buffer = Vec::with_capacity(tx_envelope.encode_2718_len());
     tx_envelope.encode_2718(&mut tx_buffer);
@@ -468,8 +446,7 @@ async fn test_send_value_raw_deposit_transaction() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_deposit_transaction_hash_matches_sepolia() {
     // enable the Optimism flag
-    let (_api, handle) =
-        spawn(NodeConfig::test().with_networks(NetworkConfigs::with_optimism())).await;
+    let (_api, handle) = spawn(optimism()).await;
 
     let accounts: Vec<_> = handle.dev_wallets().collect();
     let signer: EthereumWallet = accounts[0].clone().into();
@@ -499,8 +476,7 @@ async fn test_deposit_transaction_hash_matches_sepolia() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_deposit_tx_checks_sufficient_funds_after_applying_deposited_value() {
     // enable the Optimism flag
-    let (_api, handle) =
-        spawn(NodeConfig::test().with_networks(NetworkConfigs::with_optimism())).await;
+    let (_api, handle) = spawn(optimism()).await;
 
     let provider = http_provider(&handle.http_endpoint());
 
@@ -584,8 +560,6 @@ fn preserves_op_fields_in_convert_to_anvil_receipt() {
     }
 }
 
-const GAS_TRANSFER: u64 = 21_000;
-
 async fn spawn_rpc_proxy_with_extra_data(endpoint: String, extra_data: &'static str) -> String {
     let client = reqwest::Client::new();
     let router = Router::new().route(
@@ -636,11 +610,12 @@ async fn jovian_mining_and_simulation_use_da_footprint() {
             .with_gas_limit(Some(30_000_000)),
     )
     .await;
-    let l1_block = address!("0x4200000000000000000000000000000000000015");
-    let mut scalar_slot = [0u8; 32];
-    scalar_slot[18..20].copy_from_slice(&DA_FOOTPRINT_SCALAR.to_be_bytes());
     origin_api
-        .anvil_set_storage_at(l1_block, U256::from(8), B256::from(scalar_slot))
+        .anvil_set_storage_at(
+            L1_BLOCK,
+            U256::from(8),
+            da_footprint_scalar_slot(DA_FOOTPRINT_SCALAR),
+        )
         .await
         .unwrap();
 
@@ -763,11 +738,12 @@ async fn fork_transaction_replay_uses_jovian_da_footprint() {
                 .with_genesis_timestamp(Some(timestamp)),
         )
         .await;
-        let l1_block = address!("0x4200000000000000000000000000000000000015");
-        let mut scalar_slot = [0u8; 32];
-        scalar_slot[18..20].copy_from_slice(&DA_FOOTPRINT_SCALAR.to_be_bytes());
         origin_api
-            .anvil_set_storage_at(l1_block, U256::from(8), B256::from(scalar_slot))
+            .anvil_set_storage_at(
+                L1_BLOCK,
+                U256::from(8),
+                da_footprint_scalar_slot(DA_FOOTPRINT_SCALAR),
+            )
             .await
             .unwrap();
 
@@ -803,22 +779,17 @@ async fn local_jovian_blocks_include_dynamic_fee_parameters() {
     const DA_FOOTPRINT_SCALAR: u16 = 6_000;
 
     let (api, handle) = spawn(
-        NodeConfig::test()
-            .with_networks(NetworkConfigs::with_optimism())
-            .with_hardfork(Some(OpHardfork::Jovian.into()))
-            .with_gas_limit(Some(1_000_000)),
+        optimism().with_hardfork(Some(OpHardfork::Jovian.into())).with_gas_limit(Some(1_000_000)),
     )
     .await;
-    let l1_block = address!("0x4200000000000000000000000000000000000015");
-    let mut scalar_slot = [0u8; 32];
-    scalar_slot[18..20].copy_from_slice(&DA_FOOTPRINT_SCALAR.to_be_bytes());
+    let scalar_slot = da_footprint_scalar_slot(DA_FOOTPRINT_SCALAR);
     let wallet = handle.dev_wallets().next().unwrap();
     let provider = http_provider_with_signer(&handle.http_endpoint(), wallet.clone().into());
     let transaction = WithOtherFields::new(
         TransactionRequest::default().with_to(Address::random()).with_value(U256::ONE),
     );
 
-    api.anvil_set_storage_at(l1_block, U256::from(8), B256::from(scalar_slot)).await.unwrap();
+    api.anvil_set_storage_at(L1_BLOCK, U256::from(8), scalar_slot).await.unwrap();
     provider.send_transaction(transaction.clone()).await.unwrap().get_receipt().await.unwrap();
     let transaction_block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
     api.mine_one().await.unwrap();
@@ -826,7 +797,7 @@ async fn local_jovian_blocks_include_dynamic_fee_parameters() {
     assert!(next_block.header.base_fee_per_gas > transaction_block.header.base_fee_per_gas);
 
     api.anvil_reset(None).await.unwrap();
-    api.anvil_set_storage_at(l1_block, U256::from(8), B256::from(scalar_slot)).await.unwrap();
+    api.anvil_set_storage_at(L1_BLOCK, U256::from(8), scalar_slot).await.unwrap();
     let provider = http_provider_with_signer(&handle.http_endpoint(), wallet.into());
     provider.send_transaction(transaction).await.unwrap().get_receipt().await.unwrap();
     let transaction_block = provider.get_block(BlockId::latest()).await.unwrap().unwrap();
@@ -851,13 +822,9 @@ async fn local_jovian_blocks_include_dynamic_fee_parameters() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_optimism_base_fee_params() {
     // Spawn an Optimism node with a gas limit equal to one transfer (full block scenario)
-    let (_api, handle) = spawn(
-        NodeConfig::test()
-            .with_networks(NetworkConfigs::with_optimism())
-            .with_base_fee(Some(INITIAL_BASE_FEE))
-            .with_gas_limit(Some(GAS_TRANSFER)),
-    )
-    .await;
+    let (_api, handle) =
+        spawn(optimism().with_base_fee(Some(INITIAL_BASE_FEE)).with_gas_limit(Some(GAS_TRANSFER)))
+            .await;
 
     let wallet = handle.dev_wallets().next().unwrap();
     let signer: EthereumWallet = wallet.clone().into();
@@ -870,26 +837,12 @@ async fn test_optimism_base_fee_params() {
     // Send first transaction to fill the block
     provider.send_transaction(tx.clone()).await.unwrap().get_receipt().await.unwrap();
 
-    let base_fee = provider
-        .get_block(BlockId::latest())
-        .await
-        .unwrap()
-        .unwrap()
-        .header
-        .base_fee_per_gas
-        .unwrap();
+    let base_fee = latest_base_fee(&provider).await;
 
     // Send second transaction to fill the next block
     provider.send_transaction(tx.clone()).await.unwrap().get_receipt().await.unwrap();
 
-    let next_base_fee = provider
-        .get_block(BlockId::latest())
-        .await
-        .unwrap()
-        .unwrap()
-        .header
-        .base_fee_per_gas
-        .unwrap();
+    let next_base_fee = latest_base_fee(&provider).await;
 
     assert!(next_base_fee > base_fee, "base fee should increase with full block");
 
@@ -903,25 +856,13 @@ async fn test_optimism_base_fee_params() {
         INITIAL_BASE_FEE + expected_op_increase,
         "Optimism should use Canyon base fee params (2% max increase), not Ethereum's (12.5%)"
     );
-
-    // Explicitly verify it's NOT using Ethereum params (which would give 12.5% increase)
-    let ethereum_increase = INITIAL_BASE_FEE / 8; // 125_000_000
-    assert_ne!(
-        next_base_fee,
-        INITIAL_BASE_FEE + ethereum_increase,
-        "Should not be using Ethereum base fee params"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn inferred_optimism_fork_uses_optimism_base_fee_params() {
-    let (_origin_api, origin_handle) = spawn(
-        NodeConfig::test()
-            .with_networks(NetworkConfigs::with_optimism())
-            .with_base_fee(Some(INITIAL_BASE_FEE))
-            .with_gas_limit(Some(GAS_TRANSFER)),
-    )
-    .await;
+    let (_origin_api, origin_handle) =
+        spawn(optimism().with_base_fee(Some(INITIAL_BASE_FEE)).with_gas_limit(Some(GAS_TRANSFER)))
+            .await;
     let origin_wallet = origin_handle.dev_wallets().next().unwrap();
     let origin_provider =
         http_provider_with_signer(&origin_handle.http_endpoint(), origin_wallet.into());
@@ -1053,9 +994,7 @@ async fn test_set_nonce_keeps_pooled_deposit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_set_nonce_rewind_links_promoted_tx_to_deposit() {
     let (api, handle) = spawn(NodeConfig::test().with_optimism().with_no_mining(true)).await;
-    let accounts: Vec<_> = handle.dev_wallets().collect();
-    let (from, to) = (accounts[0].address(), accounts[1].address());
-    let provider = http_provider(&handle.http_endpoint());
+    let (from, to, provider) = senders_and_provider(&handle);
     let transfer =
         *provider.send_transaction(transfer_request(from, to, 1)).await.unwrap().tx_hash();
     api.anvil_set_nonce(from, U256::ONE).await.unwrap();
@@ -1064,19 +1003,14 @@ async fn test_set_nonce_rewind_links_promoted_tx_to_deposit() {
     api.anvil_set_nonce(from, U256::ZERO).await.unwrap();
     api.mine_one().await.unwrap();
 
-    let deposit = provider.get_transaction_receipt(deposit).await.unwrap().unwrap();
-    let transfer = provider.get_transaction_receipt(transfer).await.unwrap().unwrap();
-    assert!(deposit.status() && transfer.status());
-    assert!(deposit.transaction_index < transfer.transaction_index);
+    assert_mined_in_order(&provider, deposit, transfer).await;
 }
 
 // A deposit advances the account nonce, so it fills the gap that a rewind reopened.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_set_nonce_rewind_links_ready_tx_to_deposit_above_nonce_zero() {
     let (api, handle) = spawn(NodeConfig::test().with_optimism().with_no_mining(true)).await;
-    let accounts: Vec<_> = handle.dev_wallets().collect();
-    let (from, to) = (accounts[0].address(), accounts[1].address());
-    let provider = http_provider(&handle.http_endpoint());
+    let (from, to, provider) = senders_and_provider(&handle);
     api.anvil_set_nonce(from, U256::from(2)).await.unwrap();
 
     let deposit = *provider.send_transaction(deposit_request(from, to)).await.unwrap().tx_hash();
@@ -1085,19 +1019,14 @@ async fn test_set_nonce_rewind_links_ready_tx_to_deposit_above_nonce_zero() {
     api.anvil_set_nonce(from, U256::ONE).await.unwrap();
     api.mine_one().await.unwrap();
 
-    let deposit = provider.get_transaction_receipt(deposit).await.unwrap().unwrap();
-    let transfer = provider.get_transaction_receipt(transfer).await.unwrap().unwrap();
-    assert!(deposit.status() && transfer.status());
-    assert!(deposit.transaction_index < transfer.transaction_index);
+    assert_mined_in_order(&provider, deposit, transfer).await;
 }
 
 // A transaction that a nonce update made stale is dropped without the deposit it waits for.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_set_nonce_drops_stale_tx_but_keeps_its_deposit() {
     let (api, handle) = spawn(NodeConfig::test().with_optimism().with_no_mining(true)).await;
-    let accounts: Vec<_> = handle.dev_wallets().collect();
-    let (from, to) = (accounts[0].address(), accounts[1].address());
-    let provider = http_provider(&handle.http_endpoint());
+    let (from, to, provider) = senders_and_provider(&handle);
     api.anvil_set_nonce(from, U256::from(2)).await.unwrap();
 
     let deposit = *provider.send_transaction(deposit_request(from, to)).await.unwrap().tx_hash();
@@ -1143,9 +1072,7 @@ async fn test_set_nonce_deposit_link_keeps_fifo_order() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_set_nonce_second_rewind_unlinks_deposit() {
     let (api, handle) = spawn(NodeConfig::test().with_optimism().with_no_mining(true)).await;
-    let accounts: Vec<_> = handle.dev_wallets().collect();
-    let (from, to) = (accounts[0].address(), accounts[1].address());
-    let provider = http_provider(&handle.http_endpoint());
+    let (from, to, provider) = senders_and_provider(&handle);
     api.anvil_set_nonce(from, U256::from(6)).await.unwrap();
 
     let transfer =
@@ -1160,6 +1087,19 @@ async fn test_set_nonce_second_rewind_unlinks_deposit() {
     api.mine_one().await.unwrap();
     let receipt = provider.get_transaction_receipt(transfer).await.unwrap().unwrap();
     assert!(receipt.status());
+}
+
+fn senders_and_provider(handle: &NodeHandle) -> (Address, Address, RetryProvider) {
+    let accounts: Vec<_> = handle.dev_wallets().collect();
+    (accounts[0].address(), accounts[1].address(), http_provider(&handle.http_endpoint()))
+}
+
+/// Asserts that both transactions succeeded, `first` before `second`.
+async fn assert_mined_in_order(provider: &RetryProvider, first: TxHash, second: TxHash) {
+    let first = provider.get_transaction_receipt(first).await.unwrap().unwrap();
+    let second = provider.get_transaction_receipt(second).await.unwrap().unwrap();
+    assert!(first.status() && second.status());
+    assert!(first.transaction_index < second.transaction_index);
 }
 
 fn transfer_request(from: Address, to: Address, nonce: u64) -> WithOtherFields<TransactionRequest> {

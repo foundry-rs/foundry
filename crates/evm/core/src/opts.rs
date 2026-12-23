@@ -124,6 +124,10 @@ pub struct EvmOpts {
     #[serde(skip)]
     pub deal_warning: Option<(&'static str, Arc<Once>)>,
 
+    /// Fail tests that retain a successful call or creation with nonzero native value.
+    #[serde(skip)]
+    pub deny_native_value: bool,
+
     /// The address which will be executing all tests.
     pub sender: Address,
 
@@ -356,6 +360,7 @@ impl Default for EvmOpts {
             initial_balance: U256::default(),
             initial_balance_is_default: false,
             deal_warning: None,
+            deny_native_value: false,
             sender: Address::default(),
             ffi: false,
             no_network: false,

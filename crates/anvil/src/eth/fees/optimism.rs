@@ -63,22 +63,19 @@ impl OptimismBaseFeeRules {
     }
 
     pub(super) fn next_block_base_fee<H: BlockHeader>(self, header: &H) -> u64 {
-        let gas_used = match self {
-            Self::Holocene { .. } => header.gas_used(),
-            Self::Jovian { .. } => {
-                header.gas_used().max(header.blob_gas_used().unwrap_or_default())
+        let (gas_used, min_base_fee) = match self {
+            Self::Holocene { .. } => (header.gas_used(), 0),
+            Self::Jovian { min_base_fee, .. } => {
+                (header.gas_used().max(header.blob_gas_used().unwrap_or_default()), min_base_fee)
             }
         };
-        let next_base_fee = calc_next_block_base_fee(
+        calc_next_block_base_fee(
             gas_used,
             header.gas_limit(),
             header.base_fee_per_gas().unwrap_or_default(),
             self.params(),
-        );
-        match self {
-            Self::Jovian { min_base_fee, .. } => next_base_fee.max(min_base_fee),
-            Self::Holocene { .. } => next_base_fee,
-        }
+        )
+        .max(min_base_fee)
     }
 }
 

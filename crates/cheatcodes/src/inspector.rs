@@ -68,7 +68,7 @@ use rand::Rng;
 use std::{
     cmp::max,
     collections::{BTreeMap, VecDeque},
-    fmt::Debug,
+    fmt::{Debug, Display},
     ops::Range,
     sync::{Arc, OnceLock, atomic::Ordering},
 };
@@ -520,6 +520,7 @@ struct CreatedAccountsFrame {
     kind: CreatedAccountsFrameKind,
     depth: usize,
     checkpoint: usize,
+    unexpected_native_value: bool,
     /// Recorded log count when the frame started.
     recorded_logs: usize,
     /// Recorded log buffer generation when the frame started.
@@ -539,6 +540,7 @@ struct CreatedAccountChange {
 struct CreatedAccountsSnapshot {
     fork_id: Option<LocalForkId>,
     bindings: AddressHashMap<usize>,
+    unexpected_native_value: bool,
 }
 
 /// The gas prices `vm.nextCallGasPrice` set, each scoped to the frame that set it.
@@ -746,6 +748,10 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Unlike the global failure slot, this survives reverts, so callers still see the failure
     /// when the asserting call reverts afterwards.
     pub failed_assertion: Option<String>,
+    /// Failure of the last direct operation with native value, for empty revert diagnostics.
+    pub native_value_revert: Option<String>,
+    /// A successful use of native value that has not been rolled back.
+    pub unexpected_native_value: bool,
     /// Records failures by call site while set, so minimizers can tell failures apart.
     pub failure_trace: Option<FailureTrace>,
     /// Records where each call failed while set, so a replay can check it failed the same way.
@@ -923,6 +929,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             frame_rollback: Default::default(),
             persistent_write_snapshots: Default::default(),
             failed_assertion: None,
+            native_value_revert: None,
+            unexpected_native_value: false,
             failure_trace: Default::default(),
             failure_provenance: Default::default(),
             skip_host_effects: false,
@@ -1103,8 +1111,14 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         fork_id: Option<LocalForkId>,
     ) {
         let bindings = self.created_account_bindings(fork_id);
-        self.created_accounts_snapshots
-            .insert(snapshot_id, CreatedAccountsSnapshot { fork_id, bindings });
+        self.created_accounts_snapshots.insert(
+            snapshot_id,
+            CreatedAccountsSnapshot {
+                fork_id,
+                bindings,
+                unexpected_native_value: self.unexpected_native_value,
+            },
+        );
     }
 
     /// Restores creation ordering from a state snapshot.
@@ -1115,6 +1129,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             self.created_accounts_snapshots.get(&snapshot_id).cloned()
         };
         if let Some(snapshot) = snapshot {
+            self.unexpected_native_value = snapshot.unexpected_native_value;
             self.created_account_bindings.retain(|(fork_id, _), _| *fork_id != snapshot.fork_id);
             self.created_account_bindings.extend(
                 snapshot
@@ -1146,15 +1161,17 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             self.created_account_bindings.clear();
             self.created_account_changes.clear();
             self.created_accounts_frames.clear();
-            // Earlier snapshots contain no creations from the new root transaction.
+            // Earlier snapshots predate the new root transaction.
             for snapshot in self.created_accounts_snapshots.values_mut() {
                 snapshot.bindings.clear();
+                snapshot.unexpected_native_value = false;
             }
         }
         self.created_accounts_frames.push(CreatedAccountsFrame {
             kind,
             depth,
             checkpoint: self.created_account_changes.len(),
+            unexpected_native_value: self.unexpected_native_value,
             recorded_logs: self.core.recorded_logs.as_ref().map_or(0, Vec::len),
             recorded_logs_generation: self.core.recorded_logs_generation,
         });
@@ -1177,6 +1194,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let checkpoint = frame.checkpoint;
         self.created_accounts_frames.pop();
         if !success {
+            self.unexpected_native_value = frame.unexpected_native_value;
             // Logs of a failed frame are reverted. If the buffer was replaced inside the frame,
             // every log it holds was recorded by the frame.
             if let Some(logs) = &mut self.core.recorded_logs {
@@ -1479,6 +1497,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let tx_origin = interp.host().tx_env().origin;
         let curr_depth = usize::from(call.depth);
         let is_root = curr_depth == self.root_depth;
+        self.native_value_revert = None;
         self.start_created_accounts_frame(is_root, CreatedAccountsFrameKind::Call, curr_depth);
         if is_root {
             self.root_call_target = Some(call.destination);
@@ -1541,6 +1560,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         if target == HARDHAT_CONSOLE_ADDRESS {
             return None;
         }
+
+        // A callee can take or restore a snapshot before returning. Failed frames restore the flag.
+        self.unexpected_native_value |= self.core.config.evm_opts.deny_native_value
+            && transfer_value(call).is_some_and(|value| !value.is_zero());
 
         // `expectRevert`: track max call depth. This is also done in `initialize_interp`, but
         // precompile calls don't create an interpreter frame so we must also track it here.
@@ -2598,6 +2621,16 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
+    /// Keep the original failure as context without changing the EVM return data.
+    pub fn record_payment_failure(&mut self, call: &MessageFor<FEN>, reason: impl Display) {
+        if !call.value.is_zero()
+            && self.deploy_code_caller_depth(usize::from(call.depth)) == self.root_depth + 1
+            && self.expected_revert.is_none()
+        {
+            self.native_value_revert = Some(reason.to_string());
+        }
+    }
+
     /// Called after a call message executes.
     pub fn call_end_hook(
         &mut self,
@@ -2641,6 +2674,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // The call hook does not apply overrides to cheatcode calls.
         if !cheatcode_call {
             self.restore_call_overrides(curr_depth, tx_origin);
+            if outcome.stop == InstrStop::OutOfFunds {
+                self.record_payment_failure(call, "insufficient funds");
+            }
         }
 
         // Handle assume no revert cheatcode.
@@ -2882,7 +2918,10 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let curr_depth = usize::from(input.depth);
         let creator = self.take_create_creator(interp, input);
         let is_root = curr_depth == self.root_depth;
+        self.native_value_revert = None;
         self.start_created_accounts_frame(is_root, CreatedAccountsFrameKind::Create, curr_depth);
+        self.unexpected_native_value |=
+            self.core.config.evm_opts.deny_native_value && !input.value.is_zero();
         if is_root {
             self.root_call_target = None;
             self.applied_access_list = None;
@@ -3082,6 +3121,9 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         );
 
         self.restore_call_overrides(curr_depth, tx_origin);
+        if outcome.stop == InstrStop::OutOfFunds {
+            self.record_payment_failure(call, "insufficient funds");
+        }
 
         // Handle expected reverts.
         if let Some(expected_revert) = &mut self.expected_revert {

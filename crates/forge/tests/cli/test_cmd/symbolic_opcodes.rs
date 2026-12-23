@@ -882,6 +882,35 @@ contract SymbolicNestedPreimageCoupling {
         }
     }
 
+    function checkNestedHashRecomputeStaysCoupled(uint256 leaf, uint256 leaf2, uint256 sib)
+        external
+        pure
+    {
+        // The roots' preimages share no variable; only their inner hashes can be congruent.
+        require(leaf == leaf2);
+        uint256 a = uint256(keccak256(abi.encode(keccak256(abi.encode(leaf, sib)), uint256(7))));
+        uint256 b = uint256(keccak256(abi.encode(keccak256(abi.encode(leaf2, sib)), uint256(7))));
+        if ((a & 1) == 0) {
+            if ((b & 1) == 1) {
+                assert(false);
+            }
+        }
+    }
+
+    function checkRangePinnedNestedHashesStayCoupled(uint256 x) external pure {
+        // Ranges keep `p` and `q` out of the outer preimages, and their inner hashes never pair, so
+        // only the bounds on both inner outputs can force the outer preimages equal.
+        uint256 p = uint256(keccak256(abi.encode(uint256(1), x))) & 0xff;
+        uint256 q = uint256(keccak256(abi.encode(uint256(2), x))) & 0xff;
+        require(p >= 7 && p <= 7);
+        require(q >= 7 && q <= 7);
+        if ((uint256(keccak256(abi.encode(p, uint256(3)))) & 1) == 0) {
+            if ((uint256(keccak256(abi.encode(q, uint256(3)))) & 1) == 1) {
+                assert(false);
+            }
+        }
+    }
+
     function checkSharedInputSingleHashBranchesStayCoupled(address account) external pure {
         uint256 solHash = uint256(keccak256(abi.encodePacked(bytes1(0xff), account)));
         uint256 asmHash;
@@ -928,12 +957,14 @@ contract SymbolicNestedPreimageCoupling {
     .success()
     .stdout_eq(str![[r#"
 ...
-Ran 4 tests for test/SymbolicNestedPreimageCoupling.t.sol:SymbolicNestedPreimageCoupling
+Ran 6 tests for test/SymbolicNestedPreimageCoupling.t.sol:SymbolicNestedPreimageCoupling
 [PASS] checkConstPreimageCoupling(uint256,uint256) ([METRICS])
 [PASS] checkConstPreimageSeparateBranches(uint256,uint256) ([METRICS])
+[PASS] checkNestedHashRecomputeStaysCoupled(uint256,uint256,uint256) ([METRICS])
 [PASS] checkNestedPreimageCoupling(uint256,uint256) ([METRICS])
+[PASS] checkRangePinnedNestedHashesStayCoupled(uint256) ([METRICS])
 [PASS] checkSharedInputSingleHashBranchesStayCoupled(address) ([METRICS])
-Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
