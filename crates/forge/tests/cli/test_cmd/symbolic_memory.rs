@@ -1213,6 +1213,8 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 
 // A chain of hashes over the previous hash shares every earlier preimage. Naming and searching such
 // expressions must stay linear in the chain length; before the fix, six rounds ran out of memory.
+// Each link's overflow check stays solvable without SMT because hash congruence does not couple
+// links through the shared seed.
 #[forgetest_init]
 fn symbolic_chained_keccak_stays_linear(prj: _, cmd: _) {
     prj.add_test(
@@ -1234,7 +1236,7 @@ contract SymbolicKeccakChain {
 
     cmd.args(symbolic_test("checkKeccakChain")).assert_success().stdout_eq(str![[r#"
 ...
-[PASS] checkKeccakChain(uint256) [..]
+[PASS] checkKeccakChain(uint256) (paths: 17, queries: [..], smt: 0, [..])
 ...
 "#]]);
 }
