@@ -90,16 +90,20 @@ impl BalOrigin {
     }
 
     async fn increment(api: &EthApi<FoundryNetwork>, sender: Address) {
-        api.send_transaction(WithOtherFields::new(
-            TransactionRequest::default()
-                .with_from(sender)
-                .with_to(CONTRACT)
-                .with_gas_limit(200_000),
-        ))
-        .await
-        .unwrap();
+        api.send_transaction(call_contract(sender)).await.unwrap();
         api.mine_one().await.unwrap();
     }
+}
+
+/// A call from `sender` to [`CONTRACT`] with enough gas for its storage writes.
+fn call_contract(sender: Address) -> WithOtherFields<TransactionRequest> {
+    WithOtherFields::new(
+        TransactionRequest::default().with_from(sender).with_to(CONTRACT).with_gas_limit(200_000),
+    )
+}
+
+async fn contract_storage(api: &EthApi<FoundryNetwork>, slot: U256) -> B256 {
+    api.storage_at(CONTRACT, slot, None).await.unwrap()
 }
 
 async fn cached_storage(
@@ -149,14 +153,8 @@ async fn fork_bal_real_anvil_prefill_respects_flags_on_startup_and_reset() {
             assert_eq!(cached_storage(&api, CONTRACT, U256::ONE).await, None);
             assert!(!has_cached_account(&api, CONTRACT).await, "incomplete accounts remain lazy");
 
-            assert_eq!(
-                api.storage_at(CONTRACT, U256::ZERO, None).await.unwrap(),
-                B256::from(value)
-            );
-            assert_eq!(
-                api.storage_at(CONTRACT, U256::ONE, None).await.unwrap(),
-                B256::with_last_byte(9)
-            );
+            assert_eq!(contract_storage(&api, U256::ZERO).await, B256::from(value));
+            assert_eq!(contract_storage(&api, U256::ONE).await, B256::with_last_byte(9));
             assert_eq!(cached_storage(&api, CONTRACT, U256::ZERO).await, Some(value));
             assert_eq!(cached_storage(&api, CONTRACT, U256::ONE).await, Some(U256::from(9)));
         }
@@ -169,7 +167,7 @@ async fn fork_bal_unavailable_keeps_storage_lazy() {
     assert_eq!(origin.api.block_access_list_by_hash(origin.block_hash).await.unwrap(), None);
     let (api, _handle) = spawn(origin.config()).await;
     assert_eq!(cached_storage(&api, CONTRACT, U256::ZERO).await, None);
-    assert_eq!(api.storage_at(CONTRACT, U256::ZERO, None).await.unwrap(), B256::with_last_byte(1));
+    assert_eq!(contract_storage(&api, U256::ZERO).await, B256::with_last_byte(1));
     assert_eq!(cached_storage(&api, CONTRACT, U256::ZERO).await, Some(U256::ONE));
 }
 
@@ -192,10 +190,7 @@ async fn fork_bal_skips_mutable_and_uncertain_sources_and_reads_lazily() {
                 .unwrap();
             }
             assert_eq!(cached_storage(&api, CONTRACT, U256::ZERO).await, None);
-            assert_eq!(
-                api.storage_at(CONTRACT, U256::ZERO, None).await.unwrap(),
-                B256::with_last_byte(99),
-            );
+            assert_eq!(contract_storage(&api, U256::ZERO).await, B256::with_last_byte(99),);
             assert_eq!(cached_storage(&api, CONTRACT, U256::ZERO).await, Some(U256::from(99)));
         }
     }
@@ -208,10 +203,10 @@ async fn fork_bal_seed_survives_local_commit_and_snapshot_revert() {
     assert_eq!(cached_storage(&api, CONTRACT, U256::ZERO).await, Some(U256::ONE));
     let snapshot = api.evm_snapshot().await.unwrap();
     BalOrigin::increment(&api, origin.sender).await;
-    assert_eq!(api.storage_at(CONTRACT, U256::ZERO, None).await.unwrap(), B256::with_last_byte(2),);
+    assert_eq!(contract_storage(&api, U256::ZERO).await, B256::with_last_byte(2));
     assert_eq!(cached_storage(&api, CONTRACT, U256::ZERO).await, Some(U256::ONE));
     assert!(api.evm_revert(snapshot).await.unwrap());
-    assert_eq!(api.storage_at(CONTRACT, U256::ZERO, None).await.unwrap(), B256::with_last_byte(1));
+    assert_eq!(contract_storage(&api, U256::ZERO).await, B256::with_last_byte(1));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -235,7 +230,7 @@ async fn fork_bal_preserves_genesis_funding_and_loaded_state_overrides() {
         .with_funded_accounts([(CONTRACT, U256::from(30))].into_iter().collect());
     let (api, handle) = spawn(config.clone()).await;
     assert_eq!(cached_storage(&api, CONTRACT, U256::ZERO).await, Some(U256::ONE));
-    assert_eq!(api.storage_at(CONTRACT, U256::ZERO, None).await.unwrap(), B256::with_last_byte(20));
+    assert_eq!(contract_storage(&api, U256::ZERO).await, B256::with_last_byte(20));
     assert_eq!(api.balance(CONTRACT, None).await.unwrap(), U256::from(30));
     drop(handle);
     drop(api);
@@ -255,7 +250,7 @@ async fn fork_bal_preserves_genesis_funding_and_loaded_state_overrides() {
         ..Default::default()
     };
     let (api, _handle) = spawn(config.with_init_state(Some(state))).await;
-    assert_eq!(api.storage_at(CONTRACT, U256::ZERO, None).await.unwrap(), B256::with_last_byte(50));
+    assert_eq!(contract_storage(&api, U256::ZERO).await, B256::with_last_byte(50));
     assert_eq!(api.balance(CONTRACT, None).await.unwrap(), U256::from(40));
 }
 
@@ -268,27 +263,18 @@ async fn fork_bal_transaction_hash_uses_parent_seed_and_replays_target_prefix() 
         transactions.push(
             origin
                 .api
-                .send_transaction(WithOtherFields::new(
-                    TransactionRequest::default()
-                        .with_from(origin.sender)
-                        .with_to(CONTRACT)
-                        .with_gas_limit(200_000)
-                        .with_nonce(nonce),
-                ))
+                .send_transaction(call_contract(origin.sender).with_nonce(nonce))
                 .await
                 .unwrap(),
         );
     }
     origin.api.mine_one().await.unwrap();
-    assert_eq!(
-        origin.api.storage_at(CONTRACT, U256::ZERO, None).await.unwrap(),
-        B256::with_last_byte(3),
-    );
+    assert_eq!(contract_storage(&origin.api, U256::ZERO).await, B256::with_last_byte(3),);
 
     let (api, _handle) =
         spawn(origin.config().with_fork_transaction_hash(Some(transactions[0]))).await;
     assert_eq!(cached_storage(&api, CONTRACT, U256::ZERO).await, Some(U256::ONE));
-    assert_eq!(api.storage_at(CONTRACT, U256::ZERO, None).await.unwrap(), B256::with_last_byte(2));
+    assert_eq!(contract_storage(&api, U256::ZERO).await, B256::with_last_byte(2));
     assert!(api.backend.mined_transaction_by_hash(transactions[0]).is_some());
     assert!(api.backend.mined_transaction_by_hash(transactions[1]).is_none());
 }
