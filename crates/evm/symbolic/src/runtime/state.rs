@@ -732,6 +732,9 @@ pub(crate) struct PathState {
     pub(crate) unknown_calls: Vec<UnknownCall>,
     /// Abstract state of all unknown code, advanced by each state-changing call into it.
     pub(crate) unknown_world: Option<SymExpr>,
+    /// Whether this path executed `ORIGIN`, which concrete equivalence replay equates to the
+    /// sender.
+    pub(crate) reads_origin: bool,
 }
 
 impl PathState {
@@ -821,6 +824,7 @@ impl PathState {
             persistent_writes: Vec::new(),
             unknown_calls: Vec::new(),
             unknown_world: None,
+            reads_origin: false,
         }
     }
 
@@ -1094,6 +1098,15 @@ impl PathState {
         }
     }
 
+    /// Adds the bounds that the world's latest unknown-account code reads made.
+    pub(crate) fn link_account_constraints(&mut self) {
+        for constraint in self.world.take_account_constraints() {
+            if !self.constraints.contains(&constraint) {
+                self.constraints.push(constraint);
+            }
+        }
+    }
+
     pub(crate) fn constrained_expr_value(&self, cx: &mut SymCx, expr: &SymExpr) -> Option<U256> {
         if let Some(value) = expr.eval() {
             return Some(value);
@@ -1275,6 +1288,7 @@ impl PathState {
 
     /// Takes the cheatcode state of `other`, which survives reverts and exceptional halts.
     fn take_inspector_state(&mut self, other: &mut Self) {
+        self.reads_origin |= other.reads_origin;
         self.reverter = other.reverter;
         self.access_record = other.access_record.take();
         self.block = other.block.clone();
@@ -1730,6 +1744,7 @@ impl PathState {
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
         let word = self.world.extcode_size_word(cx, executor, address_expr)?;
+        self.link_account_constraints();
         Ok(self.simplify_account_word(cx, word))
     }
 
@@ -1740,6 +1755,7 @@ impl PathState {
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
         let word = self.world.extcode_hash_word(cx, executor, address_expr)?;
+        self.link_account_constraints();
         Ok(self.simplify_account_word(cx, word))
     }
 
@@ -3313,6 +3329,19 @@ pub(crate) struct SymbolicWorldState {
     /// abstracted. Must only be enabled together with `SymbolicExecutor::equivalence`, which gates
     /// executor-side harness interception identically.
     symbolic_accounts: bool,
+    /// Unknown external accounts whose code size or code hash was read, in first-seen order:
+    /// `(address_word, account)` with `address_word` masked to 160 bits.
+    symbolic_code_accounts: Vec<(SymExpr, Address)>,
+    /// Unknown external accounts whose `EXTCODEHASH` was read.
+    symbolic_codehash_accounts: HashSet<Address>,
+    /// Accounts whose symbolic `balance_{account:?}` was read, in first-seen order:
+    /// `(address_word, account)` with `address_word` masked to 160 bits.
+    symbolic_balance_reads: Vec<(SymExpr, Address)>,
+    /// Address words whose accounts have non-zero nonces during execution (such as `caller` and
+    /// `tx.origin` from Spurious Dragon onward).
+    non_empty_nonce_words: Vec<SymExpr>,
+    /// Symbolic `tx.origin` address word, constrained by EIP-3607 / EIP-7702 code rules.
+    origin_word: Option<SymExpr>,
     symbolic_address_aliases: HashMap<SymExpr, Address>,
     /// Secondary symbolic address words proven equal on this path to a canonical key in
     /// `symbolic_address_aliases`.
@@ -3418,6 +3447,8 @@ pub(crate) struct SymbolicWorld {
     /// Conditions that zero-init reads at symbolic keys did not alias a slot `setUp` wrote at a
     /// key the run did not recognize, for the path to prefer in its counterexample models.
     unaliased_slot_preferences: Vec<SymBoolExpr>,
+    /// Bounds on fresh unknown-account code symbols, for the path to add to its constraints.
+    account_constraints: Vec<SymBoolExpr>,
     /// While a read through a symbolic address reads one account it may denote, the condition
     /// that it denotes that account. The read happens only where the condition holds.
     symbolic_account_guard: Option<SymBoolExpr>,
@@ -3620,6 +3651,17 @@ impl SymbolicWorld {
     /// `SymbolicExecutor::equivalence`).
     pub(crate) fn enable_symbolic_accounts(&mut self) {
         Arc::make_mut(&mut self.state).symbolic_accounts = true;
+    }
+
+    /// Records address words whose accounts have non-zero nonces during transaction execution.
+    pub(crate) fn set_non_empty_nonce_words(&mut self, words: Vec<SymExpr>) {
+        Arc::make_mut(&mut self.state).non_empty_nonce_words = words;
+    }
+
+    /// Records the symbolic `tx.origin` address word so external code-size queries respect
+    /// EIP-3607 (and EIP-7702 delegation designators from Prague onward).
+    pub(crate) fn set_origin_word(&mut self, word: SymExpr) {
+        Arc::make_mut(&mut self.state).origin_word = Some(word);
     }
 
     /// Aliases a symbolic address word to the account that stands for it.
@@ -4276,12 +4318,13 @@ impl SymbolicWorld {
         expr: &SymExpr,
         address: Address,
     ) -> SymBoolExpr {
+        let expr = expr.clone().address_operand(cx);
         let Some(word) = self.symbolic_word_for_address(address) else {
             let candidate = SymExpr::constant(cx, address_word(address));
-            return SymBoolExpr::eq(cx, expr.clone(), candidate);
+            return SymBoolExpr::eq(cx, expr, candidate);
         };
         let word_address = word.clone().address_operand(cx);
-        let mut conditions = vec![SymBoolExpr::eq(cx, expr.clone(), word_address.clone())];
+        let mut conditions = vec![SymBoolExpr::eq(cx, expr, word_address.clone())];
         if let Some(guarded) = self.guarded_symbolic_addresses.get(&word) {
             for candidate in guarded.keys() {
                 let eq = SymBoolExpr::eq_word_const(cx, &word_address, address_word(*candidate));
@@ -4310,7 +4353,14 @@ impl SymbolicWorld {
         let restored = (snapshot.block.clone(), snapshot.gas_price.clone());
         // Reverting state does not undo what the run observed.
         self.keep_concrete_slot_symbols_from(&current);
+        for (word, account) in &current.symbolic_code_accounts {
+            self.record_symbolic_code_account(word.clone(), *account);
+        }
+        for (word, account) in &current.symbolic_balance_reads {
+            self.record_symbolic_balance_read(word.clone(), *account);
+        }
         let state = Arc::make_mut(&mut self.state);
+        state.symbolic_codehash_accounts.extend(&current.symbolic_codehash_accounts);
         state.state_reads.extend(&current.state_reads);
         state.code_write_history.extend(&current.code_write_history);
         Some(restored)
@@ -4978,7 +5028,14 @@ impl SymbolicWorld {
             }
         }
         self.keep_concrete_slot_symbols_from(&other.state);
+        for (word, account) in &other.symbolic_code_accounts {
+            self.record_symbolic_code_account(word.clone(), *account);
+        }
+        for (word, account) in &other.symbolic_balance_reads {
+            self.record_symbolic_balance_read(word.clone(), *account);
+        }
         let state = Arc::make_mut(&mut self.state);
+        state.symbolic_codehash_accounts.extend(&other.symbolic_codehash_accounts);
         state.state_reads.extend(&other.state_reads);
         state.code_write_history.extend(&other.code_write_history);
         for (expr, address) in &other.symbolic_address_aliases {
@@ -5019,19 +5076,149 @@ impl SymbolicWorld {
         Ok(SymExpr::constant(cx, balance))
     }
 
+    fn wrap_earlier_symbolic_code_balances(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address_expr: &SymExpr,
+        skip_account: Address,
+        mut result: SymExpr,
+    ) -> Result<SymExpr, SymbolicError> {
+        // Match `unknown_code_value`'s canonical first-seen order: only wrap accounts recorded
+        // strictly before this account so side B (which inherits side A's `symbolic_code_accounts`)
+        // builds the same pre-state balance expression for accounts side A already touched.
+        let limit = self
+            .symbolic_code_accounts
+            .iter()
+            .position(|(existing_word, existing_account)| {
+                *existing_account == skip_account || *existing_word == *address_expr
+            })
+            .unwrap_or(self.symbolic_code_accounts.len());
+        let earlier = self.symbolic_code_accounts[..limit].to_vec();
+        for (earlier_word, earlier_account) in earlier.into_iter().rev() {
+            if earlier_account == skip_account || earlier_word == *address_expr {
+                continue;
+            }
+            let same = SymBoolExpr::eq(cx, address_expr.clone(), earlier_word);
+            if same.as_const() == Some(false) {
+                continue;
+            }
+            let was_read = self.state_reads.contains(&earlier_account);
+            let value = self.balance_word_for_address(cx, executor, earlier_account)?;
+            if !was_read && self.state_reads.contains(&earlier_account) {
+                Arc::make_mut(&mut self.state).state_reads.remove(&earlier_account);
+            }
+            result = SymExpr::ite(cx, same, value, result);
+        }
+        Ok(result)
+    }
+
     pub(crate) fn balance_word(
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
-        self.select_symbolic_account(
+        let address_expr = self.canonical_alias_word(&address_expr).address_operand(cx);
+        if !self.symbolic_accounts {
+            return self.select_symbolic_account(
+                cx,
+                executor,
+                address_expr,
+                |world, address| world.balances.contains_key(&address),
+                |world, cx, address| world.balance_word_for_address(cx, executor, address),
+            );
+        }
+
+        let account = self
+            .resolve_address(&address_expr)
+            .unwrap_or_else(|| address_expr.representative_symbolic_address());
+        if !self.destroyed_accounts.contains(&account) && !self.created_accounts.contains(&account)
+        {
+            self.record_symbolic_balance_read(address_expr.clone(), account);
+        }
+
+        if let Some(resolved) = self.resolve_address(&address_expr) {
+            if self.balances.contains_key(&resolved)
+                || !self.is_unknown_account(cx, executor, resolved)?
+            {
+                return self.balance_word_for_address(cx, executor, resolved);
+            }
+            let mut result = self.balance_word_for_address(cx, executor, resolved)?;
+            result = self.wrap_earlier_symbolic_code_balances(
+                cx,
+                executor,
+                &address_expr,
+                resolved,
+                result,
+            )?;
+            if address_expr.as_const().is_some() {
+                for address in self.candidate_addresses(executor, |world, address| {
+                    world.balances.contains_key(&address)
+                }) {
+                    if address == resolved || !self.balances.contains_key(&address) {
+                        continue;
+                    }
+                    let condition = self.symbolic_address_condition(cx, &address_expr, address);
+                    if condition.as_const() == Some(false) {
+                        continue;
+                    }
+                    let value = self.balance_word_for_address(cx, executor, address)?;
+                    result = SymExpr::ite(cx, condition, value, result);
+                }
+            }
+            return Ok(result);
+        }
+
+        // Layer balances from lowest to highest precedence:
+        // 1. Fresh pre-state balance of the representative account.
+        // 2. Earlier unknown-code accounts (pre-state balance congruence).
+        // 3. Known accounts without written balances (e.g. active precompiles).
+        // 4. Candidate accounts with written balances or concrete non-unknown state.
+        let representative = address_expr.representative_symbolic_address();
+        let mut result = self.balance_word_for_address(cx, executor, representative)?;
+        result = self.wrap_earlier_symbolic_code_balances(
             cx,
             executor,
-            address_expr,
-            |world, address| world.balances.contains_key(&address),
-            |world, cx, address| world.balance_word_for_address(cx, executor, address),
-        )
+            &address_expr,
+            representative,
+            result,
+        )?;
+
+        let candidates = self
+            .candidate_addresses(executor, |world, address| world.balances.contains_key(&address));
+        for address in self.known_code_addresses(cx, executor)? {
+            if candidates.contains(&address) {
+                continue;
+            }
+            let condition = self.symbolic_address_condition(cx, &address_expr, address);
+            if condition.as_const() == Some(false) {
+                continue;
+            }
+            let was_read = self.state_reads.contains(&address);
+            let value = self.balance_word_for_address(cx, executor, address)?;
+            if !self.destroyed_accounts.contains(&address)
+                && !self.created_accounts.contains(&address)
+            {
+                let word = SymExpr::constant(cx, address_word(address));
+                self.record_symbolic_balance_read(word, address);
+            }
+            if !was_read && self.state_reads.contains(&address) {
+                Arc::make_mut(&mut self.state).state_reads.remove(&address);
+            }
+            result = SymExpr::ite(cx, condition, value, result);
+        }
+        for address in candidates {
+            let condition = self.symbolic_address_condition(cx, &address_expr, address);
+            if condition.as_const() == Some(false) {
+                continue;
+            }
+            let outer = self.symbolic_account_guard.replace(condition.clone());
+            let value = self.balance_word_for_address(cx, executor, address);
+            self.symbolic_account_guard = outer;
+            result = SymExpr::ite(cx, condition, value?, result);
+        }
+        Ok(result)
     }
 
     pub(crate) fn set_balance_word(&mut self, address: Address, value: SymExpr) {
@@ -5231,6 +5418,14 @@ impl SymbolicWorld {
             return Ok(code);
         }
         let bytecode = account.as_ref().and_then(|account| account.code.as_ref());
+        if let Some(origin) = self.origin_word.clone()
+            && let Some(bytecode) = bytecode
+            && !is_valid_origin_code(executor.spec_id, bytecode)
+        {
+            let origin = origin.address_operand(cx);
+            let target = SymExpr::constant(cx, address_word(address));
+            self.account_constraints.push(SymBoolExpr::eq(cx, origin, target).not(cx));
+        }
         let code = bytecode
             .map(|bytecode| SymCode::from_bytecode(cx, bytecode))
             .unwrap_or_else(|| SymCode::empty(cx));
@@ -5307,15 +5502,283 @@ impl SymbolicWorld {
         Arc::make_mut(&mut self.state).eip2935_history_unknown = true;
     }
 
-    pub(crate) fn extcode_hash_for_address(
+    pub(crate) fn take_account_constraints(&mut self) -> Vec<SymBoolExpr> {
+        std::mem::take(&mut self.account_constraints)
+    }
+
+    pub(crate) fn symbolic_code_accounts(&self) -> Vec<(SymExpr, Address)> {
+        self.symbolic_code_accounts.clone()
+    }
+
+    pub(crate) fn has_symbolic_codehash(&self, account: Address) -> bool {
+        self.symbolic_codehash_accounts.contains(&account)
+    }
+
+    pub(crate) fn symbolic_balance_reads(&self) -> Vec<(SymExpr, Address)> {
+        self.symbolic_balance_reads.clone()
+    }
+
+    fn record_symbolic_balance_read(&mut self, word: SymExpr, account: Address) {
+        if self.symbolic_balance_reads.iter().any(|(existing_word, existing_account)| {
+            *existing_account == account || *existing_word == word
+        }) {
+            return;
+        }
+        Arc::make_mut(&mut self.state).symbolic_balance_reads.push((word, account));
+    }
+
+    pub(crate) fn record_symbolic_code_account(
+        &mut self,
+        word: SymExpr,
+        account: Address,
+    ) -> usize {
+        if let Some(idx) =
+            self.symbolic_code_accounts.iter().position(|(existing_word, existing_account)| {
+                *existing_account == account || *existing_word == word
+            })
+        {
+            return idx;
+        }
+        let state = Arc::make_mut(&mut self.state);
+        state.symbolic_code_accounts.push((word, account));
+        state.symbolic_code_accounts.len() - 1
+    }
+
+    fn unknown_codesize_raw(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: &SymExpr,
+        account: Address,
+    ) -> Result<SymExpr, SymbolicError> {
+        let size = SymExpr::var(cx, &format!("codesize_{account:?}"));
+        if let Some(max) = executor.max_symbolic_code_size() {
+            self.account_constraints.push(SymBoolExpr::cmp_word_const(
+                cx,
+                SymCmpOp::Ule,
+                &size,
+                U256::from(max),
+            ));
+        }
+        if let Some(origin) = self.origin_word.clone() {
+            let origin = origin.address_operand(cx);
+            let is_origin = SymBoolExpr::eq(cx, word.clone(), origin);
+            if is_origin.as_const() != Some(false) {
+                let not_origin = is_origin.not(cx);
+                let no_code = SymBoolExpr::eq_word_const(cx, &size, U256::ZERO);
+                let valid_origin_size = if executor.spec_id >= SpecId::PRAGUE {
+                    let eip7702_len =
+                        SymBoolExpr::eq_word_const(cx, &size, U256::from(EIP7702_BYTECODE_LEN));
+                    SymBoolExpr::or(cx, vec![no_code, eip7702_len])
+                } else {
+                    no_code
+                };
+                self.account_constraints
+                    .push(SymBoolExpr::or(cx, vec![not_origin, valid_origin_size]));
+            }
+        }
+        Ok(size)
+    }
+
+    fn unknown_codehash_raw(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: &SymExpr,
+        account: Address,
+        current_balance: &SymExpr,
+    ) -> Result<SymExpr, SymbolicError> {
+        Arc::make_mut(&mut self.state).symbolic_codehash_accounts.insert(account);
+        let size = self.unknown_codesize_raw(cx, executor, word, account)?;
+        let empty_hash = keccak_word(cx, Vec::new());
+        let non_empty_hash = SymExpr::var(cx, &format!("codehash_{account:?}"));
+        let non_zero = SymBoolExpr::eq_word_const(cx, &non_empty_hash, U256::ZERO).not(cx);
+        let non_empty = SymBoolExpr::eq(cx, non_empty_hash.clone(), empty_hash.clone()).not(cx);
+        self.account_constraints.push(non_zero);
+        self.account_constraints.push(non_empty);
+        let empty_code_hash = if self.nonces.get(&account).copied().unwrap_or_default() != 0 {
+            empty_hash
+        } else {
+            let nonce = SymExpr::var(cx, &format!("nonce_{account:?}"));
+            self.account_constraints.push(SymBoolExpr::cmp_word_const(
+                cx,
+                SymCmpOp::Ult,
+                &nonce,
+                U256::from(u64::MAX),
+            ));
+            let zero_nonce = SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO);
+            let nonzero_nonce = zero_nonce.clone().not(cx);
+            for active in self.non_empty_nonce_words.clone() {
+                let active = active.address_operand(cx);
+                let same = SymBoolExpr::eq(cx, word.clone(), active);
+                if same.as_const() != Some(false) {
+                    let not_same = same.not(cx);
+                    self.account_constraints
+                        .push(SymBoolExpr::or(cx, vec![not_same, nonzero_nonce.clone()]));
+                }
+            }
+            let zero_balance = SymBoolExpr::eq_word_const(cx, current_balance, U256::ZERO);
+            let empty_account = SymBoolExpr::and(cx, vec![zero_balance, zero_nonce]);
+            let zero = SymExpr::zero(cx);
+            SymExpr::ite(cx, empty_account, zero, empty_hash)
+        };
+        let no_code = SymBoolExpr::eq_word_const(cx, &size, U256::ZERO);
+        Ok(SymExpr::ite(cx, no_code, empty_code_hash, non_empty_hash))
+    }
+
+    fn unknown_code_value(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: SymExpr,
+        account: Address,
+        mut raw_for: impl FnMut(
+            &mut Self,
+            &mut SymCx,
+            &ExecutorView<'_>,
+            &SymExpr,
+            Address,
+        ) -> Result<SymExpr, SymbolicError>,
+    ) -> Result<SymExpr, SymbolicError> {
+        let idx = self.record_symbolic_code_account(word.clone(), account);
+        let canonical_account = self.symbolic_code_accounts[idx].1;
+        let earlier = self.symbolic_code_accounts[..idx].to_vec();
+        let mut result = raw_for(self, cx, executor, &word, canonical_account)?;
+        for (earlier_word, earlier_account) in earlier.into_iter().rev() {
+            let same = SymBoolExpr::eq(cx, word.clone(), earlier_word.clone());
+            if same.as_const() != Some(false) {
+                let earlier_value = raw_for(self, cx, executor, &earlier_word, earlier_account)?;
+                result = SymExpr::ite(cx, same, earlier_value, result);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Returns the concrete accounts whose code is known (not unknown symbolic code), in address
+    /// order, including active precompiles.
+    fn known_code_addresses(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) -> Result<Vec<Address>, SymbolicError> {
+        let mut candidates = self
+            .code_cache
+            .keys()
+            .chain(&self.written_code)
+            .chain(&self.created_accounts)
+            .chain(&self.destroyed_accounts)
+            .chain(&executor.account_addresses)
+            .copied()
+            .filter(|address| {
+                self.symbolic_word_for_address(*address).is_none()
+                    || self.written_code.contains(address)
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut known = Vec::new();
+        for address in candidates {
+            if !self.is_unknown_account(cx, executor, address)? {
+                known.push(address);
+            }
+        }
+        known.extend(active_precompile_addresses(executor.spec_id));
+        known.sort_unstable();
+        known.dedup();
+        Ok(known)
+    }
+
+    /// Selects a code property (`EXTCODESIZE` or `EXTCODEHASH`) for `address_expr`.
+    ///
+    /// Under `symbolic_accounts`, active precompiles and known accounts keep their concrete code
+    /// properties even when `address_expr` is symbolic or aliased without written code, while
+    /// unknown accounts share congruent bounded `codesize_*` and `codehash_*` symbols.
+    fn select_symbolic_code_account(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address_expr: SymExpr,
+        mut known_for: impl FnMut(
+            &mut Self,
+            &mut SymCx,
+            &ExecutorView<'_>,
+            Address,
+        ) -> Result<SymExpr, SymbolicError>,
+        unknown_raw_for: impl FnMut(
+            &mut Self,
+            &mut SymCx,
+            &ExecutorView<'_>,
+            &SymExpr,
+            Address,
+        ) -> Result<SymExpr, SymbolicError>,
+    ) -> Result<SymExpr, SymbolicError> {
+        if !self.symbolic_accounts {
+            return self.select_symbolic_account(
+                cx,
+                executor,
+                address_expr,
+                |world, address| world.written_code.contains(&address),
+                |world, cx, address| known_for(world, cx, executor, address),
+            );
+        }
+
+        let address_expr = address_expr.address_operand(cx);
+        if let Some(word) = address_expr.as_const() {
+            let address = word_to_address(word);
+            if self.is_unknown_account(cx, executor, address)? {
+                return self.unknown_code_value(
+                    cx,
+                    executor,
+                    address_expr,
+                    address,
+                    unknown_raw_for,
+                );
+            }
+            return known_for(self, cx, executor, address);
+        }
+        if self.alias_has_code(&address_expr)
+            && let Some(address) = self.resolve_address(&address_expr)
+        {
+            return known_for(self, cx, executor, address);
+        }
+
+        let default_account = self
+            .resolve_address(&address_expr)
+            .unwrap_or_else(|| address_expr.representative_symbolic_address());
+        let mut result = if self.is_unknown_account(cx, executor, default_account)? {
+            self.unknown_code_value(
+                cx,
+                executor,
+                address_expr.clone(),
+                default_account,
+                unknown_raw_for,
+            )?
+        } else {
+            known_for(self, cx, executor, default_account)?
+        };
+        for address in self.known_code_addresses(cx, executor)? {
+            let condition = self.symbolic_address_condition(cx, &address_expr, address);
+            if condition.as_const() == Some(false) {
+                continue;
+            }
+            let was_read = self.state_reads.contains(&address);
+            let outer = self.symbolic_account_guard.replace(condition.clone());
+            let value = known_for(self, cx, executor, address);
+            self.symbolic_account_guard = outer;
+            if !was_read && self.state_reads.contains(&address) {
+                Arc::make_mut(&mut self.state).state_reads.remove(&address);
+            }
+            result = SymExpr::ite(cx, condition, value?, result);
+        }
+        Ok(result)
+    }
+
+    fn extcode_hash_for_address(
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<SymExpr, SymbolicError> {
-        if self.is_unknown_account(cx, executor, address)? {
-            return Ok(SymExpr::var(cx, &format!("codehash_{address:?}")));
-        }
         // Cheatcode accounts keep Forge's fixed code hash, not the hash of their stub code,
         // until `vm.etch` or a self-destruct writes their code.
         if !self.symbolic_accounts
@@ -5335,22 +5798,23 @@ impl SymbolicWorld {
             return Ok(hash);
         }
         // EIP-161: without code or a nonce, the account exists only while it has a balance.
+        if self.symbolic_accounts && !self.created_accounts.contains(&address) {
+            let word = SymExpr::constant(cx, address_word(address));
+            self.record_symbolic_balance_read(word, address);
+        }
         let balance = self.balance_word_for_address(cx, executor, address)?;
         let empty = SymBoolExpr::eq_word_const(cx, &balance, U256::ZERO);
         let zero = SymExpr::zero(cx);
         Ok(SymExpr::ite(cx, empty, zero, hash))
     }
 
-    /// Returns the code size of `address`, which is symbolic for an account without known code.
+    /// Returns the concrete code size of a known account.
     fn extcode_size_for_address(
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         address: Address,
     ) -> Result<SymExpr, SymbolicError> {
-        if self.is_unknown_account(cx, executor, address)? {
-            return Ok(SymExpr::var(cx, &format!("codesize_{address:?}")));
-        }
         let len = self.extcode(cx, executor, address)?.len();
         Ok(SymExpr::constant(cx, U256::from(len)))
     }
@@ -5371,12 +5835,12 @@ impl SymbolicWorld {
         {
             return Ok(SymExpr::constant(cx, U256::ONE));
         }
-        self.select_symbolic_account(
+        self.select_symbolic_code_account(
             cx,
             executor,
             address_expr,
-            |world, address| world.written_code.contains(&address),
-            |world, cx, address| world.extcode_size_for_address(cx, executor, address),
+            Self::extcode_size_for_address,
+            Self::unknown_codesize_raw,
         )
     }
 
@@ -5386,12 +5850,24 @@ impl SymbolicWorld {
         executor: &ExecutorView<'_>,
         address_expr: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
-        self.select_symbolic_account(
+        let queried = address_expr.clone().address_operand(cx);
+        let mut current_balance: Option<SymExpr> = None;
+        self.select_symbolic_code_account(
             cx,
             executor,
             address_expr,
-            |world, address| world.written_code.contains(&address),
-            |world, cx, address| world.extcode_hash_for_address(cx, executor, address),
+            Self::extcode_hash_for_address,
+            |world, cx, executor, word, account| {
+                let balance = match &current_balance {
+                    Some(balance) => balance.clone(),
+                    None => {
+                        let balance = world.balance_word(cx, executor, queried.clone())?;
+                        current_balance = Some(balance.clone());
+                        balance
+                    }
+                };
+                world.unknown_codehash_raw(cx, executor, word, account, &balance)
+            },
         )
     }
 
@@ -5495,6 +5971,9 @@ impl SymbolicWorld {
         let mut result = value_for(self, cx, representative)?;
         for address in self.candidate_addresses(executor, has_state) {
             let condition = self.symbolic_address_condition(cx, &address_expr, address);
+            if condition.as_const() == Some(false) {
+                continue;
+            }
             let outer = self.symbolic_account_guard.replace(condition.clone());
             let value = value_for(self, cx, address);
             self.symbolic_account_guard = outer;
