@@ -3285,6 +3285,114 @@ contract SymbolicInvariantDeferredArithmeticBug is SymbolicInvariantDeferredBase
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
 
+// Without `targetContract`, Forge also targets project contracts that a sequence creates or
+// touches and its artifact filters target. A run that reaches none passes, while one whose
+// handler creates a targeted contract stays incomplete.
+#[forgetest_init]
+fn symbolic_invariant_without_target_contract(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 0);
+
+    prj.add_test(
+        "SymbolicInvariantImplicitTargets.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ImplicitCounter {
+    uint256 public x;
+
+    function set(uint256 v) external {
+        if (v < 10) x = v;
+    }
+}
+
+contract ImplicitFactory {
+    ImplicitCounter public last;
+
+    function create() external {
+        last = new ImplicitCounter();
+    }
+}
+
+contract ExcludedHelper {
+    uint256 public y;
+
+    function poke() external {
+        y = 1;
+    }
+}
+
+contract ExcludedFactory {
+    ExcludedHelper public last;
+
+    function create() external {
+        last = new ExcludedHelper();
+    }
+}
+
+contract SymbolicInvariantImplicitTargets is Test {
+    ImplicitCounter counter;
+
+    function setUp() public {
+        counter = new ImplicitCounter();
+        targetSender(address(0xA11CE));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_implicitSmall() public view {
+        assert(counter.x() < 10);
+    }
+}
+
+contract SymbolicInvariantDiscoveredTarget is Test {
+    ImplicitCounter counter;
+    ImplicitFactory factory;
+
+    function setUp() public {
+        counter = new ImplicitCounter();
+        factory = new ImplicitFactory();
+        targetSender(address(0xA11CE));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_discoveredSmall() public view {
+        assert(counter.x() < 10);
+    }
+}
+
+contract SymbolicInvariantExcludedDiscovery is Test {
+    ImplicitCounter counter;
+    ExcludedFactory factory;
+
+    function setUp() public {
+        counter = new ImplicitCounter();
+        factory = new ExcludedFactory();
+        targetSender(address(0xA11CE));
+        excludeArtifact("test/SymbolicInvariantImplicitTargets.t.sol:ExcludedHelper");
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_excludedSmall() public view {
+        assert(counter.x() < 10);
+    }
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_implicitSmall", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
+
+    let result = invariant_result(&mut cmd, "invariant_excludedSmall", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
+
+    let result = invariant_result(&mut cmd, "invariant_discoveredSmall", true);
+    assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+    assert_eq!(
+        result["symbolic"]["incomplete"]["reason"],
+        "symbolic invariant execution does not model targets discovered during the run",
+        "{result}"
+    );
+}
+
 /// Runs `args`, asserts whether Forge succeeds, and returns the JSON result of `signature`.
 #[track_caller]
 fn json_result<I, A>(cmd: &mut TestCommand, args: I, success: bool, signature: &str) -> Value

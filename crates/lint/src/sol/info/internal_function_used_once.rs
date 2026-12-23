@@ -1,10 +1,10 @@
 use super::InternalFunctionUsedOnce;
 use crate::{
     linter::{Lint, ProjectLintEmitter, ProjectLintPass, ProjectSource},
-    sol::{Severity, SolLint},
+    sol::{Severity, SolLint, analysis::project_source_indices},
 };
 use solar::{
-    interface::{data_structures::Never, source_map::FileName},
+    interface::data_structures::Never,
     sema::{
         Gcx,
         hir::{self, Visit},
@@ -31,14 +31,7 @@ impl<'ast> ProjectLintPass<'ast> for InternalFunctionUsedOnce {
 
         // Only functions declared in user-provided files are reported, while references are
         // counted across the whole unit, dependencies included.
-        let input_source_idx: HashMap<_, _> = gcx
-            .hir
-            .sources_enumerated()
-            .filter_map(|(sid, src)| {
-                let FileName::Real(path) = &src.file.name else { return None };
-                Some((sid, sources.iter().position(|s| &s.path == path)?))
-            })
-            .collect();
+        let input_source_idx = project_source_indices(gcx, sources);
         if input_source_idx.is_empty() {
             return;
         }

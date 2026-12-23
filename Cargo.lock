@@ -1362,13 +1362,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-alloy 1.18.0",
+ "tempo-contracts 1.18.0",
  "tempo-dkg-onchain-artifacts",
  "tempo-evm",
- "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-hardfork 1.18.0",
  "tempo-precompiles",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.18.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -1453,9 +1453,9 @@ dependencies = [
  "serde_json",
  "tempo-dkg-onchain-artifacts",
  "tempo-evm",
- "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-hardfork 1.18.0",
  "tempo-precompiles",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.18.0",
  "tokio",
 ]
 
@@ -3510,10 +3510,10 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-alloy 1.18.0",
+ "tempo-contracts 1.18.0",
+ "tempo-hardfork 1.18.0",
+ "tempo-primitives 1.18.0",
  "tokio",
  "tower",
  "tracing",
@@ -6020,7 +6020,7 @@ dependencies = [
  "soldeer-core",
  "svm-rs",
  "tempfile",
- "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-alloy 1.18.0",
  "thiserror 2.0.21",
  "tokio",
  "toml_edit",
@@ -6125,8 +6125,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-alloy 1.18.0",
+ "tempo-primitives 1.18.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6304,10 +6304,10 @@ dependencies = [
  "sha2 0.10.9",
  "solar-compiler",
  "tempfile",
- "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-contracts 1.18.0",
+ "tempo-hardfork 1.18.0",
  "tempo-precompiles",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.18.0",
  "thiserror 2.0.21",
  "toml",
  "toml_edit",
@@ -6376,8 +6376,8 @@ dependencies = [
  "soldeer-commands",
  "strsim",
  "tempfile",
- "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-alloy 1.18.0",
+ "tempo-primitives 1.18.0",
  "tikv-jemallocator",
  "tokio",
  "toml",
@@ -6459,8 +6459,8 @@ dependencies = [
  "smolgen",
  "solar-compiler",
  "tempfile",
- "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-alloy 1.18.0",
+ "tempo-primitives 1.18.0",
  "thiserror 2.0.21",
  "tokio",
  "tower",
@@ -6497,7 +6497,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar-asserts",
- "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-alloy 1.18.0",
  "yansi",
 ]
 
@@ -6708,7 +6708,7 @@ dependencies = [
  "serde_json",
  "soldb-core",
  "tempo-precompiles",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.18.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6776,12 +6776,12 @@ dependencies = [
  "parking_lot 0.12.5",
  "serde",
  "serde_json",
- "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-alloy 1.18.0",
+ "tempo-contracts 1.18.0",
  "tempo-evm",
- "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-hardfork 1.18.0",
  "tempo-precompiles",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.18.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6846,7 +6846,7 @@ dependencies = [
  "monad-evm2",
  "op-evm2",
  "serde",
- "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-hardfork 1.18.0",
 ]
 
 [[package]]
@@ -6864,7 +6864,7 @@ dependencies = [
  "monad-evm2",
  "serde",
  "serde_json",
- "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-contracts 1.18.0",
 ]
 
 [[package]]
@@ -6939,7 +6939,7 @@ dependencies = [
  "solar-compiler",
  "soldb-core",
  "tempfile",
- "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-contracts 1.18.0",
  "tokio",
  "tracing",
  "yansi",
@@ -7011,8 +7011,8 @@ dependencies = [
  "op-alloy-rpc-types",
  "serde",
  "serde_json",
- "tempo-alloy 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-alloy 1.18.0",
+ "tempo-primitives 1.18.0",
 ]
 
 [[package]]
@@ -9025,23 +9025,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moka"
-version = "0.12.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4293f18e7567a1caf3c584855554377025c65e0aa445344d04171f5ad63d19b9"
-dependencies = [
- "crossbeam-channel",
- "crossbeam-epoch",
- "crossbeam-utils",
- "equivalent",
- "parking_lot 0.12.5",
- "portable-atomic",
- "smallvec",
- "tagptr",
- "uuid 1.28.0",
-]
-
-[[package]]
 name = "monad-evm2"
 version = "0.1.0"
 source = "git+https://github.com/category-labs/monad-alloy-evm2?rev=95db06bd60922cfc01f712ec66be9327df3d7f33#95db06bd60922cfc01f712ec66be9327df3d7f33"
@@ -9078,7 +9061,7 @@ dependencies = [
  "serde_json_canonicalizer",
  "sha2 0.11.1",
  "subtle",
- "tempo-alloy 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tempo-alloy 1.17.0",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -11157,7 +11140,7 @@ dependencies = [
 [[package]]
 name = "reth-chainspec"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -11262,9 +11245,11 @@ dependencies = [
 [[package]]
 name = "reth-concurrency"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
+ "alloy-primitives",
  "crossbeam-channel",
+ "dashmap",
  "either",
  "futures-util",
  "once_cell",
@@ -11277,7 +11262,7 @@ dependencies = [
 [[package]]
 name = "reth-concurrency-macros"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11287,7 +11272,7 @@ dependencies = [
 [[package]]
 name = "reth-consensus"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11301,7 +11286,7 @@ dependencies = [
 [[package]]
 name = "reth-consensus-common"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11314,7 +11299,7 @@ dependencies = [
 [[package]]
 name = "reth-db-models"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -11327,7 +11312,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-consensus"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11343,7 +11328,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-forks"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-eip2124",
  "alloy-hardforks",
@@ -11356,7 +11341,7 @@ dependencies = [
 [[package]]
 name = "reth-ethereum-primitives"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -11369,7 +11354,7 @@ dependencies = [
 [[package]]
 name = "reth-evm"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11380,7 +11365,6 @@ dependencies = [
  "evm2",
  "fixed-cache",
  "futures-util",
- "moka",
  "reth-concurrency",
  "reth-execution-errors",
  "reth-execution-types",
@@ -11394,7 +11378,7 @@ dependencies = [
 [[package]]
 name = "reth-evm-ethereum"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11415,7 +11399,7 @@ dependencies = [
 [[package]]
 name = "reth-execution-errors"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -11428,7 +11412,7 @@ dependencies = [
 [[package]]
 name = "reth-execution-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11447,7 +11431,7 @@ dependencies = [
 [[package]]
 name = "reth-network-peers"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -11533,7 +11517,7 @@ dependencies = [
 [[package]]
 name = "reth-prune-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-primitives",
  "derive_more",
@@ -11562,7 +11546,7 @@ dependencies = [
 [[package]]
 name = "reth-stages-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-primitives",
  "bytes",
@@ -11575,7 +11559,7 @@ dependencies = [
 [[package]]
 name = "reth-static-file-types"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-primitives",
  "derive_more",
@@ -11589,7 +11573,7 @@ dependencies = [
 [[package]]
 name = "reth-storage-api"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -11612,7 +11596,7 @@ dependencies = [
 [[package]]
 name = "reth-storage-errors"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -11628,7 +11612,7 @@ dependencies = [
 [[package]]
 name = "reth-trie-common"
 version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth?rev=94cda3c9c353696cee0f924874681818088a494b#94cda3c9c353696cee0f924874681818088a494b"
+source = "git+https://github.com/paradigmxyz/reth?rev=68bff693a84f95b57159ba9f8a4e4e108e5f1aae#68bff693a84f95b57159ba9f8a4e4e108e5f1aae"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
@@ -13823,12 +13807,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c0e973b34477b7823833469eb0f5a3a60370fef7a453e02d751b59180d0a5a05"
 
 [[package]]
-name = "tagptr"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
-
-[[package]]
 name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13890,9 +13868,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempo-chainspec 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "tempo-contracts 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "tempo-primitives 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tempo-chainspec 1.17.0",
+ "tempo-contracts 1.17.0",
+ "tempo-primitives 1.17.0",
  "thiserror 2.0.21",
  "tower",
  "tracing",
@@ -13900,8 +13878,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-alloy"
-version = "1.17.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb#708ff31ffc555c7e62ecbe1115ef77d61aac06cb"
+version = "1.18.0"
+source = "git+https://github.com/tempoxyz/tempo?rev=8c4131971885bf48bb981bb9c9d7e982d435c81a#8c4131971885bf48bb981bb9c9d7e982d435c81a"
 dependencies = [
  "alloy-consensus",
  "alloy-contract",
@@ -13930,9 +13908,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempo-chainspec 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-chainspec 1.18.0",
+ "tempo-contracts 1.18.0",
+ "tempo-primitives 1.18.0",
  "thiserror 2.0.21",
  "tower",
  "tracing",
@@ -13951,14 +13929,14 @@ dependencies = [
  "paste",
  "serde",
  "serde_json",
- "tempo-hardfork 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "tempo-primitives 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tempo-hardfork 1.17.0",
+ "tempo-primitives 1.17.0",
 ]
 
 [[package]]
 name = "tempo-chainspec"
-version = "1.17.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb#708ff31ffc555c7e62ecbe1115ef77d61aac06cb"
+version = "1.18.0"
+source = "git+https://github.com/tempoxyz/tempo?rev=8c4131971885bf48bb981bb9c9d7e982d435c81a#8c4131971885bf48bb981bb9c9d7e982d435c81a"
 dependencies = [
  "alloy-eips",
  "alloy-genesis",
@@ -13974,8 +13952,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempo-dkg-onchain-artifacts",
- "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-hardfork 1.18.0",
+ "tempo-primitives 1.18.0",
  "thiserror 2.0.21",
 ]
 
@@ -13994,13 +13972,13 @@ dependencies = [
  "alloy-transport",
  "k256 0.13.4",
  "serde",
- "tempo-hardfork 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tempo-hardfork 1.17.0",
 ]
 
 [[package]]
 name = "tempo-contracts"
-version = "1.17.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb#708ff31ffc555c7e62ecbe1115ef77d61aac06cb"
+version = "1.18.0"
+source = "git+https://github.com/tempoxyz/tempo?rev=8c4131971885bf48bb981bb9c9d7e982d435c81a#8c4131971885bf48bb981bb9c9d7e982d435c81a"
 dependencies = [
  "alloy-contract",
  "alloy-network",
@@ -14011,13 +13989,13 @@ dependencies = [
  "alloy-transport",
  "k256 0.13.4",
  "serde",
- "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-hardfork 1.18.0",
 ]
 
 [[package]]
 name = "tempo-dkg-onchain-artifacts"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb#708ff31ffc555c7e62ecbe1115ef77d61aac06cb"
+source = "git+https://github.com/tempoxyz/tempo?rev=8c4131971885bf48bb981bb9c9d7e982d435c81a#8c4131971885bf48bb981bb9c9d7e982d435c81a"
 dependencies = [
  "bytes",
  "commonware-codec",
@@ -14028,7 +14006,7 @@ dependencies = [
 [[package]]
 name = "tempo-evm"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb#708ff31ffc555c7e62ecbe1115ef77d61aac06cb"
+source = "git+https://github.com/tempoxyz/tempo?rev=8c4131971885bf48bb981bb9c9d7e982d435c81a#8c4131971885bf48bb981bb9c9d7e982d435c81a"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -14054,11 +14032,11 @@ dependencies = [
  "reth-storage-api",
  "reth-trie-common",
  "serde",
- "tempo-chainspec 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-chainspec 1.18.0",
+ "tempo-contracts 1.18.0",
  "tempo-dkg-onchain-artifacts",
  "tempo-precompiles",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.18.0",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -14078,8 +14056,8 @@ dependencies = [
 
 [[package]]
 name = "tempo-hardfork"
-version = "1.17.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb#708ff31ffc555c7e62ecbe1115ef77d61aac06cb"
+version = "1.18.0"
+source = "git+https://github.com/tempoxyz/tempo?rev=8c4131971885bf48bb981bb9c9d7e982d435c81a#8c4131971885bf48bb981bb9c9d7e982d435c81a"
 dependencies = [
  "alloy-eips",
  "alloy-hardforks",
@@ -14092,7 +14070,7 @@ dependencies = [
 [[package]]
 name = "tempo-nitro-attestation"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb#708ff31ffc555c7e62ecbe1115ef77d61aac06cb"
+source = "git+https://github.com/tempoxyz/tempo?rev=8c4131971885bf48bb981bb9c9d7e982d435c81a#8c4131971885bf48bb981bb9c9d7e982d435c81a"
 dependencies = [
  "arrayvec",
  "aws-lc-rs",
@@ -14107,7 +14085,7 @@ dependencies = [
 [[package]]
 name = "tempo-precompiles"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb#708ff31ffc555c7e62ecbe1115ef77d61aac06cb"
+source = "git+https://github.com/tempoxyz/tempo?rev=8c4131971885bf48bb981bb9c9d7e982d435c81a#8c4131971885bf48bb981bb9c9d7e982d435c81a"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -14120,11 +14098,11 @@ dependencies = [
  "paste",
  "scoped-tls",
  "serde",
- "tempo-chainspec 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-chainspec 1.18.0",
+ "tempo-contracts 1.18.0",
  "tempo-nitro-attestation",
  "tempo-precompiles-macros",
- "tempo-primitives 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-primitives 1.18.0",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -14132,7 +14110,7 @@ dependencies = [
 [[package]]
 name = "tempo-precompiles-macros"
 version = "1.19.4"
-source = "git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb#708ff31ffc555c7e62ecbe1115ef77d61aac06cb"
+source = "git+https://github.com/tempoxyz/tempo?rev=8c4131971885bf48bb981bb9c9d7e982d435c81a#8c4131971885bf48bb981bb9c9d7e982d435c81a"
 dependencies = [
  "alloy",
  "proc-macro2",
@@ -14164,14 +14142,14 @@ dependencies = [
  "sha2 0.10.9",
  "sha3 0.11.0",
  "slh-dsa",
- "tempo-contracts 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "tempo-hardfork 1.17.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tempo-contracts 1.17.0",
+ "tempo-hardfork 1.17.0",
 ]
 
 [[package]]
 name = "tempo-primitives"
-version = "1.17.0"
-source = "git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb#708ff31ffc555c7e62ecbe1115ef77d61aac06cb"
+version = "1.18.0"
+source = "git+https://github.com/tempoxyz/tempo?rev=8c4131971885bf48bb981bb9c9d7e982d435c81a#8c4131971885bf48bb981bb9c9d7e982d435c81a"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -14195,8 +14173,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "slh-dsa",
- "tempo-contracts 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
- "tempo-hardfork 1.17.0 (git+https://github.com/tempoxyz/tempo?rev=708ff31ffc555c7e62ecbe1115ef77d61aac06cb)",
+ "tempo-contracts 1.18.0",
+ "tempo-hardfork 1.18.0",
 ]
 
 [[package]]

@@ -1107,6 +1107,12 @@ impl SymbolicExecutor {
             }
             opcode::JUMP => {
                 let dest = state.stack.pop()?;
+                if state.constrained_word(&mut self.cx, &dest).is_none()
+                    && let Some(outcome) =
+                        self.try_fork_symbolic_jump(executor, state, worklist, code, &dest)?
+                {
+                    return Ok(outcome);
+                }
                 if let Some(outcome) = self.jump(state, code, dest, "symbolic JUMP destination")? {
                     return Ok(outcome);
                 }
@@ -1310,15 +1316,75 @@ impl SymbolicExecutor {
                 if state.is_static {
                     return Ok(self.exceptional_halt(state));
                 }
+                let beneficiary_peek = state.stack.peek(0)?.clone();
+                let mut free_targets = self.known_guarded_words(
+                    executor,
+                    state,
+                    std::slice::from_ref(&beneficiary_peek),
+                    Vec::new(),
+                    false,
+                );
+                free_targets = self.known_pranked_words(
+                    executor,
+                    state,
+                    std::slice::from_ref(&beneficiary_peek),
+                    free_targets,
+                );
+                if !free_targets.is_empty() {
+                    self.guard_free_address_words(state, &free_targets);
+                    let pre_step_state = state.clone();
+                    let step_pc = state.pc.saturating_sub(1);
+                    for (write_target, candidates) in &free_targets {
+                        if self.branch_free_address_write_if_needed(
+                            executor,
+                            state,
+                            worklist,
+                            &pre_step_state,
+                            step_pc,
+                            write_target,
+                            candidates,
+                        )? {
+                            return Ok(StepOutcome::Forked);
+                        }
+                    }
+                    state.settle_fixed_addresses(&mut self.cx, executor)?;
+                }
                 let spec_id = executor.spec_id;
                 // A fresh symbolic beneficiary slot never aliases an existing account, so the
                 // credit would ignore the balance the beneficiary already holds.
+                let beneficiary_pre_state = state.clone();
                 let beneficiary = state.stack.pop()?.address_operand(&mut self.cx);
-                let beneficiary = word_to_address(state.expect_constrained_word(
-                    &mut self.cx,
-                    beneficiary,
-                    "symbolic SELFDESTRUCT beneficiary",
-                )?);
+                let beneficiary = if let Some(word) =
+                    state.constrained_word(&mut self.cx, &beneficiary)
+                {
+                    word_to_address(word)
+                } else if state.world.is_pranked_address(&beneficiary) {
+                    // A pranked beneficiary already forked over every known concrete account
+                    // above; also record and fork any alias or ITE split against existing
+                    // symbolic address slots before resolving to its representative slot.
+                    self.cx.start_recording_concrete_ite_split();
+                    let address = state.alias_pranked_address(&mut self.cx, executor, beneficiary);
+                    let recorded_alias_split = self.cx.finish_recording_address_alias_split();
+                    let recorded_split = self.cx.finish_recording_concrete_ite_split();
+                    if let Some((canonical, existing_words)) = recorded_alias_split {
+                        self.fork_current_step_on_address_aliases(
+                            &beneficiary_pre_state,
+                            worklist,
+                            canonical,
+                            existing_words,
+                        );
+                        return Ok(StepOutcome::Forked);
+                    }
+                    if let Some(cond) = recorded_split
+                        && beneficiary_pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+                    {
+                        self.fork_current_step_on_condition(&beneficiary_pre_state, worklist, cond);
+                        return Ok(StepOutcome::Forked);
+                    }
+                    address
+                } else {
+                    return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
+                };
                 if spec_id < SpecId::CANCUN
                     || state.world.was_created_in_current_transaction(state.address)
                 {
@@ -1481,6 +1547,100 @@ impl SymbolicExecutor {
         let dest = state.expect_constrained_word(&mut self.cx, dest, unsupported)?;
         let Ok(dest) = usize::try_from(dest) else { return Ok(None) };
         Ok(code.is_valid_jumpdest(dest)?.then_some(dest))
+    }
+
+    /// Forks a symbolic `JUMP` whose destination ranges over a small finite set of concrete
+    /// targets, such as a compiler-generated dispatch jump table `base + (selector % N) * stride`
+    /// or `base + (selector & mask) * stride`. Entries that trampoline immediately to the same
+    /// target (`JUMPDEST; PUSH target; JUMP`) are grouped into one branch.
+    fn try_fork_symbolic_jump(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        code: &SymCode,
+        dest: &SymExpr,
+    ) -> Result<Option<StepOutcome>, SymbolicError> {
+        const MAX_JUMP_TABLE_ENTRIES: usize = 256;
+        let Some((selector, entries)) = dest.bounded_jump_table(MAX_JUMP_TABLE_ENTRIES) else {
+            return Ok(None);
+        };
+        self.ensure_gas_modeled(dest)?;
+        let all_values: Vec<U256> = entries.iter().map(|(val, _)| *val).collect();
+        let mut grouped: Vec<(Option<usize>, Vec<U256>)> = Vec::new();
+        for (val, target_word) in entries {
+            let target = match usize::try_from(target_word) {
+                Ok(pc) if code.is_valid_jumpdest(pc)? => {
+                    Some(code.trampoline_target(&mut self.cx, executor.spec_id, pc).unwrap_or(pc))
+                }
+                _ => None,
+            };
+            if let Some((_, group)) = grouped.iter_mut().find(|(t, _)| *t == target) {
+                group.push(val);
+            } else {
+                grouped.push((target, vec![val]));
+            }
+        }
+
+        let op_pc = state.pc;
+        let mut valid_branches: Vec<PathState> = Vec::new();
+        let mut invalid_feasible = None;
+        for (target, group) in grouped {
+            let cond = if group.len() * 2 > all_values.len() {
+                let excluded = all_values
+                    .iter()
+                    .filter(|v| !group.contains(v))
+                    .map(|&v| {
+                        let c = SymExpr::constant(&mut self.cx, v);
+                        SymBoolExpr::eq(&mut self.cx, selector.clone(), c).not(&mut self.cx)
+                    })
+                    .collect();
+                SymBoolExpr::and(&mut self.cx, excluded)
+            } else {
+                let included = group
+                    .iter()
+                    .map(|&v| {
+                        let c = SymExpr::constant(&mut self.cx, v);
+                        SymBoolExpr::eq(&mut self.cx, selector.clone(), c)
+                    })
+                    .collect();
+                SymBoolExpr::or(&mut self.cx, included)
+            };
+            let (constraints, sat) = self.constraints_with_condition(state, cond.clone())?;
+            if !sat {
+                continue;
+            }
+            let (seed_models, _) = state.split_corpus_seed_models(&cond);
+            match target {
+                Some(target_pc) => {
+                    let mut branch = state.clone();
+                    branch.constraints = constraints;
+                    branch.set_corpus_seed_models(seed_models);
+                    if self.take_loop_jump(&mut branch, code, op_pc, target_pc) {
+                        branch.pc = target_pc;
+                        valid_branches.push(branch);
+                    }
+                }
+                None => {
+                    invalid_feasible = Some((constraints, seed_models));
+                }
+            }
+        }
+
+        if let Some((invalid_constraints, invalid_seed_models)) = invalid_feasible {
+            worklist.extend(valid_branches);
+            state.constraints = invalid_constraints;
+            state.set_corpus_seed_models(invalid_seed_models);
+            return Ok(Some(self.exceptional_halt(state)));
+        }
+
+        let mut iter = valid_branches.into_iter();
+        let Some(first) = iter.next() else {
+            return Ok(Some(StepOutcome::AssumeRejected));
+        };
+        *state = first;
+        worklist.extend(iter);
+        Ok(Some(StepOutcome::Continue))
     }
 
     fn branch_invalid_jumpi(
