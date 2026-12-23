@@ -2624,7 +2624,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     /// Keep the original failure as context without changing the EVM return data.
     pub fn record_payment_failure(&mut self, call: &MessageFor<FEN>, reason: impl Display) {
         if !call.value.is_zero()
-            && usize::from(call.depth) == self.root_depth + 1
+            && self.deploy_code_caller_depth(usize::from(call.depth)) == self.root_depth + 1
             && self.expected_revert.is_none()
         {
             self.native_value_revert = Some(reason.to_string());
