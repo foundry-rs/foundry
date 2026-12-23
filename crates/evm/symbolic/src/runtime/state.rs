@@ -5375,7 +5375,11 @@ impl SymbolicWorld {
             cx,
             executor,
             address_expr,
-            |world, address| world.written_code.contains(&address),
+            |world, address| {
+                world.written_code.contains(&address)
+                    || (world.symbolic_accounts
+                        && world.symbolic_word_for_address(address).is_some())
+            },
             |world, cx, address| world.extcode_size_for_address(cx, executor, address),
         )
     }
@@ -5413,7 +5417,12 @@ impl SymbolicWorld {
 
         let expr = address_expr;
         let representative = expr.representative_symbolic_address();
-        if self.is_unknown_account(cx, executor, representative)? {
+        let cached = self.code_cache.contains_key(&representative);
+        let is_unknown = self.is_unknown_account(cx, executor, representative);
+        if !cached && !self.written_code.contains(&representative) {
+            Arc::make_mut(&mut self.state).code_cache.remove(&representative);
+        }
+        if is_unknown? {
             return Err(SymbolicError::Unsupported("EXTCODECOPY of unknown code"));
         }
         let mut result = self.extcode(cx, executor, representative)?.read_byte_exprs_offset(
@@ -5421,6 +5430,10 @@ impl SymbolicWorld {
             offset.clone(),
             size,
         );
+        if !cached && !self.written_code.contains(&representative) {
+            // The synthetic representative is not a concrete account the run knows.
+            Arc::make_mut(&mut self.state).code_cache.remove(&representative);
+        }
         let candidates = self
             .candidate_addresses(executor, |world, address| world.written_code.contains(&address));
         for address in candidates {
@@ -5492,7 +5505,12 @@ impl SymbolicWorld {
         }
 
         let representative = address_expr.representative_symbolic_address();
+        let cached = self.code_cache.contains_key(&representative);
         let mut result = value_for(self, cx, representative)?;
+        if !cached && !self.written_code.contains(&representative) {
+            // The synthetic representative is not a concrete account the run knows.
+            Arc::make_mut(&mut self.state).code_cache.remove(&representative);
+        }
         for address in self.candidate_addresses(executor, has_state) {
             let condition = self.symbolic_address_condition(cx, &address_expr, address);
             let outer = self.symbolic_account_guard.replace(condition.clone());
@@ -5560,12 +5578,14 @@ impl SymbolicWorld {
     /// Returns the accounts a symbolic address may alias, in address order.
     ///
     /// Includes accounts that exist only in the backend, such as contracts deployed in `setUp`,
-    /// which the world caches only once touched, and (outside equivalence mode) the cheatcode
-    /// address, which has code and can hold balances. Equivalence mode treats test-harness
-    /// addresses as ordinary accounts and ignores the backend's empty cheatcode account unless
-    /// code was explicitly written to it. A representative account only carries the state written
-    /// through its expression, so it is a candidate only where `has_state` holds; elsewhere the
-    /// expression may denote a real account whose state must show through.
+    /// which the world caches only once touched, aliased symbolic-address accounts (filtered by
+    /// `has_state` so equivalence `EXTCODESIZE` queries share symbols across alias splits), and
+    /// (outside equivalence mode) the cheatcode address, which has code and can hold balances.
+    /// Equivalence mode treats test-harness addresses as ordinary accounts and ignores the
+    /// backend's empty cheatcode account unless code was explicitly written to it. A
+    /// representative account only carries the state written through its expression, so it is a
+    /// candidate only where `has_state` holds; elsewhere the expression may denote a real account
+    /// whose state must show through.
     fn candidate_addresses(
         &self,
         executor: &ExecutorView<'_>,
@@ -5582,6 +5602,7 @@ impl SymbolicWorld {
                     }),
                 )
                 .chain(self.storage.iter().map(|write| &write.address))
+                .chain(self.symbolic_address_aliases.values())
                 .copied()
                 .chain((!self.symbolic_accounts).then_some(CHEATCODE_ADDRESS))
                 .filter(|address| {

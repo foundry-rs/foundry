@@ -10412,3 +10412,56 @@ contract SymbolicArtifactLookup is Test {
     let result = json_test_result(&output, "checkNameOnlyArtifact()");
     assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
 }
+
+#[forgetest_init]
+fn symbolic_cheatcodes_alias_touched_codeless_accounts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicTouchedCodelessAlias.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicTouchedCodelessAlias is Test {
+    address constant EOA = address(0x0e0a0e0a);
+
+    function checkDealTouchedEoa(address who) public {
+        require(EOA.code.length == 0);
+        vm.deal(who, 1 ether);
+        assert(EOA.balance == 0);
+    }
+
+    function checkDealTouchedPrecompile(address who) public {
+        require(address(4).code.length == 0);
+        vm.deal(who, 1 ether);
+        assert(address(4).balance == 0);
+    }
+
+    function checkEtchTouchedEoa(address who) public {
+        require(uint160(who) > 0xffff);
+        require(EOA.code.length == 0);
+        vm.etch(who, hex"00");
+        assert(EOA.code.length == 0);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .forge_fuse()
+        .args(symbolic_contract_json("SymbolicTouchedCodelessAlias"))
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+
+    for (sig, expected_arg) in [
+        ("checkDealTouchedEoa(address)", "0x000000000000000000000000000000000e0a0e0a"),
+        ("checkDealTouchedPrecompile(address)", "0x0000000000000000000000000000000000000004"),
+        ("checkEtchTouchedEoa(address)", "0x000000000000000000000000000000000e0a0e0a"),
+    ] {
+        let result = json_test_result(&output, sig);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{sig}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{sig}: {result}");
+        let args = result["symbolic"]["counterexample"]["args"].to_string().to_lowercase();
+        assert!(args.contains(expected_arg), "{sig}: expected {expected_arg} in {result}");
+    }
+}

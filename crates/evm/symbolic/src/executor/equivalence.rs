@@ -418,6 +418,12 @@ impl SymbolicExecutor {
             &state_b.unknown_calls,
         )?);
         constraints.push(mismatch);
+        constraints.extend(self.codeless_unknown_call_axioms(
+            &input.executor,
+            &constraints,
+            &state_a.unknown_calls,
+            &state_b.unknown_calls,
+        )?);
         match self.is_sat_with_state(state_b, &constraints) {
             Ok(true) => self
                 .materialize_equivalence(
@@ -789,6 +795,103 @@ impl SymbolicExecutor {
             }
         }
         Ok(None)
+    }
+
+    /// Returns constraints encoding that a call into a codeless, non-precompile unknown account
+    /// while the unknown external world is unchanged from the initial state succeeds with empty
+    /// return data and no external side effects (leaving `unknown_world` unchanged when it
+    /// transfers no value).
+    ///
+    /// Requiring `call.world == unknown_world_0` ensures an earlier state-changing unknown call
+    /// could not have deployed code at the target (zero-value codeless calls still chain because
+    /// the second implication equates `world_after == call.world`). Excluding active precompiles
+    /// ensures symbolic targets that can name a precompile (whose `EXTCODESIZE` is zero) are not
+    /// collapsed to empty-account calls.
+    ///
+    /// Only constrains calls whose target's `codesize_*` symbol appears in `constraints`, so
+    /// paths without `EXTCODESIZE` pay nothing.
+    fn codeless_unknown_call_axioms(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        constraints: &[SymBoolExpr],
+        calls_a: &[UnknownCall],
+        calls_b: &[UnknownCall],
+    ) -> Result<Vec<SymBoolExpr>, SymbolicError> {
+        if calls_a.is_empty() && calls_b.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut path_vars = SymbolicVars::default();
+        for constraint in constraints {
+            constraint.collect_vars(&mut path_vars);
+        }
+        if !path_vars.iter().any(|&sym| self.cx.symbol_name(sym).starts_with("codesize_")) {
+            return Ok(Vec::new());
+        }
+
+        let initial_world = SymExpr::var(&mut self.cx, "unknown_world_0");
+        let precompiles = active_precompile_addresses(executor.spec_id);
+        let mut axioms = Vec::new();
+        let mut seen = HashSet::<(SymExpr, SymExpr)>::default();
+        for call in calls_a.iter().chain(calls_b) {
+            let key = (call.success.clone(), call.output_len.clone());
+            if seen.contains(&key) {
+                continue;
+            }
+            let mut world = call.caller_world.clone();
+            let codesize = world.extcode_size_word(&mut self.cx, executor, call.target.clone())?;
+            let mut cs_vars = SymbolicVars::default();
+            codesize.collect_eval_vars(&mut cs_vars);
+            if !cs_vars.iter().any(|&sym| {
+                path_vars.contains(&sym) && self.cx.symbol_name(sym).starts_with("codesize_")
+            }) {
+                continue;
+            }
+            let no_code = SymBoolExpr::eq_word_const(&mut self.cx, &codesize, U256::ZERO);
+            let target = call.target.clone().address_operand(&mut self.cx);
+            let mut antecedent = Vec::with_capacity(2 + precompiles.len());
+            antecedent.push(no_code);
+            antecedent.push(SymBoolExpr::eq(
+                &mut self.cx,
+                call.world.clone(),
+                initial_world.clone(),
+            ));
+            for &address in &precompiles {
+                antecedent.push(
+                    SymBoolExpr::eq_word_const(&mut self.cx, &target, address_word(address))
+                        .not(&mut self.cx),
+                );
+            }
+            let antecedent = SymBoolExpr::and(&mut self.cx, antecedent);
+            if antecedent.as_const() == Some(false) {
+                continue;
+            }
+            seen.insert(key);
+            let one = SymExpr::one(&mut self.cx);
+            let zero = SymExpr::zero(&mut self.cx);
+            let mut effects = vec![
+                SymBoolExpr::eq(&mut self.cx, call.success.clone(), one),
+                SymBoolExpr::eq(&mut self.cx, call.output_len.clone(), zero.clone()),
+            ];
+            if let Some(ether_in) = &call.ether_in {
+                effects.push(SymBoolExpr::eq(&mut self.cx, ether_in.clone(), zero));
+            }
+            let not_antecedent = antecedent.clone().not(&mut self.cx);
+            let effects = SymBoolExpr::and(&mut self.cx, effects);
+            axioms.push(SymBoolExpr::or(&mut self.cx, vec![not_antecedent, effects]));
+
+            if let Some(world_after) = &call.world_after {
+                let zero_value = SymBoolExpr::eq_word_const(&mut self.cx, &call.value, U256::ZERO);
+                if zero_value.as_const() != Some(false) {
+                    let zero_value_ant =
+                        SymBoolExpr::and(&mut self.cx, vec![antecedent, zero_value]);
+                    let not_ant = zero_value_ant.not(&mut self.cx);
+                    let same_world =
+                        SymBoolExpr::eq(&mut self.cx, world_after.clone(), call.world.clone());
+                    axioms.push(SymBoolExpr::or(&mut self.cx, vec![not_ant, same_world]));
+                }
+            }
+        }
+        Ok(axioms)
     }
 
     /// Returns the constraints that make unknown code one fixed function: the n-th call of A and
