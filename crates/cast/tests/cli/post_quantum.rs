@@ -316,17 +316,31 @@ async fn tempo_post_quantum_owner_warnings_end_at_t15(cmd: _) {
                 "Upgrading {rotated} to a configurable account:\n  Threshold: 1\n  Owner:     \
                  {rotated} (weight 1)\nWarning: The upgrade is irreversible: [..]\n{sent}"
             ));
-        let mut change = |args: &[&str], warning: String| {
+        let mut change = |args: &[&str], stdin: &str| {
             cmd.cast_fuse()
                 .args(["wallet", "owners"])
                 .args(args)
                 .args(["--private-key", rotated_key])
                 .args(options)
-                .assert_success()
-                .stderr_eq(format!("{warning}{sent}"));
+                .stdin(stdin)
+                .assert()
         };
-        change(&["add", rotated, &owner_address], String::new());
-        change(&["remove", rotated, rotated], owner_warning(rotated));
+        change(&["add", rotated, &owner_address], "").success().stderr_eq(sent);
+
+        // Removing the old one is not, so it asks first. Declining keeps the old owner, or the last
+        // attempt would fail.
+        let remove = ["remove", rotated, rotated];
+        if active {
+            change(&remove, "").success().stderr_eq(sent);
+        } else {
+            let question = format!("{}\nContinue anyway? [y/N] ", owner_warning(rotated));
+            change(&["remove", rotated, rotated, "--quiet"], "").failure().stderr_eq(format!(
+                "Error: the owner change may lock {rotated} until T15 and requires confirmation; \
+                 pass `--force` with `--quiet`\n"
+            ));
+            change(&remove, "n\n").success().stderr_eq(format!("{question}Aborted.\n"));
+            change(&remove, "y\n").success().stderr_eq(format!("{question}{sent}"));
+        }
 
         // The owner of both accounts can send only from T15.
         for account in [account, rotated] {

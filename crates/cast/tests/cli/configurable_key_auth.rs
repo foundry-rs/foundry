@@ -95,7 +95,7 @@ Error: configurable account owners approve with their own keys; Tempo Accounts s
     cmd.cast_fuse()
         .args(["wallet", "owners", "add", &account.to_string(), &second.address().to_string()])
         .args(["--threshold", "2", "--private-key", &first_key, "--rpc-url", &rpc])
-        .args(["--tempo.fee-token", &fee_token])
+        .args(["--tempo.fee-token", &fee_token, "--force"])
         .assert_success();
     let mut owners = [first.address(), second.address()];
     owners.sort();
@@ -928,7 +928,7 @@ async fn tempo_t14_wallet_session_create_for_linked_configurable_account(prj: _,
     // Once the account needs another owner, the linked owner cannot root a session alone.
     cmd.cast_fuse().env("HOME", home);
     cmd.args(["wallet", "owners", "add", &account.to_string(), &other.to_string()])
-        .args(["--threshold", "2", "--rpc-url", &rpc, "--tempo.fee-token", &fee_token])
+        .args(["--threshold", "2", "--rpc-url", &rpc, "--tempo.fee-token", &fee_token, "--force"])
         .args(keystore)
         .assert_success();
     create(&mut cmd, account, &[]).failure().stderr_eq(format!(

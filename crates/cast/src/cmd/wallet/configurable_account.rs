@@ -179,7 +179,7 @@ fn parse_owner(value: &str) -> Result<ConfigurableAccountOwner> {
 }
 
 /// Warns that `account` may be locked until T15 when `config` becomes its configuration, given
-/// whether T15 is active, or an error when the RPC does not tell.
+/// whether T15 is active, or an error when the RPC does not tell. Returns whether it warned.
 ///
 /// A post-quantum owner cannot sign before T15, and an owner's address does not tell its key type.
 /// So this warns unless the owners that are known to sign before T15, as `signs` tells, reach the
@@ -189,20 +189,20 @@ fn warn_post_quantum_owners(
     config: &ConfigurableAccountConfig,
     t15_active: &Result<bool>,
     signs: impl Fn(&Address) -> bool,
-) -> Result<()> {
+) -> Result<bool> {
     let status = match t15_active {
-        Ok(true) => return Ok(()),
+        Ok(true) => return Ok(false),
         Ok(false) => "Tempo T15 is not active on this chain",
         Err(_) => "The RPC does not tell whether Tempo T15 is active",
     };
-    if select_owners(config, signs).is_err() {
-        sh_warn!(
-            "{status}, and post-quantum owners cannot sign before it. If {account} needs one to \
-             reach its threshold, neither its old nor its new owners can send from it until T15 \
-             is active."
-        )?;
+    if select_owners(config, signs).is_ok() {
+        return Ok(false);
     }
-    Ok(())
+    sh_warn!(
+        "{status}, and post-quantum owners cannot sign before it. If {account} needs one to reach \
+         its threshold, neither its old nor its new owners can send from it until T15 is active."
+    )?;
+    Ok(true)
 }
 
 /// Prints a configuration as a table, or as JSON in `--json` mode.
@@ -330,7 +330,8 @@ pub enum OwnersSubcommand {
 /// Transaction options for an owner change.
 #[derive(Clone, Debug, Parser)]
 pub struct OwnerSendArgs {
-    /// Skip the EIP-7702 authorization disclosure confirmation.
+    /// Skip the confirmations of a change that may lock the account until T15, and of the EIP-7702
+    /// authorization disclosure.
     #[arg(long)]
     force: bool,
 
@@ -428,7 +429,7 @@ async fn update_config(command: OwnersSubcommand) -> Result<()> {
     next.validate().map_err(|err| eyre::eyre!("invalid new configuration: {err}"))?;
     // The offline flow in the hint can lock the account too, so this comes before the signer.
     let t15_active = is_tempo_hardfork_active(&provider, TempoHardfork::T15).await;
-    warn_post_quantum_owners(account, &next, &t15_active, |owner| {
+    let may_lock = warn_post_quantum_owners(account, &next, &t15_active, |owner| {
         keys.iter().any(|key| {
             !matches!(key, ConfigurableAccountOwnerKey::PostQuantum(_)) && key.address() == *owner
         })
@@ -455,6 +456,17 @@ async fn update_config(command: OwnersSubcommand) -> Result<()> {
          wallet assemble`, and `cast publish`"
     );
     let signer = ConfigurableAccountSigner::new(account, current, keys, &hint)?;
+    if may_lock && !force {
+        if shell::is_quiet() {
+            eyre::bail!(
+                "the owner change may lock {account} until T15 and requires confirmation; pass \
+                 `--force` with `--quiet`"
+            );
+        }
+        if !confirm_continue()? {
+            return Ok(());
+        }
+    }
     SendTxArgs::send_with_account_signer(
         CONFIGURABLE_ACCOUNT_ADDRESS,
         calldata,

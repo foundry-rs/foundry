@@ -301,7 +301,7 @@ Error: [..] is not registered yet. Pass --tempo.config to estimate its registrat
         &B256::from_slice(point.y().unwrap()),
     );
     cmd.cast_fuse()
-        .args(["wallet", "owners", "add", &account, &passkey_owner.to_string()])
+        .args(["wallet", "owners", "add", &account, &passkey_owner.to_string(), "--force"])
         .args(["--threshold", "2", "--private-key", &key, "--rpc-url", &rpc])
         .args(["--tempo.fee-token", &fee_token])
         .assert_success();
@@ -501,7 +501,7 @@ async fn tempo_t14_wallet_owners_remove_and_threshold(cmd: _) {
     assert_eq!(gas_limit, gas_used);
     let added = provider.get_block_number().await.unwrap().to_string();
 
-    let config = change(&["threshold", &account_arg, "3"]);
+    let config = change(&["threshold", &account_arg, "3", "--force"]);
     assert_eq!((config["version"].as_u64(), config["threshold"].as_u64()), (Some(2), Some(3)));
     let (gas_limit, gas_used) = last_tx_gas(&provider).await;
     assert_eq!(gas_limit, gas_used);
@@ -584,7 +584,13 @@ Error: [..] is a Tempo configurable account that needs owner weight 2, but the l
 then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner or `--key-type` for a post-quantum owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
 
 "#]]);
-    cmd.cast_fuse().args(set).args(owners).args(old_quorum).args(options).assert_success();
+    cmd.cast_fuse()
+        .args(set)
+        .args(owners)
+        .args(old_quorum)
+        .args(options)
+        .arg("--force")
+        .assert_success();
     assert_eq!(provider.get_transaction_count(account).await.unwrap(), nonce + 1);
     cmd.cast_fuse()
         .args(["wallet", "owners", &account_arg, "--rpc-url", &rpc])
