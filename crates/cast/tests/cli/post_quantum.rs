@@ -1,7 +1,11 @@
 //! CLI tests for post-quantum Tempo keys (T15): ML-DSA-65 and SLH-DSA-SHAKE-128s.
 
 use super::configurable_account::{json_data, last_tx_gas};
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_eips::Decodable2718;
+use alloy_network::ReceiptResponse;
+use alloy_primitives::{Address, B256, U256, hex, keccak256};
+use alloy_provider::Provider;
+use alloy_signer_local::PrivateKeySigner;
 use anvil::NodeConfig;
 use foundry_common::tempo::{
     configurable_account::single_owner_account,
@@ -10,6 +14,7 @@ use foundry_common::tempo::{
 use foundry_evm::core::tempo::PATH_USD_ADDRESS;
 use foundry_test_utils::{TestCommand, util::OutputExt};
 use tempo_hardfork::TempoHardfork;
+use tempo_primitives::{TempoTxEnvelope, transaction::TempoSignature};
 
 const KEY_TYPES: [PqKeyType; 2] = [PqKeyType::MlDsa65, PqKeyType::SlhDsa128s];
 
@@ -282,4 +287,258 @@ Error: a post-quantum access key requires the Tempo T15 hardfork
         assert_eq!(data["provisioned"], true, "{data}");
         assert_eq!(data["signatureType"], name, "{data}");
     }
+}
+
+/// Runs `cast` with `args` and the post-quantum key `key` in the environment, and returns stdout.
+fn with_key(cmd: &mut TestCommand, key: &PqSigningKey, args: &[&str]) -> String {
+    cmd.cast_fuse()
+        .args(args)
+        .args(["--tempo.pq-key", &format!("{}+env://PQ_KEY", key.key_type())]);
+    cmd.env("PQ_KEY", key.private_key().to_string());
+    cmd.assert_success().get_output().stdout_lossy()
+}
+
+fn decode_signature(raw: &str) -> (TempoSignature, B256) {
+    let raw = hex::decode(raw.trim()).unwrap();
+    let TempoTxEnvelope::AA(signed) = TempoTxEnvelope::decode_2718_exact(&raw).unwrap() else {
+        panic!("expected a Tempo transaction");
+    };
+    (signed.signature().clone(), signed.signature_hash())
+}
+
+/// `--tempo.pq-key` sends from the key's own address, or as an access key of `--from`, and the
+/// estimate models its signature in both cases.
+async fn check_post_quantum_key_sends(cmd: &mut TestCommand, key_type: PqKeyType) {
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let rpc = handle.http_endpoint();
+    let provider = handle.http_provider();
+    let root = handle.dev_wallets().next().unwrap();
+    let root_address = root.address().to_string();
+    let fee_token = PATH_USD_ADDRESS.to_string();
+    let options = ["--rpc-url", &rpc, "--tempo.fee-token", &fee_token];
+
+    let key = PqSigningKey::random(key_type);
+    let address = key.address();
+    api.anvil_deal_tip20(address, PATH_USD_ADDRESS, U256::from(1_000_000_000_000u64))
+        .await
+        .unwrap();
+    cmd.cast_fuse()
+        .args(["keychain", "authorize", &address.to_string(), &key_type.to_string()])
+        .args(["--private-key", &hex::encode_prefixed(root.to_bytes())])
+        .args(options)
+        .assert_success();
+
+    let own_address = address.to_string();
+    let senders = [
+        (address, vec![]),
+        (address, vec!["--from", own_address.as_str()]),
+        (root.address(), vec!["--from", root_address.as_str()]),
+    ];
+    for (index, (sender, from)) in senders.into_iter().enumerate() {
+        // Each send approves a new amount, so that no send costs less than its estimate.
+        let amount = (index + 1).to_string();
+        let spender = Address::repeat_byte(0x44).to_string();
+        let call = [fee_token.as_str(), "approve(address,uint256)", &spender, &amount];
+        let args = [&call[..], &options, &from].concat();
+        let run =
+            |cmd: &mut TestCommand, command| with_key(cmd, &key, &[&[command], &args[..]].concat());
+
+        let (signature, hash) = decode_signature(&run(cmd, "mktx"));
+        assert_eq!(signature.recover_signer(&hash).unwrap(), sender);
+        let keychain = signature.as_keychain();
+        assert_eq!(keychain.is_some(), sender != address);
+        if let Some(keychain) = keychain {
+            assert!(!keychain.is_legacy());
+            assert_eq!(keychain.key_id(&hash).unwrap(), address);
+        }
+
+        let estimate = run(cmd, "estimate").trim().parse::<u64>().unwrap();
+        run(cmd, "send");
+        let (gas_limit, gas_used) = last_tx_gas(&provider).await;
+        assert_eq!(gas_limit, estimate);
+        assert!((gas_used..gas_used + 1_000).contains(&gas_limit), "{gas_used} {gas_limit}");
+        let allowance = cmd
+            .cast_fuse()
+            .args(["call", &fee_token, "allowance(address,address)(uint256)"])
+            .args([&sender.to_string(), &spender, "--rpc-url", &rpc])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        assert_eq!(allowance.trim(), amount);
+    }
+
+    // `cast call` and `cast access-list` run from the key's address, which holds tokens.
+    for command in ["call", "access-list"] {
+        let transfer = [command, &fee_token, "transfer(address,uint256)", &root_address, "1"];
+        with_key(cmd, &key, &[&transfer[..], &["--rpc-url", &rpc]].concat());
+    }
+
+    // The key batches calls and manages its own access keys.
+    let batch = ["batch-send", "--call", &format!("{root_address}::0x")];
+    with_key(cmd, &key, &[&batch[..], &options].concat());
+    let batch = ["batch-mktx", "--call", &format!("{root_address}::0x")];
+    let raw = with_key(cmd, &key, &[&batch[..], &options].concat());
+    let (signature, hash) = decode_signature(&raw);
+    assert_eq!(signature.recover_signer(&hash).unwrap(), address);
+
+    let access_key = PrivateKeySigner::random().address().to_string();
+    let authorize = ["keychain", "authorize", &access_key];
+    with_key(cmd, &key, &[&authorize[..], &options].concat());
+    let stdout = cmd
+        .cast_fuse()
+        .args(["keychain", "check", &address.to_string(), &access_key])
+        .args(["--rpc-url", &rpc, "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert_eq!(json_data(&stdout)["provisioned"], true, "{stdout}");
+
+    // It also deploys, which an access key cannot. `--create` is a subcommand, so the options go
+    // before it.
+    let uri = format!("{key_type}://{}", key.private_key());
+    cmd.cast_fuse()
+        .arg("send")
+        .args(options)
+        .args(["--tempo.pq-key", &uri, "--create", "0x00"])
+        .assert_success();
+    last_tx_gas(&provider).await;
+
+    // A sponsor pays the fee of the key's transaction.
+    let sponsor = format!("private-key://{}", hex::encode_prefixed(root.to_bytes()));
+    let sponsored = ["send", &root_address, "--tempo.sponsor", &root_address];
+    let sponsored = [&sponsored[..], &["--tempo.sponsor-signer", &sponsor]].concat();
+    with_key(cmd, &key, &[&sponsored[..], &options].concat());
+    let block = provider.get_block_number().await.unwrap();
+    let receipts = provider.get_block_receipts(block.into()).await.unwrap().unwrap();
+    let receipt = receipts.last().unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.from(), address);
+    let fee_payer = receipt.other.get_deserialized::<Address>("feePayer").unwrap().unwrap();
+    assert_eq!(fee_payer, root.address());
+}
+
+#[casttest]
+async fn tempo_t15_ml_dsa_65_key_sends(cmd: _) {
+    check_post_quantum_key_sends(&mut cmd, PqKeyType::MlDsa65).await;
+}
+
+#[casttest]
+async fn tempo_t15_slh_dsa_128s_key_sends(cmd: _) {
+    check_post_quantum_key_sends(&mut cmd, PqKeyType::SlhDsa128s).await;
+}
+
+/// `--tempo.pq-key` fails instead of ignoring another signer, and never prints the key.
+#[casttest]
+async fn tempo_post_quantum_key_rejections(cmd: _) {
+    let spawn = async |hardfork: TempoHardfork| {
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await
+    };
+    let (_api, t14) = spawn(TempoHardfork::T14).await;
+    let (_api, t15) = spawn(TempoHardfork::T15).await;
+    let (t14, t15) = (t14.http_endpoint(), t15.http_endpoint());
+    let secret = B256::repeat_byte(0x65);
+    let address = PqSigningKey::from_ml_dsa_65_seed(&secret).address();
+    let key = format!("ml-dsa-65://{secret}");
+    let private_key = format!("private-key://{secret}");
+    let session = B256::repeat_byte(0x11).to_string();
+    let secret = secret.to_string();
+    let other = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+    let to = "0x4444444444444444444444444444444444444444";
+    let as_access_key = format!("Sending as {other} with post-quantum access key {address}\n");
+    let access_key_create = format!(
+        "{as_access_key}Error: {address} cannot deploy as an access key of {other}: Tempo access keys cannot sign \
+         CREATE\n"
+    );
+
+    let access_key_keychain = format!(
+        "{as_access_key}Error: an access key cannot manage the keys of the account it signs for\n"
+    );
+
+    for (rpc, key, args, error) in [
+        (&t14, &key, vec!["send", to], "Error: --tempo.pq-key requires the Tempo T15 hardfork\n"),
+        (
+            &t15,
+            &private_key,
+            vec!["send", to],
+            "Error: unsupported --tempo.pq-key; expected ml-dsa-65://KEY, slh-dsa-128s://KEY, \
+             ml-dsa-65+env://VAR, or slh-dsa-128s+env://VAR\n",
+        ),
+        (
+            &t15,
+            &key,
+            vec!["send", to, "--private-key", &secret],
+            "Error: --tempo.pq-key cannot be combined with explicit wallet signer options\n",
+        ),
+        (
+            &t15,
+            &key,
+            vec!["send", to, "--tempo.session", &session],
+            "error: the argument '--tempo.session <SESSION_ID>' cannot be used with \
+             '--tempo.pq-key <SIGNER>'\n...\n",
+        ),
+        (
+            &t15,
+            &key,
+            vec!["send", to, "--tempo.owner", "env://OWNER"],
+            "error: the argument '--tempo.owner <SIGNER>' cannot be used with \
+             '--tempo.pq-key <SIGNER>'\n...\n",
+        ),
+        (
+            &t15,
+            &key,
+            vec!["send", to, "--unlocked", "--from", other],
+            "Error: --tempo.pq-key cannot be combined with --unlocked, --browser or an access key\n",
+        ),
+        (
+            &t15,
+            &key,
+            vec!["send", to, "--curl"],
+            "Error: --tempo.pq-key cannot be combined with --curl\n",
+        ),
+        (&t15, &key, vec!["send", "--from", other, "--create", "0x00"], &access_key_create),
+        (&t15, &key, vec!["mktx", "--from", other, "--create", "0x00"], &access_key_create),
+        (
+            &t15,
+            &key,
+            vec!["mktx", to, "--raw-unsigned", "--from", other],
+            "Error: --tempo.pq-key cannot be combined with --raw-unsigned, --ethsign, --signature \
+             or a Tempo access key\n",
+        ),
+        (
+            &t15,
+            &key,
+            vec!["estimate", to, "--browser"],
+            "Error: --tempo.pq-key cannot be combined with --browser\n",
+        ),
+        (&t15, &key, vec!["keychain", "authorize", to, "--from", other], &access_key_keychain),
+        (
+            &t15,
+            &key,
+            vec!["wallet", "owners", "threshold", other, "1"],
+            "Error: --tempo.pq-key is not supported by cast wallet owners; pass owner keys with \
+             --tempo.owner\n",
+        ),
+        (
+            &t15,
+            &key,
+            vec!["wallet", "session", "--root", other, "--expires", "10m", "--for", "true"],
+            "Error: --tempo.pq-key is not supported by cast wallet session\n",
+        ),
+    ] {
+        let mut args = args;
+        // `--create` is a subcommand, so options go before it.
+        let position = args.iter().position(|arg| *arg == "--create").unwrap_or(args.len());
+        args.splice(position..position, ["--rpc-url", rpc.as_str(), "--tempo.pq-key", key]);
+        let assert = cmd.cast_fuse().args(args).assert_failure().stderr_eq(error);
+        assert!(!assert.get_output().stderr_lossy().contains(&secret[2..]));
+    }
+
+    // A session in the environment does not replace the key either.
+    cmd.cast_fuse().args(["estimate", to, "--rpc-url", &t15, "--tempo.pq-key", &key]);
+    cmd.env("TEMPO_SESSION_ID", &session);
+    cmd.assert_failure().stderr_eq(str![[r#"
+Error: --tempo.pq-key cannot be combined with --tempo.session/TEMPO_SESSION_ID
+
+"#]]);
 }

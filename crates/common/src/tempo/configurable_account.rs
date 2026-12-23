@@ -928,6 +928,11 @@ impl ConfigurableAccountSigner {
         self.parent.unwrap_or(self.account)
     }
 
+    /// The configurable account when it signs as an access key, else `None`.
+    pub fn access_key(&self) -> Option<Address> {
+        self.parent.map(|_| self.account)
+    }
+
     /// The account's current configuration.
     pub const fn config(&self) -> &ConfigurableAccountConfig {
         &self.config

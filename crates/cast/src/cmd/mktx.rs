@@ -215,6 +215,7 @@ impl MakeTxArgs {
         let resolved_lane = resolve_lane(&mut tx.tempo, &config.root)?;
         let lane = resolved_lane.as_ref();
 
+        let is_create = code.is_some();
         let mut tx_builder = CastTxBuilder::new(&provider, tx.clone(), &config)
             .await?
             .with_to(to)
@@ -228,28 +229,28 @@ impl MakeTxArgs {
         } else {
             (pre_resolved_signer, None)
         };
-        // A configurable account sender is signed by its local owners. Unsigned and externally
-        // signed transactions take the sender as given, and `--tempo.digest` resolves its owner
-        // quorum.
-        let configurable_account = if access_key.is_some()
-            || raw_unsigned
-            || ethsign
-            || signature.is_some()
-        {
-            let mut options = tx.tempo.clone();
-            if tempo_digest {
-                options.configurable.config = None;
+        // A configurable account sender is signed by its local owners, and a post-quantum sender by
+        // its key. Unsigned and externally signed transactions take the sender as given, and
+        // `--tempo.digest` resolves its owner quorum.
+        let account_signer =
+            if access_key.is_some() || raw_unsigned || ethsign || signature.is_some() {
+                let mut options = tx.tempo.clone();
+                if tempo_digest {
+                    options.configurable.config = None;
+                }
+                tempo::ensure_no_account_signer(
+                    &options,
+                    "--raw-unsigned, --ethsign, --signature or a Tempo access key",
+                )?;
+                None
+            } else {
+                tempo::resolve_account_signer::<N>(&tx.tempo, &config, &eth.wallet, &mut signer)
+                    .await?
+            };
+        if let Some(account) = &account_signer {
+            if is_create {
+                account.ensure_can_create()?;
             }
-            tempo::ensure_no_configurable_account(
-                &options,
-                "--raw-unsigned, --ethsign, --signature or a Tempo access key",
-            )?;
-            None
-        } else {
-            tempo::resolve_configurable_account::<N>(&tx.tempo, &config, &eth.wallet, &mut signer)
-                .await?
-        };
-        if let Some(account) = &configurable_account {
             account.prepare_request::<N>(tx_builder.tx_mut());
         }
 
@@ -266,7 +267,7 @@ impl MakeTxArgs {
                     return Ok(());
                 };
                 (tx, prepared.account())
-            } else if let Some(account) = &configurable_account {
+            } else if let Some(account) = &account_signer {
                 let Some(tx) =
                     confirm_and_build(tx_builder, account.sender(), force, None, false).await?
                 else {
@@ -401,7 +402,7 @@ impl MakeTxArgs {
             )
             .await?;
             tx.sign_with_tempo_wallet(&prepared).await?
-        } else if let Some(account) = &configurable_account {
+        } else if let Some(account) = &account_signer {
             let from = account.sender();
             let Some(mut tx) = confirm_and_build(tx_builder, from, force, lane, false).await?
             else {
@@ -409,7 +410,7 @@ impl MakeTxArgs {
             };
             tempo::apply_fee_payment::<N, _>(tempo_sponsor.as_ref(), fee_provider, &mut tx, from)
                 .await?;
-            tx.sign_with_configurable_account(account).await?
+            tx.sign_with_tempo_account(account).await?
         } else {
             let (signer, from) = tx::resolve_send_signer(signer, &eth).await?;
             let Some(mut tx) = confirm_and_build(tx_builder, &signer, force, lane, false).await?

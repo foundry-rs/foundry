@@ -134,6 +134,7 @@ pub(crate) async fn register_virtual_master(
     quiet: bool,
     msgs: &RegisterMessages,
 ) -> Result<B256> {
+    tempo::ensure_no_pq_key(&tx_opts.tempo, "virtual master registration")?;
     let (config, provider) = tempo::tempo_provider(&send_tx.eth.rpc)?;
     tempo::ensure_tempo_precompile_active(
         &provider,
