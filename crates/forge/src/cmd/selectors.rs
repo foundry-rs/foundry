@@ -1,10 +1,6 @@
 use alloy_primitives::hex;
 use clap::Parser;
-use comfy_table::{
-    Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use foundry_cli::{
     opts::{BuildOpts, ProjectPathOpts},
     utils::{FoundryPathExt, LoadConfig, cache_local_signatures, cache_signatures_from_abis},
@@ -204,12 +200,14 @@ impl SelectorsSubcommands {
                 }
 
                 if let Some(contract_path) = &mut first_contract.path {
-                    let target_path = canonicalize_path(&*contract_path)?;
+                    let target_path = canonicalize_path(&*contract_path)
+                        .wrap_err_with(|| format!("could not resolve `{contract_path}`"))?;
                     *contract_path = target_path.to_string_lossy().to_string();
                     compiler = compiler.target_files([target_path]);
                 }
                 if let Some(contract_path) = &mut second_contract.path {
-                    let target_path = canonicalize_path(&*contract_path)?;
+                    let target_path = canonicalize_path(&*contract_path)
+                        .wrap_err_with(|| format!("could not resolve `{contract_path}`"))?;
                     *contract_path = target_path.to_string_lossy().to_string();
                     compiler = compiler.target_files([target_path]);
                 }
@@ -241,12 +239,7 @@ impl SelectorsSubcommands {
                 if colliding_methods.is_empty() {
                     sh_println!("No colliding method selectors between the two contracts.")?;
                 } else {
-                    let mut table = Table::new();
-                    if shell::is_markdown() {
-                        table.load_style(ASCII_MARKDOWN);
-                    } else {
-                        table.load_style(ASCII_FULL.with_rounded_corners());
-                    }
+                    let mut table = shell::table();
                     table.set_header([
                         String::from("Selector"),
                         first_contract.name,
@@ -332,12 +325,16 @@ impl SelectorsSubcommands {
                     }
 
                     for event in abi.events() {
-                        let sig = event.signature();
-                        let selector = event.selector();
+                        // Anonymous events have no signature topic, as in `forge inspect`.
+                        let (selector, sig) = if event.anonymous {
+                            (String::new(), format!("{} anonymous", event.signature()))
+                        } else {
+                            (hex::encode_prefixed(event.selector()), event.signature())
+                        };
                         contract_selectors
                             .entry(SelectorType::Event)
                             .or_default()
-                            .push((hex::encode_prefixed(selector), sig));
+                            .push((selector, sig));
                     }
 
                     for error in abi.errors() {
@@ -351,12 +348,7 @@ impl SelectorsSubcommands {
                 }
 
                 if no_group {
-                    let mut table = Table::new();
-                    if shell::is_markdown() {
-                        table.load_style(ASCII_MARKDOWN);
-                    } else {
-                        table.load_style(ASCII_FULL.with_rounded_corners());
-                    }
+                    let mut table = shell::table();
                     table.set_header(["Type", "Signature", "Selector", "Contract"]);
 
                     for (contract, contract_selectors) in selectors {
@@ -376,12 +368,7 @@ impl SelectorsSubcommands {
                 } else {
                     for (idx, (contract, contract_selectors)) in selectors.into_iter().enumerate() {
                         sh_println!("{}{contract}", if idx == 0 { "" } else { "\n" })?;
-                        let mut table = Table::new();
-                        if shell::is_markdown() {
-                            table.load_style(ASCII_MARKDOWN);
-                        } else {
-                            table.load_style(ASCII_FULL.with_rounded_corners());
-                        }
+                        let mut table = shell::table();
                         table.set_header(["Type", "Signature", "Selector"]);
 
                         for (selector_type, selectors) in contract_selectors {
@@ -401,12 +388,7 @@ impl SelectorsSubcommands {
                 let outcome = compile_abi_project_cached(&mut project, compiler.quiet(true))?;
                 let artifacts = selector_artifacts(outcome, &project.paths.sources);
 
-                let mut table = Table::new();
-                if shell::is_markdown() {
-                    table.load_style(ASCII_MARKDOWN);
-                } else {
-                    table.load_style(ASCII_FULL.with_rounded_corners());
-                }
+                let mut table = shell::table();
 
                 table.set_header(["Type", "Signature", "Selector", "Contract"]);
 
@@ -427,7 +409,7 @@ impl SelectorsSubcommands {
                         }
                     }
 
-                    for event in abi.events() {
+                    for event in abi.events().filter(|event| !event.anonymous) {
                         if event.selector().as_slice().starts_with(selector_bytes.as_slice()) {
                             table.add_row([
                                 "Event",

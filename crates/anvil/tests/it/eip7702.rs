@@ -1,6 +1,6 @@
 use crate::utils::http_provider;
 use alloy_consensus::{SignableTransaction, transaction::TxEip7702};
-use alloy_network::{ReceiptResponse, TransactionBuilder, TxSignerSync};
+use alloy_network::{ReceiptResponse, TransactionBuilder, TxSignerSync, eip2718::Encodable2718};
 use alloy_primitives::{Address, U256, address, bytes};
 use alloy_provider::{
     PendingTransactionConfig, Provider,
@@ -391,4 +391,30 @@ async fn rejects_gas_limit_below_authorization_gas() {
         .await
         .unwrap();
     assert!(receipt.status());
+}
+
+// A transaction with an empty authorization list is invalid, so it is rejected when sent instead
+// of being dropped when the block runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_empty_authorization_list() {
+    let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
+    let (_api, handle) = spawn(node_config).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let wallet = handle.dev_wallets().next().unwrap();
+    let fees = provider.estimate_eip1559_fees().await.unwrap();
+    let mut tx = TxEip7702 {
+        max_fee_per_gas: fees.max_fee_per_gas,
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+        gas_limit: 100_000,
+        chain_id: 31337,
+        to: address!("0x00000000000000000000000000000000000e1e1e"),
+        ..Default::default()
+    };
+    let signature = wallet.sign_transaction_sync(&mut tx).unwrap();
+
+    let err =
+        provider.send_raw_transaction(&tx.into_signed(signature).encoded_2718()).await.unwrap_err();
+    let err = err.as_error_resp().unwrap();
+    assert_eq!(err.code, -32003);
+    assert_eq!(err.message, "EIP-7702 authorization list is empty");
 }

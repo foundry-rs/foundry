@@ -290,8 +290,12 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToRlp { value }) => {
             let value = stdin::unwrap_line(value)?;
-            let val =
-                serde_json::from_str(&value).unwrap_or_else(|_| serde_json::Value::String(value));
+            // JSON treats bare hex like `1e10` as an exponent. Keep the original bytes.
+            let val = if value.contains(['e', 'E']) && hex::check(&value).is_ok() {
+                serde_json::Value::String(value)
+            } else {
+                serde_json::from_str(&value).unwrap_or_else(|_| serde_json::Value::String(value))
+            };
             let item = crate::rlp_converter::Item::value_to_item(&val)?;
             print_scalar(hex::encode_prefixed(encode(item)))?;
         }

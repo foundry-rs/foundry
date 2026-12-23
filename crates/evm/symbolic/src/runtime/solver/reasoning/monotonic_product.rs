@@ -1,20 +1,15 @@
 use super::*;
 use std::cell::RefCell;
 
-type LessThanFacts<'a> = HashSet<(&'a SymExpr, &'a SymExpr)>;
-type LessOrEqualFacts<'a> = HashSet<(&'a SymExpr, &'a SymExpr)>;
-type PositiveFacts<'a> = HashSet<&'a SymExpr>;
-type ZeroFacts<'a> = HashSet<&'a SymExpr>;
-
 /// The power of two `1 << n` for each shift amount `n` of a query, keyed by the amount.
 type ShiftPowers = HashMap<SymExpr, SymExpr>;
 
 #[derive(Default)]
 struct OrderFacts<'a> {
-    less_than: LessThanFacts<'a>,
-    less_or_equal: LessOrEqualFacts<'a>,
-    positive: PositiveFacts<'a>,
-    zero: ZeroFacts<'a>,
+    less_than: HashSet<(&'a SymExpr, &'a SymExpr)>,
+    less_or_equal: HashSet<(&'a SymExpr, &'a SymExpr)>,
+    positive: HashSet<&'a SymExpr>,
+    zero: HashSet<&'a SymExpr>,
     powers: Option<&'a ShiftPowers>,
     /// `expr_less_or_equal` results under these facts and the bounds of the same constraints.
     /// Shared subterms would otherwise make the search take exponential time.
@@ -57,15 +52,7 @@ pub(crate) fn product_monotonic_unsat_normalized(
             })
             || product_less_than_negation(constraint).is_some_and(
                 |(left_a, left_b, right_a, right_b)| {
-                    product_less_than_known(
-                        left_a,
-                        left_b,
-                        right_a,
-                        right_b,
-                        &facts.less_than,
-                        &facts.positive,
-                        &bounds,
-                    )
+                    product_less_than_known(left_a, left_b, right_a, right_b, &facts, &bounds)
                 },
             )
             || bounds
@@ -125,26 +112,6 @@ fn collect_order_facts<'a>(expr: &'a SymBoolExpr, facts: &mut OrderFacts<'a>) {
                 collect_order_facts(value, facts);
             }
         }
-        SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => {
-            facts.less_than.insert((left, right));
-            facts.less_or_equal.insert((left, right));
-            if left.as_const().is_some_and(|value| value.is_zero()) {
-                facts.positive.insert(right);
-            }
-        }
-        SymBoolExprKind::Cmp(SymCmpOp::Ugt, left, right) => {
-            facts.less_than.insert((right, left));
-            facts.less_or_equal.insert((right, left));
-            if right.as_const().is_some_and(|value| value.is_zero()) {
-                facts.positive.insert(left);
-            }
-        }
-        SymBoolExprKind::Cmp(SymCmpOp::Ule, left, right) => {
-            facts.less_or_equal.insert((left, right));
-        }
-        SymBoolExprKind::Cmp(SymCmpOp::Uge, left, right) => {
-            facts.less_or_equal.insert((right, left));
-        }
         SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
             facts.less_or_equal.insert((left, right));
             facts.less_or_equal.insert((right, left));
@@ -152,35 +119,25 @@ fn collect_order_facts<'a>(expr: &'a SymBoolExpr, facts: &mut OrderFacts<'a>) {
                 facts.zero.insert(value);
             }
         }
-        SymBoolExprKind::Not(value) => {
-            if let Some(expr) = nonzero_expr(value) {
+        _ => {
+            if let SymBoolExprKind::Not(value) = expr.kind()
+                && let Some(expr) = nonzero_expr(value)
+            {
                 facts.positive.insert(expr);
             }
-            if let SymBoolExprKind::Cmp(op, left, right) = value.kind() {
-                match op {
-                    // !(a < b) => b <= a
-                    SymCmpOp::Ult => {
-                        facts.less_or_equal.insert((right, left));
-                    }
-                    // !(a > b) => a <= b
-                    SymCmpOp::Ugt => {
-                        facts.less_or_equal.insert((left, right));
-                    }
-                    // !(a <= b) => b < a
-                    SymCmpOp::Ule => {
-                        facts.less_than.insert((right, left));
-                        facts.less_or_equal.insert((right, left));
-                    }
-                    // !(a >= b) => a < b
-                    SymCmpOp::Uge => {
-                        facts.less_than.insert((left, right));
-                        facts.less_or_equal.insert((left, right));
-                    }
-                    SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt => {}
+            if let Some((small, large)) = reversed_strict_comparison(expr) {
+                facts.less_than.insert((small, large));
+                facts.less_or_equal.insert((small, large));
+                // `0 < x` asserts a positive `x`.
+                if matches!(expr.kind(), SymBoolExprKind::Cmp(..))
+                    && small.as_const() == Some(U256::ZERO)
+                {
+                    facts.positive.insert(large);
                 }
+            } else if let Some(order) = less_or_equal_comparison(expr) {
+                facts.less_or_equal.insert(order);
             }
         }
-        SymBoolExprKind::Const(_) | SymBoolExprKind::Cmp(SymCmpOp::Slt | SymCmpOp::Sgt, _, _) => {}
     }
 }
 
@@ -384,8 +341,7 @@ fn expr_less_or_equal_uncached<'a>(
             SymExprKind::BinOp(SymBinOp::UDiv, left_num, left_den),
             SymExprKind::BinOp(SymBinOp::UDiv, right_num, right_den),
         ) if left_num == right_num
-            && (facts.positive.contains(right_den)
-                || bounds.word_range(right_den).is_some_and(|(min, _)| !min.is_zero()))
+            && is_positive(right_den, facts, bounds)
             && expr_less_or_equal(right_den, left_den, facts, bounds) =>
         {
             true
@@ -507,8 +463,7 @@ fn expr_less_or_equal_uncached<'a>(
         // Uniswap V2's `kLast`; `x << n` is `x * 2**n`.
         _ if let Some((a, b)) = product_operands(right, facts)
             && let Some(factor) = (a == left).then_some(b).or((b == left).then_some(a))
-            && (facts.positive.contains(factor)
-                || bounds.word_range(factor).is_some_and(|(min, _)| !min.is_zero()))
+            && is_positive(factor, facts, bounds)
             && bounds.mul_cannot_overflow_256(a, b) =>
         {
             true
@@ -518,8 +473,7 @@ fn expr_less_or_equal_uncached<'a>(
         (_, SymExprKind::BinOp(SymBinOp::UDiv, product, divisor))
             if let Some((a, b)) = mul_operands(product)
                 && let Some(scale) = (a == left).then_some(b).or((b == left).then_some(a))
-                && (facts.positive.contains(divisor)
-                    || bounds.word_range(divisor).is_some_and(|(min, _)| !min.is_zero()))
+                && is_positive(divisor, facts, bounds)
                 && bounds.mul_cannot_overflow_256(a, b)
                 && (expr_less_or_equal(divisor, scale, facts, bounds)
                     || bounds
@@ -852,33 +806,19 @@ fn product_less_or_equal_known<'a>(
     facts: &OrderFacts<'a>,
     bounds: &ConstraintContext,
 ) -> bool {
-    product_less_or_equal_known_ordered(left_a, left_b, right_a, right_b, facts, bounds)
-        || product_less_or_equal_known_ordered(left_b, left_a, right_a, right_b, facts, bounds)
-        || product_less_or_equal_known_ordered(left_a, left_b, right_b, right_a, facts, bounds)
-        || product_less_or_equal_known_ordered(left_b, left_a, right_b, right_a, facts, bounds)
-}
-
-fn product_less_or_equal_known_ordered<'a>(
-    left_a: &'a SymExpr,
-    left_b: &'a SymExpr,
-    right_a: &'a SymExpr,
-    right_b: &'a SymExpr,
-    facts: &OrderFacts<'a>,
-    bounds: &ConstraintContext,
-) -> bool {
-    expr_less_or_equal(left_a, right_a, facts, bounds)
-        && expr_less_or_equal(left_b, right_b, facts, bounds)
+    [(right_a, right_b), (right_b, right_a)].into_iter().any(|(right_a, right_b)| {
+        [(left_a, left_b), (left_b, left_a)].into_iter().any(|(left_a, left_b)| {
+            expr_less_or_equal(left_a, right_a, facts, bounds)
+                && expr_less_or_equal(left_b, right_b, facts, bounds)
+        })
+    })
 }
 
 fn nonzero_expr(expr: &SymBoolExpr) -> Option<&SymExpr> {
     let SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) = expr.kind() else { return None };
-    if left.as_const().is_some_and(|value| value.is_zero()) {
-        Some(right)
-    } else if right.as_const().is_some_and(|value| value.is_zero()) {
-        Some(left)
-    } else {
-        None
-    }
+    [(left, right), (right, left)]
+        .into_iter()
+        .find_map(|(zero, value)| (zero.as_const() == Some(U256::ZERO)).then_some(value))
 }
 
 fn product_less_than_negation(
@@ -893,42 +833,29 @@ fn product_less_than_negation(
     Some((left_a, left_b, right_a, right_b))
 }
 
-fn product_less_than_known<'a>(
-    left_a: &'a SymExpr,
-    left_b: &'a SymExpr,
-    right_a: &'a SymExpr,
-    right_b: &'a SymExpr,
-    less_than: &LessThanFacts<'a>,
-    positive: &PositiveFacts<'a>,
+fn product_less_than_known(
+    left_a: &SymExpr,
+    left_b: &SymExpr,
+    right_a: &SymExpr,
+    right_b: &SymExpr,
+    facts: &OrderFacts<'_>,
     bounds: &ConstraintContext,
 ) -> bool {
-    product_less_than_known_ordered(left_a, left_b, right_a, right_b, less_than, positive, bounds)
-        || product_less_than_known_ordered(
-            left_b, left_a, right_a, right_b, less_than, positive, bounds,
-        )
-        || product_less_than_known_ordered(
-            left_a, left_b, right_b, right_a, less_than, positive, bounds,
-        )
-        || product_less_than_known_ordered(
-            left_b, left_a, right_b, right_a, less_than, positive, bounds,
-        )
+    [(right_a, right_b), (right_b, right_a)].into_iter().any(|(right_a, right_b)| {
+        [(left_a, left_b), (left_b, left_a)].into_iter().any(|(left_a, left_b)| {
+            facts.positive.contains(left_a)
+                && facts.positive.contains(left_b)
+                && facts.less_than.contains(&(left_a, right_a))
+                && facts.less_than.contains(&(left_b, right_b))
+                && bounds.mul_cannot_overflow_256(left_a, left_b)
+                && bounds.mul_cannot_overflow_256(right_a, right_b)
+        })
+    })
 }
 
-fn product_less_than_known_ordered<'a>(
-    left_a: &'a SymExpr,
-    left_b: &'a SymExpr,
-    right_a: &'a SymExpr,
-    right_b: &'a SymExpr,
-    less_than: &LessThanFacts<'a>,
-    positive: &PositiveFacts<'a>,
-    bounds: &ConstraintContext,
-) -> bool {
-    positive.contains(left_a)
-        && positive.contains(left_b)
-        && less_than.contains(&(left_a, right_a))
-        && less_than.contains(&(left_b, right_b))
-        && bounds.mul_cannot_overflow_256(left_a, left_b)
-        && bounds.mul_cannot_overflow_256(right_a, right_b)
+/// Returns whether the facts or the context's bounds prove `expr` nonzero.
+fn is_positive(expr: &SymExpr, facts: &OrderFacts<'_>, bounds: &ConstraintContext) -> bool {
+    facts.positive.contains(expr) || bounds.word_range(expr).is_some_and(|(min, _)| !min.is_zero())
 }
 
 fn mul_operands(expr: &SymExpr) -> Option<(&SymExpr, &SymExpr)> {
@@ -989,8 +916,7 @@ fn quotient_below(
     };
     let Some((a, b)) = mul_operands(product) else { return false };
     [(a, b), (b, a)].into_iter().any(|(scale, x)| {
-        (facts.positive.contains(scale)
-            || bounds.word_range(scale).is_some_and(|(min, _)| !min.is_zero()))
+        is_positive(scale, facts, bounds)
             && (expr_less_or_equal(scale, bound, facts, bounds)
                 || bounds
                     .word_range(scale)
@@ -1010,10 +936,7 @@ fn scaled_quotient_at_most<'a>(
     facts: &OrderFacts<'_>,
     bounds: &ConstraintContext,
 ) -> bool {
-    let scale = |product: &'a SymExpr| {
-        let (a, b) = mul_operands(product)?;
-        (a == x).then_some(b).or((b == x).then_some(a))
-    };
+    let scale = |product: &'a SymExpr| product.other_operand(SymBinOp::Mul, x);
     let (scale, addend) = match dividend.kind() {
         SymExprKind::BinOp(SymBinOp::Add, a, b) => match (scale(a), scale(b)) {
             (Some(scale), _) => (scale, Some(b)),
@@ -1045,8 +968,7 @@ fn crossed_quotients(facts: &OrderFacts<'_>, bounds: &ConstraintContext) -> bool
     facts.less_than.iter().any(|(u, quotient)| {
         if let SymExprKind::BinOp(SymBinOp::UDiv, product, d) = quotient.kind()
             && let Some((x, y)) = mul_operands(product)
-            && (facts.positive.contains(d)
-                || bounds.word_range(d).is_some_and(|(min, _)| !min.is_zero()))
+            && is_positive(d, facts, bounds)
         {
             facts.less_than.iter().any(|(v, other)| {
                 matches!(other.kind(), SymExprKind::BinOp(SymBinOp::UDiv, p, e)

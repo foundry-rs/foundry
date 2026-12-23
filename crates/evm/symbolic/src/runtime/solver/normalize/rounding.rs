@@ -90,16 +90,7 @@ impl ConstraintContext {
         if !bounds.below.is_zero() || bounds.above >= minimum {
             return None;
         }
-        let SymExprKind::BinOp(SymBinOp::Mul, left, right) = bounds.anchor.kind() else {
-            return None;
-        };
-        let value = if left == divisor {
-            right
-        } else if right == divisor {
-            left
-        } else {
-            return None;
-        };
+        let value = bounds.anchor.other_operand(SymBinOp::Mul, divisor)?;
         // The anchor is an EVM word. Cancelling a factor requires independent
         // evidence that its mathematical product did not wrap.
         self.mul_cannot_overflow_256(value, divisor).then_some(value)
@@ -247,9 +238,7 @@ impl ConstraintContext {
         // `ceil_div_operands` only accepts an `Ite` that selects zero for a zero product, or the
         // exact mod-based ceiling of Solmate's `mulDivUp`, which is zero for a zero product.
         if let Some((product, divisor)) = ceil_div_operands(small)
-            && let SymExprKind::BinOp(SymBinOp::Mul, left, right) = product.kind()
-            && let Some(factor) =
-                (left == large).then_some(right).or((right == large).then_some(left))
+            && let Some(factor) = product.other_operand(SymBinOp::Mul, large)
             && (matches!(small.kind(), SymExprKind::Ite(..))
                 || self
                     .interval_cached(product, intervals, remaining)
@@ -400,8 +389,7 @@ impl ConstraintContext {
                         return Some((n, d, None));
                     }
                     let sum = small.udiv_operands().filter(|&(_, x)| x == d)?.0;
-                    let SymExprKind::BinOp(SymBinOp::Add, a, b) = sum.kind() else { return None };
-                    let addend = (a == n).then_some(b).or((b == n).then_some(a))?;
+                    let addend = sum.other_operand(SymBinOp::Add, n)?;
                     Some((n, d, Some(addend)))
                 })
             }
@@ -474,13 +462,8 @@ impl ConstraintContext {
                 // `x` and `z` are nonzero, since `x * y < x * (y + z)`. A wrapped product only
                 // shrinks the dividend. `UDiv` by zero is all ones, so the divisor must be nonzero.
                 // A checked addition's guard rules out the wrap, as in Uniswap V2's `getAmountOut`.
-                if let SymExprKind::BinOp(SymBinOp::Mul, left, right) = dividend.kind()
-                    && let SymExprKind::BinOp(SymBinOp::Add, a, b) = divisor.kind()
-                    && let Some(other) = [(left, right), (right, left)]
-                        .into_iter()
-                        .find_map(|(x, y)| (x == large).then_some(y))
-                    && let Some(rest) =
-                        [(a, b), (b, a)].into_iter().find_map(|(y, z)| (y == other).then_some(z))
+                if let Some(other) = dividend.other_operand(SymBinOp::Mul, large)
+                    && let Some(rest) = divisor.other_operand(SymBinOp::Add, other)
                     && self.sum_cannot_wrap(other, rest, intervals, remaining)
                     && nonzero(self.interval_cached(divisor, intervals, remaining))
                 {
@@ -536,9 +519,7 @@ impl ConstraintContext {
                     // gives `MAX == x * y + d - 1` exactly.
                     SymExprKind::BinOp(SymBinOp::Sub, sum, one)
                         if one.as_const() == Some(U256::ONE)
-                            && let SymExprKind::BinOp(SymBinOp::Add, a, b) = sum.kind()
-                            && let Some(product) =
-                                (a == divisor).then_some(b).or((b == divisor).then_some(a)) =>
+                            && let Some(product) = sum.other_operand(SymBinOp::Add, divisor) =>
                     {
                         bounded(product, None)
                     }
@@ -552,10 +533,7 @@ impl ConstraintContext {
             // most `x` once `y <= 2**k`. A wrapped product only shrinks the dividend.
             SymExprKind::BinOp(SymBinOp::Shr, value, shift)
                 if let Some(shift) = shift.as_const().filter(|shift| *shift < U256::from(256))
-                    && let SymExprKind::BinOp(SymBinOp::Mul, left, right) = value.kind()
-                    && let Some(other) = [(left, right), (right, left)]
-                        .into_iter()
-                        .find_map(|(x, y)| (x == large).then_some(y)) =>
+                    && let Some(other) = value.other_operand(SymBinOp::Mul, large) =>
             {
                 let scale = U256::ONE << shift.to::<usize>();
                 interval(other).is_some_and(|other| other.max <= scale).then_some(false)
@@ -622,15 +600,6 @@ impl ConstraintContext {
         intervals: &mut HashMap<SymExpr, Option<WordInterval>>,
         remaining: &mut usize,
     ) -> bool {
-        let factor = |product: &'_ SymExpr, operand: &SymExpr| match product.kind() {
-            SymExprKind::BinOp(SymBinOp::Mul, left, right) if left == operand => {
-                Some(right.clone())
-            }
-            SymExprKind::BinOp(SymBinOp::Mul, left, right) if right == operand => {
-                Some(left.clone())
-            }
-            _ => None,
-        };
         self.facts.iter().any(|fact| {
             let (scaled_small, scaled_large) = match fact.kind() {
                 SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right) => (left, right),
@@ -640,14 +609,16 @@ impl ConstraintContext {
                 },
                 _ => return false,
             };
-            let (Some(k), Some(l)) = (factor(scaled_small, small), factor(scaled_large, large))
-            else {
+            let (Some(k), Some(l)) = (
+                scaled_small.other_operand(SymBinOp::Mul, small),
+                scaled_large.other_operand(SymBinOp::Mul, large),
+            ) else {
                 return false;
             };
-            self.interval_cached(&k, intervals, remaining)
-                .zip(self.interval_cached(&l, intervals, remaining))
+            self.interval_cached(k, intervals, remaining)
+                .zip(self.interval_cached(l, intervals, remaining))
                 .is_some_and(|(k, l)| !k.min.is_zero() && l.max <= k.min)
-                && self.mul_cannot_overflow_256(small, &k)
+                && self.mul_cannot_overflow_256(small, k)
         })
     }
 
@@ -895,7 +866,6 @@ impl ConstraintContext {
         bound: &'a SymExpr,
         scale: &SymExpr,
     ) -> Option<(&'a SymExpr, &'a SymExpr, U256, U256)> {
-        let SymExprKind::BinOp(SymBinOp::Mul, a, b) = small.kind() else { return None };
         let (x, c) = match bound.kind() {
             SymExprKind::BinOp(SymBinOp::Mul, x, c) => (x, c.as_const()?),
             SymExprKind::BinOp(SymBinOp::Shl, x, shift) => {
@@ -905,14 +875,7 @@ impl ConstraintContext {
             _ => return None,
         };
         let cap = c.checked_mul(scale.as_const()?)?;
-        let multiplier = if a == x {
-            b
-        } else if b == x {
-            a
-        } else {
-            return None;
-        };
-        Some((x, multiplier, c, cap))
+        Some((x, small.other_operand(SymBinOp::Mul, x)?, c, cap))
     }
 
     /// Returns whether `a + b` cannot wrap, from value ranges or a checked addition's `b <= ~a`
@@ -1129,14 +1092,7 @@ fn ceil_div_operands(ceiling: &SymExpr) -> Option<(&SymExpr, &SymExpr)> {
 fn ceil_sum_operands(ceiling: &SymExpr) -> Option<(&SymExpr, &SymExpr)> {
     let (numerator, divisor) = ceiling.udiv_operands()?;
     let SymExprKind::BinOp(SymBinOp::Sub, sum, decrement) = numerator.kind() else { return None };
-    let SymExprKind::BinOp(SymBinOp::Add, a, b) = sum.kind() else { return None };
-    let n = if b == divisor {
-        a
-    } else if a == divisor {
-        b
-    } else {
-        return None;
-    };
+    let n = sum.other_operand(SymBinOp::Add, divisor)?;
     (decrement.as_const() == Some(U256::ONE)).then_some((n, divisor))
 }
 

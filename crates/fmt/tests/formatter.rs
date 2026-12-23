@@ -1,5 +1,5 @@
 use forge_fmt::{DocCommentStyle, FormatterConfig};
-use foundry_config::fmt::{IndentStyle, SingleLineBlockStyle};
+use foundry_config::fmt::{IndentStyle, IntTypes, MultilineFuncHeaderStyle, SingleLineBlockStyle};
 use foundry_test_utils::init_tracing;
 use snapbox::{Data, assert_data_eq, str};
 use solar::{
@@ -1809,4 +1809,79 @@ fn ephyra_format_commented_expression(
         assert_eq!(formatted.matches(&format!("marker_{i}_")).count(), 1, "{formatted}");
     }
     assert_eq!(format(&formatted, path, config), formatted);
+}
+
+#[test]
+fn function_header_layout_measures_printed_int_types() {
+    // With `int_types = "short"` the header is printed with `uint` and fits in 120 columns, so the
+    // first pass must not split the parameters because the source spells `uint256`.
+    let source = r#"contract C {
+    function initCode(address implementation_, bytes32 salt_, uint256 chainId_, address tokenContract_, uint256 tokenId_) internal pure returns (bytes memory result) {}
+}
+"#;
+    let expected = r#"contract C {
+    function initCode(address implementation_, bytes32 salt_, uint chainId_, address tokenContract_, uint tokenId_)
+        internal
+        pure
+        returns (bytes memory result)
+    {}
+}
+"#;
+    let config = Arc::new(FormatterConfig { int_types: IntTypes::Short, ..Default::default() });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn function_header_returns_layout_measures_printed_int_types() {
+    // `multiline_func_header = all` also sizes the return variables, which are printed as
+    // `uint256` although the source spells `uint`.
+    let source = r#"contract C {
+    function fabcdefghijklmnopqr(uint a, uint b, address c, int d) external view returns (uint x, uint y) {}
+}
+"#;
+    let expected = r#"contract C {
+    function fabcdefghijklmnopqr(
+        uint256 a,
+        uint256 b,
+        address c,
+        int256 d
+    )
+        external
+        view
+        returns (uint256 x, uint256 y)
+    {}
+}
+"#;
+    let config = Arc::new(FormatterConfig {
+        multiline_func_header: MultilineFuncHeaderStyle::All,
+        ..Default::default()
+    });
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
+}
+
+#[test]
+fn variable_layout_measures_printed_int_types() {
+    // `uint` is printed as `uint256` by default, so the declaration is three columns wider than the
+    // source and the initializer has to move to its own line on the first pass.
+    let source = r#"contract C {
+    function f() external {
+        uint shares = _isRedeemAsync() ? _consumeClaimableWithdraw(assets, ownerOrController) : previewWithdraw(assets);
+    }
+}
+"#;
+    let expected = r#"contract C {
+    function f() external {
+        uint256 shares =
+            _isRedeemAsync() ? _consumeClaimableWithdraw(assets, ownerOrController) : previewWithdraw(assets);
+    }
+}
+"#;
+    let config = Arc::new(FormatterConfig::default());
+    let path = Path::new("test.sol");
+    assert_eq!(format(source, path, config.clone()), expected);
+    assert_eq!(format(expected, path, config), expected);
 }
