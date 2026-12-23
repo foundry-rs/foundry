@@ -13,6 +13,8 @@ use foundry_evm_traces::SparsedTraceArena;
 pub struct CaseOutcome {
     /// Data of a single fuzz test case.
     pub case: FuzzCase,
+    /// Address labels from this call.
+    pub labels: AddressHashMap<String>,
     /// The traces of the call.
     pub traces: Option<SparsedTraceArena>,
     /// Runtime bytecodes for contracts seen in the trace.

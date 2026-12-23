@@ -888,6 +888,9 @@ ignore them in the `.gitignore` file."
             .arg("--literal-pathspecs")
             .stderr(self.stderr())
             .args(["submodule", "update", "--progress", "--init"])
+            // Clone new submodules in parallel since cloning waits on the network;
+            // `git config --global submodule.fetchJobs 1` keeps git's own behavior.
+            .args((!self.has_fetch_jobs_config()).then_some("--jobs=8"))
             .args(self.shallow.then_some("--depth=1"))
             .args(force.then_some("--force"))
             .args(remote.then_some("--remote"))
@@ -897,6 +900,11 @@ ignore them in the `.gitignore` file."
             .args(paths)
             .exec()
             .map(drop)
+    }
+
+    /// Returns whether the user configured `submodule.fetchJobs`, which `--jobs` would override.
+    fn has_fetch_jobs_config(self) -> bool {
+        self.cmd().args(["config", "--get", "submodule.fetchJobs"]).exec().is_ok()
     }
 
     pub fn submodule_foreach(self, recursive: bool, cmd: impl AsRef<OsStr>) -> Result<()> {
