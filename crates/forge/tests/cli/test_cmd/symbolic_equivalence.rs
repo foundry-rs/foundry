@@ -2214,18 +2214,18 @@ fn equivalence_forks_bounded_symbolic_jump_tables(prj: _, cmd: _) {
         let mut code = Vec::new();
         emit_index(&mut code, use_mod);
         let mut patches = [0usize; 3];
-        for i in 0..3 {
+        for (i, patch) in patches.iter_mut().enumerate() {
             // DUP1; PUSH1 i; EQ; PUSH2 <arm_i>; JUMPI
             code.extend_from_slice(&[0x80, 0x60, i as u8, 0x14, 0x61]);
-            patches[i] = code.len();
+            *patch = code.len();
             code.extend_from_slice(&[0x00, 0x00, 0x57]);
         }
         // POP; fall through to arm 3
         code.push(0x50);
         let _ = emit_arm(&mut code, arms[3]);
-        for i in 0..3 {
-            let target = emit_arm(&mut code, arms[i]);
-            code[patches[i]..patches[i] + 2].copy_from_slice(&(target as u16).to_be_bytes());
+        for (arm, patch) in arms.into_iter().zip(patches) {
+            let target = emit_arm(&mut code, arm);
+            code[patch..patch + 2].copy_from_slice(&(target as u16).to_be_bytes());
         }
         format!("0x{}", alloy_primitives::hex::encode(code))
     }
@@ -2248,26 +2248,26 @@ fn equivalence_forks_bounded_symbolic_jump_tables(prj: _, cmd: _) {
         // Reserve 4 five-byte trampoline slots (`JUMPDEST; PUSH2 target; JUMP`, or `INVALID`
         // bytes).
         let mut slot_patches = [None; 4];
-        for i in 0..4 {
-            if invalid_trampoline_for_invalid && arms[i] == Arm::Invalid {
+        for (arm, slot_patch) in arms.into_iter().zip(&mut slot_patches) {
+            if invalid_trampoline_for_invalid && arm == Arm::Invalid {
                 code.extend_from_slice(&[0xfe; 5]);
             } else {
                 code.push(0x5b); // JUMPDEST
                 code.push(0x61); // PUSH2
-                slot_patches[i] = Some(code.len());
+                *slot_patch = Some(code.len());
                 code.extend_from_slice(&[0x00, 0x00, 0x56]); // target, JUMP
             }
         }
 
         // Deduplicate arm bodies so multiple trampoline entries share one target PC.
         let mut emitted: Vec<(Arm, usize)> = Vec::new();
-        for i in 0..4 {
-            let Some(patch) = slot_patches[i] else { continue };
-            let target = if let Some(&(_, pc)) = emitted.iter().find(|(a, _)| *a == arms[i]) {
+        for (arm, slot_patch) in arms.into_iter().zip(slot_patches) {
+            let Some(patch) = slot_patch else { continue };
+            let target = if let Some(&(_, pc)) = emitted.iter().find(|(a, _)| *a == arm) {
                 pc
             } else {
-                let pc = emit_arm(&mut code, arms[i]);
-                emitted.push((arms[i], pc));
+                let pc = emit_arm(&mut code, arm);
+                emitted.push((arm, pc));
                 pc
             };
             code[patch..patch + 2].copy_from_slice(&(target as u16).to_be_bytes());
