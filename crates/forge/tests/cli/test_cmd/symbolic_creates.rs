@@ -2213,6 +2213,21 @@ contract SymbolicDeployCodeArgs is Test {
         }
         assert(address(this).balance == 100);
     }
+
+    function alwaysRevert() external pure {
+        revert();
+    }
+
+    // Once a deeper frame passed Forge's depth check, Forge matches the failure like a revert.
+    function checkExpectRevertValueAfterDeeperFrame() public {
+        vm.deal(address(this), 100);
+        vm.expectRevert();
+        vm.assumeNoRevert();
+        try this.alwaysRevert() {} catch {}
+        try vm.deployCode("SymbolicDeployCodeArgs.t.sol:Empty", 101) returns (address) {
+            assert(false);
+        } catch {}
+    }
 }
 
 contract Reverting {
@@ -2294,8 +2309,9 @@ Ran 7 tests for test/SymbolicComputeCreateAddresses.t.sol:SymbolicComputeCreateA
 [PASS] checkSymbolicComputeCreateAddressDeployer(address,uint64) ([METRICS])
 Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 
-Ran 8 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
+Ran 9 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
 [PASS] checkExpectRevertValue(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert on vm.deployCode that fails before running] checkExpectRevertValueAfterDeeperFrame() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkHugeArtifactLength(uint256) ([METRICS])
 [PASS] checkPrankedPayerAndRevert(uint256) ([METRICS])
 [PASS] checkSymbolicArgs(uint256) ([METRICS])
@@ -2303,7 +2319,7 @@ Ran 8 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkTruncatedArgs(uint256) ([METRICS])
 [PASS] checkValue(uint256) ([METRICS])
 [PASS] checkValueNoArgs() ([METRICS])
-Suite result: FAILED. 5 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 5 passed; 4 failed; 0 skipped; [ELAPSED]
 
 Ran 4 tests for test/SymbolicDeployCodeCollision.t.sol:SymbolicDeployCodeCollision
 [PASS] checkCaughtCollision() ([METRICS])
