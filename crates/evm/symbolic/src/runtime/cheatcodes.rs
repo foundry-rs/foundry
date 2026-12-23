@@ -981,15 +981,18 @@ pub(crate) fn derive_private_key<W: Wordlist>(
     }
 }
 
-/// Returns an artifact's creation or deployed bytecode, resolved like Forge's `vm.getCode`.
+/// Returns an artifact's creation or deployed bytecode, resolved like Forge's `vm.getCode`, or
+/// the revert data with which the `vm.<name>` cheatcode fails when the lookup does.
 pub(crate) fn artifact_code(
+    cx: &mut SymCx,
     executor: &ExecutorView<'_>,
+    name: &str,
     path: &str,
     deployed: bool,
-) -> Result<Vec<u8>, SymbolicError> {
-    let unsupported = || SymbolicError::Unsupported("symbolic vm.getCode artifact");
-    let cheatcodes = executor.cheatcodes.ok_or_else(unsupported)?;
-    get_artifact_code(cheatcodes, path, deployed)
+) -> Result<Result<Vec<u8>, SymReturnData>, SymbolicError> {
+    let cheatcodes =
+        executor.cheatcodes.ok_or(SymbolicError::Unsupported("symbolic vm.getCode artifact"))?;
+    Ok(get_artifact_code(cheatcodes, path, deployed)
         .map(|code| code.to_vec())
-        .map_err(|_| unsupported())
+        .map_err(|err| error_string_return_data(cx, &format!("vm.{name}: {err}"))))
 }
