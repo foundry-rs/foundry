@@ -1477,7 +1477,7 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// call.
     pub failed_assertion: Option<String>,
     /// Additional context for an empty test revert after a rejected payment.
-    pub native_value_revert: Option<&'static str>,
+    pub native_value_revert: Option<String>,
     /// Value-independent identity of how this call failed, recorded only while
     /// [`InspectorStack::collect_failure_identity`] is set: its failed assertions and failed
     /// frames, by the sites that failed, in order. Calls with the same identity failed the same
@@ -1567,8 +1567,10 @@ impl<FEN: FoundryEvmNetwork> RawCallResult<FEN> {
     }
 
     fn revert_reason(&self, rd: &RevertDecoder) -> Option<String> {
-        match (self.exit_reason, self.result.as_ref(), self.native_value_revert) {
-            (Some(InstrStop::Revert), [], Some(hint)) => Some(format!("EvmError: Revert ({hint})")),
+        match (self.exit_reason, self.result.as_ref(), &self.native_value_revert) {
+            (Some(InstrStop::Revert), [], Some(hint)) => Some(format!(
+                "EvmError: Revert (earlier operation with native value failed: {hint})"
+            )),
             (status, data, _) => rd.maybe_decode(data, status),
         }
     }
@@ -1907,7 +1909,8 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
     let failure_provenance =
         cheatcodes.as_mut().and_then(|c| c.failure_provenance.as_mut()).and_then(|p| p.take());
 
-    let violation = cheatcodes.as_mut().and_then(|c| c.unexpected_native_value.take());
+    let violation =
+        cheatcodes.as_mut().is_some_and(|c| std::mem::take(&mut c.unexpected_native_value));
     let mut raw = RawCallResult {
         exit_reason: Some(exit_reason),
         execution_cancelled: cancelled,
@@ -1946,7 +1949,8 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         failure_provenance,
     };
     // Invariant handlers can ignore ordinary reverts, so report forbidden payments as assertions.
-    if let Some(reason) = violation.filter(|_| !raw.reverted) {
+    if violation && !raw.reverted {
+        let reason = "nonzero native value is not allowed in this test";
         raw.failed_assertion.get_or_insert_with(|| reason.to_owned());
         raw.reverted = true;
         raw.exit_reason = Some(InstrStop::Revert);

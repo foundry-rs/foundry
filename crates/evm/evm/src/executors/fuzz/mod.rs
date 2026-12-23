@@ -746,7 +746,6 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             }))
         } else {
             Ok(FuzzOutcome::CounterExample(CounterExampleOutcome {
-                exit_reason: call.exit_reason,
                 counterexample: (tx, call),
                 breakpoints,
             }))

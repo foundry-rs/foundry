@@ -1519,9 +1519,6 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             );
             outcome
         };
-        if self.cheatcodes.as_deref_mut().is_some_and(|c| c.check_payment(message, None)) {
-            return not_executed(Bytes::new());
-        }
         let tx = match TypesFor::<FEN>::tx_from_request(request) {
             Ok(tx) => tx,
             Err(err) => return not_executed(err.to_string().into_bytes().into()),
@@ -1644,6 +1641,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             cheats.root_call_target = root_call_target;
         }
 
+        if let Err(err) = &executed
+            && let Some(cheats) = self.cheatcodes.as_deref_mut()
+        {
+            cheats.record_payment_failure(message, err);
+        }
         let executed = match executed {
             Ok(executed) => executed,
             // An underfunded create fails in its frame, without a nonce increment,

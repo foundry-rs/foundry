@@ -2587,8 +2587,9 @@ async fn tempo_native_value_local_and_fork(prj: _, cmd: _) {
         "NativeValue.t.sol",
         r#"import {TestBase} from "forge-std/Base.sol";
 
-contract Jar {
+contract Jar is TestBase {
     constructor() payable {}
+    function restore(uint256 id) external payable { require(vm.revertToState(id)); }
     function pay() external returns (bool, bytes memory) {
         return address(0xABCD).call{value: 1}("");
     }
@@ -2617,9 +2618,44 @@ contract NativeValueTest is TestBase {
 
     function deploy() external payable { new Jar{value: 1}(); }
     function test_deal() public { vm.deal(address(this), 1); vm.assertEq(address(this).balance, 1); }
-    function test_create() external { test_deal(); this.deploy(); }
+    function test_create() public { test_deal(); this.deploy(); }
     function test_direct() public { this.deploy{value: 1}(); }
     function test_revert_after_expect() external { vm.expectRevert(); test_direct(); revert(); }
+
+    function payThenRevert() external {
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(ok);
+        revert("rollback");
+    }
+    function test_rollback() public {
+        test_deal();
+        vm.expectRevert("rollback");
+        this.payThenRevert();
+    }
+    function payAndRestore(Jar jar, uint256 id) external { jar.restore{value: 1}(id); }
+    function test_snapshot() external {
+        Jar jar = new Jar();
+        test_deal();
+        uint256 id = vm.snapshotState();
+        this.deploy();
+        require(vm.revertToState(id));
+        this.payAndRestore(jar, id);
+        require(address(jar).balance == 0);
+    }
+    function test_sibling() external { test_create(); test_rollback(); }
+    function test_callcode() external {
+        test_deal();
+        bool ok;
+        assembly { ok := callcode(gas(), 0xabcd, 1, 0, 0, 0, 0) }
+        require(ok);
+    }
+    function test_handled() external {
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(!ok);
+        revert();
+    }
+    function testFuzz_create(uint256) external { test_create(); }
+    function prove_payment() external { test_create(); }
 
     /// forge-config: default.networks.network = "ethereum"
     function test_ethereum() external {
@@ -2648,22 +2684,49 @@ Warning: vm.deal set a native balance. Tempo has no native token, so payments fr
 
 "#]]);
 
-        let strict = ["test", "--deny-tempo-native-value", "--nmt", "test_(ethereum|override)"];
+        let strict = [
+            "test",
+            "--tempo.deny-native-value",
+            "--nmt",
+            "test_(ethereum|override)|testFuzz|prove_",
+        ];
         cmd.forge_fuse().args(strict).args(args).assert_failure().stdout_eq(str![[r#"
 ...
-[FAIL: native value transfer not allowed on Tempo] test_create()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_callcode()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_create()[..] ([GAS])
 [PASS] test_deal()[..] ([GAS])
-[FAIL: EvmError: Revert (native value transfer not allowed on Tempo)] test_direct()[..] ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: [..])] test_direct()[..] ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: [..])] test_handled()[..] ([GAS])
 [FAIL: EvmError: Revert] test_revert_after_expect()[..] ([GAS])
-[FAIL: native value transfer not allowed on Tempo] test_tempo()[..] ([GAS])
+[PASS] test_rollback()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_sibling()[..] ([GAS])
+[PASS] test_snapshot()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_tempo()[..] ([GAS])
 ...
 "#]]);
     }
 
+    prj.create_file("foundry.toml", "[profile.default]\ndeny_tempo_native_value = true");
+    let fuzz = ["fuzz", "run", "--network", "tempo", "--mt", "testFuzz_create", "--runs", "1"];
+    cmd.forge_fuse().args(fuzz).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: nonzero native value is not allowed in this test; counterexample: [..]] testFuzz_create(uint256) [..]
+...
+"#]]);
+    cmd.forge_fuse().args(fuzz).arg("--tempo.deny-native-value=false").assert_success();
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--symbolic", "--mt", "prove_payment"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: --tempo.deny-native-value is not supported with symbolic execution] prove_payment()[..]
+...
+"#]]);
+
     // The Ethereum pass keeps its own default and does not warn on a nonzero deal.
     cmd.forge_fuse()
         .args(["test", "--network", "tempo", "--mt", "test_ethereum"])
-        .arg("--deny-tempo-native-value")
+        .arg("--tempo.deny-native-value")
         .assert_success()
         .stderr_eq(str![""]);
     // Supplying the Ethereum default explicitly must override the Tempo default.
