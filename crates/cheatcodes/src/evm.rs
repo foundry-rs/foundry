@@ -859,6 +859,13 @@ impl Cheatcode for dealCall {
             account.set_balance(new_balance);
             old_balance
         };
+        if !new_balance.is_zero()
+            && let Some((message, once)) = &ccx.state.core.config.evm_opts.deal_warning
+        {
+            once.call_once(|| {
+                let _ = sh_warn!("{message}");
+            });
+        }
         // The balance survives reverts of the enclosing calls.
         let write =
             PersistentWrite::balance(address, old_balance, new_balance).with_replay(Replay::Set);

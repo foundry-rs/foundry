@@ -23,7 +23,7 @@ use regex::{Captures, Regex};
 use reqwest::header::{HeaderName, HeaderValue};
 use std::{
     error::Error as StdError,
-    fmt,
+    fmt, io,
     path::PathBuf,
     str::FromStr,
     sync::{Arc, LazyLock},
@@ -504,13 +504,17 @@ struct RedactedHttpError {
 }
 
 /// Returns whether a request failed in transport so that sending it again may succeed: an HTTP
-/// server error, a timeout or rate limit, or a connection that failed or closed before the
-/// response was read.
+/// server error, a timeout or rate limit, a connection that failed or closed before the
+/// response was read, or a WebSocket or IPC connection that failed or stopped.
 ///
 /// Error responses, also those in an HTTP error body, other HTTP client errors, and requests the
 /// client rejects, such as a disallowed redirect, are not transient.
 pub fn is_transient_transport_error(error: &TransportError) -> bool {
     let Some(kind) = error.as_transport_err() else { return false };
+    // A WebSocket or IPC service that stopped reconnects on the next request.
+    if kind.is_backend_gone() {
+        return true;
+    }
     if let Some(http) = kind.as_http_error() {
         return (http.status >= 500 || matches!(http.status, 408 | 429))
             && json_rpc_error_code(error).is_none();
@@ -519,11 +523,25 @@ pub fn is_transient_transport_error(error: &TransportError) -> bool {
     if let Some(error) = source.downcast_ref::<RedactedHttpError>() {
         return error.transient;
     }
-    // A retry layer that ran out of retries wraps the last error.
-    source
-        .source()
-        .and_then(|source| source.downcast_ref::<TransportError>())
-        .is_some_and(is_transient_transport_error)
+    // A WebSocket or IPC connection that failed to connect.
+    if let Some(error) = source.downcast_ref::<RuntimeTransportError>() {
+        let RuntimeTransportError::TransportError(error, _) = error else { return false };
+        return is_transient_transport_error(error);
+    }
+    // A WebSocket or IPC socket error, also the last one a stopped service hands to the requests
+    // it could not send, or the last error a retry layer gave up on. Invalid data, such as a
+    // rejected TLS certificate, does not go away on its own.
+    let mut cause: Option<&(dyn StdError + 'static)> = Some(source.as_ref());
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            return error.kind() != io::ErrorKind::InvalidData;
+        }
+        if let Some(error) = error.downcast_ref::<TransportError>() {
+            return is_transient_transport_error(error);
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// Returns the status of a request that failed with an HTTP error, also after a retry layer gave
@@ -612,10 +630,11 @@ fn url_to_file_path(url: &Url) -> Result<PathBuf, ()> {
 mod tests {
     use super::*;
     use alloy_json_rpc::{Id as RpcId, Request};
+    use alloy_transport::SharedTransportError;
     use axum::{Json, Router, routing::post};
     use reqwest::header::HeaderMap;
     use serde_json::{Value, json};
-    use std::{io, time::Duration};
+    use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         runtime::Builder,
@@ -887,6 +906,25 @@ mod tests {
         let redirected = transport.request(request()).await;
         server.abort();
         assert!(!is_transient_transport_error(&redirected.unwrap_err()));
+
+        // A WebSocket connection that fails, and the errors of a WebSocket or IPC service that
+        // stopped: the last socket error it hands to pending requests, and later sends.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let refused = RuntimeTransportBuilder::new(closed).build().request(request()).await;
+        assert!(is_transient_transport_error(&refused.unwrap_err()));
+        let socket_error =
+            TransportErrorKind::custom(io::Error::from(io::ErrorKind::ConnectionRefused));
+        assert!(is_transient_transport_error(&SharedTransportError::new(socket_error).to_error()));
+        assert!(is_transient_transport_error(&TransportErrorKind::backend_gone()));
+        let certificate_error =
+            io::Error::new(io::ErrorKind::InvalidData, "invalid peer certificate");
+        assert!(!is_transient_transport_error(&TransportErrorKind::custom(certificate_error)));
+        assert!(!is_transient_transport_error(&TransportErrorKind::non_retryable_str("bad auth")));
+        assert!(!is_transient_transport_error(&TransportErrorKind::custom_str(
+            "subscription not found"
+        )));
 
         let error_response =
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"missing trie node"}}"#;

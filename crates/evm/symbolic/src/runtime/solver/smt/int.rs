@@ -507,18 +507,16 @@ impl IntWriter<'_> {
                 SymExprKind::GasLeft(_) => return Err("gasleft"),
                 SymExprKind::Not(value) => format!("(- {} {})", U256::MAX, self.expr(value)?),
                 SymExprKind::BinOp(op, left, right) => self.binop(*op, left, right)?,
-                SymExprKind::TernOp(op, left, right, modulus)
-                    if !self.bounds.interval(modulus).0.is_zero() =>
-                {
-                    let (a, b, m) = (self.expr(left)?, self.expr(right)?, self.expr(modulus)?);
-                    self.ternop_nonzero(*op, left, right, &a, &b, &m)
-                }
                 SymExprKind::TernOp(op, left, right, modulus) => {
                     let (a, b) = (self.expr(left)?, self.expr(right)?);
-                    self.with_lets(&[modulus], |[m]| {
-                        let value = self.ternop_nonzero(*op, left, right, &a, &b, &m);
-                        Ok(format!("(ite (= {m} 0) 0 {value})"))
-                    })?
+                    let value = |m: &str| self.ternop_nonzero(*op, left, right, &a, &b, m);
+                    if self.bounds.interval(modulus).0.is_zero() {
+                        self.with_lets(&[modulus], |[m]| {
+                            Ok(format!("(ite (= {m} 0) 0 {})", value(&m)))
+                        })?
+                    } else {
+                        value(&self.expr(modulus)?)
+                    }
                 }
                 SymExprKind::Ite(cond, left, right) => {
                     // `ite(x >= y, x - y, else)` and `ite(x < y, then, x - y)` never underflow in
@@ -748,13 +746,11 @@ impl IntWriter<'_> {
                 SymBoolExprKind::Const(value) => value.to_string(),
                 SymBoolExprKind::Not(value) => format!("(not {})", self.bool(value)?),
                 SymBoolExprKind::And(values) => {
-                    let mut out = String::from("(and");
-                    for value in values.iter() {
-                        out.push(' ');
-                        out.push_str(&self.bool(value)?);
-                    }
-                    out.push(')');
-                    out
+                    let terms = values
+                        .iter()
+                        .map(|value| self.bool(value).map(|term| format!(" {term}")))
+                        .collect::<Result<String, _>>()?;
+                    format!("(and{terms})")
                 }
                 SymBoolExprKind::Cmp(
                     op @ (SymCmpOp::Eq | SymCmpOp::Slt | SymCmpOp::Sgt),
@@ -795,10 +791,8 @@ impl IntWriter<'_> {
         operands: &[&SymExpr; N],
         body: impl FnOnce([String; N]) -> Result<String, &'static str>,
     ) -> Result<String, &'static str> {
-        let mut terms = Vec::with_capacity(N);
-        for operand in operands {
-            terms.push(self.expr(operand)?);
-        }
+        let terms =
+            operands.iter().map(|operand| self.expr(operand)).collect::<Result<Vec<_>, _>>()?;
         self.with_terms(terms.try_into().expect("one term per operand"), body)
     }
 
@@ -894,13 +888,8 @@ impl IntWriter<'_> {
                     return Ok(None);
                 };
                 let term = format!("(ite {} {} {})", self.bool(cond)?, a.term, b.term);
-                let sign_extended = a.sign_extended || b.sign_extended;
-                view(
-                    term,
-                    a.range.min.min(b.range.min),
-                    a.range.max.max(b.range.max),
-                    sign_extended,
-                )
+                let (min, max) = (a.range.min.min(b.range.min), a.range.max.max(b.range.max));
+                view(term, min, max, a.sign_extended || b.sign_extended)
             }
             SymExprKind::BinOp(
                 op @ (SymBinOp::Add
