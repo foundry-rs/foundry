@@ -2589,7 +2589,6 @@ async fn tempo_native_value_local_and_fork(prj: _, cmd: _) {
 
 contract Jar {
     constructor() payable {}
-    function deposit() external payable {}
 
     function pay() external returns (bool, bytes memory) {
         return address(0xABCD).call{value: 1}("");
@@ -2617,34 +2616,26 @@ contract NativeValueTest is TestBase {
         vm.deal(address(jar), 1);
     }
 
-    function test_direct() external {
-        new Jar().deposit{value: 1}();
-    }
-
-    function test_unrelated_revert_after_expect() external {
-        Jar jar = new Jar();
-        vm.expectRevert();
-        jar.deposit{value: 1}();
-        revert();
-    }
-
-    function deploy() external { new Jar{value: 1}(); }
-
-    function test_create() external {
-        vm.deal(address(this), 1);
-        this.deploy();
-    }
+    function deploy() external payable { new Jar{value: 1}(); }
+    function test_direct() external { this.deploy{value: 1}(); }
+    function test_create() external { vm.deal(address(this), 1); this.deploy(); }
 
     function test_deal_only() external {
         vm.deal(address(this), 1);
         vm.assertEq(address(this).balance, 1);
     }
 
+    function test_unrelated_revert_after_expect() external {
+        vm.expectRevert();
+        this.deploy{value: 1}();
+        revert();
+    }
+
     /// forge-config: default.networks.network = "ethereum"
     function test_ethereum() external {
         vm.assertEq(address(this).balance, type(uint96).max);
         vm.deal(address(this), 1);
-        new Jar().deposit{value: 1}();
+        this.deploy{value: 1}();
     }
 
     function test_override() external {
@@ -2684,7 +2675,8 @@ Warning: vm.deal set a native balance. Tempo has no native token, so payments fr
 
     // The Ethereum pass keeps its own default and does not warn on a nonzero deal.
     cmd.forge_fuse()
-        .args(["test", "--network", "tempo", "--mt", "test_ethereum", "--deny-tempo-native-value"])
+        .args(["test", "--network", "tempo", "--mt", "test_ethereum"])
+        .arg("--deny-tempo-native-value")
         .assert_success()
         .stderr_eq(str![""]);
     // Supplying the Ethereum default explicitly must override the Tempo default.

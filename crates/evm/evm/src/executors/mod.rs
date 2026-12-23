@@ -1470,8 +1470,9 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub skip_payloads: Vec<Bytes>,
     /// Owned post-call backend, excluding `state_changeset`. Adopted only on commit.
     pub(crate) post_execution_backend: Option<Box<Backend<FEN>>>,
-    /// Message of the first cheatcode or runner assertion that failed during this call, even if
-    /// the call reverted later.
+    /// Message of the first `vm.assert*` cheatcode that failed during this call, even if the call
+    /// reverted later.
+    /// Also records payments forbidden by the test runner.
     ///
     /// Moved out of the cheatcode state on conversion, like `skip_payloads`, so it resets per
     /// call.
@@ -1566,11 +1567,11 @@ impl<FEN: FoundryEvmNetwork> RawCallResult<FEN> {
         SkipReason::decode(&self.result)
     }
 
-    /// Keep the empty payload intact for replay and add context only when reporting it.
-    fn payment_error(&self) -> Option<String> {
-        let hint = self.native_value_revert?;
-        (self.exit_reason == Some(InstrStop::Revert) && self.result.is_empty())
-            .then(|| format!("EvmError: Revert ({hint})"))
+    fn revert_reason(&self, rd: &RevertDecoder) -> Option<String> {
+        match (self.exit_reason, self.result.as_ref(), self.native_value_revert) {
+            (Some(InstrStop::Revert), [], Some(hint)) => Some(format!("EvmError: Revert ({hint})")),
+            (status, data, _) => rd.maybe_decode(data, status),
+        }
     }
 
     /// Converts the result of the call into an `EvmError`.
@@ -1579,8 +1580,8 @@ impl<FEN: FoundryEvmNetwork> RawCallResult<FEN> {
             return EvmError::Skip(reason);
         }
         let reason = self
-            .payment_error()
-            .unwrap_or_else(|| rd.unwrap_or_default().decode(&self.result, self.exit_reason));
+            .revert_reason(rd.unwrap_or_default())
+            .unwrap_or_else(|| foundry_evm_core::decode::EMPTY_REVERT_DATA.to_owned());
         EvmError::Execution(Box::new(self.into_execution_error(reason)))
     }
 
@@ -1931,6 +1932,7 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         state_changeset,
         suspended_storage: Vec::new(),
         evm_env,
+        native_value_revert: cheatcodes.as_mut().and_then(|c| c.native_value_revert.take()),
         cheatcodes,
         created_address,
         fork_block_number,
@@ -1939,25 +1941,20 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         skip_payloads,
         post_execution_backend: None,
         failed_assertion,
-        native_value_revert: None,
         failure_identity,
         failure_halt,
         failure_provenance,
     };
-    // Settle once per execution, before setup commits the inspector.
-    if let Some(cheats) = &mut raw.cheatcodes {
-        raw.native_value_revert = cheats.native_value_revert.take();
-        if let Some(reason) = cheats.unexpected_native_value.take()
-            && !raw.reverted
-        {
-            // Invariant handlers can ignore ordinary reverts.
-            raw.failed_assertion.get_or_insert_with(|| reason.to_owned());
-            raw.reverted = true;
-            raw.exit_reason = Some(InstrStop::Revert);
-            raw.result = foundry_cheatcodes::Error::encode(reason);
-            raw.created_address = None;
-            raw.reverter = None;
-        }
+    // Invariant handlers can ignore ordinary reverts, so report forbidden payments as assertions.
+    if let Some(reason) = raw.cheatcodes.as_mut().and_then(|c| c.unexpected_native_value.take())
+        && !raw.reverted
+    {
+        raw.failed_assertion.get_or_insert_with(|| reason.to_owned());
+        raw.reverted = true;
+        raw.exit_reason = Some(InstrStop::Revert);
+        raw.result = foundry_cheatcodes::Error::encode(reason);
+        raw.created_address = None;
+        raw.reverter = None;
     }
     if sancov_edges {
         SancovGuard::append_edges_into(&mut raw);

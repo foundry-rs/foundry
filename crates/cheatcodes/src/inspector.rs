@@ -2605,26 +2605,20 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
-    /// Reject isolated payments and explain unfunded calls without changing their return data.
-    pub fn reject_native_value(&mut self, call: &MessageFor<FEN>) -> bool {
-        let rejection = self.core.config.evm_opts.native_value_rejection;
-        if usize::from(call.depth) == self.root_depth + 1 && self.expected_revert.is_none() {
-            self.native_value_revert = rejection.map(|(reason, _)| reason);
-        }
-        rejection.is_some()
-    }
-
-    fn observe_native_value(&mut self, call: &MessageFor<FEN>, outcome: &MessageResultFor<FEN>) {
+    /// Reject isolated payments before execution (`None`) and track actual payment outcomes.
+    pub fn check_payment(&mut self, call: &MessageFor<FEN>, stop: Option<InstrStop>) -> bool {
         if call.value.is_zero() || (call.kind != MessageKind::Call && !call.kind.is_create()) {
-            return;
+            return false;
         }
-        if outcome.stop == InstrStop::OutOfFunds {
-            self.reject_native_value(call);
-        } else if outcome.is_success()
-            && let Some((reason, true)) = self.core.config.evm_opts.native_value_rejection
-        {
-            self.unexpected_native_value = Some(reason);
+        let Some((reason, strict)) = self.core.config.evm_opts.payment_policy else { return false };
+        let direct =
+            usize::from(call.depth) == self.root_depth + 1 && self.expected_revert.is_none();
+        match stop {
+            None | Some(InstrStop::OutOfFunds) if direct => self.native_value_revert = Some(reason),
+            Some(s) if strict && s.is_success() => self.unexpected_native_value = Some(reason),
+            _ => {}
         }
+        stop.is_none()
     }
 
     /// Called after a call message executes.
@@ -2670,7 +2664,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // The call hook does not apply overrides to cheatcode calls.
         if !cheatcode_call {
             self.restore_call_overrides(curr_depth, tx_origin);
-            self.observe_native_value(call, outcome);
+            self.check_payment(call, Some(outcome.stop));
         }
 
         // Handle assume no revert cheatcode.
@@ -3113,7 +3107,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         );
 
         self.restore_call_overrides(curr_depth, tx_origin);
-        self.observe_native_value(call, outcome);
+        self.check_payment(call, Some(outcome.stop));
 
         // Handle expected reverts.
         if let Some(expected_revert) = &mut self.expected_revert {

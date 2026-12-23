@@ -360,7 +360,7 @@ fn network_passes(
     config: Config,
     evm_opts: EvmOpts,
     override_networks: &[NetworkVariant],
-    deny_tempo_native_value: bool,
+    strict: bool,
 ) -> (NetworkPass, Vec<NetworkPass>) {
     let deal_warning = Arc::new(Once::new());
     let pass = |mut config: Config, mut evm_opts: EvmOpts, pass_network| {
@@ -373,8 +373,7 @@ fn network_passes(
             if evm_opts.initial_balance_is_default {
                 evm_opts.initial_balance = U256::ZERO;
             }
-            evm_opts.native_value_rejection =
-                Some(("native value transfer not allowed on Tempo", deny_tempo_native_value));
+            evm_opts.payment_policy = Some(("native value transfer not allowed on Tempo", strict));
             evm_opts.deal_warning = Some((
                 "vm.deal set a native balance. Tempo has no native token, so payments from this \
                  balance may succeed only in tests. Use forge-std's deal(token, to, amount) for token payments.",
