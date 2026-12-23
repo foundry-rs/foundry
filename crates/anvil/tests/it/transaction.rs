@@ -324,6 +324,29 @@ async fn keeps_transactions_with_fee_cap_below_base_fee() {
     }
 }
 
+/// Sends a nonce 0 transfer with a 2 gwei fee cap and its nonce 1 successor with a 100 gwei fee
+/// cap, and returns the successor's hash.
+async fn send_stalled_pair(provider: &RetryProvider, from: Address) -> TxHash {
+    let gwei = 1_000_000_000u128;
+    let mut hashes = Vec::new();
+    for (nonce, max_fee) in [(0, 2 * gwei), (1, 100 * gwei)] {
+        let tx = TransactionRequest::default()
+            .from(from)
+            .to(Address::random())
+            .nonce(nonce)
+            .max_fee_per_gas(max_fee)
+            .max_priority_fee_per_gas(gwei);
+        hashes.push(*provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash());
+    }
+    hashes[1]
+}
+
+/// Waits up to 5 seconds for the receipt of `hash`.
+async fn wait_for_receipt(provider: &RetryProvider, hash: TxHash) {
+    let receipt = PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt();
+    timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+}
+
 // A waiting transaction that `anvil_setNonce` made stale no longer holds back its successor.
 #[tokio::test(flavor = "multi_thread")]
 async fn set_nonce_releases_successor_of_waiting_transaction() {
@@ -333,24 +356,13 @@ async fn set_nonce_releases_successor_of_waiting_transaction() {
     api.anvil_set_mining_paused(true).await.unwrap();
 
     let from = handle.dev_wallets().next().unwrap().address();
-    let send = async |nonce: u64, max_fee: u128| {
-        let tx = TransactionRequest::default()
-            .from(from)
-            .to(Address::random())
-            .nonce(nonce)
-            .max_fee_per_gas(max_fee)
-            .max_priority_fee_per_gas(gwei);
-        *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash()
-    };
-    send(0, 2 * gwei).await;
-    let successor = send(1, 100 * gwei).await;
+    let successor = send_stalled_pair(&provider, from).await;
 
     api.anvil_set_next_block_base_fee_per_gas(U256::from(40 * gwei)).await.unwrap();
     api.anvil_set_nonce(from, U256::from(1)).await.unwrap();
     api.anvil_set_mining_paused(false).await.unwrap();
 
-    let receipt = PendingTransactionBuilder::new(provider.root().clone(), successor).get_receipt();
-    timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+    wait_for_receipt(&provider, successor).await;
 }
 
 // A waiting transaction that `anvil_loadState` made stale no longer holds back its successor.
@@ -365,25 +377,14 @@ async fn load_state_releases_successor_of_waiting_transaction() {
     api.anvil_set_nonce(from, U256::ZERO).await.unwrap();
 
     api.anvil_set_mining_paused(true).await.unwrap();
-    let send = async |nonce: u64, max_fee: u128| {
-        let tx = TransactionRequest::default()
-            .from(from)
-            .to(Address::random())
-            .nonce(nonce)
-            .max_fee_per_gas(max_fee)
-            .max_priority_fee_per_gas(gwei);
-        *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash()
-    };
-    send(0, 2 * gwei).await;
-    let successor = send(1, 100 * gwei).await;
+    let successor = send_stalled_pair(&provider, from).await;
     // Nonce 0 can't pay the base fee, so it waits and holds nonce 1 back.
     api.anvil_set_next_block_base_fee_per_gas(U256::from(40 * gwei)).await.unwrap();
     api.anvil_set_mining_paused(false).await.unwrap();
 
     api.anvil_load_state(state).await.unwrap();
 
-    let receipt = PendingTransactionBuilder::new(provider.root().clone(), successor).get_receipt();
-    timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+    wait_for_receipt(&provider, successor).await;
 }
 
 // A waiting transaction that `anvil_reorg` made stale no longer holds back its successor.
@@ -396,17 +397,7 @@ async fn reorg_releases_successor_of_waiting_transaction() {
     api.mine_one().await.unwrap();
     api.anvil_set_mining_paused(true).await.unwrap();
 
-    let send = async |nonce: u64, max_fee: u128| {
-        let tx = TransactionRequest::default()
-            .from(from)
-            .to(Address::random())
-            .nonce(nonce)
-            .max_fee_per_gas(max_fee)
-            .max_priority_fee_per_gas(gwei);
-        *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash()
-    };
-    send(0, 2 * gwei).await;
-    let successor = send(1, 100 * gwei).await;
+    let successor = send_stalled_pair(&provider, from).await;
 
     // The replacement block spends nonce 0, so the pooled nonce 0 can never be mined.
     let replay = TransactionRequest::default().from(from).to(Address::random());
@@ -415,8 +406,7 @@ async fn reorg_releases_successor_of_waiting_transaction() {
     api.anvil_set_next_block_base_fee_per_gas(U256::from(40 * gwei)).await.unwrap();
     api.anvil_set_mining_paused(false).await.unwrap();
 
-    let receipt = PendingTransactionBuilder::new(provider.root().clone(), successor).get_receipt();
-    timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+    wait_for_receipt(&provider, successor).await;
 }
 
 // A rollback that undoes a later nonce change drops a pooled transaction it made stale, so the
@@ -433,25 +423,14 @@ async fn rollback_releases_successor_of_waiting_transaction() {
     api.anvil_set_nonce(from, U256::ZERO).await.unwrap();
     api.anvil_set_mining_paused(true).await.unwrap();
 
-    let send = async |nonce: u64, max_fee: u128| {
-        let tx = TransactionRequest::default()
-            .from(from)
-            .to(Address::random())
-            .nonce(nonce)
-            .max_fee_per_gas(max_fee)
-            .max_priority_fee_per_gas(gwei);
-        *provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().tx_hash()
-    };
-    send(0, 2 * gwei).await;
-    let successor = send(1, 100 * gwei).await;
+    let successor = send_stalled_pair(&provider, from).await;
 
     // Rolling back to block 1 restores nonce 1, so the pooled nonce 0 can never be mined.
     api.anvil_rollback(Some(1)).await.unwrap();
     api.anvil_set_next_block_base_fee_per_gas(U256::from(40 * gwei)).await.unwrap();
     api.anvil_set_mining_paused(false).await.unwrap();
 
-    let receipt = PendingTransactionBuilder::new(provider.root().clone(), successor).get_receipt();
-    timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+    wait_for_receipt(&provider, successor).await;
 }
 
 // An empty block that lowers the base fee mines the transactions it made affordable.
@@ -476,8 +455,7 @@ async fn empty_block_lowering_base_fee_mines_waiting_transaction() {
     // The empty block lowers the next base fee to 35 gwei.
     api.mine_one().await.unwrap();
 
-    let receipt = PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt();
-    timeout(Duration::from_secs(5), receipt).await.unwrap().unwrap();
+    wait_for_receipt(&provider, hash).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2194,75 +2172,40 @@ async fn can_estimate_gas_prague() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn can_send_tx_osaka_valid_with_limit_enabled() {
-    let (_api, handle) = spawn(
-        NodeConfig::test()
-            .enable_tx_gas_limit(true)
-            .with_hardfork(Some(EthereumHardfork::Osaka.into())),
-    )
-    .await;
-    let provider = handle.http_provider();
-    let wallet = handle.dev_wallets().next().unwrap();
-    let sender = wallet.address();
-    let recipient = Address::random();
+async fn can_send_tx_osaka_valid_with_limit_enabled_and_disabled() {
+    for limit_enabled in [true, false] {
+        let mut config = NodeConfig::test();
+        if limit_enabled {
+            config = config.enable_tx_gas_limit(true);
+        }
+        let (_api, handle) =
+            spawn(config.with_hardfork(Some(EthereumHardfork::Osaka.into()))).await;
+        let provider = handle.http_provider();
+        let sender = handle.dev_wallets().next().unwrap().address();
+        let base_tx = TransactionRequest::default()
+            .from(sender)
+            .to(Address::random())
+            .value(U256::from(1e18));
 
-    let base_tx = TransactionRequest::default().from(sender).to(recipient).value(U256::from(1e18));
-
-    // gas limit below the cap is accepted
-    let tx = base_tx.clone().gas_limit(TX_GAS_LIMIT_CAP - 1);
-    let tx = WithOtherFields::new(tx);
-    let pending_tx = provider.send_transaction(tx).await.unwrap();
-    let tx_receipt = pending_tx.get_receipt().await.unwrap();
-    assert!(tx_receipt.inner.inner.is_success());
-
-    // gas limit at the cap is accepted
-    let tx = base_tx.clone().gas_limit(TX_GAS_LIMIT_CAP);
-    let tx = WithOtherFields::new(tx);
-    let pending_tx = provider.send_transaction(tx).await.unwrap();
-    let tx_receipt = pending_tx.get_receipt().await.unwrap();
-    assert!(tx_receipt.inner.inner.is_success());
-
-    // gas limit above the cap is rejected
-    let tx = base_tx.clone().gas_limit(TX_GAS_LIMIT_CAP + 1);
-    let tx = WithOtherFields::new(tx);
-    let err = provider.send_transaction(tx).await.unwrap_err().to_string();
-    assert!(
-        err.contains("intrinsic gas too high -- tx.gas_limit > resolved tx gas limit cap"),
-        "{err}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn can_send_tx_osaka_valid_with_limit_disabled() {
-    let (_api, handle) =
-        spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Osaka.into()))).await;
-    let provider = handle.http_provider();
-    let wallet = handle.dev_wallets().next().unwrap();
-    let sender = wallet.address();
-    let recipient = Address::random();
-
-    let base_tx = TransactionRequest::default().from(sender).to(recipient).value(U256::from(1e18));
-
-    // gas limit below the cap is accepted
-    let tx = base_tx.clone().gas_limit(TX_GAS_LIMIT_CAP - 1);
-    let tx = WithOtherFields::new(tx);
-    let pending_tx = provider.send_transaction(tx).await.unwrap();
-    let tx_receipt = pending_tx.get_receipt().await.unwrap();
-    assert!(tx_receipt.inner.inner.is_success());
-
-    // gas limit at the cap is accepted
-    let tx = base_tx.clone().gas_limit(TX_GAS_LIMIT_CAP);
-    let tx = WithOtherFields::new(tx);
-    let pending_tx = provider.send_transaction(tx).await.unwrap();
-    let tx_receipt = pending_tx.get_receipt().await.unwrap();
-    assert!(tx_receipt.inner.inner.is_success());
-
-    // gas limit above the cap is accepted when the limit is disabled
-    let tx = base_tx.clone().gas_limit(TX_GAS_LIMIT_CAP + 1);
-    let tx = WithOtherFields::new(tx);
-    let pending_tx = provider.send_transaction(tx).await.unwrap();
-    let tx_receipt = pending_tx.get_receipt().await.unwrap();
-    assert!(tx_receipt.inner.inner.is_success());
+        // Gas limits up to the cap are accepted; above it only when the limit is disabled.
+        for gas_limit in [TX_GAS_LIMIT_CAP - 1, TX_GAS_LIMIT_CAP, TX_GAS_LIMIT_CAP + 1] {
+            let tx = WithOtherFields::new(base_tx.clone().gas_limit(gas_limit));
+            let case = format!("limit enabled: {limit_enabled}, gas limit {gas_limit}");
+            if limit_enabled && gas_limit > TX_GAS_LIMIT_CAP {
+                let err = provider.send_transaction(tx).await.unwrap_err().to_string();
+                assert!(
+                    err.contains(
+                        "intrinsic gas too high -- tx.gas_limit > resolved tx gas limit cap"
+                    ),
+                    "{case}: {err}"
+                );
+            } else {
+                let tx_receipt =
+                    provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+                assert!(tx_receipt.inner.inner.is_success(), "{case}");
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
