@@ -23,14 +23,14 @@ use crate::{
         Severity, SolLint,
         analysis::{
             arg_for_param, cast_bits, dispatched_function, for_each_child, is_cheatcode_address,
-            is_exit_call, loop_update,
+            is_exit_call, loop_update, project_source_indices,
         },
     },
 };
 use alloy_primitives::U256;
 use solar::{
     ast::{BinOpKind, ElementaryType, FunctionKind, UnOpKind},
-    interface::{Span, diagnostics::DiagId, source_map::FileName},
+    interface::{Span, diagnostics::DiagId},
     sema::{
         Gcx,
         builtins::Builtin,
@@ -302,14 +302,7 @@ impl<'ast> ProjectLintPass<'ast> for CheatcodeEnvironment {
             return;
         }
         let gcx = ctx.gcx();
-        let input_sources = gcx
-            .hir
-            .sources_enumerated()
-            .filter_map(|(id, source)| {
-                let FileName::Real(path) = &source.file.name else { return None };
-                Some((id, sources.iter().find(|source| &source.path == path)?))
-            })
-            .collect::<HashMap<_, _>>();
+        let input_sources = project_source_indices(gcx, sources);
         for func in gcx.hir.functions() {
             if func.body.is_none()
                 || func.kind == FunctionKind::Modifier
