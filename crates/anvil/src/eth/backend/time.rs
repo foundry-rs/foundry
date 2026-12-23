@@ -194,21 +194,16 @@ impl TimeManager {
             self.clock.duration_since_unix_epoch().as_millis().try_into().unwrap_or(u64::MAX);
     }
 
-    /// Adds the given `offset` to the already tracked offset and returns the result
-    fn add_offset(&self, offset: u64) -> i128 {
-        let mut state = self.state.write();
-        let next = state.offset.saturating_add(offset as i128);
-        trace!(target: "time", "adding timestamp offset={}, total={}", offset, next);
-        state.offset = next;
-        state.time_increase = state.time_increase.saturating_add(offset);
-        next
-    }
-
-    /// Jumps forward in time by the given seconds
+    /// Jumps forward in time by the given seconds and returns the total offset.
     ///
     /// This will apply a permanent offset to the natural UNIX Epoch timestamp
     pub fn increase_time(&self, seconds: u64) -> i128 {
-        self.add_offset(seconds)
+        let mut state = self.state.write();
+        let next = state.offset.saturating_add(seconds as i128);
+        trace!(target: "time", "adding timestamp offset={}, total={}", seconds, next);
+        state.offset = next;
+        state.time_increase = state.time_increase.saturating_add(seconds);
+        next
     }
 
     /// Applies a temporary increase that can be rolled back if mining fails.
