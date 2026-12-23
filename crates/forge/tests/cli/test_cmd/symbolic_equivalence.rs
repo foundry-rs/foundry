@@ -2835,11 +2835,28 @@ contract OriginTernaryChain {
         }
     }
 }
+
+// Same code under another name, so its bytecode differs and the check really runs.
+contract OriginTernaryChainCopy {
+    function mix(uint16 mask) external view returns (uint256 acc) {
+        unchecked {
+            for (uint256 i = 0; i < 10; i++) {
+                address picked = ((mask >> i) & 1) == 0 ? tx.origin : msg.sender;
+                acc ^= uint256(uint160(picked)) << i;
+            }
+        }
+    }
+}
 "#,
     );
-    let [code_a, code_b, ternary_chain] = deployed_bytecodes(
+    let [code_a, code_b, ternary_chain, ternary_chain_copy] = deployed_bytecodes(
         &mut cmd,
-        ["OriginOnUnrelatedPathA", "OriginOnUnrelatedPathB", "OriginTernaryChain"],
+        [
+            "OriginOnUnrelatedPathA",
+            "OriginOnUnrelatedPathB",
+            "OriginTernaryChain",
+            "OriginTernaryChainCopy",
+        ],
     );
 
     // `branch == true` reads `ORIGIN`, but the differing path (`branch == false`) does not, so a
@@ -2857,7 +2874,7 @@ contract OriginTernaryChain {
     let merged = equivalence(
         &mut cmd,
         &ternary_chain,
-        &ternary_chain,
+        &ternary_chain_copy,
         &["--sig", "mix(uint16)", "--value", "0", "--json"],
     )
     .assert_success()
@@ -2865,5 +2882,5 @@ contract OriginTernaryChain {
     .stdout_lossy();
     let merged: serde_json::Value = serde_json::from_str(merged.trim()).unwrap();
     assert_eq!(merged["status"], "equivalent", "{merged}");
-    assert!(merged["stats"]["paths"].as_u64() <= Some(4), "{merged}");
+    assert!(merged["stats"]["paths"].as_u64().unwrap() <= 4, "{merged}");
 }
