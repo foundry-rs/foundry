@@ -124,6 +124,14 @@ pub struct EvmOpts {
     #[serde(skip)]
     pub deal_warning: Option<(&'static str, Arc<Once>)>,
 
+    /// Diagnostic for failed native payments during tests, resolved for each network pass.
+    #[serde(skip)]
+    pub native_value_diagnostic: Option<&'static str>,
+
+    /// Also fail the test if a native payment succeeds.
+    #[serde(skip)]
+    pub deny_native_value: bool,
+
     /// The address which will be executing all tests.
     pub sender: Address,
 
@@ -356,6 +364,8 @@ impl Default for EvmOpts {
             initial_balance: U256::default(),
             initial_balance_is_default: false,
             deal_warning: None,
+            native_value_diagnostic: None,
+            deny_native_value: false,
             sender: Address::default(),
             ffi: false,
             no_network: false,

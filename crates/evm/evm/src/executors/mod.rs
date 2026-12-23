@@ -1476,6 +1476,8 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Moved out of the cheatcode state on conversion, like `skip_payloads`, so it resets per
     /// call.
     pub failed_assertion: Option<String>,
+    /// Presentation-only context for a test that bubbled an empty native payment revert.
+    pub native_value_revert: Option<&'static str>,
     /// Value-independent identity of how this call failed, recorded only while
     /// [`InspectorStack::collect_failure_identity`] is set: its failed assertions and failed
     /// frames, by the sites that failed, in order. Calls with the same identity failed the same
@@ -1535,6 +1537,7 @@ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
             skip_payloads: Vec::new(),
             post_execution_backend: None,
             failed_assertion: None,
+            native_value_revert: None,
             failure_identity: None,
             failure_halt: None,
             failure_provenance: None,
@@ -1568,7 +1571,13 @@ impl<FEN: FoundryEvmNetwork> RawCallResult<FEN> {
         if let Some(reason) = self.skip_reason() {
             return EvmError::Skip(reason);
         }
-        let reason = rd.unwrap_or_default().decode(&self.result, self.exit_reason);
+        let mut reason = rd.unwrap_or_default().decode(&self.result, self.exit_reason);
+        if self.exit_reason == Some(InstrStop::Revert)
+            && self.result.is_empty()
+            && let Some(hint) = self.native_value_revert
+        {
+            reason = format!("{reason} ({hint})");
+        }
         EvmError::Execution(Box::new(self.into_execution_error(reason)))
     }
 
@@ -1927,10 +1936,25 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         skip_payloads,
         post_execution_backend: None,
         failed_assertion,
+        native_value_revert: None,
         failure_identity,
         failure_halt,
         failure_provenance,
     };
+    // Settle test diagnostics once per execution, before setup commits the inspector.
+    // Nested calls keep their actual EVM status and return data.
+    if let Some(cheats) = &mut raw.cheatcodes {
+        raw.native_value_revert = cheats.native_value_revert.take();
+        if let Some(reason) = cheats.unexpected_native_value.take()
+            && !raw.reverted
+        {
+            raw.reverted = true;
+            raw.exit_reason = Some(InstrStop::Revert);
+            raw.result = foundry_cheatcodes::Error::encode(reason);
+            raw.created_address = None;
+            raw.reverter = None;
+        }
+    }
     if sancov_edges {
         SancovGuard::append_edges_into(&mut raw);
     }

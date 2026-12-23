@@ -360,6 +360,7 @@ fn network_passes(
     config: Config,
     evm_opts: EvmOpts,
     override_networks: &[NetworkVariant],
+    deny_tempo_native_value: bool,
 ) -> (NetworkPass, Vec<NetworkPass>) {
     let deal_warning = Arc::new(Once::new());
     let pass = |mut config: Config, mut evm_opts: EvmOpts, pass_network| {
@@ -372,6 +373,8 @@ fn network_passes(
             if evm_opts.initial_balance_is_default {
                 evm_opts.initial_balance = U256::ZERO;
             }
+            evm_opts.native_value_diagnostic = Some("native value transfer not allowed on Tempo");
+            evm_opts.deny_native_value = deny_tempo_native_value;
             evm_opts.deal_warning = Some((
                 "vm.deal set a native balance. Tempo has no native token, so payments from this \
                  balance may succeed only in tests. Use forge-std's deal(token, to, amount) for token payments.",
@@ -620,6 +623,12 @@ pub struct TestArgs {
     /// Enable/disable recording of gas snapshot results.
     #[arg(long, env = "FORGE_SNAPSHOT_EMIT")]
     gas_snapshot_emit: Option<bool>,
+
+    /// Fail Tempo tests that successfully send native value in a call or contract creation.
+    ///
+    /// Setting a balance with `vm.deal` alone still only warns.
+    #[arg(long)]
+    deny_tempo_native_value: bool,
 
     /// Exit with code 0 even if a test fails.
     #[arg(long, env = "FORGE_ALLOW_FAILURE")]
@@ -2024,7 +2033,8 @@ impl TestArgs {
         evm_opts.infer_network_from_fork().await?;
 
         let override_networks = inline_config.referenced_override_networks(&config.profile);
-        let (default_pass, override_passes) = network_passes(config, evm_opts, &override_networks);
+        let (default_pass, override_passes) =
+            network_passes(config, evm_opts, &override_networks, self.deny_tempo_native_value);
         let mut passes = Vec::new();
         for NetworkPass { config, evm_opts, multi_network } in
             std::iter::once(default_pass).chain(override_passes)
@@ -2138,7 +2148,7 @@ impl TestArgs {
             execution.inline_config.referenced_override_networks(&config.profile);
         let is_multi_pass = !override_networks.is_empty();
         let (NetworkPass { config, evm_opts, multi_network }, override_passes) =
-            network_passes(config, evm_opts, &override_networks);
+            network_passes(config, evm_opts, &override_networks, self.deny_tempo_native_value);
         let verbosity = evm_opts.verbosity;
 
         let build_info_dir = config.project_paths::<MultiCompilerLanguage>().build_infos;
