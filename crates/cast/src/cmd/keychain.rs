@@ -1059,6 +1059,9 @@ async fn run_inspect(
     let is_admin = is_tempo_hardfork_active(&provider, TempoHardfork::T6).await?
         && provider.account_keychain().isAdminKey(root_account, key_address).call().await?;
     let role = key_role(key_address == root_account, is_admin);
+    let unusable_self_grant = provisioned
+        && !info.isRevoked
+        && is_unusable_self_grant(&provider, root_account, key_address).await?;
 
     let mut limits = Vec::new();
     if info.enforceLimits {
@@ -1102,6 +1105,7 @@ async fn run_inspect(
             "expiry_human": provisioned.then(|| format_expiry_for_inspect(info.expiry)),
             "enforce_limits": info.enforceLimits,
             "is_revoked": info.isRevoked,
+            "unusable_self_grant": unusable_self_grant,
             "limits": limits.iter().map(inspected_limit_to_json).collect::<Vec<_>>(),
             "allowed_calls": allowed_calls_to_json(&allowed_calls),
         }));
@@ -1116,7 +1120,8 @@ async fn run_inspect(
     } else if !provisioned {
         sh_println!("Status:       not provisioned")?;
     } else {
-        sh_println!("Status:       active")?;
+        let status = if unusable_self_grant { UNUSABLE_SELF_GRANT } else { "active" };
+        sh_println!("Status:       {status}")?;
         sh_println!("Expiry:       {}", format_expiry_for_inspect(info.expiry))?;
     }
     print_inspected_limits(info.enforceLimits, &limits)?;
@@ -1129,6 +1134,9 @@ async fn run_check(wallet_address: Address, key_address: Address, rpc: RpcOpts) 
     let info = provider.get_keychain_key(wallet_address, key_address).await?;
     let provisioned = !info.keyId.is_zero();
     let signature_type = abi_key_type(info.signatureType).map_or("unknown", key_type_name);
+    let unusable_self_grant = provisioned
+        && !info.isRevoked
+        && is_unusable_self_grant(&provider, wallet_address, key_address).await?;
 
     if shell::is_json() {
         return print_json_object(json!({
@@ -1141,6 +1149,7 @@ async fn run_check(wallet_address: Address, key_address: Address, rpc: RpcOpts) 
             "expiry_human": format_expiry(info.expiry),
             "enforce_limits": info.enforceLimits,
             "is_revoked": info.isRevoked,
+            "unusable_self_grant": unusable_self_grant,
         }));
     }
 
@@ -1152,7 +1161,11 @@ async fn run_check(wallet_address: Address, key_address: Address, rpc: RpcOpts) 
     if !provisioned {
         return sh_println!("Status:         {} not provisioned", "✗".red());
     }
-    sh_println!("Status:         {} active", "✓".green())?;
+    if unusable_self_grant {
+        sh_println!("Status:         {} {UNUSABLE_SELF_GRANT}", "✗".red())?;
+    } else {
+        sh_println!("Status:         {} active", "✓".green())?;
+    }
     sh_println!("Signature Type: {signature_type}")?;
     sh_println!("Key ID:         {}", info.keyId)?;
     let expiry = format_expiry(info.expiry);
@@ -1162,6 +1175,21 @@ async fn run_check(wallet_address: Address, key_address: Address, rpc: RpcOpts) 
         sh_println!("Expiry:         {expiry}")?;
     }
     sh_println!("Spending Limits: {}", if info.enforceLimits { "enforced" } else { "none" })
+}
+
+/// Status of a self-grant that TIP-1209 stops from signing.
+const UNUSABLE_SELF_GRANT: &str =
+    "unusable: Tempo T16 disables self-grants (TIP-1209); it can still be revoked";
+
+/// Whether `key_address` is `root_account`'s own address on Tempo T16 or later, where TIP-1209
+/// stops such a self-grant from authorizing transactions, even though `getKey` still returns it.
+async fn is_unusable_self_grant<P: Provider<TempoNetwork>>(
+    provider: &P,
+    root_account: Address,
+    key_address: Address,
+) -> Result<bool> {
+    Ok(key_address == root_account
+        && is_tempo_hardfork_active(provider, TempoHardfork::T16).await?)
 }
 
 /// `cast keychain verify` / `verify-admin` — verify a Tempo keychain signature (T6).
@@ -1490,7 +1518,15 @@ impl Doctor {
         // Step 4: local signing readiness.
         self.check(check_local_signing_readiness(&subject))?;
 
-        // Step 5: on-chain key state.
+        // Step 5: on-chain key state. From T16 a self-grant cannot sign, whether stored or pending.
+        if is_unusable_self_grant(&provider, root_account, key_address).await.unwrap_or(false) {
+            return self.check(DoctorStep::fail(
+                KEY_REGISTRATION,
+                "the key is the root account itself; Tempo T16 disables self-grants (TIP-1209)",
+                "sign as the root account directly or authorize a distinct access key; revoke \
+                 any remaining self-grant with `cast keychain revoke`",
+            ));
+        }
         let registration = match provider.get_keychain_key(root_account, key_address).await {
             Ok(info) if !info.keyId.is_zero() => {
                 let key_type = abi_key_type(info.signatureType).map_or("unknown", key_type_label);
@@ -3168,6 +3204,7 @@ pub(crate) async fn send_keychain_tx(
                 })?;
             }
             let sender = account.sender();
+            ensure_not_self_grant(send_tx, sender, &calldata).await?;
             let linked = if explicit || expected_from.is_some() {
                 None
             } else {
@@ -3195,6 +3232,7 @@ pub(crate) async fn send_keychain_tx(
         }
         keychain_root_wallet(signer, send_tx, expected_from, print_sponsor_hash).await?
     };
+    ensure_not_self_grant(send_tx, root_signer.address(), &calldata).await?;
     send_precompile_tx_with_root_signer(
         ACCOUNT_KEYCHAIN_ADDRESS,
         calldata,
@@ -3232,6 +3270,27 @@ async fn only_owner_holds_key(
     tokio::try_join!(held_by(account), held_by(owner)).is_ok_and(|(on_account, on_owner)| {
         on_account.keyId.is_zero() && !on_account.isRevoked && !on_owner.keyId.is_zero()
     })
+}
+
+/// Fails when `calldata` authorizes `sender`'s own address as its access key on Tempo T16 or
+/// later, where TIP-1209 makes `authorizeKey` revert with a bare `InvalidKeyId()`.
+async fn ensure_not_self_grant(
+    send_tx: &SendTxOpts,
+    sender: Address,
+    calldata: &[u8],
+) -> Result<()> {
+    let key = match IAccountKeychain::IAccountKeychainCalls::abi_decode(calldata) {
+        Ok(IAccountKeychain::IAccountKeychainCalls::authorizeKey_1(call)) => call.keyId,
+        Ok(IAccountKeychain::IAccountKeychainCalls::authorizeKey_2(call)) => call.keyId,
+        _ => return Ok(()),
+    };
+    let (_, provider) = tempo_provider(&send_tx.eth.rpc)?;
+    eyre::ensure!(
+        !is_unusable_self_grant(&provider, sender, key).await?,
+        "cannot authorize {sender} as its own access key: Tempo T16 disables self-grants \
+         (TIP-1209); sign as the account directly or authorize a distinct key"
+    );
+    Ok(())
 }
 
 /// Send calldata to the Tempo precompile at `to` with an already-resolved root signer.
