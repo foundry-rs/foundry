@@ -290,15 +290,11 @@ impl NodeArgs {
             if self.evm.no_rate_limit { Some(u64::MAX) } else { self.evm.compute_units_per_second };
 
         // Validate that secondary fork URLs don't have conflicting block number suffixes
-        if self.evm.fork_url.len() > 1 {
-            for fork in &self.evm.fork_url[1..] {
-                if fork.block.is_some() {
-                    eyre::bail!(
-                        "Block number suffixes (@block) on secondary --fork-url values are not supported. \
-                         Use --fork-block-number to set the fork block for all endpoints."
-                    );
-                }
-            }
+        if self.evm.fork_url.iter().skip(1).any(|fork| fork.block.is_some()) {
+            eyre::bail!(
+                "Block number suffixes (@block) on secondary --fork-url values are not supported. \
+                 Use --fork-block-number to set the fork block for all endpoints."
+            );
         }
 
         let funded_accounts = self.parse_funded_accounts()?;
@@ -321,10 +317,8 @@ impl NodeArgs {
             self.evm.networks
         };
 
-        let hardfork = match &self.hardfork {
-            Some(hf) => Some(parse_hardfork(hf, &networks)?),
-            None => None,
-        };
+        let hardfork =
+            self.hardfork.as_deref().map(|hf| parse_hardfork(hf, &networks)).transpose()?;
         let networks = if let Some(hardfork) = hardfork {
             networks.normalize_for_hardfork(hardfork).map_err(eyre::Report::msg)?
         } else {
@@ -436,7 +430,7 @@ impl NodeArgs {
         let mut generator = AccountGenerator::new(self.accounts as usize)
             .phrase(DEFAULT_MNEMONIC)
             .chain_id(self.evm.chain_id.unwrap_or(CHAIN_ID.into()));
-        if let Some(ref mnemonic) = self.mnemonic {
+        if let Some(mnemonic) = &self.mnemonic {
             generator = generator.phrase(mnemonic);
         } else if let Some(count) = self.mnemonic_random {
             let count = WordCount::try_from(count).unwrap_or_else(|err| {
@@ -455,7 +449,7 @@ impl NodeArgs {
             let mnemonic = Mnemonic::<English>::new_from_entropy(entropy.into()).to_phrase();
             generator = generator.phrase(mnemonic.as_str());
         }
-        if let Some(ref derivation) = self.derivation_path {
+        if let Some(derivation) = &self.derivation_path {
             generator = generator.derivation_path(derivation);
         }
         generator
@@ -525,8 +519,6 @@ impl NodeArgs {
                     .await
                     .maybe_flush_cache()
                     .expect("Could not flush cache on fork DB");
-                // cleaning up and shutting down
-                // this will make sure that the fork RPC cache is flushed if caching is configured
             }
             std::process::exit(0);
         });
@@ -817,11 +809,10 @@ impl AnvilEvmArgs {
                         }
                         Err(e) => {
                             warn!(target: "node", alias=%fork_url.url, %e, "could not resolve all endpoints, using primary endpoint only");
-                            if let Ok(url) = endpoint.url() {
-                                resolved_urls.push(ForkUrl { url, block: fork_url.block });
-                            } else {
-                                resolved_urls.push(fork_url.clone());
-                            }
+                            resolved_urls.push(endpoint.url().map_or_else(
+                                |_| fork_url.clone(),
+                                |url| ForkUrl { url, block: fork_url.block },
+                            ));
                         }
                     }
                 } else if let Some(Ok(url)) = config.get_rpc_url_with_alias(&fork_url.url) {

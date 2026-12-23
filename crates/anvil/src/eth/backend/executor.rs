@@ -436,6 +436,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         #[cfg(any(feature = "base", feature = "optimism"))]
         let depositor_nonce =
             if tx.is_deposit() { Some(self.account(sender)?.nonce) } else { None };
+        #[cfg(not(any(feature = "base", feature = "optimism")))]
+        let depositor_nonce = None::<u64>;
 
         #[cfg(feature = "optimism")]
         let blob_gas_used = optimism::blob_gas_used(&mut self.evm, tx, self.optimism_jovian)?;
@@ -491,32 +493,23 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
             self.blob_gas_used = self.blob_gas_used.saturating_add(blob_gas_used);
         }
 
-        #[cfg(any(feature = "base", feature = "optimism"))]
-        let receipt = if let Some(depositor_nonce) = depositor_nonce {
-            optimism::build_deposit_receipt(
+        let receipt = match depositor_nonce {
+            #[cfg(any(feature = "base", feature = "optimism"))]
+            Some(depositor_nonce) => optimism::build_deposit_receipt(
                 result.status,
                 mem::take(&mut result.logs),
                 self.deposit_hardfork,
                 depositor_nonce,
                 self.gas_used,
-            )
-        } else {
-            build_receipt(
+            ),
+            _ => build_receipt(
                 tx.tx_type(),
                 result.status,
                 mem::take(&mut result.logs),
                 self.gas_used,
                 result.ext.eip8130_committed_phases.take(),
-            )
+            ),
         };
-        #[cfg(not(any(feature = "base", feature = "optimism")))]
-        let receipt = build_receipt(
-            tx.tx_type(),
-            result.status,
-            mem::take(&mut result.logs),
-            self.gas_used,
-            result.ext.eip8130_committed_phases.take(),
-        );
         self.receipts.push(receipt);
 
         self.inspector.finish_transaction(inspector_config);
@@ -547,38 +540,34 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     &self.receipts,
                     &mut requests,
                 )?;
-                let withdrawals = self.system_call(
-                    "withdrawal requests",
-                    WITHDRAWAL_REQUEST_ADDRESS,
-                    Bytes::new(),
-                )?;
-                if !withdrawals.is_empty() {
-                    requests.push_request_with_type(WITHDRAWAL_REQUEST_TYPE, withdrawals);
-                }
-                let consolidations = self.system_call(
-                    "consolidation requests",
-                    CONSOLIDATION_REQUEST_ADDRESS,
-                    Bytes::new(),
-                )?;
-                if !consolidations.is_empty() {
-                    requests.push_request_with_type(CONSOLIDATION_REQUEST_TYPE, consolidations);
-                }
-                if transitions.hardfork >= EthereumHardfork::Amsterdam {
-                    let deposits = self.system_call(
+                let request_contracts = [
+                    ("withdrawal requests", WITHDRAWAL_REQUEST_ADDRESS, WITHDRAWAL_REQUEST_TYPE),
+                    (
+                        "consolidation requests",
+                        CONSOLIDATION_REQUEST_ADDRESS,
+                        CONSOLIDATION_REQUEST_TYPE,
+                    ),
+                ];
+                let builder_request_contracts = [
+                    (
                         "builder deposit requests",
                         BUILDER_DEPOSIT_REQUEST_ADDRESS,
-                        Bytes::new(),
-                    )?;
-                    if !deposits.is_empty() {
-                        requests.push_request_with_type(BUILDER_DEPOSIT_REQUEST_TYPE, deposits);
-                    }
-                    let exits = self.system_call(
+                        BUILDER_DEPOSIT_REQUEST_TYPE,
+                    ),
+                    (
                         "builder exit requests",
                         BUILDER_EXIT_REQUEST_ADDRESS,
-                        Bytes::new(),
-                    )?;
-                    if !exits.is_empty() {
-                        requests.push_request_with_type(BUILDER_EXIT_REQUEST_TYPE, exits);
+                        BUILDER_EXIT_REQUEST_TYPE,
+                    ),
+                ];
+                let amsterdam = transitions.hardfork >= EthereumHardfork::Amsterdam;
+                for (name, address, request_type) in request_contracts
+                    .into_iter()
+                    .chain(builder_request_contracts.into_iter().filter(|_| amsterdam))
+                {
+                    let request = self.system_call(name, address, Bytes::new())?;
+                    if !request.is_empty() {
+                        requests.push_request_with_type(request_type, request);
                     }
                 }
                 requests
@@ -646,8 +635,26 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                 continue;
             }
 
-            let account = match self.account(sender) {
-                Ok(account) => account,
+            let transaction = pending.transaction.as_ref();
+            let state = self.account(sender).and_then(|account| {
+                let state_nonce = match transaction {
+                    FoundryTxEnvelope::Tempo(tx) if tx.tx().nonce_key == U256::MAX => None,
+                    FoundryTxEnvelope::Tempo(tx) if !tx.tx().nonce_key.is_zero() => {
+                        let slot = NonceManager::new().nonces[sender][tx.tx().nonce_key].slot();
+                        Some(self.storage(NONCE_PRECOMPILE_ADDRESS, slot)?.saturating_to::<u64>())
+                    }
+                    #[cfg(feature = "base")]
+                    FoundryTxEnvelope::Eip8130(_) => None,
+                    #[cfg(any(feature = "base", feature = "optimism"))]
+                    FoundryTxEnvelope::Deposit(_) => None,
+                    #[cfg(feature = "optimism")]
+                    FoundryTxEnvelope::PostExec(_) => None,
+                    _ => Some(account.nonce),
+                };
+                Ok((account, state_nonce))
+            });
+            let (account, state_nonce) = match state {
+                Ok(state) => state,
                 Err(err) => {
                     trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
                     if err.is_fork_transport_error() {
@@ -658,34 +665,6 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
                     unavailable_markers.extend(pool_tx.provides.iter().cloned());
                     continue;
                 }
-            };
-
-            let transaction = pending.transaction.as_ref();
-            let state_nonce = match transaction {
-                FoundryTxEnvelope::Tempo(tx) if tx.tx().nonce_key == U256::MAX => None,
-                FoundryTxEnvelope::Tempo(tx) if !tx.tx().nonce_key.is_zero() => {
-                    let slot = NonceManager::new().nonces[sender][tx.tx().nonce_key].slot();
-                    match self.storage(NONCE_PRECOMPILE_ADDRESS, slot) {
-                        Ok(nonce) => Some(nonce.saturating_to::<u64>()),
-                        Err(err) => {
-                            trace!(target: "backend", ?err, "db error for tx {:?}, skipping", pool_tx.hash());
-                            if err.is_fork_transport_error() {
-                                not_yet_valid.push(pool_tx.clone());
-                                deferred_senders.insert(sender);
-                                fork_error.get_or_insert(err);
-                            }
-                            unavailable_markers.extend(pool_tx.provides.iter().cloned());
-                            continue;
-                        }
-                    }
-                }
-                #[cfg(feature = "base")]
-                FoundryTxEnvelope::Eip8130(_) => None,
-                #[cfg(any(feature = "base", feature = "optimism"))]
-                FoundryTxEnvelope::Deposit(_) => None,
-                #[cfg(feature = "optimism")]
-                FoundryTxEnvelope::PostExec(_) => None,
-                _ => Some(account.nonce),
             };
             if state_nonce.is_some_and(|nonce| transaction.nonce() < nonce) {
                 warn!(target: "backend", "Skipping stale tx [{:?}]", pool_tx.hash());

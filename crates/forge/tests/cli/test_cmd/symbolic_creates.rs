@@ -2031,7 +2031,8 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 // The create address cheatcodes take symbolic inputs. `vm.deployCode` takes symbolic constructor
 // args and, like Forge, sends `value` to the constructor; a creator that cannot pay reverts the
 // cheatcode with no data and no nonce bump. Like Forge, `vm.deployCode` at an address that already
-// has code reverts with no data and keeps the nonce bump.
+// has code reverts with no data and keeps the nonce bump. A pending `vm.expectRevert` settles
+// against either failure, or a `u64::MAX` nonce, with a depth error.
 #[forgetest_init]
 fn symbolic_create_address_and_deploy_code_cheatcodes(prj: _, cmd: _) {
     prj.add_test(
@@ -2196,6 +2197,51 @@ contract SymbolicDeployCodeArgs is Test {
         }
         assert(address(this).balance == 100);
     }
+
+    // Like Forge, a `vm.expectRevert` settles against a creator that cannot pay with a depth
+    // error, because nothing ran below the cheatcode.
+    function checkExpectRevertValue(uint256 value) public {
+        vm.deal(address(this), 100);
+        uint64 nonce = vm.getNonce(address(this));
+        vm.expectRevert(bytes("no"));
+        try vm.deployCode("SymbolicDeployCodeArgs.t.sol:Reverting", value) returns (address created) {
+            assert(value <= 100 && created == address(1));
+        } catch (bytes memory err) {
+            assert(value > 100 && vm.getNonce(address(this)) == nonce);
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "call didn't revert at a lower depth than cheatcode call depth")));
+        }
+        assert(address(this).balance == 100);
+    }
+
+    function alwaysRevert() external pure {
+        revert();
+    }
+
+    // Once a deeper frame passed Forge's depth check, Forge matches the failure like a revert.
+    function checkExpectRevertValueAfterDeeperFrame() public {
+        vm.deal(address(this), 100);
+        vm.expectRevert();
+        vm.assumeNoRevert();
+        try this.alwaysRevert() {} catch {}
+        try vm.deployCode("SymbolicDeployCodeArgs.t.sol:Empty", 101) returns (address) {
+            assert(false);
+        } catch {}
+    }
+
+    // So does a native CREATE, which returns `address(1)`.
+    function checkExpectRevertCreateValueAfterDeeperFrame() public {
+        vm.deal(address(this), 100);
+        bytes memory code = type(Empty).creationCode;
+        vm.expectRevert();
+        vm.assumeNoRevert();
+        try this.alwaysRevert() {} catch {}
+        address created;
+        assembly {
+            created := create(101, add(code, 32), mload(code))
+        }
+        assert(created == address(0));
+    }
 }
 
 contract Reverting {
@@ -2232,6 +2278,31 @@ contract SymbolicDeployCodeCollision is Test {
         plant();
         vm.deployCode("SymbolicDeployCodeCollision.t.sol:Planted");
     }
+
+    // Like Forge, a `vm.expectRevert` settles against a collision with a depth error.
+    function checkExpectRevertCollision() public {
+        uint64 nonce = plant();
+        vm.expectRevert();
+        try vm.deployCode("SymbolicDeployCodeCollision.t.sol:Planted") returns (address) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "call didn't revert at a lower depth than cheatcode call depth")));
+        }
+        assert(vm.getNonce(address(this)) == nonce + 1);
+    }
+
+    // So does a `u64::MAX` creator nonce, which consumes the expectation.
+    function checkExpectRevertNonceMax() public {
+        vm.setNonce(address(this), type(uint64).max);
+        vm.expectRevert();
+        try vm.deployCode("SymbolicDeployCodeCollision.t.sol:Planted") returns (address) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "call didn't revert at a lower depth than cheatcode call depth")));
+        }
+    }
 }
 "#,
     );
@@ -2252,7 +2323,10 @@ Ran 7 tests for test/SymbolicComputeCreateAddresses.t.sol:SymbolicComputeCreateA
 [PASS] checkSymbolicComputeCreateAddressDeployer(address,uint64) ([METRICS])
 Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 
-Ran 7 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
+Ran 10 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
+[PASS] checkExpectRevertValue(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert on CREATE that fails before running] checkExpectRevertCreateValueAfterDeeperFrame() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert on CREATE that fails before running] checkExpectRevertValueAfterDeeperFrame() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkHugeArtifactLength(uint256) ([METRICS])
 [PASS] checkPrankedPayerAndRevert(uint256) ([METRICS])
 [PASS] checkSymbolicArgs(uint256) ([METRICS])
@@ -2260,12 +2334,14 @@ Ran 7 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkTruncatedArgs(uint256) ([METRICS])
 [PASS] checkValue(uint256) ([METRICS])
 [PASS] checkValueNoArgs() ([METRICS])
-Suite result: FAILED. 4 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 5 passed; 5 failed; 0 skipped; [ELAPSED]
 
-Ran 2 tests for test/SymbolicDeployCodeCollision.t.sol:SymbolicDeployCodeCollision
+Ran 4 tests for test/SymbolicDeployCodeCollision.t.sol:SymbolicDeployCodeCollision
 [PASS] checkCaughtCollision() ([METRICS])
+[PASS] checkExpectRevertCollision() ([METRICS])
+[PASS] checkExpectRevertNonceMax() ([METRICS])
 [FAIL: incomplete symbolic execution (RevertAll): all symbolic paths reverted] checkUncaughtCollision() ([METRICS])
-Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]].unordered())
     .get_output()
