@@ -1,5 +1,9 @@
-use super::{assert_relevant_lines, assert_symbolic_witness, json_test_result, read_artifact_ref};
-use foundry_test_utils::{forgetest_init, str, util::OutputExt};
+use super::{
+    assert_relevant_lines, assert_symbolic_witness, json_test_result, read_artifact_ref,
+    symbolic_test, symbolic_test_json,
+};
+use foundry_test_utils::{TestCommand, forgetest_init, snapbox::IntoData, str, util::OutputExt};
+use serde_json::Value;
 
 // ---------------------------------------------------------------------------
 // Echidna flags.sol — canonical multi-flag puzzle.
@@ -83,15 +87,9 @@ contract EchidnaFlagsParity is Test {
     assert_eq!(calls[1]["function_name"], "set1");
     assert_eq!(calls[1]["args"], "0");
 
-    let artifact_path = minimization["minimized"]["path"].as_str().unwrap();
-    let replay_stdout = cmd
-        .forge_fuse()
-        .args(["test", "--replay-symbolic-artifact", artifact_path])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert_relevant_lines(
-        &replay_stdout,
+    assert_replay(
+        &mut cmd,
+        &minimization["minimized"],
         str![[r#"
 [FAIL:
 "#]],
@@ -183,18 +181,9 @@ contract EchidnaRevertParity is Test {
     assert_eq!(args[1], "0x0000000000000000000000000000000000000000");
     assert_ne!(args[2], "0x0000000000000000000000000000000000000000");
 
-    let replay_stdout = cmd
-        .forge_fuse()
-        .args([
-            "test",
-            "--replay-symbolic-artifact",
-            minimization["minimized"]["path"].as_str().unwrap(),
-        ])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert_relevant_lines(
-        &replay_stdout,
+    assert_replay(
+        &mut cmd,
+        &minimization["minimized"],
         str![[r#"
 invariant_no_revert()
 "#]],
@@ -224,12 +213,8 @@ contract EchidnaDarrayParity {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "checkDarray"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
+    let output =
+        cmd.args(symbolic_test_json("checkDarray")).assert_failure().get_output().stdout.clone();
 
     let result = json_test_result(&output, "checkDarray(address[])");
     let symbolic = &result["symbolic"];
@@ -241,18 +226,9 @@ contract EchidnaDarrayParity {
     assert_eq!(minimized["replay"]["status"], "confirmed");
     assert_eq!(minimized["calls"][0]["args"], "[0x0000000000000000000000000000000000123456]");
 
-    let replay_stdout = cmd
-        .forge_fuse()
-        .args([
-            "test",
-            "--replay-symbolic-artifact",
-            symbolic["artifact"]["path"].as_str().unwrap(),
-        ])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert_relevant_lines(
-        &replay_stdout,
+    assert_replay(
+        &mut cmd,
+        &symbolic["artifact"],
         str![[r#"
 args=[[0x0000000000000000000000000000000000123456]]
 "#]],
@@ -279,12 +255,8 @@ contract EchidnaBytesMutationParity {
 "#,
     );
 
-    let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "checkMutated"])
-        .assert_failure()
-        .get_output()
-        .stdout
-        .clone();
+    let output =
+        cmd.args(symbolic_test_json("checkMutated")).assert_failure().get_output().stdout.clone();
 
     let result = json_test_result(&output, "checkMutated(bytes)");
     let symbolic = &result["symbolic"];
@@ -296,18 +268,9 @@ contract EchidnaBytesMutationParity {
     assert_eq!(minimized["replay"]["status"], "confirmed");
     assert_eq!(minimized["calls"][0]["args"], "0x6162630000000000000000000000000000");
 
-    let replay_stdout = cmd
-        .forge_fuse()
-        .args([
-            "test",
-            "--replay-symbolic-artifact",
-            symbolic["artifact"]["path"].as_str().unwrap(),
-        ])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert_relevant_lines(
-        &replay_stdout,
+    assert_replay(
+        &mut cmd,
+        &symbolic["artifact"],
         str![[r#"
 args=[0x6162630000000000000000000000000000]
 "#]],
@@ -389,18 +352,9 @@ contract EchidnaPayableParity is Test {
     assert_eq!(call["function_name"], "payable_function");
     assert_eq!(call["value"].as_str().unwrap_or_default(), "0x81");
 
-    let replay_stdout = cmd
-        .forge_fuse()
-        .args([
-            "test",
-            "--replay-symbolic-artifact",
-            minimization["minimized"]["path"].as_str().unwrap(),
-        ])
-        .assert_failure()
-        .get_output()
-        .stdout_lossy();
-    assert_relevant_lines(
-        &replay_stdout,
+    assert_replay(
+        &mut cmd,
+        &minimization["minimized"],
         str![[r#"
 invariant_payable_zero()
 "#]],
@@ -433,7 +387,7 @@ contract EchidnaOverflowParity {
     // overflows. Redact `calldata=` and `args=[...]` via
     // [`assert_symbolic_witness`] so the snapshot captures the shape but not
     // the solver's arbitrary choice.
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkNoOverflow"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkNoOverflow")))
         .failure()
         .stdout_eq(str![[r#"
 ...
@@ -446,4 +400,16 @@ Encountered a total of 1 failing tests, 0 tests succeeded
 Tip: Run `forge test --rerun` to retry only the 1 failed test
 
 "#]]);
+}
+
+/// Replays a symbolic counterexample artifact and asserts that the run fails with `expected` lines.
+fn assert_replay(cmd: &mut TestCommand, artifact: &Value, expected: impl IntoData) {
+    let path = artifact["path"].as_str().expect("symbolic artifact path");
+    let stdout = cmd
+        .forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", path])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    assert_relevant_lines(&stdout, expected);
 }

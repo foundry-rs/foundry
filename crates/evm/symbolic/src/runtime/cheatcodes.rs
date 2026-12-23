@@ -1,6 +1,7 @@
 use alloy_sol_types::{SolError, SolType, sol_data};
 use foundry_cheatcodes_spec::Vm::{self, *};
 use foundry_common::wallet::private_key_from_u256;
+use foundry_evm::inspectors::cheatcodes::get_artifact_code;
 
 use super::*;
 
@@ -306,10 +307,11 @@ pub(crate) fn abi_bytes_return_with_len(
     len: SymExpr,
     bytes: Vec<SymExpr>,
 ) -> SymReturnData {
+    let padded_len = 64 + bytes.len().next_multiple_of(32);
     let mut out = SymExpr::constant(cx, U256::from(32)).into_byte_exprs(cx);
     out.extend(len.into_byte_exprs(cx));
-    out.extend(bytes.iter().cloned());
-    out.resize_with(64 + bytes.len().next_multiple_of(32), || SymExpr::zero(cx));
+    out.extend(bytes);
+    out.resize_with(padded_len, || SymExpr::zero(cx));
     SymReturnData::from_byte_exprs(cx, out)
 }
 
@@ -378,15 +380,10 @@ pub(crate) fn recorded_logs_json_return_data(
         }
         push_ascii(cx, &mut bytes, "],\"data\":\"0x");
 
-        let len = data_len.as_const_or("symbolic vm.getRecordedLogsJson data length").and_then(
-            |len| {
-                usize::try_from(len).map_err(|_| {
-                    SymbolicError::Unsupported("symbolic vm.getRecordedLogsJson data length")
-                })
-            },
-        )?;
+        const LEN_REASON: &str = "symbolic vm.getRecordedLogsJson data length";
+        let len = data_len.as_usize_or(LEN_REASON)?;
         if len > data.len() {
-            return Err(SymbolicError::Unsupported("symbolic vm.getRecordedLogsJson data length"));
+            return Err(SymbolicError::Unsupported(LEN_REASON));
         }
         for idx in 0..len {
             let byte = data.byte(cx, idx);
@@ -474,12 +471,11 @@ pub(crate) fn push_hex_byte(cx: &mut SymCx, out: &mut Vec<SymExpr>, byte: SymExp
             SymExpr::constant(cx, U256::from(value.to::<u8>() & 0x0f)),
         )
     } else {
-        let expr = byte;
         let shift = SymExpr::constant(cx, U256::from(4));
         let mask = SymExpr::constant(cx, U256::from(0x0f));
         (
-            SymExpr::binop(cx, SymBinOp::Shr, expr.clone(), shift),
-            SymExpr::binop(cx, SymBinOp::And, expr, mask),
+            SymExpr::binop(cx, SymBinOp::Shr, byte.clone(), shift),
+            SymExpr::binop(cx, SymBinOp::And, byte, mask),
         )
     };
     out.push(hex_nibble_ascii(cx, high));
@@ -595,26 +591,15 @@ pub(crate) fn read_abi_bool_arg(
     Ok(!read_abi_concrete_word_arg(cx, memory, args_offset, index, reason)?.is_zero())
 }
 
-pub(crate) fn read_abi_u64_arg(
+pub(crate) fn read_abi_uint_arg<T: TryFrom<U256>>(
     cx: &mut SymCx,
     memory: &SymMemory,
     args_offset: usize,
     index: usize,
     reason: &'static str,
-) -> Result<u64, SymbolicError> {
+) -> Result<T, SymbolicError> {
     let value = read_abi_concrete_word_arg(cx, memory, args_offset, index, reason)?;
-    u64::try_from(value).map_err(|_| SymbolicError::Unsupported(reason))
-}
-
-pub(crate) fn read_abi_u32_arg(
-    cx: &mut SymCx,
-    memory: &SymMemory,
-    args_offset: usize,
-    index: usize,
-    reason: &'static str,
-) -> Result<u32, SymbolicError> {
-    let value = read_abi_concrete_word_arg(cx, memory, args_offset, index, reason)?;
-    u32::try_from(value).map_err(|_| SymbolicError::Unsupported(reason))
+    T::try_from(value).map_err(|_| SymbolicError::Unsupported(reason))
 }
 
 pub(crate) fn read_abi_bytes4_words_arg(
@@ -712,19 +697,6 @@ pub(crate) fn read_abi_symbolic_dynamic_byte_exprs_arg(
         .materialize(cx))
 }
 
-pub(crate) fn read_abi_dynamic_return_data_arg(
-    cx: &mut SymCx,
-    state: &PathState,
-    args_offset: usize,
-    index: usize,
-    max_len: usize,
-    reason: &'static str,
-) -> Result<SymReturnData, SymbolicError> {
-    let bytes =
-        read_abi_symbolic_dynamic_bytes_arg(cx, state, args_offset, index, max_len, reason)?;
-    Ok(SymReturnData::from_bytes(cx, bytes))
-}
-
 pub(crate) fn read_abi_symbolic_dynamic_bytes_array_arg(
     cx: &mut SymCx,
     state: &PathState,
@@ -733,53 +705,42 @@ pub(crate) fn read_abi_symbolic_dynamic_bytes_array_arg(
     max_array_len: usize,
     max_bytes_len: usize,
 ) -> Result<Vec<SymReturnData>, SymbolicError> {
+    const OFFSET: &str = "symbolic vm.mockCalls returns offset";
+    const LENGTH: &str = "symbolic vm.mockCalls returns length";
+    const ELEMENT_OFFSET: &str = "symbolic vm.mockCalls returns element offset";
+    const ELEMENT_LENGTH: &str = "symbolic vm.mockCalls returns element length";
     let offset = read_abi_word_arg(cx, &state.memory, args_offset, index)?;
-    let offset =
-        state.expect_constrained_usize(cx, offset, "symbolic vm.mockCalls returns offset")?;
-    let array_offset = args_offset
-        .checked_add(offset)
-        .ok_or(SymbolicError::Unsupported("symbolic vm.mockCalls returns offset"))?;
-    let array_data_offset = array_offset
-        .checked_add(32)
-        .ok_or(SymbolicError::Unsupported("symbolic vm.mockCalls returns offset"))?;
+    let offset = state.expect_constrained_usize(cx, offset, OFFSET)?;
+    let array_offset = args_offset.checked_add(offset).ok_or(SymbolicError::Unsupported(OFFSET))?;
+    let array_data_offset =
+        array_offset.checked_add(32).ok_or(SymbolicError::Unsupported(OFFSET))?;
     let len = state.memory.load_word(cx, array_offset)?;
-    let len = state.expect_constrained_usize(cx, len, "symbolic vm.mockCalls returns length")?;
+    let len = state.expect_constrained_usize(cx, len, LENGTH)?;
     if len > max_array_len {
-        return Err(SymbolicError::Unsupported("symbolic vm.mockCalls returns length"));
+        return Err(SymbolicError::Unsupported(LENGTH));
     }
 
-    let mut values = Vec::with_capacity(len);
-    for value_idx in 0..len {
-        let head_offset = array_offset
-            .checked_add(32)
-            .and_then(|offset| offset.checked_add(value_idx.saturating_mul(32)))
-            .ok_or(SymbolicError::Unsupported("symbolic vm.mockCalls returns element offset"))?;
-        let value_offset = state.memory.load_word(cx, head_offset)?;
-        let value_offset = state.expect_constrained_usize(
-            cx,
-            value_offset,
-            "symbolic vm.mockCalls returns element offset",
-        )?;
-        let len_offset = array_data_offset
-            .checked_add(value_offset)
-            .ok_or(SymbolicError::Unsupported("symbolic vm.mockCalls returns element offset"))?;
-        let value_len = state.memory.load_word(cx, len_offset)?;
-        let value_len = state.expect_constrained_usize(
-            cx,
-            value_len,
-            "symbolic vm.mockCalls returns element length",
-        )?;
-        if value_len > max_bytes_len {
-            return Err(SymbolicError::Unsupported("symbolic vm.mockCalls returns element length"));
-        }
-        let data_offset = len_offset
-            .checked_add(32)
-            .ok_or(SymbolicError::Unsupported("symbolic vm.mockCalls returns element offset"))?;
-        let bytes = state.memory.read_bytes(cx, data_offset, value_len);
-        values.push(SymReturnData::from_bytes(cx, bytes));
-    }
-
-    Ok(values)
+    (0..len)
+        .map(|value_idx| {
+            let head_offset = array_data_offset
+                .checked_add(value_idx.saturating_mul(32))
+                .ok_or(SymbolicError::Unsupported(ELEMENT_OFFSET))?;
+            let value_offset = state.memory.load_word(cx, head_offset)?;
+            let value_offset = state.expect_constrained_usize(cx, value_offset, ELEMENT_OFFSET)?;
+            let len_offset = array_data_offset
+                .checked_add(value_offset)
+                .ok_or(SymbolicError::Unsupported(ELEMENT_OFFSET))?;
+            let value_len = state.memory.load_word(cx, len_offset)?;
+            let value_len = state.expect_constrained_usize(cx, value_len, ELEMENT_LENGTH)?;
+            if value_len > max_bytes_len {
+                return Err(SymbolicError::Unsupported(ELEMENT_LENGTH));
+            }
+            let data_offset =
+                len_offset.checked_add(32).ok_or(SymbolicError::Unsupported(ELEMENT_OFFSET))?;
+            let bytes = state.memory.read_bytes(cx, data_offset, value_len);
+            Ok(SymReturnData::from_bytes(cx, bytes))
+        })
+        .collect()
 }
 
 pub(crate) fn read_abi_string_arg(
@@ -906,31 +867,22 @@ pub(crate) fn dyn_potential_reverts(
     values.iter().map(|value| dyn_potential_revert(cx, value)).collect()
 }
 
-pub(crate) fn dyn_address_array(value: &DynSolValue) -> Result<Vec<Address>, SymbolicError> {
+/// Decodes an array value with `element` decoding each of its elements.
+pub(crate) fn dyn_array<T>(
+    value: &DynSolValue,
+    element: impl FnMut(&DynSolValue) -> Result<T, SymbolicError>,
+) -> Result<Vec<T>, SymbolicError> {
     let DynSolValue::Array(values) = value else {
         return Err(SymbolicError::Unsupported("symbolic cheatcode ABI decode"));
     };
-    values.iter().map(dyn_address).collect()
+    values.iter().map(element).collect()
 }
 
-pub(crate) fn dyn_bytes32_array(value: &DynSolValue) -> Result<Vec<B256>, SymbolicError> {
-    let DynSolValue::Array(values) = value else {
-        return Err(SymbolicError::Unsupported("symbolic cheatcode ABI decode"));
-    };
-    values
-        .iter()
-        .map(|value| match value {
-            DynSolValue::FixedBytes(bytes, 32) => Ok(*bytes),
-            _ => Err(SymbolicError::Unsupported("symbolic cheatcode ABI decode")),
-        })
-        .collect()
-}
-
-pub(crate) fn dyn_string_array(value: &DynSolValue) -> Result<Vec<String>, SymbolicError> {
-    let DynSolValue::Array(values) = value else {
-        return Err(SymbolicError::Unsupported("symbolic cheatcode ABI decode"));
-    };
-    values.iter().map(dyn_string).collect()
+pub(crate) const fn dyn_bytes32(value: &DynSolValue) -> Result<B256, SymbolicError> {
+    match value {
+        DynSolValue::FixedBytes(bytes, 32) => Ok(*bytes),
+        _ => Err(SymbolicError::Unsupported("symbolic cheatcode ABI decode")),
+    }
 }
 
 pub(crate) fn parse_env_array(
@@ -992,123 +944,52 @@ pub(crate) fn signer_address(cx: &mut SymCx, signer: &PrivateKeySigner) -> Addre
     Address::from_word(hash)
 }
 
+/// Signs `digest` like `vm.sign`, or like `vm.signCompact` in its EIP-2098 form when `compact`.
 pub(crate) fn sign_hash_words(
     cx: &mut SymCx,
     private_key: U256,
     digest: U256,
+    compact: bool,
 ) -> Result<Vec<SymExpr>, SymbolicError> {
+    let reason = if compact { "symbolic vm.signCompact" } else { "symbolic vm.sign" };
     let signer = private_key_signer(private_key)?;
-    let digest = B256::from(digest);
     let sig = signer
-        .sign_hash_sync(&digest)
-        .map_err(|_| SymbolicError::Unsupported("symbolic vm.sign"))?;
-    Ok(vec![
-        SymExpr::constant(cx, U256::from(sig.v_byte())),
-        SymExpr::constant(cx, sig.r()),
-        SymExpr::constant(cx, sig.s()),
-    ])
+        .sign_hash_sync(&B256::from(digest))
+        .map_err(|_| SymbolicError::Unsupported(reason))?;
+    let words = if compact {
+        sig.as_erc2098().as_chunks::<32>().0.iter().map(|word| U256::from_be_bytes(*word)).collect()
+    } else {
+        vec![U256::from(sig.v_byte()), sig.r(), sig.s()]
+    };
+    Ok(words.into_iter().map(|word| SymExpr::constant(cx, word)).collect())
 }
 
-pub(crate) fn sign_compact_hash_words(
-    cx: &mut SymCx,
-    private_key: U256,
-    digest: U256,
-) -> Result<Vec<SymExpr>, SymbolicError> {
-    let signer = private_key_signer(private_key)?;
-    let digest = B256::from(digest);
-    let sig = signer
-        .sign_hash_sync(&digest)
-        .map_err(|_| SymbolicError::Unsupported("symbolic vm.signCompact"))?;
-    Ok(sig
-        .as_erc2098()
-        .as_chunks::<32>()
-        .0
-        .iter()
-        .map(|word| SymExpr::constant(cx, U256::from_be_bytes(*word)))
-        .collect())
-}
-
+/// Derives a private key like `vm.deriveKey`, from a mnemonic in `language` when given.
 pub(crate) fn derive_private_key<W: Wordlist>(
     mnemonic: &str,
     path: &str,
     index: u32,
+    language: Option<&str>,
 ) -> Result<U256, SymbolicError> {
-    foundry_common::wallet::derive_private_key::<W>(mnemonic, path, index)
-        .map_err(|_| SymbolicError::Unsupported("symbolic vm.deriveKey"))
+    match language {
+        Some(language) => foundry_common::wallet::derive_private_key_with_language(
+            mnemonic, path, index, language,
+        )
+        .map_err(|_| SymbolicError::Unsupported("symbolic vm.deriveKey language")),
+        None => foundry_common::wallet::derive_private_key::<W>(mnemonic, path, index)
+            .map_err(|_| SymbolicError::Unsupported("symbolic vm.deriveKey")),
+    }
 }
 
-pub(crate) fn derive_private_key_with_language(
-    mnemonic: &str,
+/// Returns an artifact's creation or deployed bytecode, resolved like Forge's `vm.getCode`.
+pub(crate) fn artifact_code(
+    executor: &ExecutorView<'_>,
     path: &str,
-    index: u32,
-    language: &str,
-) -> Result<U256, SymbolicError> {
-    foundry_common::wallet::derive_private_key_with_language(mnemonic, path, index, language)
-        .map_err(|_| SymbolicError::Unsupported("symbolic vm.deriveKey language"))
-}
-
-pub(crate) fn artifact_json_path(path: &str) -> PathBuf {
-    if path.ends_with(".json") {
-        return PathBuf::from(path);
-    }
-
-    let mut parts = path.split(':');
-    let first = parts.next().unwrap_or_default();
-    let second = parts.next();
-
-    if first.contains('.') {
-        let file = Path::new(first);
-        let contract = second
-            .map(str::to_string)
-            .or_else(|| file.file_stem().map(|stem| stem.to_string_lossy().to_string()))
-            .unwrap_or_else(|| first.to_string());
-        PathBuf::from("out").join(first).join(format!("{contract}.json"))
-    } else {
-        let contract = first;
-        PathBuf::from("out").join(format!("{contract}.sol")).join(format!("{contract}.json"))
-    }
-}
-
-/// Returns fallback paths for symbolic artifact lookup.
-pub(crate) fn artifact_json_fallback_paths(path: &str) -> Vec<PathBuf> {
-    if path.ends_with(".json") {
-        return Vec::new();
-    }
-
-    let mut parts = path.split(':');
-    let first = parts.next().unwrap_or_default();
-    let second = parts.next();
-    let Some(file_name) = first.rsplit(['/', '\\']).find(|part| !part.is_empty()) else {
-        return Vec::new();
-    };
-
-    if !first.contains('/') && !first.contains('\\') {
-        return Vec::new();
-    }
-
-    let contract = second.map(str::to_string).unwrap_or_else(|| {
-        file_name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(file_name).to_string()
-    });
-    vec![PathBuf::from("out").join(file_name).join(format!("{contract}.json"))]
-}
-
-pub(crate) fn artifact_code(path: &str, deployed: bool) -> Result<Vec<u8>, SymbolicError> {
-    let mut data = None;
-    for path in std::iter::once(artifact_json_path(path)).chain(artifact_json_fallback_paths(path))
-    {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            data = Some(contents);
-            break;
-        }
-    }
-    let data = data.ok_or(SymbolicError::Unsupported("symbolic vm.getCode artifact"))?;
-    let artifact: serde_json::Value = serde_json::from_str(&data)
-        .map_err(|_| SymbolicError::Unsupported("symbolic vm.getCode artifact"))?;
-    let key = if deployed { "deployedBytecode" } else { "bytecode" };
-    let object = artifact
-        .get(key)
-        .and_then(|value| value.get("object").or(Some(value)))
-        .and_then(serde_json::Value::as_str)
-        .ok_or(SymbolicError::Unsupported("symbolic vm.getCode artifact"))?;
-    hex::decode(object).map_err(|_| SymbolicError::Unsupported("symbolic vm.getCode artifact"))
+    deployed: bool,
+) -> Result<Vec<u8>, SymbolicError> {
+    let unsupported = || SymbolicError::Unsupported("symbolic vm.getCode artifact");
+    let cheatcodes = executor.cheatcodes.ok_or_else(unsupported)?;
+    get_artifact_code(cheatcodes, path, deployed)
+        .map(|code| code.to_vec())
+        .map_err(|_| unsupported())
 }

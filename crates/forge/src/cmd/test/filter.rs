@@ -290,13 +290,22 @@ impl ProjectPathsAwareFilter {
         self.rerun_failures.is_some()
     }
 
+    /// Returns true if a recorded failure comes from a test contract defined in a script.
+    pub(super) fn reruns_scripts(&self) -> bool {
+        self.rerun_failures.iter().flatten().any(|failure| {
+            failure
+                .contract
+                .rsplit_once(':')
+                .is_some_and(|(path, _)| self.script_only(path.as_ref()))
+        })
+    }
+
     /// Script inputs outside both discovery roots are only built directly by coverage.
     fn script_only(&self, path: &Path) -> bool {
-        // Reject source and test inputs before a script path miss can query the filesystem.
-        !self.paths.root.join(path).starts_with(&self.paths.sources)
+        self.paths.is_script(path)
             && is_builtin_compiler_source(path)
             && !self.paths.is_test(path)
-            && self.paths.is_script(path)
+            && !self.paths.root.join(path).starts_with(&self.paths.sources)
     }
 
     /// Rerun paths can be absolute, and even excluded scripts can match a contract

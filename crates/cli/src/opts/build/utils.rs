@@ -1,4 +1,4 @@
-use eyre::Result;
+use eyre::{Result, WrapErr};
 use foundry_common::fs::canonicalize_path;
 use foundry_compilers::{
     CompilerInput, Graph, Project, ProjectCompileOutput, ProjectPathsConfig,
@@ -81,7 +81,8 @@ fn configure_pcx_with_sources(
         Some(targets) => {
             let mut sources = Sources::new();
             for t in targets {
-                let path = canonicalize_path(t)?;
+                let path = canonicalize_path(t)
+                    .wrap_err_with(|| format!("could not resolve `{}`", t.display()))?;
                 let source = Source::read(&path)?;
                 sources.insert(path, source);
             }

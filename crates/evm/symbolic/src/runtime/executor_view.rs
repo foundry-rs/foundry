@@ -1,4 +1,5 @@
 use super::*;
+use alloy_primitives::map::B256HashMap;
 use evm2::evm::AccountInfo;
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
@@ -40,10 +41,9 @@ impl<FEN: FoundryEvmNetwork> AcceptedState for Backend<FEN> {
             .cache
             .as_ref()
             .and_then(|cache| cache.storage.get(&address))
-            .map(|storage| {
-                storage.slots.iter().map(|(slot, value)| (*slot, *value)).collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            .into_iter()
+            .flat_map(|storage| storage.slots.iter().map(|(slot, value)| (*slot, *value)))
+            .collect::<Vec<_>>();
         slots.sort_unstable();
         slots
     }
@@ -153,6 +153,7 @@ impl<'a> ExecutorView<'a> {
         let overrides =
             cheats.and_then(|cheats| cheats.env_overrides.get(backend.active_fork_id()));
         let tx = executor.tx();
+        let next_snapshot_id = backend.lifecycle().next_snapshot_id().saturating_to::<u64>();
 
         let account_addresses = backend
             .lifecycle()
@@ -248,8 +249,8 @@ impl<'a> ExecutorView<'a> {
             persistent_accounts: backend.lifecycle().forks().persistent_accounts().collect(),
             legacy_failed_target: None,
             extra_cheatcode_addresses: executor.inspector().extra_cheatcode_addresses(),
-            next_snapshot_id: backend.lifecycle().next_snapshot_id().saturating_to(),
-            backend_snapshots: (0..backend.lifecycle().next_snapshot_id().saturating_to::<u64>())
+            next_snapshot_id,
+            backend_snapshots: (0..next_snapshot_id)
                 .map(U256::from)
                 .filter(|&id| backend.lifecycle().has_snapshot(id))
                 .collect(),
@@ -277,5 +278,16 @@ impl<'a> ExecutorView<'a> {
     /// Returns the CREATE2 deployments setup made, as address, deployer, salt, and initcode.
     pub(crate) fn setup_create2_deployments(&self) -> &[(Address, Address, B256, Bytes)] {
         self.cheatcodes.map_or(&[], |cheats| &cheats.create2_deployments.deployments)
+    }
+
+    /// Largest runtime bytecode size modeled for an unknown external account, or `None` on
+    /// pre-Spurious Dragon forks where the EVM imposed no code-size limit.
+    pub(crate) fn max_symbolic_code_size(&self) -> Option<usize> {
+        (self.spec_id >= SpecId::SPURIOUS_DRAGON).then(|| Version::new(self.spec_id).max_code_size)
+    }
+
+    /// Returns the inputs of the 32- and 64-byte Keccak hashes setup computed, by hash.
+    pub(crate) fn setup_keccak_preimages(&self) -> Option<&B256HashMap<Bytes>> {
+        self.cheatcodes.map(|cheats| &*cheats.setup_keccak_preimages)
     }
 }

@@ -25,10 +25,11 @@ use regex::{Captures, Regex};
 use reqwest::header::{HeaderName, HeaderValue};
 use std::{
     error::Error as StdError,
-    fmt,
+    fmt, io,
     path::PathBuf,
     str::FromStr,
     sync::{Arc, LazyLock},
+    task::{Context, Poll, Waker},
 };
 use thiserror::Error;
 use tokio::{
@@ -131,11 +132,24 @@ enum Connection {
 }
 
 impl Connection {
-    /// Returns the transport if it was connected from `runtime`.
+    /// Returns the transport if it was connected from `runtime` and can still send requests.
+    ///
+    /// A WebSocket or IPC service stops for good once it runs out of reconnect attempts, so a
+    /// request after that reconnects.
     fn transport_for(&self, runtime: Id) -> Option<InnerTransport> {
         match self {
             Self::Connected { runtime: connected, transport } if *connected == runtime => {
-                Some(transport.clone())
+                match transport {
+                    InnerTransport::Ws(pubsub) | InnerTransport::Ipc(pubsub)
+                        if matches!(
+                            pubsub.clone().poll_ready(&mut Context::from_waker(Waker::noop())),
+                            Poll::Ready(Err(_))
+                        ) =>
+                    {
+                        None
+                    }
+                    _ => Some(transport.clone()),
+                }
             }
             Self::Connected { .. } | Self::Disconnected => None,
         }
@@ -487,13 +501,17 @@ struct RedactedHttpError {
 }
 
 /// Returns whether a request failed in transport so that sending it again may succeed: an HTTP
-/// server error, a timeout or rate limit, or a connection that failed or closed before the
-/// response was read.
+/// server error, a timeout or rate limit, a connection that failed or closed before the
+/// response was read, or a WebSocket or IPC connection that failed or stopped.
 ///
 /// Error responses, also those in an HTTP error body, other HTTP client errors, and requests the
 /// client rejects, such as a disallowed redirect, are not transient.
 pub fn is_transient_transport_error(error: &TransportError) -> bool {
     let Some(kind) = error.as_transport_err() else { return false };
+    // A WebSocket or IPC service that stopped reconnects on the next request.
+    if kind.is_backend_gone() {
+        return true;
+    }
     if let Some(http) = kind.as_http_error() {
         return (http.status >= 500 || matches!(http.status, 408 | 429))
             && json_rpc_error_code(error).is_none();
@@ -502,11 +520,25 @@ pub fn is_transient_transport_error(error: &TransportError) -> bool {
     if let Some(error) = source.downcast_ref::<RedactedHttpError>() {
         return error.transient;
     }
-    // A retry layer that ran out of retries wraps the last error.
-    source
-        .source()
-        .and_then(|source| source.downcast_ref::<TransportError>())
-        .is_some_and(is_transient_transport_error)
+    // A WebSocket or IPC connection that failed to connect.
+    if let Some(error) = source.downcast_ref::<RuntimeTransportError>() {
+        let RuntimeTransportError::TransportError(error, _) = error else { return false };
+        return is_transient_transport_error(error);
+    }
+    // A WebSocket or IPC socket error, also the last one a stopped service hands to the requests
+    // it could not send, or the last error a retry layer gave up on. Invalid data, such as a
+    // rejected TLS certificate, does not go away on its own.
+    let mut cause: Option<&(dyn StdError + 'static)> = Some(source.as_ref());
+    while let Some(error) = cause {
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            return error.kind() != io::ErrorKind::InvalidData;
+        }
+        if let Some(error) = error.downcast_ref::<TransportError>() {
+            return is_transient_transport_error(error);
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// Returns the status of a request that failed with an HTTP error, also after a retry layer gave
@@ -596,6 +628,7 @@ mod tests {
     use super::*;
     use crate::provider::mpp::transport::LazyAccountsProvider;
     use alloy_json_rpc::{Id as RpcId, Request};
+    use alloy_transport::SharedTransportError;
     use axum::{Json, Router, routing::post};
     use mpp::{
         client::PaymentProvider,
@@ -603,8 +636,16 @@ mod tests {
     };
     use reqwest::header::HeaderMap;
     use serde_json::{Value, json};
-    use std::{io, time::Duration};
-    use tokio::{runtime::Builder, sync::Notify, time::timeout};
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        runtime::Builder,
+        sync::{Notify, mpsc},
+        time::timeout,
+    };
+
+    #[cfg(unix)]
+    use tokio::net::UnixListener;
 
     /// Wraps the last error like a retry layer that ran out of retries.
     #[derive(Debug, Error)]
@@ -913,6 +954,25 @@ mod tests {
         server.abort();
         assert!(!is_transient_transport_error(&redirected.unwrap_err()));
 
+        // A WebSocket connection that fails, and the errors of a WebSocket or IPC service that
+        // stopped: the last socket error it hands to pending requests, and later sends.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let refused = RuntimeTransportBuilder::new(closed).build().request(request()).await;
+        assert!(is_transient_transport_error(&refused.unwrap_err()));
+        let socket_error =
+            TransportErrorKind::custom(io::Error::from(io::ErrorKind::ConnectionRefused));
+        assert!(is_transient_transport_error(&SharedTransportError::new(socket_error).to_error()));
+        assert!(is_transient_transport_error(&TransportErrorKind::backend_gone()));
+        let certificate_error =
+            io::Error::new(io::ErrorKind::InvalidData, "invalid peer certificate");
+        assert!(!is_transient_transport_error(&TransportErrorKind::custom(certificate_error)));
+        assert!(!is_transient_transport_error(&TransportErrorKind::non_retryable_str("bad auth")));
+        assert!(!is_transient_transport_error(&TransportErrorKind::custom_str(
+            "subscription not found"
+        )));
+
         let error_response =
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"missing trie node"}}"#;
         for (status, body, transient) in [
@@ -928,5 +988,48 @@ mod tests {
             assert_eq!(is_transient_transport_error(&exhausted), transient, "{status}");
             assert_eq!(http_error_status(&exhausted), Some(status));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconnects_after_pubsub_service_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.ipc");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0; 4096];
+                    while let Ok(n @ 1..) = stream.read(&mut chunk).await {
+                        buf.extend_from_slice(&chunk[..n]);
+                        let mut requests =
+                            serde_json::Deserializer::from_slice(&buf).into_iter::<Value>();
+                        let mut responses = Vec::new();
+                        for request in requests.by_ref().map_while(Result::ok) {
+                            let response =
+                                json!({"jsonrpc": "2.0", "id": request["id"], "result": "0x1"});
+                            responses.extend(serde_json::to_vec(&response).unwrap());
+                        }
+                        buf.drain(..requests.byte_offset());
+                        stream.write_all(&responses).await.unwrap();
+                    }
+                });
+            }
+        });
+        let transport = RuntimeTransportBuilder::new(Url::from_file_path(&path).unwrap()).build();
+        // A frontend whose pubsub service has stopped, as after it runs out of reconnect attempts.
+        let (stopped, _) = mpsc::unbounded_channel();
+        *transport.connection.write().await = Connection::Connected {
+            runtime: Handle::current().id(),
+            transport: InnerTransport::Ipc(PubSubFrontend::new(stopped)),
+        };
+
+        let request = Request::new("eth_chainId", RpcId::Number(1), ()).serialize().unwrap();
+        let response = transport.request(request.into()).await;
+        server.abort();
+        let ResponsePacket::Single(response) = response.unwrap() else { unreachable!() };
+        assert_eq!(response.payload.as_success().unwrap().get(), r#""0x1""#);
     }
 }

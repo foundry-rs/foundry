@@ -35,12 +35,6 @@ impl<'a> LocalTraceIdentifier<'a> {
         self
     }
 
-    /// Returns the known contracts.
-    #[inline]
-    pub const fn contracts(&self) -> &'a ContractsByArtifact {
-        self.known_contracts
-    }
-
     /// Identifies the artifact based on score computed for both creation and deployed bytecodes.
     pub fn identify_code(
         &self,

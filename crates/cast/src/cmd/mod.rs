@@ -123,6 +123,7 @@ pub mod creation_code;
 pub mod da_estimate;
 pub mod erc20;
 pub mod erc4626;
+pub mod erc721;
 pub mod estimate;
 pub mod events;
 pub mod find_block;
@@ -161,6 +162,7 @@ pub(crate) fn validate_tempo_network(config: &Config, requires_tempo: bool) -> R
 }
 
 /// Resolves the RPC request family before typed transaction construction.
+#[cfg(any(test, feature = "base", feature = "optimism"))]
 pub(crate) async fn resolve_transaction_network(
     config: &Config,
     requires_tempo: bool,

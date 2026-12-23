@@ -9,17 +9,14 @@ use crate::{
     term::SpinnerReporter,
 };
 use alloy_json_abi::JsonAbi;
-use comfy_table::{
-    Cell, Color, Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
+use comfy_table::{Cell, Color, Table};
 use evm2::{
     SpecId,
     constants::{
         MAX_CODE_SIZE, MAX_CODE_SIZE_AMSTERDAM, MAX_INITCODE_SIZE, MAX_INITCODE_SIZE_AMSTERDAM,
     },
 };
-use eyre::{OptionExt, Result};
+use eyre::{OptionExt, Result, WrapErr};
 use foundry_block_explorers::contract::Metadata;
 use foundry_compilers::{
     Artifact, ConfigurableArtifacts, Graph, Project, ProjectBuilder, ProjectCompileOutput,
@@ -120,6 +117,9 @@ pub struct ProjectCompiler {
     /// Whether ABI acquisition may consult the compiler-owned ABI cache.
     abi_cache: bool,
 
+    /// Whether ABI acquisition without dynamic test linking may reuse artifacts compiled with it.
+    reuse_preprocessed_abis: bool,
+
     /// External compiler configuration.
     external_compilers: Option<Config>,
 
@@ -156,6 +156,7 @@ impl ProjectCompiler {
             dynamic_test_linking: false,
             allow_linked_libraries: true,
             abi_cache: false,
+            reuse_preprocessed_abis: false,
             external_compilers: None,
             external_writes: true,
         }
@@ -284,6 +285,14 @@ impl ProjectCompiler {
         self
     }
 
+    /// Lets cached ABI acquisition without dynamic test linking reuse normal artifacts compiled
+    /// with it, whose functions are the same but which add helper contracts and can list stale
+    /// events and errors.
+    pub const fn reuse_preprocessed_abis(mut self) -> Self {
+        self.reuse_preprocessed_abis = true;
+        self
+    }
+
     /// Retries once with these roots if compilation fails because a base contract is defined
     /// after its derived contract. Removing roots can change traversal order in import cycles.
     pub fn source_order_fallback(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
@@ -337,6 +346,7 @@ impl ProjectCompiler {
         let selected_paths = std::mem::take(&mut self.selected_paths);
         let preprocess = self.dynamic_test_linking;
         let abi_cache = self.abi_cache;
+        let reuse_preprocessed_abis = self.reuse_preprocessed_abis;
         let external_compilers = self.external_compilers.take();
         let external_writes = self.external_writes && !project.no_artifacts && !project.no_compile;
         self.compile_with(|| {
@@ -368,6 +378,9 @@ impl ProjectCompiler {
                         )?;
                     if preprocess {
                         compiler = compiler.with_preprocessor(preprocessor.clone());
+                    }
+                    if reuse_preprocessed_abis {
+                        compiler = compiler.reuse_preprocessed_abis();
                     }
                     if abi_cache { compiler.compile_abi_cached() } else { compiler.compile() }
                 };
@@ -788,12 +801,7 @@ impl SizeReport {
     }
 
     fn format_table_output(&self) -> Table {
-        let mut table = Table::new();
-        if shell::is_markdown() {
-            table.load_style(ASCII_MARKDOWN);
-        } else {
-            table.load_style(ASCII_FULL.with_rounded_corners());
-        }
+        let mut table = shell::table();
 
         table.set_header(vec![
             Cell::new("Contract"),
@@ -981,7 +989,8 @@ pub fn compile_target_abi(
     target_path: &Path,
     target_name: &str,
 ) -> Result<JsonAbi> {
-    let target_path = canonicalize_path(target_path)?;
+    let target_path = canonicalize_path(target_path)
+        .wrap_err_with(|| format!("could not resolve `{}`", target_path.display()))?;
     let output = compile_abi_project(
         project,
         ProjectCompiler::new().quiet(true).files([target_path.clone()]),

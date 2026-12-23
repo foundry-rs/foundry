@@ -733,10 +733,9 @@ where
                 if let Some(proof_state) = proof_state {
                     let proof_states =
                         self.tempo_proof_states().expect("Tempo chain is initialized");
-                    let mut proof_states = proof_states.write();
-                    // Re-mining after a rewind can produce an already cached hash.
-                    proof_states.remove_block_states(&[block_hash]);
-                    proof_states.insert(block_hash, StateDb::new(SealedAccounts(proof_state)));
+                    proof_states
+                        .write()
+                        .insert(block_hash, StateDb::new(SealedAccounts(proof_state)));
                 }
                 db.insert_block_hash(U256::from(block_info.block.header.number()), block_hash);
                 self.time.commit_next_timestamp(pending_timestamp);

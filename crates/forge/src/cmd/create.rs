@@ -22,15 +22,13 @@ use foundry_cli::{
 };
 use foundry_common::{
     FoundryTransactionBuilder, compile,
-    provider::{
-        ProviderBuilder,
-        fee::{estimate_eip1559_fees, resolve_broadcast_eip1559_fees},
-    },
+    provider::{ProviderBuilder, fee::fill_transaction_gas_fees},
     retry::Retry,
     shell,
     tempo::{
         configurable_account::ConfigurableAccountSigner, estimate_sponsored_gas,
-        explain_fee_allowance_error, maybe_print_fee_token, resolve_and_set_fee_token,
+        explain_fee_allowance_error, is_lane_nonce_key, lane_nonce, maybe_print_fee_token,
+        resolve_and_set_fee_token,
     },
 };
 use foundry_compilers::{
@@ -179,11 +177,16 @@ impl CreateArgs {
             foundry_common::tempo::maybe_signer(&wallet, Some(chain.id())).await?;
 
         // A configurable account sender deploys with its owners' approvals.
-        let is_tempo = tempo_access_key.is_some() || self.tx.tempo.is_tempo() || chain.is_tempo();
-        let configurable_account = if !self.tx.tempo.configurable_accounts_supported(
-            is_tempo,
-            self.load_config_no_warnings()?.eth_rpc_curl,
-        )? {
+        let config = self.load_config_no_warnings()?;
+        let is_tempo = tempo_access_key.is_some()
+            || self.tx.tempo.is_tempo()
+            || chain.is_tempo()
+            || self.tx.tempo.linked_account_on_tempo(&config, &self.eth.wallet, chain).await?;
+        let configurable_account = if !self
+            .tx
+            .tempo
+            .configurable_accounts_supported(is_tempo, config.eth_rpc_curl)?
+        {
             None
         } else if tempo_access_key.is_some() || self.unlocked || self.browser.browser {
             eyre::ensure!(
@@ -578,9 +581,16 @@ impl CreateArgs {
             deployer.tx.convert_create_to_call();
         }
 
-        // Fetch defaults from provider for values not specified by user.
+        // Fetch defaults from provider for values not specified by user. A 2D nonce lane has its
+        // own counter.
         if self.tx.nonce.is_none() && !self.tx.tempo.expiring_nonce {
-            deployer.tx.set_nonce(provider.get_transaction_count(deployer_address).await?);
+            let nonce_key = deployer.tx.nonce_key().unwrap_or_default();
+            let nonce = if is_lane_nonce_key(nonce_key) {
+                lane_nonce(provider.as_ref(), deployer_address, nonce_key).await?
+            } else {
+                provider.get_transaction_count(deployer_address).await?
+            };
+            deployer.tx.set_nonce(nonce);
         }
 
         maybe_print_resolved_lane(resolved_lane.as_ref(), deployer.tx.nonce().unwrap_or_default())?;
@@ -591,51 +601,15 @@ impl CreateArgs {
             );
         }
 
-        if is_legacy {
-            if self.tx.gas_price.is_none() {
-                deployer.tx.set_gas_price(provider.get_gas_price().await?);
-            }
-        } else {
-            if self.tx.gas_price.is_none() || self.tx.priority_gas_price.is_none() {
-                let mut estimate = estimate_eip1559_fees(&provider, eip1559_fee_estimate).await.wrap_err("Failed to estimate EIP1559 fees. This chain might not support EIP1559, try adding --legacy to your command.")?;
-                // Only a Tempo network's request type pays fees in a fee token.
-                let tempo = deployer.tx.supports_fee_token();
-                if tempo {
-                    estimate = estimate.for_tempo(eip1559_fee_estimate);
-                }
-
-                // Only honor the browser-suggested tip when the user has not pinned
-                // a priority fee and the preset sends a tip; `resolve_broadcast_eip1559_fees`
-                // ignores a lower tip.
-                let browser_suggested_tip = if browser_signer.is_some()
-                    && self.tx.priority_gas_price.is_none()
-                    && (!tempo || eip1559_fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
-                {
-                    provider.get_max_priority_fee_per_gas().await.ok()
-                } else {
-                    None
-                };
-
-                // The user's `--gas-price`/`--priority-gas-price` are already set on the
-                // request; passing them builds `maxFeePerGas` from the tip that is sent.
-                let estimate = resolve_broadcast_eip1559_fees(
-                    estimate,
-                    deployer.tx.max_fee_per_gas(),
-                    deployer.tx.max_priority_fee_per_gas(),
-                    browser_suggested_tip,
-                )?;
-                deployer.tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
-                deployer.tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
-            }
-            if let (Some(max_fee), Some(priority)) =
-                (deployer.tx.max_fee_per_gas(), deployer.tx.max_priority_fee_per_gas())
-            {
-                eyre::ensure!(
-                    priority <= max_fee,
-                    "max priority fee per gas ({priority}) cannot exceed max fee per gas ({max_fee})"
-                );
-            }
-        }
+        fill_transaction_gas_fees(
+            &provider,
+            &mut deployer.tx,
+            is_legacy,
+            browser_signer.is_some(),
+            eip1559_fee_estimate,
+            true,
+        )
+        .await?;
 
         // set access list if specified
         if let Some(access_list) = match self.tx.access_list {

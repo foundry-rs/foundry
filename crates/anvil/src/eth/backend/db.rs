@@ -20,7 +20,7 @@ use anvil_core::eth::{
 use evm2::evm::{
     AccountChangeRef, BlockStateAccumulator, DbResult, DynDatabase, StateChangeSink, StorageChange,
 };
-use foundry_common::errors::FsPathError;
+use foundry_common::{errors::FsPathError, provider::RetryProvider};
 use foundry_evm_core::evm::{FoundryDatabase, existing_account};
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_primitives::{FoundryHeader, FoundryReceiptEnvelope, FoundryTxEnvelope};
@@ -906,6 +906,16 @@ pub trait MaybeForkedDatabase {
     fn maybe_flush_cache(&self) -> Result<(), String>;
 
     fn maybe_inner(&self) -> Result<&BlockchainDb, String>;
+
+    /// Reads missing fork state from `provider` from now on, and labels the fork cache with its
+    /// `source_id` so it is not reused for the previous endpoint.
+    fn maybe_set_fork_source(
+        &self,
+        _provider: RetryProvider,
+        _source_id: B256,
+    ) -> Result<(), String> {
+        Err("not supported".to_string())
+    }
 }
 
 /// Anvil's mutable state database.

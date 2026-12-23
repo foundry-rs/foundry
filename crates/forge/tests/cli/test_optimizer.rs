@@ -1351,6 +1351,22 @@ Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
         assert!(!invoked.exists(), "edited discovery was not cached");
     }
 
+    // Discovery after a build reuses its dynamic-linking artifacts instead of compiling the edit.
+    prj.update_config(|config| {
+        config.solc = Some(foundry_config::SolcReq::Version(
+            foundry_test_utils::util::SOLC_VERSION.parse().unwrap(),
+        ));
+    });
+    let counter = prj.root().join("src/Counter.sol");
+    let source = fs::read_to_string(&counter).unwrap();
+    fs::write(&counter, format!("{source}\n// edit.\n")).unwrap();
+    cmd.forge_fuse().arg("build").assert_success();
+    prj.update_config(|config| {
+        config.solc = Some(foundry_config::SolcReq::Local(solc.clone()));
+    });
+    cmd.forge_fuse().args(["test", "--match-contract", "CounterTest"]).assert_success();
+    assert!(!invoked.exists(), "discovery after a build did not reuse its artifacts");
+
     // Disabling caching must bypass both stores, even after warming them.
     prj.update_config(|config| config.cache = false);
     cmd.forge_fuse().args(["test", "--match-contract", "CounterTest"]).assert_failure();
@@ -5973,6 +5989,50 @@ contract T { function test_x() external { new C2(); } }
     cmd.arg("build").assert_success();
 
     fs::remove_file(prj.root().join("test/T.t.sol")).unwrap();
+    cmd.forge_fuse().args(["script", "script/Deploy.s.sol"]);
+    cmd.assert_success().stdout_eq(str![[r#"
+No files changed, compilation skipped
+Script ran successfully.
+...
+"#]]);
+}
+
+#[forgetest]
+fn preprocess_added_test_keeps_script_cache(prj: _, cmd: _) {
+    for i in 1..=3 {
+        prj.add_source(
+            &format!("C{i}.sol"),
+            &format!("contract C{i} {{ uint256 public x = {i}; }}"),
+        );
+    }
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"
+import {C1} from "../src/C1.sol";
+contract Deploy { function run() external { new C1(); } }
+"#,
+    );
+    prj.add_test(
+        "T.t.sol",
+        r#"
+import {C2} from "../src/C2.sol";
+contract T { function test_x() external { new C2(); } }
+"#,
+    );
+    cmd.arg("build").assert_success();
+
+    // Only the added test compiles; the cached test and script stay valid.
+    prj.add_test(
+        "U.t.sol",
+        r#"
+import {C3} from "../src/C3.sol";
+contract U { function test_x() external { new C3(); } }
+"#,
+    );
+    cmd.forge_fuse().arg("build").with_no_redact().assert_success().stdout_eq(str![[r#"
+Compiling 1 files with [..]
+...
+"#]]);
     cmd.forge_fuse().args(["script", "script/Deploy.s.sol"]);
     cmd.assert_success().stdout_eq(str![[r#"
 No files changed, compilation skipped

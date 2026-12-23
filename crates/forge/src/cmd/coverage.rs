@@ -11,7 +11,7 @@ use crate::coverage::{
 };
 use alloy_json_abi::StateMutability;
 use alloy_primitives::{
-    Address, B256, Bytes, U256, keccak256,
+    Address, B256, Bytes, Selector, U256, keccak256,
     map::{HashMap, HashSet},
 };
 use clap::{Parser, ValueHint};
@@ -25,7 +25,7 @@ use foundry_compilers::{
     Artifact, ArtifactId, Graph, Project, ProjectCompileOutput, ProjectPathsConfig,
     VYPER_EXTENSIONS,
     artifacts::{
-        CompactBytecode, CompactDeployedBytecode, Source,
+        CompactBytecode, CompactDeployedBytecode, ConfigurableContractArtifact, Source,
         sourcemap::{self, SourceMap},
     },
     buildinfo::SourceEdit,
@@ -561,8 +561,12 @@ impl CoverageArgs {
                 .par_iter()
                 .filter(|artifact| artifact.contract_id.build_id == *build_id)
                 .map(|artifact| {
-                    let creation_code_anchors = artifact.creation.find_anchors(&source_analysis);
-                    let deployed_code_anchors = artifact.deployed.find_anchors(&source_analysis);
+                    // Creation code has no dispatcher, so no selector enters it.
+                    let creation_code_anchors =
+                        artifact.creation.find_anchors(&source_analysis, &[]);
+                    let deployed_code_anchors = artifact
+                        .deployed
+                        .find_anchors(&source_analysis, &artifact.function_selectors);
                     (artifact.contract_id.clone(), (creation_code_anchors, deployed_code_anchors))
                 })
                 .collect_vec_list();
@@ -578,7 +582,7 @@ impl CoverageArgs {
                 report.add_execution_anchors(
                     artifact.contract_id.clone(),
                     execution_anchors,
-                    artifact.function_selectors.iter().copied(),
+                    artifact.function_selectors.iter().map(|(selector, _)| *selector),
                     artifact.has_receive,
                     artifact.fallback_payable,
                 );
@@ -792,7 +796,7 @@ pub struct ArtifactData {
     pub contract_id: ContractId,
     pub creation: BytecodeData,
     pub deployed: BytecodeData,
-    pub function_selectors: Vec<[u8; 4]>,
+    pub function_selectors: Vec<([u8; 4], Arc<str>)>,
     pub has_receive: bool,
     pub fallback_payable: bool,
 }
@@ -801,14 +805,21 @@ impl ArtifactData {
     pub fn new(
         id: &ArtifactId,
         source_id: usize,
-        artifact: &impl Artifact,
+        artifact: &ConfigurableContractArtifact,
         source_edits: Option<&BTreeMap<u32, Vec<SourceEdit>>>,
     ) -> Option<Self> {
         let abi = artifact.get_abi();
-        let function_selectors = abi
-            .as_ref()
-            .map(|abi| abi.functions().map(|function| function.selector().into()).collect())
-            .unwrap_or_default();
+        // The ABI of a library leaves out functions that change state, and its struct parameters
+        // do not give the selectors that the compiler uses.
+        let function_selectors = artifact
+            .method_identifiers
+            .iter()
+            .flatten()
+            .filter_map(|(signature, selector)| {
+                let (name, _) = signature.split_once('(')?;
+                Some((selector.parse::<Selector>().ok()?.into(), Arc::from(name)))
+            })
+            .collect();
         let has_receive = abi.as_ref().is_some_and(|abi| abi.receive.is_some());
         let fallback_payable = abi
             .as_ref()
@@ -915,8 +926,20 @@ impl BytecodeData {
         Self { source_map, bytecode, ic_pc_map }
     }
 
-    pub fn find_anchors(&self, source_analysis: &SourceAnalysis) -> ItemAnchors {
-        find_anchors(&self.bytecode, &self.source_map, &self.ic_pc_map, source_analysis)
+    /// Finds the anchors of the code, which the external functions with the selectors and names
+    /// enter.
+    pub fn find_anchors(
+        &self,
+        source_analysis: &SourceAnalysis,
+        function_selectors: &[([u8; 4], Arc<str>)],
+    ) -> ItemAnchors {
+        find_anchors(
+            &self.bytecode,
+            &self.source_map,
+            &self.ic_pc_map,
+            source_analysis,
+            function_selectors,
+        )
     }
 }
 

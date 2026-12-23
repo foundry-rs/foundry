@@ -1837,7 +1837,7 @@ impl NodeConfig {
         Ok((db, Some(fork), replay))
     }
 
-    fn fork_provider(&self, eth_rpc_url: &str) -> Result<RetryProvider> {
+    pub(crate) fn fork_provider(&self, eth_rpc_url: &str) -> Result<RetryProvider> {
         self.fork_provider_builder(eth_rpc_url)
             .build()
             .wrap_err("failed to establish provider to fork url")
@@ -1881,7 +1881,7 @@ impl NodeConfig {
 
     /// Identifies the source of a fork cache by its URLs and the credentials sent to them, so
     /// caches filled with different credentials are not shared.
-    fn fork_source_id(&self, eth_rpc_url: &str) -> B256 {
+    pub(crate) fn fork_source_id(&self, eth_rpc_url: &str) -> B256 {
         let trusted = self.is_trusted_fork_url(eth_rpc_url);
         let headers = if trusted { self.fork_headers.as_slice() } else { &[] };
         let mut encoded = Vec::new();
@@ -2128,15 +2128,21 @@ impl NodeConfig {
                     None,
                 )
             };
-            let block = provider
-                .get_block(BlockId::number(block_number))
-                .await
-                .wrap_err("failed to get fork block")?;
-            let gas_price = if let Some(gas_price) = fork_overrides.gas_price {
-                gas_price
-            } else {
-                provider.get_gas_price().await.unwrap_or(INITIAL_GAS_PRICE)
-            };
+            // The gas price falls back to a default, so only a block error stops the pair early.
+            let (block, gas_price) = tokio::try_join!(
+                async {
+                    provider
+                        .get_block(BlockId::number(block_number))
+                        .await
+                        .wrap_err("failed to get fork block")
+                },
+                async {
+                    Ok(match fork_overrides.gas_price {
+                        Some(gas_price) => gas_price,
+                        None => provider.get_gas_price().await.unwrap_or(INITIAL_GAS_PRICE),
+                    })
+                },
+            )?;
             let tempo_epoch_length = self.fork_tempo_epoch_length(provider, before).await?;
             let after =
                 self.resolved_fork_endpoint_identity(provider, &mut node_info_probe).await?;

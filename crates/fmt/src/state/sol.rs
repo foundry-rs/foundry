@@ -1103,7 +1103,7 @@ impl<'ast> State<'_, 'ast> {
         // Alternatively, we could achieve the same behavior with a new box group that supports
         // "continuation" which would only increase indentation if its parent box broke.
         let init_space_left = self.space_left();
-        let mut pre_init_size = self.estimate_size(ty.span);
+        let mut pre_init_size = self.estimate_type_size(ty);
 
         // Non-elementary types use commasep which has its own padding.
         self.s.ibox(0);
@@ -3139,7 +3139,7 @@ impl<'ast> State<'_, 'ast> {
         let returns = header.returns.as_ref().map_or(0, |ret| {
             ret.vars
                 .iter()
-                .fold(0, |len, p| if len != 0 { len + 2 } else { 10 } + self.estimate_size(p.span))
+                .fold(0, |len, p| if len != 0 { len + 2 } else { 10 } + self.estimate_var_size(p))
         });
         // ' {' or ';'
         let end = if body.is_some() { 2 } else { 1 };
@@ -3170,7 +3170,7 @@ impl<'ast> State<'_, 'ast> {
             .parameters
             .vars
             .iter()
-            .fold(0, |len, p| if len != 0 { len + 2 } else { 2 } + self.estimate_size(p.span));
+            .fold(0, |len, p| if len != 0 { len + 2 } else { 2 } + self.estimate_var_size(p));
 
         kw + header.name.map_or(0, |name| self.estimate_size(name.span)) + std::cmp::max(2, params)
     }
