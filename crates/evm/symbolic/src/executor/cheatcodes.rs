@@ -423,6 +423,7 @@ impl SymbolicExecutor {
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         used_paths: usize,
+        is_static: bool,
         selector: [u8; 4],
         in_offset: usize,
         input_size: &SymExpr,
@@ -490,6 +491,7 @@ impl SymbolicExecutor {
             state,
             worklist,
             used_paths,
+            is_static,
             artifact,
             constructor_args,
             value,
@@ -506,18 +508,18 @@ impl SymbolicExecutor {
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
         used_paths: usize,
+        is_static: bool,
         artifact: String,
         constructor_args: SymBytes,
         value: SymExpr,
         out_offset: SymExpr,
         out_size: &BoundedCopySize,
     ) -> Result<StepOutcome, SymbolicError> {
-        if state.is_static {
-            state.first_failed_callee.get_or_insert(CHEATCODE_ADDRESS);
-            state.first_reverted_callee.get_or_insert(CHEATCODE_ADDRESS);
-            state.reverter.get_or_insert(CHEATCODE_ADDRESS);
-            state.return_data = SymReturnData::empty(&mut self.cx);
-            return Ok(StepOutcome::Revert);
+        // Like Forge, a static cheatcode call reverts with no data before the artifact lookup.
+        if is_static {
+            let return_data = SymReturnData::empty(&mut self.cx);
+            revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
+            return Ok(StepOutcome::Continue);
         }
 
         let artifact = artifact_code(&mut self.cx, executor, "deployCode", &artifact, false)?;
