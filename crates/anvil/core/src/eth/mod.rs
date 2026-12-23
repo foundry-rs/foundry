@@ -28,7 +28,6 @@ use foundry_common::serde_helpers::deserialize_u64_seq_opt;
 pub mod block;
 pub mod subscription;
 pub mod transaction;
-pub mod wallet;
 
 pub mod serde_helpers;
 use self::serde_helpers::*;

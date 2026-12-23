@@ -1654,72 +1654,54 @@ async fn monad_mining_tracks_eip7702_authorities() {
     );
 }
 
+// MONAD_NINE adds the reserve balance precompile next to staking.
 #[tokio::test(flavor = "multi_thread")]
-async fn monad_nine_config_reports_monad_precompiles() {
-    let (api, _handle) = spawn(monad_nine_config()).await;
-    let config = api.config().unwrap();
+async fn monad_config_reports_monad_precompiles() {
+    for (name, config, reserve_balance) in [
+        ("MONAD_NINE", monad_nine_config(), Some(&RESERVE_BALANCE_ADDRESS)),
+        ("MONAD_EIGHT", monad_eight_config(), None),
+    ] {
+        let (api, _handle) = spawn(config).await;
+        let config = api.config().unwrap();
 
-    assert_eq!(config.current.precompiles.get("MonadStaking"), Some(&STAKING_ADDRESS));
-    assert_eq!(
-        config.current.precompiles.get("MonadReserveBalance"),
-        Some(&RESERVE_BALANCE_ADDRESS)
-    );
+        let precompiles = &config.current.precompiles;
+        assert_eq!(precompiles.get("MonadStaking"), Some(&STAKING_ADDRESS), "{name}");
+        assert_eq!(precompiles.get("MonadReserveBalance"), reserve_balance, "{name}");
+    }
 }
 
+// Monad lifts Ethereum's EIP-170 code size and EIP-3860 initcode size limits.
 #[tokio::test(flavor = "multi_thread")]
-async fn monad_eight_config_filters_reserve_balance_precompile() {
-    let (api, _handle) = spawn(monad_eight_config()).await;
-    let config = api.config().unwrap();
+async fn monad_can_mine_contract_larger_than_ethereum_limits() {
+    for (name, runtime_len, gas_limit) in [
+        ("EIP-170", EIP170_CODE_SIZE_LIMIT + 1, 10_000_000),
+        ("EIP-3860", EIP3860_INITCODE_SIZE_LIMIT, 25_000_000),
+    ] {
+        let (_api, handle) = spawn(monad_eight_config()).await;
+        let provider = handle.http_provider();
+        let from = provider.get_accounts().await.unwrap()[0];
+        let init_code = large_contract_init_code(runtime_len);
+        if name == "EIP-3860" {
+            assert!(init_code.len() > EIP3860_INITCODE_SIZE_LIMIT);
+        }
 
-    assert_eq!(config.current.precompiles.get("MonadStaking"), Some(&STAKING_ADDRESS));
-    assert!(!config.current.precompiles.contains_key("MonadReserveBalance"));
-}
+        let tx = TransactionRequest::default()
+            .with_from(from)
+            .with_input(init_code)
+            .with_gas_limit(gas_limit);
+        let receipt =
+            provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
 
-#[tokio::test(flavor = "multi_thread")]
-async fn monad_can_mine_contract_larger_than_eip170_limit() {
-    let config = monad_eight_config();
-    let (_api, handle) = spawn(config).await;
-    let provider = handle.http_provider();
-    let from = provider.get_accounts().await.unwrap()[0];
-    let runtime_len = EIP170_CODE_SIZE_LIMIT + 1;
-
-    let tx = TransactionRequest::default()
-        .with_from(from)
-        .with_input(large_contract_init_code(runtime_len))
-        .with_gas_limit(10_000_000);
-    let receipt = provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
-
-    assert!(receipt.status());
-    let contract = receipt.contract_address.expect("deployment should create a contract");
-    let code = provider.get_code_at(contract).await.unwrap();
-    assert_eq!(code.len(), runtime_len);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn monad_can_mine_contract_larger_than_eip3860_initcode_limit() {
-    let config = monad_eight_config();
-    let (_api, handle) = spawn(config).await;
-    let provider = handle.http_provider();
-    let from = provider.get_accounts().await.unwrap()[0];
-    let init_code = large_contract_init_code(EIP3860_INITCODE_SIZE_LIMIT);
-    assert!(init_code.len() > EIP3860_INITCODE_SIZE_LIMIT);
-
-    let tx = TransactionRequest::default()
-        .with_from(from)
-        .with_input(init_code)
-        .with_gas_limit(25_000_000);
-    let receipt = provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
-
-    assert!(receipt.status());
-    let contract = receipt.contract_address.expect("deployment should create a contract");
-    let code = provider.get_code_at(contract).await.unwrap();
-    assert_eq!(code.len(), EIP3860_INITCODE_SIZE_LIMIT);
+        assert!(receipt.status(), "{name}");
+        let contract = receipt.contract_address.expect("deployment should create a contract");
+        let code = provider.get_code_at(contract).await.unwrap();
+        assert_eq!(code.len(), runtime_len, "{name}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn monad_allows_tx_gas_limit_above_eip7825_cap() {
-    let config = monad_eight_config().enable_tx_gas_limit(true);
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(monad_eight_config().enable_tx_gas_limit(true)).await;
     let provider = handle.http_provider();
     let accounts = provider.get_accounts().await.unwrap();
     let gas_limit = 20_000_000;
@@ -1823,8 +1805,7 @@ async fn monad_pool_admits_unaffordable_value_for_failed_receipt() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn monad_rejects_eip4844_blob_transactions() {
-    let config = monad_nine_config();
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(monad_nine_config()).await;
     let provider = handle.http_provider();
     let accounts = provider.get_accounts().await.unwrap();
     let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
@@ -2399,8 +2380,7 @@ async fn monad_anvil_rejects_reset_to_default_and_custom_ethereum_forks() {
 #[tokio::test(flavor = "multi_thread")]
 async fn monad_safe_and_finalized_block_tags_use_configured_epoch_slots() {
     let slots_in_an_epoch = 3;
-    let config = monad_eight_config().with_slots_in_an_epoch(slots_in_an_epoch);
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(monad_eight_config().with_slots_in_an_epoch(slots_in_an_epoch)).await;
     let provider = handle.http_provider();
 
     api.anvil_mine(Some(U256::from(8)), None).await.unwrap();
@@ -2419,8 +2399,7 @@ async fn monad_safe_and_finalized_block_tags_use_configured_epoch_slots() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn monad_safe_and_finalized_block_tags_fall_back_to_genesis_before_epoch() {
-    let config = monad_eight_config().with_slots_in_an_epoch(3);
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(monad_eight_config().with_slots_in_an_epoch(3)).await;
     let provider = handle.http_provider();
 
     api.anvil_mine(Some(U256::from(2)), None).await.unwrap();
