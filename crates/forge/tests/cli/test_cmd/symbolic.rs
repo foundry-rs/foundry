@@ -13406,6 +13406,47 @@ contract FullPrecisionMulDivTest {
         assert(mulmod(y, z, d) == mulmod(w, z, d));
     }
 
+    function proveNestedShiftRebuildMulMod(uint256 x, uint256 z, uint256 d) external pure {
+        uint256 w;
+        uint256 y;
+        assembly ("memory-safe") {
+            w := shl(8, shl(4, x))
+            for { let k := 0 } lt(k, 256) { k := add(k, 8) } { y := or(y, shl(k, and(shr(k, w), 0xff))) }
+        }
+        assert(mulmod(y, z, d) == mulmod(w, z, d));
+    }
+
+    function proveThreePieceCopyMulMod(uint256 x, uint256 z, uint256 d) external pure {
+        uint256 w = x << 4;
+        uint256 y;
+        assembly ("memory-safe") {
+            mstore(0x80, w)
+            mcopy(0xa0, 0x80, 3)
+            mcopy(0xa3, 0x83, 10)
+            mcopy(0xad, 0x8d, 19)
+            y := mload(0xa0)
+        }
+        assert(mulmod(y, z, d) == mulmod(w, z, d));
+    }
+
+    function proveRebuildWithByteOfOtherShift(uint256 x) external pure {
+        uint256 w = x << 4;
+        uint256 y;
+        for (uint256 k; k < 256; k += 8) {
+            y |= uint256(uint8((k == 64 ? x << 5 : w) >> k)) << k;
+        }
+        assert(y == w);
+    }
+
+    function proveRebuildWithoutOneByte(uint256 x) external pure {
+        uint256 w = x << 4;
+        uint256 y;
+        for (uint256 k; k < 256; k += 8) {
+            if (k != 64) y |= uint256(uint8(w >> k)) << k;
+        }
+        assert(y == w);
+    }
+
     function low128(uint256 x) internal pure returns (uint256 y) {
         assembly ("memory-safe") {
             y := shr(128, shl(128, x))
@@ -13719,6 +13760,8 @@ contract FullPrecisionMulDivTest {
             ("proveShiftedWordRebuildsFromItsBytes", "uint256"),
             ("proveLeftShiftedWordRebuildsFromBytes", "uint256"),
             ("proveShiftedWordRebuildMulMod", "uint256,uint256,uint256"),
+            ("proveNestedShiftRebuildMulMod", "uint256,uint256,uint256"),
+            ("proveThreePieceCopyMulMod", "uint256,uint256,uint256"),
         ] {
             assert_pass_without_smt(&output, &format!("{name}({args})"), optimized);
         }
@@ -13737,6 +13780,8 @@ contract FullPrecisionMulDivTest {
             ("proveLoweredZeroCheckWithSwappedBorrow", "uint256,uint256"),
             ("proveNarrowedOperandIsTheOperand", "uint256"),
             ("proveReversedShiftPairIsTheLowMask", "uint256"),
+            ("proveRebuildWithByteOfOtherShift", "uint256"),
+            ("proveRebuildWithoutOneByte", "uint256"),
             ("proveSoladyMulDivPow2DenominatorFitsAsZero", "uint256,uint256"),
             ("proveSolmateGuardedHighWordIsZeroOnlyAtZero", "uint256,uint256"),
             ("proveSolmateGuardKeepsOtherHighWord", "uint256,uint256,uint256"),

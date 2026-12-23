@@ -423,29 +423,27 @@ pub(in crate::runtime) fn word_from_extracted_bytes(
         return None;
     }
 
-    let (base, left_shift) = bytes.iter().take(32).enumerate().find_map(|(idx, byte)| {
-        byte.as_const().is_none().then(|| byte.extracted_shifted_byte_source(idx)).flatten()
-    })?;
+    let shifted_source = bytes
+        .iter()
+        .take(32)
+        .enumerate()
+        .find_map(|(idx, byte)| byte.extracted_shifted_byte_source(idx))?;
+    let source = SymExpr::shifted_word_source(cx, shifted_source.0.clone(), shifted_source.1);
 
-    let mut source: Option<SymExpr> = None;
     for (idx, byte) in bytes.iter().take(32).enumerate() {
-        if byte.as_const().is_none()
-            && let Some((byte_base, byte_shift)) = byte.extracted_shifted_byte_source(idx)
-        {
-            if byte_base != base || byte_shift != left_shift {
+        if let Some(byte_source) = byte.extracted_shifted_byte_source(idx) {
+            if byte_source != shifted_source {
                 return None;
             }
             continue;
         }
 
         let byte = byte.as_const()?;
-        let source = source
-            .get_or_insert_with(|| SymExpr::shifted_word_source(cx, base.clone(), left_shift));
         if source.known_byte(idx) != Some(byte.to::<u8>()) {
             return None;
         }
     }
-    Some(source.unwrap_or_else(|| SymExpr::shifted_word_source(cx, base, left_shift)))
+    Some(source)
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -817,6 +815,13 @@ impl SymExpr {
                 (SymExprKind::Const(value), _) if value.is_zero() => Self::zero(cx),
                 // `a << 256 => 0`.
                 (_, SymExprKind::Const(value)) if *value >= U256::from(256) => Self::zero(cx),
+                // `(a << m) << n => a << (m + n)`.
+                (SymExprKind::BinOp(SymBinOp::Shl, value, inner), SymExprKind::Const(outer))
+                    if let Some(inner) = inner.as_const() =>
+                {
+                    let shift = Self::constant(cx, inner.saturating_add(*outer));
+                    Self::binop(cx, binop, value.clone(), shift)
+                }
                 _ => Self::from_kind(cx, SymExprKind::BinOp(binop, left, right)),
             },
             SymBinOp::Shr => match (left.kind(), right.kind()) {
@@ -1290,10 +1295,6 @@ impl SymExpr {
     }
 
     fn shr_const(cx: &mut SymCx, expr: Self, shift: U256) -> Self {
-        Self::shr_const_inner(cx, expr, shift, true)
-    }
-
-    fn shr_const_inner(cx: &mut SymCx, expr: Self, shift: U256, distribute: bool) -> Self {
         if shift.is_zero() {
             // `a >> 0 => a`.
             return expr;
@@ -1313,24 +1314,26 @@ impl SymExpr {
             && let Some(left_shift) = left_shift.as_const().and_then(|v| usize::try_from(v).ok())
             && left_shift <= shift
         {
-            let right = if left_shift == shift {
+            let shifted = if left_shift == shift {
                 inner.clone()
             } else {
-                Self::shr_const_inner(cx, inner.clone(), U256::from(shift - left_shift), false)
+                // Not `shr_const`, which would distribute over every OR of a bit-smearing chain.
+                let shift = Self::constant(cx, U256::from(shift - left_shift));
+                Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::Shr, inner.clone(), shift))
             };
-            if right.unsigned_bits() <= 256 - shift {
-                // `(a << l) >> r => a >> (r - l)` when high bits are already zero.
-                return right;
+            if shifted.unsigned_bits() <= 256 - shift {
+                // `(a << l) >> r => a >> (r - l)` when the bits above are already zero.
+                return shifted;
             }
             // `(a << l) >> r => (a >> (r - l)) & low_mask(256 - r)`.
-            return Self::and_const(cx, right, mask_bits(U256::MAX, 256 - shift));
+            return Self::and_const(cx, shifted, mask_bits(U256::MAX, 256 - shift));
         }
 
-        if distribute && let SymExprKind::BinOp(SymBinOp::Or, left, right) = expr.kind() {
+        if let SymExprKind::BinOp(SymBinOp::Or, left, right) = expr.kind() {
             // Distribute only when it collapses part of the OR; expanding broad
             // bit-smearing chains eagerly makes SMT CSE much larger.
-            let left = Self::shr_const_inner(cx, left.clone(), U256::from(shift), true);
-            let right = Self::shr_const_inner(cx, right.clone(), U256::from(shift), true);
+            let left = Self::shr_const(cx, left.clone(), U256::from(shift));
+            let right = Self::shr_const(cx, right.clone(), U256::from(shift));
             if left.as_const().is_some_and(|value| value.is_zero()) {
                 return right;
             }
@@ -1343,12 +1346,34 @@ impl SymExpr {
         Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::Shr, expr, shift))
     }
 
+    /// Rebuilds a word from an OR of slices that cover it, such as its bytes or a split copy.
     fn rebuild_from_or_terms(cx: &mut SymCx, left: &Self, right: &Self) -> Option<Self> {
         let mut terms = Vec::new();
         left.push_or_terms(&mut terms);
         right.push_or_terms(&mut terms);
-        Self::rebuild_from_extracted_byte_terms(cx, &terms)
-            .or_else(|| Self::rebuild_from_shifted_word_fragments(&terms))
+
+        let mut source = None;
+        let mut covered = U256::ZERO;
+        for term in terms {
+            if term.as_const().is_some_and(|value| value.is_zero()) {
+                continue;
+            }
+            let (term_source, bits) = term.word_slice()?;
+            match &source {
+                Some(source) if source != &term_source => return None,
+                Some(_) => {}
+                None => source = Some(term_source),
+            }
+            covered |= bits;
+        }
+
+        let (base, left_shift) = source?;
+        let word = Self::shifted_word_source(cx, base, left_shift);
+        // The shift clears the bits below it.
+        let covered = (covered | mask_bits(U256::MAX, left_shift)).to_be_bytes::<32>();
+        (0..32)
+            .all(|index| covered[index] == u8::MAX || word.known_byte(index) == Some(0))
+            .then_some(word)
     }
 
     pub(in crate::runtime) fn push_or_terms<'a>(&'a self, terms: &mut Vec<&'a Self>) {
@@ -1361,138 +1386,23 @@ impl SymExpr {
         }
     }
 
-    fn rebuild_from_extracted_byte_terms(cx: &mut SymCx, terms: &[&Self]) -> Option<Self> {
-        if terms.len() <= 1 {
-            return None;
-        }
-
-        let mut source: Option<(Self, usize)> = None;
-        let mut seen = [false; 32];
-        for term in terms {
-            if term.as_const().is_some_and(|value| value.is_zero()) {
-                continue;
+    /// Matches `((word >> n) & mask) << n`, which is `word & (mask << n)`. Returns the
+    /// [`Self::shifted_source`] of `word` and `mask << n`.
+    fn word_slice(&self) -> Option<((Self, usize), U256)> {
+        let (value, shift) = match self.kind() {
+            SymExprKind::BinOp(SymBinOp::Shl, value, shift) => {
+                let shift = shift.as_const().filter(|shift| *shift < U256::from(256))?;
+                (value, shift.to::<usize>())
             }
-            let (term_source, index) = term.extracted_shifted_byte_term()?;
-            match &source {
-                Some(source) if source != &term_source => return None,
-                Some(_) => {}
-                None => source = Some(term_source),
-            }
-            seen[index] = true;
-        }
-
-        let (base, left_shift) = source?;
-        let rebuilt = Self::shifted_word_source(cx, base, left_shift);
-        for (index, seen) in seen.into_iter().enumerate() {
-            if !seen && rebuilt.known_byte(index) != Some(0) {
-                return None;
-            }
-        }
-        Some(rebuilt)
-    }
-
-    fn extracted_shifted_byte_term(&self) -> Option<((Self, usize), usize)> {
-        match self.kind() {
-            SymExprKind::BinOp(SymBinOp::Shl, byte, shift)
-                if shift
-                    .as_const()
-                    .and_then(|shift| usize::try_from(shift).ok())
-                    .is_some_and(|shift| shift % 8 == 0 && shift <= 248) =>
-            {
-                let shift =
-                    usize::try_from(shift.as_const().expect("const shift")).expect("<= 248");
-                let index = 31 - shift / 8;
-                let source = byte.extracted_shifted_byte_source(index)?;
-                Some((source, index))
-            }
-            _ => self.extracted_shifted_byte_source(31).map(|source| (source, 31)),
-        }
-    }
-
-    fn rebuild_from_shifted_word_fragments(terms: &[&Self]) -> Option<Self> {
-        if terms.len() != 2 {
-            return None;
-        }
-
-        let left_low = terms[0].low_word_fragment();
-        let right_low = terms[1].low_word_fragment();
-        let left_high = terms[0].shifted_high_word_fragment();
-        let right_high = terms[1].shifted_high_word_fragment();
-        match (left_low, right_low, left_high, right_high) {
-            (
-                Some((low_source, low_bits)),
-                None,
-                None,
-                Some((high_source, high_shift, high_bits)),
-            )
-            | (
-                None,
-                Some((low_source, low_bits)),
-                Some((high_source, high_shift, high_bits)),
-                None,
-            ) if low_bits == high_bits
-                && Self::high_fragment_matches_low_source(
-                    &low_source,
-                    &high_source,
-                    high_shift,
-                    high_bits,
-                ) =>
-            {
-                Some(low_source)
-            }
-            _ => None,
-        }
-    }
-
-    fn low_word_fragment(&self) -> Option<(Self, usize)> {
-        let SymExprKind::BinOp(SymBinOp::And, left, right) = self.kind() else { return None };
-        let mask = right.as_const()?;
-        mask_low_bits(mask).map(|bits| (left.clone(), bits))
-    }
-
-    fn shifted_high_word_fragment(&self) -> Option<(Self, usize, usize)> {
-        let SymExprKind::BinOp(SymBinOp::Shl, value, shift) = self.kind() else { return None };
-        let bits = shift.as_const().and_then(|shift| usize::try_from(shift).ok())?;
-        if bits == 0 || bits >= 256 {
-            return None;
-        }
-
-        // `((a >> s) & low_mask(256 - bits)) << bits`, or `(a >> s) << bits` when the mask was
-        // already folded away (the outer `<< bits` discards bits `>= 256 - bits` either way).
-        let unmasked = match value.kind() {
-            SymExprKind::BinOp(SymBinOp::And, inner, mask) => {
-                let width = mask_low_bits(mask.as_const()?)?;
-                (width == 256 - bits).then_some(inner)?
-            }
-            _ => value,
+            _ => (self, 0),
         };
-        let (source, source_shift) = match unmasked.kind() {
-            SymExprKind::BinOp(SymBinOp::Shr, source, shift) => {
-                (source, shift.as_const().and_then(|shift| usize::try_from(shift).ok())?)
+        let (value, mask) = match value.kind() {
+            SymExprKind::BinOp(SymBinOp::And, value, mask) if let Some(mask) = mask.as_const() => {
+                (value, mask)
             }
-            _ => (unmasked, 0),
+            _ => (value, U256::MAX),
         };
-        (source_shift <= bits).then(|| (source.clone(), source_shift, bits))
-    }
-
-    fn high_fragment_matches_low_source(
-        low_source: &Self,
-        high_source: &Self,
-        high_shift: usize,
-        bits: usize,
-    ) -> bool {
-        if high_shift == bits && low_source == high_source {
-            return true;
-        }
-        // `(base << l) >> bits` canonicalizes to `(base >> (bits - l)) & low_mask(256 - bits)`
-        // when `l <= bits`, so the high fragment references `base` shifted by `bits - l`.
-        let SymExprKind::BinOp(SymBinOp::Shl, base, left_shift) = low_source.kind() else {
-            return false;
-        };
-        let Some(left_shift) = left_shift.as_const().and_then(|v| usize::try_from(v).ok()) else {
-            return false;
-        };
-        left_shift <= bits && high_shift == bits - left_shift && base == high_source
+        Some((value.shifted_source(shift)?, mask << shift))
     }
 
     pub(crate) fn low_byte(self, cx: &mut SymCx) -> Self {
@@ -1846,9 +1756,11 @@ impl SymExpr {
                 SymBinOp::Xor => combine(left.known_bytes(), right, |l, r| l ^ r),
                 SymBinOp::Shl | SymBinOp::Shr => match right.as_const() {
                     Some(shift) if shift >= U256::from(256) => [Some(0); 32],
-                    Some(shift) if shift % U256::from(8) == U256::ZERO => {
-                        let byte_shift = usize::try_from(shift).expect("checked byte shift") / 8;
-                        let left = left.known_bytes();
+                    Some(shift) => {
+                        let shift = usize::try_from(shift).expect("checked shift");
+                        let byte_shift = shift / 8;
+                        // A shift by part of a byte only keeps the bytes that it clears.
+                        let left = if shift % 8 == 0 { left.known_bytes() } else { [None; 32] };
                         std::array::from_fn(|index| {
                             let source = if *op == SymBinOp::Shl {
                                 index.checked_add(byte_shift).filter(|source| *source < 32)
@@ -1858,7 +1770,7 @@ impl SymExpr {
                             source.map_or(Some(0), |source| left[source])
                         })
                     }
-                    _ => [None; 32],
+                    None => [None; 32],
                 },
                 _ => [None; 32],
             },
@@ -2064,14 +1976,12 @@ impl SymExpr {
         let bits = (31 - index) * 8;
         let shift = Self::constant(cx, U256::from(bits));
         let shifted = match self.kind() {
-            // Keep `(a << l) >> bits` uncanonicalized for `l <= bits` so all extracted bytes share
-            // `a << l` as their source, except when `l == bits` and `a` fits without masking.
+            // `(a << l) >> bits` stays a shift pair, so all bytes of `a << l` share that source.
             SymExprKind::BinOp(SymBinOp::Shl, inner, left_shift)
-                if bits != 0
-                    && left_shift.as_const().and_then(|v| usize::try_from(v).ok()).is_some_and(
-                        |l| l <= bits && (l < bits || inner.unsigned_bits() > 256 - bits),
-                    )
-                    && self.unsigned_bits() > bits =>
+                if let Some(left_shift) =
+                    left_shift.as_const().and_then(|shift| usize::try_from(shift).ok())
+                    && (left_shift < bits && self.unsigned_bits() > bits
+                        || left_shift == bits && inner.unsigned_bits() > 256 - bits) =>
             {
                 Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::Shr, self.clone(), shift))
             }
@@ -2091,69 +2001,51 @@ impl SymExpr {
         (shift == U256::from((31 - index) * 8)).then(|| source.clone())
     }
 
-    /// Returns `(base, left_shift)` when this byte expression extracts byte `index` of
-    /// `base << left_shift`, matching both direct shifts (`(base << l) >> k`) and the
-    /// canonicalized `((base >> (k - l)) & low_mask(256 - k)) & 0xff` form produced by `shr_const`
-    /// when `l <= k`.
+    /// Returns the [`Self::shifted_source`] of the word that this expression is byte `index` of.
     fn extracted_shifted_byte_source(&self, index: usize) -> Option<(Self, usize)> {
-        let bits = (31 - index) * 8;
-        let expr = self.strip_low_byte_mask();
-        if expr.as_const().is_some() {
-            return None;
-        }
-        if bits == 0 {
-            let (base, total) = Self::unwrap_const_shl(expr, 0)?;
-            return (total < 256).then_some((base, total));
-        }
-        // `shr_const` rewrites `(a << l) >> bits` to `(a >> (bits - l)) & low_mask(256 - bits)`
-        // (and `and_const` keeps that inner mask under `& 0xff`). Peel it only when `& 0xff`
-        // already masked this byte and the inner mask is that exact `256 - bits` low mask.
-        let expr = if !std::ptr::eq(expr, self)
-            && let SymExprKind::BinOp(SymBinOp::And, inner, mask) = expr.kind()
-            && mask.as_const().and_then(mask_low_bits) == Some(256 - bits)
-        {
-            inner
-        } else {
-            expr
-        };
-        if expr.as_const().is_some() {
-            return None;
-        }
-        match expr.kind() {
-            SymExprKind::BinOp(SymBinOp::Shr, source, shift) => {
-                let shift = shift.as_const().and_then(|v| usize::try_from(v).ok())?;
-                if shift > bits {
-                    return None;
-                }
-                let (base, total) = Self::unwrap_const_shl(source, bits - shift)?;
-                (total < 256).then_some((base, total))
-            }
-            SymExprKind::BinOp(SymBinOp::Shl, _, _) => {
-                let (base, total) = Self::unwrap_const_shl(expr, bits)?;
-                (total < 256).then_some((base, total))
-            }
-            _ => Some((expr.clone(), bits)),
-        }
+        self.strip_low_byte_mask().shifted_source((31 - index) * 8)
     }
 
-    fn unwrap_const_shl(mut expr: &Self, mut total: usize) -> Option<(Self, usize)> {
-        while let SymExprKind::BinOp(SymBinOp::Shl, inner, shift) = expr.kind() {
-            let Some(shift) = shift.as_const().and_then(|v| usize::try_from(v).ok()) else {
-                break;
-            };
-            total = total.checked_add(shift)?;
-            expr = inner;
-        }
-        expr.as_const().is_none().then(|| (expr.clone(), total))
+    /// Returns `(base, l)` such that `self << bits` is `base << l` with its low `bits` bits
+    /// cleared, or `None` for a constant.
+    ///
+    /// This matches `(base << l) >> bits` and the `(base >> (bits - l)) & low_mask(256 - bits)`
+    /// that [`Self::shr_const`] rewrites it to.
+    fn shifted_source(&self, bits: usize) -> Option<(Self, usize)> {
+        let as_shift =
+            |shift: &Self| shift.as_const().and_then(|shift| usize::try_from(shift).ok());
+        let expr = match self.kind() {
+            SymExprKind::BinOp(SymBinOp::And, value, mask)
+                if mask.as_const().and_then(mask_low_bits) == Some(256 - bits) =>
+            {
+                value
+            }
+            _ => self,
+        };
+        let (expr, right_shift) = match expr.kind() {
+            SymExprKind::BinOp(SymBinOp::Shr, value, shift)
+                if let Some(shift) = as_shift(shift)
+                    && shift <= bits =>
+            {
+                (value, shift)
+            }
+            _ => (expr, 0),
+        };
+        let (base, left_shift) = match expr.kind() {
+            SymExprKind::BinOp(SymBinOp::Shl, value, shift)
+                if let Some(shift) = as_shift(shift)
+                    && shift < 256 =>
+            {
+                (value, shift)
+            }
+            _ => (expr, 0),
+        };
+        base.as_const().is_none().then(|| (base.clone(), bits - right_shift + left_shift))
     }
 
     fn shifted_word_source(cx: &mut SymCx, base: Self, left_shift: usize) -> Self {
-        if left_shift == 0 {
-            base
-        } else {
-            let shift = Self::constant(cx, U256::from(left_shift));
-            Self::binop(cx, SymBinOp::Shl, base, shift)
-        }
+        let shift = Self::constant(cx, U256::from(left_shift));
+        Self::binop(cx, SymBinOp::Shl, base, shift)
     }
 
     /// Returns the word whose 32 big-endian bytes start `bytes`, either extracted from one
@@ -2167,16 +2059,15 @@ impl SymExpr {
         {
             return Some(Self::constant(cx, U256::from_be_slice(&constant)));
         }
-        let (base, left_shift) = bytes[0].extracted_shifted_byte_source(0)?;
+        let source = bytes[0].extracted_shifted_byte_source(0)?;
         bytes
             .iter()
             .enumerate()
             .skip(1)
             .all(|(index, byte)| {
-                byte.extracted_shifted_byte_source(index)
-                    .is_some_and(|(b, l)| b == base && l == left_shift)
+                byte.extracted_shifted_byte_source(index).as_ref() == Some(&source)
             })
-            .then(|| Self::shifted_word_source(cx, base, left_shift))
+            .then(|| Self::shifted_word_source(cx, source.0, source.1))
     }
 
     pub(crate) fn strip_low_byte_mask(&self) -> &Self {
