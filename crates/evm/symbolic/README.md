@@ -688,7 +688,11 @@ Forge reuses its invariant target discovery for target contracts, selectors, and
 senders. The symbolic executor chooses a bounded sequence from that discovered
 set, generates symbolic arguments with the same ABI model used for stateless
 tests, preserves symbolic world state between calls, and replays a concrete
-sequence before reporting a counterexample.
+sequence before reporting a counterexample. Without `targetContract`, Forge also
+targets project contracts that a sequence creates or touches, so a sequence that
+reaches a contract with project code that the artifact filters target and
+`setUp` did not deploy makes the run
+incomplete instead of passing.
 
 Within an invariant predicate or `afterInvariant`, including nested calls,
 `vm.assume` is supported only when the current path constraints imply its

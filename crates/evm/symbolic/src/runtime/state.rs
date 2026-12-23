@@ -5543,6 +5543,20 @@ impl SymbolicWorld {
         addresses
     }
 
+    /// Returns the accounts the run touched: those whose code, balance, nonce, or storage it read
+    /// or wrote, and those it created.
+    pub(crate) fn reached_accounts(&self) -> HashSet<Address> {
+        let state = &self.state;
+        let mut accounts = state.created_accounts.clone();
+        accounts.extend(state.code_cache.keys().copied());
+        accounts.extend(state.written_code.iter().copied());
+        accounts.extend(state.balances.keys().copied());
+        accounts.extend(state.nonces.keys().copied());
+        accounts.extend(state.state_reads.iter().copied());
+        accounts.extend(state.storage.iter().map(|write| write.address));
+        accounts
+    }
+
     /// Accounts where a guarded storage write alone cannot model `vm.store`: precompiles
     /// revert, and arbitrary storage also records the actual slot as explicitly written.
     pub(crate) fn arbitrary_store_candidates(&self, executor: &ExecutorView<'_>) -> Vec<Address> {

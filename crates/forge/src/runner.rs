@@ -4823,7 +4823,6 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             let unsupported_domain_reason = symbolic_invariant_unsupported_domain_reason(
                 invariant_config,
                 &sender_filters,
-                &targeted,
                 &symbolic_targets,
                 evm.executor.legacy_assertions(),
             );
@@ -4857,6 +4856,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 check_interval: invariant_config.check_interval,
                 fail_on_revert: anchor_fail_on_revert,
                 ffi_enabled: self.config.ffi,
+                dynamic_targets: targeted.is_updatable.then(|| evm.dynamic_target_ctx()),
             }) {
                 SymbolicInvariantRunResult::Safe(stats) => {
                     self.result.record_symbolic(match unsupported_domain_reason {
@@ -6717,7 +6717,6 @@ pub(crate) fn effective_test_function_kind(
 fn symbolic_invariant_unsupported_domain_reason(
     invariant_config: &InvariantConfig,
     sender_filters: &SenderFilters,
-    targets: &FuzzRunIdentifiedContracts,
     symbolic_targets: &[SymbolicInvariantTarget],
     legacy_assertions: bool,
 ) -> Option<&'static str> {
@@ -6738,9 +6737,6 @@ fn symbolic_invariant_unsupported_domain_reason(
     }
     if invariant_config.call_override {
         return Some("symbolic invariant execution does not model call override targets");
-    }
-    if targets.is_updatable {
-        return Some("symbolic invariant execution does not model dynamically updatable targets");
     }
     if invariant_config.corpus.payable_value_weight > 0
         && symbolic_targets

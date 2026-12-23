@@ -34,7 +34,7 @@ use foundry_config::{
 use foundry_evm::{
     constants::{CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS},
     core::{abi::console, evm::FoundryEvmNetwork},
-    executors::Executor,
+    executors::{DynamicTargetCtx, Executor},
     inspectors::cheatcodes::{decode_cheatcode_call, parse_value},
 };
 use serde::{Deserialize, Serialize};
@@ -365,6 +365,10 @@ pub struct SymbolicInvariantRunInput<'a> {
     pub fail_on_revert: bool,
     /// Whether symbolic `vm.ffi` calls are allowed to execute subprocesses.
     pub ffi_enabled: bool,
+    /// Forge's discovery of new targets, set when it also targets project contracts that a
+    /// sequence creates or touches, as it does without `targetContract`. A sequence that reaches
+    /// such a contract makes the run incomplete instead of safe.
+    pub dynamic_targets: Option<DynamicTargetCtx<'a>>,
 }
 
 /// One concrete storage value required to replay a symbolic invariant candidate.
