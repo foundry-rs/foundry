@@ -520,7 +520,14 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Revert);
         }
 
-        let artifact = artifact_code(executor, &artifact, false)?;
+        let artifact = artifact_code(&mut self.cx, executor, "deployCode", &artifact, false)?;
+        let artifact = match artifact {
+            Ok(artifact) => artifact,
+            Err(return_data) => {
+                revert_cheatcode_call(&mut self.cx, state, out_offset, out_size, return_data)?;
+                return Ok(StepOutcome::Continue);
+            }
+        };
         // Like Forge, initcode above the EIP-3860 limit fails the cheatcode before it takes a
         // prank or changes any state.
         if artifact
@@ -2198,9 +2205,15 @@ impl SymbolicExecutor {
             }
             getCodeCall::SELECTOR | getDeployedCodeCall::SELECTOR => {
                 let artifact = read_string(&mut self.cx, 0, "symbolic vm.getCode")?;
-                let code =
-                    artifact_code(executor, &artifact, selector == getDeployedCodeCall::SELECTOR)?;
-                Ok(CheatcodeOutcome::ContinueData(abi_concrete_bytes_return(&mut self.cx, &code)))
+                let deployed = selector == getDeployedCodeCall::SELECTOR;
+                let name = if deployed { "getDeployedCode" } else { "getCode" };
+                Ok(match artifact_code(&mut self.cx, executor, name, &artifact, deployed)? {
+                    Ok(code) => CheatcodeOutcome::ContinueData(abi_concrete_bytes_return(
+                        &mut self.cx,
+                        &code,
+                    )),
+                    Err(return_data) => CheatcodeOutcome::Revert(return_data),
+                })
             }
             dealCall::SELECTOR => {
                 let (target, word) = read_abi_address_word_or_symbolic_slot_arg(

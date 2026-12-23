@@ -10412,3 +10412,51 @@ contract SymbolicArtifactLookup is Test {
     let result = json_test_result(&output, "checkNameOnlyArtifact()");
     assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
 }
+
+// Like Forge, a failed artifact lookup reverts the cheatcode instead of stopping execution.
+#[forgetest_init]
+fn symbolic_missing_artifact_reverts_cheatcode(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMissingArtifact.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicMissingArtifact is Test {
+    function checkMissingArtifactReverts() public {
+        try vm.getCode("Missing.sol:Missing") returns (bytes memory) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "vm.getCode: no matching artifact found")));
+        }
+        try vm.getDeployedCode("Missing.sol:Missing") returns (bytes memory) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "vm.getDeployedCode: no matching artifact found")));
+        }
+        try vm.deployCode("Missing.sol:Missing") returns (address) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "vm.deployCode: no matching artifact found")));
+        }
+    }
+
+    function checkMissingArtifactFails() public {
+        vm.deployCode("Missing.sol:Missing");
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicMissingArtifact")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicMissingArtifact.t.sol:SymbolicMissingArtifact
+[FAIL: vm.deployCode: no matching artifact found; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMissingArtifactFails() ([METRICS])
+[PASS] checkMissingArtifactReverts() ([METRICS])
+...
+"#]]);
+}
