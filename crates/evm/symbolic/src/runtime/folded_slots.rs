@@ -1,4 +1,4 @@
-//! Registration of constant-folded mapping slots as concrete Keccak preimages.
+//! Registration of constant-folded mapping slots and literal hashes as concrete Keccak preimages.
 //!
 //! With the optimizer on, solc folds the slot of a mapping entry at a constant key,
 //! `keccak256(abi.encode(key, slot))`, into one `PUSH32`. The engine treats a constant slot as a
@@ -21,7 +21,8 @@
 //! searched.
 //!
 //! Solc also folds `keccak256` of a string or hex literal, so the hashes of the source's string and
-//! hex literals are recorded too.
+//! hex literals are recorded too. The source literals come from the fuzz dictionary, which only
+//! collects those of the `src` and `test` directories, up to `max_fuzz_dictionary_literals`.
 
 use super::*;
 use foundry_common::{
