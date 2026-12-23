@@ -3236,6 +3236,16 @@ contract ShortReturnSoundnessTest {
         assert(out == 0);
     }
 
+    function checkOneGuardKeepsDirtyScratch(uint256 n, uint256 flag) external view {
+        callOverDirtyScratch(n);
+        uint256 out;
+        assembly {
+            if iszero(eq(or(flag, lt(returndatasize(), 0x20)), 1)) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+
     function checkRejectedSideKeepsDirtyScratch(uint256 n, uint256 flag) external view {
         callOverDirtyScratch(n);
         uint256 out;
@@ -3286,7 +3296,8 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
     // Replayable soundness control against a concrete callee that returns `n & 63` zero bytes over
     // dirty scratch memory, where the symbolic `flag` keeps each guard an unresolved bit-OR:
     // `returndatasize() >= 32` proves `out == 0` in either spelling of the guard, while
-    // `returndatasize() >= 31` and the side the guard rejects must be refuted.
+    // `returndatasize() >= 31`, the side the guard rejects, and a guard equal to one, which only
+    // says that some limb is set, must be refuted.
     cmd.forge_fuse()
         .args(["test", "--symbolic", "--match-contract", "ShortReturnSoundnessTest"])
         .assert_failure()
@@ -3295,25 +3306,27 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
 [SOLC_VERSION] [ELAPSED]
 Compiler run successful!
 
-Ran 5 tests for test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
+Ran 6 tests for test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
 [FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] check31LeavesDirtyTrailingByte(uint256,uint256) ([..])
 [PASS] checkExact32OverwritesDirtyScratch(uint256,uint256) ([..] smt: 0, [..])
 [FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] checkNegatedLimb31LeavesDirtyTrailingByte(uint256,uint256) ([..])
 [PASS] checkNegatedLimbExact32(uint256,uint256) ([..] smt: 0, [..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[..]] checkOneGuardKeepsDirtyScratch(uint256,uint256) ([..])
 [FAIL: panic: assertion failed (0x01); counterexample: [..] args=[..]] checkRejectedSideKeepsDirtyScratch(uint256,uint256) ([..])
-Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
 
-Ran 1 test suite [ELAPSED]: 2 tests passed, 3 failed, 0 skipped (5 total tests)
+Ran 1 test suite [ELAPSED]: 2 tests passed, 4 failed, 0 skipped (6 total tests)
 
 Failing tests:
-Encountered 3 failing tests in test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
+Encountered 4 failing tests in test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
 [FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] check31LeavesDirtyTrailingByte(uint256,uint256) ([..])
 [FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31, 0]] checkNegatedLimb31LeavesDirtyTrailingByte(uint256,uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[..]] checkOneGuardKeepsDirtyScratch(uint256,uint256) ([..])
 [FAIL: panic: assertion failed (0x01); counterexample: [..] args=[..]] checkRejectedSideKeepsDirtyScratch(uint256,uint256) ([..])
 
-Encountered a total of 3 failing tests, 2 tests succeeded
+Encountered a total of 4 failing tests, 2 tests succeeded
 
-Tip: Run `forge test --rerun` to retry only the 3 failed tests
+Tip: Run `forge test --rerun` to retry only the 4 failed tests
 
 "#]]);
 }
