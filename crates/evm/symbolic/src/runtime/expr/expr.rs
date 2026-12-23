@@ -288,15 +288,12 @@ fn storage_mapping_slot_words(cx: &mut SymCx, key: &SymExpr) -> Vec<SymExpr> {
 }
 
 /// Returns whether `slot` is a constant that may be a folded mapping entry `keccak(..) + offset`
-/// with no recorded hash base, other than near the root of the chain of `entry`. Below `2^128`
-/// that needs a hash with 128 leading zero or one bits. An ERC-7201 namespace member is a fixed
-/// slot: its root derives from `keccak(keccak(id) - 1)`, so a folded `keccak(key . slot)` entry
-/// landing on it would require a near-collision with the namespace hash, which the hash
-/// assumptions already exclude. Within `2^64` of the chain root, no entry of that chain lands.
+/// with no recorded hash base, other than near the root of the chain of `entry`. A slot that
+/// [`is_fixed_slot`] accepts is never such an entry. Within `2^64` of the chain root, no entry of
+/// that chain lands.
 fn is_unresolved_slot(cx: &mut SymCx, slot: &SymExpr, entry: &SymExpr) -> bool {
     let Some(slot) = slot.as_const() else { return false };
-    slot >= U256::ONE << 128
-        && !cx.is_namespace_slot(slot)
+    !is_fixed_slot(cx, slot)
         && cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_none()
         && !entry
             .storage_mapping_root(cx)
