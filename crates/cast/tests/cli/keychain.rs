@@ -672,6 +672,136 @@ Error: --admin is not supported on Tempo T14 or later: TIP-1137 retires admin ke
 "#]]);
 }
 
+// On-chain (T16): TIP-1209 disables self-grants, so authorizing the sender fails before sending.
+#[casttest]
+async fn keychain_authorize_self_grant_rejected_on_t16(cmd: _) {
+    let (_, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T16.into()))).await;
+    let rpc = handle.http_endpoint();
+
+    cmd.cast_fuse()
+        .args(["keychain", "authorize", accounts::ADDR1, "--private-key", accounts::PK1])
+        .args(["--rpc-url", &rpc])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: cannot authorize 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 as its own access key: Tempo T16 disables self-grants (TIP-1209); sign as the account directly or authorize a distinct key
+
+"#]]);
+}
+
+// On-chain (T16): a self-grant made before T16 stays readable and revocable, but cannot sign.
+#[casttest]
+async fn keychain_reports_self_grant_unusable_on_t16(cmd: _) {
+    // Anvil's pre-T16 genesis grants each dev account its own address as an access key.
+    let (api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let rpc = handle.http_endpoint();
+    let check = ["keychain", "check", accounts::ADDR1, accounts::ADDR1, "--rpc-url"];
+    cmd.cast_fuse().args(check).args([&rpc, "--json"]).assert_json_stdout(str![[r#"
+{
+  "success": true,
+  "data": {
+    "provisioned": true,
+    "is_revoked": false,
+    "unusable_self_grant": false,
+    "...": "{...}"
+  },
+  "...": "{...}"
+}
+"#]]);
+
+    let state = api.serialized_state(false).await.unwrap();
+    let (_, handle) = anvil::spawn(
+        NodeConfig::test_tempo()
+            .with_hardfork(Some(TempoHardfork::T16.into()))
+            .with_init_state(Some(state)),
+    )
+    .await;
+    let rpc = handle.http_endpoint();
+    let tempo_home = tempfile::tempdir().unwrap();
+
+    cmd.cast_fuse().args(check).arg(&rpc).assert_success().stdout_eq(str![[r#"
+Wallet:         0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Key:            0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Status:         ✗ unusable: Tempo T16 disables self-grants (TIP-1209); it can still be revoked
+Signature Type: secp256k1
+Key ID:         0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Expiry:         never
+Spending Limits: none
+
+"#]]);
+    cmd.cast_fuse().args(check).args([&rpc, "--json"]).assert_json_stdout(str![[r#"
+{
+  "success": true,
+  "data": {
+    "provisioned": true,
+    "is_revoked": false,
+    "unusable_self_grant": true,
+    "...": "{...}"
+  },
+  "...": "{...}"
+}
+"#]]);
+    let inspect = ["keychain", "inspect", accounts::ADDR1, "--root-account", accounts::ADDR1];
+    cmd.cast_fuse().args(inspect).args(["--rpc-url", &rpc]).assert_success().stdout_eq(str![[r#"
+Root account: 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Key id:       0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+Type:         Secp256k1
+Role:         root
+Status:       unusable: Tempo T16 disables self-grants (TIP-1209); it can still be revoked
+Expiry:       never
+Limits:       none
+Allowed calls: any
+
+"#]]);
+    cmd.cast_fuse().args(inspect).args(["--rpc-url", &rpc, "--json"]).assert_json_stdout(str![[
+        r#"
+{
+  "success": true,
+  "data": {
+    "provisioned": true,
+    "is_revoked": false,
+    "unusable_self_grant": true,
+    "...": "{...}"
+  },
+  "...": "{...}"
+}
+"#
+    ]]);
+    cmd.cast_fuse().env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["keychain", "doctor", accounts::ADDR1, "--root-account", accounts::ADDR1])
+        .args(["--rpc-url", &rpc])
+        .assert_success()
+        .stdout_eq(str![[r#"
+✓ Accounts store         could not read [..]/wallet/store.json; using explicit root/key
+✓ RPC reachable          chain id 31337
+✓ Chain ID match         using explicit root 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 and key 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 on RPC chain 31337
+! Local signing          not verified; using explicit root/key absent from the Accounts store
+  hint: pass --tempo.access-key in the send command or run `cast tempo login`
+✗ Key registration       the key is the root account itself; Tempo T16 disables self-grants (TIP-1209)
+  hint: sign as the root account directly or authorize a distinct access key; revoke any remaining self-grant with `cast keychain revoke`
+
+✗ access-key signing path has issues (see above)
+
+"#]]);
+
+    cmd.cast_fuse()
+        .args(["keychain", "revoke", accounts::ADDR1, "--private-key", accounts::PK1])
+        .args(["--rpc-url", &rpc])
+        .assert_success();
+    cmd.cast_fuse().args(check).args([&rpc, "--json"]).assert_json_stdout(str![[r#"
+{
+  "success": true,
+  "data": {
+    "is_revoked": true,
+    "unusable_self_grant": false,
+    "...": "{...}"
+  },
+  "...": "{...}"
+}
+"#]]);
+}
+
 // On-chain: authorize a regular access key, then use the real `cast send` binary to sign,
 // broadcast, and mine an account transaction with it.
 #[casttest]
@@ -838,6 +968,7 @@ async fn keychain_authorize_preserves_empty_scopes(cmd: _) {
                             "expiry_human": "never",
                             "enforce_limits": false,
                             "is_revoked": false,
+                            "unusable_self_grant": false,
                             "limits": [],
                             "allowed_calls": { "mode": mode, "scopes": [] }
                         },
