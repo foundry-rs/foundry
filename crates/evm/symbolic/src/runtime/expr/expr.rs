@@ -1814,6 +1814,76 @@ impl SymExpr {
         bytes
     }
 
+    /// Extracts a bounded affine jump table `base + index * stride` whose `index` ranges over at
+    /// most `max_entries` concrete values. Returns `(index, [(index_value, dest_word)])`.
+    pub(crate) fn bounded_jump_table(
+        &self,
+        max_entries: usize,
+    ) -> Option<(Self, Vec<(U256, U256)>)> {
+        let (base, scaled) = match self.kind() {
+            SymExprKind::BinOp(SymBinOp::Add, left, right) => {
+                if let Some(c) = right.as_const() {
+                    (c, left)
+                } else if let Some(c) = left.as_const() {
+                    (c, right)
+                } else {
+                    (U256::ZERO, self)
+                }
+            }
+            _ => (U256::ZERO, self),
+        };
+        let (stride, index) = match scaled.kind() {
+            SymExprKind::BinOp(SymBinOp::Mul, left, right) => {
+                if let Some(c) = right.as_const() {
+                    (c, left)
+                } else if let Some(c) = left.as_const() {
+                    (c, right)
+                } else {
+                    (U256::ONE, scaled)
+                }
+            }
+            SymExprKind::BinOp(SymBinOp::Shl, left, right) => {
+                if let Some(shift) = right.as_const().and_then(|s| usize::try_from(s).ok())
+                    && shift < 256
+                {
+                    (U256::ONE << shift, left)
+                } else {
+                    (U256::ONE, scaled)
+                }
+            }
+            _ => (U256::ONE, scaled),
+        };
+
+        let values: Vec<U256> = match index.kind() {
+            SymExprKind::BinOp(SymBinOp::URem, _, modulus) => {
+                let n = modulus.as_const().and_then(|v| usize::try_from(v).ok())?;
+                if n == 0 || n > max_entries {
+                    return None;
+                }
+                (0..n).map(U256::from).collect()
+            }
+            SymExprKind::BinOp(SymBinOp::And, _, mask) => {
+                let mask = mask.as_const().and_then(|v| usize::try_from(v).ok())?;
+                if mask >= max_entries {
+                    return None;
+                }
+                (0..=mask).filter(|&v| (v & mask) == v).map(U256::from).collect()
+            }
+            _ => {
+                let bits = index.unsigned_bits();
+                if bits == 0 || bits > 8 || (1usize << bits) > max_entries {
+                    return None;
+                }
+                (0..(1usize << bits)).map(U256::from).collect()
+            }
+        };
+        let entries = values
+            .into_iter()
+            .map(|val| (val, base.wrapping_add(val.wrapping_mul(stride))))
+            .collect();
+        Some((index.clone(), entries))
+    }
+
     pub(crate) fn unsigned_bits(&self) -> usize {
         if let Some(&bits) = self.kind.memo().unsigned_bits.get() {
             return bits.into();
