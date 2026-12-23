@@ -10414,3 +10414,17 @@ async fn test_tempo_expired_stale_tx_does_not_hold_back_successor() {
     let receipt = provider.get_transaction_receipt(successor).await.unwrap().unwrap();
     assert!(receipt.status());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_tempo_starts_on_every_hardfork() {
+    for &hardfork in TempoHardfork::VARIANTS {
+        let (_api, handle) =
+            spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
+        let provider = handle.http_provider();
+        let sender = handle.dev_accounts().next().unwrap();
+        let tx = TransactionRequest::default().from(sender).to(Address::random());
+        let receipt =
+            provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
+        assert!(receipt.status(), "{hardfork}");
+    }
+}
