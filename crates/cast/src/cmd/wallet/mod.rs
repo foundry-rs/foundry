@@ -582,6 +582,7 @@ impl WalletSubcommands {
                     configurable_account,
                     chain,
                     &rpc,
+                    key_type.is_some(),
                 )
                 .await?;
 

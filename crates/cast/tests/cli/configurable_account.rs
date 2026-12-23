@@ -578,6 +578,7 @@ async fn tempo_t14_wallet_owners_set(cmd: _) {
     // The proposed owners cannot approve their own installation.
     cmd.cast_fuse().args(set).args(owners).args(new_quorum).args(options).assert_failure()
         .stderr_eq(str![[r#"
+Warning: Tempo T15 is not active on this chain, and post-quantum owners cannot sign before it. If 0x585CD46bf4b174BD78B0AFf14d3F3f2fD410828c needs one to reach its threshold, neither its old nor its new owners can send from it until T15 is active.
 Error: [..] is a Tempo configurable account that needs owner weight 2, but the local owner keys [..] reach weight 1. Its owners are [..]. Pass additional signing keys with --tempo.owner, or collect the owners' approvals:
   cast mktx 0xAACC000000000000000000000000000000000000 [..] --from [..] --raw-unsigned --tempo.digest
 then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner or `--key-type` for a post-quantum owner) on each owner's machine, `cast wallet assemble`, and `cast publish`
@@ -655,6 +656,7 @@ Upgrading 0x90F79bf6EB2c4f870365E785982E1f101E93b906 to a configurable account:
   Owner:     0x4444444444444444444444444444444444444444 (weight 1)
   Owner:     0x5555555555555555555555555555555555555555 (weight 2)
 Warning: The upgrade is irreversible: the key of 0x90F79bf6EB2c4f870365E785982E1f101E93b906 can no longer sign for it, only its owners can. Close the payment channels it signs vouchers for first: until they close, the old key can still sign vouchers for their deposits, and topping them up reverts with RootKeyRetired. Before T15 the account cannot open channels as their voucher signer: use a separate key as the channel's authorized signer.
+Warning: Tempo T15 is not active on this chain, and post-quantum owners cannot sign before it. If 0x90F79bf6EB2c4f870365E785982E1f101E93b906 needs one to reach its threshold, neither its old nor its new owners can send from it until T15 is active.
 
 Continue anyway? [y/N] Aborted.
 

@@ -29,10 +29,12 @@ use foundry_common::{
     tempo::{
         active_tempo_hardfork,
         configurable_account::{
-            ConfigurableAccountSigner, abi_owners, ca_error, combine_approvals, current_config,
-            current_config_with_witness, decode_unsigned_tx, initial_approvers,
-            largest_quorum_spec, parse_config, parse_owner_signature,
+            ConfigurableAccountOwnerKey, ConfigurableAccountSigner, abi_owners, ca_error,
+            combine_approvals, current_config, current_config_with_witness, decode_unsigned_tx,
+            initial_approvers, largest_quorum_spec, parse_config, parse_owner_signature,
+            select_owners,
         },
+        is_tempo_hardfork_active,
     },
 };
 use foundry_config::{Config, FoundryHardfork};
@@ -58,11 +60,15 @@ use tempo_primitives::transaction::{
 /// `requested` (`--configurable-account`), a configuration or RPC URL that cannot be read also
 /// creates an EOA; `requested` fails on it, and reports why it creates an EOA instead of an
 /// account.
+///
+/// Warns when the new key is `post_quantum` and T15 is not active there, because it cannot sign
+/// until then.
 pub(crate) async fn new_wallet_is_configurable(
     eoa: bool,
     requested: bool,
     chain: Option<Chain>,
     rpc: &RpcOpts,
+    post_quantum: bool,
 ) -> Result<bool> {
     // `CHAIN` is read only with `--configurable-account`, so a value set for other tools does not
     // break key generation.
@@ -124,6 +130,12 @@ pub(crate) async fn new_wallet_is_configurable(
         }
         return Ok(false);
     };
+    if post_quantum && hardfork.is_none_or(|hardfork| hardfork < TempoHardfork::T15) {
+        sh_warn!(
+            "Tempo T15 is not active on {source}, and a post-quantum key cannot sign before it: \
+             funds sent to the new address cannot move until T15 is active."
+        )?;
+    }
     if hardfork.is_some_and(|hardfork| hardfork >= TempoHardfork::T14) {
         return Ok(true);
     }
@@ -164,6 +176,33 @@ fn parse_owner(value: &str) -> Result<ConfigurableAccountOwner> {
         None => (value, 1),
     };
     Ok(ConfigurableAccountOwner { owner: Address::from_str(owner)?, weight })
+}
+
+/// Warns that `account` may be locked until T15 when `config` becomes its configuration, given
+/// whether T15 is active, or an error when the RPC does not tell.
+///
+/// A post-quantum owner cannot sign before T15, and an owner's address does not tell its key type.
+/// So this warns unless the owners that are known to sign before T15, as `signs` tells, reach the
+/// threshold without the others.
+fn warn_post_quantum_owners(
+    account: Address,
+    config: &ConfigurableAccountConfig,
+    t15_active: &Result<bool>,
+    signs: impl Fn(&Address) -> bool,
+) -> Result<()> {
+    let status = match t15_active {
+        Ok(true) => return Ok(()),
+        Ok(false) => "Tempo T15 is not active on this chain",
+        Err(_) => "The RPC does not tell whether Tempo T15 is active",
+    };
+    if select_owners(config, signs).is_err() {
+        sh_warn!(
+            "{status}, and post-quantum owners cannot sign before it. If {account} needs one to \
+             reach its threshold, neither its old nor its new owners can send from it until T15 \
+             is active."
+        )?;
+    }
+    Ok(())
 }
 
 /// Prints a configuration as a table, or as JSON in `--json` mode.
@@ -387,6 +426,13 @@ async fn update_config(command: OwnersSubcommand) -> Result<()> {
     next.owners.sort_by_key(|owner| owner.owner);
     next.version = current.version.checked_add(1).ok_or_else(|| eyre::eyre!("version overflow"))?;
     next.validate().map_err(|err| eyre::eyre!("invalid new configuration: {err}"))?;
+    // The offline flow in the hint can lock the account too, so this comes before the signer.
+    let t15_active = is_tempo_hardfork_active(&provider, TempoHardfork::T15).await;
+    warn_post_quantum_owners(account, &next, &t15_active, |owner| {
+        keys.iter().any(|key| {
+            !matches!(key, ConfigurableAccountOwnerKey::PostQuantum(_)) && key.address() == *owner
+        })
+    })?;
     let calldata = hex::encode_prefixed(
         IConfigurableAccount::updateConfigCall {
             current: IConfigurableAccount::ConfigurableAccountConfig {
@@ -482,11 +528,12 @@ impl UpgradeArgs {
             sh_status!("  Owner:     {} (weight {})", owner.owner, owner.weight)?;
         }
         // TIP-1166 lets configurable accounts open payment channels as voucher signers from T15.
-        let reopen = match active_tempo_hardfork(&provider).await {
-            Ok(hardfork) if hardfork >= TempoHardfork::T15 => {
+        let t15_active = is_tempo_hardfork_active(&provider, TempoHardfork::T15).await;
+        let reopen = match &t15_active {
+            Ok(true) => {
                 "Reopen them afterwards with the account's configuration commitment as the salt."
             }
-            Ok(_) => {
+            Ok(false) => {
                 "Before T15 the account cannot open channels as their voucher signer: use a \
                  separate key as the channel's authorized signer."
             }
@@ -502,6 +549,7 @@ impl UpgradeArgs {
              close, the old key can still sign vouchers for their deposits, and topping them up \
              reverts with RootKeyRetired. {reopen}"
         )?;
+        warn_post_quantum_owners(account, &config, &t15_active, |owner| *owner == account)?;
         if !force {
             if shell::is_quiet() {
                 eyre::bail!("the upgrade requires confirmation; pass `--force` with `--quiet`");

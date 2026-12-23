@@ -12,7 +12,7 @@ use foundry_common::tempo::{
     pq::{PqKeyType, PqSigningKey},
 };
 use foundry_evm::core::tempo::PATH_USD_ADDRESS;
-use foundry_test_utils::{TestCommand, util::OutputExt};
+use foundry_test_utils::{TestCommand, rpc::spawn_rpc_proxy_method_error, util::OutputExt};
 use tempo_hardfork::TempoHardfork;
 use tempo_primitives::{TempoTxEnvelope, transaction::TempoSignature};
 
@@ -246,6 +246,135 @@ async fn tempo_t15_post_quantum_owners_send(cmd: _) {
     cmd.cast_fuse().args(["publish", raw.trim(), "--rpc-url", &rpc]).assert_success();
     let (gas_limit, gas_used) = last_tx_gas(&provider).await;
     assert!(gas_used < gas_limit, "{gas_used} >= {gas_limit}");
+}
+
+/// Before T15 a post-quantum owner cannot sign, so commands that can leave an account to one warn.
+/// From T15 they do not.
+#[casttest]
+async fn tempo_post_quantum_owner_warnings_end_at_t15(cmd: _) {
+    let (_t14_api, t14) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T14.into()))).await;
+    let (_t15_api, t15) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let fee_token = PATH_USD_ADDRESS.to_string();
+    let owner = PqSigningKey::from_ml_dsa_65_seed(&B256::repeat_byte(0x65));
+    let owner_address = owner.address().to_string();
+    let owner_arg = format!("ml-dsa-65://{}", owner.private_key());
+    let wallets = t14.dev_wallets().collect::<Vec<_>>();
+    let keys = [&wallets[3], &wallets[4]].map(|wallet| hex::encode_prefixed(wallet.to_bytes()));
+    let accounts = [&wallets[3], &wallets[4]].map(|wallet| wallet.address().to_string());
+    let target = Address::repeat_byte(0x73).to_string();
+
+    for (rpc, active) in [(t14.http_endpoint(), false), (t15.http_endpoint(), true)] {
+        let options = ["--rpc-url", &rpc, "--tempo.fee-token", &fee_token];
+        let warning =
+            |text: String| if active { String::new() } else { format!("Warning: {text}\n") };
+        let owner_warning = |account: &str| {
+            warning(format!(
+                "Tempo T15 is not active on this chain, and post-quantum owners cannot sign before \
+                 it. If {account} needs one to reach its threshold, neither its old nor its new \
+                 owners can send from it until T15 is active."
+            ))
+        };
+
+        let sent = "Paying gas in PathUSD ([..])\n...\n";
+
+        // The new account belongs to the post-quantum key alone.
+        cmd.cast_fuse()
+            .args(["wallet", "new", "--key-type", "ml-dsa-65", "--rpc-url", &rpc])
+            .assert_success()
+            .stderr_eq(format!(
+                "{}Successfully created new Tempo configurable account.\n[ADDRESS]\nOwner \
+                 key:   [..]\nKey type:    ml-dsa-65\n[PRIVATE_KEY]\n",
+                warning(
+                    "Tempo T15 is not active on the RPC chain, and a post-quantum key cannot sign \
+                     before it: funds sent to the new address cannot move until T15 is active."
+                        .to_string()
+                )
+            ));
+
+        // An upgrade hands the account to its new owner.
+        let [key, rotated_key] = &keys;
+        let [account, rotated] = &accounts;
+        cmd.cast_fuse()
+            .args(["wallet", "upgrade", "--force", "--owner", &owner_address])
+            .args(["--private-key", key])
+            .args(options)
+            .assert_success()
+            .stderr_eq(format!(
+                "Upgrading {account} to a configurable account:\n  Threshold: 1\n  Owner:     \
+                 {owner_address} (weight 1)\nWarning: The upgrade is irreversible: [..]\n{}{sent}",
+                owner_warning(account)
+            ));
+
+        // Adding the owner next to the old one, which still reaches the threshold, is safe.
+        cmd.cast_fuse()
+            .args(["wallet", "upgrade", "--force", "--private-key", rotated_key])
+            .args(options)
+            .assert_success()
+            .stderr_eq(format!(
+                "Upgrading {rotated} to a configurable account:\n  Threshold: 1\n  Owner:     \
+                 {rotated} (weight 1)\nWarning: The upgrade is irreversible: [..]\n{sent}"
+            ));
+        let mut change = |args: &[&str], warning: String| {
+            cmd.cast_fuse()
+                .args(["wallet", "owners"])
+                .args(args)
+                .args(["--private-key", rotated_key])
+                .args(options)
+                .assert_success()
+                .stderr_eq(format!("{warning}{sent}"));
+        };
+        change(&["add", rotated, &owner_address], String::new());
+        change(&["remove", rotated, rotated], owner_warning(rotated));
+
+        // The owner of both accounts can send only from T15.
+        for account in [account, rotated] {
+            let send = cmd
+                .cast_fuse()
+                .args(["send", &target, "--from", account, "--tempo.owner", &owner_arg])
+                .args(options)
+                .assert();
+            if active {
+                send.success();
+            } else {
+                send.failure().stderr_eq(str![[r#"
+Sending as Tempo configurable account [..]
+Error: Failed to estimate gas: server returned an error response: error code -32603: tempo transaction error: signature type is not active at this hardfork
+
+"#]]);
+            }
+        }
+    }
+}
+
+/// When the RPC does not tell whether T15 is active, `wallet upgrade` still warns.
+#[casttest]
+async fn tempo_post_quantum_owner_warning_without_fork_schedule(cmd: _) {
+    let (_api, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T15.into()))).await;
+    let rpc = spawn_rpc_proxy_method_error(
+        handle.http_endpoint(),
+        "tempo_forkSchedule",
+        -32000,
+        "schedule unavailable",
+    )
+    .await;
+    let key = hex::encode_prefixed(handle.dev_wallets().nth(3).unwrap().to_bytes());
+    cmd.args(["wallet", "upgrade", "--private-key", &key, "--rpc-url", &rpc])
+        .args(["--owner", &Address::repeat_byte(0x65).to_string()])
+        .stdin("n\n")
+        .assert_success()
+        .stderr_eq(str![[r#"
+Upgrading 0x90F79bf6EB2c4f870365E785982E1f101E93b906 to a configurable account:
+  Threshold: 1
+  Owner:     0x6565656565656565656565656565656565656565 (weight 1)
+Warning: The upgrade is irreversible: [..]
+Warning: The RPC does not tell whether Tempo T15 is active, and post-quantum owners cannot sign before it. If 0x90F79bf6EB2c4f870365E785982E1f101E93b906 needs one to reach its threshold, neither its old nor its new owners can send from it until T15 is active.
+
+Continue anyway? [y/N] Aborted.
+
+"#]]);
 }
 
 /// `keychain authorize` accepts post-quantum access keys from T15.
