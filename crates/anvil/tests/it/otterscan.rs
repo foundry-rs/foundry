@@ -102,6 +102,62 @@ async fn ots_get_internal_operations_contract_create2() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ots_get_internal_operations_contract_transfer_and_create() {
+    sol!(
+        #[sol(rpc, bytecode = "6080604052348015600e575f80fd5b506101228061001c5f395ff3fe608060405260043610601b575f3560e01c8063c040622614601f575b5f80fd5b60256027565b005b60405133905f9060019082818181858883f19350505050158015604c573d5f803e3d5ffd5b50600260405160599060c1565b6040518091039082f09050801580156073573d5f803e3d5ffd5b506001600160a01b0316635c36b1866040518163ffffffff1660e01b81526004015f604051808303815f87803b15801560aa575f80fd5b505af115801560bb573d5f803e3d5ffd5b50505050565b6048806100ce8339019056fe6080604052603980600f5f395ff3fe6080604052348015600e575f80fd5b50600436106026575f3560e01c80635c36b18614602a575b5f80fd5b00fea164736f6c6343000819000aa164736f6c6343000819000a")]
+        contract Contract {
+            function run() external payable {
+                payable(msg.sender).transfer(1);
+                new Child{value: 2}().ping();
+            }
+        }
+
+        // contract Child {
+        //     constructor() payable {}
+        //     function ping() external {}
+        // }
+    );
+
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+
+    let contract_address = Contract::deploy_builder(&provider).from(sender).deploy().await.unwrap();
+    let contract = Contract::new(contract_address, &provider);
+
+    let receipt = contract
+        .run()
+        .from(sender)
+        .value(U256::from(3))
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+
+    // The value-carrying top-level call and the zero-value `ping` call are not reported.
+    let res = api.ots_get_internal_operations(receipt.transaction_hash).await.unwrap();
+    assert_eq!(
+        res,
+        [
+            InternalOperation {
+                r#type: OperationType::OpTransfer,
+                from: contract_address,
+                to: sender,
+                value: U256::from(1),
+            },
+            InternalOperation {
+                r#type: OperationType::OpCreate,
+                from: contract_address,
+                to: contract_address.create(1),
+                value: U256::from(2),
+            },
+        ],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ots_get_internal_operations_contract_selfdestruct_london() {
     ots_get_internal_operations_contract_selfdestruct(EthereumHardfork::London).await;
 }
