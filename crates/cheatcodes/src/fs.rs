@@ -295,8 +295,7 @@ impl Cheatcode for readLinkCall {
 impl Cheatcode for removeDirCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { path, recursive } = self;
-        let path = state.config.ensure_path_allowed(path, FsAccessKind::Write)?;
-        state.config.ensure_not_foundry_toml(&path)?;
+        let path = state.config.ensure_removal_allowed(path)?;
         if *recursive { fs::remove_dir_all(path) } else { fs::remove_dir(path) }?;
         Ok(Default::default())
     }
@@ -305,8 +304,7 @@ impl Cheatcode for removeDirCall {
 impl Cheatcode for removeFileCall {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { path } = self;
-        let path = state.config.ensure_path_allowed(path, FsAccessKind::Write)?;
-        state.config.ensure_not_foundry_toml(&path)?;
+        let path = state.config.ensure_removal_allowed(path)?;
 
         // also remove from the set if opened previously
         state.test_context.opened_read_files.remove(&path);

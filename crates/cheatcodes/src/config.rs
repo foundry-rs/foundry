@@ -161,12 +161,51 @@ impl CheatsConfig {
     ) -> Result<PathBuf> {
         let path = path.as_ref();
         let normalized = self.normalized_path(path);
+        self.ensure_normalized_path_allowed(&normalized, path, kind)?;
+        Ok(normalized)
+    }
+
+    fn ensure_normalized_path_allowed(
+        &self,
+        normalized: &Path,
+        path: &Path,
+        kind: FsAccessKind,
+    ) -> Result<()> {
         ensure!(
-            self.fs_permissions.is_path_allowed(&normalized, kind),
+            self.fs_permissions.is_path_allowed(normalized, kind),
             "the path {} is not allowed to be accessed for {kind} operations",
             normalized.strip_prefix(&self.root).unwrap_or(path).display()
         );
-        Ok(normalized)
+        Ok(())
+    }
+
+    /// Returns an error if `path` is not allowed to be removed.
+    ///
+    /// Returns the path to remove. This is the normalized version of `path`, unless `path` is a
+    /// symlink. Removing a symlink must not affect its target, so the location of the link itself
+    /// is returned. In that case both the target and the link must be writable.
+    pub fn ensure_removal_allowed(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
+        let path = path.as_ref();
+        let normalized = self.ensure_path_allowed(path, FsAccessKind::Write)?;
+        self.ensure_not_foundry_toml(&normalized)?;
+
+        // Resolve everything but the last component, using the same lexical fallback as
+        // `normalized_path` if the target does not exist.
+        let mut link = self.root.join(path);
+        if !link.exists() {
+            link = normalize_path(&link);
+        }
+        let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
+            return Ok(normalized);
+        };
+        let link = self.normalized_path(parent).join(name);
+        if !link.is_symlink() {
+            return Ok(normalized);
+        }
+
+        self.ensure_normalized_path_allowed(&link, path, FsAccessKind::Write)?;
+        self.ensure_not_foundry_toml(&link)?;
+        Ok(link)
     }
 
     /// Returns true if the given `path` is the project's foundry.toml file
@@ -328,6 +367,53 @@ mod tests {
         assert!(config.ensure_path_allowed("../root/t.txt", FsAccessKind::Write).is_ok());
         assert!(config.ensure_path_allowed("../../root/t.txt", FsAccessKind::Read).is_err());
         assert!(config.ensure_path_allowed("../../root/t.txt", FsAccessKind::Write).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_removal_paths() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let root = canonicalize(temp.path()).unwrap();
+        let allowed = root.join("allowed");
+        let sub = allowed.join("dir/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(root.join("denied")).unwrap();
+        std::fs::write(root.join("denied/file"), "").unwrap();
+        symlink("dir", allowed.join("link")).unwrap();
+        symlink("missing", allowed.join("dangling")).unwrap();
+        symlink("../denied/file", allowed.join("to-denied")).unwrap();
+        symlink("../allowed/dir", root.join("denied/to-allowed")).unwrap();
+        let config = config(&root, FsPermissions::new(vec![PathPermission::read_write("allowed")]));
+
+        for (path, expected) in [
+            // Ordinary and missing paths are normalized.
+            ("allowed/dir", allowed.join("dir")),
+            ("allowed/dir/", allowed.join("dir")),
+            ("allowed/dir/.", allowed.join("dir")),
+            ("allowed/dir/sub/..", allowed.join("dir")),
+            ("allowed/missing", allowed.join("missing")),
+            // Only a symlink in the last component is kept.
+            ("allowed/link", allowed.join("link")),
+            ("allowed/link/", allowed.join("link")),
+            ("allowed/link/.", allowed.join("link")),
+            ("allowed/missing/../link", allowed.join("link")),
+            ("allowed/dangling", allowed.join("dangling")),
+            ("allowed/link/sub", sub),
+            ("allowed/link/sub/..", allowed.join("dir")),
+        ] {
+            assert_eq!(config.ensure_removal_allowed(path).unwrap(), expected, "{path}");
+        }
+
+        // Both the link and its target must be writable.
+        assert!(config.ensure_removal_allowed("allowed/to-denied").is_err());
+        assert!(config.ensure_removal_allowed("denied/to-allowed").is_err());
+
+        // A link named `foundry.toml` is protected even if its target is not.
+        let config = self::config(&root, FsPermissions::new(vec![PathPermission::read_write(".")]));
+        symlink("allowed/dir", root.join("foundry.toml")).unwrap();
+        assert!(config.ensure_removal_allowed("foundry.toml").is_err());
     }
 
     #[test]
