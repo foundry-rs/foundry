@@ -148,8 +148,9 @@ type HashPair = (usize, usize);
 /// does not couple each link with every other through `x`. Outer hashes whose nested hash outputs
 /// constraints restrict also couple, since separate bounds can force distinct nested hashes equal.
 ///
-/// Returns `(const_pairs, sym_pairs)` with separate pair-check budgets so bounded symbolic-length
-/// `Keccak` hashes can never starve constant-length `Keccak`, `SHA256`, or `RIPEMD160` pairs.
+/// Returns `(const_pairs, sym_pairs)` with separate pair-check budgets, so checking bounded
+/// symbolic-length `Keccak` pairs does not spend the budget of constant-length pairs. Classes
+/// joined by symbolic-length pairs can still add constant-length outer candidates.
 /// Symbolic/constant pairs always place the symbolic-length node first.
 fn congruence_pairs(
     nodes: &[HashNode],
