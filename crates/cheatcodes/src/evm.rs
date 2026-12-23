@@ -1203,22 +1203,14 @@ impl Cheatcode for revertToStateAndDeleteCall {
 impl Cheatcode for deleteSnapshotCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { snapshotId } = self;
-        let result = ccx.db_mut().delete_state_snapshot(*snapshotId);
-        ccx.state.env_overrides.delete_snapshot(*snapshotId);
-        ccx.state.fork_block_number_override_snapshots.remove(snapshotId);
-        ccx.state.delete_created_accounts_snapshot(*snapshotId);
-        Ok(result.abi_encode())
+        inner_delete_state_snapshot(ccx, *snapshotId)
     }
 }
 
 impl Cheatcode for deleteStateSnapshotCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self { snapshotId } = self;
-        let result = ccx.db_mut().delete_state_snapshot(*snapshotId);
-        ccx.state.env_overrides.delete_snapshot(*snapshotId);
-        ccx.state.fork_block_number_override_snapshots.remove(snapshotId);
-        ccx.state.delete_created_accounts_snapshot(*snapshotId);
-        Ok(result.abi_encode())
+        inner_delete_state_snapshot(ccx, *snapshotId)
     }
 }
 
@@ -1226,22 +1218,14 @@ impl Cheatcode for deleteStateSnapshotCall {
 impl Cheatcode for deleteSnapshotsCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self {} = self;
-        ccx.db_mut().delete_state_snapshots();
-        ccx.state.env_overrides.clear_snapshots();
-        ccx.state.fork_block_number_override_snapshots.clear();
-        ccx.state.clear_created_accounts_snapshots();
-        Ok(Default::default())
+        inner_delete_state_snapshots(ccx)
     }
 }
 
 impl Cheatcode for deleteStateSnapshotsCall {
     fn apply_stateful<FEN: FoundryEvmNetwork>(&self, ccx: &mut CheatsCtxt<'_, '_, FEN>) -> Result {
         let Self {} = self;
-        ccx.db_mut().delete_state_snapshots();
-        ccx.state.env_overrides.clear_snapshots();
-        ccx.state.fork_block_number_override_snapshots.clear();
-        ccx.state.clear_created_accounts_snapshots();
-        Ok(Default::default())
+        inner_delete_state_snapshots(ccx)
     }
 }
 
@@ -1772,6 +1756,27 @@ fn inner_revert_to_state_and_delete<FEN: FoundryEvmNetwork>(
     } else {
         Ok(false.abi_encode())
     }
+}
+
+fn inner_delete_state_snapshot<FEN: FoundryEvmNetwork>(
+    ccx: &mut CheatsCtxt<'_, '_, FEN>,
+    snapshot_id: U256,
+) -> Result {
+    let result = ccx.db_mut().delete_state_snapshot(snapshot_id);
+    ccx.state.env_overrides.delete_snapshot(snapshot_id);
+    ccx.state.fork_block_number_override_snapshots.remove(&snapshot_id);
+    ccx.state.delete_created_accounts_snapshot(snapshot_id);
+    Ok(result.abi_encode())
+}
+
+fn inner_delete_state_snapshots<FEN: FoundryEvmNetwork>(
+    ccx: &mut CheatsCtxt<'_, '_, FEN>,
+) -> Result {
+    ccx.db_mut().delete_state_snapshots();
+    ccx.state.env_overrides.clear_snapshots();
+    ccx.state.fork_block_number_override_snapshots.clear();
+    ccx.state.clear_created_accounts_snapshots();
+    Ok(Default::default())
 }
 
 fn inner_value_snapshot<FEN: FoundryEvmNetwork>(

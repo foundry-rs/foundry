@@ -68,6 +68,8 @@ struct WorkerState<FEN: FoundryEvmNetwork> {
     gas_by_case: Vec<(u64, u64)>,
     /// Counterexample if this worker found one
     counterexample: Option<(BasicTxDetails, RawCallResult<FEN>)>,
+    /// Labels from the last successful case, even when tracing is disabled.
+    labels: AddressHashMap<String>,
     /// Traces collected by this worker
     ///
     /// Stores up to `max_traces_to_collect` which is `config.gas_report_samples / num_workers`
@@ -102,6 +104,7 @@ impl<FEN: FoundryEvmNetwork> WorkerState<FEN> {
             id: worker_id,
             gas_by_case: Vec::new(),
             counterexample: None,
+            labels: HashMap::default(),
             traces: Vec::new(),
             debug_bytecodes: HashMap::default(),
             breakpoints: None,
@@ -737,6 +740,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         if success {
             Ok(FuzzOutcome::Case(CaseOutcome {
                 case: FuzzCase { gas: call.gas_used, stipend: call.stipend },
+                labels: call.labels,
                 traces: call.traces,
                 debug_bytecodes: call.debug_bytecodes,
                 coverage: call.line_coverage,
@@ -867,6 +871,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                 result.skipped = true;
                 result.reason = Some("interrupted".to_string());
             }
+            result.labels = std::mem::take(&mut last_run_worker.labels);
             // The gas report already includes the displayed trace.
             result.traces = last_run_worker.traces.pop();
             result.debug_bytecodes.clone_from(&last_run_worker.debug_bytecodes);
@@ -969,6 +974,8 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             replay_target,
         )?;
         let mut executor = self.executor_f.clone();
+        // Stateless calls never commit their cheatcodes back to the worker.
+        executor.inspector_mut().take_labels = true;
         let frontier_limit = if self.config.corpus.capture_branch_frontiers() {
             self.config.corpus.frontier_limit
         } else {
@@ -1163,6 +1170,7 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
                         }
 
                         worker.gas_by_case.push((case.case.gas, case.case.stipend));
+                        worker.labels = case.labels;
 
                         if let Some(call_traces) = case.traces {
                             if worker.traces.len() == max_traces_to_collect as usize {
