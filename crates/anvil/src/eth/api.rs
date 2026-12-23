@@ -3304,6 +3304,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<String> {
         rpc_info!("eth_signTransaction");
+        ensure_blobs_have_sidecar(&request)?;
         let request = self.parse_transaction_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
@@ -3324,6 +3325,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<TxHash> {
         rpc_info!("eth_sendTransaction");
+        ensure_blobs_have_sidecar(&request)?;
         let request = self.parse_transaction_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
@@ -3356,6 +3358,7 @@ impl EthApi<FoundryNetwork> {
         gas_limit: Option<U64>,
     ) -> Result<TxHash> {
         rpc_info!("eth_resend");
+        ensure_blobs_have_sidecar(&request)?;
         let mut request = self.parse_transaction_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
@@ -3970,6 +3973,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<FillTransaction<AnyRpcTransaction>> {
         rpc_info!("eth_fillTransaction");
+        ensure_blobs_have_sidecar(&request)?;
         let mut request = self.parse_transaction_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
@@ -5061,6 +5065,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<TxHash> {
         rpc_info!("eth_sendUnsignedTransaction");
+        ensure_blobs_have_sidecar(&request)?;
         let request = self.parse_transaction_request(request)?;
         // either use the impersonated account of the request's `from` field
         let from = request.from().ok_or(BlockchainError::NoSignerAvailable)?;
@@ -6296,6 +6301,15 @@ fn ensure_blob_fee_has_hashes(request: &TransactionRequest, sidecar_hashes: bool
             "maxFeePerBlobGas specified without blobVersionedHashes",
         )
         .into());
+    }
+    Ok(())
+}
+
+/// Rejects blobs without commitments and proofs, which don't form a sidecar and so would be
+/// dropped from a transaction built from the request.
+fn ensure_blobs_have_sidecar(request: &WithOtherFields<TransactionRequest>) -> Result<()> {
+    if request.sidecar.is_none() && request.other.get("blobs").is_some_and(|v| !v.is_null()) {
+        return Err(RpcError::invalid_params("blobs require commitments and proofs").into());
     }
     Ok(())
 }

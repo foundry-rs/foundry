@@ -1126,3 +1126,49 @@ async fn rejects_blob_fee_cap_without_blob_hashes() {
         }
     }
 }
+
+// Blobs without commitments and proofs are rejected instead of being dropped from the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_blobs_without_sidecar() {
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = http_provider(&handle.http_endpoint());
+    let accounts = provider.get_accounts().await.unwrap();
+    let sidecar = build_sidecar(b"Hello World");
+    let blob = sidecar.blobs[0];
+
+    // Calls keep accepting blobs alongside their hashes, as viem sends for estimation.
+    let request = json!({
+        "from": accounts[0],
+        "to": accounts[1],
+        "blobs": [blob],
+        "blobVersionedHashes": sidecar.versioned_hashes().collect::<Vec<_>>(),
+        "maxFeePerBlobGas": "0x2540be400",
+    });
+    for method in ["eth_estimateGas", "eth_call"] {
+        provider.client().request::<_, Value>(method, (&request,)).await.unwrap();
+    }
+
+    for method in ["eth_sendTransaction", "eth_signTransaction", "eth_fillTransaction"] {
+        let request = json!({
+            "from": accounts[0],
+            "to": accounts[1],
+            "blobs": [blob],
+            "maxFeePerBlobGas": "0x2540be400",
+        });
+        let error = provider.client().request::<_, Value>(method, (request,)).await.unwrap_err();
+        let error = error.as_error_resp().unwrap();
+        assert_eq!(error.code, -32602, "{method}");
+        assert_eq!(error.message, "blobs require commitments and proofs", "{method}");
+    }
+    assert_eq!(provider.get_block_number().await.unwrap(), 0);
+
+    // A blob fee cap alone still builds an EIP-1559 transaction.
+    let request = json!({
+        "from": accounts[0],
+        "to": accounts[1],
+        "maxFeePerBlobGas": "0x2540be400",
+    });
+    let hash: B256 = provider.client().request("eth_sendTransaction", (request,)).await.unwrap();
+    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    assert_eq!(receipt.inner.inner.r#type, 2);
+}
