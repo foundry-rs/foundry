@@ -2169,3 +2169,495 @@ Explored [..]
 "#]]);
     }
 }
+
+#[forgetest]
+fn equivalence_proves_nested_symbolic_length_keccak_congruence(prj: _, cmd: _) {
+    prj.add_source(
+        "SymbolicLenKeccak.sol",
+        r#"
+contract ShortStringDomainA {
+    uint256 internal constant DOMAIN_TYPEHASH =
+        0x8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f;
+
+    string internal _name;
+
+    function domainSeparator() external view returns (bytes32 out) {
+        assembly {
+            let slotVal := sload(_name.slot)
+            if and(slotVal, 1) { revert(0, 0) }
+            let len := shr(1, and(slotVal, 0xff))
+            // Wider pre-hash upper bound gives a 32-byte symbolic buffer (vs 31 in B), while the
+            // post-hash check keeps the exact same `len <= 31` domain.
+            if gt(len, 32) { revert(0, 0) }
+
+            // Clean trailing bytes in scratch memory.
+            mstore(0x80, 0)
+            mstore(0x80, and(slotVal, not(0xff)))
+            let nameHash := keccak256(0x80, len)
+            if eq(len, 32) { revert(0, 0) }
+
+            mstore(0xa0, DOMAIN_TYPEHASH)
+            mstore(0xc0, nameHash)
+            mstore(0xe0, chainid())
+            mstore(0x100, address())
+            out := keccak256(0xa0, 0x80)
+        }
+    }
+
+    function pinnedFourByteHash() external view returns (bytes32 out) {
+        assembly {
+            let slotVal := sload(_name.slot)
+            if and(slotVal, 1) { revert(0, 0) }
+            let len := shr(1, and(slotVal, 0xff))
+            if gt(len, 31) { revert(0, 0) }
+
+            mstore(0x80, slotVal)
+            let inner := keccak256(0x80, len)
+            if iszero(eq(len, 4)) { revert(0, 0) }
+            mstore(0xa0, DOMAIN_TYPEHASH)
+            mstore(0xc0, inner)
+            out := keccak256(0xa0, 0x40)
+        }
+    }
+
+    function pinnedFourByteDiff() external view returns (bytes32 out) {
+        assembly {
+            let slotVal := sload(_name.slot)
+            if and(slotVal, 1) { revert(0, 0) }
+            let len := shr(1, and(slotVal, 0xff))
+            if gt(len, 31) { revert(0, 0) }
+
+            mstore(0x80, slotVal)
+            let inner := keccak256(0x80, len)
+            if iszero(eq(len, 4)) { revert(0, 0) }
+            mstore(0xa0, DOMAIN_TYPEHASH)
+            mstore(0xc0, inner)
+            out := keccak256(0xa0, 0x40)
+        }
+    }
+
+    function pastSmallerCap(uint256 len, uint256 word0, uint256 word1) external pure returns (bytes32 out) {
+        assembly {
+            if gt(len, 64) { revert(0, 0) }
+            mstore(0x80, word0)
+            mstore(0xa0, word1)
+            let inner := keccak256(0x80, len)
+            mstore(0xc0, DOMAIN_TYPEHASH)
+            mstore(0xe0, inner)
+            out := keccak256(0xc0, 0x40)
+        }
+    }
+
+    function cap128(uint256 len, uint256 w0, uint256 w1) external pure returns (bytes32 out) {
+        assembly {
+            if gt(len, 128) { revert(0, 0) }
+            mstore(0x80, add(w0, w1))
+            mstore(0xa0, 0)
+            mstore(0xc0, 0)
+            mstore(0xe0, 0)
+            let inner := keccak256(0x80, len)
+            mstore(0x120, DOMAIN_TYPEHASH)
+            mstore(0x140, inner)
+            out := xor(keccak256(0x120, 0x40), 1)
+        }
+    }
+
+    function cap129(uint256 len, uint256 w0, uint256 w1) external pure returns (bytes32 out) {
+        assembly {
+            if gt(len, 129) { revert(0, 0) }
+            mstore(0x80, add(w0, w1))
+            mstore(0xa0, 0)
+            mstore(0xc0, 0)
+            mstore(0xe0, 0)
+            mstore(0x100, 0)
+            let inner := keccak256(0x80, len)
+            mstore(0x140, DOMAIN_TYPEHASH)
+            mstore(0x160, inner)
+            out := xor(keccak256(0x140, 0x40), 1)
+        }
+    }
+
+    function twoPairRefinement(uint256 x, uint256 y, uint256 z, uint256 len1, uint256 len2) external pure returns (uint256 out) {
+        assembly {
+            if gt(len1, 31) { revert(0, 0) }
+            if gt(len2, 31) { revert(0, 0) }
+            mstore(0x80, add(x, y))
+            let h1 := keccak256(0x80, len1)
+            mstore(0x80, add(y, z))
+            let h2 := keccak256(0x80, len2)
+            out := xor(h1, h2)
+        }
+    }
+
+    function manySymHashes(uint256 x, uint256 y, uint256 z, uint256 len) external pure returns (uint256 out) {
+        assembly {
+            if iszero(len) { revert(0, 0) }
+            if gt(len, 31) { revert(0, 0) }
+            let acc := 0
+            for { let i := 0 } lt(i, 70) { i := add(i, 1) } {
+                mstore(0x80, add(z, i))
+                acc := xor(acc, keccak256(0x80, len))
+            }
+            mstore(0x80, add(x, y))
+            out := and(keccak256(0x80, 32), acc)
+        }
+    }
+
+    function threeGuardsBeforeDivergence(
+        uint256 z,
+        uint256 w,
+        uint256 len,
+        uint256 trigger
+    ) external pure returns (uint256 out) {
+        assembly {
+            if iszero(len) { revert(0, 0) }
+            if gt(len, 31) { revert(0, 0) }
+            let m0 := add(z, w)
+            let m1 := add(or(z, w), and(z, w))
+            for { let g := 0 } lt(g, 3) { g := add(g, 1) } {
+                let off := mul(g, 100)
+                let a := 0
+                let b := 0
+                for { let i := 0 } lt(i, 5) { i := add(i, 1) } {
+                    mstore(0x80, add(add(m0, off), i))
+                    a := xor(a, keccak256(0x80, len))
+                    mstore(0x80, add(add(m1, off), i))
+                    b := xor(b, keccak256(0x80, len))
+                }
+                if iszero(eq(a, b)) {
+                    mstore(0, 0)
+                    return(0, 32)
+                }
+            }
+            if eq(trigger, 7) { out := 1 }
+        }
+    }
+}
+
+contract ShortStringDomainB {
+    uint256 internal constant DOMAIN_TYPEHASH =
+        0x8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f;
+
+    string internal _name;
+
+    function domainSeparator() external view returns (bytes32 out) {
+        assembly {
+            let slotVal := sload(_name.slot)
+            if and(slotVal, 1) { revert(0, 0) }
+            let len := div(and(slotVal, 0xff), 2)
+            if gt(len, 31) { revert(0, 0) }
+
+            // Non-zero trailing byte at index 31 (past `len`).
+            mstore(0x80, or(and(slotVal, not(0xff)), 0xaa))
+            let nameHash := keccak256(0x80, len)
+
+            mstore(0xa0, DOMAIN_TYPEHASH)
+            mstore(0xc0, nameHash)
+            mstore(0xe0, chainid())
+            mstore(0x100, address())
+            out := keccak256(0xa0, 0x80)
+        }
+    }
+
+    function pinnedFourByteHash() external view returns (bytes32 out) {
+        assembly {
+            let slotVal := sload(_name.slot)
+            if and(slotVal, 1) { revert(0, 0) }
+            let len := div(and(slotVal, 0xff), 2)
+            if iszero(eq(len, 4)) { revert(0, 0) }
+
+            // Constant 4-byte length paired with the symbolic-length hash above.
+            mstore(0x80, slotVal)
+            let inner := keccak256(0x80, 4)
+            mstore(0xa0, DOMAIN_TYPEHASH)
+            mstore(0xc0, inner)
+            out := keccak256(0xa0, 0x40)
+        }
+    }
+
+    function pinnedFourByteDiff() external view returns (bytes32 out) {
+        assembly {
+            let slotVal := sload(_name.slot)
+            if and(slotVal, 1) { revert(0, 0) }
+            let len := div(and(slotVal, 0xff), 2)
+            if iszero(eq(len, 4)) { revert(0, 0) }
+
+            // Constant 5-byte length diverges from the 4-byte symbolic-length hash above.
+            mstore(0x80, slotVal)
+            let inner := keccak256(0x80, 5)
+            mstore(0xa0, DOMAIN_TYPEHASH)
+            mstore(0xc0, inner)
+            out := keccak256(0xa0, 0x40)
+        }
+    }
+
+    function pastSmallerCap(uint256 len, uint256 word0, uint256 word1) external pure returns (bytes32 out) {
+        assembly {
+            if gt(len, 64) { revert(0, 0) }
+            mstore(0x80, word0)
+            // Flip byte 32 so `len <= 32` matches while `len >= 33` diverges.
+            mstore(0xa0, xor(word1, shl(248, 1)))
+            let inner := keccak256(0x80, len)
+            mstore(0xc0, DOMAIN_TYPEHASH)
+            mstore(0xe0, inner)
+            out := keccak256(0xc0, 0x40)
+        }
+    }
+
+    function cap128(uint256 len, uint256 w0, uint256 w1) external pure returns (bytes32 out) {
+        assembly {
+            if gt(len, 128) { revert(0, 0) }
+            mstore(0x80, add(or(w0, w1), and(w0, w1)))
+            mstore(0xa0, 0)
+            mstore(0xc0, 0)
+            mstore(0xe0, 0)
+            let inner := keccak256(0x80, len)
+            mstore(0x120, DOMAIN_TYPEHASH)
+            mstore(0x140, inner)
+            out := xor(keccak256(0x120, 0x40), 1)
+        }
+    }
+
+    function cap129(uint256 len, uint256 w0, uint256 w1) external pure returns (bytes32 out) {
+        assembly {
+            if gt(len, 129) { revert(0, 0) }
+            mstore(0x80, add(or(w0, w1), and(w0, w1)))
+            mstore(0xa0, 0)
+            mstore(0xc0, 0)
+            mstore(0xe0, 0)
+            mstore(0x100, 0)
+            let inner := keccak256(0x80, len)
+            mstore(0x140, DOMAIN_TYPEHASH)
+            mstore(0x160, inner)
+            out := xor(keccak256(0x140, 0x40), 1)
+        }
+    }
+
+    function twoPairRefinement(uint256 x, uint256 y, uint256 z, uint256 len1, uint256 len2) external pure returns (uint256 out) {
+        assembly {
+            if gt(len1, 31) { revert(0, 0) }
+            if gt(len2, 31) { revert(0, 0) }
+            mstore(0x80, add(or(x, y), and(x, y)))
+            let h1 := keccak256(0x80, len1)
+            mstore(0x80, add(or(y, z), and(y, z)))
+            let h2 := keccak256(0x80, len2)
+            out := xor(h1, h2)
+        }
+    }
+
+    function manySymHashes(uint256 x, uint256 y, uint256 z, uint256 len) external pure returns (uint256 out) {
+        assembly {
+            if iszero(len) { revert(0, 0) }
+            if gt(len, 31) { revert(0, 0) }
+            let acc := 0
+            for { let i := 0 } lt(i, 70) { i := add(i, 1) } {
+                mstore(0x80, add(z, i))
+                acc := xor(acc, keccak256(0x80, len))
+            }
+            mstore(0x80, add(or(x, y), and(x, y)))
+            out := and(keccak256(0x80, 32), acc)
+        }
+    }
+
+    function threeGuardsBeforeDivergence(
+        uint256 z,
+        uint256 w,
+        uint256 len,
+        uint256 trigger
+    ) external pure returns (uint256 out) {
+        assembly {
+            if iszero(len) { revert(0, 0) }
+            if gt(len, 31) { revert(0, 0) }
+            let m0 := add(z, w)
+            let m1 := add(or(z, w), and(z, w))
+            for { let g := 0 } lt(g, 3) { g := add(g, 1) } {
+                let off := mul(g, 100)
+                let a := 0
+                let b := 0
+                for { let i := 0 } lt(i, 5) { i := add(i, 1) } {
+                    mstore(0x80, add(add(m0, off), i))
+                    a := xor(a, keccak256(0x80, len))
+                    mstore(0x80, add(add(m1, off), i))
+                    b := xor(b, keccak256(0x80, len))
+                }
+                if iszero(eq(a, b)) {
+                    mstore(0, 0)
+                    return(0, 32)
+                }
+            }
+            if eq(trigger, 7) { out := 2 }
+        }
+    }
+}
+
+contract ShortStringDomainDiffByte {
+    uint256 internal constant DOMAIN_TYPEHASH =
+        0x8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f;
+
+    string internal _name;
+
+    function domainSeparator() external view returns (bytes32 out) {
+        assembly {
+            let slotVal := sload(_name.slot)
+            if and(slotVal, 1) { revert(0, 0) }
+            let len := div(and(slotVal, 0xff), 2)
+            if gt(len, 31) { revert(0, 0) }
+
+            // Flip the leading byte so non-empty strings hash differently.
+            mstore(0x80, xor(and(slotVal, not(0xff)), shl(248, 1)))
+            let nameHash := keccak256(0x80, len)
+
+            mstore(0xa0, DOMAIN_TYPEHASH)
+            mstore(0xc0, nameHash)
+            mstore(0xe0, chainid())
+            mstore(0x100, address())
+            out := keccak256(0xa0, 0x80)
+        }
+    }
+}
+
+contract ShortStringDomainDiffLen {
+    uint256 internal constant DOMAIN_TYPEHASH =
+        0x8b73c3c69bb8fe3d512ecc4cf759cc79239f7b179b0ffacaa9a75d522b39400f;
+
+    string internal _name;
+
+    function domainSeparator() external view returns (bytes32 out) {
+        assembly {
+            let slotVal := sload(_name.slot)
+            if and(slotVal, 1) { revert(0, 0) }
+            let len := div(and(slotVal, 0xff), 2)
+            if gt(len, 31) { revert(0, 0) }
+
+            mstore(0x80, and(slotVal, not(0xff)))
+            let nameHash := keccak256(0x80, add(len, 1))
+
+            mstore(0xa0, DOMAIN_TYPEHASH)
+            mstore(0xc0, nameHash)
+            mstore(0xe0, chainid())
+            mstore(0x100, address())
+            out := keccak256(0xa0, 0x80)
+        }
+    }
+}
+"#,
+    );
+    let [a, b, diff_byte, diff_len] = deployed_bytecodes(
+        &mut cmd,
+        [
+            "ShortStringDomainA",
+            "ShortStringDomainB",
+            "ShortStringDomainDiffByte",
+            "ShortStringDomainDiffLen",
+        ],
+    );
+
+    // Nested symbolic-length `keccak256` with different length expressions and dirty padding past
+    // `len` still proves equivalent via lazy bounded symbolic-length hash congruence.
+    assert_equivalent(&mut cmd, &a, &b, &["--sig", "domainSeparator()", "--value", "0"]);
+
+    // Pairing a symbolic-length `keccak256` with a constant-length `keccak256` when the path fixes
+    // the length also proves equivalent.
+    assert_equivalent(&mut cmd, &a, &b, &["--sig", "pinnedFourByteHash()", "--value", "0"]);
+
+    // Negative controls: flipping an in-range byte, shifting the hashed length, disagreeing on a
+    // symbolic-vs-constant length, or differing past byte 32 must all produce concrete
+    // counterexamples.
+    not_equivalent(&mut cmd, &a, &diff_byte, &["--sig", "domainSeparator()", "--value", "0"]);
+    not_equivalent(&mut cmd, &a, &diff_len, &["--sig", "domainSeparator()", "--value", "0"]);
+    not_equivalent(&mut cmd, &a, &b, &["--sig", "pinnedFourByteDiff()", "--value", "0"]);
+    not_equivalent(
+        &mut cmd,
+        &a,
+        &b,
+        &["--sig", "pastSmallerCap(uint256,uint256,uint256)", "--value", "0"],
+    );
+
+    // Boundary: 128-byte symbolic-length buffers are refined, while 129-byte buffers stay
+    // unconstrained (not starved, and never falsely proved).
+    assert_equivalent(
+        &mut cmd,
+        &a,
+        &b,
+        &["--sig", "cap128(uint256,uint256,uint256)", "--value", "0"],
+    );
+    equivalence(&mut cmd, &a, &b, &["--sig", "cap129(uint256,uint256,uint256)", "--value", "0"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): solver model does not satisfy path constraints involving symbolic Keccak heuristic[..]
+
+"#]]);
+
+    // Multi-pair lazy refinement: two independent symbolic-length pairs XORed together both
+    // require congruence refinement to prove equivalence.
+    assert_equivalent(
+        &mut cmd,
+        &a,
+        &b,
+        &["--sig", "twoPairRefinement(uint256,uint256,uint256,uint256,uint256)", "--value", "0"],
+    );
+
+    // Regression against eager quadratic axiom blowup and constant-length budget starvation:
+    // 70 coupled symbolic-length `keccak256` hashes close on the eager constant-length axiom
+    // without starving it or emitting eager symbolic-length byte clauses.
+    assert_equivalent(
+        &mut cmd,
+        &a,
+        &b,
+        &["--sig", "manySymHashes(uint256,uint256,uint256,uint256)", "--value", "0"],
+    );
+
+    // Regression: slow multi-pair symbolic-length refinement guards must hit the bounded
+    // refinement budget and fall back cleanly so a reachable divergence still reports a concrete
+    // counterexample instead of timing out.
+    not_equivalent(
+        &mut cmd,
+        &a,
+        &b,
+        &["--sig", "threeGuardsBeforeDivergence(uint256,uint256,uint256,uint256)", "--value", "0"],
+    );
+    not_equivalent(
+        &mut cmd,
+        &a,
+        &b,
+        &[
+            "--sig",
+            "threeGuardsBeforeDivergence(uint256,uint256,uint256,uint256)",
+            "--value",
+            "0",
+            "--timeout",
+            "3",
+        ],
+    );
+
+    // Regression: invoking z3 by absolute path (not plain `z3`) must not send `(get-model)` on an
+    // `unsat` query during symbolic-length refinement.
+    let z3_name = if cfg!(windows) { "z3.exe" } else { "z3" };
+    if let Some(z3_path) = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|dir| dir.join(z3_name))
+        .find(|path| path.is_file())
+    {
+        let z3_path = z3_path.to_string_lossy().into_owned();
+        assert_equivalent(
+            &mut cmd,
+            &a,
+            &b,
+            &["--sig", "cap128(uint256,uint256,uint256)", "--value", "0", "--solver", &z3_path],
+        );
+        assert_equivalent(
+            &mut cmd,
+            &a,
+            &b,
+            &[
+                "--sig",
+                "manySymHashes(uint256,uint256,uint256,uint256)",
+                "--value",
+                "0",
+                "--solver",
+                &z3_path,
+            ],
+        );
+    }
+}

@@ -161,18 +161,18 @@ impl<'a> DigestNode<'a> {
 ///
 /// Symbolic expressions form a DAG, so recursively evaluating both operands without caching can
 /// revisit the same node exponentially many times.
-struct ModelEvaluator<'a, M: ?Sized> {
+pub(crate) struct ModelEvaluator<'a, M: ?Sized> {
     model: &'a M,
     words: HashMap<SymExpr, U256>,
     bools: HashMap<SymBoolExpr, bool>,
 }
 
 impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
-    fn new(model: &'a M) -> Self {
+    pub(crate) fn new(model: &'a M) -> Self {
         Self { model, words: HashMap::default(), bools: HashMap::default() }
     }
 
-    fn eval_word(&mut self, expr: &SymExpr) -> Result<U256, SymbolicError> {
+    pub(crate) fn eval_word(&mut self, expr: &SymExpr) -> Result<U256, SymbolicError> {
         let kind = expr.kind();
         if let Some(var) = kind.get_eval_var() {
             if let Some(value) = self.model.value(var).or_else(|| self.words.get(expr).copied()) {
