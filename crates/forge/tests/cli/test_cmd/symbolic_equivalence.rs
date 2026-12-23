@@ -2169,3 +2169,138 @@ Explored [..]
 "#]]);
     }
 }
+
+#[forgetest]
+fn equivalence_canonicalizes_packed_bitfield_extractions(prj: _, cmd: _) {
+    prj.add_source(
+        "BitfieldExtract.sol",
+        r#"
+contract ShiftPairExtract {
+    uint256 slot;
+
+    function packedFields() external view returns (uint256 out) {
+        assembly {
+            let s := sload(0)
+            let low := and(s, 0xffffffffffffffff)
+            let mid := shr(224, shl(160, s))
+            let high := shr(240, shl(144, s))
+            if lt(timestamp(), mid) { revert(0, 0) }
+            out := add(low, mul(sub(timestamp(), mid), mul(high, 10000)))
+        }
+    }
+
+    function leftLargerThanRight() external view returns (uint256 out) {
+        assembly {
+            let s := sload(0)
+            out := shr(64, shl(96, s))
+        }
+    }
+
+    function bitSmear() external view returns (uint256 out) {
+        assembly {
+            let a := sload(0)
+            let b := a
+            for { let i := 0 } lt(i, 22) { i := add(i, 1) } {
+                a := or(a, shr(1, a))
+                b := or(b, shl(1, b))
+            }
+            out := xor(shr(1, a), shr(1, b))
+        }
+    }
+}
+
+contract ShiftMaskExtract {
+    uint256 slot;
+
+    function packedFields() external view returns (uint256 out) {
+        assembly {
+            let s := sload(0)
+            let low := and(s, 0xffffffffffffffff)
+            let mid := and(shr(64, s), 0xffffffff)
+            let high := and(shr(96, s), 0xffff)
+            if lt(timestamp(), mid) { revert(0, 0) }
+            out := add(low, mul(sub(timestamp(), mid), mul(high, 10000)))
+        }
+    }
+
+    function leftLargerThanRight() external view returns (uint256 out) {
+        assembly {
+            let s := sload(0)
+            out := and(s, 0xffffffffffffffffffffffffffffffffffffffffffffffff)
+        }
+    }
+
+    function bitSmear() external view returns (uint256 out) {
+        assembly {
+            let a := sload(0)
+            let b := a
+            for { let i := 0 } lt(i, 22) { i := add(i, 1) } {
+                a := or(a, shr(1, a))
+                b := or(b, shl(1, b))
+            }
+            out := xor(shr(1, a), shr(1, b))
+        }
+    }
+}
+
+contract ShiftPairOffByOne {
+    uint256 slot;
+
+    function packedFields() external view returns (uint256 out) {
+        assembly {
+            let s := sload(0)
+            let low := and(s, 0xffffffffffffffff)
+            let mid := shr(225, shl(160, s))
+            let high := shr(240, shl(144, s))
+            if lt(timestamp(), mid) { revert(0, 0) }
+            out := add(low, mul(sub(timestamp(), mid), mul(high, 10000)))
+        }
+    }
+}
+"#,
+    );
+    let [shift_pair, shift_mask, off_by_one] =
+        deployed_bytecodes(&mut cmd, ["ShiftPairExtract", "ShiftMaskExtract", "ShiftPairOffByOne"]);
+
+    // `(s << l) >> r` and `(s >> (r - l)) & low_mask(256 - r)` canonicalize to one expression,
+    // proving the nonlinear product without SMT queries.
+    let packed = equivalence(
+        &mut cmd,
+        &shift_pair,
+        &shift_mask,
+        &["--sig", "packedFields()", "--value", "0", "--json"],
+    )
+    .assert_success()
+    .get_output()
+    .stdout_lossy();
+    let packed: serde_json::Value = serde_json::from_str(packed.trim()).unwrap();
+    assert_eq!(packed["status"], "equivalent", "{packed}");
+    assert_eq!(packed["stats"]["smt_queries"], 0, "{packed}");
+
+    // Negative controls: off-by-one shift width and `l > r` must still be refuted rather than
+    // falsely canonicalized.
+    for (sig, lhs) in [("packedFields()", &off_by_one), ("leftLargerThanRight()", &shift_pair)] {
+        let diff =
+            equivalence(&mut cmd, lhs, &shift_mask, &["--sig", sig, "--value", "0", "--json"])
+                .assert_failure()
+                .get_output()
+                .stdout_lossy();
+        let diff: serde_json::Value = serde_json::from_str(diff.trim()).unwrap();
+        assert_eq!(diff["status"], "not_equivalent", "{sig}: {diff}");
+    }
+
+    // Regression: recursive shift folds must not distribute over OR chains (`x |= x >> 1` /
+    // `x |= x << 1`) and cause exponential blowup.
+    let smear = equivalence(
+        &mut cmd,
+        &shift_pair,
+        &shift_mask,
+        &["--sig", "bitSmear()", "--value", "0", "--json"],
+    )
+    .assert_success()
+    .get_output()
+    .stdout_lossy();
+    let smear: serde_json::Value = serde_json::from_str(smear.trim()).unwrap();
+    assert_eq!(smear["status"], "equivalent", "{smear}");
+    assert_eq!(smear["stats"]["smt_queries"], 0, "{smear}");
+}

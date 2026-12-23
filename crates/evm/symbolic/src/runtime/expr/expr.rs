@@ -1287,6 +1287,10 @@ impl SymExpr {
     }
 
     fn shr_const(cx: &mut SymCx, expr: Self, shift: U256) -> Self {
+        Self::shr_const_inner(cx, expr, shift, true)
+    }
+
+    fn shr_const_inner(cx: &mut SymCx, expr: Self, shift: U256, distribute: bool) -> Self {
         if shift.is_zero() {
             // `a >> 0 => a`.
             return expr;
@@ -1303,21 +1307,27 @@ impl SymExpr {
         }
 
         if let SymExprKind::BinOp(SymBinOp::Shl, inner, left_shift) = expr.kind()
-            && left_shift.as_const() == Some(U256::from(shift))
+            && let Some(left_shift) = left_shift.as_const().and_then(|v| usize::try_from(v).ok())
+            && left_shift <= shift
         {
-            if inner.unsigned_bits() <= 256 - shift {
-                // `(a << n) >> n => a`.
-                return inner.clone();
+            let right = if left_shift == shift {
+                inner.clone()
+            } else {
+                Self::shr_const_inner(cx, inner.clone(), U256::from(shift - left_shift), false)
+            };
+            if right.unsigned_bits() <= 256 - shift {
+                // `(a << l) >> r => a >> (r - l)` when high bits are already zero.
+                return right;
             }
-            // `(a << n) >> n => a & low_mask(256 - n)`.
-            return Self::and_const(cx, inner.clone(), mask_bits(U256::MAX, 256 - shift));
+            // `(a << l) >> r => (a >> (r - l)) & low_mask(256 - r)`.
+            return Self::and_const(cx, right, mask_bits(U256::MAX, 256 - shift));
         }
 
-        if let SymExprKind::BinOp(SymBinOp::Or, left, right) = expr.kind() {
+        if distribute && let SymExprKind::BinOp(SymBinOp::Or, left, right) = expr.kind() {
             // Distribute only when it collapses part of the OR; expanding broad
             // bit-smearing chains eagerly makes SMT CSE much larger.
-            let left = Self::shr_const(cx, left.clone(), U256::from(shift));
-            let right = Self::shr_const(cx, right.clone(), U256::from(shift));
+            let left = Self::shr_const_inner(cx, left.clone(), U256::from(shift), true);
+            let right = Self::shr_const_inner(cx, right.clone(), U256::from(shift), true);
             if left.as_const().is_some_and(|value| value.is_zero()) {
                 return right;
             }
@@ -1937,10 +1947,14 @@ impl SymExpr {
         let bits = (31 - index) * 8;
         let shift = Self::constant(cx, U256::from(bits));
         let shifted = match self.kind() {
-            // `(a << n) >> n` stays a shift.
+            // Keep `(a << l) >> bits` uncanonicalized for `l <= bits` so all extracted bytes share
+            // `a << l` as their source, except when `l == bits` and `a` fits without masking.
             SymExprKind::BinOp(SymBinOp::Shl, inner, left_shift)
-                if left_shift.as_const() == Some(U256::from(bits))
-                    && inner.unsigned_bits() > 256 - bits =>
+                if bits != 0
+                    && left_shift.as_const().and_then(|v| usize::try_from(v).ok()).is_some_and(
+                        |l| l <= bits && (l < bits || inner.unsigned_bits() > 256 - bits),
+                    )
+                    && self.unsigned_bits() > bits =>
             {
                 Self::from_kind(cx, SymExprKind::BinOp(SymBinOp::Shr, self.clone(), shift))
             }

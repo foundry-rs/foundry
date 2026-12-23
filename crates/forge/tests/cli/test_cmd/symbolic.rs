@@ -13310,6 +13310,29 @@ contract FullPrecisionMulDivTest {
             for { let i := 0 } lt(i, 32) { i := add(i, 1) } { y := or(y, shl(mul(8, sub(31, i)), byte(i, w))) }
         }
         assert(y == w);
+
+        uint256 r;
+        uint256 ry;
+        assembly ("memory-safe") {
+            r := shr(3, x)
+            for { let i := 0 } lt(i, 32) { i := add(i, 1) } { ry := or(ry, shl(mul(8, sub(31, i)), byte(i, r))) }
+        }
+        assert(ry == r);
+
+        uint256 m;
+        uint256 my;
+        assembly ("memory-safe") {
+            m := and(shr(64, x), 0xffffffff)
+            for { let i := 0 } lt(i, 32) { i := add(i, 1) } { my := or(my, shl(mul(8, sub(31, i)), byte(i, m))) }
+        }
+        assert(my == m);
+
+        uint256 sw = uint160(x >> 64);
+        uint256 sr;
+        for (uint256 k; k < 256; k += 8) {
+            sr |= uint256(uint8(sw >> k)) << k;
+        }
+        assert(sr == sw);
     }
 
     function low128(uint256 x) internal pure returns (uint256 y) {
