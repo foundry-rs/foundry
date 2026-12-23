@@ -124,7 +124,8 @@ pub struct EvmOpts {
     #[serde(skip)]
     pub deal_warning: Option<(&'static str, Arc<Once>)>,
 
-    /// Fail tests that retain a successful call or creation with nonzero native value.
+    /// Fail tests that retain a successful call, creation or self-destruct with nonzero native
+    /// value.
     #[serde(skip)]
     pub deny_native_value: bool,
 

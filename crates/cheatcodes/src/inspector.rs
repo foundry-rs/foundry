@@ -2631,6 +2631,13 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
+    /// Called after `contract` self-destructs, with the balance it held.
+    pub fn selfdestruct_hook(&mut self, contract: &Address, target: &Address, value: &U256) {
+        // A contract that names itself as the target pays nobody.
+        self.unexpected_native_value |=
+            self.core.config.evm_opts.deny_native_value && contract != target && !value.is_zero();
+    }
+
     /// Called after a call message executes.
     pub fn call_end_hook(
         &mut self,

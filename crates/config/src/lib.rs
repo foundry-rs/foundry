@@ -1126,10 +1126,11 @@ pub struct Config {
     pub initial_balance: U256,
     /// Fail Tempo tests that successfully use nonzero native value.
     ///
-    /// `forge test` and `forge fuzz run` check `CALL`, `CALLCODE`, `CREATE` and `CREATE2`,
-    /// ignoring rolled-back operations. Funding an account with `vm.deal` alone is allowed.
-    /// Symbolic tests do not support this check. Use `--tempo.deny-native-value=false` to
-    /// disable it for a single run.
+    /// `forge test` and `forge fuzz run` check `CALL`, `CALLCODE`, `CREATE`, `CREATE2` and
+    /// `SELFDESTRUCT` to another account, ignoring rolled-back operations. Funding an account
+    /// with `vm.deal` alone is allowed. Symbolic tests do not support this check, and tests on
+    /// other networks ignore it. It applies to a whole run, so inline config cannot change it.
+    /// Use `--tempo.deny-native-value=false` to disable it for a single run.
     #[serde(default)]
     pub deny_tempo_native_value: bool,
     /// The `block.number` value during local EVM execution.

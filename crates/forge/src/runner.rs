@@ -36,7 +36,7 @@ use evm2::{
     evm::{Cache, InMemoryDB},
     interpreter::{InstrStop, op as opcode},
 };
-use eyre::Result;
+use eyre::{Result, ensure};
 use foundry_common::{
     LIBRARY_DEPLOYER, TestFunctionExt, TestFunctionKind, contracts::ContractsByAddress,
 };
@@ -396,7 +396,14 @@ pub(crate) fn inline_config_for(
     func: Option<&Function>,
 ) -> Result<Config> {
     let function = func.map(|f| f.name.as_str()).unwrap_or("");
-    Ok(config.merge_inline_provider(inline_config.provide(contract_name, function))?)
+    let merged = config.merge_inline_provider(inline_config.provide(contract_name, function))?;
+    // Each network pass resolves this check once, so an inline value would have no effect.
+    ensure!(
+        merged.deny_tempo_native_value == config.deny_tempo_native_value,
+        "deny_tempo_native_value cannot be changed in inline config; set it in foundry.toml or \
+         pass --tempo.deny-native-value"
+    );
+    Ok(merged)
 }
 
 /// Returns whether predicates can share a concrete campaign. Symbolic execution checks one
@@ -2245,7 +2252,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     && !is_optimization_invariant(func)))
         {
             self.result.single_fail(Some(
-                "--tempo.deny-native-value is not supported with symbolic execution".into(),
+                "deny_tempo_native_value (--tempo.deny-native-value) is not supported with \
+                 symbolic execution"
+                    .into(),
             ));
             return self.result;
         }

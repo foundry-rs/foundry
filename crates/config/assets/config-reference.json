@@ -2526,7 +2526,7 @@
         "DAPP_DENY_TEMPO_NATIVE_VALUE",
         "DAPP_TEST_DENY_TEMPO_NATIVE_VALUE"
       ],
-      "description": "Fail Tempo tests that successfully use nonzero native value.\n\n`forge test` and `forge fuzz run` check `CALL`, `CALLCODE`, `CREATE` and `CREATE2`,\nignoring rolled-back operations. Funding an account with `vm.deal` alone is allowed.\nSymbolic tests do not support this check. Use `--tempo.deny-native-value=false` to\ndisable it for a single run."
+      "description": "Fail Tempo tests that successfully use nonzero native value.\n\n`forge test` and `forge fuzz run` check `CALL`, `CALLCODE`, `CREATE`, `CREATE2` and\n`SELFDESTRUCT` to another account, ignoring rolled-back operations. Funding an account\nwith `vm.deal` alone is allowed. Symbolic tests do not support this check, and tests on\nother networks ignore it. It applies to a whole run, so inline config cannot change it.\nUse `--tempo.deny-native-value=false` to disable it for a single run."
     },
     {
       "key": "block_number",
