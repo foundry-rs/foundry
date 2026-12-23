@@ -1310,15 +1310,75 @@ impl SymbolicExecutor {
                 if state.is_static {
                     return Ok(self.exceptional_halt(state));
                 }
+                let beneficiary_peek = state.stack.peek(0)?.clone();
+                let mut free_targets = self.known_guarded_words(
+                    executor,
+                    state,
+                    std::slice::from_ref(&beneficiary_peek),
+                    Vec::new(),
+                    false,
+                );
+                free_targets = self.known_pranked_words(
+                    executor,
+                    state,
+                    std::slice::from_ref(&beneficiary_peek),
+                    free_targets,
+                );
+                if !free_targets.is_empty() {
+                    self.guard_free_address_words(state, &free_targets);
+                    let pre_step_state = state.clone();
+                    let step_pc = state.pc.saturating_sub(1);
+                    for (write_target, candidates) in &free_targets {
+                        if self.branch_free_address_write_if_needed(
+                            executor,
+                            state,
+                            worklist,
+                            &pre_step_state,
+                            step_pc,
+                            write_target,
+                            candidates,
+                        )? {
+                            return Ok(StepOutcome::Forked);
+                        }
+                    }
+                    state.settle_fixed_addresses(&mut self.cx, executor)?;
+                }
                 let spec_id = executor.spec_id;
                 // A fresh symbolic beneficiary slot never aliases an existing account, so the
                 // credit would ignore the balance the beneficiary already holds.
+                let beneficiary_pre_state = state.clone();
                 let beneficiary = state.stack.pop()?.address_operand(&mut self.cx);
-                let beneficiary = word_to_address(state.expect_constrained_word(
-                    &mut self.cx,
-                    beneficiary,
-                    "symbolic SELFDESTRUCT beneficiary",
-                )?);
+                let beneficiary = if let Some(word) =
+                    state.constrained_word(&mut self.cx, &beneficiary)
+                {
+                    word_to_address(word)
+                } else if state.world.is_pranked_address(&beneficiary) {
+                    // A pranked beneficiary already forked over every known concrete account
+                    // above; also record and fork any alias or ITE split against existing
+                    // symbolic address slots before resolving to its representative slot.
+                    self.cx.start_recording_concrete_ite_split();
+                    let address = state.alias_pranked_address(&mut self.cx, executor, beneficiary);
+                    let recorded_alias_split = self.cx.finish_recording_address_alias_split();
+                    let recorded_split = self.cx.finish_recording_concrete_ite_split();
+                    if let Some((canonical, existing_words)) = recorded_alias_split {
+                        self.fork_current_step_on_address_aliases(
+                            &beneficiary_pre_state,
+                            worklist,
+                            canonical,
+                            existing_words,
+                        );
+                        return Ok(StepOutcome::Forked);
+                    }
+                    if let Some(cond) = recorded_split
+                        && beneficiary_pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+                    {
+                        self.fork_current_step_on_condition(&beneficiary_pre_state, worklist, cond);
+                        return Ok(StepOutcome::Forked);
+                    }
+                    address
+                } else {
+                    return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
+                };
                 if spec_id < SpecId::CANCUN
                     || state.world.was_created_in_current_transaction(state.address)
                 {
