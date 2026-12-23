@@ -2,10 +2,7 @@
 
 use crate::result::{TestKind, TestOutcome, TestResult, TestStatus};
 use alloy_primitives::map::{HashMap, HashSet};
-use comfy_table::{
-    Attribute, Cell, Color, Row, Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
+use comfy_table::{Attribute, Cell, Color, Row, Table};
 use foundry_common::{fs, shell};
 use foundry_compilers::artifacts::Source;
 use foundry_evm::core::bytecode::InstIter;
@@ -43,12 +40,7 @@ pub struct CoverageSummaryReporter {
 
 impl Default for CoverageSummaryReporter {
     fn default() -> Self {
-        let mut table = Table::new();
-        if shell::is_markdown() {
-            table.load_style(ASCII_MARKDOWN);
-        } else {
-            table.load_style(ASCII_FULL.with_rounded_corners());
-        }
+        let mut table = shell::table();
 
         table.set_header(vec![
             Cell::new("File"),

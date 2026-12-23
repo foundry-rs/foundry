@@ -10,7 +10,7 @@ use alloy_primitives::{U256, hex};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use anvil::{NodeConfig, spawn};
-use foundry_common::tempo::{ALPHA_USD_ADDRESS, PATH_USD_ADDRESS};
+use foundry_common::tempo::{ALPHA_USD_ADDRESS, PATH_USD_ADDRESS, lane_nonce};
 use foundry_compilers::artifacts::{BytecodeHash, remappings::Remapping};
 use foundry_evm::hardfork::TempoHardfork;
 use foundry_test_utils::{
@@ -424,6 +424,29 @@ async fn create_pays_no_tempo_tip_by_default(prj: _, cmd: _) {
         let tx = provider.get_transaction_by_hash(hash).await.unwrap().unwrap();
         assert_eq!((tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()), (cap + tip, Some(tip)));
     }
+}
+
+// A deployment on a Tempo 2D nonce lane takes the lane's nonce, not the protocol nonce.
+#[forgetest_init]
+async fn create_uses_tempo_lane_nonce(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let rpc = handle.http_endpoint();
+    let sender = handle.dev_accounts().next().unwrap();
+    let pk = hex::encode(handle.dev_wallets().next().unwrap().credential().to_bytes());
+
+    // The first deployment moves the protocol nonce ahead of lane 3's.
+    for args in [&[][..], &["--tempo.nonce-key", "3"][..]] {
+        cmd.forge_fuse()
+            .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+            .args(["--rpc-url", &rpc, "--private-key", &pk, "--broadcast", "--timeout", "10"])
+            .args(args)
+            .assert_success();
+    }
+
+    assert_eq!(lane_nonce(&provider, sender, U256::from(3)).await.unwrap(), 1);
 }
 
 #[forgetest_init]

@@ -10,7 +10,8 @@ use alloy_consensus::{SignableTransaction, TxLegacy};
 use alloy_eips::{BlockId, eip2718::Encodable2718, eip4788::BEACON_ROOTS_ADDRESS};
 use alloy_genesis::Genesis;
 use alloy_network::{
-    AnyNetwork, EthereumWallet, ReceiptResponse, TransactionBuilder, TxSignerSync,
+    AnyNetwork, AnyTransactionReceipt, EthereumWallet, ReceiptResponse, TransactionBuilder,
+    TxSignerSync,
 };
 use alloy_primitives::{
     Address, B256, Bytes, TxKind, U256, address, bytes,
@@ -48,11 +49,120 @@ use anvil::{
     spawn,
 };
 use axum::{Json, Router, routing::post};
+use foundry_common::provider::RetryProviderWithSigner;
 use foundry_evm_core::constants::HARDHAT_CONSOLE_ADDRESS;
 use foundry_evm_hardforks::EthereumHardfork;
 use foundry_evm_networks::arbitrum;
 use foundry_primitives::FoundryNetwork;
 use serde_json::{Value, json};
+
+/// Sends `tx` and waits for its receipt.
+async fn send(
+    provider: &impl Provider<AnyNetwork>,
+    tx: impl Into<WithOtherFields<TransactionRequest>>,
+) -> AnyTransactionReceipt {
+    provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap()
+}
+
+/// Returns an HTTP provider that signs with the first dev account.
+fn deployer_provider(handle: &NodeHandle) -> RetryProviderWithSigner {
+    let wallet = handle.dev_wallets().next().unwrap();
+    http_provider_with_signer(&handle.http_endpoint(), EthereumWallet::from(wallet))
+}
+
+/// Signs `tx` with 21,000 gas and fixed EIP-1559 fees and returns its raw encoding.
+async fn sign_raw(api: &EthApi<FoundryNetwork>, tx: TransactionRequest) -> Vec<u8> {
+    let tx = tx
+        .with_gas_limit(21_000)
+        .max_fee_per_gas(20_000_000_000)
+        .max_priority_fee_per_gas(1_000_000_000);
+    let signed_tx = api.sign_transaction(WithOtherFields::new(tx)).await.unwrap();
+    hex::decode(&signed_tx[2..]).unwrap()
+}
+
+fn call_tracer() -> GethDebugTracingOptions {
+    GethDebugTracingOptions::default()
+        .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer))
+}
+
+/// Deploys `Multicall` and `SimpleStorage` with `provider` and returns a request from the second
+/// dev account that makes `Multicall` call `SimpleStorage.setValue("bar")`.
+async fn multicall_set_value_tx(
+    handle: &NodeHandle,
+    provider: &impl Provider<AnyNetwork>,
+) -> TransactionRequest {
+    let multicall = Multicall::deploy(provider).await.unwrap();
+    let storage = SimpleStorage::deploy(provider, "init value".to_string()).await.unwrap();
+    let call = Multicall::Call {
+        target: *storage.address(),
+        callData: storage.setValue("bar".to_string()).calldata().to_owned(),
+    };
+    TransactionRequest::default()
+        .from(handle.dev_wallets().nth(1).unwrap().address())
+        .to(*multicall.address())
+        .with_input(multicall.aggregate(vec![call]).calldata().to_owned())
+}
+
+/// The steps that the SLOAD/SSTORE JS tracers report for [`multicall_set_value_tx`].
+#[cfg(feature = "js-tracer")]
+const SET_VALUE_JS_STEPS: [&str; 11] = [
+    "547: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:0",
+    "    Result: 0",
+    "1907: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:1",
+    "    Result: 1",
+    "772: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:1",
+    "    Result: 1",
+    "835: SSTORE 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:44498830125527143464827115118378702402016761369235290884359940707316142178310 <- 1",
+    "919: SSTORE 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:0 <- 80084422859880547211683076133703299733277748156566366325829078699459944778998",
+    "712: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:0",
+    "    Result: 0",
+    "765: SSTORE 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:546584486846459126461364135121053344201067465379 <- 0",
+];
+
+/// Returns the strings of a JS tracer result that is an array, or nothing for any other result.
+#[cfg(feature = "js-tracer")]
+fn js_strings(trace: GethTrace) -> Vec<String> {
+    trace
+        .try_into_json_value()
+        .ok()
+        .and_then(|val| val.as_array().cloned())
+        .map(|arr| arr.into_iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default()
+}
+
+/// Asserts that each account in the prestate `trace` of [`multicall_set_value_tx`] matches the
+/// expected state, given the coinbase and sender balances.
+fn assert_set_value_prestate(trace: GethTrace, coinbase_balance: &str, sender_balance: &str) {
+    let expected = json!({
+        "0x0000000000000000000000000000000000000000": {"balance": coinbase_balance},
+        "0x5fbdb2315678afecb367f032d93f642f64180aa3": {"balance": "0x0", "nonce": 1},
+        "0x70997970c51812dc3a010c7d01b50e0d17dc79c8": {"balance": sender_balance},
+        "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512": {
+            "balance": "0x0",
+            "nonce": 1,
+            "storage": {
+                "0x0000000000000000000000000000000000000000000000000000000000000000": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                "0x0000000000000000000000000000000000000000000000000000000000000001": "0x696e69742076616c756500000000000000000000000000000000000000000014",
+                "0xb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6": "0x0000000000000000000000000000000000000000000000000000000000000000"
+            }
+        }
+    });
+    let expected: HashMap<Address, AccountState> =
+        serde_json::from_str(&expected.to_string()).unwrap();
+
+    let GethTrace::PreStateTracer(PreStateFrame::Default(pre_state_mode)) = trace else {
+        unreachable!()
+    };
+    for (addr, acc) in pre_state_mode.0 {
+        let expected_acc = expected.get(&addr).unwrap();
+        assert_eq!(acc.balance, expected_acc.balance);
+        assert_eq!(acc.nonce, expected_acc.nonce);
+        let expected_storage = &expected_acc.storage;
+        for (slot, value) in acc.storage {
+            assert_eq!(value, *expected_storage.get(&slot).unwrap())
+        }
+    }
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_get_transfer_parity_traces() {
@@ -65,10 +175,9 @@ async fn test_get_transfer_parity_traces() {
     let amount = handle.genesis_balance().checked_div(U256::from(2u64)).unwrap();
     // specify the `from` field so that the client knows which account to use
     let tx = TransactionRequest::default().to(to).value(amount).from(from);
-    let tx = WithOtherFields::new(tx);
 
     // broadcast it via the eth_sendTransaction API
-    let tx = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let tx = send(&provider, tx).await;
 
     let traces = provider.trace_transaction(tx.transaction_hash).await.unwrap();
     assert!(!traces.is_empty());
@@ -92,9 +201,7 @@ async fn test_get_transfer_parity_traces() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_trace_transaction_opcode_gas_local() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-    let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let signer: EthereumWallet = wallets[0].clone().into();
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
+    let provider = deployer_provider(&handle);
 
     let storage = SimpleStorage::deploy(&provider, "init value".to_string()).await.unwrap();
     let receipt =
@@ -113,9 +220,7 @@ async fn test_trace_transaction_opcode_gas_local() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_trace_block_opcode_gas_local() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-    let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let signer: EthereumWallet = wallets[0].clone().into();
-    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
+    let provider = deployer_provider(&handle);
 
     let genesis = provider.get_block(BlockId::number(0)).await.unwrap().unwrap();
     for block_id in [BlockId::number(0), BlockId::hash(genesis.header.hash), BlockId::earliest()] {
@@ -137,39 +242,26 @@ async fn test_trace_block_opcode_gas_local() {
     let block_number = receipt.block_number.unwrap();
     let block_hash = receipt.block_hash.unwrap();
 
-    let by_number: Option<BlockOpcodeGas> = handle
-        .http_provider()
-        .raw_request("trace_blockOpcodeGas".into(), (BlockId::number(block_number),))
-        .await
-        .unwrap();
-    let by_hash: Option<BlockOpcodeGas> = handle
-        .http_provider()
-        .raw_request("trace_blockOpcodeGas".into(), (BlockId::hash(block_hash),))
-        .await
-        .unwrap();
+    for block_id in [BlockId::number(block_number), BlockId::hash(block_hash)] {
+        let opcode_gas: Option<BlockOpcodeGas> = handle
+            .http_provider()
+            .raw_request("trace_blockOpcodeGas".into(), (block_id,))
+            .await
+            .unwrap();
+        let opcode_gas = opcode_gas.unwrap();
 
-    let by_number = by_number.unwrap();
-    let by_hash = by_hash.unwrap();
-
-    assert_eq!(by_number.block_hash, block_hash);
-    assert_eq!(by_number.block_number, block_number);
-    assert_eq!(by_number.transactions.len(), 1);
-    assert_eq!(by_number.transactions[0].transaction_hash, receipt.transaction_hash);
-    assert!(by_number.contains("SSTORE"));
-
-    assert_eq!(by_hash.block_hash, block_hash);
-    assert_eq!(by_hash.block_number, block_number);
-    assert_eq!(by_hash.transactions.len(), 1);
-    assert_eq!(by_hash.transactions[0].transaction_hash, receipt.transaction_hash);
-    assert!(by_hash.contains("SSTORE"));
+        assert_eq!(opcode_gas.block_hash, block_hash, "{block_id:?}");
+        assert_eq!(opcode_gas.block_number, block_number, "{block_id:?}");
+        assert_eq!(opcode_gas.transactions.len(), 1, "{block_id:?}");
+        assert_eq!(opcode_gas.transactions[0].transaction_hash, receipt.transaction_hash);
+        assert!(opcode_gas.contains("SSTORE"), "{block_id:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_trace_block_opcode_gas_latest_at_fork_point() {
     let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
-    let origin_accounts = origin_handle.dev_wallets().collect::<Vec<_>>();
-    let origin_signer: EthereumWallet = origin_accounts[0].clone().into();
-    let origin_provider = http_provider_with_signer(&origin_handle.http_endpoint(), origin_signer);
+    let origin_provider = deployer_provider(&origin_handle);
     let storage = SimpleStorage::deploy(&origin_provider, "init value".to_string()).await.unwrap();
     let receipt = storage
         .setValue("fork point".to_string())
@@ -234,15 +326,8 @@ async fn test_trace_raw_transaction_local() {
     let from_balance = provider.get_balance(from).await.unwrap();
     let to_balance = provider.get_balance(to).await.unwrap();
 
-    let tx = TransactionRequest::default()
-        .from(from)
-        .to(to)
-        .value(value)
-        .with_gas_limit(21_000)
-        .max_fee_per_gas(20_000_000_000)
-        .max_priority_fee_per_gas(1_000_000_000);
-    let signed_tx = api.sign_transaction(WithOtherFields::new(tx)).await.unwrap();
-    let raw_tx = hex::decode(&signed_tx[2..]).unwrap();
+    let tx = TransactionRequest::default().from(from).to(to).value(value);
+    let raw_tx = sign_raw(&api, tx).await;
 
     let traces =
         provider.trace_raw_transaction(&raw_tx).trace().state_diff().vm_trace().await.unwrap();
@@ -271,15 +356,8 @@ async fn test_trace_raw_transaction_rejects_code_sender() {
 
     let accounts = handle.dev_wallets().collect::<Vec<_>>();
     let from = accounts[0].address();
-    let tx = TransactionRequest::default()
-        .from(from)
-        .to(accounts[1].address())
-        .value(U256::ONE)
-        .with_gas_limit(21_000)
-        .max_fee_per_gas(20_000_000_000)
-        .max_priority_fee_per_gas(1_000_000_000);
-    let signed_tx = api.sign_transaction(WithOtherFields::new(tx)).await.unwrap();
-    let raw_tx = hex::decode(&signed_tx[2..]).unwrap();
+    let tx = TransactionRequest::default().from(from).to(accounts[1].address()).value(U256::ONE);
+    let raw_tx = sign_raw(&api, tx).await;
 
     api.anvil_set_code(from, Bytes::from_static(&[0x00])).await.unwrap();
     let error = provider.trace_raw_transaction(&raw_tx).trace().await.unwrap_err();
@@ -310,8 +388,7 @@ async fn test_debug_account_info_at_local() {
     let amount = U256::from(1000);
 
     let tx = TransactionRequest::default().to(to).value(amount).from(from);
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send(&provider, tx).await;
     let block_number = receipt.block_number.unwrap();
     let block_hash = receipt.block_hash.unwrap();
 
@@ -339,13 +416,10 @@ async fn test_debug_account_info_at_local() {
 async fn test_debug_account_info_at_local_block_on_fork() {
     let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
     let origin_provider = origin_handle.http_provider();
-    let origin_accounts = origin_handle.dev_wallets().collect::<Vec<_>>();
-    let origin_signer: EthereumWallet = origin_accounts[0].clone().into();
-    let origin_provider_with_signer =
-        http_provider_with_signer(&origin_handle.http_endpoint(), origin_signer);
-    let storage = SimpleStorage::deploy(&origin_provider_with_signer, "init value".to_string())
-        .await
-        .unwrap();
+    let storage =
+        SimpleStorage::deploy(deployer_provider(&origin_handle), "init value".to_string())
+            .await
+            .unwrap();
     let fork_account = *storage.address();
     let expected_code = origin_provider.get_code_at(fork_account).await.unwrap();
 
@@ -357,13 +431,7 @@ async fn test_debug_account_info_at_local_block_on_fork() {
     let from = accounts[0].address();
     let to = accounts[1].address();
     let tx = TransactionRequest::default().to(to).value(U256::from(1000)).from(from);
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&provider, tx).await;
     let block_number = receipt.block_number.unwrap();
 
     let account: Option<AccountInfo> = provider
@@ -389,13 +457,7 @@ async fn test_debug_account_info_at_delegates_pre_fork_block() {
     let to = origin_accounts[1].address();
     let amount = U256::from(1000);
     let tx = TransactionRequest::default().to(to).value(amount).from(from);
-    origin_provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(&origin_provider, tx).await;
 
     let (_api, handle) =
         spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
@@ -525,13 +587,7 @@ async fn test_trace_call_state_diff_created_account() {
     // A successful CREATE at a prefunded address changes the existing account, including storage.
     let prefunded = from.create(nonce + 1);
     let fund = TransactionRequest::default().from(from).to(prefunded).value(U256::from(7));
-    provider
-        .send_transaction(WithOtherFields::new(fund))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(&provider, fund).await;
     let tx = TransactionRequest::default()
         .from(from)
         .with_deploy_code(Bytes::from_hex(INIT_STORING_AND_RETURNING_2A).unwrap());
@@ -613,13 +669,7 @@ async fn test_trace_call_state_diff_create_and_selfdestruct() {
     // If the address was funded beforehand, the account is deleted.
     let prefunded = from.create(nonce + 1);
     let fund = TransactionRequest::default().from(from).to(prefunded).value(U256::from(7));
-    provider
-        .send_transaction(WithOtherFields::new(fund))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(&provider, fund).await;
     let traces = trace_call_state_diff(&provider, tx).await;
     assert!(traces.trace.iter().any(|trace| trace.action.is_selfdestruct()));
     assert_eq!(
@@ -639,15 +689,8 @@ async fn test_trace_raw_transaction_state_diff_funded_account() {
     let from = handle.dev_wallets().next().unwrap().address();
 
     let fresh = Address::repeat_byte(0x44);
-    let tx = TransactionRequest::default()
-        .from(from)
-        .to(fresh)
-        .value(U256::from(7))
-        .with_gas_limit(21_000)
-        .max_fee_per_gas(20_000_000_000)
-        .max_priority_fee_per_gas(1_000_000_000);
-    let signed_tx = api.sign_transaction(WithOtherFields::new(tx)).await.unwrap();
-    let raw_tx = hex::decode(&signed_tx[2..]).unwrap();
+    let tx = TransactionRequest::default().from(from).to(fresh).value(U256::from(7));
+    let raw_tx = sign_raw(&api, tx).await;
 
     let traces = handle.http_provider().trace_raw_transaction(&raw_tx).state_diff().await.unwrap();
     assert_eq!(state_diff_entry(&traces, fresh), Some(added_account("0x7", "0x0", "0x")));
@@ -717,23 +760,11 @@ async fn test_trace_call_safe_at_fork_point() {
 
     // Block 1: `to` balance = genesis + amount1.
     let tx1 = TransactionRequest::default().to(to).value(amount1).from(from);
-    origin_provider
-        .send_transaction(WithOtherFields::new(tx1))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(&origin_provider, tx1).await;
 
     // Block 2: the fork point. `to` balance = genesis + amount1 + amount2.
     let tx2 = TransactionRequest::default().to(to).value(amount2).from(from);
-    let receipt2 = origin_provider
-        .send_transaction(WithOtherFields::new(tx2))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt2 = send(&origin_provider, tx2).await;
     let fork_point_number = receipt2.block_number.unwrap();
     assert_eq!(fork_point_number, 2);
 
@@ -750,13 +781,7 @@ async fn test_trace_call_safe_at_fork_point() {
     // genesis + amount1 + amount2 + amount3 on the ORIGIN chain (block 3), while the forked
     // node's own local chain has not advanced past the fork point.
     let tx3 = TransactionRequest::default().to(to).value(amount3).from(from);
-    let receipt3 = origin_provider
-        .send_transaction(WithOtherFields::new(tx3))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt3 = send(&origin_provider, tx3).await;
     assert_eq!(receipt3.block_number.unwrap(), fork_point_number + 1);
     assert_eq!(provider.get_block_number().await.unwrap(), fork_point_number);
 
@@ -797,8 +822,7 @@ async fn test_trace_call_safe_at_fork_point() {
 async fn test_trace_call_many_local() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let deployer: EthereumWallet = wallets[0].clone().into();
-    let provider = http_provider_with_signer(&handle.http_endpoint(), deployer);
+    let provider = deployer_provider(&handle);
 
     let storage = SimpleStorage::deploy(&provider, "init value".to_string()).await.unwrap();
     let set_value = storage.setValue("bar".to_string());
@@ -877,9 +901,7 @@ async fn test_trace_call_many_defaults_to_latest() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_trace_get_local() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
-    let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let deployer: EthereumWallet = wallets[0].clone().into();
-    let provider = http_provider_with_signer(&handle.http_endpoint(), deployer);
+    let provider = deployer_provider(&handle);
 
     let multicall = Multicall::deploy(&provider).await.unwrap();
     let storage = SimpleStorage::deploy(&provider, "init value".to_string()).await.unwrap();
@@ -1003,7 +1025,7 @@ async fn test_trace_transaction_omits_nested_precompile_calls() {
     api.anvil_set_code(caller, code).await.unwrap();
 
     let tx = TransactionRequest::default().from(from).to(caller);
-    let receipt = provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send(&provider, tx).await;
     let hash = receipt.transaction_hash;
 
     let traces = provider.trace_transaction(hash).await.unwrap();
@@ -1021,14 +1043,7 @@ async fn test_trace_transaction_omits_nested_precompile_calls() {
     assert_eq!(block.into_iter().map(|trace| trace.trace).collect::<Vec<_>>(), traces);
 
     // Parity filtering must leave both children in the stored Geth call graph.
-    let geth = provider
-        .debug_trace_transaction(
-            hash,
-            GethDebugTracingOptions::default()
-                .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer)),
-        )
-        .await
-        .unwrap();
+    let geth = provider.debug_trace_transaction(hash, call_tracer()).await.unwrap();
     let GethTrace::CallTracer(frame) = geth else { panic!("expected a call trace") };
     assert_eq!(
         frame.calls.iter().map(|call| call.to.unwrap()).collect::<Vec<_>>(),
@@ -1061,8 +1076,7 @@ async fn test_trace_transaction_keeps_root_and_valued_precompile_calls() {
         (tx(delegator, 0), vec![delegator]),
         (tx(identity, 0).input(Bytes::from_static(b"echo").into()), vec![identity]),
     ] {
-        let receipt =
-            provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
+        let receipt = send(&provider, tx).await;
         let hash = receipt.transaction_hash;
         let traces = provider.trace_transaction(hash).await.unwrap();
         let traces = traces.into_iter().map(|trace| trace.trace).collect::<Vec<_>>();
@@ -1104,15 +1118,7 @@ async fn test_mined_precompile_traces_survive_chain_id_changes() {
         )
         .await
         .unwrap();
-        let receipt = provider
-            .send_transaction(WithOtherFields::new(
-                TransactionRequest::default().from(from).to(caller),
-            ))
-            .await
-            .unwrap()
-            .get_receipt()
-            .await
-            .unwrap();
+        let receipt = send(&provider, TransactionRequest::default().from(from).to(caller)).await;
         let hash = receipt.transaction_hash;
         let block = receipt.block_number.unwrap();
         let before = provider.trace_transaction(hash).await.unwrap();
@@ -1248,8 +1254,7 @@ sol!(
 async fn test_transfer_debug_trace_call() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let deployer: EthereumWallet = wallets[0].clone().into();
-    let provider = http_provider_with_signer(&handle.http_endpoint(), deployer);
+    let provider = deployer_provider(&handle);
 
     let contract_addr = DebugTraceContract::deploy_builder(provider.clone())
         .from(wallets[0].clone().address())
@@ -1279,22 +1284,15 @@ async fn test_transfer_debug_trace_call() {
         .await
         .unwrap();
 
-    match traces {
-        GethTrace::Default(default_frame) => {
-            assert!(!default_frame.failed);
-        }
-        _ => {
-            unreachable!()
-        }
-    }
+    let GethTrace::Default(default_frame) = traces else { unreachable!() };
+    assert!(!default_frame.failed);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_call_tracer_debug_trace_call() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let deployer: EthereumWallet = wallets[0].clone().into();
-    let provider = http_provider_with_signer(&handle.http_endpoint(), deployer);
+    let provider = deployer_provider(&handle);
 
     let multicall_contract = Multicall::deploy(&provider).await.unwrap();
 
@@ -1323,26 +1321,16 @@ async fn test_call_tracer_debug_trace_call() {
             WithOtherFields::new(internal_call_tx.clone()),
             BlockId::latest(),
             GethDebugTracingCallOptions::default().with_tracing_options(
-                GethDebugTracingOptions::default()
-                    .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer))
-                    .with_call_config(CallConfig::default().with_log()),
+                call_tracer().with_call_config(CallConfig::default().with_log()),
             ),
         )
         .await
         .unwrap();
 
-    match internal_call_tx_traces {
-        GethTrace::CallTracer(call_frame) => {
-            assert!(call_frame.calls.len() == 1);
-            assert!(
-                call_frame.calls.first().unwrap().to.unwrap() == *simple_storage_contract.address()
-            );
-            assert!(call_frame.calls.first().unwrap().logs.len() == 1);
-        }
-        _ => {
-            unreachable!()
-        }
-    }
+    let GethTrace::CallTracer(call_frame) = internal_call_tx_traces else { unreachable!() };
+    assert!(call_frame.calls.len() == 1);
+    assert!(call_frame.calls.first().unwrap().to.unwrap() == *simple_storage_contract.address());
+    assert!(call_frame.calls.first().unwrap().logs.len() == 1);
 
     // only_top_call option - should not return any internal calls
     let internal_call_only_top_call_tx_traces = handle
@@ -1351,22 +1339,16 @@ async fn test_call_tracer_debug_trace_call() {
             WithOtherFields::new(internal_call_tx.clone()),
             BlockId::latest(),
             GethDebugTracingCallOptions::default().with_tracing_options(
-                GethDebugTracingOptions::default()
-                    .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer))
-                    .with_call_config(CallConfig::default().with_log().only_top_call()),
+                call_tracer().with_call_config(CallConfig::default().with_log().only_top_call()),
             ),
         )
         .await
         .unwrap();
 
-    match internal_call_only_top_call_tx_traces {
-        GethTrace::CallTracer(call_frame) => {
-            assert!(call_frame.calls.is_empty());
-        }
-        _ => {
-            unreachable!()
-        }
-    }
+    let GethTrace::CallTracer(call_frame) = internal_call_only_top_call_tx_traces else {
+        unreachable!()
+    };
+    assert!(call_frame.calls.is_empty());
 
     let receipt = internal_call_tx_builder.send().await.unwrap().get_receipt().await.unwrap();
     let internal_call_tx_hash = receipt.transaction_hash;
@@ -1388,18 +1370,9 @@ async fn test_call_tracer_debug_trace_call() {
         .await
         .unwrap();
 
-    match internal_call_tx_traces {
-        GethTrace::CallTracer(call_frame) => {
-            assert_eq!(call_frame.calls.len(), 1);
-            assert_eq!(
-                call_frame.calls.first().unwrap().to.unwrap(),
-                *simple_storage_contract.address()
-            );
-        }
-        _ => {
-            unreachable!()
-        }
-    }
+    let GethTrace::CallTracer(call_frame) = internal_call_tx_traces else { unreachable!() };
+    assert_eq!(call_frame.calls.len(), 1);
+    assert_eq!(call_frame.calls.first().unwrap().to.unwrap(), *simple_storage_contract.address());
 
     let internal_call_only_top_level_call_tx_traces: GethTrace = trace_provider
         .raw_request(
@@ -1418,14 +1391,10 @@ async fn test_call_tracer_debug_trace_call() {
         .await
         .unwrap();
 
-    match internal_call_only_top_level_call_tx_traces {
-        GethTrace::CallTracer(call_frame) => {
-            assert!(call_frame.calls.is_empty());
-        }
-        _ => {
-            unreachable!()
-        }
-    }
+    let GethTrace::CallTracer(call_frame) = internal_call_only_top_level_call_tx_traces else {
+        unreachable!()
+    };
+    assert!(call_frame.calls.is_empty());
 
     // directly calling the SimpleStorage contract should not result in any internal calls
     let direct_call_tx = TransactionRequest::default()
@@ -1439,24 +1408,16 @@ async fn test_call_tracer_debug_trace_call() {
             WithOtherFields::new(direct_call_tx),
             BlockId::latest(),
             GethDebugTracingCallOptions::default().with_tracing_options(
-                GethDebugTracingOptions::default()
-                    .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer))
-                    .with_call_config(CallConfig::default().with_log()),
+                call_tracer().with_call_config(CallConfig::default().with_log()),
             ),
         )
         .await
         .unwrap();
 
-    match direct_call_tx_traces {
-        GethTrace::CallTracer(call_frame) => {
-            assert!(call_frame.calls.is_empty());
-            assert!(call_frame.to.unwrap() == *simple_storage_contract.address());
-            assert!(call_frame.logs.len() == 1);
-        }
-        _ => {
-            unreachable!()
-        }
-    }
+    let GethTrace::CallTracer(call_frame) = direct_call_tx_traces else { unreachable!() };
+    assert!(call_frame.calls.is_empty());
+    assert!(call_frame.to.unwrap() == *simple_storage_contract.address());
+    assert!(call_frame.logs.len() == 1);
     api.anvil_set_auto_mine(false).await.unwrap();
     let nonce = provider.get_transaction_count(wallets[1].address()).await.unwrap();
     let mut hashes = Vec::new();
@@ -1522,26 +1483,19 @@ async fn test_debug_trace_call_state_override() {
         .await
         .unwrap();
 
-    match tx_traces {
-        GethTrace::Default(trace_res) => {
-            assert_eq!(
-                trace_res.return_value,
-                Bytes::from_hex("0000000000000000000000000000000000000000000000000000000000000001")
-                    .unwrap()
-            );
-        }
-        _ => {
-            unreachable!()
-        }
-    }
+    let GethTrace::Default(trace_res) = tx_traces else { unreachable!() };
+    assert_eq!(
+        trace_res.return_value,
+        Bytes::from_hex("0000000000000000000000000000000000000000000000000000000000000001")
+            .unwrap()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_debug_trace_call_tx_index() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let deployer: EthereumWallet = wallets[0].clone().into();
-    let provider = http_provider_with_signer(&handle.http_endpoint(), deployer);
+    let provider = deployer_provider(&handle);
 
     let simple_storage_contract =
         SimpleStorage::deploy(&provider, "init value".to_string()).await.unwrap();
@@ -1632,14 +1586,8 @@ async fn test_debug_trace_transaction_reports_transaction_gas() {
     };
     assert_eq!(default_frame.gas, second_receipt.gas_used);
 
-    let call_trace = api
-        .debug_trace_transaction(
-            second_receipt.transaction_hash,
-            GethDebugTracingOptions::default()
-                .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer)),
-        )
-        .await
-        .unwrap();
+    let call_trace =
+        api.debug_trace_transaction(second_receipt.transaction_hash, call_tracer()).await.unwrap();
     let GethTrace::CallTracer(call_frame) = call_trace else { unreachable!("expected call trace") };
     assert_eq!(call_frame.gas_used, U256::from(second_receipt.gas_used));
 }
@@ -1757,14 +1705,7 @@ async fn test_debug_trace_transaction_after_chain_id_change() {
     api.anvil_set_code(contract, bytes!("4660005500")).await.unwrap();
 
     let tx = TransactionRequest::default().from(wallet.address()).to(contract);
-    let protected = provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap()
-        .transaction_hash;
+    let protected = send(&provider, tx).await.transaction_hash;
 
     // An unprotected legacy transaction carries no chain ID.
     let mut tx = TxLegacy {
@@ -1802,13 +1743,7 @@ async fn test_debug_trace_arbitrum_precompile_after_chain_id_change() {
         .from(from)
         .to(arbitrum::ARB_SYS_ADDRESS)
         .with_gas_limit(100_000);
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&provider, tx).await;
     assert!(!receipt.status());
 
     assert_traces_survive_chain_id_change(&api, &handle, &[receipt.transaction_hash], CHAIN_ID)
@@ -1831,13 +1766,7 @@ async fn test_debug_trace_beacon_root_after_chain_id_change() {
         .to(BEACON_ROOTS_ADDRESS)
         .with_input(U256::from(timestamp).to_be_bytes::<32>())
         .with_gas_limit(100_000);
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&provider, tx).await;
     assert!(receipt.status());
 
     let scroll = NamedChain::Scroll as u64;
@@ -1850,15 +1779,7 @@ async fn test_debug_trace_older_dump_after_chain_id_change() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let from = handle.dev_accounts().next().unwrap();
     let tx = TransactionRequest::default().from(from).to(Address::random()).value(U256::ONE);
-    let hash = handle
-        .http_provider()
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap()
-        .transaction_hash;
+    let hash = send(&handle.http_provider(), tx).await.transaction_hash;
 
     let mut state = api.serialized_state(true).await.unwrap();
     for tx in &mut state.transactions {
@@ -1879,13 +1800,7 @@ async fn test_debug_trace_transaction_malformed_console_call() {
         .to(HARDHAT_CONSOLE_ADDRESS)
         .with_input(bytes!("01"))
         .with_gas_limit(100_000);
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&provider, tx).await;
     assert!(!receipt.status());
 
     let opts = GethDebugTracingOptions::default();
@@ -2026,11 +1941,9 @@ async fn test_debug_trace_replay_mismatch() {
     }
 
     // Other tracers and whole-block replays execute the same transactions.
-    let call_tracer = GethDebugTracingOptions::default()
-        .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer));
     let block = BlockId::from(second.block_number.unwrap());
     for err in [
-        provider.debug_trace_transaction(second.transaction_hash, call_tracer).await.unwrap_err(),
+        provider.debug_trace_transaction(second.transaction_hash, call_tracer()).await.unwrap_err(),
         provider.trace_replay_block_transactions(block).await.unwrap_err(),
         provider
             .raw_request::<_, BlockOpcodeGas>("trace_blockOpcodeGas".into(), (block,))
@@ -2090,13 +2003,7 @@ async fn test_debug_trace_transaction_replays_blob_base_fee() {
     let init_code = Bytes::from_hex("4a5f5260205ff3").unwrap();
     let from = handle.dev_wallets().next().unwrap().address();
     let create = TransactionRequest::default().from(from).with_deploy_code(init_code);
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(create))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&provider, create).await;
 
     // The deployed code is the blob base fee observed while mining.
     let code = provider.get_code_at(receipt.contract_address.unwrap()).await.unwrap();
@@ -2117,14 +2024,7 @@ async fn test_trace_replays_report_unavailable_historical_state() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let from = handle.dev_wallets().next().unwrap().address();
     let tx = TransactionRequest::default().from(from).to(from).value(U256::ONE);
-    let receipt = handle
-        .http_provider()
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&handle.http_provider(), tx).await;
 
     // Restoring without historical states keeps the transaction but not its parent state.
     let state = api.serialized_state(false).await.unwrap();
@@ -2132,9 +2032,7 @@ async fn test_trace_replays_report_unavailable_historical_state() {
     let provider = handle.http_provider();
     let message = "historical state needed to replay block 1 is not available";
 
-    let call_tracer = GethDebugTracingOptions::default()
-        .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer));
-    for opts in [GethDebugTracingOptions::default(), call_tracer] {
+    for opts in [GethDebugTracingOptions::default(), call_tracer()] {
         let error =
             provider.debug_trace_transaction(receipt.transaction_hash, opts).await.unwrap_err();
         let error = error.as_error_resp().unwrap();
@@ -2294,7 +2192,7 @@ async fn test_trace_calls_unknown_fork_block_hash() {
         .from(accounts[0].address())
         .to(accounts[1].address())
         .value(U256::from(1));
-    origin.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    send(&origin, tx).await;
     origin_api.mine_one().await.unwrap();
     let replaced = origin.get_block(BlockId::number(1)).await.unwrap().unwrap().header.hash;
     let upstream = origin.get_block(BlockId::number(2)).await.unwrap().unwrap().header.hash;
@@ -2328,14 +2226,7 @@ async fn test_trace_fork_block() {
             .value(U256::from(1))
             .from(accounts[0].address()),
     );
-    origin_handle
-        .http_provider()
-        .send_transaction(tx.clone())
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send(&origin_handle.http_provider(), tx.clone()).await;
 
     let (_api, handle) =
         spawn(NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()))).await;
@@ -2346,7 +2237,7 @@ async fn test_trace_fork_block() {
     assert_eq!(provider.trace_block(BlockId::latest()).await.unwrap().len(), 1);
     assert_eq!(provider.trace_replay_block_transactions(BlockId::latest()).await.unwrap().len(), 1);
 
-    provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    send(&provider, tx).await;
     let filter = TraceFilter::default().from_block(fork_block).to_block(fork_block + 1);
     let blocks = provider
         .trace_filter(&filter)
@@ -2379,13 +2270,7 @@ async fn test_debug_trace_call_tx_index_fork_lazy_state() {
     let from = handle.dev_wallets().next().unwrap().address();
 
     let tx = TransactionRequest::default().from(from).to(Address::random()).value(U256::ONE);
-    let _ = provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let _ = send(&provider, tx).await;
     let block_number = provider.get_block_number().await.unwrap();
 
     let usdc = address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
@@ -2418,6 +2303,23 @@ async fn test_debug_trace_call_tx_index_fork_lazy_state() {
     assert_eq!(tx_index_frame.return_value, latest_frame.return_value);
 }
 
+/// Asserts that `traces` match the trace addresses, subtrace counts, and call endpoints of the
+/// `expected` JSON traces.
+fn assert_trace_addresses(traces: Vec<LocalizedTransactionTrace>, expected: Value) {
+    let expected_traces: Vec<LocalizedTransactionTrace> = serde_json::from_value(expected).unwrap();
+    traces.into_iter().zip(expected_traces).for_each(|(a, b)| {
+        assert_eq!(a.trace.trace_address, b.trace.trace_address);
+        assert_eq!(a.trace.subtraces, b.trace.subtraces);
+        match (a.trace.action, b.trace.action) {
+            (Action::Call(a), Action::Call(b)) => {
+                assert_eq!(a.from, b.from);
+                assert_eq!(a.to, b.to);
+            }
+            _ => unreachable!("unexpected action"),
+        }
+    })
+}
+
 // <https://github.com/foundry-rs/foundry/issues/2656>
 #[tokio::test(flavor = "multi_thread")]
 async fn test_trace_address_fork() {
@@ -2434,10 +2336,9 @@ async fn test_trace_address_fork() {
         .with_input::<Bytes>(input.into())
         .with_gas_limit(300_000);
 
-    let tx = WithOtherFields::new(tx);
     api.anvil_impersonate_account(from).await.unwrap();
 
-    let tx = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let tx = send(&provider, tx).await;
 
     let traces = provider.trace_transaction(tx.transaction_hash).await.unwrap();
     assert!(!traces.is_empty());
@@ -2599,20 +2500,7 @@ async fn test_trace_address_fork() {
         }
     ]);
 
-    let expected_traces: Vec<LocalizedTransactionTrace> = serde_json::from_value(json).unwrap();
-
-    // test matching traceAddress
-    traces.into_iter().zip(expected_traces).for_each(|(a, b)| {
-        assert_eq!(a.trace.trace_address, b.trace.trace_address);
-        assert_eq!(a.trace.subtraces, b.trace.subtraces);
-        match (a.trace.action, b.trace.action) {
-            (Action::Call(a), Action::Call(b)) => {
-                assert_eq!(a.from, b.from);
-                assert_eq!(a.to, b.to);
-            }
-            _ => unreachable!("unexpected action"),
-        }
-    })
+    assert_trace_addresses(traces, json);
 }
 
 // <https://github.com/foundry-rs/foundry/issues/2705>
@@ -2632,10 +2520,9 @@ async fn test_trace_address_fork2() {
         .with_input::<Bytes>(input.into())
         .with_gas_limit(350_000);
 
-    let tx = WithOtherFields::new(tx);
     api.anvil_impersonate_account(from).await.unwrap();
 
-    let tx = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let tx = send(&provider, tx).await;
     let status = tx.inner.inner.inner.receipt.status.coerce_status();
     assert!(status);
 
@@ -2863,20 +2750,7 @@ async fn test_trace_address_fork2() {
         }
     ]);
 
-    let expected_traces: Vec<LocalizedTransactionTrace> = serde_json::from_value(json).unwrap();
-
-    // test matching traceAddress
-    traces.into_iter().zip(expected_traces).for_each(|(a, b)| {
-        assert_eq!(a.trace.trace_address, b.trace.trace_address);
-        assert_eq!(a.trace.subtraces, b.trace.subtraces);
-        match (a.trace.action, b.trace.action) {
-            (Action::Call(a), Action::Call(b)) => {
-                assert_eq!(a.from, b.from);
-                assert_eq!(a.to, b.to);
-            }
-            _ => unreachable!("unexpected action"),
-        }
-    })
+    assert_trace_addresses(traces, json);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2888,13 +2762,7 @@ async fn test_trace_get_rejects_integer_indices() {
         .to(accounts[1].address())
         .value(U256::from(1))
         .from(accounts[0].address());
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&provider, tx).await;
     let hash = receipt.transaction_hash;
 
     let error = provider
@@ -2924,21 +2792,11 @@ async fn test_trace_filter() {
     let to_two = accounts[3].address();
 
     // Test default block ranges: omitted bounds both default to latest.
-    let tracer = TraceFilter {
-        block_hash: None,
-        from_block: None,
-        to_block: None,
-        from_address: vec![],
-        to_address: vec![],
-        mode: TraceFilterMode::Intersection,
-        after: None,
-        count: None,
-    };
+    let tracer = TraceFilter { mode: TraceFilterMode::Intersection, ..Default::default() };
 
     for i in 0..=5 {
         let tx = TransactionRequest::default().to(to).value(U256::from(i)).from(from);
-        let tx = WithOtherFields::new(tx);
-        provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+        send(&provider, tx).await;
     }
 
     let latest = provider.get_block_number().await.unwrap();
@@ -2956,24 +2814,19 @@ async fn test_trace_filter() {
 
     // Test filtering by address
     let tracer = TraceFilter {
-        block_hash: None,
         from_block: Some(provider.get_block_number().await.unwrap()),
-        to_block: None,
         from_address: vec![from_two],
         to_address: vec![to_two],
         mode: TraceFilterMode::Intersection,
-        after: None,
-        count: None,
+        ..Default::default()
     };
 
     for i in 0..=5 {
         let tx = TransactionRequest::default().to(to).value(U256::from(i)).from(from);
-        let tx = WithOtherFields::new(tx);
-        provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+        send(&provider, tx).await;
 
         let tx = TransactionRequest::default().to(to_two).value(U256::from(i)).from(from_two);
-        let tx = WithOtherFields::new(tx);
-        provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+        send(&provider, tx).await;
     }
 
     let traces = api.trace_filter(tracer).await.unwrap();
@@ -2989,14 +2842,10 @@ async fn test_trace_filter() {
 
     // Test TraceActions
     let tracer = TraceFilter {
-        block_hash: None,
         from_block: Some(provider.get_block_number().await.unwrap()),
-        to_block: None,
         from_address: vec![from, contract_addr],
-        to_address: vec![], // Leave as 0 address
         mode: TraceFilterMode::Union,
-        after: None,
-        count: None,
+        ..Default::default()
     };
 
     // Execute call
@@ -3007,77 +2856,39 @@ async fn test_trace_filter() {
     // Mine transactions to filter against
     for i in 0..=5 {
         let tx = TransactionRequest::default().to(to_two).value(U256::from(i)).from(from_two);
-        let tx = WithOtherFields::new(tx);
-        provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+        send(&provider, tx).await;
     }
 
     let traces = api.trace_filter(tracer).await.unwrap();
     assert_eq!(traces.len(), 3);
 
-    // Test Range Error
+    // Ranges above 300 blocks and reversed ranges are rejected; a single block is valid.
     let latest = provider.get_block_number().await.unwrap();
-    let tracer = TraceFilter {
-        block_hash: None,
-        from_block: Some(latest),
-        to_block: Some(latest + 301),
-        from_address: vec![],
-        to_address: vec![],
-        mode: TraceFilterMode::Union,
-        after: None,
-        count: None,
-    };
-
-    let traces = api.trace_filter(tracer).await;
-    assert!(traces.is_err());
-
-    // Test same from and to block is valid
-    let latest = provider.get_block_number().await.unwrap();
-    let tracer = TraceFilter {
-        block_hash: None,
-        from_block: Some(latest),
-        to_block: Some(latest),
-        from_address: vec![],
-        to_address: vec![],
-        mode: TraceFilterMode::Union,
-        after: None,
-        count: None,
-    };
-
-    let traces = api.trace_filter(tracer).await;
-    assert!(traces.is_ok());
-
-    // Test invalid block range
-    let latest = provider.get_block_number().await.unwrap();
-    let tracer = TraceFilter {
-        block_hash: None,
-        from_block: Some(latest + 10),
-        to_block: Some(latest),
-        from_address: vec![],
-        to_address: vec![],
-        mode: TraceFilterMode::Union,
-        after: None,
-        count: None,
-    };
-
-    let traces = api.trace_filter(tracer).await;
-    assert!(traces.is_err());
+    for (from_block, to_block, valid) in
+        [(latest, latest + 301, false), (latest, latest, true), (latest + 10, latest, false)]
+    {
+        let tracer = TraceFilter {
+            from_block: Some(from_block),
+            to_block: Some(to_block),
+            mode: TraceFilterMode::Union,
+            ..Default::default()
+        };
+        let traces = api.trace_filter(tracer).await;
+        assert_eq!(traces.is_ok(), valid, "{from_block}..={to_block}");
+    }
 
     // Test after and count
     let tracer = TraceFilter {
-        block_hash: None,
         from_block: Some(provider.get_block_number().await.unwrap()),
-        to_block: None,
-        from_address: vec![],
-        to_address: vec![],
         mode: TraceFilterMode::Union,
         after: Some(3),
         count: Some(5),
+        ..Default::default()
     };
 
     for i in 0..=10 {
         let tx = TransactionRequest::default().to(to).value(U256::from(i)).from(from);
-        let tx = WithOtherFields::new(tx);
-        provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+        send(&provider, tx).await;
     }
 
     let traces = api.trace_filter(tracer).await.unwrap();
@@ -3169,15 +2980,11 @@ async fn test_trace_filter_block_hash_reorg_rpc() {
     let provider = handle.http_provider();
     let accounts = handle.dev_wallets().map(|wallet| wallet.address()).collect::<Vec<_>>();
     let snapshot = api.evm_snapshot().await.unwrap();
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(
-            TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
-        ))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(
+        &provider,
+        TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
+    )
+    .await;
     let hash = receipt.block_hash.unwrap();
     assert_eq!(
         provider.trace_filter(&TraceFilter::default().block_hash(hash)).await.unwrap().len(),
@@ -3212,15 +3019,11 @@ async fn test_trace_filter_block_hash_fork_rpc() {
     let origin = origin_handle.http_provider();
     let accounts = origin_handle.dev_wallets().map(|wallet| wallet.address()).collect::<Vec<_>>();
     let snapshot = origin_api.evm_snapshot().await.unwrap();
-    let receipt = origin
-        .send_transaction(WithOtherFields::new(
-            TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
-        ))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(
+        &origin,
+        TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
+    )
+    .await;
     let hash = receipt.block_hash.unwrap();
     let expected = origin.trace_block(receipt.block_number.unwrap().into()).await.unwrap();
     let root_snapshot = origin_api.evm_snapshot().await.unwrap();
@@ -3298,15 +3101,11 @@ async fn test_trace_filter_block_hash_fork_rejects_inconsistent_traces() {
     let (_origin_api, origin_handle) = spawn(NodeConfig::test()).await;
     let origin = origin_handle.http_provider();
     let accounts = origin_handle.dev_wallets().map(|wallet| wallet.address()).collect::<Vec<_>>();
-    let receipt = origin
-        .send_transaction(WithOtherFields::new(
-            TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
-        ))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(
+        &origin,
+        TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
+    )
+    .await;
     let hash = receipt.block_hash.unwrap();
     let mut wrong_block = origin.trace_block(receipt.block_number.unwrap().into()).await.unwrap();
     wrong_block[0].block_hash = Some(B256::repeat_byte(0xff));
@@ -3360,15 +3159,11 @@ async fn test_trace_filter_block_hash_pruned_rpc() {
     let (api, handle) = spawn(NodeConfig::test().with_transaction_block_keeper(Some(1usize))).await;
     let provider = handle.http_provider();
     let accounts = handle.dev_wallets().map(|wallet| wallet.address()).collect::<Vec<_>>();
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(
-            TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
-        ))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(
+        &provider,
+        TransactionRequest::default().from(accounts[0]).to(accounts[1]).value(U256::from(1)),
+    )
+    .await;
     api.mine_one().await.unwrap();
     api.mine_one().await.unwrap();
     let err = provider
@@ -3392,28 +3187,9 @@ async fn test_trace_filter_block_hash_pruned_rpc() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_call_tracer_debug_trace_call_js_tracer() {
     let (api, handle) = spawn(NodeConfig::test()).await;
-    let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let deployer: EthereumWallet = wallets[0].clone().into();
-    let provider = http_provider_with_signer(&handle.http_endpoint(), deployer);
+    let provider = deployer_provider(&handle);
 
-    let multicall_contract = Multicall::deploy(&provider).await.unwrap();
-    let simple_storage_contract =
-        SimpleStorage::deploy(&provider, "init value".to_string()).await.unwrap();
-
-    let set_value = simple_storage_contract.setValue("bar".to_string());
-    let set_value_calldata = set_value.calldata();
-
-    let internal_call_tx_builder = multicall_contract.aggregate(vec![Multicall::Call {
-        target: *simple_storage_contract.address(),
-        callData: set_value_calldata.to_owned(),
-    }]);
-
-    let internal_call_tx_calldata = internal_call_tx_builder.calldata().to_owned();
-
-    let internal_call_tx = TransactionRequest::default()
-        .from(wallets[1].address())
-        .to(*multicall_contract.address())
-        .with_input(internal_call_tx_calldata);
+    let internal_call_tx = multicall_set_value_tx(&handle, &provider).await;
 
     let js_tracer_code = r#"
 {
@@ -3444,28 +3220,7 @@ fault: function(log) {}
         .await
         .unwrap();
 
-    let expected = vec![
-        "547: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:0",
-        "    Result: 0",
-        "1907: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:1",
-        "    Result: 1",
-        "772: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:1",
-        "    Result: 1",
-        "835: SSTORE 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:44498830125527143464827115118378702402016761369235290884359940707316142178310 <- 1",
-        "919: SSTORE 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:0 <- 80084422859880547211683076133703299733277748156566366325829078699459944778998",
-        "712: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:0",
-        "    Result: 0",
-        "765: SSTORE 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:546584486846459126461364135121053344201067465379 <- 0",
-    ];
-
-    let actual: Vec<String> = result
-        .try_into_json_value()
-        .ok()
-        .and_then(|val| val.as_array().cloned())
-        .map(|arr| arr.into_iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-
-    assert_eq!(actual, expected);
+    assert_eq!(js_strings(result), SET_VALUE_JS_STEPS);
 }
 
 #[cfg(feature = "js-tracer")]
@@ -3480,35 +3235,13 @@ async fn test_debug_trace_transaction_js_tracer() {
     api.anvil_add_balance(from, U256::MAX).await.unwrap();
     api.anvil_add_balance(wallets[1].address(), U256::MAX).await.unwrap();
 
-    let multicall_contract = Multicall::deploy(&provider).await.unwrap();
-    let simple_storage_contract =
-        SimpleStorage::deploy(&provider, "init value".to_string()).await.unwrap();
-
-    let set_value = simple_storage_contract.setValue("bar".to_string());
-    let set_value_calldata = set_value.calldata();
-
-    let internal_call_tx_builder = multicall_contract.aggregate(vec![Multicall::Call {
-        target: *simple_storage_contract.address(),
-        callData: set_value_calldata.to_owned(),
-    }]);
-
-    let internal_call_tx_calldata = internal_call_tx_builder.calldata().to_owned();
-
-    let internal_call_tx = TransactionRequest::default()
-        .from(wallets[1].address())
-        .to(*multicall_contract.address())
-        .with_input(internal_call_tx_calldata)
+    let internal_call_tx = multicall_set_value_tx(&handle, &provider)
+        .await
         .with_gas_limit(1_000_000)
         .with_max_fee_per_gas(100_000_000_000)
         .with_max_priority_fee_per_gas(100_000_000_000);
 
-    let receipt = provider
-        .send_transaction(internal_call_tx.into())
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&provider, internal_call_tx).await;
     let js_tracer_code = r#"
 {
 data: [],
@@ -3531,19 +3264,6 @@ fault: function(log) {}
 }
 "#;
 
-    let expected = vec![
-        "547: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:0",
-        "    Result: 0",
-        "1907: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:1",
-        "    Result: 1",
-        "772: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:1",
-        "    Result: 1",
-        "835: SSTORE 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:44498830125527143464827115118378702402016761369235290884359940707316142178310 <- 1",
-        "919: SSTORE 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:0 <- 80084422859880547211683076133703299733277748156566366325829078699459944778998",
-        "712: SLOAD 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:0",
-        "    Result: 0",
-        "765: SSTORE 231,241,114,94,119,52,206,40,143,131,103,225,187,20,62,144,187,63,5,18:546584486846459126461364135121053344201067465379 <- 0",
-    ];
     let result = api
         .debug_trace_transaction(
             receipt.transaction_hash,
@@ -3552,14 +3272,7 @@ fault: function(log) {}
         .await
         .unwrap();
 
-    let actual: Vec<String> = result
-        .try_into_json_value()
-        .ok()
-        .and_then(|val| val.as_array().cloned())
-        .map(|arr| arr.into_iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-
-    assert_eq!(actual, expected);
+    assert_eq!(js_strings(result), SET_VALUE_JS_STEPS);
 }
 
 // The JS tracer must report steps like geth's struct logger: a call step before its child's steps,
@@ -3569,9 +3282,7 @@ fault: function(log) {}
 async fn test_debug_trace_transaction_js_tracer_matches_struct_logs() {
     let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Prague.into()));
     let (api, handle) = spawn(node_config).await;
-    let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let deployer: EthereumWallet = wallets[0].clone().into();
-    let provider = http_provider_with_signer(&handle.http_endpoint(), deployer);
+    let provider = deployer_provider(&handle);
 
     let multicall_contract = Multicall::deploy(&provider).await.unwrap();
     let simple_storage_contract =
@@ -3625,28 +3336,9 @@ async fn test_debug_trace_transaction_js_tracer_matches_struct_logs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_call_tracer_debug_trace_call_pre_state_tracer() {
     let (api, handle) = spawn(NodeConfig::test()).await;
-    let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let deployer: EthereumWallet = wallets[0].clone().into();
-    let provider = http_provider_with_signer(&handle.http_endpoint(), deployer);
+    let provider = deployer_provider(&handle);
 
-    let multicall_contract = Multicall::deploy(&provider).await.unwrap();
-    let simple_storage_contract =
-        SimpleStorage::deploy(&provider, "init value".to_string()).await.unwrap();
-
-    let set_value = simple_storage_contract.setValue("bar".to_string());
-    let set_value_calldata = set_value.calldata();
-
-    let internal_call_tx_builder = multicall_contract.aggregate(vec![Multicall::Call {
-        target: *simple_storage_contract.address(),
-        callData: set_value_calldata.to_owned(),
-    }]);
-
-    let internal_call_tx_calldata = internal_call_tx_builder.calldata().to_owned();
-
-    let internal_call_tx = TransactionRequest::default()
-        .from(wallets[1].address())
-        .to(*multicall_contract.address())
-        .with_input(internal_call_tx_calldata);
+    let internal_call_tx = multicall_set_value_tx(&handle, &provider).await;
 
     let result = api
         .debug_trace_call(
@@ -3659,45 +3351,7 @@ async fn test_call_tracer_debug_trace_call_pre_state_tracer() {
         .await
         .unwrap();
 
-    let expected = r#"
-{
-  "0x0000000000000000000000000000000000000000": {
-    "balance": "0x12670f"
-  },
-  "0x5fbdb2315678afecb367f032d93f642f64180aa3": {
-    "balance": "0x0",
-    "nonce": 1
-  },
-  "0x70997970c51812dc3a010c7d01b50e0d17dc79c8": {
-    "balance": "0x56bc75e2d63100000"
-  },
-  "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512": {
-    "balance": "0x0",
-    "nonce": 1,
-    "storage": {
-      "0x0000000000000000000000000000000000000000000000000000000000000000": "0x0000000000000000000000000000000000000000000000000000000000000000",
-      "0x0000000000000000000000000000000000000000000000000000000000000001": "0x696e69742076616c756500000000000000000000000000000000000000000014",
-      "0xb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6": "0x0000000000000000000000000000000000000000000000000000000000000000"
-    }
-  }
-}
-    "#;
-    let expected: HashMap<Address, AccountState> = serde_json::from_str(expected).unwrap();
-
-    match result {
-        GethTrace::PreStateTracer(PreStateFrame::Default(pre_state_mode)) => {
-            for (addr, acc) in pre_state_mode.0 {
-                let expected_acc = expected.get(&addr).unwrap();
-                assert_eq!(acc.balance, expected_acc.balance);
-                assert_eq!(acc.nonce, expected_acc.nonce);
-                let expected_storage = &expected_acc.storage;
-                for (slot, value) in acc.storage {
-                    assert_eq!(value, *expected_storage.get(&slot).unwrap())
-                }
-            }
-        }
-        _ => unreachable!(),
-    }
+    assert_set_value_prestate(result, "0x12670f", "0x56bc75e2d63100000");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3711,35 +3365,13 @@ async fn test_debug_trace_transaction_pre_state_tracer() {
     api.anvil_add_balance(from, U256::MAX).await.unwrap();
     api.anvil_add_balance(wallets[1].address(), U256::MAX).await.unwrap();
 
-    let multicall_contract = Multicall::deploy(&provider).await.unwrap();
-    let simple_storage_contract =
-        SimpleStorage::deploy(&provider, "init value".to_string()).await.unwrap();
-
-    let set_value = simple_storage_contract.setValue("bar".to_string());
-    let set_value_calldata = set_value.calldata();
-
-    let internal_call_tx_builder = multicall_contract.aggregate(vec![Multicall::Call {
-        target: *simple_storage_contract.address(),
-        callData: set_value_calldata.to_owned(),
-    }]);
-
-    let internal_call_tx_calldata = internal_call_tx_builder.calldata().to_owned();
-
-    let internal_call_tx = TransactionRequest::default()
-        .from(wallets[1].address())
-        .to(*multicall_contract.address())
-        .with_input(internal_call_tx_calldata)
+    let internal_call_tx = multicall_set_value_tx(&handle, &provider)
+        .await
         .with_gas_limit(1_000_000)
         .with_max_fee_per_gas(100_000_000_000)
         .with_max_priority_fee_per_gas(100_000_000_000);
 
-    let receipt = provider
-        .send_transaction(internal_call_tx.into())
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&provider, internal_call_tx).await;
 
     let result = api
         .debug_trace_transaction(
@@ -3749,45 +3381,11 @@ async fn test_debug_trace_transaction_pre_state_tracer() {
         .await
         .unwrap();
 
-    let expected = r#"
-{
-  "0x0000000000000000000000000000000000000000": {
-    "balance": "1206031000000000"
-  },
-  "0x5fbdb2315678afecb367f032d93f642f64180aa3": {
-    "balance": "0x0",
-    "nonce": 1
-  },
-  "0x70997970c51812dc3a010c7d01b50e0d17dc79c8": {
-    "balance": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-  },
-  "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512": {
-    "balance": "0x0",
-    "nonce": 1,
-    "storage": {
-      "0x0000000000000000000000000000000000000000000000000000000000000000": "0x0000000000000000000000000000000000000000000000000000000000000000",
-      "0x0000000000000000000000000000000000000000000000000000000000000001": "0x696e69742076616c756500000000000000000000000000000000000000000014",
-      "0xb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6": "0x0000000000000000000000000000000000000000000000000000000000000000"
-    }
-  }
-}
-    "#;
-    let expected: HashMap<Address, AccountState> = serde_json::from_str(expected).unwrap();
-
-    match result {
-        GethTrace::PreStateTracer(PreStateFrame::Default(pre_state_mode)) => {
-            for (addr, acc) in pre_state_mode.0 {
-                let expected_acc = expected.get(&addr).unwrap();
-                assert_eq!(acc.balance, expected_acc.balance);
-                assert_eq!(acc.nonce, expected_acc.nonce);
-                let expected_storage = &expected_acc.storage;
-                for (slot, value) in acc.storage {
-                    assert_eq!(value, *expected_storage.get(&slot).unwrap())
-                }
-            }
-        }
-        _ => unreachable!(),
-    }
+    assert_set_value_prestate(
+        result,
+        "1206031000000000",
+        "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3879,8 +3477,7 @@ async fn test_trace_replay_transaction() {
     let amount = U256::from(12345);
 
     let tx = TransactionRequest::default().to(to).value(amount).from(from);
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send(&provider, tx).await;
 
     let TraceResultsWithTransactionHash { full_trace: result, transaction_hash } = provider
         .client()
@@ -3915,13 +3512,7 @@ async fn test_trace_replay_transaction_fork() {
         .to(accounts[1].address())
         .value(U256::from(1000))
         .from(accounts[0].address());
-    let receipt = origin
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&origin, tx).await;
     let hash = receipt.transaction_hash;
 
     let config = NodeConfig::test().with_eth_rpc_url(Some(origin_handle.http_endpoint()));
@@ -4165,8 +3756,7 @@ async fn test_debug_trace_block_without_history() {
     let receipt = handle.http_provider().get_transaction_receipt(hashes[0]).await.unwrap().unwrap();
     api.mine_one().await.unwrap();
     for options in [
-        GethDebugTracingOptions::default()
-            .with_tracer(GethDebugBuiltInTracerType::CallTracer.into()),
+        call_tracer(),
         invalid,
         GethDebugTracingOptions::default(),
         GethDebugTracingOptions::default()
@@ -4284,13 +3874,7 @@ async fn test_debug_trace_init_genesis_with_genesis_number() {
     let from = accounts[0].address();
     let to = accounts[1].address();
     let tx = TransactionRequest::default().to(to).value(U256::from(1000)).from(from);
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&provider, tx).await;
     let traces =
         provider.debug_trace_block_by_hash(receipt.block_hash.unwrap(), Default::default()).await;
     let traces = traces.unwrap();
@@ -4307,13 +3891,7 @@ async fn test_debug_trace_loaded_state_with_genesis_number() {
         .to(accounts[1].address())
         .value(U256::from(1000))
         .from(accounts[0].address());
-    let receipt = source_provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&source_provider, tx).await;
     assert_eq!(receipt.block_number, Some(1));
     let state = source_api.anvil_dump_state(Some(true)).await.unwrap();
 
@@ -4364,131 +3942,47 @@ async fn test_debug_trace_pending_block_at_startup() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_debug_trace_block_by_number() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
+async fn test_debug_trace_block_by_number_hash_and_rlp() {
+    for (case, amount) in [("by number", 1000u64), ("by hash", 2000), ("rlp", 3000)] {
+        let (api, handle) = spawn(NodeConfig::test()).await;
+        let provider = handle.http_provider();
 
-    let accounts = handle.dev_wallets().collect::<Vec<_>>();
-    let from = accounts[0].address();
-    let to = accounts[1].address();
-    let amount = U256::from(1000);
+        let accounts = handle.dev_wallets().collect::<Vec<_>>();
+        let from = accounts[0].address();
+        let to = accounts[1].address();
+        let amount = U256::from(amount);
 
-    let tx = TransactionRequest::default().to(to).value(amount).from(from);
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
-    let block_number = receipt.block_number.unwrap();
-
-    let traces = api
-        .backend
-        .debug_trace_block_by_number(
-            BlockNumberOrTag::Number(block_number),
-            GethDebugTracingOptions::default()
-                .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer)),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(traces.len(), 1);
-
-    match &traces[0] {
-        alloy_rpc_types::trace::geth::TraceResult::Success { result, .. } => match result {
-            GethTrace::CallTracer(call_frame) => {
-                assert_eq!(call_frame.from, from);
-                assert_eq!(call_frame.to.unwrap(), to);
-                assert_eq!(call_frame.value, Some(amount));
+        let receipt =
+            send(&provider, TransactionRequest::default().to(to).value(amount).from(from)).await;
+        let block_hash = receipt.block_hash.unwrap();
+        let traces = match case {
+            "by number" => api
+                .backend
+                .debug_trace_block_by_number(
+                    BlockNumberOrTag::Number(receipt.block_number.unwrap()),
+                    call_tracer(),
+                )
+                .await
+                .unwrap(),
+            "by hash" => {
+                api.backend.debug_trace_block_by_hash(block_hash, call_tracer()).await.unwrap()
             }
-            _ => unreachable!("expected CallTracer"),
-        },
-        alloy_rpc_types::trace::geth::TraceResult::Error { error, .. } => {
-            panic!("trace failed: {error}");
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_debug_trace_block_by_hash() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-
-    let accounts = handle.dev_wallets().collect::<Vec<_>>();
-    let from = accounts[0].address();
-    let to = accounts[1].address();
-    let amount = U256::from(2000);
-
-    let tx = TransactionRequest::default().to(to).value(amount).from(from);
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
-    let block_hash = receipt.block_hash.unwrap();
-
-    let traces = api
-        .backend
-        .debug_trace_block_by_hash(
-            block_hash,
-            GethDebugTracingOptions::default()
-                .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer)),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(traces.len(), 1);
-
-    match &traces[0] {
-        alloy_rpc_types::trace::geth::TraceResult::Success { result, .. } => match result {
-            GethTrace::CallTracer(call_frame) => {
-                assert_eq!(call_frame.from, from);
-                assert_eq!(call_frame.to.unwrap(), to);
-                assert_eq!(call_frame.value, Some(amount));
+            _ => {
+                let block = api.backend.get_block(BlockId::hash(block_hash)).unwrap();
+                let mut rlp_block = Vec::new();
+                block.encode(&mut rlp_block);
+                provider.debug_trace_block(&rlp_block, call_tracer()).await.unwrap()
             }
-            _ => unreachable!("expected CallTracer"),
-        },
-        alloy_rpc_types::trace::geth::TraceResult::Error { error, .. } => {
-            panic!("trace failed: {error}");
-        }
-    }
-}
+        };
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_debug_trace_block() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-
-    let accounts = handle.dev_wallets().collect::<Vec<_>>();
-    let from = accounts[0].address();
-    let to = accounts[1].address();
-    let amount = U256::from(3000);
-
-    let tx = TransactionRequest::default().to(to).value(amount).from(from);
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
-    let block_hash = receipt.block_hash.unwrap();
-    let block = api.backend.get_block(BlockId::hash(block_hash)).unwrap();
-
-    let mut rlp_block = Vec::new();
-    block.encode(&mut rlp_block);
-
-    let traces = provider
-        .debug_trace_block(
-            &rlp_block,
-            GethDebugTracingOptions::default()
-                .with_tracer(GethDebugTracerType::from(GethDebugBuiltInTracerType::CallTracer)),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(traces.len(), 1);
-
-    match &traces[0] {
-        alloy_rpc_types::trace::geth::TraceResult::Success { result, .. } => match result {
-            GethTrace::CallTracer(call_frame) => {
-                assert_eq!(call_frame.from, from);
-                assert_eq!(call_frame.to.unwrap(), to);
-                assert_eq!(call_frame.value, Some(amount));
-            }
-            _ => unreachable!("expected CallTracer"),
-        },
-        alloy_rpc_types::trace::geth::TraceResult::Error { error, .. } => {
-            panic!("trace failed: {error}");
-        }
+        let [TraceResult::Success { result: GethTrace::CallTracer(call_frame), .. }] =
+            traces.as_slice()
+        else {
+            panic!("{case}: expected one call trace, got {traces:?}");
+        };
+        assert_eq!(call_frame.from, from, "{case}");
+        assert_eq!(call_frame.to.unwrap(), to, "{case}");
+        assert_eq!(call_frame.value, Some(amount), "{case}");
     }
 }
 
@@ -4500,7 +3994,7 @@ async fn test_debug_trace_block_invalid_js_tracer_error() {
     let provider = crate::utils::http_provider(&handle.http_endpoint());
     let from = handle.dev_accounts().next().unwrap();
     let tx = TransactionRequest::default().from(from).to(from).value(U256::from(1));
-    let receipt = provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send(&provider, tx).await;
 
     let traces = api
         .debug_trace_block_by_number(
@@ -4558,10 +4052,7 @@ async fn test_debug_trace_call_root_gas() {
                     .debug_trace_call(
                         request.into(),
                         BlockId::latest(),
-                        GethDebugTracingCallOptions::default().with_tracing_options(
-                            GethDebugTracingOptions::default()
-                                .with_tracer(GethDebugBuiltInTracerType::CallTracer.into()),
-                        ),
+                        GethDebugTracingCallOptions::default().with_tracing_options(call_tracer()),
                     )
                     .await
                     .unwrap();
@@ -4598,8 +4089,7 @@ async fn test_call_tracer_mined_gas_limits() {
         api.mine_one().await.unwrap();
         let block = provider.get_block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
         assert_eq!(block.header.gas_used, charged_gas.iter().sum::<u64>());
-        let options = GethDebugTracingOptions::default()
-            .with_tracer(GethDebugBuiltInTracerType::CallTracer.into());
+        let options = call_tracer();
         let mut expected = Vec::new();
         for ((hash, limit), gas_used) in hashes.into_iter().zip(limits).zip(charged_gas) {
             let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
@@ -4630,13 +4120,7 @@ async fn test_debug_trace_transaction_unsupported_tracer() {
     let from = handle.dev_wallets().next().unwrap().address();
     let tx = TransactionRequest::default().from(from).to(from);
     let provider = handle.http_provider();
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(tx.clone()))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&provider, tx.clone()).await;
 
     for tracer in [
         GethDebugBuiltInTracerType::FlatCallTracer,

@@ -3,14 +3,15 @@
 use crate::{
     hir_ext::{self, NameToPage, clean_block_doc_content},
     markdown::{code_regions, logical_lines, neutralize_esm},
-    utils::{Deployment, contract_kind_str, page_path},
+    utils::{Deployment, contract_kind_str, function_name, page_path},
 };
 use foundry_common::sh_warn;
 use markdown::{ParseOptions, mdast::Node, to_mdast};
 use solar::{
     ast::{
         CommentKind, ContractKind, DocComments, EnumVariant, FunctionKind, Item, ItemContract,
-        ItemFunction, ItemKind, NatSpecKind, ParameterList, SourceUnit, Span, VariableDefinition,
+        ItemError, ItemEvent, ItemFunction, ItemKind, NatSpecKind, ParameterList, SourceUnit, Span,
+        VariableDefinition,
     },
     interface::source_map::{FileName, SourceFile},
     sema::{Gcx, hir},
@@ -96,11 +97,11 @@ fn render_contract<'ast, 'gcx>(
                     local.insert_anchor(anchor);
                 }
             }
-            ItemKind::Event(e) => local.insert(e.name.as_str()),
-            ItemKind::Error(e) => local.insert(e.name.as_str()),
-            ItemKind::Struct(s) => local.insert(s.name.as_str()),
-            ItemKind::Enum(e) => local.insert(e.name.as_str()),
-            ItemKind::Udvt(u) => local.insert(u.name.as_str()),
+            ItemKind::Event(_)
+            | ItemKind::Error(_)
+            | ItemKind::Struct(_)
+            | ItemKind::Enum(_)
+            | ItemKind::Udvt(_) => local.insert(member.name().unwrap().as_str()),
             _ => {}
         }
     }
@@ -160,13 +161,9 @@ fn render_contract<'ast, 'gcx>(
                 let mut c = collect_comments(docs, links);
                 // Explicit `@inheritdoc` merges into a partial local doc; implicit
                 // inheritance only runs when the variable has no local NatSpec at all.
-                let vid = hir_id.and_then(|cid| {
-                    gcx.hir.contract(cid).items.iter().find_map(|&item| match item {
-                        hir::ItemId::Variable(id) if gcx.hir.variable(id).span == v.span => {
-                            Some(id)
-                        }
-                        _ => None,
-                    })
+                let vid = hir_member(gcx, hir_id, |item| match item {
+                    hir::ItemId::Variable(id) if gcx.hir.variable(id).span == v.span => Some(id),
+                    _ => None,
                 });
                 let inherited = vid.and_then(|id| {
                     let explicit = has_inheritdoc(docs);
@@ -216,22 +213,14 @@ fn render_contract<'ast, 'gcx>(
         writeln!(out, "## Functions").unwrap();
         writeln!(out).unwrap();
         for (span, f, docs) in &functions {
-            let fn_name = match f.kind {
-                FunctionKind::Constructor => None,
-                FunctionKind::Fallback => Some("fallback".to_string()),
-                FunctionKind::Receive => Some("receive".to_string()),
-                FunctionKind::Function | FunctionKind::Modifier => {
-                    f.header.name.map(|name| name.as_str().to_string())
-                }
-            };
+            let fn_name = function_name(f.kind, f.header.name)
+                .filter(|_| f.kind != FunctionKind::Constructor);
             // Explicit `@inheritdoc` merges into a partial local doc; implicit inheritance
             // only runs when the function has no local NatSpec at all.
             let inherited = fn_name.as_deref().and_then(|fname| {
-                let fid = hir_id.and_then(|cid| {
-                    gcx.hir.contract(cid).items.iter().find_map(|&item| match item {
-                        hir::ItemId::Function(id) if gcx.hir.function(id).span == *span => Some(id),
-                        _ => None,
-                    })
+                let fid = hir_member(gcx, hir_id, |item| match item {
+                    hir::ItemId::Function(id) if gcx.hir.function(id).span == *span => Some(id),
+                    _ => None,
                 });
                 match (has_inheritdoc(docs), has_local_natspec(docs)) {
                     (true, _) => {
@@ -325,11 +314,9 @@ fn write_item_body(out: &mut String, item: &Item<'_>, comments: &CommentData, ct
     match &item.kind {
         ItemKind::Struct(s) => write_struct_properties_table(out, s.fields, comments, ctx),
         ItemKind::Enum(e) => write_enum_variants_table(out, e.variants, comments),
-        ItemKind::Event(e) => {
-            write_param_table(out, "Parameters", &e.parameters, comments, None, ctx)
-        }
-        ItemKind::Error(e) => {
-            write_param_table(out, "Parameters", &e.parameters, comments, None, ctx)
+        ItemKind::Event(ItemEvent { parameters, .. })
+        | ItemKind::Error(ItemError { parameters, .. }) => {
+            write_param_table(out, "Parameters", parameters, comments, None, ctx)
         }
         _ => {}
     }
@@ -400,23 +387,11 @@ fn render_function_section(
 }
 
 fn function_heading(f: &ItemFunction<'_>) -> String {
-    match f.kind {
-        FunctionKind::Constructor => "constructor".to_string(),
-        FunctionKind::Fallback => "fallback".to_string(),
-        FunctionKind::Receive => "receive".to_string(),
-        FunctionKind::Function | FunctionKind::Modifier => {
-            f.header.name.map(|n| n.as_str().to_string()).unwrap_or_else(|| "function".to_string())
-        }
-    }
+    function_name(f.kind, f.header.name).unwrap_or_else(|| "function".to_string())
 }
 
 fn function_signature_anchor(f: &ItemFunction<'_>, ctx: &Ctx<'_>) -> Option<String> {
-    let name = match f.kind {
-        FunctionKind::Constructor => "constructor".to_string(),
-        FunctionKind::Fallback => "fallback".to_string(),
-        FunctionKind::Receive => "receive".to_string(),
-        FunctionKind::Function | FunctionKind::Modifier => f.header.name?.as_str().to_string(),
-    };
+    let name = function_name(f.kind, f.header.name)?;
     let params = f
         .header
         .parameters
@@ -457,6 +432,11 @@ struct CommentData {
 }
 
 impl CommentData {
+    /// The `@param` description documented for `name`, if any.
+    fn param(&self, name: &str) -> Option<&str> {
+        self.params.iter().find(|(n, _)| n == name).map(|(_, d)| d.as_str())
+    }
+
     /// Fill missing notice/dev tags, keeping inherited notices before local descriptions.
     fn inherit_descriptions(
         &mut self,
@@ -493,8 +473,6 @@ fn collect_comments(docs: &DocComments<'_>, links: Links<'_>) -> CommentData {
 
     // Tags that are not user-facing natspec; do not warn on these.
     const FILTERED_CUSTOM: &[&str] = &["solidity", "src", "use-src", "ast-id"];
-    // Recognised natspec custom tags (mirror legacy behaviour).
-    const KNOWN_CUSTOM: &[&str] = &["name"];
 
     // Track whether the previous DocComment was blank (empty natspec), which signals a
     // paragraph break even between continuation lines.
@@ -586,7 +564,7 @@ fn collect_comments(docs: &DocComments<'_>, links: Links<'_>) -> CommentData {
                         }
                     } else {
                         // unknown-natspec-tag warning.
-                        if !KNOWN_CUSTOM.contains(&tag) && !is_known_custom_tag(tag) {
+                        if !is_known_custom_tag(tag) {
                             warn!("unknown natspec custom tag: @custom:{tag}");
                         }
                         data.customs.push((tag.to_string(), content));
@@ -947,7 +925,7 @@ fn write_param_table(
         let desc = if is_return {
             return_description(comments, index, var.name.map(|_| name.as_str()))
         } else {
-            let named = comments.params.iter().find(|(n, _)| n == &name).map(|(_, d)| d.as_str());
+            let named = comments.param(&name);
             if var.name.is_none() {
                 inherited_params
                     .and_then(|params| params.get(index))
@@ -1009,8 +987,7 @@ fn write_struct_properties_table(
     for field in fields {
         let name = field.name.map(|n| n.as_str().to_string()).unwrap_or_else(|| "_".to_string());
         let ty = format!("`{}`", ctx.snippet(field.ty.span).trim());
-        let desc =
-            comments.params.iter().find(|(n, _)| n == &name).map(|(_, d)| d.as_str()).unwrap_or("");
+        let desc = comments.param(&name).unwrap_or("");
         let name = escape_table_cell(&name);
         let desc = escape_table_cell(desc);
         writeln!(out, "| {name} | {ty} | {desc} |").unwrap();
@@ -1032,8 +1009,7 @@ fn write_enum_variants_table(
     writeln!(out, "| ---- | ----------- |").unwrap();
     for variant in variants {
         let name = variant.name.as_str();
-        let desc =
-            comments.params.iter().find(|(n, _)| n == name).map(|(_, d)| d.as_str()).unwrap_or("");
+        let desc = comments.param(name).unwrap_or("");
         let name = escape_table_cell(name);
         let desc = escape_table_cell(desc);
         writeln!(out, "| {name} | {desc} |").unwrap();
@@ -1065,6 +1041,15 @@ fn find_contract_id<'gcx>(
             _ => false,
         }
     })
+}
+
+/// Find the first member of the HIR contract `hir_id` that `select` maps to a value.
+fn hir_member<T>(
+    gcx: Gcx<'_>,
+    hir_id: Option<hir::ContractId>,
+    select: impl FnMut(hir::ItemId) -> Option<T>,
+) -> Option<T> {
+    gcx.hir.contract(hir_id?).items.iter().copied().find_map(select)
 }
 
 /// Strip common leading whitespace from all non-empty lines.
@@ -1115,8 +1100,8 @@ pub fn source<'ast, 'gcx>(
 
     for item in ast.items.iter() {
         let span = item.span;
-        match &item.kind {
-            ItemKind::Pragma(_) | ItemKind::Import(_) | ItemKind::Using(_) => (),
+        let prefix = match &item.kind {
+            ItemKind::Pragma(_) | ItemKind::Import(_) | ItemKind::Using(_) => continue,
             ItemKind::Contract(c) => {
                 let kind_str = contract_kind_str(c.kind);
                 let page_path = page_path(rel_sol_path, kind_str, c.name.as_str());
@@ -1142,42 +1127,32 @@ pub fn source<'ast, 'gcx>(
                     contract_deployments,
                 );
                 pages.push((page_path, content));
+                continue;
             }
-
             ItemKind::Function(f) => {
                 let name = f.header.name.map(|n| n.as_str().to_string()).unwrap_or_default();
                 free_fns.entry(name).or_default().push((span, f, &item.docs));
+                continue;
             }
-
             ItemKind::Variable(v) => {
                 const_vars.push((span, v, &item.docs));
+                continue;
             }
-
-            ItemKind::Struct(_)
-            | ItemKind::Enum(_)
-            | ItemKind::Udvt(_)
-            | ItemKind::Error(_)
-            | ItemKind::Event(_) => {
-                let prefix = match &item.kind {
-                    ItemKind::Struct(_) => "struct",
-                    ItemKind::Enum(_) => "enum",
-                    ItemKind::Udvt(_) => "type",
-                    ItemKind::Error(_) => "error",
-                    ItemKind::Event(_) => "event",
-                    _ => unreachable!(),
-                };
-                let name = item.name().unwrap();
-                let page_path = page_path(rel_sol_path, prefix, name.as_str());
-                let comments = collect_comments(
-                    &item.docs,
-                    Links { names: name_to_page, page: &page_path, local: None },
-                );
-                let mut content =
-                    write_page_header(name.as_str(), first_notice(&comments), git_url);
-                write_item_body(&mut content, item, &comments, &ctx);
-                pages.push((page_path, content));
-            }
-        }
+            ItemKind::Struct(_) => "struct",
+            ItemKind::Enum(_) => "enum",
+            ItemKind::Udvt(_) => "type",
+            ItemKind::Error(_) => "error",
+            ItemKind::Event(_) => "event",
+        };
+        let name = item.name().unwrap();
+        let page_path = page_path(rel_sol_path, prefix, name.as_str());
+        let comments = collect_comments(
+            &item.docs,
+            Links { names: name_to_page, page: &page_path, local: None },
+        );
+        let mut content = write_page_header(name.as_str(), first_notice(&comments), git_url);
+        write_item_body(&mut content, item, &comments, &ctx);
+        pages.push((page_path, content));
     }
 
     for (name, overloads) in &free_fns {

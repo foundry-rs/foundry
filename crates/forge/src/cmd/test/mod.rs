@@ -372,6 +372,7 @@ fn network_passes(
             if evm_opts.initial_balance_is_default {
                 evm_opts.initial_balance = U256::ZERO;
             }
+            evm_opts.deny_native_value = config.deny_tempo_native_value;
             evm_opts.deal_warning = Some((
                 "vm.deal set a native balance. Tempo has no native token, so payments from this \
                  balance may succeed only in tests. Use forge-std's deal(token, to, amount) for token payments.",
@@ -405,6 +406,15 @@ struct CompiledTestProject {
     selected_sources: BTreeSet<PathBuf>,
     /// Keeps the brutalized copy of the project alive while its tests run.
     _brutalized_workspace: Option<TempDir>,
+}
+
+/// Tempo options shared by `forge test` and `forge fuzz`.
+#[derive(Clone, Debug, Default, Parser)]
+pub(crate) struct TempoTestArgs {
+    /// Fail Tempo tests when a CALL, CALLCODE, CREATE or CREATE2 with nonzero native value
+    /// succeeds and is not rolled back.
+    #[arg(long = "tempo.deny-native-value", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    deny_native_value: Option<bool>,
 }
 
 /// Shared campaign arguments for `forge fuzz run`.
@@ -620,6 +630,9 @@ pub struct TestArgs {
     /// Enable/disable recording of gas snapshot results.
     #[arg(long, env = "FORGE_SNAPSHOT_EMIT")]
     gas_snapshot_emit: Option<bool>,
+
+    #[command(flatten)]
+    tempo: TempoTestArgs,
 
     /// Exit with code 0 even if a test fails.
     #[arg(long, env = "FORGE_ALLOW_FAILURE")]
@@ -1452,6 +1465,7 @@ impl TestArgs {
             global: args.global,
             path: args.path,
             gas_report: args.gas_report,
+            tempo: args.tempo,
             allow_failure: args.allow_failure,
             junit: args.junit,
             fail_fast: args.fail_fast,
@@ -3363,6 +3377,7 @@ impl Provider for TestArgs {
             "etherscan_api_key" =>
                 self.etherscan_api_key.as_ref().filter(|s| !s.trim().is_empty()).cloned(),
             "show_progress" => self.show_progress.then_some(true),
+            "deny_tempo_native_value" => self.tempo.deny_native_value,
             "decode_external_storage" => self.decode_external_storage.then_some(true),
         };
         Ok(Map::from([(Config::selected_profile(), dict)]))
