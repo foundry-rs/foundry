@@ -10366,6 +10366,436 @@ Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
     );
 }
 
+// Zero-value non-isolated pranked calls keep the symbolic caller and origin lazy without forking
+// over concrete accounts, while stateful follow-up calls or CREATEs under `vm.startPrank` still
+// fork and update the aliased concrete account.
+#[forgetest_init]
+fn symbolic_lazy_prank_skips_stateless_caller_fork_and_resolves_stateful_followups(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLazyPrank.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Peer {}
+
+contract CreatedChild {
+    address public creator;
+    address public origin;
+
+    constructor() payable {
+        creator = msg.sender;
+        origin = tx.origin;
+    }
+}
+
+contract LazyPrankTarget {
+    address public lastCaller;
+    address public lastOrigin;
+    uint256 public paid;
+
+    function recordCaller() external returns (address) {
+        lastCaller = msg.sender;
+        lastOrigin = tx.origin;
+        return msg.sender;
+    }
+
+    function inspectCaller() external view returns (address, address, uint256, uint256) {
+        return (msg.sender, tx.origin, msg.sender.code.length, tx.origin.code.length);
+    }
+
+    function pay() external payable {
+        lastCaller = msg.sender;
+        paid += msg.value;
+    }
+
+    function pingEmpty() external returns (bool ok) {
+        (ok,) = msg.sender.call("");
+    }
+
+    function pingSelector() external returns (uint256 result) {
+        (bool ok, bytes memory data) = msg.sender.call(abi.encodeWithSelector(bytes4(0x12345678)));
+        require(ok);
+        result = abi.decode(data, (uint256));
+    }
+
+    function refundCallerWithHighBit() external payable {
+        bool ok;
+        assembly {
+            ok := call(gas(), add(caller(), shl(160, 1)), 1, 0, 0, 0, 0)
+        }
+        require(ok);
+    }
+
+    function refundCallerIte(bool flag) external payable {
+        address to = flag ? msg.sender : address(0xdead);
+        (bool ok,) = to.call{value: 1}("");
+        require(ok);
+    }
+}
+
+contract MockCallbackTarget {
+    fallback(bytes calldata) external returns (bytes memory) {
+        return abi.encode(uint256(77));
+    }
+}
+
+interface Svm {
+    function createCalldata(address target) external returns (bytes memory);
+}
+
+contract Bomb {
+    address public owner;
+
+    function setOwner() external {
+        owner = msg.sender;
+    }
+
+    function boom() external {
+        selfdestruct(payable(msg.sender));
+    }
+
+    function boomOrigin() external {
+        selfdestruct(payable(tx.origin));
+    }
+
+    function boomOwner() external {
+        selfdestruct(payable(owner));
+    }
+}
+
+contract ConcreteSenderConsumer {
+    address constant VM_ADDRESS = address(uint160(uint256(keccak256("hevm cheat code"))));
+    address constant SVM_ADDRESS = address(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function setCoinbaseToSender() external {
+        (bool ok,) = VM_ADDRESS.call(abi.encodeWithSignature("coinbase(address)", msg.sender));
+        require(ok);
+    }
+
+    function calldataForSenderPair(address a, address b) external returns (bytes memory data) {
+        if (msg.sender == a || msg.sender == b) {
+            data = Svm(SVM_ADDRESS).createCalldata(msg.sender);
+        }
+    }
+}
+
+contract SimplePingTarget {
+    uint256 public hits;
+
+    function ping(uint256 x) external {
+        if (x == 42) {
+            hits += 1;
+        }
+    }
+}
+
+contract SymbolicLazyPrankSinglePath is Test {
+    LazyPrankTarget target;
+    Peer fundedPeer;
+
+    function setUp() public {
+        target = new LazyPrankTarget();
+        fundedPeer = new Peer();
+        vm.deal(address(fundedPeer), 5);
+        for (uint256 i = 0; i < 36; i++) {
+            new Peer();
+        }
+    }
+
+    /// forge-config: default.isolate = false
+    function checkZeroValuePrankCallExploresOnePath(address who) public {
+        vm.prank(who);
+        address seen = target.recordCaller();
+        assert(seen == who);
+        assert(target.lastCaller() == who);
+    }
+
+    /// forge-config: default.isolate = false
+    function checkZeroValuePrankWithOriginExploresOnePath(address who, uint160 originBits) public {
+        address origin = address(originBits);
+        vm.prank(who, origin);
+        address seen = target.recordCaller();
+        assert(seen == who);
+        assert(target.lastCaller() == who);
+        assert(target.lastOrigin() == origin);
+    }
+
+    /// forge-config: default.isolate = false
+    function checkPrankStaticCallExploresOnePath(address who, uint160 originBits) public {
+        address origin = address(originBits);
+        vm.prank(who, origin);
+        (address callerSeen, address originSeen, uint256 callerCode, uint256 originCode) =
+            target.inspectCaller();
+        assert(callerSeen == who);
+        assert(originSeen == origin);
+        assert(callerCode <= address(this).code.length);
+        assert(originCode <= address(this).code.length);
+    }
+}
+
+contract SymbolicStartPrankStatefulFollowup is Test {
+    LazyPrankTarget target;
+    Peer fundedPeer;
+
+    function setUp() public {
+        target = new LazyPrankTarget();
+        fundedPeer = new Peer();
+        vm.deal(address(fundedPeer), 5);
+        new Peer();
+        new Peer();
+    }
+
+    /// forge-config: default.isolate = false
+    function checkStartPrankStatelessThenValueCallAliasesFundedContract(address who) public {
+        vm.startPrank(who);
+        target.recordCaller();
+        (bool ok,) = address(target).call{value: 3}(abi.encodeCall(LazyPrankTarget.pay, ()));
+        vm.stopPrank();
+        if (ok && who == address(fundedPeer)) {
+            assert(address(fundedPeer).balance != 2 || address(target).balance != 3);
+        }
+    }
+
+    /// forge-config: default.isolate = false
+    function checkStartPrankStatelessThenValueCallPreservesBalances(address who) public {
+        vm.startPrank(who);
+        target.recordCaller();
+        (bool ok,) = address(target).call{value: 3}(abi.encodeCall(LazyPrankTarget.pay, ()));
+        vm.stopPrank();
+        if (who == address(fundedPeer)) {
+            assert(ok && address(fundedPeer).balance == 2 && address(target).balance == 3);
+        }
+    }
+
+    /// forge-config: default.isolate = false
+    function checkStartPrankStatelessThenCreateAliasesFundedCreator(address who, address origin)
+        public
+    {
+        uint64 nonceBefore = vm.getNonce(address(fundedPeer));
+        address predicted = vm.computeCreateAddress(address(fundedPeer), nonceBefore);
+        vm.startPrank(who, origin);
+        target.recordCaller();
+        try new CreatedChild{value: 2}() returns (CreatedChild child) {
+            if (who == address(fundedPeer)) {
+                assert(
+                    address(child) != predicted
+                        || child.creator() != address(fundedPeer)
+                        || child.origin() != origin
+                        || vm.getNonce(address(fundedPeer)) != nonceBefore + 1
+                        || address(fundedPeer).balance != 3
+                );
+            }
+        } catch {}
+        vm.stopPrank();
+    }
+
+    /// forge-config: default.isolate = true
+    function checkStartPrankStaticThenIsolatedCallBumpsConcreteNonce(address who) public {
+        uint64 nonceBefore = vm.getNonce(address(fundedPeer));
+        vm.startPrank(who);
+        target.inspectCaller();
+        target.recordCaller();
+        vm.stopPrank();
+        if (who == address(fundedPeer)) {
+            assert(vm.getNonce(address(fundedPeer)) != nonceBefore + 1);
+        }
+    }
+
+    function checkDealDeployThenExpectCallFindsCounterexample(address x) public {
+        vm.deal(x, 10);
+        new Peer();
+        vm.expectCall(x, "");
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkDealDeployThenExpectCallFindsVmCounterexample(address x) public {
+        vm.deal(x, 10);
+        new Peer();
+        vm.expectCall(x, "");
+        (bool ok,) = x.call("");
+        assertTrue(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkPrankValueRefundWithHighBitUpdatesCodelessBalance(address who) public {
+        address alice = address(0xA11CE);
+        vm.deal(alice, 5);
+        vm.deal(address(target), 1);
+        vm.prank(who);
+        target.refundCallerWithHighBit();
+        assert(alice.balance != 6);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkPrankValueRefundIteUpdatesCodelessBalance(address who, bool flag) public {
+        address alice = address(0xA11CE);
+        vm.deal(alice, 5);
+        vm.deal(address(target), 1);
+        vm.prank(who);
+        target.refundCallerIte(flag);
+        assert(alice.balance != 6);
+    }
+
+    function checkPrankCallbackReachesExpectCallOnCodelessAccount(address who) public {
+        address alice = address(0xA11CE);
+        vm.deal(alice, 5);
+        vm.expectCall(alice, "", 0);
+        vm.prank(who);
+        target.pingEmpty();
+    }
+
+    function checkPrankCallbackReachesMockFunctionOnCodelessAccount(address who) public {
+        address alice = address(0xA11CE);
+        MockCallbackTarget mockImpl = new MockCallbackTarget();
+        vm.deal(alice, 5);
+        vm.mockFunction(alice, address(mockImpl), abi.encodeWithSelector(bytes4(0x12345678)));
+        vm.prank(who);
+        try target.pingSelector() returns (uint256 result) {
+            assert(result != 77);
+        } catch {}
+    }
+
+    function checkPrankSelfdestructBeneficiaryFindsContractCaller(address who) public {
+        Bomb bomb = new Bomb();
+        vm.deal(address(bomb), 1);
+        uint256 b = address(this).balance;
+        vm.prank(who);
+        bomb.boom();
+        assert(address(this).balance == b);
+    }
+
+    function checkPrankSelfdestructOriginFindsContractOrigin(address caller, address origin)
+        public
+    {
+        Bomb bomb = new Bomb();
+        vm.deal(address(bomb), 1);
+        uint256 b = address(this).balance;
+        vm.prank(caller, origin);
+        bomb.boomOrigin();
+        assert(address(this).balance == b);
+    }
+
+    function checkPrankSelfdestructStoredOwnerFindsContractOwner(address who) public {
+        Bomb bomb = new Bomb();
+        vm.deal(address(bomb), 1);
+        uint256 b = address(this).balance;
+        vm.prank(who);
+        bomb.setOwner();
+        bomb.boomOwner();
+        assert(address(this).balance == b);
+    }
+
+    function checkPrankSelfdestructCreditsBeneficiary(address who) public {
+        Bomb bomb = new Bomb();
+        vm.assume(who != address(bomb));
+        vm.deal(address(bomb), 1);
+        uint256 before = who.balance;
+        vm.prank(who);
+        bomb.boom();
+        assert(address(bomb).balance == 0);
+        assert(who.balance == before + 1);
+    }
+
+    /// forge-config: default.isolate = false
+    function checkPrankSelfdestructAliasesExistingSymbolicNonceAccount(address a, address b)
+        public
+    {
+        Bomb bomb = new Bomb();
+        vm.deal(address(bomb), 1);
+        vm.assume(a != address(bomb) && a != address(this) && a != address(target) && a != address(fundedPeer));
+        vm.assume(b != address(bomb) && b != address(this) && b != address(target) && b != address(fundedPeer));
+        vm.assume(a.balance == 0);
+        vm.setNonce(a, 3);
+        vm.prank(b);
+        bomb.boom();
+        assert(a.balance == 0);
+    }
+
+    function checkPrankCoinbaseForksContractCaller(address who) public {
+        ConcreteSenderConsumer consumer = new ConcreteSenderConsumer();
+        vm.prank(who);
+        consumer.setCoinbaseToSender();
+        assert(block.coinbase != address(consumer));
+    }
+
+    function checkPrankCoinbaseTracksSymbolicAndConcreteUpdates(address who) public {
+        ConcreteSenderConsumer consumer = new ConcreteSenderConsumer();
+        vm.prank(who);
+        consumer.setCoinbaseToSender();
+        assert(block.coinbase == who);
+        vm.coinbase(address(fundedPeer));
+        assert(block.coinbase == address(fundedPeer));
+    }
+
+    /// forge-config: default.symbolic.max_calldata_bytes = 68
+    function checkPrankCreateCalldataForksContractCaller(address who) public {
+        ConcreteSenderConsumer consumer = new ConcreteSenderConsumer();
+        SimplePingTarget pingA = new SimplePingTarget();
+        SimplePingTarget pingB = new SimplePingTarget();
+        vm.prank(who);
+        bytes memory data = consumer.calldataForSenderPair(address(pingA), address(pingB));
+        if (who == address(pingA)) {
+            (bool ok,) = address(pingA).call(data);
+            assert(!ok || pingA.hits() == 0);
+        }
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args(["test", "--symbolic", "--json", "--match-contract", "SymbolicLazyPrankSinglePath"])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+
+    for signature in [
+        "checkZeroValuePrankCallExploresOnePath(address)",
+        "checkZeroValuePrankWithOriginExploresOnePath(address,uint160)",
+        "checkPrankStaticCallExploresOnePath(address,uint160)",
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], "pass", "{signature}: {result}");
+        assert_eq!(
+            result["symbolic"]["solver"]["stats"]["paths"], 1,
+            "{signature}: expected 1 explored path, got {result}"
+        );
+    }
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicStartPrankStatefulFollowup",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 18 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+[FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
+[FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
+[FAIL: expected call to [..] with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesExpectCallOnCodelessAccount(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCallbackReachesMockFunctionOnCodelessAccount(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCoinbaseForksContractCaller(address) ([METRICS])
+[PASS] checkPrankCoinbaseTracksSymbolicAndConcreteUpdates(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankCreateCalldataForksContractCaller(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankSelfdestructAliasesExistingSymbolicNonceAccount(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankSelfdestructBeneficiaryFindsContractCaller(address) ([METRICS])
+[PASS] checkPrankSelfdestructCreditsBeneficiary(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankSelfdestructOriginFindsContractOrigin(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankSelfdestructStoredOwnerFindsContractOwner(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankValueRefundIteUpdatesCodelessBalance(address,bool) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankValueRefundWithHighBitUpdatesCodelessBalance(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenCreateAliasesFundedCreator(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStatelessThenValueCallAliasesFundedContract(address) ([METRICS])
+[PASS] checkStartPrankStatelessThenValueCallPreservesBalances(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStartPrankStaticThenIsolatedCallBumpsConcreteNonce(address) ([METRICS])
+Suite result: FAILED. 3 passed; 15 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_artifact_lookup_uses_project_artifacts(prj: _, cmd: _) {
     let source = r#"

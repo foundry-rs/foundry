@@ -183,6 +183,8 @@ enum HalmosArgParser {
     ArrayLengths,
     Lengths,
     U32,
+    /// A Halmos limit, where `0` means unlimited.
+    Limit,
     String,
     Timeout,
 }
@@ -209,8 +211,8 @@ const HALMOS_ARGS: &[HalmosArg] = &[
         parser: HalmosArgParser::U32,
         foundry_field: "invariant_depth",
     },
-    HalmosArg { flag: "--width", parser: HalmosArgParser::U32, foundry_field: "width" },
-    HalmosArg { flag: "--depth", parser: HalmosArgParser::U32, foundry_field: "depth" },
+    HalmosArg { flag: "--width", parser: HalmosArgParser::Limit, foundry_field: "width" },
+    HalmosArg { flag: "--depth", parser: HalmosArgParser::Limit, foundry_field: "depth" },
     HalmosArg { flag: "--solver-timeout", parser: HalmosArgParser::U32, foundry_field: "timeout" },
     HalmosArg {
         flag: "--solver-timeout-assertion",
@@ -235,10 +237,14 @@ fn emit_halmos_arg(values: &mut Vec<String>, arg: HalmosArg, value: &str) -> Res
     match arg.parser {
         HalmosArgParser::ArrayLengths => push_halmos_array_lengths(values, value),
         HalmosArgParser::Lengths => push_halmos_lengths(values, arg.foundry_field, value, arg.flag),
-        HalmosArgParser::U32 => {
-            let value = value
+        HalmosArgParser::U32 | HalmosArgParser::Limit => {
+            let mut value = value
                 .parse::<u32>()
                 .map_err(|_| format!("invalid value `{value}` for {}", arg.flag))?;
+            // Like Halmos, `0` means unlimited.
+            if matches!(arg.parser, HalmosArgParser::Limit) && value == 0 {
+                value = u32::MAX;
+            }
             push_last_halmos_value(values, arg.foundry_field, value);
             Ok(())
         }
@@ -999,6 +1005,13 @@ contract FuzzInlineConf is DSTest {
                 "default.symbolic.depth = 128",
                 "default.symbolic.timeout = 5",
             ]
+        );
+
+        // Like Halmos, `0` means unlimited.
+        let natspec = NatSpec { docs: "@custom:halmos --width 0 --depth=0".to_string(), ..natspec };
+        assert_eq!(
+            natspec.halmos_config_values().unwrap(),
+            vec!["default.symbolic.width = 4294967295", "default.symbolic.depth = 4294967295"]
         );
     }
 

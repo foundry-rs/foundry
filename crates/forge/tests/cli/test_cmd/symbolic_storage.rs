@@ -4372,3 +4372,76 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
             .unordered(),
         );
 }
+
+// Under zero-init, a symbolic mapping key never names a fixed slot that `setUp` wrote, such as
+// solady's `_OWNER_SLOT`, whose top 128 bits are all ones, or the EIP-1967 implementation slot.
+#[forgetest_init]
+fn symbolic_zero_init_fixed_slots_do_not_alias_mapping_entries(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicZeroInitFixedSlots.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract HighSlotOwner {
+    mapping(address => uint256) public bal;
+
+    constructor() {
+        assembly {
+            sstore(0xffffffffffffffffffffffffffffffffffffffffffffffffffffffff74873927, 1)
+        }
+    }
+
+    function depFor(address who, uint256 a) external {
+        bal[who] += a;
+    }
+}
+
+contract ImplementationSlotOwner {
+    mapping(address => uint256) public bal;
+
+    constructor() {
+        assembly {
+            sstore(0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc, 1)
+        }
+    }
+
+    function depFor(address who, uint256 a) external {
+        bal[who] += a;
+    }
+}
+
+/// forge-config: default.symbolic.storage_layout = "zero_init"
+contract SymbolicZeroInitFixedSlots is Test {
+    HighSlotOwner high;
+    ImplementationSlotOwner proxy;
+
+    function setUp() public {
+        high = new HighSlotOwner();
+        proxy = new ImplementationSlotOwner();
+    }
+
+    function checkHighSlot(uint256 a, address who) public {
+        a %= 1e30;
+        high.depFor(who, a);
+        assert(high.bal(who) == a);
+    }
+
+    function checkImplementationSlot(uint256 a, address who) public {
+        a %= 1e30;
+        proxy.depFor(who, a);
+        assert(proxy.bal(who) == a);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicZeroInitFixedSlots"))).success().stdout_eq(
+        str![[r#"
+...
+[PASS] checkHighSlot(uint256,address) ([METRICS])
+[PASS] checkImplementationSlot(uint256,address) ([METRICS])
+...
+"#]]
+        .unordered(),
+    );
+}
