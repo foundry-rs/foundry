@@ -1,5 +1,5 @@
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_test,
+    assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_test,
 };
 use foundry_test_utils::{forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt};
 
