@@ -1006,6 +1006,7 @@ impl SymbolicExecutor {
         }
 
         let path_limit = self.config.path_width() as usize;
+        let mut reaches_new_target = false;
         let mut frontier = vec![initial];
         for depth in 0..input.depth {
             self.check_timeout()?;
@@ -1048,6 +1049,17 @@ impl SymbolicExecutor {
                             )? {
                                 let mut steps = sequence.steps.clone();
                                 steps.push(step.clone());
+                                if let Some(targets) = &input.dynamic_targets
+                                    && !reaches_new_target
+                                    && !matches!(outcome.status, CallStatus::Failure)
+                                {
+                                    reaches_new_target = self.reaches_new_target(
+                                        &input.executor,
+                                        &outcome.state,
+                                        input.invariant_address,
+                                        targets,
+                                    )?;
+                                }
 
                                 let post_state = match outcome.status {
                                     CallStatus::Failure => {
@@ -1139,8 +1151,55 @@ impl SymbolicExecutor {
                 stats: self.stats_with_paths(completed_paths),
             });
         }
+        if reaches_new_target {
+            return Ok(SymbolicInvariantRunResult::Incomplete {
+                kind: SymbolicStopReason::Stuck,
+                reason: "symbolic invariant execution does not model targets discovered during \
+                         the run"
+                    .to_string(),
+                stats: self.stats_with_paths(completed_paths),
+            });
+        }
 
         Ok(SymbolicInvariantRunResult::Safe(self.stats_with_paths(completed_paths)))
+    }
+
+    /// Returns whether `state` reached a contract that Forge would add to the targets of an
+    /// invariant without `targetContract`: one with project code that the artifact filters target
+    /// and `setUp` did not deploy. Code with symbolic bytes counts as such a contract.
+    fn reaches_new_target(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        invariant_address: Address,
+        targets: &DynamicTargetCtx<'_>,
+    ) -> Result<bool, SymbolicError> {
+        let mut world = state.world.clone();
+        for address in state.world.reached_accounts() {
+            if address == invariant_address
+                || targets.setup_contracts.contains_key(&address)
+                || is_precompile_for_spec(address, executor.spec_id)
+                || [CHEATCODE_ADDRESS, HARDHAT_CONSOLE_ADDRESS, SYMBOLIC_VM_COMPAT_ADDRESS]
+                    .contains(&address)
+            {
+                continue;
+            }
+            let code = world.extcode(&mut self.cx, executor, address)?;
+            if code.is_empty() {
+                continue;
+            }
+            let Some(bytes) = code.bytes().as_concrete_slice() else { return Ok(true) };
+            if let Some((artifact, contract)) =
+                targets.project_contracts.find_by_deployed_code(bytes)
+                && !matches!(
+                    targets.artifact_filters.get_targeted_functions(artifact, &contract.abi),
+                    Ok(None)
+                )
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn stats_with_paths(&self, paths: usize) -> SymbolicStats {
