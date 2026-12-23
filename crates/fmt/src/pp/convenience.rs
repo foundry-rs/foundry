@@ -123,7 +123,6 @@ impl Printer {
     fn token_has_non_whitespace_content(token: &Token) -> bool {
         match token {
             Token::String(s) => !s.trim().is_empty(),
-            Token::Break(BreakToken { pre_break: Some(s), .. }) => !s.trim().is_empty(),
             _ => false,
         }
     }

@@ -41,10 +41,9 @@ impl<FEN: FoundryEvmNetwork> AcceptedState for Backend<FEN> {
             .cache
             .as_ref()
             .and_then(|cache| cache.storage.get(&address))
-            .map(|storage| {
-                storage.slots.iter().map(|(slot, value)| (*slot, *value)).collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            .into_iter()
+            .flat_map(|storage| storage.slots.iter().map(|(slot, value)| (*slot, *value)))
+            .collect::<Vec<_>>();
         slots.sort_unstable();
         slots
     }
@@ -154,6 +153,7 @@ impl<'a> ExecutorView<'a> {
         let overrides =
             cheats.and_then(|cheats| cheats.env_overrides.get(backend.active_fork_id()));
         let tx = executor.tx();
+        let next_snapshot_id = backend.lifecycle().next_snapshot_id().saturating_to::<u64>();
 
         let account_addresses = backend
             .lifecycle()
@@ -249,8 +249,8 @@ impl<'a> ExecutorView<'a> {
             persistent_accounts: backend.lifecycle().forks().persistent_accounts().collect(),
             legacy_failed_target: None,
             extra_cheatcode_addresses: executor.inspector().extra_cheatcode_addresses(),
-            next_snapshot_id: backend.lifecycle().next_snapshot_id().saturating_to(),
-            backend_snapshots: (0..backend.lifecycle().next_snapshot_id().saturating_to::<u64>())
+            next_snapshot_id,
+            backend_snapshots: (0..next_snapshot_id)
                 .map(U256::from)
                 .filter(|&id| backend.lifecycle().has_snapshot(id))
                 .collect(),

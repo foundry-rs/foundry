@@ -358,7 +358,7 @@ fn submitted_tempo_fee_token(request: &SerializedRequest) -> Option<Option<Addre
 ///
 /// Explicit signer options are resolved with `from` cleared so the store fallback is not consulted.
 /// The fallback is only enabled after selecting Tempo from transaction options, configuration,
-/// or the RPC chain.
+/// or the RPC (see [`resolve_sender_network`]).
 ///
 /// Also returns the chain when it is configured or was read from the RPC, so that callers do not
 /// request it again.
@@ -386,11 +386,9 @@ pub(crate) async fn resolve_transaction_network_and_signer_with_config(
     let mut explicit_wallet = eth.wallet.clone();
     explicit_wallet.from = None;
     let (signer, access_key) = foundry_common::tempo::maybe_signer(&explicit_wallet, None).await?;
-    let (network, chain) = crate::cmd::resolve_transaction_network_and_chain(
-        config,
-        requires_tempo || access_key.is_some(),
-    )
-    .await?;
+    let (network, chain) =
+        resolve_sender_network(config, requires_tempo || access_key.is_some(), tempo, &eth.wallet)
+            .await?;
     if let (Some(from), Some(access_key)) = (eth.wallet.from, &access_key) {
         eyre::ensure!(
             access_key.account() == from,
@@ -422,6 +420,26 @@ pub(crate) async fn resolve_transaction_network_and_signer_with_config(
         );
     }
     Ok((network, Some(chain), signer, access_key))
+}
+
+/// Resolves the network and chain like [`crate::cmd::resolve_transaction_network_and_chain`], for
+/// a transaction sent from `wallet`, whose keystore may be linked to a configurable account on a
+/// Tempo node that its chain ID does not identify (see [`TempoOpts::linked_account_on_tempo`]).
+pub(crate) async fn resolve_sender_network(
+    config: &Config,
+    requires_tempo: bool,
+    tempo: &TempoOpts,
+    wallet: &WalletOpts,
+) -> Result<(NetworkVariant, Option<Chain>)> {
+    let (network, chain) =
+        crate::cmd::resolve_transaction_network_and_chain(config, requires_tempo).await?;
+    if network == NetworkVariant::Ethereum
+        && let Some(id) = chain
+        && tempo.linked_account_on_tempo(config, wallet, id).await?
+    {
+        return Ok((NetworkVariant::Tempo, chain));
+    }
+    Ok((network, chain))
 }
 
 /// How a Cast command tells the owners of a configurable account that are not local how to sign.

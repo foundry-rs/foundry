@@ -90,44 +90,41 @@ enum SymbolicVmCheatcode {
 
 impl SymbolicVmCheatcode {
     fn from_selector(selector: [u8; 4]) -> Option<Self> {
-        match selector {
-            SymbolicVm::createAddressCall::SELECTOR => Some(Self::CreateAddress),
-            SymbolicVm::createBoolCall::SELECTOR => Some(Self::CreateBool),
-            SymbolicVm::createBytes_0Call::SELECTOR => Some(Self::CreateBytes),
-            SymbolicVm::createBytes_1Call::SELECTOR => Some(Self::CreateBytesSized),
+        let calldata = |target, view_flag| Self::CreateCalldata { target, view_flag };
+        Some(match selector {
+            SymbolicVm::createAddressCall::SELECTOR => Self::CreateAddress,
+            SymbolicVm::createBoolCall::SELECTOR => Self::CreateBool,
+            SymbolicVm::createBytes_0Call::SELECTOR => Self::CreateBytes,
+            SymbolicVm::createBytes_1Call::SELECTOR => Self::CreateBytesSized,
             SymbolicVm::createCalldata_0Call::SELECTOR => {
-                Some(Self::CreateCalldata { target: CreateCalldataTarget::Name, view_flag: false })
+                calldata(CreateCalldataTarget::Name, false)
             }
             SymbolicVm::createCalldata_1Call::SELECTOR => {
-                Some(Self::CreateCalldata { target: CreateCalldataTarget::Name, view_flag: true })
+                calldata(CreateCalldataTarget::Name, true)
             }
-            SymbolicVm::createCalldata_2Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::FileAndName,
-                view_flag: false,
-            }),
-            SymbolicVm::createCalldata_3Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::FileAndName,
-                view_flag: true,
-            }),
-            SymbolicVm::createCalldata_4Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::Address,
-                view_flag: false,
-            }),
-            SymbolicVm::createCalldata_5Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::Address,
-                view_flag: true,
-            }),
-            SymbolicVm::createIntCall::SELECTOR => Some(Self::CreateInt),
-            SymbolicVm::createString_0Call::SELECTOR => Some(Self::CreateString),
-            SymbolicVm::createString_1Call::SELECTOR => Some(Self::CreateStringSized),
-            SymbolicVm::createUintCall::SELECTOR => Some(Self::CreateUint),
+            SymbolicVm::createCalldata_2Call::SELECTOR => {
+                calldata(CreateCalldataTarget::FileAndName, false)
+            }
+            SymbolicVm::createCalldata_3Call::SELECTOR => {
+                calldata(CreateCalldataTarget::FileAndName, true)
+            }
+            SymbolicVm::createCalldata_4Call::SELECTOR => {
+                calldata(CreateCalldataTarget::Address, false)
+            }
+            SymbolicVm::createCalldata_5Call::SELECTOR => {
+                calldata(CreateCalldataTarget::Address, true)
+            }
+            SymbolicVm::createIntCall::SELECTOR => Self::CreateInt,
+            SymbolicVm::createString_0Call::SELECTOR => Self::CreateString,
+            SymbolicVm::createString_1Call::SELECTOR => Self::CreateStringSized,
+            SymbolicVm::createUintCall::SELECTOR => Self::CreateUint,
             SymbolicVm::enableSymbolicStorageCall::SELECTOR
-            | Vm::setArbitraryStorage_0Call::SELECTOR => Some(Self::EnableSymbolicStorage),
-            SymbolicVm::snapshotStorageCall::SELECTOR => Some(Self::SnapshotStorage),
-            Vm::snapshotStateCall::SELECTOR => Some(Self::SnapshotState),
+            | Vm::setArbitraryStorage_0Call::SELECTOR => Self::EnableSymbolicStorage,
+            SymbolicVm::snapshotStorageCall::SELECTOR => Self::SnapshotStorage,
+            Vm::snapshotStateCall::SELECTOR => Self::SnapshotState,
             _ => {
                 let name = SymbolicVm::SymbolicVmCalls::name_by_selector(selector)?;
-                if let Some(bits) = name.strip_prefix("createUint") {
+                return if let Some(bits) = name.strip_prefix("createUint") {
                     bits.parse().ok().map(Self::CreateUintBits)
                 } else if let Some(bits) = name.strip_prefix("createInt") {
                     bits.parse().ok().map(Self::CreateIntBits)
@@ -135,9 +132,9 @@ impl SymbolicVmCheatcode {
                     bytes.parse().ok().map(Self::CreateBytesFixed)
                 } else {
                     None
-                }
+                };
             }
-        }
+        })
     }
 
     const fn min_input_words(self) -> usize {
@@ -630,7 +627,7 @@ pub struct SymbolicExecutor {
     equivalence: Option<EquivalenceMode>,
     /// Unknown calls recorded on side A's current completed path, available for side B to reuse
     /// when a call's inputs and ordinal provably match.
-    equivalence_side_a_calls: Option<std::sync::Arc<[runtime::UnknownCall]>>,
+    equivalence_side_a_calls: Option<Arc<[runtime::UnknownCall]>>,
     loop_merge: executor::LoopMerge,
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.

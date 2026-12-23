@@ -613,6 +613,11 @@ impl<'sess> State<'sess, '_> {
         self.estimate_size(ty.span).saturating_add_signed(self.int_type_delta(ty))
     }
 
+    /// Estimates a parameter or return variable with its integer types spelled as printed.
+    fn estimate_var_size(&self, var: &ast::VariableDefinition<'_>) -> usize {
+        self.estimate_size(var.span).saturating_add_signed(self.int_type_delta(&var.ty))
+    }
+
     fn estimate_size(&self, span: Span) -> usize {
         self.estimate_size_inner(span, false)
     }

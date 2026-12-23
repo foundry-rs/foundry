@@ -10,7 +10,7 @@ use alloy_primitives::{U256, hex};
 use alloy_provider::Provider;
 use alloy_signer_local::PrivateKeySigner;
 use anvil::{NodeConfig, spawn};
-use foundry_common::tempo::ALPHA_USD_ADDRESS;
+use foundry_common::tempo::{ALPHA_USD_ADDRESS, PATH_USD_ADDRESS, lane_nonce};
 use foundry_compilers::artifacts::{BytecodeHash, remappings::Remapping};
 use foundry_evm::hardfork::TempoHardfork;
 use foundry_test_utils::{
@@ -424,6 +424,29 @@ async fn create_pays_no_tempo_tip_by_default(prj: _, cmd: _) {
         let tx = provider.get_transaction_by_hash(hash).await.unwrap().unwrap();
         assert_eq!((tx.max_fee_per_gas(), tx.max_priority_fee_per_gas()), (cap + tip, Some(tip)));
     }
+}
+
+// A deployment on a Tempo 2D nonce lane takes the lane's nonce, not the protocol nonce.
+#[forgetest_init]
+async fn create_uses_tempo_lane_nonce(prj: _, cmd: _) {
+    prj.initialize_default_contracts();
+
+    let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+    let provider = handle.http_provider();
+    let rpc = handle.http_endpoint();
+    let sender = handle.dev_accounts().next().unwrap();
+    let pk = hex::encode(handle.dev_wallets().next().unwrap().credential().to_bytes());
+
+    // The first deployment moves the protocol nonce ahead of lane 3's.
+    for args in [&[][..], &["--tempo.nonce-key", "3"][..]] {
+        cmd.forge_fuse()
+            .args(["create", &format!("./src/{TEMPLATE_CONTRACT}.sol:{TEMPLATE_CONTRACT}")])
+            .args(["--rpc-url", &rpc, "--private-key", &pk, "--broadcast", "--timeout", "10"])
+            .args(args)
+            .assert_success();
+    }
+
+    assert_eq!(lane_nonce(&provider, sender, U256::from(3)).await.unwrap(), 1);
 }
 
 #[forgetest_init]
@@ -890,18 +913,34 @@ async fn create_from_tempo_configurable_account(prj: _, cmd: _) {
     ));
 
     // With a keystore that `cast wallet new` linked to a configurable account, `forge create`
-    // deploys from the account, and `--eoa` deploys from the key.
+    // deploys from the account, and `--eoa` deploys from the key. The local chain ID does not
+    // identify Tempo, so without a `--tempo.*` option the node is asked. A configured Tempo network
+    // does not turn that off, while another one does, and an Ethereum node deploys from the key.
     let (keystore, account, owner) = tempo_linked_keystore(prj.root());
     for address in [account, owner] {
-        api.anvil_deal_tip20(address, ALPHA_USD_ADDRESS, U256::from(1_000_000_000_000u64))
-            .await
-            .unwrap();
+        for token in [ALPHA_USD_ADDRESS, PATH_USD_ADDRESS] {
+            api.anvil_deal_tip20(address, token, U256::from(1_000_000_000_000u64)).await.unwrap();
+        }
     }
-    for (extra, deployer) in [(&[][..], account), (&["--eoa"][..], owner)] {
-        cmd.forge_fuse()
-            .args(["create", &contract, "--broadcast", "--rpc-url", &rpc])
+    let (eth_api, eth) = spawn(NodeConfig::test()).await;
+    eth_api.anvil_set_balance(owner, U256::from(10).pow(U256::from(18))).await.unwrap();
+    let fee_token = ["--tempo.fee-token", fee_token.as_str()];
+    for (node, network, extra, deployer) in [
+        (&handle, None, &fee_token[..], account),
+        (&handle, None, &[&fee_token[..], &["--eoa"]].concat(), owner),
+        (&handle, None, &[], account),
+        (&handle, None, &["--eoa"], owner),
+        (&handle, Some("tempo"), &[], account),
+        (&handle, Some("ethereum"), &[], owner),
+        (&eth, None, &[], owner),
+    ] {
+        let provider = node.http_provider();
+        cmd.forge_fuse();
+        if let Some(network) = network {
+            cmd.env("FOUNDRY_NETWORK", network);
+        }
+        cmd.args(["create", &contract, "--broadcast", "--rpc-url", &node.http_endpoint()])
             .args(["--keystore", keystore.to_str().unwrap(), "--password", "keystorepassword"])
-            .args(["--tempo.fee-token", &fee_token])
             .args(extra);
         let stdout = cmd.assert_success().get_output().stdout_lossy();
         let block = provider.get_block_number().await.unwrap();
