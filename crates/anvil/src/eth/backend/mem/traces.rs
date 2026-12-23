@@ -160,13 +160,7 @@ impl<N: Network> Backend<N> {
             && let Some(fork) = self.get_fork()
             && fork.predates_fork(*number)
         {
-            // Delegate the resolved block number so tags (`latest`/`pending`/`safe`/
-            // `finalized`) are resolved against the fork's head instead of drifting with
-            // the upstream chain. Hashes are forwarded unchanged.
-            let resolved = match block_id {
-                BlockId::Hash(_) => block_id,
-                _ => BlockId::number(*number),
-            };
+            let resolved = fork_block_id(block_id, *number);
             return Ok(fork.trace_call(request, trace_types, resolved).await?);
         }
 
@@ -308,13 +302,7 @@ impl<N: Network> Backend<N> {
             let mut calls = calls.into_iter().peekable();
 
             while let Some((request, trace_types)) = calls.next() {
-                let fee_details = FeeDetails::new(
-                    request.gas_price,
-                    request.max_fee_per_gas,
-                    request.max_priority_fee_per_gas,
-                    request.max_fee_per_blob_gas,
-                )?
-                .or_zero_fees();
+                let fee_details = FeeDetails::for_call(&request)?;
                 let PreparedCall { evm_env, mut tx, simulated_tempo_tx, .. } =
                     self.prepare_call_env(&cache_db, request, fee_details, block_env.clone())?;
                 apply_tempo_envelope_identity(&mut tx, simulated_tempo_tx.as_ref());
@@ -412,29 +400,53 @@ impl<N: Network> Backend<N> {
         }
 
         let mined = self.mined_block_transactions(block)?;
+        self.replay_mined_block(
+            block,
+            &mined,
+            |info| self.build_replay_inspector(info).with_tracing_config(trace_config),
+            |_, mined, inspector, executed, db, evm_env| {
+                let tracer = inspector.tracer.expect("the replay inspector traces");
+                f(mined, tracer, executed, db, evm_env.cfg_env.spec)
+            },
+        )
+    }
+
+    /// Replays the transactions of a mined block, whose stored records are `mined`, on the parent
+    /// state, each with the inspector that `inspector` builds from its record.
+    ///
+    /// `f` receives each transaction, its record, inspector and result, and the state before it.
+    fn replay_mined_block<I: AnyInspector, T>(
+        &self,
+        block: &Block,
+        mined: &[MinedTransaction<N>],
+        mut inspector: impl FnMut(&TransactionInfo) -> I,
+        mut f: impl FnMut(
+            &MaybeImpersonatedTransaction<FoundryTxEnvelope>,
+            &MinedTransaction<N>,
+            I,
+            &Executed,
+            &dyn DatabaseRef,
+            &EvmEnv,
+        ) -> Result<T, BlockchainError>,
+    ) -> Result<Vec<T>, BlockchainError> {
         self.with_parent_state(block, |parent_state| {
             let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay(block, &mined, parent_state)?;
-            let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
+                self.prepare_block_replay(block, mined, parent_state)?;
+            let monad_context = self.active_monad_context_for_mined_block(block, mined)?;
             let mut results = Vec::with_capacity(block.body.transactions.len());
-            for (index, (tx_envelope, mined)) in
-                block.body.transactions.iter().zip(&mined).enumerate()
-            {
-                let mut inspector =
-                    self.build_replay_inspector(&mined.info).with_tracing_config(trace_config);
-                let pending_tx =
-                    self.pending_mined_transaction(tx_envelope.clone(), &mined.info)?;
+            for (index, (tx, mined)) in block.body.transactions.iter().zip(mined).enumerate() {
+                let mut inspector = inspector(&mined.info);
+                let pending = self.pending_mined_transaction(tx.clone(), &mined.info)?;
                 let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
                 let executed = self.replay_envelope_with_inspector_ref_and_context(
                     &cache_db,
                     &evm_env,
                     &mut inspector,
-                    &pending_tx,
+                    &pending,
                     EnvelopeExecution::replay(transaction_context, hardfork, &mined.info),
                 )?;
                 ensure_replay_matches_mined(&mined.info, &executed)?;
-                let tracer = inspector.tracer.expect("the replay inspector traces");
-                results.push(f(mined, tracer, &executed, &cache_db, evm_env.cfg_env.spec)?);
+                results.push(f(tx, mined, inspector, &executed, &cache_db, &evm_env)?);
                 commit_pending(&mut cache_db, &executed.state);
             }
             Ok(results)
@@ -576,29 +588,16 @@ impl<N: Network> Backend<N> {
                         "block range too large, currently limited to 300".to_string(),
                     )));
                 }
-                let mut trace_tasks = vec![];
-                for num in start..=end {
-                    trace_tasks.push(self.trace_block(num.into()));
-                }
+                let trace_tasks = (start..=end).map(|num| self.trace_block(num.into()));
                 futures::future::try_join_all(trace_tasks).await?.into_iter().flatten().collect()
             }
         };
-        let filtered_traces = traces.into_iter().filter(|trace| matcher.matches(&trace.trace));
-
-        // Apply after and count
-        let filtered_traces: Vec<_> = if let Some(after) = filter.after {
-            filtered_traces.skip(after as usize).collect()
-        } else {
-            filtered_traces.collect()
-        };
-
-        let filtered_traces: Vec<_> = if let Some(count) = filter.count {
-            filtered_traces.into_iter().take(count as usize).collect()
-        } else {
-            filtered_traces
-        };
-
-        Ok(filtered_traces)
+        Ok(traces
+            .into_iter()
+            .filter(|trace| matcher.matches(&trace.trace))
+            .skip(filter.after.map_or(0, |after| after as usize))
+            .take(filter.count.map_or(usize::MAX, |count| count as usize))
+            .collect())
     }
 }
 
@@ -694,14 +693,7 @@ where
         if let Some(fork) = self.get_fork() {
             let number = self.ensure_block_number(Some(block_id)).await?;
             if fork.predates_fork_inclusive(number) {
-                // Delegate the resolved block number so tags (`latest`/`pending`/`safe`/
-                // `finalized`) are resolved against the fork's head instead of drifting with
-                // the upstream chain. Hashes are forwarded unchanged.
-                let resolved = match block_id {
-                    BlockId::Hash(_) => block_id,
-                    _ => BlockId::number(number),
-                };
-                return Ok(fork.trace_block_opcode_gas(resolved).await?);
+                return Ok(fork.trace_block_opcode_gas(fork_block_id(block_id, number)).await?);
             }
         }
 
@@ -723,37 +715,17 @@ where
         }
 
         let mined = self.mined_block_transactions(block)?;
-        let transactions = self.with_parent_state(block, |parent_state| {
-            let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay(block, &mined, parent_state)?;
-            let mut transactions = Vec::with_capacity(block.body.transactions.len());
-            let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
-
-            for (tx_envelope, mined) in block.body.transactions.iter().zip(&mined) {
-                let mut inspector = OpcodeGasInspector::new();
-                let pending_tx =
-                    self.pending_mined_transaction(tx_envelope.clone(), &mined.info)?;
-                let transaction_context =
-                    monad_execution_context_at(monad_context.as_ref(), transactions.len());
-                let executed = self.replay_envelope_with_inspector_ref_and_context(
-                    &cache_db,
-                    &evm_env,
-                    &mut inspector,
-                    &pending_tx,
-                    EnvelopeExecution::replay(transaction_context, hardfork, &mined.info),
-                )?;
-                ensure_replay_matches_mined(&mined.info, &executed)?;
-
-                transactions.push(TransactionOpcodeGas {
-                    transaction_hash: tx_envelope.hash(),
+        let transactions = self.replay_mined_block(
+            block,
+            &mined,
+            |_| OpcodeGasInspector::new(),
+            |tx, _, inspector, _, _, _| {
+                Ok(TransactionOpcodeGas {
+                    transaction_hash: tx.hash(),
                     opcode_gas: inspector.opcode_gas_iter().collect(),
-                });
-
-                commit_pending(&mut cache_db, &executed.state);
-            }
-
-            Ok(transactions)
-        })?;
+                })
+            },
+        )?;
 
         Ok(BlockOpcodeGas { block_hash, block_number: block.header.number(), transactions })
     }
@@ -848,13 +820,7 @@ where
         if let Some(fork) = self.get_fork() {
             let number = self.ensure_block_number(Some(block_id)).await?;
             if fork.predates_fork_inclusive(number) {
-                // Delegate the resolved block number so tags (`latest`/`pending`/`safe`/
-                // `finalized`) are resolved against the fork's head instead of drifting with
-                // the upstream chain. Hashes are forwarded unchanged.
-                let resolved = match block_id {
-                    BlockId::Hash(_) => block_id,
-                    _ => BlockId::number(number),
-                };
+                let resolved = fork_block_id(block_id, number);
                 return Ok(fork.debug_account_info_at(resolved, tx_index, address).await?);
             }
         }
@@ -1059,36 +1025,21 @@ where
         build_trace: impl Fn(&TracingInspector, u64, bool, Bytes) -> GethTrace,
     ) -> Result<Vec<TraceResult>, BlockchainError> {
         let mined = self.mined_block_transactions(block)?;
-        self.with_parent_state(block, |parent_state| {
-            let (mut cache_db, evm_env, hardfork) =
-                self.prepare_block_replay(block, &mined, parent_state)?;
-            let monad_context = self.active_monad_context_for_mined_block(block, &mined)?;
-            let mut traces = Vec::with_capacity(block.body.transactions.len());
-            for (index, (tx, mined)) in block.body.transactions.iter().zip(&mined).enumerate() {
+        self.replay_mined_block(
+            block,
+            &mined,
+            |info| self.build_replay_inspector(info).with_tracing_config(tracing_config),
+            |tx, mined, inspector, _, _, _| {
                 let mined = &mined.info;
-                let mut inspector =
-                    self.build_replay_inspector(mined).with_tracing_config(tracing_config);
-                let pending = self.pending_mined_transaction(tx.clone(), mined)?;
-                let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
-                let executed = self.replay_envelope_with_inspector_ref_and_context(
-                    &cache_db,
-                    &evm_env,
-                    &mut inspector,
-                    &pending,
-                    EnvelopeExecution::replay(transaction_context, hardfork, mined),
-                )?;
-                ensure_replay_matches_mined(mined, &executed)?;
-                let tracer = inspector.tracer.as_mut().expect("the replay inspector traces");
+                let mut tracer = inspector.tracer.expect("the replay inspector traces");
                 tracer.set_transaction_gas_limit(tx.gas_limit());
                 let output = mined.out.clone().unwrap_or_default();
-                traces.push(TraceResult::Success {
-                    result: build_trace(tracer, mined.gas_used, !mined.exit.is_success(), output),
+                Ok(TraceResult::Success {
+                    result: build_trace(&tracer, mined.gas_used, !mined.exit.is_success(), output),
                     tx_hash: Some(tx.hash()),
-                });
-                commit_pending(&mut cache_db, &executed.state);
-            }
-            Ok(traces)
-        })
+                })
+            },
+        )
     }
 
     fn geth_trace(
@@ -1102,60 +1053,51 @@ where
             match tracer {
                 GethDebugTracerType::BuiltInTracer(tracer) => match tracer {
                     GethDebugBuiltInTracerType::FourByteTracer => {
-                        let res = self.replay_tx_with_inspector(
+                        return self.replay_tx_with_inspector(
                             tx.info.transaction_hash,
                             |_| FourByteInspector::default(),
                             |_, _, inspector, _, _| FourByteFrame::from(inspector).into(),
-                        )?;
-                        return Ok(res);
+                        );
                     }
                     GethDebugBuiltInTracerType::CallTracer => {
-                        return match call_config_from_tracer_config(tracer_config) {
-                            Ok(call_config) => {
-                                let inspector = TracingInspector::new(
-                                    TracingInspectorConfig::from_geth_call_config(&call_config),
-                                );
-                                let frame = self.replay_tx_with_inspector(
-                                    tx.info.transaction_hash,
-                                    |_| inspector,
-                                    |_, _, inspector, prepared, _| {
-                                        inspector
-                                            .with_transaction_gas_limit(prepared.tx.gas_limit())
-                                            .geth_builder()
-                                            .geth_call_traces(call_config, tx.info.gas_used)
-                                            .into()
-                                    },
-                                )?;
-                                Ok(frame)
-                            }
-                            Err(e) => Err(RpcError::invalid_params(e.to_string()).into()),
-                        };
+                        let call_config = call_config_from_tracer_config(tracer_config)
+                            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                        let inspector = TracingInspector::new(
+                            TracingInspectorConfig::from_geth_call_config(&call_config),
+                        );
+                        return self.replay_tx_with_inspector(
+                            tx.info.transaction_hash,
+                            |_| inspector,
+                            |_, _, inspector, prepared, _| {
+                                inspector
+                                    .with_transaction_gas_limit(prepared.tx.gas_limit())
+                                    .geth_builder()
+                                    .geth_call_traces(call_config, tx.info.gas_used)
+                                    .into()
+                            },
+                        );
                     }
                     GethDebugBuiltInTracerType::PreStateTracer => {
-                        return match tracer_config.into_pre_state_config() {
-                            Ok(pre_state_config) => {
-                                let inspector = TracingInspector::new(
-                                    TracingInspectorConfig::from_geth_prestate_config(
-                                        &pre_state_config,
-                                    ),
-                                );
-                                let frame = self.replay_tx_with_inspector(
-                                    tx.info.transaction_hash,
-                                    |_| inspector,
-                                    |executed, db, inspector, _, evm_env| {
-                                        geth_prestate_traces(
-                                            inspector,
-                                            executed,
-                                            &pre_state_config,
-                                            db,
-                                            evm_env.cfg_env.spec,
-                                        )
-                                    },
-                                )??;
-                                Ok(frame.into())
-                            }
-                            Err(e) => Err(RpcError::invalid_params(e.to_string()).into()),
-                        };
+                        let pre_state_config = tracer_config
+                            .into_pre_state_config()
+                            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                        let inspector = TracingInspector::new(
+                            TracingInspectorConfig::from_geth_prestate_config(&pre_state_config),
+                        );
+                        let frame = self.replay_tx_with_inspector(
+                            tx.info.transaction_hash,
+                            |_| inspector,
+                            |executed, db, inspector, _, evm_env| {
+                                geth_prestate_traces(
+                                    inspector,
+                                    executed,
+                                    &pre_state_config,
+                                    db,
+                                    evm_env.cfg_env.spec,
+                                )
+                            },
+                        )??;
+                        return Ok(frame.into());
                     }
                     GethDebugBuiltInTracerType::NoopTracer => {}
                     GethDebugBuiltInTracerType::MuxTracer
@@ -1202,5 +1144,17 @@ where
     ) -> Option<Result<GethTrace, BlockchainError>> {
         // Replay may wait for a state history lock, which mining holds while it waits for storage.
         self.mined_transaction(hash).map(|tx| self.geth_trace(&tx, opts))
+    }
+}
+
+/// Returns the block a request delegated to the fork executes against.
+///
+/// Tags (`latest`/`pending`/`safe`/`finalized`) become the resolved `number`, so they resolve
+/// against the fork's head instead of drifting with the upstream chain. Hashes are forwarded
+/// unchanged.
+const fn fork_block_id(block_id: BlockId, number: u64) -> BlockId {
+    match block_id {
+        BlockId::Hash(_) => block_id,
+        _ => BlockId::number(number),
     }
 }
