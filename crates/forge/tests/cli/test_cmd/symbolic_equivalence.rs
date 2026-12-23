@@ -3364,8 +3364,8 @@ Error: equivalence check incomplete (Stuck): solver model does not satisfy path 
         &["--sig", "manySymHashes(uint256,uint256,uint256,uint256)", "--value", "0"],
     );
 
-    // Regression: slow multi-pair symbolic-length refinement guards must hit the bounded
-    // refinement budget and fall back cleanly so a reachable divergence still reports a concrete
+    // Regression: multi-pair symbolic-length refinement guards must hit the deterministic
+    // refinement cap and fall back cleanly so a reachable divergence still reports a concrete
     // counterexample instead of timing out.
     not_equivalent(
         &mut cmd,
@@ -3388,7 +3388,8 @@ Error: equivalence check incomplete (Stuck): solver model does not satisfy path 
     );
 
     // Regression: invoking z3 by absolute path (not plain `z3`) must not send `(get-model)` on an
-    // `unsat` query during symbolic-length refinement.
+    // `unsat` query during symbolic-length refinement, and must not spend extra counted queries on
+    // round 0 when no axiom is needed.
     let z3_name = if cfg!(windows) { "z3.exe" } else { "z3" };
     if let Some(z3_path) = std::env::var_os("PATH")
         .into_iter()
@@ -3416,5 +3417,45 @@ Error: equivalence check incomplete (Stuck): solver model does not satisfy path 
                 &z3_path,
             ],
         );
+
+        prj.add_test(
+            "SymLenProveLimit.t.sol",
+            r#"
+contract SymLenProveLimit {
+    function prove_symLenVsFourByte(uint256 len, uint256 word) external pure {
+        assembly {
+            if gt(len, 31) { return(0, 0) }
+            mstore(0x80, word)
+            let h1 := keccak256(0x80, len)
+            let h2 := keccak256(0x80, 4)
+            if and(eq(xor(word, shr(1, word)), 0x123456), iszero(eq(xor(h1, h2), 0))) {
+                invalid()
+            }
+        }
+    }
+}
+"#,
+        );
+        let prove_out = cmd
+            .forge_fuse()
+            .args([
+                "test",
+                "--symbolic",
+                "--symbolic-solver",
+                &z3_path,
+                "--symbolic-max-solver-queries",
+                "5",
+                "--match-test",
+                "prove_symLenVsFourByte",
+                "--json",
+            ])
+            .assert_failure()
+            .get_output()
+            .stdout_lossy();
+        let prove_json: serde_json::Value = serde_json::from_str(prove_out.trim()).unwrap();
+        let test_result = &prove_json["test/SymLenProveLimit.t.sol:SymLenProveLimit"]["test_results"]
+            ["prove_symLenVsFourByte(uint256,uint256)"];
+        assert_eq!(test_result["symbolic"]["status"], "fail_counterexample", "{prove_json}");
+        assert_eq!(test_result["symbolic"]["solver"]["stats"]["solver_queries"], 5, "{prove_json}");
     }
 }

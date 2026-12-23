@@ -34,7 +34,18 @@ const MAX_SYMBOLIC_LEN_CONGRUENCE_BYTES: usize = 128;
 const MAX_SYMBOLIC_LEN_CONGRUENCE_PAIR_CHECKS: usize = 2_048;
 
 /// Maximum number of lazy symbolic-length `Keccak` congruence axioms emitted across CEGAR rounds.
-const MAX_SYMBOLIC_LEN_CONGRUENCE_PAIRS: usize = 64;
+const MAX_SYMBOLIC_LEN_CONGRUENCE_PAIRS: usize = 8;
+
+/// Maximum number of lazy symbolic-length vs symbolic-length `Keccak` congruence axioms emitted
+/// across CEGAR rounds. Each such pair adds up to [`MAX_SYMBOLIC_LEN_CONGRUENCE_BYTES`]
+/// length-guarded byte clauses, so capping them deterministically prevents bit-vector blowup
+/// without relying on wall-clock budgets.
+const MAX_SYMBOLIC_LEN_SYM_SYM_PAIRS: usize = 4;
+
+/// Maximum number of lazy symbolic-length vs symbolic-length `Keccak` congruence axioms emitted in
+/// a single refinement round, so a model that collapses unrelated hashes (e.g. at length 0) tries
+/// the highest-priority pairs before adding cross-pairs.
+const MAX_SYMBOLIC_LEN_SYM_SYM_PAIRS_PER_ROUND: usize = 2;
 
 /// A reachable `Keccak` or `Hash` node whose preimage is constant-length or a bounded
 /// symbolic-length `Keccak` buffer.
@@ -296,20 +307,31 @@ fn symbolic_len_pairs(
         }
     }
 
-    // Symbolic/symbolic `Keccak` pairs.
+    // Symbolic/symbolic `Keccak` pairs: prefer pairs with identical length expressions so
+    // corresponding hashes refine before coincidental equal-length cross-pairs (e.g. both 0).
+    let mut same_len = Vec::new();
+    let mut diff_len = Vec::new();
     for component in partition_bucket_by_coupling(sym_keccak, meta) {
         for (pos, &a) in component.iter().enumerate() {
             for &b in &component[pos + 1..] {
                 if pair_checks >= MAX_SYMBOLIC_LEN_CONGRUENCE_PAIR_CHECKS {
+                    pairs.extend(same_len);
+                    pairs.extend(diff_len);
                     return pairs;
                 }
                 pair_checks += 1;
                 if nodes_couple(&meta[a], &meta[b]) {
-                    pairs.push((a, b));
+                    if nodes[a].sym_len == nodes[b].sym_len {
+                        same_len.push((a, b));
+                    } else {
+                        diff_len.push((a, b));
+                    }
                 }
             }
         }
     }
+    pairs.extend(same_len);
+    pairs.extend(diff_len);
     pairs
 }
 
@@ -452,7 +474,8 @@ impl CongruencePlan {
 
     /// Evaluates candidate symbolic-length `Keccak` pairs under `model` and returns congruence
     /// axioms only for pairs whose concrete preimages coincide while their solver hash symbols
-    /// differ.
+    /// differ, plus whether any violated pair was skipped because the per-query axiom cap was
+    /// reached.
     pub(super) fn violated_symbolic_len_axioms(
         &self,
         cx: &mut SymCx,
@@ -461,21 +484,45 @@ impl CongruencePlan {
         abstracted: &mut HashMap<SymExpr, SymExpr>,
         added_pairs: &mut HashSet<(usize, usize)>,
         seen_axioms: &mut HashSet<SymBoolExpr>,
-    ) -> Vec<SymBoolExpr> {
+    ) -> (Vec<SymBoolExpr>, bool) {
         let mut axioms = Vec::new();
+        let mut capped = false;
         let mut evaluator = ModelEvaluator::new(model);
+        let mut sym_sym_added = added_pairs
+            .iter()
+            .filter(|&&(a, b)| self.nodes[a].sym_len.is_some() && self.nodes[b].sym_len.is_some())
+            .count();
+        let mut sym_sym_this_round = 0usize;
         for &(a, b) in &self.sym_pairs {
-            if added_pairs.len() >= MAX_SYMBOLIC_LEN_CONGRUENCE_PAIRS {
-                break;
-            }
             if added_pairs.contains(&(a, b)) {
                 continue;
             }
             let (left, right) = (&self.nodes[a], &self.nodes[b]);
+            let is_sym_sym = left.sym_len.is_some() && right.sym_len.is_some();
+            if added_pairs.len() >= MAX_SYMBOLIC_LEN_CONGRUENCE_PAIRS {
+                if pair_violated_by_model(cx, left, right, model, &mut evaluator, abstracted) {
+                    capped = true;
+                    break;
+                }
+                continue;
+            }
+            if is_sym_sym && sym_sym_added >= MAX_SYMBOLIC_LEN_SYM_SYM_PAIRS {
+                if pair_violated_by_model(cx, left, right, model, &mut evaluator, abstracted) {
+                    capped = true;
+                }
+                continue;
+            }
+            if is_sym_sym && sym_sym_this_round >= MAX_SYMBOLIC_LEN_SYM_SYM_PAIRS_PER_ROUND {
+                continue;
+            }
             if !pair_violated_by_model(cx, left, right, model, &mut evaluator, abstracted) {
                 continue;
             }
             added_pairs.insert((a, b));
+            if is_sym_sym {
+                sym_sym_added += 1;
+                sym_sym_this_round += 1;
+            }
             let mut conditions = Vec::new();
             if !congruence_pair_eq(cx, left, right, abstracted, &mut conditions) {
                 continue;
@@ -490,7 +537,7 @@ impl CongruencePlan {
                 axioms.push(axiom);
             }
         }
-        axioms
+        (axioms, capped)
     }
 }
 

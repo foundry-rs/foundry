@@ -169,11 +169,9 @@ pub(crate) struct SmtLibSubprocessSolver {
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
     /// Normalized constraint sets on which the hard-arithmetic witness search found nothing.
     hard_arith_fallback_misses: HashSet<Vec<SymBoolExpr>>,
-    /// Cumulative time spent in lazy symbolic-length Keccak congruence refinement for this run.
-    symbolic_len_refine_elapsed: Duration,
-    /// Normalized constraint sets whose symbolic-length Keccak refinement hit its budget, kept so
-    /// a later `model()` call on the same path skips refinement instead of flipping a fallback
-    /// `sat` into `unsat`.
+    /// Normalized constraint sets whose symbolic-length Keccak refinement hit its round or query
+    /// cap, kept so a later `model()` call on the same path skips refinement instead of flipping
+    /// a fallback `sat` into `unsat`.
     symbolic_len_refine_exhausted: HashSet<Vec<SymBoolExpr>>,
     sat_queries: usize,
     model_queries: usize,
@@ -216,7 +214,6 @@ impl SmtLibSubprocessSolver {
             sat_cache: HashMap::default(),
             model_cache: HashMap::default(),
             hard_arith_fallback_misses: HashSet::default(),
-            symbolic_len_refine_elapsed: Duration::ZERO,
             symbolic_len_refine_exhausted: HashSet::default(),
             sat_queries: 0,
             model_queries: 0,
@@ -263,7 +260,6 @@ impl SmtLibSubprocessSolver {
         self.sat_cache.clear();
         self.model_cache.clear();
         self.hard_arith_fallback_misses.clear();
-        self.symbolic_len_refine_elapsed = Duration::ZERO;
         self.symbolic_len_refine_exhausted.clear();
     }
 
@@ -847,7 +843,7 @@ impl SmtLibSubprocessSolver {
                 self.query_normalized(cx, &working_smt, want_model, None, congruence.as_ref())?;
             return match first_line(&output) {
                 "sat" => {
-                    if want_model
+                    if (want_model || output.lines().nth(1).is_some())
                         && let Ok(mut model) =
                             parse_model_for_plan(cx, &output, constraints, &working_smt, &plan)
                     {
@@ -1075,7 +1071,6 @@ impl SmtLibSubprocessSolver {
                             retry_constraints,
                             model,
                             Some(validation),
-                            None,
                         );
                     }
                     return Err(err);
@@ -1083,36 +1078,6 @@ impl SmtLibSubprocessSolver {
             }
         }
         Ok(output)
-    }
-
-    /// Charges any elapsed symbolic-length refinement time, marks `smt_constraints` exhausted so
-    /// a follow-up `model()` call skips refinement, and returns `output` after validating it when
-    /// requested.
-    #[expect(clippy::too_many_arguments)]
-    fn fallback_symbolic_len_refinement(
-        &mut self,
-        cx: &mut SymCx,
-        smt_constraints: &[SymBoolExpr],
-        base_constraints: &[SymBoolExpr],
-        refine_started: Option<Instant>,
-        output: String,
-        model: bool,
-        validation_constraints: Option<&[SymBoolExpr]>,
-        may_race: bool,
-    ) -> Result<String, SymbolicError> {
-        if let Some(started) = refine_started {
-            self.symbolic_len_refine_elapsed =
-                self.symbolic_len_refine_elapsed.saturating_add(started.elapsed());
-        }
-        self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
-        self.finish_symbolic_len_sat_output(
-            cx,
-            base_constraints,
-            output,
-            model,
-            validation_constraints,
-            may_race,
-        )
     }
 
     /// Sends already-normalized constraints to the configured solver portfolio, lazily refining
@@ -1125,9 +1090,7 @@ impl SmtLibSubprocessSolver {
         validation_constraints: Option<&[SymBoolExpr]>,
         congruence: Option<&CongruencePlan>,
     ) -> Result<String, SymbolicError> {
-        const MAX_SYMBOLIC_LEN_CEGAR_ROUNDS: usize = 8;
-        const MAX_SYMBOLIC_LEN_QUERY_BUDGET: Duration = Duration::from_secs(2);
-        const MAX_SYMBOLIC_LEN_RUN_BUDGET: Duration = Duration::from_secs(4);
+        const MAX_SYMBOLIC_LEN_CEGAR_ROUNDS: usize = 4;
 
         let owned_congruence;
         let congruence = match congruence {
@@ -1138,15 +1101,7 @@ impl SmtLibSubprocessSolver {
             }
         };
         let base_constraints = congruence.with_const_congruence_axioms(cx, smt_constraints);
-        let run_budget = self
-            .timeout
-            .filter(|timeout| *timeout > 0)
-            .map(|timeout| Duration::from_secs(u64::from(timeout)) / 4)
-            .map_or(MAX_SYMBOLIC_LEN_RUN_BUDGET, |quarter| {
-                MAX_SYMBOLIC_LEN_RUN_BUDGET.min(quarter)
-            });
         if !congruence.has_symbolic_len_pairs()
-            || self.symbolic_len_refine_elapsed >= run_budget
             || self.has_exhausted_symbolic_len_refinement(smt_constraints)
         {
             return self.run_normalized_query(
@@ -1154,13 +1109,13 @@ impl SmtLibSubprocessSolver {
                 base_constraints.as_ref(),
                 model,
                 validation_constraints,
-                None,
             );
         }
 
-        // Plain `z3` tolerates `(get-model)` after `unsat`, so request the model in one call; for
-        // any other solver command (including z3 invoked by path or wrapper), check satisfiability
-        // first and only request a model once `sat` is confirmed.
+        // Plain `z3` tolerates `(get-model)` after `unsat`, so refinement rounds can request a
+        // model in one call; for any other solver command (including z3 invoked by path or
+        // wrapper), pass the caller's `model` flag through on round 0 and only use
+        // check-then-model on refinement rounds.
         let fetch_model_eagerly = self.commands()?.iter().all(SolverCommand::is_plain_z3);
         let may_race =
             self.commands()?.len() > 1 || (self.race_int_encoding && int_racer().is_some());
@@ -1170,162 +1125,90 @@ impl SmtLibSubprocessSolver {
         let mut seen_axioms = working.iter().cloned().collect::<HashSet<_>>();
         let mut abstracted = HashMap::<SymExpr, SymExpr>::default();
         let mut last_sat: Option<String> = None;
-        let mut refine_started: Option<(Instant, Duration)> = None;
-
-        let remaining_budget = |started: Instant,
-                                query_budget: Duration,
-                                prior_elapsed: Duration| {
-            let query_elapsed = started.elapsed();
-            let query_left = query_budget.saturating_sub(query_elapsed);
-            let run_left = run_budget.saturating_sub(prior_elapsed.saturating_add(query_elapsed));
-            query_left.min(run_left)
-        };
 
         for round in 0..=MAX_SYMBOLIC_LEN_CEGAR_ROUNDS {
-            let timeout_cap = if let Some((started, query_budget)) = refine_started {
-                let left =
-                    remaining_budget(started, query_budget, self.symbolic_len_refine_elapsed);
-                if left.is_zero() || self.begin_query().is_err() {
-                    let sat = last_sat.take().expect("refinement round has prior sat");
-                    return self.fallback_symbolic_len_refinement(
-                        cx,
-                        smt_constraints,
-                        base_constraints.as_ref(),
-                        Some(started),
-                        sat,
-                        model,
-                        validation_constraints,
-                        may_race,
-                    );
-                }
-                Some(left)
-            } else {
-                None
-            };
+            if round > 0 && self.begin_query().is_err() {
+                self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
+                let sat = last_sat.take().expect("refinement round has prior sat");
+                return self.finish_symbolic_len_sat_output(
+                    cx,
+                    base_constraints.as_ref(),
+                    sat,
+                    model,
+                    validation_constraints,
+                    may_race,
+                );
+            }
 
-            let mut output = match self.run_normalized_query(
-                cx,
-                &working,
-                fetch_model_eagerly,
-                None,
-                timeout_cap,
-            ) {
+            let round_eager = if round == 0 { model } else { fetch_model_eagerly };
+            let mut output = match self.run_normalized_query(cx, &working, round_eager, None) {
                 Ok(output) => output,
-                Err(SymbolicError::SolverUnknown | SymbolicError::Timeout(_))
-                    if round > 0
-                        && !self.deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
-                {
+                Err(SymbolicError::SolverUnknown) if round > 0 => {
+                    self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
                     let sat = last_sat.take().expect("refinement round has prior sat");
-                    return self.fallback_symbolic_len_refinement(
+                    return self.finish_symbolic_len_sat_output(
                         cx,
-                        smt_constraints,
                         base_constraints.as_ref(),
-                        refine_started.map(|(started, _)| started),
                         sat,
                         model,
                         validation_constraints,
                         may_race,
                     );
                 }
-                Err(err) => {
-                    if let Some((started, _)) = refine_started {
-                        self.symbolic_len_refine_elapsed =
-                            self.symbolic_len_refine_elapsed.saturating_add(started.elapsed());
-                    }
-                    return Err(err);
-                }
+                Err(err) => return Err(err),
             };
             let status = first_line(&output);
             if status != "sat" {
                 if status == "unknown"
                     && round > 0
-                    && !self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
                     && let Some(sat) = last_sat.take()
                 {
-                    return self.fallback_symbolic_len_refinement(
+                    self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
+                    return self.finish_symbolic_len_sat_output(
                         cx,
-                        smt_constraints,
                         base_constraints.as_ref(),
-                        refine_started.map(|(started, _)| started),
                         sat,
                         model,
                         validation_constraints,
                         may_race,
                     );
                 }
-                if let Some((started, _)) = refine_started {
-                    self.symbolic_len_refine_elapsed =
-                        self.symbolic_len_refine_elapsed.saturating_add(started.elapsed());
-                }
                 return Ok(output);
             }
-            if !fetch_model_eagerly {
-                let model_cap = refine_started.map(|(started, query_budget)| {
-                    remaining_budget(started, query_budget, self.symbolic_len_refine_elapsed)
-                });
-                let model_result = if model_cap.is_some_and(|left| left.is_zero()) {
-                    Err(SymbolicError::SolverUnknown)
-                } else {
-                    match self.begin_query() {
-                        Ok(()) => self.run_normalized_query(cx, &working, true, None, model_cap),
-                        Err(err) => Err(err),
-                    }
+            if !round_eager {
+                let model_result = match self.begin_query() {
+                    Ok(()) => self.run_normalized_query(cx, &working, true, None),
+                    Err(err) => Err(err),
                 };
                 output = match model_result {
                     Ok(output) if first_line(&output) == "sat" => output,
-                    Ok(output) if first_line(&output) != "unknown" => {
-                        if let Some((started, _)) = refine_started {
-                            self.symbolic_len_refine_elapsed =
-                                self.symbolic_len_refine_elapsed.saturating_add(started.elapsed());
-                        }
-                        return Ok(output);
-                    }
-                    Ok(_) | Err(SymbolicError::SolverUnknown | SymbolicError::Timeout(_))
-                        if round > 0
-                            && !self
-                                .deadline
-                                .is_some_and(|deadline| Instant::now() >= deadline) =>
+                    Ok(output) if first_line(&output) != "unknown" => return Ok(output),
+                    Ok(_)
+                    | Err(SymbolicError::SolverUnknown | SymbolicError::SolverQueryLimit(_))
+                        if round > 0 =>
                     {
+                        self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
                         let sat = last_sat.take().expect("refinement round has prior sat");
-                        return self.fallback_symbolic_len_refinement(
+                        return self.finish_symbolic_len_sat_output(
                             cx,
-                            smt_constraints,
                             base_constraints.as_ref(),
-                            refine_started.map(|(started, _)| started),
                             sat,
                             model,
                             validation_constraints,
                             may_race,
                         );
                     }
-                    Err(SymbolicError::SolverQueryLimit(_)) if round > 0 => {
-                        let sat = last_sat.take().expect("refinement round has prior sat");
-                        return self.fallback_symbolic_len_refinement(
-                            cx,
-                            smt_constraints,
-                            base_constraints.as_ref(),
-                            refine_started.map(|(started, _)| started),
-                            sat,
-                            model,
-                            validation_constraints,
-                            may_race,
-                        );
-                    }
-                    Ok(_) | Err(SymbolicError::SolverUnknown) => {
-                        // Round 0 check-only query answered `sat`, but the model fetch returned
-                        // `unknown`. Only a check-only caller can consume the model-less `"sat"`.
+                    Ok(_)
+                    | Err(SymbolicError::SolverUnknown | SymbolicError::SolverQueryLimit(_)) => {
+                        // Round 0 check-only query answered `sat`, and the follow-up model fetch
+                        // returned `unknown` or hit the query limit. Only a check-only caller can
+                        // consume the model-less `"sat"`.
                         if !model && validation_constraints.is_none() {
                             return Ok(output);
                         }
                         return Err(SymbolicError::SolverUnknown);
                     }
-                    Err(err) => {
-                        if let Some((started, _)) = refine_started {
-                            self.symbolic_len_refine_elapsed =
-                                self.symbolic_len_refine_elapsed.saturating_add(started.elapsed());
-                        }
-                        return Err(err);
-                    }
+                    Err(err) => return Err(err),
                 };
             }
             let mut vars = SymbolicVars::default();
@@ -1333,17 +1216,8 @@ impl SmtLibSubprocessSolver {
                 constraint.collect_vars(&mut vars);
             }
             congruence.collect_symbolic_len_vars(&mut vars);
-            let parsed = match parse_model_for_vars(cx, &output, vars) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    if let Some((started, _)) = refine_started {
-                        self.symbolic_len_refine_elapsed =
-                            self.symbolic_len_refine_elapsed.saturating_add(started.elapsed());
-                    }
-                    return Err(err);
-                }
-            };
-            let new_axioms = congruence.violated_symbolic_len_axioms(
+            let parsed = parse_model_for_vars(cx, &output, vars)?;
+            let (new_axioms, capped) = congruence.violated_symbolic_len_axioms(
                 cx,
                 &ctx,
                 &parsed,
@@ -1352,9 +1226,16 @@ impl SmtLibSubprocessSolver {
                 &mut seen_axioms,
             );
             if new_axioms.is_empty() {
-                if let Some((started, _)) = refine_started {
-                    self.symbolic_len_refine_elapsed =
-                        self.symbolic_len_refine_elapsed.saturating_add(started.elapsed());
+                if capped {
+                    self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
+                    return self.finish_symbolic_len_sat_output(
+                        cx,
+                        base_constraints.as_ref(),
+                        output,
+                        model,
+                        validation_constraints,
+                        may_race,
+                    );
                 }
                 return self.finish_symbolic_len_sat_output(
                     cx,
@@ -1365,28 +1246,11 @@ impl SmtLibSubprocessSolver {
                     may_race,
                 );
             }
-            // Start the refinement clock at the first violated symbolic-length pair so an
-            // ordinary slow base query does not eat into the refinement budget, and also cap
-            // each query to a quarter of the remaining run deadline under short timeouts.
-            let (started, query_budget) = *refine_started.get_or_insert_with(|| {
-                let started = Instant::now();
-                let query_budget = self
-                    .deadline
-                    .map(|deadline| deadline.saturating_duration_since(started) / 4)
-                    .map_or(MAX_SYMBOLIC_LEN_QUERY_BUDGET, |quarter| {
-                        MAX_SYMBOLIC_LEN_QUERY_BUDGET.min(quarter)
-                    });
-                (started, query_budget)
-            });
-            let budget_exhausted = round == MAX_SYMBOLIC_LEN_CEGAR_ROUNDS
-                || remaining_budget(started, query_budget, self.symbolic_len_refine_elapsed)
-                    .is_zero();
-            if budget_exhausted {
-                return self.fallback_symbolic_len_refinement(
+            if round == MAX_SYMBOLIC_LEN_CEGAR_ROUNDS {
+                self.record_exhausted_symbolic_len_refinement(smt_constraints.to_vec());
+                return self.finish_symbolic_len_sat_output(
                     cx,
-                    smt_constraints,
                     base_constraints.as_ref(),
-                    Some(started),
                     output,
                     model,
                     validation_constraints,
@@ -1406,20 +1270,8 @@ impl SmtLibSubprocessSolver {
         smt_constraints: &[SymBoolExpr],
         model: bool,
         validation_constraints: Option<&[SymBoolExpr]>,
-        timeout_cap: Option<Duration>,
     ) -> Result<String, SymbolicError> {
         let timeout = self.query_timeout()?;
-        let mut timeout_duration = timeout
-            .filter(|timeout| *timeout > 0)
-            .map(|timeout| Duration::from_secs(u64::from(timeout)));
-        if let Some(cap) = timeout_cap {
-            if cap.is_zero() {
-                return Err(SymbolicError::SolverUnknown);
-            }
-            timeout_duration = Some(timeout_duration.map_or(cap, |duration| duration.min(cap)));
-        }
-        let timeout_ms = timeout_duration
-            .map(|duration| u32::try_from(duration.as_millis().max(1)).unwrap_or(u32::MAX));
         self.smt_queries += 1;
         let build_started = Instant::now();
         let mut vars = SymbolicVars::default();
@@ -1451,6 +1303,8 @@ impl SmtLibSubprocessSolver {
             smt.push_str(&body);
             smt
         };
+        let timeout_ms =
+            timeout.filter(|timeout| *timeout > 0).map(|timeout| timeout.saturating_mul(1000));
         let smt =
             bv_query(timeout_ms.filter(|_| commands.iter().all(|command| command.smt_timeout)));
         let z3_session = matches!(
@@ -1461,7 +1315,7 @@ impl SmtLibSubprocessSolver {
         let int_smt = if self.race_int_encoding
             && let Some(racer) = int_racer()
         {
-            self.int_query(cx, racer.smt_timeout, timeout_ms, &vars, smt_constraints, model)
+            self.int_query(cx, racer.smt_timeout, timeout, &vars, smt_constraints, model)
                 .map(|int_smt| (racer, int_smt))
         } else {
             None
@@ -1502,13 +1356,9 @@ impl SmtLibSubprocessSolver {
         let mut first_try = None;
         let mut capped_bytes = None;
         if session_first {
-            let session_ms = timeout_ms
-                .map_or(LINEAR_SESSION_TIMEOUT_MS, |ms| ms.min(LINEAR_SESSION_TIMEOUT_MS));
-            let capped = bv_query(Some(session_ms));
-            let wall_cap = timeout_duration
-                .map_or(Duration::from_secs(1), |duration| duration.min(Duration::from_secs(1)));
+            let capped = bv_query(Some(LINEAR_SESSION_TIMEOUT_MS));
             // z3 enforces the timeout itself; the wall-clock limit only bounds an overshoot.
-            let outcome = self.query_z3(&commands[1], &capped, Some(wall_cap));
+            let outcome = self.query_z3(&commands[1], &capped, Some(1));
             if !matches!(outcome, SolverProcessOutcome::Error(_)) {
                 capped_bytes = Some(capped.len());
             }
@@ -1525,14 +1375,15 @@ impl SmtLibSubprocessSolver {
                 }
             }
             _ if z3_session && !raced => {
-                let output = self.query_z3(&commands[0], texts[0], timeout_duration).into_result();
+                let output = self.query_z3(&commands[0], texts[0], timeout).into_result();
                 SolverCommandRun { output, summaries: Vec::new(), delivered: vec![texts[0].len()] }
             }
             // The race gets only what the capped attempt left of the query's timeout.
             _ => {
-                let remaining =
-                    timeout_duration.map(|duration| duration.saturating_sub(started.elapsed()));
-                run_solver_commands(cx, &commands, &texts, remaining, validation_constraints, raced)
+                let timeout = timeout.filter(|timeout| *timeout > 0).map(|timeout| {
+                    Duration::from_secs(timeout.into()).saturating_sub(started.elapsed())
+                });
+                run_solver_commands(cx, &commands, &texts, timeout, validation_constraints, raced)
             }
         };
         result.delivered.extend(capped_bytes);
@@ -1561,7 +1412,7 @@ impl SmtLibSubprocessSolver {
             }) {
                 self.int_encoding_unsat += 1;
             }
-        } else if timeout_cap.is_none() {
+        } else {
             self.portfolio_scheduler.record(&ordered_commands, &result.summaries);
         }
         if self.dump_smt && !result.summaries.is_empty() {
@@ -1575,7 +1426,7 @@ impl SmtLibSubprocessSolver {
             Ok(output) => output.lines().next().is_some_and(|line| line.trim() == "unknown"),
             Err(err) => matches!(err, SymbolicError::SolverUnknown),
         };
-        if timeout_cap.is_none() && unknown && self.unknown_deadline.is_none() {
+        if unknown && self.unknown_deadline.is_none() {
             self.unknown_deadline = self
                 .timeout
                 .filter(|timeout| *timeout > 0)
@@ -1590,15 +1441,15 @@ impl SmtLibSubprocessSolver {
         &self,
         cx: &SymCx,
         smt_timeout: bool,
-        timeout_ms: Option<u32>,
+        timeout: Option<u32>,
         vars: &SymbolicVars,
         smt_constraints: &[SymBoolExpr],
         model: bool,
     ) -> Option<String> {
         let mut smt = String::with_capacity(512 + smt_constraints.len().saturating_mul(256));
         smt.push_str("(set-logic QF_NIA)\n");
-        if smt_timeout && let Some(timeout_ms) = timeout_ms {
-            let _ = writeln!(smt, "(set-option :timeout {timeout_ms})");
+        if smt_timeout && let Some(timeout) = timeout.filter(|timeout| *timeout > 0) {
+            let _ = writeln!(smt, "(set-option :timeout {})", timeout.saturating_mul(1000));
         }
         if let Err(reason) = write_int_query(cx, &mut smt, vars, smt_constraints) {
             trace!(reason, "integer encoding unsupported");
@@ -1615,7 +1466,7 @@ impl SmtLibSubprocessSolver {
         &mut self,
         command: &SolverCommand,
         smt: &str,
-        timeout: Option<Duration>,
+        timeout: Option<u32>,
     ) -> SolverProcessOutcome {
         let mut session = match self.z3_session.take() {
             Some(session) => session,
@@ -1634,7 +1485,9 @@ impl SmtLibSubprocessSolver {
             SolverProcessOutcome::Error(_) => {
                 drop(session);
                 // The fresh process gets only what the session left of the timeout.
-                let timeout = timeout.map(|duration| duration.saturating_sub(started.elapsed()));
+                let timeout = timeout.filter(|seconds| *seconds > 0).map(|seconds| {
+                    Duration::from_secs(seconds.into()).saturating_sub(started.elapsed())
+                });
                 run_solver_process(command, smt, timeout, &AtomicBool::new(false)).0
             }
             other => other,
@@ -2543,7 +2396,7 @@ impl Z3Session {
         &mut self,
         command: &SolverCommand,
         smt: &str,
-        timeout: Option<Duration>,
+        timeout: Option<u32>,
     ) -> SolverProcessOutcome {
         if let Err(err) = self
             .stdin
@@ -2557,6 +2410,9 @@ impl Z3Session {
         }
 
         let started_at = Instant::now();
+        let timeout = timeout
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| Duration::from_secs(seconds.into()));
         let mut output = String::new();
         loop {
             let Some(wait) = solver_wait_duration(started_at.elapsed(), timeout) else {
