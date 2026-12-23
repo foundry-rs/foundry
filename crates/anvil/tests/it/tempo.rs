@@ -9235,10 +9235,16 @@ async fn tempo_fork_schedule_matches_moderato_head() {
             .collect::<Vec<_>>();
         let t12 = TempoHardfork::T12.moderato_activation_timestamp().unwrap();
         let t14 = TempoHardfork::T14.moderato_activation_timestamp().unwrap();
+        let t15 = TempoHardfork::T15.moderato_activation_timestamp().unwrap();
         let t13 = if active_t13 { head } else { head + 1 };
         assert_eq!(
-            forks[forks.len() - 3..],
-            [("T12", t12, true), ("T13", t13, active_t13), ("T14", t14, false)],
+            forks[forks.len() - 4..],
+            [
+                ("T12", t12, true),
+                ("T13", t13, active_t13),
+                ("T14", t14, false),
+                ("T15", t15, false)
+            ],
             "{hardfork}"
         );
         assert!(forks.iter().all(|&(_, time, active)| active == (time <= head)), "{hardfork}");
