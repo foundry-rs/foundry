@@ -15,8 +15,9 @@
 //! one, so this adds no unsoundness; constants that no candidate produces, such as ERC-1967 and
 //! ERC-7201 roots, stay fixed slots. The EIP-1967 proxy slots and registered ERC-7201 namespace
 //! members are never searched, even when another contract's bytecode also pushes the constant.
-//! Registered ERC-7201 namespace members are also treated as fixed slots in mapping-preimage
-//! comparisons, where an unresolved large constant otherwise stays a word equality. An explicit
+//! These slots, and slots whose top 128 bits are all zeros or all ones, are also treated as fixed
+//! slots in mapping-preimage comparisons and in the zero-init selection of cached slots, where an
+//! unresolved constant otherwise stays a possible alias of a symbolic key. An explicit
 //! Solidity layout base can be chosen to coincide with a folded mapping entry and must still be
 //! searched.
 //!
@@ -166,14 +167,7 @@ impl FoldedSlots {
         deadline: Option<Instant>,
     ) -> bool {
         let max_offset = U256::ONE << STORAGE_LAYOUT_OFFSET_BITS;
-        // With an offset below `2^64`, a slot whose top 128 bits are all zeros or all ones, such
-        // as solady's `_TOTAL_SUPPLY_SLOT` or `_OWNER_SLOT`, is `keccak(..) + offset` only for a
-        // hash with at least 127 leading zero or one bits, so it is a fixed slot.
-        let high = slot >> 128usize;
-        if high.is_zero()
-            || high == U256::MAX >> 128
-            || is_eip1967_slot(slot)
-            || cx.is_namespace_slot(slot)
+        if is_fixed_slot(cx, slot)
             || self.searched.contains(&slot)
             || (mapping_root && self.searched_roots.contains(&slot))
             || cx.concrete_keccak_base(slot, STORAGE_LAYOUT_OFFSET_BITS).is_some()
@@ -224,6 +218,20 @@ impl FoldedSlots {
         if mapping_root { &mut self.searched_roots } else { &mut self.searched }.insert(slot);
         true
     }
+}
+
+/// Returns whether `slot` is a constant slot that no folded mapping entry `keccak(..) + offset`
+/// with an offset below `2^64` reaches. A slot whose top 128 bits are all zeros or all ones, such
+/// as solady's `_TOTAL_SUPPLY_SLOT` or `_OWNER_SLOT`, is such an entry only for a hash with at
+/// least 127 leading zero or one bits. EIP-1967 proxy slots and registered ERC-7201 namespace
+/// members derive from a hash of a label, so an entry landing on one would need a near-collision
+/// with that hash, which the hash assumptions already exclude.
+pub(crate) fn is_fixed_slot(cx: &SymCx, slot: U256) -> bool {
+    let high = slot >> 128usize;
+    high.is_zero()
+        || high == U256::MAX >> 128
+        || is_eip1967_slot(slot)
+        || cx.is_namespace_slot(slot)
 }
 
 /// Returns whether `slot` is an EIP-1967 proxy slot, `keccak256(label) - 1`. No storage layout

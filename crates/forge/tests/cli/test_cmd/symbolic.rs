@@ -15979,6 +15979,33 @@ contract SymbolicIntegerEncoding {
             assert(a - c >= b);
         }
     }
+
+    // Two consecutive ERC-4626-style deposits with virtual offset never decrease the exchange rate.
+    function checkTwoStepExchangeRate(uint120 a0, uint120 s0, uint120 d1, uint120 d2) public pure {
+        uint256 a = uint256(a0) + 1;
+        uint256 s = uint256(s0) + 1;
+        uint256 sh1 = (uint256(d1) * s) / a;
+        uint256 a1 = a + d1;
+        uint256 s1 = s + sh1;
+        uint256 sh2 = (uint256(d2) * s1) / a1;
+        assert((a1 + d2) * s >= a * (s1 + sh2));
+    }
+
+    // Negative control: rounding shares up on deposit can decrease the exchange rate.
+    function checkTwoStepExchangeRateCeilFails(
+        uint120 a0,
+        uint120 s0,
+        uint120 d1,
+        uint120 d2
+    ) public pure {
+        uint256 a = uint256(a0) + 1;
+        uint256 s = uint256(s0) + 1;
+        uint256 sh1 = (uint256(d1) * s + a - 1) / a;
+        uint256 a1 = a + d1;
+        uint256 s1 = s + sh1;
+        uint256 sh2 = (uint256(d2) * s1) / a1;
+        assert((a1 + d2) * s >= a * (s1 + sh2));
+    }
 }
 "#,
     );
@@ -15990,6 +16017,7 @@ contract SymbolicIntegerEncoding {
             "checkTickMultiple(int24,int24)",
             "checkTickCompress(int24,int24)",
             "checkGuardedDifferences(uint256,uint256,uint256)",
+            "checkTwoStepExchangeRate(uint120,uint120,uint120,uint120)",
         ] {
             let result = json_test_result(&output, signature);
             let stats = &result["symbolic"]["solver"]["stats"];
@@ -16003,6 +16031,7 @@ contract SymbolicIntegerEncoding {
         for signature in [
             "checkRoundedDownProduct(uint128,uint128,uint128)",
             "checkTickNotMultiple(int24,int24)",
+            "checkTwoStepExchangeRateCeilFails(uint120,uint120,uint120,uint120)",
         ] {
             assert_confirmed_counterexample(&output, signature, optimized);
         }

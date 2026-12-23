@@ -2928,6 +2928,171 @@ contract CallFixedThenSymbolicB {
 }
 
 #[forgetest]
+fn equivalence_forks_bounded_symbolic_jump_tables(prj: _, cmd: _) {
+    // Arm outcome: return a 32-byte word containing `v`, revert with empty data, or halt via
+    // INVALID.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Arm {
+        Return(u8),
+        Revert,
+        Invalid,
+    }
+
+    fn emit_arm(code: &mut Vec<u8>, arm: Arm) -> usize {
+        let pc = code.len();
+        code.push(0x5b); // JUMPDEST
+        match arm {
+            Arm::Return(v) => {
+                // PUSH1 v; PUSH0; MSTORE; PUSH1 32; PUSH0; RETURN
+                code.extend_from_slice(&[0x60, v, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+            }
+            Arm::Revert => {
+                // PUSH0; PUSH0; REVERT
+                code.extend_from_slice(&[0x5f, 0x5f, 0xfd]);
+            }
+            Arm::Invalid => {
+                code.push(0xfe); // INVALID
+            }
+        }
+        pc
+    }
+
+    fn emit_index(code: &mut Vec<u8>, use_mod: bool) {
+        if use_mod {
+            // PUSH1 4; PUSH0; CALLDATALOAD; MOD  => calldataload(0) % 4
+            code.extend_from_slice(&[0x60, 0x04, 0x5f, 0x35, 0x06]);
+        } else {
+            // PUSH1 3; PUSH0; CALLDATALOAD; AND  => calldataload(0) & 3
+            code.extend_from_slice(&[0x60, 0x03, 0x5f, 0x35, 0x16]);
+        }
+    }
+
+    fn branch_dispatch(arms: [Arm; 4], use_mod: bool) -> String {
+        let mut code = Vec::new();
+        emit_index(&mut code, use_mod);
+        let mut patches = [0usize; 3];
+        for (i, patch) in patches.iter_mut().enumerate() {
+            // DUP1; PUSH1 i; EQ; PUSH2 <arm_i>; JUMPI
+            code.extend_from_slice(&[0x80, 0x60, i as u8, 0x14, 0x61]);
+            *patch = code.len();
+            code.extend_from_slice(&[0x00, 0x00, 0x57]);
+        }
+        // POP; fall through to arm 3
+        code.push(0x50);
+        let _ = emit_arm(&mut code, arms[3]);
+        for (arm, patch) in arms.into_iter().zip(patches) {
+            let target = emit_arm(&mut code, arm);
+            code[patch..patch + 2].copy_from_slice(&(target as u16).to_be_bytes());
+        }
+        format!("0x{}", alloy_primitives::hex::encode(code))
+    }
+
+    fn jump_table_dispatch(
+        arms: [Arm; 4],
+        use_mod: bool,
+        invalid_trampoline_for_invalid: bool,
+    ) -> String {
+        let mut code = Vec::new();
+        emit_index(&mut code, use_mod);
+        // PUSH1 5; MUL; PUSH2 <base>; ADD; JUMP
+        code.extend_from_slice(&[0x60, 0x05, 0x02, 0x61]);
+        let base_patch = code.len();
+        code.extend_from_slice(&[0x00, 0x00, 0x01, 0x56]);
+
+        let base = code.len();
+        code[base_patch..base_patch + 2].copy_from_slice(&(base as u16).to_be_bytes());
+
+        // Reserve 4 five-byte trampoline slots (`JUMPDEST; PUSH2 target; JUMP`, or `INVALID`
+        // bytes).
+        let mut slot_patches = [None; 4];
+        for (arm, slot_patch) in arms.into_iter().zip(&mut slot_patches) {
+            if invalid_trampoline_for_invalid && arm == Arm::Invalid {
+                code.extend_from_slice(&[0xfe; 5]);
+            } else {
+                code.push(0x5b); // JUMPDEST
+                code.push(0x61); // PUSH2
+                *slot_patch = Some(code.len());
+                code.extend_from_slice(&[0x00, 0x00, 0x56]); // target, JUMP
+            }
+        }
+
+        // Deduplicate arm bodies so multiple trampoline entries share one target PC.
+        let mut emitted: Vec<(Arm, usize)> = Vec::new();
+        for (arm, slot_patch) in arms.into_iter().zip(slot_patches) {
+            let Some(patch) = slot_patch else { continue };
+            let target = if let Some(&(_, pc)) = emitted.iter().find(|(a, _)| *a == arm) {
+                pc
+            } else {
+                let pc = emit_arm(&mut code, arm);
+                emitted.push((arm, pc));
+                pc
+            };
+            code[patch..patch + 2].copy_from_slice(&(target as u16).to_be_bytes());
+        }
+        format!("0x{}", alloy_primitives::hex::encode(code))
+    }
+
+    let args = ["--value", "0"];
+
+    // 1. `% 4` trampoline jump table (with shared revert target for entries 2 and 3) matches the
+    //    equivalent branch-chain dispatcher.
+    let mod_arms = [Arm::Return(11), Arm::Return(22), Arm::Revert, Arm::Revert];
+    let mod_branch = branch_dispatch(mod_arms, true);
+    let mod_table = jump_table_dispatch(mod_arms, true, false);
+    assert_equivalent(&mut cmd, &mod_branch, &mod_table, &args);
+
+    // 2. Negative control: `& 3` trampoline jump table diverging on one arm reports a
+    //    replay-confirmed counterexample.
+    let mask_branch =
+        branch_dispatch([Arm::Return(11), Arm::Return(22), Arm::Return(33), Arm::Revert], false);
+    let mask_table_diff = jump_table_dispatch(
+        [Arm::Return(11), Arm::Return(22), Arm::Return(34), Arm::Revert],
+        false,
+        false,
+    );
+    let mask = equivalence(&mut cmd, &mask_branch, &mask_table_diff, &args).assert_failure();
+    mask.stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000021
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000022
+Explored [..]
+
+"#]]);
+
+    // 3. Mixed valid and invalid jump-table targets: slots 2 and 3 land on non-JUMPDEST bytes
+    //    (exceptional halt), matching a branch-chain dispatcher that executes `INVALID`.
+    let mixed_arms = [Arm::Return(1), Arm::Return(2), Arm::Invalid, Arm::Invalid];
+    let mixed_branch = branch_dispatch(mixed_arms, false);
+    let mixed_table = jump_table_dispatch(mixed_arms, false, true);
+    assert_equivalent(&mut cmd, &mixed_branch, &mixed_table, &args);
+
+    // 4. An unconstrained symbolic `JUMP` still reports incomplete.
+    // PUSH0; CALLDATALOAD; JUMP
+    equivalence(&mut cmd, "0x5f3556", "0x00", &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Stuck): unsupported symbolic execution feature: symbolic JUMP destination
+
+"#]]);
+
+    // 5. A `JUMPDEST; PUSH0; JUMP` trampoline slot collapses on Shanghai+ (returning 1 for all
+    //    inputs) but must not skip `PUSH0` below Shanghai, where odd calldata halts `code-a`.
+    let push0_trampoline = "0x5b6000516023576001600052600160003516600502601901565b602356005b5f5600005b600160005260206000f3";
+    let return_one = "0x600160005260206000f3";
+    prj.update_config(|config| config.evm_version = EvmVersion::Shanghai);
+    assert_equivalent(&mut cmd, push0_trampoline, return_one, &args);
+    prj.update_config(|config| config.evm_version = EvmVersion::Paris);
+    let paris = equivalence(&mut cmd, push0_trampoline, return_one, &args).assert_failure();
+    paris.stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata [..]
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: reverted with no data
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+}
+
+#[forgetest]
 fn equivalence_canonicalizes_packed_bitfield_extractions(prj: _, cmd: _) {
     prj.add_source(
         "BitfieldExtract.sol",
