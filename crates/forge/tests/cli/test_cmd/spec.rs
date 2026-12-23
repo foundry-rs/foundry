@@ -2589,7 +2589,6 @@ async fn tempo_native_value_local_and_fork(prj: _, cmd: _) {
 
 contract Jar {
     constructor() payable {}
-
     function pay() external returns (bool, bytes memory) {
         return address(0xABCD).call{value: 1}("");
     }
@@ -2617,25 +2616,16 @@ contract NativeValueTest is TestBase {
     }
 
     function deploy() external payable { new Jar{value: 1}(); }
-    function test_direct() external { this.deploy{value: 1}(); }
-    function test_create() external { vm.deal(address(this), 1); this.deploy(); }
-
-    function test_deal_only() external {
-        vm.deal(address(this), 1);
-        vm.assertEq(address(this).balance, 1);
-    }
-
-    function test_unrelated_revert_after_expect() external {
-        vm.expectRevert();
-        this.deploy{value: 1}();
-        revert();
-    }
+    function test_deal() public { vm.deal(address(this), 1); vm.assertEq(address(this).balance, 1); }
+    function test_create() external { test_deal(); this.deploy(); }
+    function test_direct() public { this.deploy{value: 1}(); }
+    function test_revert_after_expect() external { vm.expectRevert(); test_direct(); revert(); }
 
     /// forge-config: default.networks.network = "ethereum"
     function test_ethereum() external {
         vm.assertEq(address(this).balance, type(uint96).max);
         vm.deal(address(this), 1);
-        this.deploy{value: 1}();
+        test_direct();
     }
 
     function test_override() external {
@@ -2658,17 +2648,14 @@ Warning: vm.deal set a native balance. Tempo has no native token, so payments fr
 
 "#]]);
 
-        cmd.forge_fuse()
-            .args(["test", "--deny-tempo-native-value", "--nmt", "test_(ethereum|override)"])
-            .args(args)
-            .assert_failure()
-            .stdout_eq(str![[r#"
+        let strict = ["test", "--deny-tempo-native-value", "--nmt", "test_(ethereum|override)"];
+        cmd.forge_fuse().args(strict).args(args).assert_failure().stdout_eq(str![[r#"
 ...
 [FAIL: native value transfer not allowed on Tempo] test_create()[..] ([GAS])
-[PASS] test_deal_only()[..] ([GAS])
+[PASS] test_deal()[..] ([GAS])
 [FAIL: EvmError: Revert (native value transfer not allowed on Tempo)] test_direct()[..] ([GAS])
+[FAIL: EvmError: Revert] test_revert_after_expect()[..] ([GAS])
 [FAIL: native value transfer not allowed on Tempo] test_tempo()[..] ([GAS])
-[FAIL: EvmError: Revert] test_unrelated_revert_after_expect()[..] ([GAS])
 ...
 "#]]);
     }

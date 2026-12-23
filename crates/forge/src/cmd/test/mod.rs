@@ -360,7 +360,6 @@ fn network_passes(
     config: Config,
     evm_opts: EvmOpts,
     override_networks: &[NetworkVariant],
-    strict: bool,
 ) -> (NetworkPass, Vec<NetworkPass>) {
     let deal_warning = Arc::new(Once::new());
     let pass = |mut config: Config, mut evm_opts: EvmOpts, pass_network| {
@@ -373,7 +372,7 @@ fn network_passes(
             if evm_opts.initial_balance_is_default {
                 evm_opts.initial_balance = U256::ZERO;
             }
-            evm_opts.payment_policy = Some(("native value transfer not allowed on Tempo", strict));
+            evm_opts.payment_policy.0 = Some("native value transfer not allowed on Tempo");
             evm_opts.deal_warning = Some((
                 "vm.deal set a native balance. Tempo has no native token, so payments from this \
                  balance may succeed only in tests. Use forge-std's deal(token, to, amount) for token payments.",
@@ -2030,8 +2029,7 @@ impl TestArgs {
         evm_opts.infer_network_from_fork().await?;
 
         let override_networks = inline_config.referenced_override_networks(&config.profile);
-        let (default_pass, override_passes) =
-            network_passes(config, evm_opts, &override_networks, self.deny_tempo_native_value);
+        let (default_pass, override_passes) = network_passes(config, evm_opts, &override_networks);
         let mut passes = Vec::new();
         for NetworkPass { config, evm_opts, multi_network } in
             std::iter::once(default_pass).chain(override_passes)
@@ -2144,8 +2142,9 @@ impl TestArgs {
         let override_networks =
             execution.inline_config.referenced_override_networks(&config.profile);
         let is_multi_pass = !override_networks.is_empty();
+        evm_opts.payment_policy.1 = self.deny_tempo_native_value;
         let (NetworkPass { config, evm_opts, multi_network }, override_passes) =
-            network_passes(config, evm_opts, &override_networks, self.deny_tempo_native_value);
+            network_passes(config, evm_opts, &override_networks);
         let verbosity = evm_opts.verbosity;
 
         let build_info_dir = config.project_paths::<MultiCompilerLanguage>().build_infos;

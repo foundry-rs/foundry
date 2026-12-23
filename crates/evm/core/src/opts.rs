@@ -126,7 +126,7 @@ pub struct EvmOpts {
 
     /// Rejection reason for nonzero transaction value and whether to fail successful payments.
     #[serde(skip)]
-    pub payment_policy: Option<(&'static str, bool)>,
+    pub payment_policy: (Option<&'static str>, bool),
 
     /// The address which will be executing all tests.
     pub sender: Address,
@@ -360,7 +360,7 @@ impl Default for EvmOpts {
             initial_balance: U256::default(),
             initial_balance_is_default: false,
             deal_warning: None,
-            payment_policy: None,
+            payment_policy: Default::default(),
             sender: Address::default(),
             ffi: false,
             no_network: false,

@@ -746,9 +746,8 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Unlike the global failure slot, this survives reverts, so callers still see the failure
     /// when the asserting call reverts afterwards.
     pub failed_assertion: Option<String>,
-    /// Hint for an empty test revert after a failed direct payment.
+    /// Only the last frame can supply a hint. Violations persist until result conversion.
     pub native_value_revert: Option<&'static str>,
-    /// A successful payment forbidden by the test runner.
     pub unexpected_native_value: Option<&'static str>,
     /// Records failures by call site while set, so minimizers can tell failures apart.
     pub failure_trace: Option<FailureTrace>,
@@ -2605,15 +2604,13 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
-    /// Reject isolated payments before execution (`None`) and track actual payment outcomes.
+    /// Return true to reject an isolated payment (no stop). Otherwise record the actual outcome.
     pub fn check_payment(&mut self, call: &MessageFor<FEN>, stop: Option<InstrStop>) -> bool {
-        if call.value.is_zero() || (call.kind != MessageKind::Call && !call.kind.is_create()) {
-            return false;
-        }
-        let Some((reason, strict)) = self.core.config.evm_opts.payment_policy else { return false };
-        let direct =
-            usize::from(call.depth) == self.root_depth + 1 && self.expected_revert.is_none();
+        let (Some(reason), strict) = self.core.config.evm_opts.payment_policy else { return false };
+        let direct = call.depth as usize == self.root_depth + 1 && self.expected_revert.is_none();
         match stop {
+            _ if call.value.is_zero() => return false,
+            _ if call.kind != MessageKind::Call && !call.kind.is_create() => return false,
             None | Some(InstrStop::OutOfFunds) if direct => self.native_value_revert = Some(reason),
             Some(s) if strict && s.is_success() => self.unexpected_native_value = Some(reason),
             _ => {}

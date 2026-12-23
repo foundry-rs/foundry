@@ -1472,7 +1472,6 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub(crate) post_execution_backend: Option<Box<Backend<FEN>>>,
     /// Message of the first `vm.assert*` cheatcode that failed during this call, even if the call
     /// reverted later.
-    /// Also records payments forbidden by the test runner.
     ///
     /// Moved out of the cheatcode state on conversion, like `skip_payloads`, so it resets per
     /// call.
@@ -1908,6 +1907,7 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
     let failure_provenance =
         cheatcodes.as_mut().and_then(|c| c.failure_provenance.as_mut()).and_then(|p| p.take());
 
+    let violation = cheatcodes.as_mut().and_then(|c| c.unexpected_native_value.take());
     let mut raw = RawCallResult {
         exit_reason: Some(exit_reason),
         execution_cancelled: cancelled,
@@ -1946,9 +1946,7 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         failure_provenance,
     };
     // Invariant handlers can ignore ordinary reverts, so report forbidden payments as assertions.
-    if let Some(reason) = raw.cheatcodes.as_mut().and_then(|c| c.unexpected_native_value.take())
-        && !raw.reverted
-    {
+    if let Some(reason) = violation.filter(|_| !raw.reverted) {
         raw.failed_assertion.get_or_insert_with(|| reason.to_owned());
         raw.reverted = true;
         raw.exit_reason = Some(InstrStop::Revert);
