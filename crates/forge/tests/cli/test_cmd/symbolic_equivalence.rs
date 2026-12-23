@@ -2887,6 +2887,80 @@ contract OriginTernaryChainCopy {
 }
 
 #[forgetest]
+fn equivalence_proves_nested_symbolic_length_keccak_congruence(prj: _, cmd: _) {
+    prj.add_source(
+        "ShortStringDomain.sol",
+        r#"
+contract ShortStringDomainA {
+    string internal _name;
+
+    function domainSeparator() external view returns (bytes32) {
+        return separator();
+    }
+
+    function flippedByte() external view returns (bytes32) {
+        return separator();
+    }
+
+    function extraByte() external view returns (bytes32) {
+        return separator();
+    }
+
+    function separator() internal view returns (bytes32 out) {
+        assembly {
+            let data := sload(_name.slot)
+            if and(data, 1) { revert(0, 0) }
+            let len := shr(1, and(data, 0xff))
+            // The looser bound gives a larger hash buffer than in the other contract.
+            if gt(len, 32) { revert(0, 0) }
+            mstore(0, and(data, not(0xff)))
+            let nameHash := keccak256(0, len)
+            if eq(len, 32) { revert(0, 0) }
+            mstore(0, nameHash)
+            mstore(32, address())
+            out := keccak256(0, 64)
+        }
+    }
+}
+
+contract ShortStringDomainB {
+    string internal _name;
+
+    function domainSeparator() external view returns (bytes32) {
+        return separator(0, 0);
+    }
+
+    function flippedByte() external view returns (bytes32) {
+        return separator(1 << 248, 0);
+    }
+
+    function extraByte() external view returns (bytes32) {
+        return separator(0, 1);
+    }
+
+    function separator(uint256 flip, uint256 extra) internal view returns (bytes32 out) {
+        assembly {
+            let data := sload(_name.slot)
+            if and(data, 1) { revert(0, 0) }
+            let len := div(and(data, 0xff), 2)
+            if gt(len, 31) { revert(0, 0) }
+            // Leaves the length byte in the memory past the string.
+            mstore(0, xor(data, flip))
+            mstore(0, keccak256(0, add(len, extra)))
+            mstore(32, address())
+            out := keccak256(0, 64)
+        }
+    }
+}
+"#,
+    );
+    let [a, b] = deployed_bytecodes(&mut cmd, ["ShortStringDomainA", "ShortStringDomainB"]);
+    assert_equivalent(&mut cmd, &a, &b, &["--sig", "domainSeparator()", "--value", "0"]);
+    not_equivalent(&mut cmd, &a, &b, &["--sig", "flippedByte()", "--value", "0"]);
+    not_equivalent(&mut cmd, &a, &b, &["--sig", "extraByte()", "--value", "0"]);
+}
+
+#[forgetest]
 fn equivalence_unknown_call_balance_order_matches_across_sides(prj: _, cmd: _) {
     prj.add_source(
         "UnknownCallBalanceOrder.sol",
