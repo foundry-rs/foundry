@@ -27,6 +27,8 @@ struct ConstraintFacts {
     eq_classes: HashMap<SymExpr, usize>,
     neq_classes: HashSet<(usize, usize)>,
     upper_bounds: HashMap<SymExpr, U256>,
+    /// The greatest inclusive constant lower bound `order_facts` places on each word.
+    lower_bounds: HashMap<SymExpr, U256>,
     /// The `(small, large)` pairs of asserted unsigned order comparisons, `true` when strict.
     order_facts: HashMap<(SymExpr, SymExpr), bool>,
     /// The least exclusive constant upper bound `order_facts` places on each word.
@@ -133,6 +135,37 @@ impl ConstraintFacts {
                     if let Some((expr, value)) = eq_expr_const(constraint) {
                         Self::record_forced_expr(&mut forced_exprs, expr, value);
                         record_upper_bound(&mut upper_bounds, expr, value);
+                        if value.is_zero() {
+                            // `(a | b) == 0` implies both `a == 0` and `b == 0`; collect
+                            // negated boolean-word arms (such as `or(iszero(ok), lt(rds, 32))`).
+                            let mut or_stack = vec![expr];
+                            let mut or_seen = HashSet::<&SymExpr>::default();
+                            while let Some(term) = or_stack.pop() {
+                                if !or_seen.insert(term) {
+                                    continue;
+                                }
+                                match term.kind() {
+                                    SymExprKind::BinOp(SymBinOp::Or, a, b) => {
+                                        or_stack.push(a);
+                                        or_stack.push(b);
+                                    }
+                                    SymExprKind::Ite(cond, then_expr, else_expr)
+                                        if then_expr.as_const() == Some(U256::ONE)
+                                            && else_expr.as_const() == Some(U256::ZERO) =>
+                                    {
+                                        if let SymBoolExprKind::Cmp(op, l, r) = cond.kind()
+                                            && let Some((small, large, strict)) =
+                                                op.unsigned_order(l, r)
+                                        {
+                                            *order_facts
+                                                .entry((large.clone(), small.clone()))
+                                                .or_default() |= !strict;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     } else {
                         eq_pairs.push((left.clone(), right.clone()));
                         if let Some((source, mask)) =
@@ -231,12 +264,21 @@ impl ConstraintFacts {
             eq_classes,
             neq_classes,
             upper_bounds,
+            lower_bounds: HashMap::default(),
             order_facts: HashMap::default(),
             order_bounds,
         };
         for ((small, large), strict) in order_facts {
-            let pair = (facts.unmasked(&small).clone(), facts.unmasked(&large).clone());
-            *facts.order_facts.entry(pair).or_default() |= strict;
+            let small = facts.unmasked(&small).clone();
+            let large = facts.unmasked(&large).clone();
+            if let Some(bound) = small.as_const()
+                && large.as_const().is_none()
+                && let Some(bound) = if strict { bound.checked_add(U256::ONE) } else { Some(bound) }
+            {
+                let entry = facts.lower_bounds.entry(large.clone()).or_insert(bound);
+                *entry = (*entry).max(bound);
+            }
+            *facts.order_facts.entry((small, large)).or_default() |= strict;
         }
         facts
     }
@@ -282,10 +324,20 @@ impl ConstraintFacts {
                     return Some(true);
                 }
                 // `large <= small` refutes `small < large`, and `large < small` refutes both.
-                self.order_facts
+                if self
+                    .order_facts
                     .get(&(large.clone(), small.clone()))
                     .is_some_and(|&fact_strict| fact_strict || strict)
-                    .then_some(false)
+                {
+                    return Some(false);
+                }
+                if let Some(c) = small.as_const()
+                    && let Some(&lb) = self.lower_bounds.get(large)
+                    && ((strict && c < lb) || (!strict && c <= lb))
+                {
+                    return Some(true);
+                }
+                None
             }
         }
     }
@@ -1028,6 +1080,35 @@ impl PathState {
         child.function_mocks.clear();
         child.set_branch_target(None);
         child
+    }
+
+    /// Loads a 32-byte word from memory, peeling top-level byte `Ite` guards already decided by
+    /// the path constraints before reassembling the word.
+    ///
+    /// This only simplifies the returned word without writing back to memory. Running before a
+    /// deferred feasibility check is sound because `self.constraints` and
+    /// `self.needs_feasibility_check` stay intact, so unsatisfiable paths are still discarded.
+    pub(crate) fn load_memory_word(&mut self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
+        let bytes = self.frame.memory.load_word_bytes_offset(cx, offset);
+        if let Some(word) = bytes.try_word_at(cx, 0) {
+            return word;
+        }
+        let mut raw = (0..32).map(|idx| bytes.byte(cx, idx)).collect::<Vec<_>>();
+        if !self.constraints.is_empty()
+            && raw.iter().any(|byte| matches!(byte.kind(), SymExprKind::Ite(..)))
+        {
+            let facts = ConstraintFacts::collect(&self.constraints);
+            for byte in &mut raw {
+                while let SymExprKind::Ite(cond, then_expr, else_expr) = byte.kind() {
+                    match facts.eval_known_bool(cond) {
+                        Some(true) => *byte = then_expr.clone(),
+                        Some(false) => *byte = else_expr.clone(),
+                        None => break,
+                    }
+                }
+            }
+        }
+        SymExpr::from_bytes(cx, raw)
     }
 
     pub(crate) fn copy_call_output_offset(

@@ -963,7 +963,7 @@ impl SymbolicExecutor {
                     return Ok(outcome);
                 }
                 let offset = state.stack.pop()?;
-                let value = state.memory.load_word_offset(&mut self.cx, offset)?;
+                let value = state.load_memory_word(&mut self.cx, offset);
                 state.stack.push(value)?;
             }
             opcode::MSTORE | opcode::MSTORE8 => {

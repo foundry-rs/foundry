@@ -226,20 +226,19 @@ impl SymMemory {
         Ok(self.read_bytes_offset(cx, offset, 32).word_at(cx, 0))
     }
 
-    pub(crate) fn load_word_offset(
-        &mut self,
-        cx: &mut SymCx,
-        offset: SymExpr,
-    ) -> Result<SymExpr, SymbolicError> {
+    pub(crate) fn load_word_bytes_offset(&mut self, cx: &mut SymCx, offset: SymExpr) -> SymBytes {
         let size = if let Some(offset) = offset.as_const() {
-            let Ok(offset) = usize::try_from(offset) else { return Ok(SymExpr::zero(cx)) };
+            let Ok(offset) = usize::try_from(offset) else {
+                let zero = SymExpr::zero(cx);
+                return SymBytes::word(cx, zero);
+            };
             SymExpr::constant(cx, U256::from(Self::size_after_access(offset, 32)))
         } else {
             Self::size_after_access_word(cx, offset.clone(), 32)
         };
         self.expand_to(cx, size);
         // Share the byte-read path so symbolic writes are included.
-        Ok(self.read_bytes_offset(cx, offset, 32).word_at(cx, 0))
+        self.read_bytes_offset(cx, offset, 32)
     }
 
     pub(crate) fn read_concrete(

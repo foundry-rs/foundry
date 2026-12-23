@@ -2169,3 +2169,204 @@ Explored [..]
 "#]]);
     }
 }
+
+#[forgetest]
+fn equivalence_simplifies_bounded_call_output_mload(prj: _, cmd: _) {
+    prj.add_source(
+        "BoundedCallOutputMload.sol",
+        r#"
+contract ChainedCallScratchZero {
+    uint256 constant REGISTRY = 0x1111;
+
+    function query(uint256 id) external view returns (uint256 out) {
+        assembly {
+            mstore(0x00, 0)
+            mstore(0x80, 0x1111111100000000000000000000000000000000000000000000000000000000)
+            mstore(0x84, id)
+            let ok1 := staticcall(gas(), REGISTRY, 0x80, 0x24, 0x00, 0x20)
+            if or(iszero(ok1), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            let target := and(mload(0x00), 0xffffffffffffffffffffffffffffffffffffffff)
+
+            mstore(0x00, 0)
+            mstore(0x80, 0x2222222200000000000000000000000000000000000000000000000000000000)
+            let ok2 := staticcall(gas(), target, 0x80, 0x04, 0x00, 0x20)
+            if or(iszero(ok2), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            let key := mload(0x00)
+
+            mstore(0x00, 0)
+            mstore(0x80, 0x3333333300000000000000000000000000000000000000000000000000000000)
+            mstore(0x84, key)
+            let ok3 := staticcall(gas(), target, 0x80, 0x24, 0x00, 0x20)
+            if or(iszero(ok3), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            out := mload(0x00)
+        }
+    }
+
+    function shortReturnLeak() external view returns (uint256 out) {
+        assembly {
+            mstore(0x00, 0)
+            let ok := staticcall(gas(), REGISTRY, 0x80, 0x04, 0x00, 0x20)
+            if or(iszero(ok), lt(returndatasize(), 0x1f)) { revert(0, 0) }
+            out := mload(0x00)
+        }
+    }
+}
+
+contract ChainedCallScratchDirty {
+    uint256 constant REGISTRY = 0x1111;
+
+    function query(uint256 id) external view returns (uint256 out) {
+        assembly {
+            mstore(0x00, 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef)
+            mstore(0x80, 0x1111111100000000000000000000000000000000000000000000000000000000)
+            mstore(0x84, id)
+            let ok1 := staticcall(gas(), REGISTRY, 0x80, 0x24, 0x00, 0x20)
+            if or(iszero(ok1), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            let target := and(mload(0x00), 0xffffffffffffffffffffffffffffffffffffffff)
+
+            mstore(0x00, 0xcafebabecafebabecafebabecafebabecafebabecafebabecafebabecafebabe)
+            mstore(0x80, 0x2222222200000000000000000000000000000000000000000000000000000000)
+            let ok2 := staticcall(gas(), target, 0x80, 0x04, 0x00, 0x20)
+            if or(iszero(ok2), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            let key := mload(0x00)
+
+            mstore(0x00, 0x1234567812345678123456781234567812345678123456781234567812345678)
+            mstore(0x80, 0x3333333300000000000000000000000000000000000000000000000000000000)
+            mstore(0x84, key)
+            let ok3 := staticcall(gas(), target, 0x80, 0x24, 0x00, 0x20)
+            if or(iszero(ok3), lt(returndatasize(), 0x20)) { revert(0, 0) }
+            out := mload(0x00)
+        }
+    }
+
+    function shortReturnLeak() external view returns (uint256 out) {
+        assembly {
+            mstore(0x00, 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef)
+            let ok := staticcall(gas(), REGISTRY, 0x80, 0x04, 0x00, 0x20)
+            if or(iszero(ok), lt(returndatasize(), 0x1f)) { revert(0, 0) }
+            out := mload(0x00)
+        }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "BoundedCallOutputMload.t.sol",
+        r#"
+contract ShortReturnCallee {
+    fallback() external {
+        assembly {
+            let n := and(calldataload(0), 63)
+            return(0, n)
+        }
+    }
+}
+
+contract ShortReturnSoundnessTest {
+    ShortReturnCallee immutable callee = new ShortReturnCallee();
+
+    function checkExact32OverwritesDirtyScratch(uint256 n) external view {
+        address target = address(callee);
+        uint256 out;
+        assembly {
+            mstore(0x00, 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef)
+            mstore(0x80, n)
+            let ok := staticcall(gas(), target, 0x80, 0x20, 0x00, 0x20)
+            if or(iszero(ok), lt(returndatasize(), 0x20)) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+
+    function check31LeavesDirtyTrailingByte(uint256 n) external view {
+        address target = address(callee);
+        uint256 out;
+        assembly {
+            mstore(0x00, 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef)
+            mstore(0x80, n)
+            let ok := staticcall(gas(), target, 0x80, 0x20, 0x00, 0x20)
+            if or(iszero(ok), lt(returndatasize(), 0x1f)) { return(0, 0) }
+            out := mload(0x00)
+        }
+        assert(out == 0);
+    }
+}
+"#,
+    );
+    let [clean, dirty] =
+        deployed_bytecodes(&mut cmd, ["ChainedCallScratchZero", "ChainedCallScratchDirty"]);
+
+    // After `returndatasize() >= 32`, `mload(0x00)` collapses every in-bounds return byte to the
+    // return word, discarding the differing pre-call scratch bytes so side B reuses all three
+    // unknown calls directly without path explosion or SMT queries.
+    let res = equivalence(
+        &mut cmd,
+        &clean,
+        &dirty,
+        &["--sig", "query(uint256)", "--value", "0", "--empty-storage", "--json"],
+    )
+    .assert_success()
+    .get_output()
+    .stdout_lossy();
+    let res: serde_json::Value = serde_json::from_str(res.trim()).unwrap();
+    assert_eq!(res["status"], "equivalent", "{res}");
+    assert_eq!(res["stats"]["paths"], 18, "{res}");
+    assert_eq!(res["stats"]["smt_queries"], 0, "{res}");
+
+    // Negative control: checking only `returndatasize() >= 31` leaves byte 31 of `mload(0x00)`
+    // holding pre-call scratch memory when the callee returns 31 bytes, so an off-by-one bound
+    // check (`<=` instead of `<`) would falsely report equivalence.
+    equivalence(
+        &mut cmd,
+        &clean,
+        &dirty,
+        &["--sig", "shortReturnLeak()", "--value", "0", "--empty-storage"],
+    )
+    .assert_failure()
+    .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code[..]
+
+"#]]);
+
+    // Replayable soundness control: against a concrete callee returning `n & 63` zero bytes over
+    // dirty scratch memory, guarding `returndatasize() >= 32` proves `out == 0`, while guarding
+    // `returndatasize() >= 31` must refute with a concrete counterexample (`n & 63 == 31`).
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--match-contract",
+            "ShortReturnSoundnessTest",
+            "--match-test",
+            "checkExact32OverwritesDirtyScratch",
+        ])
+        .assert_success();
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--match-contract",
+            "ShortReturnSoundnessTest",
+            "--match-test",
+            "check31LeavesDirtyTrailingByte",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+No files changed, compilation skipped
+
+Ran 1 test for test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31]] check31LeavesDirtyTrailingByte(uint256) ([..])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
+
+Failing tests:
+Encountered 1 failing test in test/BoundedCallOutputMload.t.sol:ShortReturnSoundnessTest
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[31]] check31LeavesDirtyTrailingByte(uint256) ([..])
+
+Encountered a total of 1 failing tests, 0 tests succeeded
+
+Tip: Run `forge test --rerun` to retry only the 1 failed test
+
+"#]]);
+}
