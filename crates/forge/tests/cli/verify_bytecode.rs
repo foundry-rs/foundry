@@ -104,6 +104,12 @@ async fn can_verify_bytecode_with_local_creation_data_fork(prj: _, cmd: _) {
     ]"#,
     );
     server.abort();
+
+    // Verification reuses the build cache.
+    cmd.forge_fuse().arg("build").assert_success().stdout_eq(str![[r#"
+No files changed, compilation skipped
+
+"#]]);
 }
 
 #[expect(clippy::too_many_arguments)]
