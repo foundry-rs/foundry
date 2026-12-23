@@ -743,9 +743,11 @@ impl SymbolicExecutor {
                 state.constraints.push(ether_fits);
             }
             if to != caller {
-                let callee = state.world.balance_word(cx, executor, target.clone())?;
-                let callee = SymExpr::binop(cx, SymBinOp::Add, callee, moved);
-                state.world.set_balance_word(to, callee);
+                if moved.as_const() != Some(U256::ZERO) {
+                    let callee = state.world.balance_word(cx, executor, target.clone())?;
+                    let callee = SymExpr::binop(cx, SymBinOp::Add, callee, moved);
+                    state.world.set_balance_word(to, callee);
+                }
                 state.world.record_symbolic_code_account(target.clone(), to);
             }
             let balance = SymExpr::binop(cx, SymBinOp::Add, left, ether_in.clone());
@@ -863,7 +865,7 @@ impl SymbolicExecutor {
         }
 
         let initial_world = SymExpr::var(&mut self.cx, "unknown_world_0");
-        let precompiles = active_precompile_addresses(executor.spec_id);
+        let precompile_ranges = address_ranges(&active_precompile_addresses(executor.spec_id));
         let mut axioms = Vec::new();
         let mut seen = HashSet::<(SymExpr, SymExpr)>::default();
         for call in calls_a.iter().chain(calls_b) {
@@ -882,18 +884,25 @@ impl SymbolicExecutor {
             }
             let no_code = SymBoolExpr::eq_word_const(&mut self.cx, &codesize, U256::ZERO);
             let target = call.target.clone().address_operand(&mut self.cx);
-            let mut antecedent = Vec::with_capacity(2 + precompiles.len());
+            let mut antecedent = Vec::with_capacity(2 + precompile_ranges.len());
             antecedent.push(no_code);
             antecedent.push(SymBoolExpr::eq(
                 &mut self.cx,
                 call.world.clone(),
                 initial_world.clone(),
             ));
-            for &address in &precompiles {
-                antecedent.push(
-                    SymBoolExpr::eq_word_const(&mut self.cx, &target, address_word(address))
-                        .not(&mut self.cx),
-                );
+            for &(lo, hi) in &precompile_ranges {
+                if lo == hi {
+                    antecedent.push(
+                        SymBoolExpr::eq_word_const(&mut self.cx, &target, lo).not(&mut self.cx),
+                    );
+                } else {
+                    let below =
+                        SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Ult, &target, lo);
+                    let above =
+                        SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Ugt, &target, hi);
+                    antecedent.push(SymBoolExpr::or(&mut self.cx, vec![below, above]));
+                }
             }
             let antecedent = SymBoolExpr::and(&mut self.cx, antecedent);
             if antecedent.as_const() == Some(false) {
@@ -1382,4 +1391,22 @@ fn words_equal(cx: &mut SymCx, a: &SymBytes, b: &SymBytes) -> SymBoolExpr {
         }
     }
     SymBoolExpr::and(cx, same)
+}
+
+/// Coalesces a sorted slice of addresses into inclusive `[lo, hi]` word ranges.
+fn address_ranges(addresses: &[Address]) -> Vec<(U256, U256)> {
+    let mut words = addresses.iter().copied().map(address_word).collect::<Vec<_>>();
+    words.sort_unstable();
+    words.dedup();
+    let mut ranges: Vec<(U256, U256)> = Vec::new();
+    for word in words {
+        if let Some((_, hi)) = ranges.last_mut()
+            && *hi + U256::ONE == word
+        {
+            *hi = word;
+        } else {
+            ranges.push((word, word));
+        }
+    }
+    ranges
 }
