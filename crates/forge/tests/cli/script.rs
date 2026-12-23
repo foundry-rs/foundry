@@ -747,6 +747,31 @@ ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
 "#]]);
 }
 
+#[forgetest_init]
+fn script_preserves_explicit_gas_with_value(prj: _, cmd: _) {
+    prj.add_script(
+        "FixedGas",
+        r#"
+import {Script} from "forge-std/Script.sol";
+
+contract FixedGas is Script {
+    function run() external {
+        vm.broadcast();
+        (bool ok,) = address(0xBEEF).call{gas: 21_000, value: 1 wei}("");
+        require(ok);
+    }
+}
+"#,
+    );
+
+    cmd.args(["script", "FixedGas", "--json"]).assert_json_stdout(str![[r#"
+{
+  "broadcastable_transactions": [{"gas": "0x5208", "value": "0x1", "...": "{...}"}],
+  "...": "{...}"
+}
+"#]]);
+}
+
 // Tests that the run command can run functions with arguments
 #[forgetest]
 fn can_execute_script_command_with_args(prj: _, cmd: _) {
