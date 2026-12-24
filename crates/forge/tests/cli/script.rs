@@ -53,6 +53,42 @@ use rexpect::{Encoding, process::wait::WaitStatus, reader::Options, spawn_with_o
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
+fn successful_broadcast_stdout() -> impl IntoData {
+    str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Script ran successfully.
+
+## Setting up 1 EVM.
+
+==========================
+
+Chain 31337
+
+[ESTIMATED_MAX_FEE_PER_GAS]
+[ESTIMATED_BASE_FEE_PER_GAS]
+[ESTIMATED_PRIORITY_FEE_PER_GAS]
+
+[ESTIMATED_TOTAL_GAS_USED]
+
+[ESTIMATED_AMOUNT_REQUIRED]
+
+==========================
+
+
+==========================
+
+ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
+
+[SAVED_TRANSACTIONS]
+
+[SAVED_SENSITIVE_VALUES]
+
+
+"#]]
+}
+
 #[forgetest]
 fn script_non_interactive_help_covers_confirmations(cmd: _) {
     cmd.args(["script", "--help"]).assert_success().stderr_eq(str![""]).stdout_eq(str![[r#"
@@ -105,6 +141,17 @@ Error: transaction to 0x000000000000000000000000000000000000bEEF has no code; pa
 
     cmd.forge_fuse().args(args).arg("--non-interactive").assert_success();
     assert_eq!(handle.http_provider().get_transaction_count(sender).await.unwrap(), 1);
+}
+
+#[forgetest]
+fn script_missing_file_names_path(cmd: _) {
+    cmd.args(["script", "src/Missing.sol:Foo"]).assert_failure().stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
 }
 
 #[forgetest]
@@ -736,6 +783,20 @@ Script ran successfully.
   script ran
   1
   2
+
+"#]]);
+}
+
+#[forgetest]
+fn rejects_script_args_with_raw_calldata(prj: _, cmd: _) {
+    prj.add_source(
+        "Demo",
+        "contract Demo { function run(uint256 amount) external pure { require(amount == 100); } }",
+    );
+    let calldata = "0xa444f5e90000000000000000000000000000000000000000000000000000000000000064";
+    cmd.args(["script", "Demo", "--sig", calldata]).assert_success();
+    cmd.arg("200").assert_failure().stderr_eq(str![[r#"
+Error: Arguments cannot be used with raw calldata. Use a function signature to encode arguments, or provide the complete calldata without arguments.
 
 "#]]);
 }
@@ -2596,10 +2657,9 @@ contract Create2Factory {
     }
 }
 
-#[forgetest]
-async fn can_deploy_and_simulate_25_txes_concurrently(prj: _, cmd: _) {
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let mut tester = ScriptTester::new_broadcast(cmd, &handle.http_endpoint(), prj.root());
+async fn deploy_many(root: &Path, cmd: TestCommand, config: NodeConfig) {
+    let (_api, handle) = spawn(config).await;
+    let mut tester = ScriptTester::new_broadcast(cmd, &handle.http_endpoint(), root);
 
     tester
         .load_private_keys(&[0])
@@ -2609,57 +2669,32 @@ async fn can_deploy_and_simulate_25_txes_concurrently(prj: _, cmd: _) {
         .broadcast(ScriptOutcome::OkBroadcast)
         .assert_nonce_increment(&[(0, 25)])
         .await;
+}
+
+#[forgetest]
+async fn can_deploy_and_simulate_25_txes_concurrently(prj: _, cmd: _) {
+    deploy_many(prj.root(), cmd, NodeConfig::test()).await;
 }
 
 // <https://github.com/foundry-rs/foundry/issues/17264>.
 #[forgetest]
 async fn can_deploy_25_txes_concurrently_across_full_blocks(prj: _, cmd: _) {
     // Only a few of the deployments fit into one block, the rest must be mined in later blocks.
-    let (_api, handle) = spawn(NodeConfig::test().with_gas_limit(Some(1_000_000))).await;
-    let mut tester = ScriptTester::new_broadcast(cmd, &handle.http_endpoint(), prj.root());
-
-    tester
-        .load_private_keys(&[0])
-        .await
-        .add_sig("BroadcastTestNoLinking", "deployMany()")
-        .simulate(ScriptOutcome::OkSimulation)
-        .broadcast(ScriptOutcome::OkBroadcast)
-        .assert_nonce_increment(&[(0, 25)])
-        .await;
+    deploy_many(prj.root(), cmd, NodeConfig::test().with_gas_limit(Some(1_000_000))).await;
 }
 
 #[forgetest]
 async fn can_deploy_25_txes_concurrently_with_interval_mining(prj: _, cmd: _) {
     // The batch is only mined on the next interval tick.
-    let (_api, handle) =
-        spawn(NodeConfig::test().with_blocktime(Some(Duration::from_secs(1)))).await;
-    let mut tester = ScriptTester::new_broadcast(cmd, &handle.http_endpoint(), prj.root());
-
-    tester
-        .load_private_keys(&[0])
-        .await
-        .add_sig("BroadcastTestNoLinking", "deployMany()")
-        .simulate(ScriptOutcome::OkSimulation)
-        .broadcast(ScriptOutcome::OkBroadcast)
-        .assert_nonce_increment(&[(0, 25)])
-        .await;
+    let config = NodeConfig::test().with_blocktime(Some(Duration::from_secs(1)));
+    deploy_many(prj.root(), cmd, config).await;
 }
 
 #[forgetest]
 async fn can_deploy_25_txes_concurrently_with_mixed_mining(prj: _, cmd: _) {
     // The chain keeps advancing on the interval while the batch is mined instantly.
-    let (_api, handle) =
-        spawn(NodeConfig::test().with_mixed_mining(true, Some(Duration::from_secs(1)))).await;
-    let mut tester = ScriptTester::new_broadcast(cmd, &handle.http_endpoint(), prj.root());
-
-    tester
-        .load_private_keys(&[0])
-        .await
-        .add_sig("BroadcastTestNoLinking", "deployMany()")
-        .simulate(ScriptOutcome::OkSimulation)
-        .broadcast(ScriptOutcome::OkBroadcast)
-        .assert_nonce_increment(&[(0, 25)])
-        .await;
+    let config = NodeConfig::test().with_mixed_mining(true, Some(Duration::from_secs(1)));
+    deploy_many(prj.root(), cmd, config).await;
 }
 
 // <https://github.com/foundry-rs/foundry/issues/16851>.
@@ -3048,19 +3083,7 @@ contract SignatureScript {
     );
 }
 
-#[derive(serde::Deserialize)]
-struct Transactions {
-    transactions: Vec<Transaction>,
-}
-
-#[derive(serde::Deserialize)]
-struct Transaction {
-    arguments: Vec<String>,
-}
-
-// test we output arguments <https://github.com/foundry-rs/foundry/issues/3053>
-#[forgetest]
-async fn can_execute_script_with_arguments(prj: _, cmd: _) {
+fn init_script_project(prj: &TestProject, cmd: &mut TestCommand) {
     cmd.args(["init", "--force"]).arg(prj.root()).assert_success().stdout_eq(str![""]).stderr_eq(
         str![[r#"
 Warning: Target directory is not empty, but `--force` was specified
@@ -3072,11 +3095,12 @@ Installing forge-std in [..] (url: https://github.com/foundry-rs/forge-std, tag:
 
 "#]],
     );
+}
 
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let script = prj.add_script(
-                "Counter.s.sol",
-                r#"
+// <https://github.com/foundry-rs/foundry/issues/3053>
+#[forgetest]
+async fn can_execute_script_with_arguments(prj: _, cmd: _) {
+    let arguments = deployment_arguments(&prj, &mut cmd, r#"
 import "forge-std/Script.sol";
 
 struct Point {
@@ -3113,74 +3137,18 @@ contract Script0 is Script {
     new A(msg.sender, 2 ** 32, -1 * (2 ** 32), keccak256(abi.encode(1)), true, "abcdef", Point(10, 99), "hello");
   }
 }
-   "#,
-            );
-
-    cmd
-        .forge_fuse()
-        .arg("script")
-        .arg(script)
-        .args([
-            "--tc",
-            "Script0",
-            "--sender",
-            "0x00a329c0648769A73afAc7F9381E08FB43dBEA72",
-            "--rpc-url",
-            handle.http_endpoint().as_str(),
-        ])
-        .assert_success()
-        .stdout_eq(str![[r#"
-[COMPILING_FILES] with [SOLC_VERSION]
-[SOLC_VERSION] [ELAPSED]
-Compiler run successful!
-...
-Script ran successfully.
-
-## Setting up 1 EVM.
-
-==========================
-
-Chain 31337
-
-[ESTIMATED_MAX_FEE_PER_GAS]
-[ESTIMATED_BASE_FEE_PER_GAS]
-[ESTIMATED_PRIORITY_FEE_PER_GAS]
-
-[ESTIMATED_TOTAL_GAS_USED]
-
-[ESTIMATED_AMOUNT_REQUIRED]
-
-==========================
-
-SIMULATION COMPLETE. To broadcast these transactions, add --broadcast and wallet configuration(s) to the previous command. See forge script --help for more.
-
-[SAVED_TRANSACTIONS]
-
-[SAVED_SENSITIVE_VALUES]
-
-
-"#]]);
-
-    let run_latest = foundry_common::fs::json_files(&prj.root().join("broadcast"))
-        .find(|path| path.ends_with("run-latest.json"))
-        .expect("No broadcast artifacts");
-
-    let content = foundry_common::fs::read_to_string(run_latest).unwrap();
-
-    let transactions: Transactions = serde_json::from_str(&content).unwrap();
-    let transactions = transactions.transactions;
-    assert_eq!(transactions.len(), 1);
+   "#).await;
     assert_eq!(
-        transactions[0].arguments,
-        vec![
-            "0x00a329c0648769A73afAc7F9381E08FB43dBEA72".to_string(),
-            "4294967296".to_string(),
-            "-4294967296".to_string(),
-            "0xb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6".to_string(),
-            "true".to_string(),
-            "0x616263646566".to_string(),
-            "(10, 99)".to_string(),
-            "hello".to_string(),
+        arguments,
+        [
+            "0x00a329c0648769A73afAc7F9381E08FB43dBEA72",
+            "4294967296",
+            "-4294967296",
+            "0xb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6",
+            "true",
+            "0x616263646566",
+            "(10, 99)",
+            "hello",
         ]
     );
 }
@@ -3188,21 +3156,9 @@ SIMULATION COMPLETE. To broadcast these transactions, add --broadcast and wallet
 // test we output arguments <https://github.com/foundry-rs/foundry/issues/3053>
 #[forgetest]
 async fn can_execute_script_with_arguments_nested_deploy(prj: _, cmd: _) {
-    cmd.args(["init", "--force"]).arg(prj.root()).assert_success().stdout_eq(str![""]).stderr_eq(
-        str![[r#"
-Warning: Target directory is not empty, but `--force` was specified
-Initializing [..]...
-Installing forge-std in [..] (url: https://github.com/foundry-rs/forge-std, tag: None)
-...
-    Installed forge-std[..]
-    Initialized forge project
-
-"#]],
-    );
-
-    let (_api, handle) = spawn(NodeConfig::test()).await;
-    let script = prj.add_script(
-        "Counter.s.sol",
+    let arguments = deployment_arguments(
+        &prj,
+        &mut cmd,
         r#"
 import "forge-std/Script.sol";
 
@@ -3239,7 +3195,30 @@ contract Script0 is Script {
   }
 }
    "#,
+    )
+    .await;
+    assert_eq!(
+        arguments,
+        [
+            "0x00a329c0648769A73afAc7F9381E08FB43dBEA72",
+            "4294967296",
+            "-4294967296",
+            "0xb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6",
+            "true",
+            "0x616263646566",
+            "hello",
+        ]
     );
+}
+
+async fn deployment_arguments(
+    prj: &TestProject,
+    cmd: &mut TestCommand,
+    source: &str,
+) -> Vec<String> {
+    init_script_project(prj, cmd);
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let script = prj.add_script("Counter.s.sol", source);
 
     cmd
         .forge_fuse()
@@ -3286,27 +3265,9 @@ SIMULATION COMPLETE. To broadcast these transactions, add --broadcast and wallet
 
 "#]]);
 
-    let run_latest = foundry_common::fs::json_files(&prj.root().join("broadcast"))
-        .find(|file| file.ends_with("run-latest.json"))
-        .expect("No broadcast artifacts");
-
-    let content = foundry_common::fs::read_to_string(run_latest).unwrap();
-
-    let transactions: Transactions = serde_json::from_str(&content).unwrap();
-    let transactions = transactions.transactions;
-    assert_eq!(transactions.len(), 1);
-    assert_eq!(
-        transactions[0].arguments,
-        vec![
-            "0x00a329c0648769A73afAc7F9381E08FB43dBEA72".to_string(),
-            "4294967296".to_string(),
-            "-4294967296".to_string(),
-            "0xb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6".to_string(),
-            "true".to_string(),
-            "0x616263646566".to_string(),
-            "hello".to_string(),
-        ]
-    );
+    let mut sequence = latest_dry_run_sequence(prj.root());
+    assert_eq!(sequence.transactions.len(), 1);
+    sequence.transactions.pop_front().unwrap().arguments.unwrap()
 }
 
 // checks that skipping build
@@ -3360,17 +3321,7 @@ async fn does_script_override_correctly(prj: _, cmd: _) {
 
 #[forgetest]
 async fn assert_tx_origin_is_not_overwritten(prj: _, cmd: _) {
-    cmd.args(["init", "--force"]).arg(prj.root()).assert_success().stdout_eq(str![""]).stderr_eq(
-        str![[r#"
-Warning: Target directory is not empty, but `--force` was specified
-Initializing [..]...
-Installing forge-std in [..] (url: https://github.com/foundry-rs/forge-std, tag: None)
-...
-    Installed forge-std[..]
-    Initialized forge project
-
-"#]],
-    );
+    init_script_project(&prj, &mut cmd);
 
     let script = prj.add_script(
         "ScriptTxOrigin.s.sol",
@@ -3443,17 +3394,7 @@ If you wish to simulate on-chain transactions pass a RPC URL.
 
 #[forgetest]
 async fn assert_can_create_multiple_contracts_with_correct_nonce(prj: _, cmd: _) {
-    cmd.args(["init", "--force"]).arg(prj.root()).assert_success().stdout_eq(str![""]).stderr_eq(
-        str![[r#"
-Warning: Target directory is not empty, but `--force` was specified
-Initializing [..]...
-Installing forge-std in [..] (url: https://github.com/foundry-rs/forge-std, tag: None)
-...
-    Installed forge-std[..]
-    Initialized forge project
-
-"#]],
-    );
+    init_script_project(&prj, &mut cmd);
 
     let script = prj.add_script(
         "ScriptTxOrigin.s.sol",
@@ -3672,17 +3613,7 @@ Error: Multiple functions with the same name `run` found in the ABI
 
 #[forgetest]
 async fn can_decode_custom_errors(prj: _, cmd: _) {
-    cmd.args(["init", "--force"]).arg(prj.root()).assert_success().stdout_eq(str![""]).stderr_eq(
-        str![[r#"
-Warning: Target directory is not empty, but `--force` was specified
-Initializing [..]...
-Installing forge-std in [..] (url: https://github.com/foundry-rs/forge-std, tag: None)
-...
-    Installed forge-std[..]
-    Initialized forge project
-
-"#]],
-    );
+    init_script_project(&prj, &mut cmd);
 
     let script = prj.add_script(
         "CustomErrorScript.s.sol",
@@ -4395,39 +4326,7 @@ contract SimpleScript is Script {
         "SimpleScript",
     ]);
 
-    cmd.assert_success().stdout_eq(str![[r#"
-[COMPILING_FILES] with [SOLC_VERSION]
-[SOLC_VERSION] [ELAPSED]
-Compiler run successful!
-Script ran successfully.
-
-## Setting up 1 EVM.
-
-==========================
-
-Chain 31337
-
-[ESTIMATED_MAX_FEE_PER_GAS]
-[ESTIMATED_BASE_FEE_PER_GAS]
-[ESTIMATED_PRIORITY_FEE_PER_GAS]
-
-[ESTIMATED_TOTAL_GAS_USED]
-
-[ESTIMATED_AMOUNT_REQUIRED]
-
-==========================
-
-
-==========================
-
-ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
-
-[SAVED_TRANSACTIONS]
-
-[SAVED_SENSITIVE_VALUES]
-
-
-"#]]);
+    cmd.assert_success().stdout_eq(successful_broadcast_stdout());
 
     assert!(
         !api.get_code(address!("0x4e59b44847b379578588920cA78FbF26c0B4956C"), Default::default())
@@ -6192,39 +6091,7 @@ contract BatchCallDelegationScript is Script {
         "prague",
     ])
     .assert_success()
-    .stdout_eq(str![[r#"
-[COMPILING_FILES] with [SOLC_VERSION]
-[SOLC_VERSION] [ELAPSED]
-Compiler run successful!
-Script ran successfully.
-
-## Setting up 1 EVM.
-
-==========================
-
-Chain 31337
-
-[ESTIMATED_MAX_FEE_PER_GAS]
-[ESTIMATED_BASE_FEE_PER_GAS]
-[ESTIMATED_PRIORITY_FEE_PER_GAS]
-
-[ESTIMATED_TOTAL_GAS_USED]
-
-[ESTIMATED_AMOUNT_REQUIRED]
-
-==========================
-
-
-==========================
-
-ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
-
-[SAVED_TRANSACTIONS]
-
-[SAVED_SENSITIVE_VALUES]
-
-
-"#]]);
+    .stdout_eq(successful_broadcast_stdout());
 
     // Alice nonce should be 2 (tx sender and one auth)
     let alice_acc = api
@@ -6330,39 +6197,7 @@ contract SponsoredDelegationScript is Script {
         "prague",
     ])
     .assert_success()
-    .stdout_eq(str![[r#"
-[COMPILING_FILES] with [SOLC_VERSION]
-[SOLC_VERSION] [ELAPSED]
-Compiler run successful!
-Script ran successfully.
-
-## Setting up 1 EVM.
-
-==========================
-
-Chain 31337
-
-[ESTIMATED_MAX_FEE_PER_GAS]
-[ESTIMATED_BASE_FEE_PER_GAS]
-[ESTIMATED_PRIORITY_FEE_PER_GAS]
-
-[ESTIMATED_TOTAL_GAS_USED]
-
-[ESTIMATED_AMOUNT_REQUIRED]
-
-==========================
-
-
-==========================
-
-ONCHAIN EXECUTION COMPLETE & SUCCESSFUL.
-
-[SAVED_TRANSACTIONS]
-
-[SAVED_SENSITIVE_VALUES]
-
-
-"#]]);
+    .stdout_eq(successful_broadcast_stdout());
 
     let alice = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
     let bob = address!("0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC");
@@ -7276,6 +7111,16 @@ fn script_rejects_unsupported_remote_sponsor(cmd: _) {
     .assert_failure()
     .stderr_eq(str![[r#"
 Error: --sponsor-url is not supported by forge script; use --tempo.sponsor with --tempo.sponsor-signer or --tempo.sponsor-sig
+
+"#]]);
+}
+
+#[forgetest]
+fn script_rejects_post_quantum_key(cmd: _) {
+    cmd.args(["script", "script/Counter.s.sol", "--tempo.pq-key", "ml-dsa-65+env://KEY"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: --tempo.pq-key is not supported by forge script; use cast send, or --tempo.owner for a post-quantum owner of a configurable account
 
 "#]]);
 }
@@ -10202,7 +10047,7 @@ contract SetStorageViaRpc {
 // tests that `--unlocked` cannot be combined with any remote signer
 #[forgetest]
 fn script_unlocked_conflicts_with_remote_signers(cmd: _) {
-    for signer in ["--aws", "--gcp", "--turnkey"] {
+    for signer in ["--aws", "--gcp", "--turnkey", "--azure"] {
         cmd.forge_fuse()
             .args(["script", "Foo", "--unlocked", "--sender"])
             .args(["0x0000000000000000000000000000000000000001", signer])
@@ -11741,6 +11586,8 @@ contract CaOfflineScript is Script {
     let fee_token = foundry_common::tempo::ALPHA_USD_ADDRESS.to_string();
     let [local_owner, offline_owner, other_owner] = [&keys[0], &keys[1], &keys[2]]
         .map(|key| key.parse::<PrivateKeySigner>().unwrap().address());
+    let stranger_key = format!("0x{}", "64".repeat(32));
+    let stranger_owner = format!("private-key://{stranger_key}");
     let broadcast = [
         "--rpc-url",
         rpc.as_str(),
@@ -11755,9 +11602,12 @@ contract CaOfflineScript is Script {
         &config,
         "--private-key",
         &keys[0],
+        "--tempo.owner",
+        &stranger_owner,
     ];
 
-    // One local owner does not reach the threshold, so nothing is sent.
+    // One local owner does not reach the threshold, so nothing is sent, and the key that is not an
+    // owner approves nothing.
     cmd.forge_fuse().arg("script").arg(&script).args(broadcast);
     let stdout = cmd.assert_success().get_output().stdout_lossy();
     assert_eq!(provider.get_transaction_count(account).await.unwrap(), 0);
@@ -11801,10 +11651,11 @@ contract CaOfflineScript is Script {
              2:\n{transactions}\n\nOwners of {account} that have not approved every transaction: \
              {} (weight 1), {} (weight 1)\n\nEach owner signs every digest without hashing it \
              again, with `cast wallet sign --no-hash <DIGEST>` and their wallet options \
-             (`--p256 --private-key <KEY>` for a raw P-256 owner), or with a passkey: a WebAuthn \
-             assertion whose challenge is the digest, saved as JSON with the credential's public \
-             key. Then send the transactions by running the same command with `--resume` instead \
-             of `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. An \
+             (`--p256 --private-key <KEY>` for a raw P-256 owner, `--key-type <TYPE> --private-key \
+             <KEY>` for a post-quantum owner), or with a passkey: a WebAuthn assertion whose \
+             challenge is the digest, saved as JSON with the credential's public key. Then send \
+             the transactions by running the same command with `--resume` instead of \
+             `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for each approval. An \
              owner can also resume with their own key, given with `--tempo.owner`, \
              `--private-key` or a keystore, which approves the transactions directly. Approvals \
              are kept once given, so they can be collected over several runs.\n",
@@ -11844,7 +11695,7 @@ contract CaOfflineScript is Script {
 
     // A signature by a key that is not an owner approves nothing, but the owner's approval given
     // with it is kept.
-    let stranger = sign(&mut cmd, &digests[0], &format!("0x{}", "64".repeat(32)));
+    let stranger = sign(&mut cmd, &digests[0], &stranger_key);
     resume(&mut cmd, &[&approvals[0], &stranger]);
     cmd.assert_failure().stderr_eq(format!(
         "...\nError: --tempo.owner-signature 2 is not an owner's approval of any transaction \
@@ -12870,13 +12721,16 @@ contract SimpleScript {
     function run() external {
         vm.startBroadcast();
         (bool success, ) = address(0).call("");
-        success;
+        (bool sent,) = address(0xBEEF).call{gas: 21_000, value: 1 wei}("");
+        (bool sentWithData,) = address(0xBEEF).call{gas: 21_000, value: 1 wei}(hex"01");
+        require(success && sent && sentWithData);
     }
 }
    "#,
     );
     let (_api, handle) = spawn(NodeConfig::test()).await;
 
+    // Both transfers succeed locally. Only the one without calldata fits in 21,000 gas.
     cmd.args([
         "script",
         "SimpleScript",
@@ -12884,13 +12738,23 @@ contract SimpleScript {
         &handle.http_endpoint(),
         "--sender",
         "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-        "--skip-simulation",
+        "--hardfork",
+        "prague",
         "--json",
     ])
-    .assert_success()
+    .assert_failure()
     .stdout_eq(
         str![[r#"
 {"success":true,"...":"{...}"}
+{"success":false,"errors":[{"code":"script.error","message":"[..]transaction validation error: call [GAS_COST] exceeds the [GAS_LIMIT]","...":"{...}"}],"...":"{...}"}
+
+"#]]
+        .is_jsonlines(),
+    );
+
+    cmd.arg("--skip-simulation").assert_success().stdout_eq(
+        str![[r#"
+{"success":true,"broadcastable_transactions":[{"value":"0x0","...":"{...}"},{"gas":"0x5208","value":"0x1","input":"0x","...":"{...}"},{"gas":"0x5208","value":"0x1","input":"0x01","...":"{...}"}],"...":"{...}"}
 {"status":"success","transactions":"[..]/broadcast/Foo.sol/31337/dry-run/run-latest.json","sensitive":"[..]/cache/Foo.sol/31337/dry-run/run-latest.json"}
 
 "#]]
@@ -13015,6 +12879,28 @@ contract BroadcastsThroughTwoUrls is Base {
     }
 }
 "#;
+
+#[forgetest]
+fn missing_explicit_dotenv_json(cmd: _) {
+    cmd.env("FOUNDRY_ENV_FILE", ".env.missing");
+    cmd.args(["script", "Deploy", "--json"])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "schema_version": 1,
+  "success": false,
+  "data": null,
+  "errors": [{"level": "error", "code": "config.error", "message": "Failed to load FOUNDRY_ENV_FILE .env.missing: [..]"}],
+  "warnings": []
+}
+"#]],
+        )
+        .stderr_eq(str![[r#"
+Error: Failed to load FOUNDRY_ENV_FILE .env.missing: [..]
+
+"#]]);
+}
 
 // With `--json`, a failure ends stdout with an envelope whose code tells reverts and config
 // failures apart, while stderr is unchanged.
@@ -13599,4 +13485,43 @@ async fn script_retries_rejection_in_later_sequence_on_chain_fork(prj: _, cmd: _
     cmd.args(["script", "BroadcastsThroughTwoUrls", "--broadcast"]).assert_success();
     let sender = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
     assert_eq!(api.transaction_count(sender, None).await.unwrap(), U256::from(1));
+}
+
+// Decoding internal calls collects the contract sources that a plain script run skips.
+#[forgetest]
+fn script_decode_internal(prj: _, cmd: _) {
+    let script = prj.add_script(
+        "Internal.s.sol",
+        r#"
+contract InternalScript {
+    uint256 public value;
+
+    function run() external {
+        set(1);
+    }
+
+    function set(uint256 newValue) internal {
+        value = newValue;
+    }
+}
+"#,
+    );
+
+    cmd.arg("script").arg(&script).args(["--decode-internal", "-vvvv"]).assert_success().stdout_eq(
+        str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+Traces:
+  [22285] InternalScript::run()
+    ├─ [22132] InternalScript::set(uint256)(1)
+    │   └─ ← 
+    └─ ← [Stop]
+
+
+Script ran successfully.
+[GAS]
+
+"#]],
+    );
 }

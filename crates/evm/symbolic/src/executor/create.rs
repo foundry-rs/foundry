@@ -13,9 +13,13 @@ impl SymbolicExecutor {
             state.return_data = SymReturnData::empty(&mut self.cx);
             return Ok(StepOutcome::ExceptionalHalt);
         }
+        if state.world.in_legacy_failed_call() {
+            return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
+        }
 
-        // A free pranked creator and origin first fork over the accounts the run knows now.
-        let pranked_words = self.pranked_words(executor, state, Vec::new());
+        // A free pranked creator first forks over the accounts the run knows now, while any
+        // guarded prank words settle first.
+        let pranked_words = self.create_prank_targets(executor, state, Vec::new());
         if !pranked_words.is_empty() {
             self.guard_free_address_words(state, &pranked_words);
             let pre_create_state = state.clone();
@@ -36,6 +40,28 @@ impl SymbolicExecutor {
             // The fork may have fixed a word.
             state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
+        if state.prank.has_active() {
+            let prank_pre_state = state.clone();
+            self.cx.start_recording_concrete_ite_split();
+            state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
+            let recorded_alias_split = self.cx.finish_recording_address_alias_split();
+            let recorded_split = self.cx.finish_recording_concrete_ite_split();
+            if let Some((canonical, existing_words)) = recorded_alias_split {
+                self.fork_current_step_on_address_aliases(
+                    &prank_pre_state,
+                    worklist,
+                    canonical,
+                    existing_words,
+                );
+                return Ok(StepOutcome::Forked);
+            }
+            if let Some(cond) = recorded_split
+                && prank_pre_state.constrained_bool(&mut self.cx, &cond).is_none()
+            {
+                self.fork_current_step_on_condition(&prank_pre_state, worklist, cond);
+                return Ok(StepOutcome::Forked);
+            }
+        }
 
         let offset = state.stack.peek(1)?.clone();
         let size = state.stack.peek(2)?.clone();
@@ -51,18 +77,13 @@ impl SymbolicExecutor {
             // word runs out of gas before the limit check.
             None if executor.max_initcode_size < usize::MAX => {
                 let mut over_limit = state.constraints.clone();
-                over_limit.push(SymBoolExpr::cmp_word_const(
-                    &mut self.cx,
-                    SymCmpOp::Ugt,
-                    &size,
-                    U256::from(executor.max_initcode_size),
-                ));
-                over_limit.push(SymBoolExpr::cmp_word_const(
-                    &mut self.cx,
-                    SymCmpOp::Ule,
-                    &size,
-                    U256::from(usize::MAX),
-                ));
+                over_limit.extend(
+                    [(SymCmpOp::Ugt, executor.max_initcode_size), (SymCmpOp::Ule, usize::MAX)].map(
+                        |(op, bound)| {
+                            SymBoolExpr::cmp_word_const(&mut self.cx, op, &size, U256::from(bound))
+                        },
+                    ),
+                );
                 if self.is_sat_with_state(state, &over_limit)? {
                     return Err(SymbolicError::Unsupported(
                         "symbolic CREATE initcode size beyond the EIP-3860 limit",
@@ -116,8 +137,8 @@ impl SymbolicExecutor {
         // nonce derives the address and increments, and the account that pays the value. The
         // CREATE consumes the pending prank, so a later prank can replace it.
         let inherited_prank = state.callers();
-        let (creator, creator_word, pranked_origin) =
-            state.prank_for_next_call(&mut self.cx, executor);
+        state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
+        let (creator, creator_word, pranked_origin) = state.prank_for_next_call(&mut self.cx);
         // The nonce and balance of a symbolic pranked creator would ignore the accounts it can
         // alias.
         if creator != state.address
@@ -141,24 +162,26 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Continue);
         }
 
-        let initcode = match &size {
-            BoundedCopySize::Concrete(size) => {
-                if let Some(offset) = state.constrained_usize(&mut self.cx, &offset) {
-                    let bytes = state.memory.read_bytes(&mut self.cx, offset, *size);
-                    SymCode::from_bytes(&mut self.cx, bytes)
-                } else {
-                    SymCode::from_memory_offset(&mut self.cx, &state.memory, offset, *size)
-                }
-            }
-            BoundedCopySize::Symbolic { size, max_size } => SymCode::from_memory_symbolic_size(
-                &mut self.cx,
-                &state.memory,
-                offset,
-                size.clone(),
-                *max_size,
-            ),
+        let bytes = if let BoundedCopySize::Concrete(len) = &size
+            && let Some(offset) = state.constrained_usize(&mut self.cx, &offset)
+        {
+            state.memory.read_bytes(&mut self.cx, offset, *len)
+        } else {
+            size.read_from_memory(&mut self.cx, &state.memory, offset)
         };
+        let initcode = SymCode::from_bytes(&mut self.cx, bytes);
         let nonce = state.world.nonce(executor, creator)?;
+        if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
+            return Ok(StepOutcome::Continue);
+        }
+
+        // EIP-2681: a creator nonce at `u64::MAX` fails the create after the balance check.
+        if nonce == u64::MAX {
+            self.fail_create_before_frame(executor, state)?;
+            return Ok(StepOutcome::Continue);
+        }
+
+        // A create that fails before this point leaves no address behind.
         let (created_word, created) = match kind {
             CreateKind::Create => {
                 let address = creator.create(nonce);
@@ -170,18 +193,12 @@ impl SymbolicExecutor {
                 creator,
                 salt.expect("CREATE2 salt exists"),
                 &initcode,
+                match &size {
+                    BoundedCopySize::Concrete(_) => None,
+                    BoundedCopySize::Symbolic { size, .. } => Some(size),
+                },
             )?,
         };
-
-        if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
-            return Ok(StepOutcome::Continue);
-        }
-
-        // EIP-2681: a creator nonce at `u64::MAX` fails the create after the balance check.
-        if nonce == u64::MAX {
-            self.fail_create_before_frame(executor, state)?;
-            return Ok(StepOutcome::Continue);
-        }
 
         let mut failure_world = state.world.clone();
         failure_world.increment_nonce(executor, creator)?;
@@ -191,6 +208,52 @@ impl SymbolicExecutor {
             self.fail_create_before_frame(executor, state)?;
             return Ok(StepOutcome::Continue);
         }
+
+        // An address collides with another account the run created only when the address words
+        // are equal, which compares their preimages. Each collision fails on its own path, where
+        // the address names the account already there.
+        let collisions = failure_world.hashed_address_collisions(
+            &mut self.cx,
+            executor,
+            &created_word,
+            created,
+        )?;
+        let mut failures = Vec::new();
+        let mut collides = false;
+        let mut success_constraints = state.constraints.clone();
+        for (collision, account) in collisions {
+            success_constraints.push(collision.clone().not(&mut self.cx));
+            let mut failure = state.clone();
+            failure.constraints.push(collision);
+            if self.is_sat_with_state(state, &failure.constraints)? {
+                // A CREATE2 succeeds at an account that holds only a balance and keeps it, which
+                // the created account does not model.
+                if !failure_world.has_code_or_nonce(&mut self.cx, executor, account)? {
+                    self.defer_incomplete("CREATE2 at an address that may already hold a balance");
+                    continue;
+                }
+                collides = true;
+                failure.world = failure_world.clone();
+                match failure.alias_collided_address(&created_word, account) {
+                    Ok(()) => {
+                        self.fail_create_before_frame(executor, &mut failure)?;
+                        failures.push(failure);
+                    }
+                    // Only this collision path is beyond the model.
+                    Err(SymbolicError::Unsupported(reason)) => self.defer_incomplete(reason),
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if collides && !self.is_sat_with_state(state, &success_constraints)? {
+            // Every path collides, and a deferred one leaves nothing to continue.
+            let Some(failure) = failures.pop() else { return Ok(StepOutcome::Forked) };
+            *state = failure;
+            worklist.extend(failures);
+            return Ok(StepOutcome::Continue);
+        }
+        worklist.extend(failures);
+        state.constraints = success_constraints;
 
         let calldata = SymBytes::empty(&mut self.cx);
         let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);
@@ -335,19 +398,35 @@ impl SymbolicExecutor {
     }
 
     /// Fails a CREATE before its frame runs, such as on an insufficient balance or an address
-    /// collision. Like Forge's `create_end`, a pending `vm.expectRevert` is consumed with a depth
-    /// error, because nothing ran below the cheatcode. Reports `Unsupported` where Forge would
-    /// instead match the failure like a revert.
+    /// collision.
     pub(super) fn fail_create_before_frame(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &mut PathState,
     ) -> Result<(), SymbolicError> {
-        state.return_data = match state.expected_revert.take() {
+        state.return_data = self.create_failure_before_frame_data(executor, state)?;
+        state.stack.push(SymExpr::zero(&mut self.cx))?;
+        Ok(())
+    }
+
+    /// Returns the data a CREATE or `vm.deployCode` that fails before its frame runs returns.
+    /// Like Forge's `create_end`, a pending `vm.expectRevert` is consumed with a depth error
+    /// when no frame ran below the one that set it. Reports `Unsupported` where Forge would
+    /// instead match the failure like a revert.
+    pub(super) fn create_failure_before_frame_data(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+    ) -> Result<SymReturnData, SymbolicError> {
+        Ok(match state.expected_revert.take() {
             None => SymReturnData::empty(&mut self.cx),
             // Here Forge's depth check is skipped or already passed, so it matches the failure
             // like a revert.
-            Some(expected) if executor.internal_expect_revert || expected.matched_any() => {
+            Some(expected)
+                if executor.internal_expect_revert
+                    || expected.matched_any()
+                    || expected.deeper_frame_ran() =>
+            {
                 return Err(SymbolicError::Unsupported(
                     "symbolic vm.expectRevert on CREATE that fails before running",
                 ));
@@ -356,9 +435,7 @@ impl SymbolicExecutor {
                 &mut self.cx,
                 "call didn't revert at a lower depth than cheatcode call depth",
             ),
-        };
-        state.stack.push(SymExpr::zero(&mut self.cx))?;
-        Ok(())
+        })
     }
 }
 
@@ -380,9 +457,9 @@ pub(super) fn runtime_has_rejected_prefix(
     if spec_id < SpecId::LONDON || runtime.len() == 0 {
         return Ok(false);
     }
-    let first_byte = runtime.byte(cx, 0);
-    let Some(first_byte) = first_byte.as_const() else {
-        return Err(SymbolicError::Unsupported("CREATE with symbolic runtime prefix not modeled"));
-    };
+    let first_byte = runtime
+        .byte(cx, 0)
+        .as_const()
+        .ok_or(SymbolicError::Unsupported("CREATE with symbolic runtime prefix not modeled"))?;
     Ok(first_byte == U256::from(0xef))
 }

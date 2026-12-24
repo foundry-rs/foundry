@@ -21,9 +21,12 @@ use foundry_common::{
     fs,
     fs::canonicalize_path,
     sh_println, shell,
-    tempo::configurable_account::{
-        LINKED_ACCOUNT_SUFFIX, ca_error, ensure_link_available, link_keystore, parse_config,
-        parse_p256_key, sign_p256, unlink_keystore,
+    tempo::{
+        configurable_account::{
+            LINKED_ACCOUNT_SUFFIX, ca_error, ensure_link_available, link_keystore, parse_config,
+            parse_p256_key, sign_p256, unlink_keystore,
+        },
+        pq::{PqKeyType, PqSigningKey},
     },
 };
 use foundry_config::Config;
@@ -37,6 +40,9 @@ use std::{
 };
 use tempo_primitives::transaction::ConfigurableAccountConfig;
 use yansi::Paint;
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 pub mod vanity;
 use vanity::VanityArgs;
@@ -84,6 +90,7 @@ pub enum WalletSubcommands {
     /// - cast wallet new ~/.foundry/keystores dev (save to an encrypted keystore)
     /// - cast wallet new --chain tempo (create a Tempo configurable account)
     /// - cast wallet new --chain tempo --eoa (create a plain key on Tempo)
+    /// - cast wallet new --key-type ml-dsa-65 (create a post-quantum Tempo key)
     #[command(verbatim_doc_comment, visible_alias = "n")]
     New {
         /// If provided, then keypair will be written to an encrypted JSON keystore.
@@ -139,6 +146,17 @@ pub enum WalletSubcommands {
         #[arg(long, value_parser = ChainValueParser::default())]
         chain: Option<Chain>,
 
+        /// Create a post-quantum Tempo key (T15) of this type instead of a secp256k1 key.
+        ///
+        /// Its address is derived from its public key. The key is printed and cannot be saved to a
+        /// keystore.
+        #[arg(
+            long,
+            value_name = "TYPE",
+            conflicts_with_all = ["path", "password", "touch_id"]
+        )]
+        key_type: Option<PqKeyType>,
+
         #[command(flatten)]
         rpc: RpcOpts,
     },
@@ -169,6 +187,10 @@ pub enum WalletSubcommands {
         /// If provided, the address will be derived from the specified private key.
         #[arg(value_name = "PRIVATE_KEY")]
         private_key_override: Option<String>,
+
+        /// The private key is a post-quantum Tempo key of this type.
+        #[arg(long, value_name = "TYPE", requires = "private_key_override")]
+        key_type: Option<PqKeyType>,
 
         /// Use a version-zero Tempo configuration (JSON or file) to derive the address offline.
         /// This uses only the public configuration, even when a signing wallet is configured.
@@ -214,6 +236,7 @@ pub enum WalletSubcommands {
     /// - cast wallet sign "hello" --private-key $PK
     /// - cast wallet sign --data --from-file typed_data.json --ledger
     /// - cast wallet sign --no-hash --p256 $DIGEST --private-key $P256_KEY
+    /// - cast wallet sign --no-hash --key-type ml-dsa-65 $DIGEST --private-key $ML_DSA_KEY
     /// - cast wallet sign "hello" --tempo.configurable-account $ADDRESS --account owner --rpc-url
     ///   $RPC
     #[command(verbatim_doc_comment, visible_alias = "s")]
@@ -253,10 +276,25 @@ pub enum WalletSubcommands {
             long,
             requires = "no_hash",
             conflicts_with_all = [
-                "browser", "ledger", "trezor", "mnemonic", "aws", "gcp", "turnkey",
+                "browser", "ledger", "trezor", "mnemonic", "aws", "gcp", "turnkey", "azure",
             ]
         )]
         p256: bool,
+
+        /// Sign the hash with a post-quantum Tempo private key (T15) of this type, from
+        /// `--private-key` or `--interactive`, and print a Tempo signature. A post-quantum owner
+        /// of a configurable account approves a digest this way, as with `--p256`. Requires
+        /// `--no-hash`.
+        #[arg(
+            long,
+            value_name = "TYPE",
+            requires = "no_hash",
+            conflicts_with_all = [
+                "p256", "browser", "ledger", "trezor", "mnemonic", "aws", "gcp", "turnkey",
+                "azure",
+            ]
+        )]
+        key_type: Option<PqKeyType>,
 
         #[command(flatten)]
         wallet: WalletOpts,
@@ -322,7 +360,8 @@ pub enum WalletSubcommands {
         /// The data should be formatted as JSON.
         message: String,
 
-        /// An ECDSA signature or a Tempo configurable account envelope (verified via RPC).
+        /// An ECDSA signature, a post-quantum Tempo signature, or a Tempo configurable account
+        /// envelope (verified via RPC).
         signature: Bytes,
 
         /// The address of the message signer.
@@ -492,6 +531,8 @@ pub enum WalletSubcommands {
     },
 
     /// Change the password of a keystore file
+    ///
+    /// On Unix, this also restricts the file to its owner (mode 0600).
     #[command(name = "change-password", visible_alias = "cp")]
     ChangePassword {
         /// The name for the account in the keystore.
@@ -526,19 +567,28 @@ impl WalletSubcommands {
                 configurable_account,
                 eoa,
                 chain,
+                key_type,
                 rpc,
             } => {
                 ensure_touch_id_available(touch_id)?;
+                // `CAST_PASSWORD` may be set for other keys, so only the flag is rejected.
+                eyre::ensure!(
+                    key_type.is_none() || unsafe_password == std::env::var("CAST_PASSWORD").ok(),
+                    "--key-type cannot be used with --unsafe-password: the key cannot be saved to \
+                     a keystore"
+                );
                 let configurable = configurable_account::new_wallet_is_configurable(
                     eoa,
                     configurable_account,
                     chain,
                     &rpc,
+                    key_type.is_some(),
                 )
                 .await?;
 
                 let path = match path {
                     Some(path) => Some(resolve_new_dir(path, &mut account_name)?),
+                    None if key_type.is_some() => None,
                     None if unsafe_password.is_some() || password || touch_id => {
                         let path = resolve_keystore_dir(None)?;
                         fs::create_dir_all(&path)?;
@@ -561,7 +611,7 @@ impl WalletSubcommands {
                         touch_id,
                         configurable,
                     )?,
-                    None => new_keypairs(number, configurable)?,
+                    None => new_keypairs(number, key_type, configurable)?,
                 };
                 if shell::is_json() {
                     print_json_success(json)?;
@@ -630,13 +680,17 @@ impl WalletSubcommands {
             Self::Vanity(cmd) => {
                 cmd.run()?;
             }
-            Self::Address { wallet, browser, private_key_override, config } => {
+            Self::Address { wallet, browser, private_key_override, key_type, config } => {
                 let addr = if let Some(config) = config {
                     eyre::ensure!(
                         config.version == 0,
                         "address derivation requires a version-zero configuration"
                     );
                     config.derive_account().map_err(ca_error)?
+                } else if let Some(pk) = &private_key_override
+                    && let Some(key_type) = key_type
+                {
+                    PqSigningKey::from_hex(key_type, pk)?.address()
                 } else if let Some(pk) = private_key_override {
                     raw_wallet(RawWalletOpts { private_key: Some(pk), ..Default::default() })
                         .signer()
@@ -706,6 +760,7 @@ impl WalletSubcommands {
                 from_file,
                 no_hash,
                 p256,
+                key_type,
                 wallet,
                 browser,
                 configurable,
@@ -720,19 +775,28 @@ impl WalletSubcommands {
                 let (signature, address) = if let Some(account) = configurable.opts.account {
                     let hash = message_hash(&message, typed_data.as_ref(), no_hash)?;
                     (configurable.sign(account, hash, wallet, &rpc).await?.to_vec(), account)
-                } else if p256 {
+                } else if p256 || key_type.is_some() {
+                    let (flag, name) = match key_type {
+                        Some(key_type) => ("--key-type", key_type.to_string()),
+                        None => ("--p256", "P-256".to_string()),
+                    };
                     let private_key = match wallet.raw.private_key {
                         _ if wallet.raw.interactive => {
-                            rpassword::prompt_password("Enter P-256 private key: ")?
+                            rpassword::prompt_password(format!("Enter {name} private key: "))?
                         }
                         Some(private_key) => private_key,
                         None => eyre::bail!(
-                            "--p256 signs with a raw P-256 private key; pass it with \
+                            "{flag} signs with a raw {name} private key; pass it with \
                              --private-key or --interactive"
                         ),
                     };
                     let hash = B256::from_str(&message).wrap_err("invalid 32-byte hash")?;
-                    let sig = sign_p256(&parse_p256_key(&private_key)?, &hash)?;
+                    let sig = match key_type {
+                        Some(key_type) => {
+                            PqSigningKey::from_hex(key_type, &private_key)?.sign_hash(&hash)
+                        }
+                        None => sign_p256(&parse_p256_key(&private_key)?, &hash)?,
+                    };
                     let address = sig.recover_signer(&hash).map_err(ca_error)?;
                     ensure_from_is_signer(wallet.from, address, false)?;
                     (sig.to_bytes().to_vec(), address)
@@ -861,13 +925,15 @@ flag to set your key via:
                 };
 
                 let password = password_or_prompt(unsafe_password, "Enter password: ")?;
-                let (wallet, _) = PrivateKeySigner::encrypt_keystore(
-                    dir,
-                    &mut thread_rng(),
-                    wallet.to_bytes(),
-                    &password,
-                    Some(&account_name),
-                )?;
+                let (wallet, _) = write_owner_only_keystore(&keystore_path, || {
+                    PrivateKeySigner::encrypt_keystore(
+                        dir,
+                        &mut thread_rng(),
+                        wallet.to_bytes(),
+                        &password,
+                        Some(&account_name),
+                    )
+                })?;
                 let address = wallet.address();
                 // An imported key is not linked to a configurable account; drop a link that a
                 // removed keystore of the same name left.
@@ -1043,13 +1109,15 @@ flag to set your key via:
                     eyre::bail!("New password cannot be the same as the current password");
                 }
 
-                let (wallet, _) = PrivateKeySigner::encrypt_keystore(
-                    keypath.parent().unwrap_or(Path::new("")),
-                    &mut thread_rng(),
-                    wallet.to_bytes(),
-                    &new_password,
-                    Some(&account_name),
-                )?;
+                let (wallet, _) = write_owner_only_keystore(&keypath, || {
+                    PrivateKeySigner::encrypt_keystore(
+                        keypath.parent().unwrap_or(Path::new("")),
+                        &mut thread_rng(),
+                        wallet.to_bytes(),
+                        &new_password,
+                        Some(&account_name),
+                    )
+                })?;
 
                 #[cfg(all(target_os = "macos", feature = "touch-id"))]
                 if let Some(policy) = touch_id_policy {
@@ -1156,9 +1224,13 @@ fn new_keystores(
     let mut rng = thread_rng();
     let mut json_values = Vec::new();
     for (i, name) in names.iter().enumerate() {
-        let (wallet, uuid) =
-            PrivateKeySigner::new_keystore(dir, &mut rng, &password, name.as_deref())?;
-        let keystore_path = dir.join(name.as_deref().unwrap_or(&uuid));
+        // Pick the file name up front, so the file can be created owner-only before the key is
+        // written. Unnamed keystores keep the library's UUID naming.
+        let name = name.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let keystore_path = dir.join(&name);
+        let (wallet, _) = write_owner_only_keystore(&keystore_path, || {
+            PrivateKeySigner::new_keystore(dir, &mut rng, &password, Some(name.as_str()))
+        })?;
 
         if touch_id {
             let action = format!("keystore was created at {}", keystore_path.display());
@@ -1213,20 +1285,36 @@ fn new_keystores(
 ///
 /// With `configurable`, each key is the only owner of a Tempo configurable account, whose address
 /// leads the record.
-fn new_keypairs(number: u32, configurable: bool) -> Result<Vec<Value>> {
+fn new_keypairs(
+    number: u32,
+    key_type: Option<PqKeyType>,
+    configurable: bool,
+) -> Result<Vec<Value>> {
     let mut rng = thread_rng();
     let mut json_values = Vec::new();
     for _ in 0..number {
-        let wallet = PrivateKeySigner::random_with(&mut rng);
-        let owner = wallet.address().to_checksum(None);
-        let account = new_account(wallet.address(), configurable)?;
-        let private_key = hex::encode_prefixed(wallet.to_bytes());
+        let (address, public_key, private_key) = match key_type {
+            Some(key_type) => {
+                let key = PqSigningKey::random(key_type);
+                (key.address(), key.public_key(), key.private_key().to_string())
+            }
+            None => {
+                let wallet = PrivateKeySigner::random_with(&mut rng);
+                let private_key = hex::encode_prefixed(wallet.to_bytes());
+                (wallet.address(), wallet.public_key().into(), private_key)
+            }
+        };
+        let owner = address.to_checksum(None);
+        let account = new_account(address, configurable)?;
         if shell::is_json() {
             let mut result = json!({
                 "address": account.as_deref().unwrap_or(&owner),
-                "public_key": hex::encode_prefixed(wallet.public_key()),
+                "public_key": public_key,
                 "private_key": private_key,
             });
+            if let Some(key_type) = key_type {
+                result["key_type"] = json!(key_type.to_string());
+            }
             if account.is_some() {
                 result["owner"] = json!(owner);
             }
@@ -1238,8 +1326,11 @@ fn new_keypairs(number: u32, configurable: bool) -> Result<Vec<Value>> {
                 sh_status!("Successfully created new keypair.")?;
             }
             print_new_addresses(&owner, account.as_deref(), "Address:     ", "Owner key:   ")?;
+            if let Some(key_type) = key_type {
+                sh_status!("Key type:    {key_type}")?;
+            }
             if shell::verbosity() > 0 {
-                sh_status!("Public key:  {}", hex::encode_prefixed(wallet.public_key()))?;
+                sh_status!("Public key:  {public_key}")?;
             }
             sh_status!("Private key: {private_key}")?;
             // The machine-readable stdout record duplicates the prose above when stdout is an
@@ -1566,6 +1657,50 @@ fn indexed_account_name(base: &str, number: u32, index: u32) -> String {
     if number == 1 { base.to_string() } else { format!("{base}_{}", index + 1) }
 }
 
+/// Runs `write`, which writes a keystore to `path`, so that the file is owner-only (0600) before
+/// any key material reaches it.
+///
+/// The keystore library writes with `File::create`, which uses the default mode (0644 under a
+/// typical umask) for a new file and keeps the mode of an existing one. So the file is created or
+/// restricted to 0600 first, and the library then truncates and fills it without changing that.
+/// An existing file is not truncated here, so a failed `chmod` leaves it intact. If the `chmod` or
+/// the write fails, a file created here is removed again.
+fn write_owner_only_keystore<T, E>(
+    path: &Path,
+    write: impl FnOnce() -> std::result::Result<T, E>,
+) -> Result<T>
+where
+    E: Into<eyre::Report>,
+{
+    #[cfg(unix)]
+    {
+        let created = !path.exists();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .wrap_err_with(|| format!("failed to open keystore file {}", path.display()))?;
+        let result = file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .wrap_err_with(|| {
+                format!("failed to restrict permissions of keystore {}", path.display())
+            })
+            .and_then(|()| write().map_err(Into::into));
+        if result.is_err() && created {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        write().map_err(Into::into)
+    }
+}
+
 fn remove_touch_id_sidecar(keystore_path: &Path) -> Result<bool> {
     let sidecar = touch_id_sidecar_path(keystore_path);
     match touch_id_sidecar_state(&sidecar)? {
@@ -1888,5 +2023,37 @@ mod tests {
         assert!(!is_bare_account_name(r"C:\keystores"));
         assert!(!is_bare_account_name("C:foo"));
         assert!(!is_bare_account_name("foo:bar"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_keystore_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        new_keystores(dir.path(), Some("alice"), Some("secret".to_string()), 1, true, false, false)
+            .unwrap();
+        let mode = std::fs::metadata(dir.path().join("alice")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unnamed_new_keystore_is_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        new_keystores(dir.path(), None, Some("secret".to_string()), 1, true, false, false).unwrap();
+        let entries = std::fs::read_dir(dir.path()).unwrap().collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1);
+        let path = entries[0].as_ref().unwrap().path();
+        assert!(uuid::Uuid::parse_str(path.file_name().unwrap().to_str().unwrap()).is_ok());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_keystore_write_removes_created_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("carol");
+        let result: Result<()> = write_owner_only_keystore(&path, || Err(eyre::eyre!("boom")));
+        assert!(result.is_err());
+        assert!(!path.exists());
     }
 }

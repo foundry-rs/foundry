@@ -22,15 +22,12 @@ use foundry_cli::{
 };
 use foundry_common::{
     FoundryTransactionBuilder, compile,
-    provider::{
-        ProviderBuilder,
-        fee::{estimate_eip1559_fees, resolve_broadcast_eip1559_fees},
-    },
+    provider::{ProviderBuilder, fee::fill_transaction_gas_fees},
     retry::Retry,
     shell,
     tempo::{
-        configurable_account::ConfigurableAccountSigner, estimate_sponsored_gas,
-        explain_fee_allowance_error, maybe_print_fee_token, resolve_and_set_fee_token,
+        TempoAccountSigner, estimate_sponsored_gas, explain_fee_allowance_error, is_lane_nonce_key,
+        lane_nonce, maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
 use foundry_compilers::{
@@ -146,6 +143,7 @@ impl CreateArgs {
                  --tempo.sponsor-signer or --tempo.sponsor-sig"
             );
         }
+        self.tx.tempo.ensure_browser_unsponsored(self.browser.browser)?;
         // Tempo rejects keychain transactions whose first call is a CREATE.
         eyre::ensure!(
             self.tx.tempo.configurable_access_key.is_none(),
@@ -169,20 +167,35 @@ impl CreateArgs {
             chain
         };
         let mut wallet = self.eth.wallet.clone();
-        if !chain.is_tempo() && !self.tx.tempo.is_tempo() {
+        let pq_key = self.tx.tempo.pq_key.is_some();
+        if pq_key || !chain.is_tempo() && !self.tx.tempo.is_tempo() {
             // Do not let a matching entry in the Tempo Accounts store change an ordinary Ethereum
-            // deployment into a Tempo transaction.
+            // deployment into a Tempo transaction, or sign instead of a post-quantum key.
             wallet.from = None;
         }
         let (mut signer, tempo_access_key) =
             foundry_common::tempo::maybe_signer(&wallet, Some(chain.id())).await?;
 
-        // A configurable account sender deploys with its owners' approvals.
-        let is_tempo = tempo_access_key.is_some() || self.tx.tempo.is_tempo() || chain.is_tempo();
-        let configurable_account = if !self.tx.tempo.configurable_accounts_supported(
-            is_tempo,
-            self.load_config_no_warnings()?.eth_rpc_curl,
-        )? {
+        // A post-quantum key signs for itself, and a configurable account sender deploys with its
+        // owners' approvals.
+        let config = self.load_config_no_warnings()?;
+        let is_tempo = tempo_access_key.is_some()
+            || self.tx.tempo.is_tempo()
+            || chain.is_tempo()
+            || self.tx.tempo.linked_account_on_tempo(&config, &self.eth.wallet, chain).await?;
+        let account_signer = if pq_key {
+            eyre::ensure!(
+                !self.unlocked && !self.browser.browser,
+                "--tempo.pq-key cannot be combined with --unlocked or --browser"
+            );
+            let signer =
+                self.tx.tempo.pq_account_signer(&self.load_config()?, &self.eth.wallet).await?;
+            let signer = signer.map(TempoAccountSigner::from);
+            if let Some(signer) = &signer {
+                signer.ensure_can_create()?;
+            }
+            signer
+        } else if !self.tx.tempo.configurable_accounts_supported(is_tempo, config.eth_rpc_curl)? {
             None
         } else if tempo_access_key.is_some() || self.unlocked || self.browser.browser {
             eyre::ensure!(
@@ -202,6 +215,7 @@ impl CreateArgs {
                      --tempo.owner, or keep them in the Tempo Accounts store.",
                 )
                 .await?
+                .map(Into::into)
         };
 
         // Never deploy from an account other than the one explicitly selected by the user. Unlocked
@@ -210,7 +224,7 @@ impl CreateArgs {
             .as_ref()
             .map(|signer| signer.address())
             .or_else(|| tempo_access_key.as_ref().map(|ak| ak.account()));
-        if configurable_account.is_none()
+        if account_signer.is_none()
             && !self.unlocked
             && !self.browser.browser
             && let Some(from) = self.eth.wallet.from
@@ -224,7 +238,7 @@ impl CreateArgs {
         }
 
         if is_tempo {
-            self.run_generic::<TempoNetwork>(signer, tempo_access_key, configurable_account).await
+            self.run_generic::<TempoNetwork>(signer, tempo_access_key, account_signer).await
         } else {
             self.run_generic::<Ethereum>(signer, None, None).await
         }
@@ -234,7 +248,7 @@ impl CreateArgs {
         mut self,
         pre_resolved_signer: Option<WalletSigner>,
         access_key: Option<TempoAccountsWallet>,
-        configurable_account: Option<ConfigurableAccountSigner>,
+        account_signer: Option<TempoAccountSigner>,
     ) -> Result<()>
     where
         N::TxEnvelope: From<Signed<N::UnsignedTx>>,
@@ -260,7 +274,11 @@ impl CreateArgs {
         let compiler = compile::ProjectCompiler::new()
             .allow_linked_libraries(config.allow_linked_libraries)
             .external_compilers(&config)
-            .target_files([target_path.clone()]);
+            .target_files([target_path.clone()])
+            .dynamic_test_linking(
+                config.dynamic_test_linking
+                    && compile::dynamic_test_linking_keeps_native(&project, &target_path),
+            );
         let output = compiler.compile(&project)?;
 
         let (abi, bin, id) = find_contract_artifacts(output, &target_path, &self.contract.name)?;
@@ -360,8 +378,8 @@ impl CreateArgs {
                 config.eip1559_fee_estimate,
             )
             .await
-        } else if let Some(account) = configurable_account {
-            let deployer_address = account.account();
+        } else if let Some(account) = account_signer {
+            let deployer_address = account.sender();
             self.deploy(
                 abi,
                 bin,
@@ -371,7 +389,7 @@ impl CreateArgs {
                 config.transaction_timeout,
                 id,
                 dry_run,
-                TempoSigner::ConfigurableAccount(account),
+                TempoSigner::Account(account),
                 None,
                 resolved_lane,
                 expires_at,
@@ -564,7 +582,7 @@ impl CreateArgs {
             TempoSigner::AccessKey(_) if deployer.tx.nonce_key().is_none() => {
                 deployer.tx.set_nonce_key(U256::ZERO);
             }
-            TempoSigner::ConfigurableAccount(account) => {
+            TempoSigner::Account(account) => {
                 account.prepare_request::<N>(&mut deployer.tx);
             }
             _ => {}
@@ -573,9 +591,16 @@ impl CreateArgs {
             deployer.tx.convert_create_to_call();
         }
 
-        // Fetch defaults from provider for values not specified by user.
+        // Fetch defaults from provider for values not specified by user. A 2D nonce lane has its
+        // own counter.
         if self.tx.nonce.is_none() && !self.tx.tempo.expiring_nonce {
-            deployer.tx.set_nonce(provider.get_transaction_count(deployer_address).await?);
+            let nonce_key = deployer.tx.nonce_key().unwrap_or_default();
+            let nonce = if is_lane_nonce_key(nonce_key) {
+                lane_nonce(provider.as_ref(), deployer_address, nonce_key).await?
+            } else {
+                provider.get_transaction_count(deployer_address).await?
+            };
+            deployer.tx.set_nonce(nonce);
         }
 
         maybe_print_resolved_lane(resolved_lane.as_ref(), deployer.tx.nonce().unwrap_or_default())?;
@@ -586,51 +611,15 @@ impl CreateArgs {
             );
         }
 
-        if is_legacy {
-            if self.tx.gas_price.is_none() {
-                deployer.tx.set_gas_price(provider.get_gas_price().await?);
-            }
-        } else {
-            if self.tx.gas_price.is_none() || self.tx.priority_gas_price.is_none() {
-                let mut estimate = estimate_eip1559_fees(&provider, eip1559_fee_estimate).await.wrap_err("Failed to estimate EIP1559 fees. This chain might not support EIP1559, try adding --legacy to your command.")?;
-                // Only a Tempo network's request type pays fees in a fee token.
-                let tempo = deployer.tx.supports_fee_token();
-                if tempo {
-                    estimate = estimate.for_tempo(eip1559_fee_estimate);
-                }
-
-                // Only honor the browser-suggested tip when the user has not pinned
-                // a priority fee and the preset sends a tip; `resolve_broadcast_eip1559_fees`
-                // ignores a lower tip.
-                let browser_suggested_tip = if browser_signer.is_some()
-                    && self.tx.priority_gas_price.is_none()
-                    && (!tempo || eip1559_fee_estimate == Eip1559FeeEstimatePreset::Aggressive)
-                {
-                    provider.get_max_priority_fee_per_gas().await.ok()
-                } else {
-                    None
-                };
-
-                // The user's `--gas-price`/`--priority-gas-price` are already set on the
-                // request; passing them builds `maxFeePerGas` from the tip that is sent.
-                let estimate = resolve_broadcast_eip1559_fees(
-                    estimate,
-                    deployer.tx.max_fee_per_gas(),
-                    deployer.tx.max_priority_fee_per_gas(),
-                    browser_suggested_tip,
-                )?;
-                deployer.tx.set_max_priority_fee_per_gas(estimate.max_priority_fee_per_gas);
-                deployer.tx.set_max_fee_per_gas(estimate.max_fee_per_gas);
-            }
-            if let (Some(max_fee), Some(priority)) =
-                (deployer.tx.max_fee_per_gas(), deployer.tx.max_priority_fee_per_gas())
-            {
-                eyre::ensure!(
-                    priority <= max_fee,
-                    "max priority fee per gas ({priority}) cannot exceed max fee per gas ({max_fee})"
-                );
-            }
-        }
+        fill_transaction_gas_fees(
+            &provider,
+            &mut deployer.tx,
+            is_legacy,
+            browser_signer.is_some(),
+            eip1559_fee_estimate,
+            true,
+        )
+        .await?;
 
         // set access list if specified
         if let Some(access_list) = match self.tx.access_list {
@@ -642,11 +631,7 @@ impl CreateArgs {
         }
 
         if self.tx.gas_limit.is_none() {
-            let request = if browser_signer.is_some() {
-                deployer.tx.browser_wallet_gas_estimation_request()
-            } else {
-                deployer.tx.clone()
-            };
+            let request = deployer.tx.clone();
             let cap_hardfork = |resolved| {
                 gas_cap_hardfork(
                     provider.as_ref(),
@@ -729,7 +714,10 @@ impl CreateArgs {
         }
 
         let tempo_sponsor = self.tx.tempo.sponsor_config().await?;
-        if let Some(sponsor) = &tempo_sponsor {
+        if browser_signer.is_some() {
+            // A browser wallet signs a standard EVM transaction, which pins no fee token.
+            foundry_common::tempo::ensure_browser_request::<N>(&deployer.tx)?;
+        } else if let Some(sponsor) = &tempo_sponsor {
             sponsor
                 .resolve_and_set_fee_token(
                     resolve_unknown_fee_token_symbol.then_some(&provider),
@@ -758,8 +746,8 @@ impl CreateArgs {
             TempoSigner::AccessKey(wallet) => {
                 Some(deployer.tx.clone().sign_with_tempo_wallet(wallet).await?)
             }
-            TempoSigner::ConfigurableAccount(account) => {
-                Some(deployer.tx.clone().sign_with_configurable_account(account).await?)
+            TempoSigner::Account(account) => {
+                Some(deployer.tx.clone().sign_with_tempo_account(account).await?)
             }
             TempoSigner::None => None,
         } {
@@ -915,8 +903,8 @@ enum TempoSigner {
     None,
     /// A Tempo access key.
     AccessKey(TempoAccountsWallet),
-    /// A configurable account's local owners.
-    ConfigurableAccount(ConfigurableAccountSigner),
+    /// A configurable account's local owners or a post-quantum key.
+    Account(TempoAccountSigner),
 }
 
 /// Waits for a deployment transaction's receipt and returns the deployed address with it.

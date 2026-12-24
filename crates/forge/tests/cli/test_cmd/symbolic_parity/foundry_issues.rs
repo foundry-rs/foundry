@@ -1,5 +1,4 @@
-use super::assert_symbolic_witness;
-use crate::skip_unless_z3;
+use super::{assert_symbolic_witness, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -10,8 +9,6 @@ use foundry_test_utils::{forgetest_init, str};
 // case, while symbolic execution solves it without searching for a hash collision.
 #[forgetest_init]
 fn issue_9782_struct_hash_field_omission(prj: _, cmd: _) {
-    skip_unless_z3!("issue_9782_struct_hash_field_omission");
-
     prj.add_source(
         "PoolId.sol",
         r#"
@@ -53,7 +50,7 @@ contract PoolIdSymbolicTest is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "check_toPoolId"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("check_toPoolId")))
         .failure()
         .stdout_eq(str![[r#"
 ...

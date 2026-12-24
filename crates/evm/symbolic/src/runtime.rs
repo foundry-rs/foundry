@@ -77,6 +77,9 @@ pub struct SymbolicRunInput<'a> {
     pub corpus_seeds: Vec<SymbolicConcreteInput>,
     /// Optional comparison site whose opposite branch should be solved.
     pub branch_target: Option<SymbolicBranchTarget>,
+    /// The `fuzz.fail_on_revert` setting of a fuzz test run symbolically, under which a revert
+    /// fails the test as in a fuzz campaign. `None` prunes reverting paths, as `check*` tests do.
+    pub fuzz_fail_on_revert: Option<bool>,
 }
 
 /// Error returned by the internal symbolic executor.
@@ -140,6 +143,9 @@ pub enum SymbolicError {
     /// The completed paths of a run reached the path-width budget.
     #[error("symbolic path limit exceeded ({0})")]
     PathLimit(usize),
+    /// The solver model failed path constraints that rely on the symbolic Keccak heuristic.
+    #[error("solver model does not satisfy path constraints involving symbolic Keccak heuristic")]
+    InvalidKeccakModel,
 }
 
 impl SymbolicError {
@@ -150,7 +156,8 @@ impl SymbolicError {
             | Self::UnsupportedOpcode(_)
             | Self::SolverQueryLimit(_)
             | Self::CallPathLimit
-            | Self::PathLimit(_) => SymbolicStopReason::Stuck,
+            | Self::PathLimit(_)
+            | Self::InvalidKeccakModel => SymbolicStopReason::Stuck,
             Self::SolverUnknown | Self::Timeout(_) => SymbolicStopReason::Timeout,
             Self::Solver(_)
             | Self::MissingAccount(_)
@@ -181,6 +188,8 @@ impl fmt::Display for SymbolicRunResult {
             Self::Incomplete { kind, reason, .. } => {
                 write!(f, "incomplete symbolic execution ({kind:?}): {reason}")
             }
+            Self::Skipped { reason: Some(reason), .. } => write!(f, "skipped: {reason}"),
+            Self::Skipped { reason: None, .. } => f.write_str("skipped"),
         }
     }
 }

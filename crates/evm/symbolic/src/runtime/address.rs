@@ -3,8 +3,7 @@ use super::*;
 impl SymExpr {
     pub(crate) fn representative_symbolic_address(&self) -> Address {
         let digest = keccak256(self.symbolic_address_key());
-        let mut bytes = [0u8; 20];
-        bytes[0] = 0xfe;
+        let mut bytes = [0xfe; 20];
         bytes[1..].copy_from_slice(&digest[..19]);
         Address::from(bytes)
     }
@@ -18,8 +17,7 @@ impl SymExpr {
                 || ExpressionDigests::identity([expr]),
                 |bytes| ExpressionDigests::identity(&bytes),
             );
-            let bytes = format!("{identity:?}");
-            format!("symbolic-address:{bytes}")
+            format!("symbolic-address:{identity:?}")
         }
     }
 
@@ -39,12 +37,11 @@ impl SymExpr {
             let address = Self::constant(cx, address_word(address));
             return SymBoolExpr::eq(cx, self.clone(), address);
         };
-        let bytes = address.as_slice();
         let conditions = terms
             .into_iter()
-            .enumerate()
-            .map(|(index, term)| {
-                let byte = Self::constant(cx, U256::from(bytes[index]));
+            .zip(address.as_slice())
+            .map(|(term, &byte)| {
+                let byte = Self::constant(cx, U256::from(byte));
                 SymBoolExpr::eq(cx, term, byte)
             })
             .collect();
@@ -54,28 +51,14 @@ impl SymExpr {
     pub(crate) fn symbolic_address_equivalent(&self, alias: &Self) -> bool {
         match (self.as_const(), alias.as_const()) {
             (Some(left), Some(right)) => word_to_address(left) == word_to_address(right),
-            (None, None) => self.address_expr_equivalent(alias),
-            _ => false,
-        }
-    }
-
-    fn address_expr_equivalent(&self, alias: &Self) -> bool {
-        let this = self.symbolic_address_canonical();
-        let alias = alias.symbolic_address_canonical();
-
-        if this == alias {
-            return true;
-        }
-
-        if let (Some(candidate), Some(alias)) =
-            (this.address_byte_terms_for_equivalence(), alias.address_byte_terms_for_equivalence())
-        {
-            return candidate == alias;
-        }
-
-        match this.kind() {
-            SymExprKind::BinOp(SymBinOp::And, left, right) if right.is_address_mask() => {
-                left.address_expr_equivalent(alias)
+            (None, None) => {
+                let this = self.symbolic_address_canonical();
+                let alias = alias.symbolic_address_canonical();
+                this == alias
+                    || this
+                        .address_byte_terms_for_equivalence()
+                        .zip(alias.address_byte_terms_for_equivalence())
+                        .is_some_and(|(this, alias)| this == alias)
             }
             _ => false,
         }
@@ -97,15 +80,22 @@ impl SymExpr {
     fn is_address_mask(&self) -> bool {
         self.as_const() == Some((U256::ONE << 160) - U256::ONE)
     }
+
+    /// Returns the Keccak hash whose low 160 bits this word keeps, as a CREATE2 address does.
+    pub(crate) fn address_keccak(&self) -> Option<&Self> {
+        match self.kind() {
+            SymExprKind::BinOp(SymBinOp::And, left, right)
+                if right.is_address_mask() && matches!(left.kind(), SymExprKind::Keccak { .. }) =>
+            {
+                Some(left)
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn mask_bits(value: U256, bits: usize) -> U256 {
-    if bits >= 256 {
-        value
-    } else {
-        let mask = (U256::ONE << bits) - U256::ONE;
-        value & mask
-    }
+    if bits >= 256 { value } else { value & ((U256::ONE << bits) - U256::ONE) }
 }
 
 pub(crate) fn address_word(address: Address) -> U256 {
@@ -117,12 +107,5 @@ pub(crate) fn word_to_address(value: U256) -> Address {
 }
 
 pub(crate) fn stable_symbol(cx: &mut SymCx, prefix: &'static str, input: &[u8]) -> Symbol {
-    let digest = keccak256(input);
-    let mut symbol = String::with_capacity(prefix.len() + 17);
-    symbol.push_str(prefix);
-    symbol.push('_');
-    for byte in &digest[..8] {
-        let _ = write!(symbol, "{byte:02x}");
-    }
-    cx.intern(&symbol)
+    cx.intern(&format!("{prefix}_{}", alloy_primitives::hex::encode(&keccak256(input)[..8])))
 }

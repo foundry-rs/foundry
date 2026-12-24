@@ -8,7 +8,7 @@ use alloy_primitives::{Address, Bytes, hex};
 use foundry_compilers_core::utils;
 use regex::Regex;
 use serde::{Deserialize, Serialize, Serializer};
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{borrow::Cow, collections::BTreeMap, sync::LazyLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,22 +80,7 @@ impl CompactBytecode {
     /// Returns true if the bytecode object is fully linked, false otherwise
     /// This is a noop if the bytecode object is already fully linked.
     pub fn link(&mut self, file: &str, library: &str, address: Address) -> bool {
-        if !self.object.is_unlinked() {
-            return true;
-        }
-
-        if let Some((key, mut contracts)) = self.link_references.remove_entry(file) {
-            if contracts.remove(library).is_some() {
-                self.object.link(file, library, address);
-            }
-            if !contracts.is_empty() {
-                self.link_references.insert(key, contracts);
-            }
-            if self.link_references.is_empty() {
-                return self.object.resolve().is_some();
-            }
-        }
-        false
+        self.object.link_reference(&mut self.link_references, file, library, address)
     }
 
     /// Returns the bytes of the bytecode object.
@@ -171,22 +156,7 @@ impl Bytecode {
     /// Returns true if the bytecode object is fully linked, false otherwise
     /// This is a noop if the bytecode object is already fully linked.
     pub fn link(&mut self, file: &str, library: &str, address: Address) -> bool {
-        if !self.object.is_unlinked() {
-            return true;
-        }
-
-        if let Some((key, mut contracts)) = self.link_references.remove_entry(file) {
-            if contracts.remove(library).is_some() {
-                self.object.link(file, library, address);
-            }
-            if !contracts.is_empty() {
-                self.link_references.insert(key, contracts);
-            }
-            if self.link_references.is_empty() {
-                return self.object.resolve().is_some();
-            }
-        }
-        false
+        self.object.link_reference(&mut self.link_references, file, library, address)
     }
 
     /// Links the bytecode object with all provided `(file, lib, addr)`
@@ -241,6 +211,26 @@ pub enum BytecodeObject {
 }
 
 impl BytecodeObject {
+    fn link_reference(
+        &mut self,
+        references: &mut BTreeMap<String, BTreeMap<String, Vec<Offsets>>>,
+        file: &str,
+        library: &str,
+        address: Address,
+    ) -> bool {
+        if !self.is_unlinked() {
+            return true;
+        }
+        let Some(contracts) = references.get_mut(file) else { return false };
+        if contracts.remove(library).is_some() {
+            self.link(file, library, address);
+        }
+        if contracts.is_empty() {
+            references.remove(file);
+        }
+        references.is_empty() && self.resolve().is_some()
+    }
+
     /// Returns a reference to the underlying `Bytes` if the object is a valid bytecode.
     pub const fn as_bytes(&self) -> Option<&Bytes> {
         match self {
@@ -269,6 +259,14 @@ impl BytecodeObject {
         match self {
             Self::Bytecode(_) => None,
             Self::Unlinked(s) => Some(s.as_str()),
+        }
+    }
+
+    /// Returns the bytecode without a `0x` prefix, preserving library placeholders.
+    pub fn to_unprefixed_string(&self) -> Cow<'_, str> {
+        match self {
+            Self::Bytecode(code) => Cow::Owned(hex::encode(code)),
+            Self::Unlinked(code) => Cow::Borrowed(code.strip_prefix("0x").unwrap_or(code)),
         }
     }
 
@@ -454,10 +452,7 @@ pub fn serialize_bytecode_without_prefix<S>(
 where
     S: Serializer,
 {
-    match bytecode {
-        BytecodeObject::Bytecode(code) => s.serialize_str(&hex::encode(code)),
-        BytecodeObject::Unlinked(code) => s.serialize_str(code.strip_prefix("0x").unwrap_or(code)),
-    }
+    s.serialize_str(&bytecode.to_unprefixed_string())
 }
 
 // Replace all __$xxx$__ placeholders with 20 zero bytes

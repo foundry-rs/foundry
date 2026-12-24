@@ -786,3 +786,61 @@ Backtrace:
         .assert_failure()
         .stdout_eq(format!("No files changed, compilation skipped\n...\n{backtraces}"));
 }
+
+// A frame that halts on an opcode `-vvvvv` does not record shows no source line, rather than the
+// line of the last storage access it recorded.
+#[forgetest]
+fn test_backtrace_halt_on_unrecorded_opcode(prj: _, cmd: _) {
+    prj.add_source(
+        "Expander.sol",
+        r#"
+contract Expander {
+    uint256 public x = 1;
+
+    function expand() external view {
+        uint256 v = x;
+        assembly {
+            mstore(0xffffffffff, v)
+        }
+    }
+
+    function expandAfterTstore() external {
+        assembly {
+            tstore(0, 1)
+            mstore(0xffffffffff, 1)
+        }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Expander.t.sol",
+        r#"
+import {Expander} from "../src/Expander.sol";
+
+contract ExpanderTest {
+    function test_Expand() public {
+        Expander expander = new Expander();
+        expander.expand();
+    }
+
+    function test_ExpandAfterTstore() public {
+        Expander expander = new Expander();
+        expander.expandAfterTstore();
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "-vvvvv"]).assert_failure().stdout_eq(str![[r#"
+...
+Backtrace:
+  at Expander.expand
+  at ExpanderTest.test_Expand (test/Expander.t.sol:9:9)
+...
+Backtrace:
+  at Expander.expandAfterTstore
+  at ExpanderTest.test_ExpandAfterTstore (test/Expander.t.sol:14:9)
+...
+"#]]);
+}

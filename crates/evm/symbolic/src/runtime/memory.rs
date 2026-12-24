@@ -1,5 +1,5 @@
 use super::*;
-use evm2::constants::STACK_LIMIT;
+use evm2::constants::{EIP7702_MAGIC_BYTES, EIP7702_VERSION, STACK_LIMIT};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SymStack(Vec<SymExpr>);
@@ -18,14 +18,8 @@ impl SymStack {
     }
 
     pub(crate) fn peek(&self, index_from_top: usize) -> Result<&SymExpr, SymbolicError> {
-        self.0
-            .get(
-                self.0
-                    .len()
-                    .checked_sub(index_from_top + 1)
-                    .ok_or(SymbolicError::StackUnderflow)?,
-            )
-            .ok_or(SymbolicError::StackUnderflow)
+        let index = self.0.len().checked_sub(index_from_top + 1);
+        Ok(&self.0[index.ok_or(SymbolicError::StackUnderflow)?])
     }
 
     /// Swaps the `n`th and `m`th items from the top, where `n < m`.
@@ -71,14 +65,13 @@ impl SymbolicMemoryWrite {
         self.offset.eval().and_then(|offset| usize::try_from(offset).ok())
     }
 
-    fn concrete_byte_index(&self, offset: usize) -> Option<usize> {
-        let write_offset = self.concrete_offset()?;
-        let idx = offset.checked_sub(write_offset)?;
-        (idx < self.bytes.len()).then_some(idx)
+    fn concrete_end(&self) -> Option<usize> {
+        self.concrete_offset()?.checked_add(self.bytes.len())
     }
 
-    fn concrete_byte(&self, cx: &mut SymCx, offset: usize) -> Option<SymExpr> {
-        self.concrete_byte_index(offset).map(|idx| self.bytes.byte(cx, idx))
+    fn concrete_byte_index(&self, offset: usize) -> Option<usize> {
+        let idx = offset.checked_sub(self.concrete_offset()?)?;
+        (idx < self.bytes.len()).then_some(idx)
     }
 }
 
@@ -107,10 +100,7 @@ impl SymMemory {
     }
 
     fn size_after_access(offset: usize, len: usize) -> usize {
-        let Some(end) = offset.checked_add(len) else {
-            return usize::MAX & !31usize;
-        };
-        end.checked_add(31).map(|size| size & !31usize).unwrap_or(usize::MAX & !31usize)
+        offset.checked_add(len).and_then(|end| end.checked_add(31)).unwrap_or(usize::MAX) & !31usize
     }
 
     fn max_size_word(cx: &mut SymCx, left: SymExpr, right: SymExpr) -> SymExpr {
@@ -118,11 +108,10 @@ impl SymMemory {
             return SymExpr::constant(cx, left_value.max(right_value));
         }
         if left == right {
-            left
-        } else {
-            let condition = SymBoolExpr::cmp_word_expr(cx, SymCmpOp::Ult, &left, right.clone());
-            SymExpr::ite(cx, condition, right, left)
+            return left;
         }
+        let condition = SymBoolExpr::cmp_word_expr(cx, SymCmpOp::Ult, &left, right.clone());
+        SymExpr::ite(cx, condition, right, left)
     }
 
     fn expand_to(&mut self, cx: &mut SymCx, size: SymExpr) {
@@ -132,11 +121,6 @@ impl SymMemory {
         });
     }
 
-    pub(crate) fn store_word(&mut self, cx: &mut SymCx, offset: usize, value: SymExpr) {
-        let bytes = value.into_bytes(cx);
-        self.store_bytes(cx, offset, bytes);
-    }
-
     pub(crate) fn store_word_offset(
         &mut self,
         cx: &mut SymCx,
@@ -144,20 +128,7 @@ impl SymMemory {
         value: SymExpr,
         minimum_offset: usize,
     ) {
-        if let Some(offset) = offset.as_const() {
-            if let Ok(offset) = usize::try_from(offset) {
-                self.store_word(cx, offset, value);
-            }
-        } else {
-            let bytes = value.into_bytes(cx);
-            self.store_symbolic_bytes(cx, offset, bytes, minimum_offset);
-        }
-    }
-
-    pub(crate) fn store_byte(&mut self, cx: &mut SymCx, offset: usize, value: SymExpr) {
-        let byte = value.low_byte(cx);
-        let bytes = SymBytes::exprs(cx, vec![byte]);
-        self.store_bytes(cx, offset, bytes);
+        self.store_offset_with(cx, offset, minimum_offset, |cx| value.into_bytes(cx));
     }
 
     pub(crate) fn store_byte_offset(
@@ -167,13 +138,27 @@ impl SymMemory {
         value: SymExpr,
         minimum_offset: usize,
     ) {
+        self.store_offset_with(cx, offset, minimum_offset, |cx| {
+            let byte = value.low_byte(cx);
+            SymBytes::exprs(cx, vec![byte])
+        });
+    }
+
+    /// Stores the bytes `bytes` builds at `offset`, building them only when the store happens.
+    fn store_offset_with(
+        &mut self,
+        cx: &mut SymCx,
+        offset: SymExpr,
+        minimum_offset: usize,
+        bytes: impl FnOnce(&mut SymCx) -> SymBytes,
+    ) {
         if let Some(offset) = offset.as_const() {
             if let Ok(offset) = usize::try_from(offset) {
-                self.store_byte(cx, offset, value);
+                let bytes = bytes(cx);
+                self.store_bytes(cx, offset, bytes);
             }
         } else {
-            let byte = value.low_byte(cx);
-            let bytes = SymBytes::exprs(cx, vec![byte]);
+            let bytes = bytes(cx);
             self.store_symbolic_bytes(cx, offset, bytes, minimum_offset);
         }
     }
@@ -213,13 +198,11 @@ impl SymMemory {
         bytes: SymBytes,
         access_size: SymExpr,
     ) {
-        if !bytes.is_empty()
-            && let Some(offset) = offset.eval().and_then(|offset| usize::try_from(offset).ok())
-        {
-            let size = Self::size_after_access(offset, bytes.len());
-            self.materialized_size = self.materialized_size.max(size);
-        }
         if !bytes.is_empty() {
+            if let Some(offset) = offset.eval().and_then(|offset| usize::try_from(offset).ok()) {
+                let size = Self::size_after_access(offset, bytes.len());
+                self.materialized_size = self.materialized_size.max(size);
+            }
             self.symbolic_writes.push(SymbolicMemoryWrite {
                 offset: offset.clone(),
                 bytes,
@@ -231,13 +214,7 @@ impl SymMemory {
     }
 
     pub(crate) fn store_bytes_offset(&mut self, cx: &mut SymCx, offset: SymExpr, bytes: SymBytes) {
-        if let Some(offset) = offset.as_const() {
-            if let Ok(offset) = usize::try_from(offset) {
-                self.store_bytes(cx, offset, bytes);
-            }
-        } else {
-            self.store_symbolic_bytes(cx, offset, bytes, 0);
-        }
+        self.store_offset_with(cx, offset, 0, |_| bytes);
     }
 
     pub(crate) fn load_word(
@@ -249,23 +226,19 @@ impl SymMemory {
         Ok(self.read_bytes_offset(cx, offset, 32).word_at(cx, 0))
     }
 
-    pub(crate) fn load_word_offset(
-        &mut self,
-        cx: &mut SymCx,
-        offset: SymExpr,
-    ) -> Result<SymExpr, SymbolicError> {
-        if let Some(offset) = offset.as_const() {
-            let Ok(offset) = usize::try_from(offset) else { return Ok(SymExpr::zero(cx)) };
-            let size = Self::size_after_access(offset, 32);
-            let size = SymExpr::constant(cx, U256::from(size));
-            self.expand_to(cx, size);
-            self.load_word(cx, offset)
+    pub(crate) fn load_word_bytes_offset(&mut self, cx: &mut SymCx, offset: SymExpr) -> SymBytes {
+        let size = if let Some(offset) = offset.as_const() {
+            let Ok(offset) = usize::try_from(offset) else {
+                let zero = SymExpr::zero(cx);
+                return SymBytes::word(cx, zero);
+            };
+            SymExpr::constant(cx, U256::from(Self::size_after_access(offset, 32)))
         } else {
-            let size = Self::size_after_access_word(cx, offset.clone(), 32);
-            self.expand_to(cx, size);
-            // Share the byte-read path so symbolic writes are included.
-            Ok(self.read_bytes_offset(cx, offset, 32).word_at(cx, 0))
-        }
+            Self::size_after_access_word(cx, offset.clone(), 32)
+        };
+        self.expand_to(cx, size);
+        // Share the byte-read path so symbolic writes are included.
+        self.read_bytes_offset(cx, offset, 32)
     }
 
     pub(crate) fn read_concrete(
@@ -278,15 +251,14 @@ impl SymMemory {
             return bytes.concrete_bytes(cx, "symbolic memory read");
         }
 
-        let mut out = vec![0u8; size];
-        for (idx, byte) in out.iter_mut().enumerate() {
-            if let Some(value) = self.byte(cx, offset + idx).as_const() {
-                *byte = value.to::<u8>();
-            } else {
-                return Err(SymbolicError::Unsupported("symbolic memory read"));
-            }
-        }
-        Ok(out)
+        (0..size)
+            .map(|idx| {
+                let value = self.byte(cx, offset + idx).as_const();
+                value
+                    .map(|value| value.to::<u8>())
+                    .ok_or(SymbolicError::Unsupported("symbolic memory read"))
+            })
+            .collect()
     }
 
     pub(crate) fn read_byte_exprs(
@@ -388,7 +360,7 @@ impl SymMemory {
             }
 
             let write_offset = write.concrete_offset()?;
-            let write_end = write_offset.checked_add(write.bytes.len())?;
+            let write_end = write.concrete_end()?;
 
             if write_end <= offset || end <= write_offset {
                 continue;
@@ -463,27 +435,25 @@ impl SymMemory {
     }
 
     pub(crate) fn byte(&self, cx: &mut SymCx, offset: usize) -> SymExpr {
+        // The last write that covers `offset` at a constant offset hides every write before it.
         let mut writes = self.symbolic_writes.as_slice();
-        let mut result = if let Some(base_idx) =
-            writes.iter().rposition(|write| write.concrete_byte_index(offset).is_some())
+        let mut result = match writes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(base_idx, write)| Some((base_idx, write.concrete_byte_index(offset)?)))
         {
-            let write = &writes[base_idx];
-            let byte = write.concrete_byte(cx, offset).expect("concrete byte index is present");
-            writes = &writes[base_idx + 1..];
-            byte
-        } else {
-            SymExpr::zero(cx)
+            Some((base_idx, idx)) => {
+                let byte = writes[base_idx].bytes.byte(cx, idx);
+                writes = &writes[base_idx + 1..];
+                byte
+            }
+            None => SymExpr::zero(cx),
         };
 
+        // Later writes at constant offsets do not cover `offset`.
         for write in writes {
-            if let Some(byte) = write.concrete_byte(cx, offset) {
-                result = byte;
-                continue;
-            }
-            if write.concrete_offset().is_some() {
-                continue;
-            }
-            if write.minimum_offset > offset {
+            if write.concrete_offset().is_some() || write.minimum_offset > offset {
                 continue;
             }
             for idx in 0..write.bytes.len() {
@@ -520,12 +490,10 @@ impl SymMemory {
         maximum_offset: Option<usize>,
     ) -> SymExpr {
         let materialized_size = self.materialized_size;
-        let all_writes_bounded = self.symbolic_writes.iter().all(|write| {
-            write
-                .concrete_offset()
-                .and_then(|write_offset| write_offset.checked_add(write.bytes.len()))
-                .is_some_and(|end| end <= materialized_size)
-        });
+        let all_writes_bounded = self
+            .symbolic_writes
+            .iter()
+            .all(|write| write.concrete_end().is_some_and(|end| end <= materialized_size));
         let maximum_target = maximum_offset.and_then(|offset| offset.checked_add(delta));
         let target_non_wrapping = delta == 0 || maximum_target.is_some();
 
@@ -549,10 +517,7 @@ impl SymMemory {
         let gas_dependent_offset = offset.contains_gasleft();
         let mut result = SymExpr::zero(cx);
         for write in &self.symbolic_writes {
-            if write
-                .concrete_offset()
-                .and_then(|offset| offset.checked_add(write.bytes.len()))
-                .is_some_and(|end| end <= minimum_target)
+            if write.concrete_end().is_some_and(|end| end <= minimum_target)
                 || maximum_target.is_some_and(|target| write.minimum_offset > target)
             {
                 continue;
@@ -621,6 +586,82 @@ impl SymMemory {
         self.expand_to(cx, size);
     }
 
+    /// Zero-fills `[dest, dest + size)` in place over a guarded memory range.
+    ///
+    /// Callers must first guard `(dest, size)` so that whenever `size != 0`, `dest + size` fits
+    /// within host memory (`<= usize::MAX & !31`). Unwritten bytes in `SymMemory` already read as
+    /// zero, so only existing writes that can overlap `[dest, dest + size)` need their overlapping
+    /// bytes masked to zero.
+    pub(crate) fn zero_range(
+        &mut self,
+        cx: &mut SymCx,
+        dest: SymExpr,
+        size: SymExpr,
+        minimum_dest: usize,
+        maximum_dest: Option<usize>,
+        maximum_size: Option<usize>,
+    ) {
+        self.expand_range(cx, dest.clone(), size.clone());
+        if size.as_const().is_some_and(|size| size.is_zero()) || maximum_size == Some(0) {
+            return;
+        }
+
+        let host_max = usize::MAX & !31usize;
+        let maximum_end =
+            maximum_dest.zip(maximum_size).and_then(|(dest, size)| dest.checked_add(size));
+        let dest_has_gasleft = dest.contains_gasleft();
+
+        for write in &mut self.symbolic_writes {
+            let write_len = write.bytes.len();
+            if write_len == 0 {
+                continue;
+            }
+            if write.concrete_end().is_some_and(|end| end <= minimum_dest)
+                || maximum_end.is_some_and(|end| write.minimum_offset >= end)
+            {
+                continue;
+            }
+
+            // When `write.offset` and `dest` differ by a constant within host memory, every
+            // guarded `size > 0` model orders `write.offset + idx` and `dest` without wrapping.
+            if !dest_has_gasleft && !write.offset.contains_gasleft() {
+                if let Some(before) = dest.constant_difference(&write.offset)
+                    && let Ok(before) = usize::try_from(before)
+                    && before <= host_max
+                    && before >= write_len
+                {
+                    continue;
+                }
+                if let Some(after) = write.offset.constant_difference(&dest)
+                    && let Ok(after) = usize::try_from(after)
+                    && after <= host_max
+                {
+                    if maximum_size.is_some_and(|max_size| after >= max_size) {
+                        continue;
+                    }
+                    zero_bytes_in_range(cx, &mut write.bytes, |cx, idx| {
+                        let rel = after.checked_add(idx)?;
+                        if maximum_size.is_some_and(|max_size| rel >= max_size) {
+                            return None;
+                        }
+                        let rel = SymExpr::constant(cx, U256::from(rel));
+                        Some(SymBoolExpr::cmp(cx, SymCmpOp::Ult, rel, size.clone()))
+                    });
+                    continue;
+                }
+            }
+
+            zero_bytes_in_range(cx, &mut write.bytes, |cx, idx| {
+                let addr = SymExpr::add_const(cx, write.offset.clone(), U256::from(idx));
+                let at_or_after_dest =
+                    SymBoolExpr::cmp(cx, SymCmpOp::Uge, addr.clone(), dest.clone());
+                let rel = SymExpr::binop(cx, SymBinOp::Sub, addr, dest.clone());
+                let before_end = SymBoolExpr::cmp(cx, SymCmpOp::Ult, rel, size.clone());
+                Some(SymBoolExpr::and(cx, vec![at_or_after_dest, before_end]))
+            });
+        }
+    }
+
     pub(crate) fn copy_bytes_size_offset(
         &mut self,
         cx: &mut SymCx,
@@ -645,7 +686,8 @@ impl SymMemory {
                 let bytes = (0..src.len())
                     .map(|idx| {
                         let source = src.byte(cx, idx);
-                        self.copy_size_byte_at(cx, dest + idx, idx, &size, source)
+                        let existing = self.byte(cx, dest + idx);
+                        Self::copy_size_byte(cx, idx, &size, source, existing)
                     })
                     .collect::<Vec<_>>();
                 let bytes = SymBytes::exprs(cx, bytes);
@@ -695,18 +737,6 @@ impl SymMemory {
         self.copy_bytes_size_offset(cx, dest, size, bytes)
     }
 
-    fn copy_size_byte_at(
-        &self,
-        cx: &mut SymCx,
-        dest: usize,
-        idx: usize,
-        size: &SymExpr,
-        source: SymExpr,
-    ) -> SymExpr {
-        let existing = self.byte(cx, dest);
-        Self::copy_size_byte(cx, idx, size, source, existing)
-    }
-
     fn copy_size_byte(
         cx: &mut SymCx,
         idx: usize,
@@ -730,14 +760,7 @@ impl SymMemory {
         if size == 0 {
             return Ok(());
         }
-        if let Some(offset) = offset.as_const() {
-            let Ok(offset) = usize::try_from(offset) else {
-                return Err(SymbolicError::Unsupported("out-of-bounds symbolic RETURNDATACOPY"));
-            };
-            if offset.saturating_add(size) > return_data.len() {
-                return Err(SymbolicError::Unsupported("out-of-bounds symbolic RETURNDATACOPY"));
-            }
-        }
+        return_data.check_copy_range(&offset, size)?;
         let bytes = return_data.read_bytes_offset(cx, offset, size);
         self.store_bytes_offset(cx, dest, bytes);
         Ok(())
@@ -755,14 +778,7 @@ impl SymMemory {
         if max_size == 0 {
             return Ok(());
         }
-        if let Some(offset) = offset.as_const() {
-            let Ok(offset) = usize::try_from(offset) else {
-                return Err(SymbolicError::Unsupported("out-of-bounds symbolic RETURNDATACOPY"));
-            };
-            if offset.saturating_add(max_size) > return_data.len() {
-                return Err(SymbolicError::Unsupported("out-of-bounds symbolic RETURNDATACOPY"));
-            }
-        }
+        return_data.check_copy_range(&offset, max_size)?;
         let bytes = return_data.read_bytes_offset(cx, offset, max_size);
         self.copy_bytes_size_offset(cx, dest, size, bytes)
     }
@@ -792,16 +808,13 @@ impl SymMemory {
                 }
             }
             BoundedCopySize::Symbolic { size, max_size } => {
-                let output_size = size.clone();
                 if *max_size != 0 {
                     let copy_size = (*max_size).min(return_data.len());
                     let bytes = (0..copy_size)
-                        .map(|idx| {
-                            self.call_output_byte(cx, &dest, idx, Some(&output_size), return_data)
-                        })
+                        .map(|idx| self.call_output_byte(cx, &dest, idx, Some(size), return_data))
                         .collect::<Vec<_>>();
                     let bytes = SymBytes::exprs(cx, bytes);
-                    self.store_symbolic_sized_bytes(cx, dest, bytes, output_size);
+                    self.store_symbolic_sized_bytes(cx, dest, bytes, size.clone());
                 }
             }
         }
@@ -973,27 +986,6 @@ impl SymCode {
         Self { bytes, jump_table, legacy: !bytecode.is_eip7702(), symbolic_jumpdests_from: None }
     }
 
-    pub(crate) fn from_memory_offset(
-        cx: &mut SymCx,
-        memory: &SymMemory,
-        offset: SymExpr,
-        size: usize,
-    ) -> Self {
-        let bytes = memory.read_bytes_offset(cx, offset, size);
-        Self::from_bytes(cx, bytes)
-    }
-
-    pub(crate) fn from_memory_symbolic_size(
-        cx: &mut SymCx,
-        memory: &SymMemory,
-        offset: SymExpr,
-        size: SymExpr,
-        max_size: usize,
-    ) -> Self {
-        let bytes = memory.read_bytes_symbolic_size(cx, offset, size, max_size);
-        Self::from_bytes(cx, bytes)
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.bytes.len()
     }
@@ -1017,8 +1009,45 @@ impl SymCode {
         Ok(self.jump_table.is_valid(dest))
     }
 
-    pub(crate) const fn is_legacy(&self) -> bool {
-        self.legacy
+    /// If `pc` is a concrete `JUMPDEST; PUSH{0..4} target; JUMP` trampoline to a valid `JUMPDEST`
+    /// active under `spec_id`, returns `Some(target)`.
+    pub(crate) fn trampoline_target(
+        &self,
+        cx: &mut SymCx,
+        spec_id: SpecId,
+        pc: usize,
+    ) -> Option<usize> {
+        if !self.is_valid_jumpdest(pc).ok()? {
+            return None;
+        }
+        let op = self.opcode(cx, pc + 1).ok()??;
+        let (target, next_pc) = if op == opcode::PUSH0 {
+            if spec_id < SpecId::SHANGHAI {
+                return None;
+            }
+            (0usize, pc + 2)
+        } else if (opcode::PUSH1..=opcode::PUSH4).contains(&op) {
+            let len = (op - opcode::PUSH1 + 1) as usize;
+            let word = self.push_data_word(cx, pc + 2, len).as_const()?;
+            (usize::try_from(word).ok()?, pc + 2 + len)
+        } else {
+            return None;
+        };
+        let jump = self.opcode(cx, next_pc).ok()??;
+        if jump != opcode::JUMP {
+            return None;
+        }
+        self.is_valid_jumpdest(target).ok()?.then_some(target)
+    }
+
+    /// Returns the condition under which this code is an EIP-7702 delegation designator,
+    /// `0xef0100 || delegate`, or `None` when it cannot be one.
+    pub(crate) fn eip7702_designator_condition(&self, cx: &mut SymCx) -> Option<SymBoolExpr> {
+        if self.legacy || self.len() != EIP7702_BYTECODE_LEN {
+            return None;
+        }
+        let prefix = SymBytes::concrete(cx, [EIP7702_MAGIC_BYTES, &[EIP7702_VERSION]].concat());
+        self.read_bytes(cx, 0, prefix.len()).prefix_condition(cx, &prefix)
     }
 
     /// Returns the delegate of an EIP-7702 delegation designator, `0xef0100 || delegate`, as its
@@ -1027,28 +1056,21 @@ impl SymCode {
         &self,
         cx: &mut SymCx,
     ) -> Result<Option<SymBytes>, SymbolicError> {
-        if self.legacy || self.len() != EIP7702_BYTECODE_LEN {
-            return Ok(None);
-        }
-        let prefix = SymBytes::concrete(cx, vec![0xef, 0x01, 0x00]);
-        let Some(delegated) = self.read_bytes(cx, 0, prefix.len()).prefix_condition(cx, &prefix)
-        else {
+        let Some(delegated) = self.eip7702_designator_condition(cx) else {
             return Ok(None);
         };
         if delegated.as_const() != Some(true) {
             return Err(SymbolicError::Unsupported("symbolic EIP-7702 delegation"));
         }
-        Ok(Some(self.read_bytes(cx, prefix.len(), 20)))
+        Ok(Some(self.read_bytes(cx, EIP7702_MAGIC_BYTES.len() + 1, 20)))
     }
 
     pub(crate) fn opcode(&self, cx: &mut SymCx, pc: usize) -> Result<Option<u8>, SymbolicError> {
         if pc >= self.len() {
             return Ok(None);
         }
-        match self.bytes.byte(cx, pc).as_const() {
-            Some(value) => Ok(Some(value.to::<u8>())),
-            None => Err(SymbolicError::Unsupported("symbolic bytecode opcode")),
-        }
+        let value = self.bytes.byte(cx, pc).as_const();
+        Ok(Some(value.ok_or(SymbolicError::Unsupported("symbolic bytecode opcode"))?.to::<u8>()))
     }
 
     pub(crate) fn guarded_opcode(
@@ -1060,56 +1082,24 @@ impl SymCode {
             return Ok(GuardedOpcode::End);
         }
         let byte = self.bytes.byte(cx, pc);
-        match byte.as_const() {
-            Some(value) => Ok(GuardedOpcode::Concrete(value.to::<u8>())),
-            None => {
-                if let SymExprKind::Ite(condition, then_expr, else_expr) = byte.kind()
-                    && else_expr.as_const().is_some_and(|value| value.is_zero())
-                {
-                    match then_expr.as_const() {
-                        Some(value) if value.is_zero() => Ok(GuardedOpcode::Concrete(0)),
-                        Some(value) => Ok(GuardedOpcode::SymbolicSize {
-                            condition: condition.clone(),
-                            opcode: value.to::<u8>(),
-                        }),
-                        None => Err(SymbolicError::Unsupported("symbolic bytecode opcode")),
-                    }
-                } else {
-                    Err(SymbolicError::Unsupported("symbolic bytecode opcode"))
+        if let Some(value) = byte.as_const() {
+            return Ok(GuardedOpcode::Concrete(value.to::<u8>()));
+        }
+        // A code byte under a symbolic size reads as `ite(index < size, opcode, 0)`.
+        if let SymExprKind::Ite(condition, then_expr, else_expr) = byte.kind()
+            && else_expr.as_const().is_some_and(|value| value.is_zero())
+            && let Some(value) = then_expr.as_const()
+        {
+            return Ok(if value.is_zero() {
+                GuardedOpcode::Concrete(0)
+            } else {
+                GuardedOpcode::SymbolicSize {
+                    condition: condition.clone(),
+                    opcode: value.to::<u8>(),
                 }
-            }
+            });
         }
-    }
-
-    pub(crate) fn concrete_range(
-        &self,
-        cx: &mut SymCx,
-        offset: usize,
-        size: usize,
-        reason: &'static str,
-    ) -> Result<Vec<u8>, SymbolicError> {
-        if let Some(bytes) = self.bytes.as_concrete_slice() {
-            let mut out = Vec::with_capacity(size);
-            let end = offset.saturating_add(size).min(bytes.len());
-            if offset < end {
-                out.extend_from_slice(&bytes[offset..end]);
-            }
-            out.resize(size, 0);
-            return Ok(out);
-        }
-
-        let mut out = Vec::with_capacity(size);
-        for idx in 0..size {
-            if offset + idx >= self.len() {
-                out.push(0);
-                continue;
-            }
-            match self.bytes.byte(cx, offset + idx).as_const() {
-                Some(value) => out.push(value.to::<u8>()),
-                None => return Err(SymbolicError::Unsupported(reason)),
-            }
-        }
-        Ok(out)
+        Err(SymbolicError::Unsupported("symbolic bytecode opcode"))
     }
 
     pub(crate) fn read_byte_exprs(
@@ -1152,7 +1142,7 @@ impl SymCode {
         cx: &mut SymCx,
         reason: &'static str,
     ) -> Result<Vec<u8>, SymbolicError> {
-        self.concrete_range(cx, 0, self.len(), reason)
+        self.bytes.concrete_bytes(cx, reason)
     }
 }
 
@@ -1205,6 +1195,18 @@ impl SymReturnData {
         self.bytes.len()
     }
 
+    /// Fails for a constant `offset` whose `size` bytes run past the end of the return data.
+    fn check_copy_range(&self, offset: &SymExpr, size: usize) -> Result<(), SymbolicError> {
+        if let Some(offset) = offset.as_const()
+            && usize::try_from(offset)
+                .ok()
+                .is_none_or(|offset| offset.saturating_add(size) > self.len())
+        {
+            return Err(SymbolicError::Unsupported("out-of-bounds symbolic RETURNDATACOPY"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn byte(&self, cx: &mut SymCx, offset: usize) -> SymExpr {
         self.bytes.byte(cx, offset)
     }
@@ -1234,5 +1236,31 @@ impl SymReturnData {
         }
         // Like revm, CREATE stores runtime code as legacy bytecode.
         Ok(SymCode { legacy: true, ..SymCode::from_bytes(cx, self.bytes.clone()) })
+    }
+}
+
+/// Zeroes each nonzero byte of `bytes` under the condition `in_range` returns for its index,
+/// keeping a byte that `in_range` leaves out.
+fn zero_bytes_in_range(
+    cx: &mut SymCx,
+    bytes: &mut SymBytes,
+    mut in_range: impl FnMut(&mut SymCx, usize) -> Option<SymBoolExpr>,
+) {
+    let zero = SymExpr::zero(cx);
+    let mut changed = false;
+    let updated = (0..bytes.len())
+        .map(|idx| {
+            let existing = bytes.byte(cx, idx);
+            if existing.as_const().is_some_and(|value| value.is_zero()) {
+                return existing;
+            }
+            let Some(in_range) = in_range(cx, idx) else { return existing };
+            let updated = SymExpr::ite(cx, in_range, zero.clone(), existing.clone());
+            changed |= updated != existing;
+            updated
+        })
+        .collect::<Vec<_>>();
+    if changed {
+        *bytes = SymBytes::exprs(cx, updated);
     }
 }

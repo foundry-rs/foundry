@@ -10,7 +10,7 @@ use crate::{
 };
 use alloy_chains::Chain;
 use alloy_consensus::BlockHeader;
-use alloy_json_rpc::{Id, RequestPacket, ResponsePacket, ResponsePayload};
+use alloy_json_rpc::{ErrorPayload, Id, RequestPacket, ResponsePacket, ResponsePayload};
 use alloy_primitives::{
     Address, B256, Bytes, KECCAK256_EMPTY as KECCAK_EMPTY, Selector, U64, U256, keccak256,
     map::{AddressHashMap, HashMap, HashSet, U256Map, hash_map::Entry},
@@ -174,21 +174,36 @@ fn access_list_key(tx: &TransactionRequest, code_hash: B256) -> Option<AccessLis
     Some((to, selector, code_hash))
 }
 
-/// A simulation result with its key, state generation, block generation and whether it sent
+/// A simulation result with its key, state, block and provider generations, and whether it sent
 /// state overrides.
 type AccessListFuture<Err> = Pin<
-    Box<dyn Future<Output = (Result<AccessListResult, Err>, AccessListKey, u64, u64, bool)> + Send>,
+    Box<
+        dyn Future<Output = (Result<AccessListResult, Err>, AccessListKey, u64, u64, u64, bool)>
+            + Send,
+    >,
 >;
 
-/// One batch of prefetched slot reads: the value or error of each slot, with the state generation
-/// and the block the batch read at.
-type StorageBatchFuture<Err> =
-    Pin<Box<dyn Future<Output = (Vec<(Address, U256, Result<U256, Err>)>, u64, BlockId)> + Send>>;
+/// One batch of prefetched slot reads: the value or error of each slot, with the state and
+/// provider generations and the block the batch read at.
+type StorageBatchFuture<Err> = Pin<
+    Box<dyn Future<Output = (Vec<(Address, U256, Result<U256, Err>)>, u64, u64, BlockId)> + Send>,
+>;
+type RemoteCallFuture = Pin<
+    Box<
+        dyn Future<Output = (RemoteCallSender, DatabaseResult<RemoteCallResult>, (Address, Bytes))>
+            + Send,
+    >,
+>;
+
+/// The output of a [`SharedBackend::remote_call`], or the JSON-RPC error the endpoint answered
+/// the call with.
+pub type RemoteCallResult = Result<Bytes, ErrorPayload>;
 
 type AccountInfoSender = OneshotSender<DatabaseResult<AccountInfo>>;
 type StorageSender = OneshotSender<DatabaseResult<U256>>;
 type BlockHashSender = OneshotSender<DatabaseResult<B256>>;
 type FullBlockSender<N = AnyNetwork> = OneshotSender<DatabaseResult<<N as Network>::BlockResponse>>;
+type RemoteCallSender = OneshotSender<DatabaseResult<RemoteCallResult>>;
 type TransactionSender<N = AnyNetwork> =
     OneshotSender<DatabaseResult<<N as Network>::TransactionResponse>>;
 
@@ -206,8 +221,8 @@ type BlockHashData = U256Map<B256>;
 /// SupportsAccountInfo --eth_getAccountInfo err---------> SeparateRequests
 /// ```
 ///
-/// Nothing moves back to `Unchecked`. Stores are unconditional, so concurrent `Unchecked`
-/// probes may overwrite each other's outcome; the last one to finish wins.
+/// Only a new provider moves back to `Unchecked`. Stores are unconditional, so concurrent
+/// `Unchecked` probes may overwrite each other's outcome; the last one to finish wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum AccountFetchMode {
@@ -371,6 +386,7 @@ enum ProviderRequest<Err, N: Network = AnyNetwork> {
     AccessList(AccessListFuture<Err>),
     StorageBatch(StorageBatchFuture<Err>),
     AnyRequest(Box<dyn WrappedAnyRequest>),
+    RemoteCall(RemoteCallFuture),
 }
 
 /// The Request type the Backend listens for
@@ -390,6 +406,8 @@ enum BackendRequest<N: Network = AnyNetwork> {
     PrefetchAccessList(Box<(TransactionRequest, Option<StateOverride>, B256)>),
     /// Sets the pinned block to fetch data from
     SetPinnedBlock(BlockId),
+    /// Replaces the provider that fetches data
+    SetProvider(DynProvider<N>),
     /// Removes an account, or one of its storage slots, from the cache and drops prefetched values
     /// and in-flight prefetches
     Evict(Address, Option<U256>),
@@ -402,6 +420,8 @@ enum BackendRequest<N: Network = AnyNetwork> {
     UpdateBlockHash(BlockHashData),
     /// Any other request
     AnyRequest(Box<dyn WrappedAnyRequest>),
+    /// Execute a call on the endpoint
+    RemoteCall(Address, Bytes, RemoteCallSender),
 }
 
 /// Handles an internal provider and listens for requests.
@@ -434,14 +454,17 @@ pub struct BackendHandler<N: Network = AnyNetwork, B = serde_json::Value> {
     block_id: Option<BlockId>,
     /// Exact block anchoring state reads and block ancestry.
     block_anchor: Option<ForkBlock>,
-    /// Incremented whenever the pinned block changes. Keys block hashes.
+    /// Incremented whenever the pinned block or the provider changes. Keys block hashes.
     block_generation: u64,
     /// Incremented whenever the pinned block changes or prefetched state is dropped. Keys account,
     /// storage and access list requests.
     state_generation: u64,
+    /// Incremented whenever the provider changes, so that failures of the previous endpoint do
+    /// not stop prefetching from the new one.
+    provider_generation: u64,
     /// Whether block hashes are resolved in the remote EVM.
     block_hash_via_evm: Option<bool>,
-    /// The mode for fetching account data
+    /// The mode for fetching account data from the current provider.
     account_fetch_mode: Arc<SharedAccountFetchMode>,
     /// Account-loading policy fixed when this backend is created.
     account_fetch_policy: AccountFetchPolicy,
@@ -460,6 +483,8 @@ pub struct BackendHandler<N: Network = AnyNetwork, B = serde_json::Value> {
     prefetch_queue: VecDeque<(u64, Address, U256)>,
     /// Batch requests from the queue in flight.
     prefetch_batches: usize,
+    /// Outputs of the calls the endpoint executed, see [`SharedBackend::remote_call`].
+    remote_calls: HashMap<(Address, Bytes), Bytes>,
 }
 
 impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
@@ -497,6 +522,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
             block_anchor,
             block_generation: 0,
             state_generation: 0,
+            provider_generation: 0,
             block_hash_via_evm,
             account_fetch_mode: Arc::new(SharedAccountFetchMode::new(AccountFetchMode::Unchecked)),
             prefetched_accounts: Default::default(),
@@ -506,6 +532,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
             account_queue: Default::default(),
             prefetch_queue: Default::default(),
             prefetch_batches: 0,
+            remote_calls: Default::default(),
         }
     }
 
@@ -590,6 +617,19 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 self.block_anchor = None;
                 self.block_generation = self.block_generation.wrapping_add(1);
             }
+            BackendRequest::SetProvider(provider) => {
+                // Reads issued from now on must not join fetches of the previous provider.
+                self.drop_prefetched();
+                self.block_generation = self.block_generation.wrapping_add(1);
+                // What the previous endpoint supports says nothing about the new one. Its
+                // in-flight account fetches keep updating the mode they started with.
+                self.provider_generation = self.provider_generation.wrapping_add(1);
+                self.account_fetch_mode =
+                    Arc::new(SharedAccountFetchMode::new(AccountFetchMode::Unchecked));
+                self.access_list_gate.supported.store(true, Ordering::Relaxed);
+                self.access_list_gate.overrides_supported.store(true, Ordering::Relaxed);
+                self.provider = provider;
+            }
             BackendRequest::Evict(address, slot) => {
                 // In the same step, so a response already received for the old generation cannot
                 // put the old value back before the next read.
@@ -628,7 +668,36 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
             BackendRequest::AnyRequest(fut) => {
                 self.pending_requests.push(ProviderRequest::AnyRequest(fut));
             }
+            BackendRequest::RemoteCall(to, input, sender) => {
+                let key = (to, input);
+                if let Some(output) = self.remote_calls.get(&key) {
+                    let _ = sender.send(Ok(Ok(output.clone())));
+                } else {
+                    self.request_remote_call(key, sender);
+                }
+            }
         }
+    }
+
+    /// Executes `eth_call` on the endpoint's latest block.
+    fn request_remote_call(&mut self, key: (Address, Bytes), sender: RemoteCallSender) {
+        let provider = self.provider.clone();
+        let fut = Box::pin(async move {
+            let (to, input) = key.clone();
+            let tx = TransactionRequest::default().to(to).input(input.into());
+            let result = provider
+                .raw_request::<_, Bytes>("eth_call".into(), (tx, BlockId::latest()))
+                .await
+                .map(Ok)
+                .or_else(|err| match err.as_error_resp() {
+                    Some(payload) => Ok(Err(payload.clone())),
+                    None => Err(DatabaseError::AnyRequest(Arc::new(
+                        eyre::Report::from(err).wrap_err(format!("could not call {to}")),
+                    ))),
+                });
+            (sender, result, key)
+        });
+        self.pending_requests.push(ProviderRequest::RemoteCall(fut));
     }
 
     /// Simulates a call with `eth_createAccessList` at the pinned block and prefetches the
@@ -648,7 +717,9 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
             trace!(target: "backendhandler", %to, %selector, "skipping access list request");
             return;
         }
-        let (generation, block_generation) = (self.state_generation, self.block_generation);
+        let generation = self.state_generation;
+        let (block_generation, provider_generation) =
+            (self.block_generation, self.provider_generation);
         self.access_list_gate.requested.lock().insert(key);
         self.access_list_gate.record(cache);
         let with_overrides = overrides.is_some();
@@ -664,7 +735,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 .raw_request::<_, AccessListResult>("eth_createAccessList".into(), params)
                 .await
                 .map_err(Into::into);
-            (result, key, generation, block_generation, with_overrides)
+            (result, key, generation, block_generation, provider_generation, with_overrides)
         });
         self.pending_requests.push(ProviderRequest::AccessList(fut));
     }
@@ -764,6 +835,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
         trace!(target: "backendhandler", slots = slots.len(), "preparing storage batch request");
         let client = self.provider.client();
         let block_id = StateBlockId(self.block_id.unwrap_or_default());
+        let provider_generation = self.provider_generation;
         let requests = slots
             .iter()
             .map(|&(address, idx)| {
@@ -807,7 +879,7 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 .unwrap_or_else(|err| slots.iter().map(|_| Err(eyre::eyre!("{err}"))).collect());
             let values =
                 slots.into_iter().zip(values).map(|((address, idx), value)| (address, idx, value));
-            (values.collect(), generation, block_id.0)
+            (values.collect(), generation, provider_generation, block_id.0)
         });
         self.pending_requests.push(ProviderRequest::StorageBatch(fut));
     }
@@ -1373,7 +1445,9 @@ impl<N: Network, B: ForkBlockEnv> Future for BackendHandler<N, B> {
                         }
                     }
                     ProviderRequest::StorageBatch(fut) => {
-                        if let Poll::Ready((values, generation, block_id)) = fut.poll_unpin(cx) {
+                        if let Poll::Ready((values, generation, provider_generation, block_id)) =
+                            fut.poll_unpin(cx)
+                        {
                             pin.prefetch_batches -= 1;
                             let mut failed = false;
                             for (addr, idx, value) in values {
@@ -1389,7 +1463,7 @@ impl<N: Network, B: ForkBlockEnv> Future for BackendHandler<N, B> {
                                     }
                                 }
                             }
-                            if failed {
+                            if failed && provider_generation == pin.provider_generation {
                                 // A rate-limited endpoint would slow every later burst, so the
                                 // first failed batch stops prefetching for the run.
                                 debug!(target: "backendhandler", "storage batch request failed, prefetching stopped");
@@ -1475,6 +1549,7 @@ impl<N: Network, B: ForkBlockEnv> Future for BackendHandler<N, B> {
                             key,
                             generation,
                             block_generation,
+                            provider_generation,
                             with_overrides,
                         )) = fut.poll_unpin(cx)
                         {
@@ -1488,6 +1563,8 @@ impl<N: Network, B: ForkBlockEnv> Future for BackendHandler<N, B> {
                                 }
                                 // Superseded by a new pin or an eviction.
                                 Ok(_) => {}
+                                // The previous endpoint's support does not stop the new one.
+                                Err(_) if provider_generation != pin.provider_generation => {}
                                 Err(err) => {
                                     if is_unsupported_method(&err) {
                                         debug!(target: "backendhandler", %err, "endpoint does not support eth_createAccessList, prefetching stopped");
@@ -1515,6 +1592,15 @@ impl<N: Network, B: ForkBlockEnv> Future for BackendHandler<N, B> {
                     }
                     ProviderRequest::AnyRequest(fut) => {
                         if fut.poll_inner(cx).is_ready() {
+                            continue;
+                        }
+                    }
+                    ProviderRequest::RemoteCall(fut) => {
+                        if let Poll::Ready((sender, result, key)) = fut.poll_unpin(cx) {
+                            if let Ok(Ok(output)) = &result {
+                                pin.remote_calls.insert(key, output.clone());
+                            }
+                            let _ = sender.send(result);
                             continue;
                         }
                     }
@@ -1795,6 +1881,15 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         self.backend.unbounded_send(req).map_err(|e| eyre::eyre!("{:?}", e))
     }
 
+    /// Replaces the provider that fetches data, for an endpoint that serves the same chain.
+    ///
+    /// Fetches already in flight finish on the previous provider, but later reads do not wait
+    /// for them.
+    pub fn set_provider<P: Provider<N> + 'static>(&self, provider: P) -> eyre::Result<()> {
+        let req = BackendRequest::SetProvider(provider.erased());
+        self.backend.unbounded_send(req).map_err(|e| eyre::eyre!("{:?}", e))
+    }
+
     /// Returns the full block for the given block identifier
     pub fn get_full_block(&self, block: impl Into<BlockId>) -> DatabaseResult<N::BlockResponse> {
         self.blocking_mode.run(|| {
@@ -1932,40 +2027,25 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         sent
     }
 
+    fn send_update(&self, req: BackendRequest<N>) {
+        if let Err(e) = self.send_write(req) {
+            error!(target: "sharedbackend", "Failed to send update address request: {:?}", e);
+        }
+    }
+
     /// Inserts or updates data for multiple addresses
     pub fn insert_or_update_address(&self, address_data: AddressData) {
-        let req = BackendRequest::UpdateAddress(address_data);
-        let err = self.send_write(req);
-        match err {
-            Ok(_) => (),
-            Err(e) => {
-                error!(target: "sharedbackend", "Failed to send update address request: {:?}", e)
-            }
-        }
+        self.send_update(BackendRequest::UpdateAddress(address_data));
     }
 
     /// Inserts or updates data for multiple storage slots
     pub fn insert_or_update_storage(&self, storage_data: StorageData) {
-        let req = BackendRequest::UpdateStorage(storage_data);
-        let err = self.send_write(req);
-        match err {
-            Ok(_) => (),
-            Err(e) => {
-                error!(target: "sharedbackend", "Failed to send update address request: {:?}", e)
-            }
-        }
+        self.send_update(BackendRequest::UpdateStorage(storage_data));
     }
 
     /// Inserts or updates data for multiple block hashes
     pub fn insert_or_update_block_hashes(&self, block_hash_data: BlockHashData) {
-        let req = BackendRequest::UpdateBlockHash(block_hash_data);
-        let err = self.send_write(req);
-        match err {
-            Ok(_) => (),
-            Err(e) => {
-                error!(target: "sharedbackend", "Failed to send update address request: {:?}", e)
-            }
-        }
+        self.send_update(BackendRequest::UpdateBlockHash(block_hash_data));
     }
 
     /// Returns any arbitrary request on the provider
@@ -1982,6 +2062,22 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
             }));
             self.backend.unbounded_send(req)?;
             rx.recv()?.map_err(|err| DatabaseError::AnyRequest(Arc::new(err)))
+        })
+    }
+
+    /// Executes `eth_call` to `to` with `input` on the endpoint's latest block and returns the
+    /// output, or the JSON-RPC error the endpoint answers with.
+    ///
+    /// This is for calls the fork cannot execute itself, such as precompiles that read state the
+    /// endpoint keeps outside the EVM and serves only for its head. Outputs are kept in memory
+    /// for as long as the backend runs, so equal calls return equal outputs, and are not written
+    /// to the cache file. Errors are not kept.
+    pub fn remote_call(&self, to: Address, input: Bytes) -> DatabaseResult<RemoteCallResult> {
+        self.blocking_mode.run(|| {
+            let (sender, rx) = oneshot_channel();
+            let req = BackendRequest::RemoteCall(to, input, sender);
+            self.backend.unbounded_send(req)?;
+            rx.recv()?
         })
     }
 
@@ -2965,6 +3061,29 @@ mod tests {
         assert_eq!(rpc.calls(), [json!(["foo_callCustomMethod", ["0001"]])]);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_call_keeps_outputs_but_not_errors() {
+        let (to, rejected) = (Address::with_last_byte(1), Address::with_last_byte(2));
+        let rpc = MockRpc::new(move |method, params| match method {
+            "eth_call" if params[0]["to"] == json!(to) => Ok(json!("0xffee")),
+            "eth_call" => Err(json!({"code": -32003, "message": "rejected"})),
+            _ => Err(unsupported(method)),
+        });
+        let backend = rpc.backend(rpc.meta(), Some(BlockId::number(7))).await;
+        let input = Bytes::from_static(&[1]);
+
+        for _ in 0..2 {
+            let output = backend.remote_call(to, input.clone()).unwrap().unwrap();
+            assert_eq!(output, Bytes::from_static(&[0xff, 0xee]));
+            let error = backend.remote_call(rejected, input.clone()).unwrap().unwrap_err();
+            assert_eq!((error.code, &*error.message), (-32003, "rejected"));
+        }
+
+        // The pinned block does not apply, and only the answered call is read once.
+        let call = |to| json!(["eth_call", [{"to": to, "input": input}, "latest"]]);
+        assert_eq!(rpc.calls(), [call(to), call(rejected), call(rejected)]);
+    }
+
     /// Answers account and storage reads with 42 and `eth_createAccessList` with `access_list`.
     /// With `failing_slot`, storage reads inside batch requests wait until its flag is set, and
     /// the read of that slot fails, like a rate-limited member of a prefetch batch.
@@ -3306,25 +3425,22 @@ mod tests {
         assert_eq!(*new_value.get().unwrap().as_ref().unwrap(), U256::from(2));
     }
 
+    fn seed_cached_slot(backend: &Backend, target: Address, value: u64) {
+        let db = backend.cache.0.db();
+        db.storage.write().entry(target).or_default().insert(U256::ZERO, U256::from(value));
+    }
+
     /// A cached account or slot is served without a round trip to the handler: this handler is
     /// never polled, so a read that went to it would not return.
     #[tokio::test(flavor = "multi_thread")]
     async fn cached_reads_skip_the_handler() {
         let target = Address::with_last_byte(1);
-        let rpc = MockRpc::new(|method, _| Err(unsupported(method)));
+        let rpc = MockRpc::rejecting();
         let db = BlockchainDb::new(rpc.meta(), None);
         let (backend, _handler) = Backend::new(rpc.provider(), db, Some(123.into()));
         let account = AccountInfo { balance: U256::from(7), ..Default::default() };
         backend.cache.0.db().accounts.write().insert(target, account.clone());
-        backend
-            .cache
-            .0
-            .db()
-            .storage
-            .write()
-            .entry(target)
-            .or_default()
-            .insert(U256::ZERO, U256::from(9));
+        seed_cached_slot(&backend, target, 9);
 
         let reader = backend.clone();
         let (cached_account, cached_slot) = tokio::time::timeout(
@@ -3348,18 +3464,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn read_after_a_cache_write_waits_for_the_handler() {
         let target = Address::with_last_byte(1);
-        let rpc = MockRpc::new(|method, _| Err(unsupported(method)));
+        let rpc = MockRpc::rejecting();
         let db = BlockchainDb::new(rpc.meta(), None);
         let (backend, mut handler) = Backend::new(rpc.provider(), db, Some(123.into()));
-        backend
-            .cache
-            .0
-            .db()
-            .storage
-            .write()
-            .entry(target)
-            .or_default()
-            .insert(U256::ZERO, U256::from(1));
+        seed_cached_slot(&backend, target, 1);
 
         let mut slots = StorageInfo::default();
         slots.insert(U256::ZERO, U256::from(2));
@@ -3395,19 +3503,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn reads_fail_once_the_handler_is_gone() {
         let target = Address::with_last_byte(1);
-        let rpc = MockRpc::new(|method, _| Err(unsupported(method)));
+        let rpc = MockRpc::rejecting();
         let db = BlockchainDb::new(rpc.meta(), None);
         let (backend, handler) = Backend::new(rpc.provider(), db, Some(123.into()));
         backend.cache.0.db().accounts.write().insert(target, AccountInfo::default());
-        backend
-            .cache
-            .0
-            .db()
-            .storage
-            .write()
-            .entry(target)
-            .or_default()
-            .insert(U256::ZERO, U256::from(9));
+        seed_cached_slot(&backend, target, 9);
         drop(handler);
 
         backend.evict(target, None);
@@ -3422,5 +3522,106 @@ mod tests {
         assert!(matches!(account, Err(DatabaseError::Send(_))), "{account:?}");
         assert!(matches!(slot, Err(DatabaseError::Send(_))), "{slot:?}");
         assert_eq!(backend.pending_writes.load(Ordering::Acquire), 0);
+    }
+
+    /// A read after `set_provider` does not wait for a fetch in flight on the previous endpoint,
+    /// which may never answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reads_after_set_provider_skip_fetches_of_previous_endpoint() {
+        let (old_hash, new_hash) = (B256::with_last_byte(1), B256::with_last_byte(2));
+        let (held_tx, held_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let old = MockRpc::new(move |method, _| match method {
+            "eth_getBlockByNumber" => {
+                held_tx.send(()).unwrap();
+                release_rx.lock().recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(block(10, old_hash, B256::ZERO))
+            }
+            _ => Err(unsupported(method)),
+        });
+        let new = MockRpc::new(move |method, _| match method {
+            "eth_getBlockByNumber" => Ok(block(10, new_hash, B256::ZERO)),
+            _ => Err(unsupported(method)),
+        });
+        let meta = old.meta().set_chain(Chain::mainnet());
+        let backend = old.backend(meta, None).await.with_blocking_mode(BlockingMode::Block);
+
+        let held = std::thread::spawn({
+            let backend = backend.clone();
+            move || backend.block_hash(10)
+        });
+        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        backend.set_provider(new.provider()).unwrap();
+        let reader = backend.clone();
+        let read = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || reader.block_hash(10)),
+        )
+        .await
+        .expect("read joined the previous endpoint's fetch")
+        .unwrap();
+        assert_eq!(read.unwrap(), new_hash);
+        assert_eq!(new.counts(), json!({"eth_getBlockByNumber": 1}));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(held.join().unwrap().unwrap(), old_hash);
+    }
+
+    /// What the handler learned about the previous endpoint does not apply to the new one, even
+    /// when the previous endpoint answers after `set_provider`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn set_provider_probes_the_new_endpoint() {
+        let target = Address::with_last_byte(1);
+        let (release, rejected) =
+            (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (release2, rejected2) = (Arc::clone(&release), Arc::clone(&rejected));
+        // Lacks `eth_getAccountInfo` and access lists, and rejects state overrides. Holds the
+        // rejection of selector `0xbb` until released.
+        let old = MockRpc::concurrent(move |method, params| match method {
+            "eth_getBalance" | "eth_getTransactionCount" => Ok(json!("0x1")),
+            "eth_getCode" => Ok(json!("0x")),
+            "eth_createAccessList" if params.as_array().unwrap().len() > 2 => {
+                Err(json!({"code": -32602, "message": "too many arguments"}))
+            }
+            "eth_createAccessList" => {
+                if params[0]["input"].as_str().unwrap().starts_with("0xbb") {
+                    wait_until("release", &|| release2.load(Ordering::Relaxed));
+                    rejected2.store(true, Ordering::Relaxed);
+                }
+                Err(unsupported(method))
+            }
+            _ => Err(unsupported(method)),
+        });
+        // Serves accounts only through `eth_getAccountInfo`.
+        let new = MockRpc::new(|method, _| match method {
+            "eth_getAccountInfo" => Ok(json!({"balance": "0x2a", "nonce": "0x0", "code": "0x"})),
+            _ => Err(unsupported(method)),
+        });
+        let backend = old.backend(old.meta(), None).await.with_blocking_mode(BlockingMode::Block);
+        let probe = access_list_call(target, 0xcc);
+
+        assert_eq!(backend.account(target).unwrap().unwrap().balance, U256::from(1));
+        backend.prefetch_access_list(access_list_call(target, 0xbb), None, B256::ZERO);
+        wait_until("held simulation", &|| {
+            old.calls.lock().iter().any(|call| call[0] == "eth_createAccessList")
+        });
+        let overrides = StateOverride::default();
+        backend.prefetch_access_list(access_list_call(target, 0xaa), Some(overrides), B256::ZERO);
+        wait_until("override rejection", &|| !backend.wants_access_list(&probe, B256::ZERO, true));
+        backend.prefetch_access_list(access_list_call(target, 0xdd), None, B256::ZERO);
+        wait_until("rejection", &|| !backend.wants_access_list(&probe, B256::ZERO, false));
+
+        backend.set_provider(new.provider()).unwrap();
+        wait_until("reset", &|| backend.wants_access_list(&probe, B256::ZERO, true));
+        // Only a new probe reaches `eth_getAccountInfo`, the one method the new endpoint serves.
+        let other = Address::with_last_byte(2);
+        assert_eq!(backend.account(other).unwrap().unwrap().balance, U256::from(42));
+
+        // A late rejection from the previous endpoint does not stop simulations on the new one.
+        release.store(true, Ordering::Relaxed);
+        wait_until("late rejection", &|| rejected.load(Ordering::Relaxed));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(backend.wants_access_list(&probe, B256::ZERO, true));
     }
 }

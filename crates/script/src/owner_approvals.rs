@@ -37,8 +37,8 @@ use foundry_common::{
     tempo::{
         configurable_account::{
             ConfigurableAccountOwnerKey, combine_approvals, decode_unsigned_tx, has_config,
-            parse_owner_signature, prepare_request, select_owners, simulation_spec,
-            stored_owner_keys, updates_config,
+            parse_owner_signature, prepare_request, select_owners, stored_owner_keys,
+            updates_config,
         },
         resolve_and_set_fee_token,
     },
@@ -52,7 +52,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use tempo_alloy::TempoNetwork;
+use tempo_alloy::{TempoNetwork, rpc::ConfigurableAccountSimulationSpec};
 use tempo_primitives::{
     TempoTxEnvelope,
     transaction::{
@@ -75,18 +75,20 @@ const GAS_CAP_HINT: &str = "the node may cap the gas of a whole simulation reque
 pub struct OfflineOwners {
     pub(crate) account: Address,
     pub(crate) config: ConfigurableAccountConfig,
+    /// The largest quorum, which gas estimation models: the owners that will approve are not
+    /// known yet.
+    pub(crate) quorum: ConfigurableAccountSimulationSpec,
     /// The local owner keys, which approve when the transactions are saved.
     pub(crate) keys: Vec<ConfigurableAccountOwnerKey>,
 }
 
 impl OfflineOwners {
-    /// Makes `tx` a Tempo transaction from the account. The owners that will approve are not
-    /// known yet, so its gas models the largest quorum.
+    /// Makes `tx` a Tempo transaction from the account.
     fn prepare_request<N: Network>(&self, tx: &mut N::TransactionRequest)
     where
         N::TransactionRequest: FoundryTransactionBuilder<N>,
     {
-        prepare_request::<N>(tx, self.account, simulation_spec(self.account, &self.config, &[]));
+        prepare_request::<N>(tx, self.account, self.quorum.clone());
     }
 }
 
@@ -287,7 +289,6 @@ where
                     provider,
                     gas_estimate_multiplier,
                     hardfork,
-                    false,
                     false,
                     None,
                 )
@@ -704,8 +705,8 @@ where
     let keys = signers
         .iter()
         .cloned()
-        .chain(tempo.configurable.owner_signers().await?.into_iter().map(Arc::new))
         .map(ConfigurableAccountOwnerKey::Wallet)
+        .chain(tempo.configurable.owner_keys().await?)
         .collect::<Vec<_>>();
     for deployment in sequence.sequences_mut() {
         let chain = deployment.chain;
@@ -895,13 +896,13 @@ where
     lines.push(
         "\nEach owner signs every digest without hashing it again, with `cast wallet sign \
          --no-hash <DIGEST>` and their wallet options (`--p256 --private-key <KEY>` for a raw \
-         P-256 owner), or with a passkey: a WebAuthn assertion whose challenge is the digest, \
-         saved as JSON with the credential's public key. Then send \
-         the transactions by running the same command with `--resume` instead of `--broadcast`, \
-         adding `--tempo.owner-signature <SIGNATURE>` for each approval. An owner can also \
-         resume with their own key, given with `--tempo.owner`, `--private-key` or a keystore, \
-         which approves the transactions directly. Approvals are kept once given, so they can be \
-         collected over several runs."
+         P-256 owner, `--key-type <TYPE> --private-key <KEY>` for a post-quantum owner), or with \
+         a passkey: a WebAuthn assertion whose challenge is the digest, saved as JSON with the \
+         credential's public key. Then send the transactions by running the same command with \
+         `--resume` instead of `--broadcast`, adding `--tempo.owner-signature <SIGNATURE>` for \
+         each approval. An owner can also resume with their own key, given with `--tempo.owner`, \
+         `--private-key` or a keystore, which approves the transactions directly. Approvals are \
+         kept once given, so they can be collected over several runs."
             .to_string(),
     );
     Ok(lines.join("\n"))

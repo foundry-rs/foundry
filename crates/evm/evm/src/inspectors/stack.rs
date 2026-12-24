@@ -24,7 +24,7 @@ use foundry_cheatcodes::{
 use foundry_common::{compile::Analysis, sh_warn};
 use foundry_config::FuzzCorpusConfig;
 use foundry_evm_core::{
-    backend::transaction_error,
+    backend::{Backend, DatabaseError, transaction_error},
     constants::{CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER_CODEHASH},
     evm::{
         BlockEnvFor, DestructedAccount, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, ExecutedNested,
@@ -39,8 +39,8 @@ use foundry_evm_core::{
     utils::tx_warm_addresses,
 };
 use foundry_evm_coverage::HitMaps;
-use foundry_evm_networks::arbitrum;
-use foundry_evm_traces::{SparsedTraceArena, TraceRequirements};
+use foundry_evm_networks::{arbitrum, hyperevm};
+use foundry_evm_traces::{SparsedTraceArena, TraceRequirements, TransientStorageTracer};
 use std::{
     mem,
     ops::{Deref, DerefMut},
@@ -245,63 +245,42 @@ impl<BLOCK: Clone> InspectorStackBuilder<BLOCK> {
     where
         BLOCK: Into<BlockEnvFor<FEN>>,
     {
-        let Self {
-            analysis,
-            block,
-            gas_price,
-            cheatcodes,
-            fuzzer,
-            trace_requirements,
-            logs,
-            line_coverage,
-            print,
-            chisel_state,
-            enable_isolation,
-            fork_prefetch,
-            tempo_labels,
-            extra_cheatcode_addresses,
-            wallets,
-            create2_deployer,
-        } = self;
         let mut stack = InspectorStack::new();
-        // inspectors
-        if let Some(config) = cheatcodes {
+        if let Some(config) = self.cheatcodes {
             let mut cheatcodes = Cheatcodes::new(config);
-            cheatcodes.set_extra_cheatcode_addresses(extra_cheatcode_addresses);
-            // Set analysis capabilities if they are provided
-            if let Some(analysis) = analysis {
+            cheatcodes.set_extra_cheatcode_addresses(self.extra_cheatcode_addresses);
+            if let Some(analysis) = self.analysis {
                 stack.set_analysis(analysis.clone());
                 cheatcodes.core.set_analysis(CheatcodeAnalysis::new(analysis));
             }
-            // Set wallets if they are provided
-            if let Some(wallets) = wallets {
+            if let Some(wallets) = self.wallets {
                 cheatcodes.core.set_wallets(wallets);
             }
             stack.set_cheatcodes(cheatcodes);
         }
 
-        if let Some(fuzzer) = fuzzer {
+        if let Some(fuzzer) = self.fuzzer {
             stack.set_fuzzer(fuzzer);
         }
-        if let Some(chisel_state) = chisel_state {
+        if let Some(chisel_state) = self.chisel_state {
             stack.set_chisel(chisel_state);
         }
-        stack.collect_line_coverage(line_coverage.unwrap_or(false));
-        stack.collect_logs(logs);
-        stack.print(print.unwrap_or(false));
-        stack.tracing_requirements(trace_requirements);
+        stack.collect_line_coverage(self.line_coverage.unwrap_or(false));
+        stack.collect_logs(self.logs);
+        stack.print(self.print.unwrap_or(false));
+        stack.tracing_requirements(self.trace_requirements);
 
-        stack.enable_isolation(enable_isolation);
-        stack.fork_prefetch(fork_prefetch);
-        stack.inner.tempo_labels = tempo_labels;
-        stack.set_extra_cheatcode_addresses(extra_cheatcode_addresses);
-        stack.set_create2_deployer(create2_deployer);
+        stack.enable_isolation(self.enable_isolation);
+        stack.fork_prefetch(self.fork_prefetch);
+        stack.inner.tempo_labels = self.tempo_labels;
+        stack.set_extra_cheatcode_addresses(self.extra_cheatcode_addresses);
+        stack.set_create2_deployer(self.create2_deployer);
 
-        // environment, must come after all of the inspectors
-        if let Some(block) = block {
+        // Install the environment after all inspectors.
+        if let Some(block) = self.block {
             stack.set_block(block.into());
         }
-        if let Some(gas_price) = gas_price {
+        if let Some(gas_price) = self.gas_price {
             stack.set_gas_price(gas_price);
         }
 
@@ -460,6 +439,7 @@ pub struct InspectorStackInner {
     pub script_execution_inspector: Option<Box<ScriptExecutionInspector>>,
     pub tempo_labels: Option<Box<TempoLabels>>,
     pub tracer: Option<Box<TracingInspector>>,
+    pub transient_storage_tracer: Option<Box<TransientStorageTracer>>,
 
     // FoundryInspectorExt and other internal data.
     /// Whether to collect sancov edge coverage from instrumented native crates.
@@ -475,6 +455,8 @@ pub struct InspectorStackInner {
     /// inspector.
     pub instrumented_cmp_log: bool,
     pub enable_isolation: bool,
+    /// Move labels out of disposable cheatcode state when collecting the call result.
+    pub(crate) take_labels: bool,
     /// Whether calls into fork contracts prefetch the remote state they are about to read, see
     /// [`Backend::prefetch_call`](foundry_evm_core::backend::Backend::prefetch_call).
     pub fork_prefetch: bool,
@@ -541,6 +523,10 @@ pub struct InspectorStackInner {
     /// The opcodes at which a step hook runs: every stepped opcode but the ones that only poll
     /// the cancellation. Refreshed with [`Self::cheat_steps`].
     hooked_steps: OpcodeSet,
+    /// The opcodes that the line coverage fast path in `step_hooks` leaves to the other hooks: all
+    /// of them unless line coverage is the only step inspector without a `step_end` hook.
+    /// Refreshed with [`Self::cheat_steps`].
+    line_coverage_slow_steps: OpcodeSet,
     /// Which hooks stepped the running instruction, as [`STEPPED_STATIC`] and [`STEPPED_CHEAT`].
     stepped: u8,
     /// [`Self::stepped`] of the instruction that made each message in flight. The frames of a
@@ -1043,7 +1029,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         } else {
             self.debug_recorder = None;
         }
-        self.refresh_static_opcode_dispatch();
+        self.refresh_tracing();
     }
 
     /// Replaces the tracer, such as with one taken before changing the trace requirements.
@@ -1056,6 +1042,15 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
             self.revert_diag = Some(Default::default());
         }
         self.tracer = tracer;
+        self.refresh_tracing();
+    }
+
+    fn refresh_tracing(&mut self) {
+        if self.tracer.as_ref().is_some_and(|t| t.config().record_state_diff) {
+            self.transient_storage_tracer.get_or_insert_with(Default::default);
+        } else {
+            self.transient_storage_tracer = None;
+        }
         self.refresh_static_opcode_dispatch();
     }
 
@@ -1095,7 +1090,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
                     edge_coverage,
                     log_collector,
                     tempo_labels,
+                    take_labels,
                     tracer,
+                    transient_storage_tracer,
                     revert_diag,
                     reverter,
                     ..
@@ -1104,6 +1101,8 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
 
         let trace_diagnostics =
             revert_diag.map(|revert_diag| revert_diag.into_diagnostics()).unwrap_or_default();
+        let transient_storage =
+            transient_storage_tracer.map(|transient| transient.changes).unwrap_or_default();
 
         let traces = tracer.map(|tracer| tracer.into_traces()).map(|arena| {
             let ignored = cheatcodes
@@ -1124,6 +1123,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
                 arena,
                 ignored,
                 diagnostics: trace_diagnostics,
+                transient_storage,
                 debug_steps: debug_recorder.as_deref_mut().map(DebugRecorder::finish),
             };
             traces.lift_single_top_level_call();
@@ -1140,8 +1140,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         InspectorData {
             logs: log_collector.and_then(|logs| logs.into_captured_logs()).unwrap_or_default(),
             labels: {
-                let mut labels =
-                    cheatcodes.as_ref().map(|c| c.core.labels.clone()).unwrap_or_default();
+                let mut labels = match &mut cheatcodes {
+                    Some(c) if take_labels => std::mem::take(&mut c.core.labels),
+                    Some(c) => c.core.labels.clone(),
+                    None => Default::default(),
+                };
                 if let Some(tempo_labels) = tempo_labels {
                     labels.extend(tempo_labels.labels);
                 }
@@ -1232,6 +1235,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let backend = Some(&mut *self.backend);
         let cheats = self.cheatcodes.as_deref_mut();
         'inspectors: {
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.exit_node();
+            }
             if let Some(tracer) = &mut self.inner.tracer
                 && changed!(
                     result,
@@ -1296,6 +1302,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 )
             {
                 break 'inspectors;
+            }
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.exit_node();
             }
             if let Some(tracer) = &mut self.inner.tracer
                 && changed!(
@@ -1638,6 +1647,14 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             cheats.root_call_target = root_call_target;
         }
 
+        // Other errors, such as a nonce overflow, also reject transactions without value. Custom
+        // handlers report their payment rejections as external errors.
+        if let Err(err @ (HandlerError::InsufficientFunds { .. } | HandlerError::External(_))) =
+            &executed
+            && let Some(cheats) = self.cheatcodes.as_deref_mut()
+        {
+            cheats.record_payment_failure(message, err);
+        }
         let executed = match executed {
             Ok(executed) => executed,
             // An underfunded create fails in its frame, without a nonce increment,
@@ -1648,6 +1665,12 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                     outcome.gas.spend_all();
                 }
                 return outcome;
+            }
+            // A failed fork read, such as an endpoint error, stops the running transaction as it
+            // would without isolation, instead of becoming a revert the caller can handle.
+            Err(HandlerError::Database(error)) if error.is_fatal() => {
+                let _ = interp.fail(error);
+                return not_executed(Bytes::new());
             }
             // Should we match, encode and propagate error as a revert reason?
             Err(_) => return not_executed(Bytes::new()),
@@ -1811,6 +1834,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
     /// Invoked at the beginning of a new top-level frame, at the EVM's initial call depth.
     fn top_level_frame_start(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         warm_arbitrum_system_contract::<FEN>(interp);
+        warm_hyperevm_read_precompiles::<FEN>(interp);
         // A transaction that ended with an error skipped the end hooks that pop the suspended
         // steps; keep only the entry this frame's message just pushed.
         let stale = self.inner.suspended_stepped.len().saturating_sub(1);
@@ -1876,6 +1900,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             return false;
         };
         warm_arbitrum_system_contract::<FEN>(interp);
+        warm_hyperevm_read_precompiles::<FEN>(interp);
         if let Some(origin) = root.origin {
             interp.host().tx_env_mut().origin = origin;
         }
@@ -1950,13 +1975,27 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
     /// instructions stepped only for the poll return from here without a call.
     #[inline(always)]
     fn step_hooks(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
-        if self.inner.hooked_steps.contains(interp.opcode()) {
+        let opcode = interp.opcode();
+        if self.inner.hooked_steps.contains(opcode) {
+            // Line coverage steps every opcode, so most of them reach only its hook. This mirrors
+            // what `step_hooks_slow` does for such an opcode. While a storage hook can run, the
+            // cheatcodes step every opcode, so none of them comes here.
+            let inner = &mut *self.inner;
+            if !inner.line_coverage_slow_steps.contains(opcode)
+                && let Some(line_coverage) = inner.line_coverage.as_deref_mut()
+            {
+                inner.stepped = 0;
+                return Inspector::<TypesFor<FEN>>::step(line_coverage, interp);
+            }
             return self.step_hooks_slow(interp);
         }
         self.inner.stepped = 0;
     }
 
     /// Runs the step hooks of the inspectors that step the instruction.
+    ///
+    /// The line coverage fast path in [`Self::step_hooks`] mirrors this for the opcodes that only
+    /// line coverage steps, so work added here for those opcodes must be added there too.
     #[inline(never)]
     fn step_hooks_slow(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         // Most instructions stepped for the cheatcodes skip the other inspectors.
@@ -1995,6 +2034,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                     ],
                     |inspector| Inspector::<TypesFor<FEN>>::step(&mut **inspector, interp),
                 );
+                if let Some(tracer) = inner.tracer.as_deref()
+                    && let Some(transient) = inner.transient_storage_tracer.as_deref_mut()
+                {
+                    transient.start_step(interp, tracer);
+                }
             } else if let Some(script) = inner.script_execution_inspector.as_deref_mut() {
                 Inspector::<TypesFor<FEN>>::step(script, interp);
             }
@@ -2046,6 +2090,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 ],
                 |inspector| Inspector::<TypesFor<FEN>>::step_end(&mut **inspector, interp),
             );
+            if let Some(transient) = inner.transient_storage_tracer.as_deref_mut() {
+                transient.end_step(interp);
+            }
         }
 
         if self.inner.stepped & STEPPED_CHEAT != 0
@@ -2065,11 +2112,16 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let inner = &mut *self.inner;
         inner.cheat_steps = hook_steps;
         inner.cheat_records_branches = records_branches;
-        (inner.static_steps, inner.static_end_steps) = inner.static_steps::<FEN>();
+        let (static_steps, static_end_steps, line_coverage_only) = inner.static_steps::<FEN>();
+        (inner.static_steps, inner.static_end_steps) = (static_steps, static_end_steps);
         inner.hooked_steps = hook_steps.union(inner.static_steps);
+        let mut slow_steps = hook_steps.union(inner.static_end_steps);
         if records_branches {
             inner.hooked_steps.insert(op::JUMPI);
+            slow_steps.insert(op::JUMPI);
         }
+        inner.line_coverage_slow_steps =
+            if line_coverage_only { slow_steps } else { OpcodeSet::ALL };
     }
 
     /// Saves which hooks stepped the instruction that makes a message, before the frames of the
@@ -2340,6 +2392,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             self.inner
                 .pending_call_traces
                 .push(PendingCallTrace { trace_idx, executed_address: None });
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.enter_node(trace_idx);
+            }
             if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
                 revert_diag.set_trace_node(trace_idx);
             }
@@ -2416,6 +2471,12 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             message,
             self.backend.backend().active_fork_block_number(),
         ) {
+            return Some(outcome);
+        }
+
+        if let Some(outcome) =
+            handle_hyperevm_read_precompile::<FEN>(interp, message, self.backend.backend())
+        {
             return Some(outcome);
         }
 
@@ -2536,6 +2597,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             crate::utils::cold_path();
             let output = Inspector::<TypesFor<FEN>>::create(tracer, interp, message);
             let trace_idx = tracer.traces().nodes().len() - 1;
+            if let Some(transient) = self.inner.transient_storage_tracer.as_deref_mut() {
+                transient.enter_node(trace_idx);
+            }
             if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
                 revert_diag.set_trace_node(trace_idx);
             }
@@ -2661,6 +2725,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
                 host,
             )
         });
+        if let Some(cheats) = self.cheatcodes.as_deref_mut() {
+            cheats.selfdestruct_hook(contract, target, value);
+        }
     }
 }
 
@@ -2772,11 +2839,12 @@ impl InspectorStackInner {
     }
 
     /// Returns the union of the opcodes of every inspector the step hooks call besides the
-    /// cheatcodes, and the part of it that the inspectors the `step_end` hook calls step. An
-    /// inspector that does not declare its opcodes steps all of them.
-    fn static_steps<FEN: FoundryEvmNetwork>(&self) -> (OpcodeSet, OpcodeSet) {
+    /// cheatcodes, the part of it that the inspectors the `step_end` hook calls step, and whether
+    /// line coverage is the only step inspector without a `step_end` hook. An inspector that does
+    /// not declare its opcodes steps all of them.
+    fn static_steps<FEN: FoundryEvmNetwork>(&self) -> (OpcodeSet, OpcodeSet, bool) {
         if !self.has_static_step_inspectors && !self.has_static_step_end_inspectors {
-            return (OpcodeSet::EMPTY, OpcodeSet::EMPTY);
+            return (OpcodeSet::EMPTY, OpcodeSet::EMPTY, false);
         }
         let step_end_inspectors: [Option<&dyn Inspector<TypesFor<FEN>>>; 5] = [
             self.tracer.as_deref().map(|i| i as _),
@@ -2800,7 +2868,10 @@ impl InspectorStackInner {
             steps
         };
         let end_steps = union(OpcodeSet::EMPTY, &step_end_inspectors);
-        (union(end_steps, &step_inspectors), end_steps)
+        // Matches the whole array, so that adding an inspector to it fails to compile until this
+        // accounts for it.
+        let line_coverage_only = matches!(step_inspectors, [None, Some(_), None]);
+        (union(end_steps, &step_inspectors), end_steps, line_coverage_only)
     }
 
     /// Derive the next `--batch` CREATE2 salt and advance the per-batch counter.
@@ -3065,11 +3136,72 @@ fn handle_arbitrum_system_call<FEN: FoundryEvmNetwork>(
     Some(result)
 }
 
+/// Warms HyperEVM's read precompiles, as the chain does, on HyperEVM chains.
+fn warm_hyperevm_read_precompiles<FEN: FoundryEvmNetwork>(
+    interp: &mut InterpreterFor<'_, '_, FEN>,
+) {
+    let evm = interp.host();
+    if !hyperevm::is_hyperevm_chain(evm.version().chain_id) {
+        return;
+    }
+    for address in hyperevm::read_precompiles() {
+        evm.state_mut().prewarm(&address);
+    }
+}
+
+/// Answers HyperEVM's read precompiles from the endpoint of the active fork.
+///
+/// They return HyperCore state, which the fork does not have. Code at the address, such as a mock
+/// a test etched, runs instead. The single `STOP` that `vm.mockCall` etches at an address without
+/// code does not count, so inputs it does not mock still reach the endpoint.
+fn handle_hyperevm_read_precompile<FEN: FoundryEvmNetwork>(
+    interp: &mut InterpreterFor<'_, '_, FEN>,
+    message: &MessageFor<FEN>,
+    backend: &Backend<FEN>,
+) -> Option<MessageResultFor<FEN>> {
+    let address = message.call_target;
+    if !hyperevm::is_read_precompile(address)
+        || !matches!(message.code.original_byte_slice(), [] | [0x00])
+        || !hyperevm::is_hyperevm_chain(interp.host().version().chain_id)
+    {
+        return None;
+    }
+    let input = Bytes::copy_from_slice(message.input.as_bytes(interp.memory()));
+    let input_len = input.len();
+    let output = match backend.hyperevm_read_precompile(address, input)? {
+        // The chain has no precompile at an address that answers without data.
+        Ok(Some(output)) if output.is_empty() => return None,
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            let mut result = message_result(message, InstrStop::PrecompileError, Bytes::new());
+            result.gas.spend_all();
+            return Some(result);
+        }
+        // The endpoint could not answer, which says nothing about the call, so execution stops
+        // like on any other failed fork read instead of letting the caller handle a revert.
+        Err(err) => {
+            let err = err.wrap_err(format!("failed to read HyperEVM precompile {address}"));
+            let err = DatabaseError::AnyRequest(Arc::new(err));
+            let _ = interp.fail(evm2::DatabaseError::new(err, true));
+            return Some(message_result(message, InstrStop::Revert, Bytes::new()));
+        }
+    };
+
+    let gas_cost = hyperevm::read_precompile_gas(input_len, output.len());
+    if message.gas_limit < gas_cost {
+        let mut result = message_result(message, InstrStop::PrecompileOOG, Bytes::new());
+        result.gas.spend_all();
+        return Some(result);
+    }
+    let mut result = message_result(message, InstrStop::Return, output);
+    let _ = result.gas.spend(gas_cost);
+    Some(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::executors::default_env;
-    use foundry_evm_core::backend::Backend;
     use foundry_evm_traces::InternalTraceMode;
 
     #[test]
@@ -3118,6 +3250,43 @@ mod tests {
         assert!(stack.inner.has_static_step_inspectors);
         stack.collect_edge_coverage(false);
         assert!(!stack.inner.has_static_step_inspectors);
+    }
+
+    #[test]
+    fn line_coverage_fast_path_leaves_other_hooks_their_opcodes() {
+        let mut backend = Backend::spawn(None, default_env::<EthEvmNetwork>()).unwrap();
+        let mut slow_steps = |stack: &mut InspectorStack| {
+            stack.as_inspector(&mut backend).refresh_cheat_steps();
+            stack.inner.line_coverage_slow_steps
+        };
+        let set = |opcodes: &[u8]| opcodes.iter().copied().collect::<OpcodeSet>();
+        let mut stack = InspectorStack::<EthEvmNetwork>::new();
+        assert_eq!(slow_steps(&mut stack), OpcodeSet::ALL);
+        stack.collect_line_coverage(true);
+        assert_eq!(slow_steps(&mut stack), OpcodeSet::EMPTY);
+
+        // `step_end` inspectors and the cheatcodes keep the opcodes they step.
+        stack.tracing_requirements(TraceRequirements::none().with_calls(true));
+        assert_eq!(slow_steps(&mut stack), set(&[op::REVERT, op::EXTCODESIZE]));
+        stack.set_cheatcodes(Cheatcodes::new(Default::default()));
+        stack.cheatcodes.as_mut().unwrap().recording_accesses = true;
+        assert_eq!(
+            slow_steps(&mut stack),
+            set(&[op::REVERT, op::EXTCODESIZE, op::SLOAD, op::SSTORE])
+        );
+        stack.cheatcodes.as_mut().unwrap().recording_accesses = false;
+        stack.collect_failure_provenance(true);
+        assert_eq!(
+            slow_steps(&mut stack),
+            set(&[op::JUMPI, op::REVERT, op::INVALID, op::EXTCODESIZE])
+        );
+
+        // Another inspector without a `step_end` hook takes every opcode.
+        stack.collect_edge_coverage(true);
+        assert_eq!(slow_steps(&mut stack), OpcodeSet::ALL);
+        stack.collect_edge_coverage(false);
+        stack.script(Address::with_last_byte(1));
+        assert_eq!(slow_steps(&mut stack), OpcodeSet::ALL);
     }
 
     #[test]
@@ -3185,8 +3354,24 @@ mod tests {
 
         stack.tracing_requirements(TraceRequirements::none().with_all_steps(true));
         assert_eq!(steps(&mut stack), OpcodeSet::ALL);
+        // A state diff steps storage and transient storage opcodes and the opcodes that end a
+        // frame, plus the revert diagnostic's.
         stack.tracing_requirements(TraceRequirements::none().with_state_changes(true));
-        assert_eq!(steps(&mut stack), OpcodeSet::ALL);
+        assert_eq!(
+            steps(&mut stack),
+            set(&[
+                op::REVERT,
+                op::EXTCODESIZE,
+                op::SLOAD,
+                op::SSTORE,
+                op::TLOAD,
+                op::TSTORE,
+                op::STOP,
+                op::RETURN,
+                op::INVALID,
+                op::SELFDESTRUCT,
+            ])
+        );
 
         // The fuzzer does not step, and cancellation polls at jumps and calls.
         stack.tracing_requirements(TraceRequirements::none().with_calls(true));

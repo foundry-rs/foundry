@@ -10,17 +10,18 @@ use std::{
 /// Shared handle for a hash-consed value.
 ///
 /// Equality is pointer equality only. Hashing writes the cached structural hash
-/// instead of walking the value.
-pub(in crate::runtime) struct HashConsed<T> {
-    inner: Arc<HashConsedInner<T>>,
+/// instead of walking the value. `M` holds facts computed once per value, outside its identity.
+pub(in crate::runtime) struct HashConsed<T, M = ()> {
+    inner: Arc<HashConsedInner<T, M>>,
 }
 
-struct HashConsedInner<T> {
+struct HashConsedInner<T, M> {
     hash: u64,
     value: T,
+    memo: M,
 }
 
-impl<T> HashConsed<T> {
+impl<T, M> HashConsed<T, M> {
     #[inline]
     pub(in crate::runtime::expr) fn stable_hash_cmp(&self, other: &Self) -> Ordering {
         self.inner.hash.cmp(&other.inner.hash)
@@ -32,43 +33,45 @@ impl<T> HashConsed<T> {
     /// for distinct nodes with the same hash; structurally equal values share one node.
     #[inline]
     pub(in crate::runtime::expr) fn identity_cmp(&self, other: &Self) -> Ordering {
-        self.stable_hash_cmp(other).then_with(|| {
-            let left = Arc::as_ptr(&self.inner);
-            let right = Arc::as_ptr(&other.inner);
-            left.cmp(&right)
-        })
+        self.stable_hash_cmp(other)
+            .then_with(|| Arc::as_ptr(&self.inner).cmp(&Arc::as_ptr(&other.inner)))
     }
 
     #[inline]
     pub(in crate::runtime) fn value(&self) -> &T {
         &self.inner.value
     }
+
+    #[inline]
+    pub(in crate::runtime) fn memo(&self) -> &M {
+        &self.inner.memo
+    }
 }
 
-impl<T> Clone for HashConsed<T> {
+impl<T, M> Clone for HashConsed<T, M> {
     #[inline]
     fn clone(&self) -> Self {
         Self { inner: self.inner.clone() }
     }
 }
 
-impl<T> PartialEq for HashConsed<T> {
+impl<T, M> PartialEq for HashConsed<T, M> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 }
 
-impl<T> Eq for HashConsed<T> {}
+impl<T, M> Eq for HashConsed<T, M> {}
 
-impl<T> Hash for HashConsed<T> {
+impl<T, M> Hash for HashConsed<T, M> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.inner.hash.hash(state);
     }
 }
 
-impl<T: fmt::Debug> fmt::Debug for HashConsed<T> {
+impl<T: fmt::Debug, M> fmt::Debug for HashConsed<T, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.value().fmt(f)
     }
@@ -82,24 +85,24 @@ const MIN_GC_THRESHOLD: usize = 1024;
 /// the symbolic state stops using them. `make` removes dead entries encountered
 /// during lookup and periodically sweeps distinct dead values before they can
 /// grow the table without bound.
-pub(in crate::runtime) struct HashCons<T> {
-    table: HashTable<HashConsEntry<T>>,
+pub(in crate::runtime) struct HashCons<T, M = ()> {
+    table: HashTable<HashConsEntry<T, M>>,
     hash_builder: FixedState,
     gc_threshold: usize,
 }
 
-struct HashConsEntry<T> {
+struct HashConsEntry<T, M> {
     hash: u64,
-    value: Weak<HashConsedInner<T>>,
+    value: Weak<HashConsedInner<T, M>>,
 }
 
-impl<T> HashConsEntry<T> {
+impl<T, M> HashConsEntry<T, M> {
     const fn hash(&self) -> u64 {
         self.hash
     }
 }
 
-impl<T> HashCons<T> {
+impl<T, M> HashCons<T, M> {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             table: HashTable::new(),
@@ -113,8 +116,8 @@ impl<T> HashCons<T> {
     }
 }
 
-impl<T: Eq + Hash> HashCons<T> {
-    pub(in crate::runtime) fn make(&mut self, value: T) -> HashConsed<T> {
+impl<T: Eq + Hash, M: Default> HashCons<T, M> {
+    pub(in crate::runtime) fn make(&mut self, value: T) -> HashConsed<T, M> {
         if self.table.len() >= self.gc_threshold {
             self.table.retain(|entry| entry.value.strong_count() != 0);
             self.gc_threshold = self.table.len().saturating_mul(2).max(MIN_GC_THRESHOLD);
@@ -152,7 +155,7 @@ impl<T: Eq + Hash> HashCons<T> {
                     let _ = entry.remove();
                 }
                 Entry::Vacant(entry) => {
-                    let inner = Arc::new(HashConsedInner { hash, value });
+                    let inner = Arc::new(HashConsedInner { hash, value, memo: M::default() });
                     entry.insert(HashConsEntry { hash, value: Arc::downgrade(&inner) });
                     return HashConsed { inner };
                 }

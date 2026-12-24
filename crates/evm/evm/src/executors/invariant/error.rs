@@ -137,10 +137,11 @@ impl<'a> InvariantRunCtx<'a> {
         {
             return message.clone();
         }
-        let revert_reason = RevertDecoder::new()
+        let rd = RevertDecoder::new()
             .with_abis(self.targeted_contracts.targets().values().map(|c| &c.abi))
-            .with_abi(self.contract.abi)
-            .decode(call_result.result.as_ref(), call_result.exit_reason);
+            .with_abi(self.contract.abi);
+        let revert_reason =
+            call_result.revert_reason(&rd).unwrap_or_else(|| EMPTY_REVERT_DATA.to_owned());
         // Non-reverting assertion failures surface through Foundry's failure flags, not
         // revert data — fall back so invariant output is not blank.
         let needs_fallback = matches!(revert_reason.as_str(), "" | EMPTY_REVERT_DATA);
@@ -380,12 +381,6 @@ impl InvariantFailures {
         self.failures.get(&FailureKey::Invariant(invariant.name.clone()))
     }
 
-    /// Recorded revert reason for `invariant`, or empty when none. Used by failure events
-    /// so the metrics payload mirrors the persisted failure.
-    pub fn broken_reason(&self, invariant: &Function) -> String {
-        self.get_failure(invariant).and_then(|e| e.revert_reason()).unwrap_or_default()
-    }
-
     pub const fn can_continue(&self, invariants: usize) -> bool {
         self.invariant_count() < invariants
     }
@@ -441,11 +436,6 @@ impl InvariantFailures {
         if prev.is_none() {
             self.handler_count += 1;
         }
-    }
-
-    /// Returns true if a handler bug has already been recorded for the given site.
-    pub fn has_handler_failure(&self, target: Address, selector: Selector) -> bool {
-        self.failures.contains_key(&FailureKey::Handler(target, selector))
     }
 }
 

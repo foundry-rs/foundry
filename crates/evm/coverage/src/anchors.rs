@@ -1,15 +1,18 @@
-use super::{
-    CoverageItemKind, ExecutionAnchor, ExecutionAnchorKind, ItemAnchor, ItemAnchors, SourceLocation,
+use super::{CoverageItemKind, ExecutionAnchor, ItemAnchor, ItemAnchors, SourceLocation};
+use crate::analysis::{BranchKind, FunctionKey, IfArms, SourceAnalysis, TernaryArms, UniqueCallee};
+use alloy_primitives::{
+    U256,
+    map::rustc_hash::{FxHashMap, FxHashSet},
 };
-use crate::analysis::{
-    BranchKind, EmptySpecialFunctionKind, IfArms, SourceAnalysis, TernaryArms, UniqueCallee,
-};
-use alloy_primitives::{U256, map::rustc_hash::FxHashSet};
-use evm2::interpreter::op as opcode;
+use evm2::interpreter::opcode::{OpCode, op as opcode};
 use eyre::ensure;
 use foundry_compilers::artifacts::sourcemap::{Jump, SourceElement, SourceMap};
 use foundry_evm_core::{bytecode::InstIter, ic::IcPcMap};
-use std::ops::Range;
+use std::{
+    cell::{OnceCell, RefCell},
+    ops::Range,
+    sync::Arc,
+};
 
 impl ItemAnchor {
     fn from_instruction(
@@ -57,19 +60,22 @@ pub fn find_anchors(
     source_map: &SourceMap,
     ic_pc_map: &IcPcMap,
     analysis: &SourceAnalysis,
+    function_selectors: &[([u8; 4], Arc<str>)],
 ) -> ItemAnchors {
     let mut anchors = ItemAnchors::default();
     let index = AnchorIndex::new(bytecode, source_map, ic_pc_map);
+    let reach = Reach::new(analysis, function_selectors);
     // Path 0 is the fallthrough and path 1 the jump target, unless `swapped`. The jump target
     // counts the jump's executions minus its fallthrough's.
-    let select_branch = |(fallthrough, taken): (ItemAnchor, ItemAnchor), path_id, swapped| {
-        let jump = Some(fallthrough.instruction - 1);
-        match (path_id, swapped) {
-            (0, false) | (1, true) => (fallthrough, None, Vec::new()),
-            (1, false) | (0, true) => (taken, jump, Vec::new()),
-            _ => panic!("too many path IDs for branch"),
-        }
-    };
+    let select_branch =
+        |(fallthrough, taken): (ItemAnchor, ItemAnchor), path_id, swapped, entries| {
+            let jump = Some(fallthrough.instruction - 1);
+            match (path_id, swapped) {
+                (0, false) | (1, true) => (fallthrough, None, entries),
+                (1, false) | (0, true) => (taken, jump, entries),
+                _ => panic!("too many path IDs for branch"),
+            }
+        };
     let mut seen_sources = FxHashSet::default();
     source_map
         .iter()
@@ -81,6 +87,11 @@ pub fn find_anchors(
                 return None;
             }
             let anchor_loc = item.anchor_loc.as_ref().unwrap_or(&item.loc);
+            // A function checks its own entry for shared code.
+            let check_shared = |found| match item.kind {
+                CoverageItemKind::Function { .. } => Ok(found),
+                _ => index.edge_unshared(found, anchor_loc, &reach),
+            };
             let recover = || {
                 let hints = analysis.anchor_hints(item_id)?;
                 if let Some(guard) = &hints.revert_guard
@@ -88,19 +99,14 @@ pub fn find_anchors(
                 {
                     return Some((anchor, jump, vec![]));
                 }
-                hints
+                let anchor = hints
                     .alias_function
                     .as_ref()
-                    .and_then(|function| {
-                        index.alias_return(item_id, function).map(|anchor| (anchor, None, vec![]))
-                    })
+                    .and_then(|function| index.alias_return(item_id, function))
                     .or_else(|| {
-                        hints.unique_callee.as_ref().and_then(|hint| {
-                            index
-                                .unique_callee_entry(item_id, hint)
-                                .map(|anchor| (anchor, None, vec![]))
-                        })
-                    })
+                        index.unique_callee_entry(item_id, hints.unique_callee.as_ref()?)
+                    })?;
+                Some((anchor, None, vec![]))
             };
             if let CoverageItemKind::Branch { branch_id, path_id, .. } = item.kind
                 && let Some(BranchKind::If(arms)) =
@@ -111,7 +117,12 @@ pub fn find_anchors(
                 // jump's edge can count it, and when that is ambiguous the arm stays unanchored
                 // instead of taking an instruction that runs with the jump, such as its target.
                 if !arm.is_some_and(|arm| index.has_own_code(arm)) {
-                    return index.if_edge(item_id, path_id, &item.loc, arms).or_else(recover);
+                    return index
+                        .if_edge(item_id, path_id, &item.loc, arms, &|callee| {
+                            analysis.callee_calls(callee)
+                        })
+                        .or_else(recover)
+                        .and_then(|found| check_shared(found).ok());
                 }
             }
             match item.kind {
@@ -122,7 +133,7 @@ pub fn find_anchors(
                         |_| {
                             index
                                 .branch(item_id, &item.loc, false, None)
-                                .map(|anchors| select_branch(anchors, 1, false))
+                                .map(|anchors| select_branch(anchors, 1, false, vec![]))
                         },
                     )
                 }
@@ -152,16 +163,16 @@ pub fn find_anchors(
                                 .unwrap_or_else(|| index.jump_is_body(&anchors, body)),
                             None | Some(BranchKind::If(_)) => false,
                         };
-                        let (anchor, jump, _) = select_branch(anchors, path_id, swapped);
-                        (anchor, jump, entries)
+                        select_branch(anchors, path_id, swapped, entries)
                     })
                 }
-                CoverageItemKind::Function { .. } => {
-                    index.function(item_id, anchor_loc).map(|anchor| (anchor, None, vec![]))
-                }
+                CoverageItemKind::Function { .. } => index
+                    .function(item_id, anchor_loc, &reach)
+                    .map(|(anchor, entries)| (anchor, None, entries)),
                 _ => index.simple(item_id, anchor_loc).map(|anchor| (anchor, None, vec![])),
             }
-            .or_else(|error| recover().ok_or(error))
+            .and_then(check_shared)
+            .or_else(|error| recover().ok_or(error).and_then(check_shared))
             .inspect_err(|err| warn!(%item, %err, "could not find anchor"))
             .ok()
         })
@@ -187,14 +198,8 @@ pub fn find_execution_anchors(
     analysis
         .empty_special_function_ids(source_id, contract_name)
         .filter_map(|item_id| {
-            analysis.empty_special_function_kind(item_id).map(|kind| ExecutionAnchor {
-                item_id,
-                kind: match kind {
-                    EmptySpecialFunctionKind::Constructor => ExecutionAnchorKind::Constructor,
-                    EmptySpecialFunctionKind::Receive => ExecutionAnchorKind::Receive,
-                    EmptySpecialFunctionKind::Fallback => ExecutionAnchorKind::Fallback,
-                },
-            })
+            let kind = analysis.empty_special_function_kind(item_id)?;
+            Some(ExecutionAnchor { item_id, kind })
         })
         .collect()
 }
@@ -228,7 +233,61 @@ struct AnchorIndex<'a> {
     address_pushes: Vec<(u32, usize)>,
     /// Whether execution can fall through from the previous instruction into each instruction.
     falls_through: Vec<bool>,
+    /// Which external functions run each block, computed when first needed.
+    selector_reach: OnceCell<SelectorReach>,
 }
+
+/// The selectors of the external functions that can run each block, by static jumps.
+struct SelectorReach {
+    /// The block of every instruction, by instruction counter. A block starts at a `JUMPDEST`.
+    block_of: Vec<usize>,
+    /// The selectors that reach each block.
+    selectors: Vec<Vec<[u8; 4]>>,
+    /// The program counter of the `JUMPI` of each selector's dispatcher check, when the
+    /// instruction after it is reached only by falling through, so that the taken executions are
+    /// the jump's minus that instruction's.
+    checks: FxHashMap<[u8; 4], u32>,
+    /// The span of the largest source element of each source, which is its contract.
+    contracts: FxHashMap<i32, (u32, u32)>,
+}
+
+/// Which functions can run the function that holds some code.
+struct Reach<'a> {
+    analysis: &'a SourceAnalysis,
+    /// The selectors and names of the contract's external functions.
+    selectors: &'a [([u8; 4], Arc<str>)],
+    /// Whether the external function with the selector can run the function, which every item in
+    /// the function asks again.
+    known: RefCell<FxHashMap<([u8; 4], FunctionKey), bool>>,
+}
+
+impl<'a> Reach<'a> {
+    fn new(analysis: &'a SourceAnalysis, selectors: &'a [([u8; 4], Arc<str>)]) -> Self {
+        Self { analysis, selectors, known: RefCell::default() }
+    }
+
+    /// Returns those of the `selectors` whose external function cannot run the function that holds
+    /// `loc`.
+    fn foreign(&self, selectors: &[[u8; 4]], loc: &SourceLocation) -> Vec<[u8; 4]> {
+        let function = self.analysis.function_holding(loc.source_id, &loc.bytes);
+        let mut known = self.known.borrow_mut();
+        let mut reaches = |selector, function| {
+            *known.entry((selector, function)).or_insert_with(|| {
+                self.selectors.iter().any(|(other, name)| {
+                    *other == selector && self.analysis.function_reaches(name, function)
+                })
+            })
+        };
+        selectors
+            .iter()
+            .copied()
+            .filter(|&selector| !function.is_some_and(|function| reaches(selector, function)))
+            .collect()
+    }
+}
+
+/// An anchor with the jumps whose taken executions do not count for it.
+type Anchored = (ItemAnchor, Vec<(u32, bool)>);
 
 impl<'a> AnchorIndex<'a> {
     fn new(bytecode: &'a [u8], source_map: &'a SourceMap, ic_pc_map: &'a IcPcMap) -> Self {
@@ -258,15 +317,7 @@ impl<'a> AnchorIndex<'a> {
         let mut prev_target = None;
         for (ic, (pc, inst)) in InstIter::new(bytecode).with_pc().enumerate() {
             opcodes.push(inst.opcode.get());
-            falls_through.push(!matches!(
-                prev,
-                opcode::JUMP
-                    | opcode::STOP
-                    | opcode::RETURN
-                    | opcode::REVERT
-                    | opcode::INVALID
-                    | opcode::SELFDESTRUCT
-            ));
+            falls_through.push(prev != opcode::JUMP && !is_halt(prev));
             pcs.push(pc as u32);
             match inst.opcode.get() {
                 opcode::JUMPDEST => jumpdests.push((pc, ic)),
@@ -279,11 +330,7 @@ impl<'a> AnchorIndex<'a> {
                         run_ends.push(ic);
                     }
                 }
-                opcode::STOP
-                | opcode::RETURN
-                | opcode::REVERT
-                | opcode::INVALID
-                | opcode::SELFDESTRUCT => run_ends.push(ic),
+                op if is_halt(op) => run_ends.push(ic),
                 _ => {}
             }
             prev_target = (opcode::PUSH1..=opcode::PUSH4)
@@ -297,15 +344,11 @@ impl<'a> AnchorIndex<'a> {
                 // A JUMPDEST begins a basic block, so a failure stub led by one is part of its run.
                 // Adjacent JUMPDESTs share the run started by the first.
                 opcode::JUMPDEST if prev != opcode::JUMPDEST => run_start = ic,
-                opcode::JUMP
-                | opcode::JUMPI
-                | opcode::STOP
-                | opcode::RETURN
-                | opcode::SELFDESTRUCT => run_start = ic + 1,
+                op if ends_block(op) => run_start = ic + 1,
                 _ => {}
             }
             prev = inst.opcode.get();
-            if (opcode::PUSH1..=opcode::PUSH32).contains(&inst.opcode.get()) {
+            if inst.opcode.is_push() {
                 // Stop where the source map ends.
                 if source_map.get(ic).is_none() {
                     break;
@@ -338,11 +381,7 @@ impl<'a> AnchorIndex<'a> {
         for (ic, &op) in opcodes.iter().enumerate().rev() {
             next = match op {
                 opcode::JUMP | opcode::JUMPI => true,
-                opcode::STOP
-                | opcode::RETURN
-                | opcode::REVERT
-                | opcode::INVALID
-                | opcode::SELFDESTRUCT => false,
+                op if is_halt(op) => false,
                 _ => next,
             };
             reaches_jump[ic] = next;
@@ -391,6 +430,7 @@ impl<'a> AnchorIndex<'a> {
             jumps,
             address_pushes,
             falls_through,
+            selector_reach: OnceCell::new(),
         }
     }
 
@@ -477,13 +517,17 @@ impl<'a> AnchorIndex<'a> {
         jump.is_some_and(|jump| self.starts_in_range(jump - 1, loc))
     }
 
-    /// Returns whether the first instruction at `pc` after any `JUMPDEST`s is mapped inside `loc`.
-    fn starts_in(&self, pc: u32, loc: &SourceLocation) -> bool {
-        let Ok(mut ic) = self.pcs.binary_search(&pc) else { return false };
+    /// Source element at `pc`, skipping leading `JUMPDEST`s.
+    fn block_start(&self, pc: u32) -> Option<&SourceElement> {
+        let mut ic = self.pcs.binary_search(&pc).ok()?;
         while self.pcs.get(ic).is_some_and(|&p| self.bytecode[p as usize] == opcode::JUMPDEST) {
             ic += 1;
         }
-        self.maps_inside(ic, loc)
+        self.source_map.get(ic)
+    }
+
+    fn starts_in(&self, pc: u32, loc: &SourceLocation) -> bool {
+        self.block_start(pc).is_some_and(|element| is_within_source_span(element, loc))
     }
 
     /// Returns whether the instruction `ic` is mapped inside `loc`.
@@ -529,19 +573,10 @@ impl<'a> AnchorIndex<'a> {
     fn block_maps_inside(&self, pc: u32, loc: &SourceLocation) -> bool {
         let Ok(start) = self.pcs.binary_search(&pc) else { return false };
         for (ic, &next) in self.pcs.iter().enumerate().skip(start) {
-            if self.source_map.get(ic).is_some_and(|element| is_within_source_span(element, loc)) {
+            if self.maps_inside(ic, loc) {
                 return true;
             }
-            if matches!(
-                self.bytecode[next as usize],
-                opcode::JUMP
-                    | opcode::JUMPI
-                    | opcode::STOP
-                    | opcode::RETURN
-                    | opcode::REVERT
-                    | opcode::INVALID
-                    | opcode::SELFDESTRUCT
-            ) {
+            if ends_block(self.bytecode[next as usize]) {
                 break;
             }
         }
@@ -559,7 +594,12 @@ impl<'a> AnchorIndex<'a> {
     /// to [`Self::simple`] when there is none, as for inlined constructors and fallbacks, and for
     /// functions that only their own modifier wrapper jumps to, such as with solc via-IR and the
     /// optimizer.
-    fn function(&self, item_id: u32, loc: &SourceLocation) -> eyre::Result<ItemAnchor> {
+    fn function(
+        &self,
+        item_id: u32,
+        loc: &SourceLocation,
+        reach: &Reach<'_>,
+    ) -> eyre::Result<Anchored> {
         let source = loc.source_id as i32;
         let start = self
             .entries
@@ -582,10 +622,343 @@ impl<'a> AnchorIndex<'a> {
                 .min()
                 .unwrap_or(lowest)
         });
-        match entry {
-            Some(_) => ItemAnchor::from_instruction(entry, self.ic_pc_map, item_id, loc),
-            None => self.simple(item_id, loc),
+        let anchor = match entry {
+            Some(_) => ItemAnchor::from_instruction(entry, self.ic_pc_map, item_id, loc)?,
+            None => self.simple(item_id, loc)?,
+        };
+        self.unshared(anchor, loc, reach)
+    }
+
+    /// Returns the anchor, or fails for code that external functions run without reaching the
+    /// function of `loc`.
+    ///
+    /// The optimizer merges identical code of different functions, such as the body of an
+    /// internal function with the body of an external one that does not call it. The merged code
+    /// maps to one of them and runs for all, so its hits are no function's own count. They count
+    /// when every selector that enters the code is one of a function that reaches the function
+    /// of `loc`, as when several external functions call the same internal one. Otherwise they
+    /// count without the most that the other functions can add: the executions of their
+    /// dispatcher checks that jump. That is exact when they did not run.
+    fn unshared(
+        &self,
+        anchor: ItemAnchor,
+        loc: &SourceLocation,
+        reach: &Reach<'_>,
+    ) -> eyre::Result<Anchored> {
+        let Ok(ic) = self.pcs.binary_search(&anchor.instruction) else {
+            return Ok((anchor, vec![]));
+        };
+        // A function with no one else's selector in its way keeps its hits, even when it is the
+        // only one that enters.
+        let selectors = self.selectors_reaching(ic);
+        if selectors.len() <= 1 {
+            return Ok((anchor, vec![]));
         }
+        let foreign = reach.foreign(selectors, loc);
+        if foreign.is_empty() {
+            return Ok((anchor, vec![]));
+        }
+        // Jumps that enter the code from a function that cannot run its function count each
+        // entry, so that the other functions' calls that never reach the code are not subtracted.
+        let entries =
+            self.guard_entries(ic, loc, reach).or_else(|| self.foreign_entries(ic, &foreign));
+        entries.map(|entries| (anchor, entries)).ok_or_else(|| {
+            eyre::eyre!(
+                "the code of {loc} is shared by external functions that do not call its function"
+            )
+        })
+    }
+
+    /// Applies [`Self::unshared`] to the anchor of an item. An anchor that counts a taken edge
+    /// counts the executions of its jump, which cannot be told apart when other functions run the
+    /// jump's code, so it gets no count. Any other anchor counts without the entries of those
+    /// functions.
+    fn edge_unshared(
+        &self,
+        found: EdgeAnchor,
+        loc: &SourceLocation,
+        reach: &Reach<'_>,
+    ) -> eyre::Result<EdgeAnchor> {
+        if let (anchor, Some(jump), _) = &found {
+            let at_jump = ItemAnchor { instruction: *jump, item_id: anchor.item_id };
+            ensure!(
+                self.unshared(at_jump, loc, reach)?.1.is_empty(),
+                "the branch of {loc} is shared"
+            );
+            return Ok(found);
+        }
+        let (anchor, _, mut entries) = found;
+        let (anchor, shared) = self.unshared(anchor, loc, reach)?;
+        // The path may already count without the entries of foreign functions.
+        for entry in shared {
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        Ok((anchor, None, entries))
+    }
+
+    /// Returns the jumps that enter the block of the instruction `ic` from functions that cannot
+    /// run the function that holds `loc`, as a shared revert stub is entered by the guard of each
+    /// function that reverts. The executions of these jumps are not the function's. Returns
+    /// `None` when something else enters the block, such as a fall-through, a return address,
+    /// the dispatcher, or code that no function holds, or when a jump's executions cannot be
+    /// counted.
+    fn guard_entries(
+        &self,
+        ic: usize,
+        loc: &SourceLocation,
+        reach: &Reach<'_>,
+    ) -> Option<Vec<(u32, bool)>> {
+        let start = self.run_start(ic).ok()?;
+        if self.falls_through[start] {
+            return None;
+        }
+        let jumps = self.only_jumped_to(self.pcs[start])?;
+        if jumps.is_empty() {
+            return None;
+        }
+        let contracts = &self.selector_reach().contracts;
+        let mut entries = Vec::new();
+        for &(_, push) in jumps {
+            let element = self.source_map.get(push + 1)?;
+            let source = element.index()? as usize;
+            let bytes = element.offset()..element.offset() + element.length();
+            if contracts.get(&element.index_i32()) == Some(&(element.offset(), element.length())) {
+                return None;
+            }
+            if reach.analysis.span_reaches(source, &bytes, loc)? {
+                // A jump in code that other functions also run enters for them too.
+                if !reach.foreign(self.selectors_reaching(push + 1), loc).is_empty() {
+                    return None;
+                }
+            } else {
+                let jump = *self.pcs.get(push + 1)?;
+                let conditional = if self.bytecode[jump as usize] == opcode::JUMP {
+                    false
+                } else if self.bytecode.get(jump as usize + 1) != Some(&opcode::JUMPDEST) {
+                    true
+                } else {
+                    return None;
+                };
+                entries.push((jump, conditional));
+            }
+        }
+        Some(entries)
+    }
+
+    /// Returns the conditional jumps of the dispatcher checks of the `foreign` selectors, which
+    /// bound how often their functions ran the block of the instruction `ic`, or `None` when one
+    /// of them has no such check.
+    ///
+    /// A check bounds its function's runs of a block when the block has one entry from the code
+    /// that the function runs, a jump or a fall-through, which is the check or leaves a block that
+    /// the check bounds in turn. A call then enters each of these blocks at most once, which the
+    /// back edge of a loop or a second call of shared code would break.
+    fn foreign_entries(&self, ic: usize, foreign: &[[u8; 4]]) -> Option<Vec<(u32, bool)>> {
+        let reach = self.selector_reach();
+        let runs = |ic: usize, selector| reach.selectors[reach.block_of[ic]].contains(selector);
+        foreign
+            .iter()
+            .map(|selector| {
+                let check = *reach.checks.get(selector)?;
+                let mut block = self.run_start(ic).ok()?;
+                let mut seen = FxHashSet::default();
+                while seen.insert(block) {
+                    let mut entries = self
+                        .only_jumped_to(self.pcs[block])?
+                        .iter()
+                        .map(|&(_, push)| push)
+                        .filter(|&push| self.pcs[push + 1] == check || runs(push, selector))
+                        .chain(
+                            (self.falls_through[block] && runs(block - 1, selector))
+                                .then(|| block - 1),
+                        );
+                    let (Some(entry), None) = (entries.next(), entries.next()) else { return None };
+                    if self.pcs.get(entry + 1) == Some(&check) {
+                        return Some((check, true));
+                    }
+                    block = self.run_start(entry).ok()?;
+                }
+                None
+            })
+            .collect()
+    }
+
+    /// Returns the selectors of the external functions that can run the instruction `ic`.
+    ///
+    /// A block is run by the selectors whose dispatcher checks jump to it, and by the blocks that
+    /// static jumps, the return addresses of calls, and falling through lead to from those.
+    /// Dynamic jumps are not followed, which can only leave a selector out, and the code that
+    /// pushes a constant that looks like an address is not mistaken for a jump.
+    fn selectors_reaching(&self, ic: usize) -> &[[u8; 4]] {
+        let reach = self.selector_reach();
+        reach.block_of.get(ic).map_or(&[], |&block| &reach.selectors[block])
+    }
+
+    fn selector_reach(&self) -> &SelectorReach {
+        self.selector_reach.get_or_init(|| self.compute_selector_reach())
+    }
+
+    fn compute_selector_reach(&self) -> SelectorReach {
+        // Block 0 is the code before the first `JUMPDEST`.
+        let mut block_of = Vec::with_capacity(self.pcs.len());
+        let mut block_starts = vec![0];
+        for (ic, &pc) in self.pcs.iter().enumerate() {
+            if self.bytecode.get(pc as usize) == Some(&opcode::JUMPDEST) {
+                block_starts.push(ic);
+            }
+            block_of.push(block_starts.len() - 1);
+        }
+        let block_at = |pc: u32| {
+            let ic = self.pcs.binary_search(&pc).ok()?;
+            (self.bytecode.get(pc as usize) == Some(&opcode::JUMPDEST)).then(|| block_of[ic])
+        };
+        // The largest source element of each source is the whole contract.
+        let mut contracts = FxHashMap::<i32, (u32, u32)>::default();
+        for element in self.source_map {
+            let span = contracts.entry(element.index_i32()).or_default();
+            if element.length() > span.1 {
+                *span = (element.offset(), element.length());
+            }
+        }
+        let mut selector_ids = FxHashMap::<[u8; 4], u32>::default();
+        let mut selectors = Vec::new();
+        let mut successors = vec![Vec::new(); block_starts.len()];
+        let mut reached = vec![Vec::<u32>::new(); block_starts.len()];
+        let mut checks = FxHashMap::<[u8; 4], u32>::default();
+        for &(target, push) in &self.jumps {
+            let (Some(to), Some(&from)) = (block_at(target), block_of.get(push)) else { continue };
+            let selector = self.selector_of(push, &contracts);
+            match selector {
+                Some(selector) => {
+                    let id = *selector_ids.entry(selector).or_insert_with(|| {
+                        selectors.push(selector);
+                        selectors.len() as u32 - 1
+                    });
+                    if !reached[to].contains(&id) {
+                        reached[to].push(id);
+                    }
+                    let jump = self.pcs[push + 1];
+                    if self.bytecode[jump as usize] == opcode::JUMPI
+                        && self.bytecode.get(jump as usize + 1) != Some(&opcode::JUMPDEST)
+                    {
+                        checks.insert(selector, jump);
+                    }
+                }
+                None => successors[from].push(to),
+            }
+        }
+        // A return address that code pushes before it jumps to a helper is the instruction after
+        // that jump, so the code that follows the call is reached from the code that makes it.
+        for &(target, push) in &self.address_pushes {
+            if self.jumps.binary_search(&(target, push)).is_ok() {
+                continue;
+            }
+            let (Some(to), Some(&from)) = (block_at(target), block_of.get(push)) else { continue };
+            let call = (push..self.pcs.len())
+                .take_while(|&ic| {
+                    !matches!(
+                        self.bytecode.get(self.pcs[ic] as usize),
+                        Some(&(opcode::JUMPDEST | opcode::STOP | opcode::RETURN | opcode::REVERT))
+                    ) || ic == push
+                })
+                .find(|&ic| self.bytecode.get(self.pcs[ic] as usize) == Some(&opcode::JUMP));
+            if call.is_some_and(|ic| self.pcs.get(ic + 1) == Some(&target)) {
+                successors[from].push(to);
+            }
+        }
+        for (block, &start) in block_starts.iter().enumerate().skip(1) {
+            if self.falls_through.get(start).copied().unwrap_or_default() {
+                successors[block - 1].push(block);
+            }
+        }
+        let mut pending =
+            (0..reached.len()).filter(|&b| !reached[b].is_empty()).collect::<Vec<_>>();
+        while let Some(block) = pending.pop() {
+            for &next in &successors[block] {
+                let mut changed = false;
+                for id in reached[block].clone() {
+                    if !reached[next].contains(&id) {
+                        reached[next].push(id);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    pending.push(next);
+                }
+            }
+        }
+        SelectorReach {
+            block_of,
+            checks,
+            contracts,
+            selectors: reached
+                .into_iter()
+                .map(|ids| ids.into_iter().map(|id| selectors[id as usize]).collect())
+                .collect(),
+        }
+    }
+
+    /// Returns the selector that the instruction `push` checks, when it pushes the target of a
+    /// dispatcher's selector check, as in `PUSH4 <selector> EQ PUSH2 <target> JUMPI`. The compiler
+    /// maps the dispatcher to no source or to the whole contract. The jumps of a fallback and of
+    /// other code that no selector selects are not selector checks, and neither are comparisons
+    /// with a constant inside a function.
+    fn selector_of(&self, push: usize, contracts: &FxHashMap<i32, (u32, u32)>) -> Option<[u8; 4]> {
+        let opcode_at =
+            |ic: usize| self.pcs.get(ic).and_then(|&pc| self.bytecode.get(pc as usize)).copied();
+        let element = self.source_map.get(push)?;
+        let dispatcher = element.index().is_none()
+            || contracts.get(&element.index_i32()) == Some(&(element.offset(), element.length()));
+        if push < 2
+            || opcode_at(push - 1) != Some(opcode::EQ)
+            || opcode_at(push - 2) != Some(opcode::PUSH4)
+            || !dispatcher
+        {
+            return None;
+        }
+        let selector_pc = *self.pcs.get(push - 2)? as usize;
+        self.bytecode.get(selector_pc + 1..selector_pc + 5)?.try_into().ok()
+    }
+
+    /// Returns whether at most one of the jumps to the `JUMPDEST` at `pc` is one that `enters`
+    /// accepts. The dispatcher's jumps are mapped to no source or to the whole contract, so one of
+    /// them cannot tell a function's code from the code of another function that the optimizer
+    /// merged with it, which the jump of every selector enters.
+    fn entered_once(&self, pc: u32, enters: &dyn Fn(usize) -> bool) -> bool {
+        pushes_to(&self.address_pushes, pc).iter().filter(|&&(_, push)| enters(push)).count() <= 1
+    }
+
+    /// Returns the jumps to the `JUMPDEST` at `pc`, or `None` when a push of its address that no
+    /// jump consumes, such as a return address, can enter it too.
+    fn only_jumped_to(&self, pc: u32) -> Option<&[(u32, usize)]> {
+        let jumps = pushes_to(&self.jumps, pc);
+        (jumps.len() == pushes_to(&self.address_pushes, pc).len()).then_some(jumps)
+    }
+
+    /// Returns the `JUMPDEST` that starts the block of the instruction `ic`, since an instruction
+    /// that does not start a block sits in the straight line from it. Otherwise returns whether
+    /// the block is entered once, which no known jump contradicts when the straight line ends in
+    /// a halt or jump before `ic`.
+    fn run_start(&self, ic: usize) -> Result<usize, bool> {
+        for before in (0..=ic).rev() {
+            let Some(&pc) = self.pcs.get(before) else { return Err(false) };
+            match self.bytecode.get(pc as usize) {
+                Some(&opcode::JUMPDEST) => return Ok(before),
+                Some(
+                    &(opcode::JUMP
+                    | opcode::STOP
+                    | opcode::RETURN
+                    | opcode::REVERT
+                    | opcode::INVALID
+                    | opcode::SELFDESTRUCT),
+                ) if before < ic => return Err(true),
+                Some(_) => {}
+                None => return Err(false),
+            }
+        }
+        Err(true)
     }
 
     /// Returns whether execution can fall through from `from` into the `JUMPDEST` `to`.
@@ -645,11 +1018,7 @@ impl<'a> AnchorIndex<'a> {
     }
 
     fn jump_pushes_to(&self, pc: u32) -> impl Iterator<Item = usize> + '_ {
-        let start = self.jumps.partition_point(|&(target, _)| target < pc);
-        self.jumps[start..]
-            .iter()
-            .take_while(move |&&(target, _)| target == pc)
-            .map(|&(_, push)| push)
+        pushes_to(&self.jumps, pc).iter().map(|&(_, push)| push)
     }
 
     /// Returns the source element that places the push `push`. An unmapped push, such as the
@@ -715,11 +1084,7 @@ impl<'a> AnchorIndex<'a> {
         let mut anchors = None;
         for &(ic, next_pc, immediate) in &self.branches {
             let matches = if exact {
-                self.source_map.get(ic + 1).is_some_and(|jump| {
-                    jump.index() == Some(loc.source_id as u32)
-                        && jump.offset() == loc.bytes.start
-                        && jump.length() == loc.len()
-                })
+                self.source_map.get(ic + 1).is_some_and(|jump| exact_span(jump, loc))
             } else {
                 is_in_source_range(&self.source_map[ic], loc)
             };
@@ -752,6 +1117,7 @@ impl<'a> AnchorIndex<'a> {
         path_id: u32,
         loc: &SourceLocation,
         arms: &IfArms,
+        callee_calls: &dyn Fn(&SourceLocation) -> u32,
     ) -> Option<EdgeAnchor> {
         // The statement's span ends before the `;` that a jump's source element can include.
         let in_condition = |element: &SourceElement| {
@@ -764,6 +1130,11 @@ impl<'a> AnchorIndex<'a> {
             .iter()
             .filter(|&&(ic, ..)| self.source_map.get(ic + 1).is_some_and(in_condition))
             .collect::<Vec<_>>();
+        // A condition that the optimizer proved has no jump, so the arm runs whenever the `if`
+        // does.
+        if jumps.is_empty() {
+            return self.if_entry(item_id, path_id, arms, callee_calls);
+        }
         // A check in the condition, such as an array bounds, enum, or call check, cannot enter an
         // arm, unless it is the only jump, as when the arm is a shared `revert`. One side of a
         // check leads to a failure, whether the check jumps to it or, as solc's legacy pipeline
@@ -773,11 +1144,7 @@ impl<'a> AnchorIndex<'a> {
         // Solar to no source, but the `if`'s own jump is mapped to the whole statement, while a
         // check's is mapped to the expression it guards.
         let fails_in_condition = |pc: u32, unmapped: bool| {
-            let Ok(mut ic) = self.pcs.binary_search(&pc) else { return false };
-            while self.pcs.get(ic).is_some_and(|&p| self.bytecode[p as usize] == opcode::JUMPDEST) {
-                ic += 1;
-            }
-            self.source_map.get(ic).is_some_and(|element| {
+            self.block_start(pc).is_some_and(|element| {
                 (unmapped && element.index().is_none()) || in_condition(element)
             }) && self.fails(pc)
         };
@@ -796,14 +1163,8 @@ impl<'a> AnchorIndex<'a> {
         let anchors = ItemAnchor::from_branch(item_id, jump, immediate).ok()?;
         let (fallthrough, taken) = &anchors;
         let pc = fallthrough.instruction;
-        let pushes = |pushes: &[(u32, usize)]| {
-            pushes.partition_point(|&(target, _)| target <= pc)
-                - pushes.partition_point(|&(target, _)| target < pc)
-        };
-        // A push of its address that no jump consumes, such as a return address, can enter it.
-        let op = self.bytecode.get(pc as usize)?;
-        if *op == opcode::JUMPDEST && pushes(&self.address_pushes) != pushes(&self.jumps) {
-            return None;
+        if *self.bytecode.get(pc as usize)? == opcode::JUMPDEST {
+            self.only_jumped_to(pc)?;
         }
         let entries = self.fallthrough_entries(&anchors).ok()?;
         let arm_is_taken = self.then_is_taken(&anchors, arms)? ^ (path_id == 1);
@@ -812,6 +1173,119 @@ impl<'a> AnchorIndex<'a> {
         } else {
             (fallthrough.clone(), None, entries)
         })
+    }
+
+    /// Finds the anchor of an arm of an `if` that has no code of its own and whose condition has
+    /// no conditional jump, from the first instruction of a function that it calls and the
+    /// compiler inlined. The function's entry is not that instruction: other callers can jump to
+    /// it.
+    ///
+    /// Without a jump there is no edge to count, so the inlined body must be the arm's alone: a
+    /// single run of code mapped to the function. A function that is inlined at several places,
+    /// or an overloaded name, leaves the arm unanchored, as does an arm without a called function.
+    /// A run that only the arm can enter when it is the only call site is not provable from the
+    /// source map, so a call that the compiler removed along with its arm can borrow the run of
+    /// another call to the same function.
+    fn if_entry(
+        &self,
+        item_id: u32,
+        path_id: u32,
+        arms: &IfArms,
+        callee_calls: &dyn Fn(&SourceLocation) -> u32,
+    ) -> Option<EdgeAnchor> {
+        let (arm, callees, other) = match path_id {
+            0 => (&arms.then_arm, &arms.then_callees, &arms.else_callees),
+            _ => (arms.else_arm.as_ref()?, &arms.else_callees, &arms.then_callees),
+        };
+        // Arms that call the same function share its run, so it cannot tell which one kept it.
+        let [callee] = callees.as_slice() else { return None };
+        // A run that another call can supply, as when the `if` sits in a function that nothing
+        // calls, is not the arm's.
+        if callee_calls(callee) != 1 {
+            return None;
+        }
+        if other
+            .iter()
+            .any(|other| (other.source_id, &other.bytes) == (callee.source_id, &callee.bytes))
+        {
+            return None;
+        }
+        let body = self
+            .instructions_starting_in(callee)
+            .filter(|&ic| {
+                self.starts_in_range(ic, callee)
+                    && self.source_map[ic].length() != callee.len()
+                    && self.source_map[ic].offset() < callee.bytes.end
+            })
+            .collect::<Vec<_>>();
+        // The overflow check's failure stub can follow the run. A function that only fails has
+        // nothing but the stub, which is then its run.
+        let live = body
+            .iter()
+            .copied()
+            .filter(|&ic| !in_reverting_run(&self.reverting_runs, ic))
+            .collect::<Vec<_>>();
+        let body = if live.is_empty() { body } else { live };
+        let (&first, &last) = (body.iter().min()?, body.iter().max()?);
+        // Code between the first and last instruction that is mapped elsewhere belongs to another
+        // copy or a nested call.
+        if !(first..=last).all(|ic| {
+            self.source_map.get(ic).is_some_and(|element| {
+                element.index().is_none() || is_in_source_range(element, callee)
+            })
+        }) {
+            return None;
+        }
+        // The run is entered once per arm. A first instruction that a later jump returns to, such
+        // as a loop header, runs more often than the arm, even behind unmapped `JUMPDEST`s. A jump
+        // from before it only enters the run when it is the dispatcher's, which is mapped to no
+        // source or to the whole contract, and not another function's call or a merged copy.
+        let enters = |push: usize| {
+            self.source_map.get(push).is_some_and(|element| {
+                element.index().is_none()
+                    || (element.index() == Some(arm.source_id as u32)
+                        && element.offset() <= arm.bytes.start
+                        && element.offset() + element.length() >= arm.bytes.end)
+            })
+        };
+        let mut ic = first;
+        loop {
+            let pc = *self.pcs.get(ic)?;
+            if self.bytecode.get(pc as usize) == Some(&opcode::JUMPDEST) {
+                let start = self.address_pushes.partition_point(|&(target, _)| target < pc);
+                if self.address_pushes[start..]
+                    .iter()
+                    .take_while(|&&(target, _)| target == pc)
+                    .any(|&(_, push)| push >= ic || !enters(push))
+                    || !self.entered_once(pc, &enters)
+                {
+                    return None;
+                }
+            }
+            match ic.checked_sub(1) {
+                Some(prev)
+                    if self.source_map.get(prev).is_some_and(|e| e.index().is_none())
+                        && self.pcs.get(prev).is_some_and(|&p| {
+                            self.bytecode.get(p as usize) == Some(&opcode::JUMPDEST)
+                        }) =>
+                {
+                    ic = prev
+                }
+                _ => break,
+            }
+        }
+        // A run that does not start a block sits in the straight line from the block's `JUMPDEST`,
+        // which the jumps of other functions can enter too.
+        let entered_once = match self.run_start(first) {
+            Ok(start) => self.entered_once(self.pcs[start], &enters),
+            Err(entered_once) => entered_once,
+        };
+        if !entered_once {
+            return None;
+        }
+        let anchor =
+            ItemAnchor::from_instruction(Some(first), self.ic_pc_map, item_id, arm).ok()?;
+        Some((anchor, None, Vec::new()))
     }
 
     /// Returns whether the taken side of an `if`'s jump enters its then arm, or `None` when the
@@ -900,12 +1374,7 @@ impl<'a> AnchorIndex<'a> {
                         next = push.and_then(|target| self.pcs.binary_search(&target).ok());
                         break;
                     }
-                    opcode::JUMPI
-                    | opcode::STOP
-                    | opcode::RETURN
-                    | opcode::REVERT
-                    | opcode::INVALID
-                    | opcode::SELFDESTRUCT => return trace,
+                    op if ends_block(op) => return trace,
                     op @ opcode::PUSH1..=opcode::PUSH4 => {
                         let immediate = &self.bytecode[pc as usize + 1..];
                         let len = (op - opcode::PUSH0) as usize;
@@ -985,11 +1454,7 @@ impl<'a> AnchorIndex<'a> {
     /// entry, an explicit function-exit marker mapped to the declaration or the closing brace, and
     /// a pure return stub; never infer hits for inlined or aborting code.
     fn alias_return(&self, item_id: u32, function: &SourceLocation) -> Option<ItemAnchor> {
-        let exact = |element: &SourceElement| {
-            element.index() == Some(function.source_id as u32)
-                && element.offset() == function.bytes.start
-                && element.length() == function.len()
-        };
+        let exact = |element: &SourceElement| exact_span(element, function);
         let closing_brace = |element: &SourceElement| {
             element.index() == Some(function.source_id as u32)
                 && element.offset() == function.bytes.end.saturating_sub(1)
@@ -1037,13 +1502,8 @@ impl<'a> AnchorIndex<'a> {
         item_id: u32,
         guard: &super::RevertGuard,
     ) -> Option<(ItemAnchor, Option<u32>)> {
-        let loc = &guard.condition;
         let mut decisions = self.branches.iter().filter(|&&(ic, _, _)| {
-            self.source_map.get(ic + 1).is_some_and(|jump| {
-                jump.index() == Some(loc.source_id as u32)
-                    && jump.offset() == loc.bytes.start
-                    && jump.length() == loc.len()
-            })
+            self.source_map.get(ic + 1).is_some_and(|jump| exact_span(jump, &guard.condition))
         });
         let &(_, jump_pc, immediate) = decisions.next()?;
         if decisions.next().is_some() || self.bytecode.get(jump_pc + 1) == Some(&opcode::JUMPDEST) {
@@ -1071,19 +1531,14 @@ impl<'a> AnchorIndex<'a> {
             .skip_while(|(_, (pc, _))| *pc < start)
             .take(32)
         {
-            match instruction.opcode.get() {
-                opcode::JUMP
-                | opcode::JUMPI
-                | opcode::REVERT
-                | opcode::INVALID
-                | opcode::STOP
-                | opcode::RETURN
-                | opcode::SELFDESTRUCT
-                | opcode::CALL
-                | opcode::STATICCALL
-                | opcode::DELEGATECALL
-                | opcode::CALLCODE => return false,
-                _ => {}
+            let op = instruction.opcode.get();
+            if ends_block(op)
+                || matches!(
+                    op,
+                    opcode::CALL | opcode::STATICCALL | opcode::DELEGATECALL | opcode::CALLCODE
+                )
+            {
+                return false;
             }
             if self.source_map.get(ic).is_some_and(|element| {
                 element.index() == Some(guard.function.source_id as u32)
@@ -1125,11 +1580,7 @@ fn constant_revert_selector(bytecode: &[u8], pc: usize) -> Option<[u8; 4]> {
             opcode::SHL => {
                 let shift = stack.pop()?;
                 let value = stack.pop()?;
-                stack.push(if shift < U256::from(256) {
-                    value << shift.to::<usize>()
-                } else {
-                    U256::ZERO
-                });
+                stack.push(value << shift);
             }
             opcode::MSTORE => {
                 let offset = usize::try_from(stack.pop()?).ok()?;
@@ -1154,6 +1605,21 @@ fn constant_revert_selector(bytecode: &[u8], pc: usize) -> Option<[u8; 4]> {
     None
 }
 
+fn is_halt(op: u8) -> bool {
+    // Unknown bytes have terminating metadata but are not explicit halts in the source map.
+    OpCode::new(op).is_some_and(|op| op.info().is_terminating())
+}
+
+fn ends_block(op: u8) -> bool {
+    matches!(op, opcode::JUMP | opcode::JUMPI) || is_halt(op)
+}
+
+fn exact_span(element: &SourceElement, location: &SourceLocation) -> bool {
+    element.index() == Some(location.source_id as u32)
+        && element.offset() == location.bytes.start
+        && element.length() == location.len()
+}
+
 /// Returns whether `instruction` is in one of the ordered, disjoint `runs`.
 fn in_reverting_run(runs: &[Range<usize>], instruction: usize) -> bool {
     let next = runs.partition_point(|run| run.end <= instruction);
@@ -1172,28 +1638,28 @@ fn is_within_source_span(element: &SourceElement, location: &SourceLocation) -> 
 
 /// Calculates whether `element` is within the range of the target `location`.
 fn is_in_source_range(element: &SourceElement, location: &SourceLocation) -> bool {
-    // Source IDs must match.
-    let source_ids_match = element.index_i32() == location.source_id as i32;
-    if !source_ids_match {
-        return false;
-    }
+    // Exclude enclosing spans, but allow the element to extend past a trailing semicolon.
+    element.index_i32() == location.source_id as i32
+        && element.offset() >= location.bytes.start
+        && element.offset()
+            <= (location.bytes.start + location.len()).min(element.offset() + element.length())
+}
 
-    // Needed because some source ranges in the source map mark the entire contract...
-    let is_within_start = element.offset() >= location.bytes.start;
-    if !is_within_start {
-        return false;
-    }
-
-    let start_of_ranges = location.bytes.start.max(element.offset());
-    let end_of_ranges =
-        (location.bytes.start + location.len()).min(element.offset() + element.length());
-    start_of_ranges <= end_of_ranges
+/// Returns the pushes of the `(target, push)` pairs sorted by target whose target is `pc`.
+fn pushes_to(pushes: &[(u32, usize)], pc: u32) -> &[(u32, usize)] {
+    let start = pushes.partition_point(|&(target, _)| target < pc);
+    let end = pushes.partition_point(|&(target, _)| target <= pc);
+    &pushes[start..end]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::CoverageItem;
+    use evm2::interpreter::op::{
+        CALL, CALLDATALOAD, DUP1, INVALID, ISZERO, JUMP, JUMPDEST, JUMPI, MLOAD, MSTORE, POP,
+        PUSH0, PUSH1, PUSH4, RETURN, REVERT, STOP, SWAP1,
+    };
     use foundry_compilers::artifacts::sourcemap;
 
     /// Returns the `(instruction, jump)` of each anchor of the branches of the given kinds at the
@@ -1245,7 +1711,7 @@ mod tests {
         let analysis = SourceAnalysis::for_test(items, kinds);
         let source_map = sourcemap::parse(source_map).unwrap();
         let ic_pc_map = IcPcMap::new(bytecode);
-        find_anchors(bytecode, &source_map, &ic_pc_map, &analysis)
+        find_anchors(bytecode, &source_map, &ic_pc_map, &analysis, &[])
     }
 
     fn require_anchors(
@@ -1260,65 +1726,15 @@ mod tests {
     #[test]
     fn require_paths_follow_the_failing_side() {
         // `cond; PUSH dest; JUMPI`, then the continuation or the revert.
-        let solc = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            8,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::PUSH0,
-            opcode::REVERT,
-            opcode::JUMPDEST,
-            opcode::STOP,
-        ];
-        let solar = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            6,
-            opcode::JUMPI,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::PUSH0,
-            opcode::REVERT,
-        ];
+        let solc = [PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, PUSH0, REVERT, JUMPDEST, STOP];
+        let solar = [PUSH1, 0, PUSH1, 6, JUMPI, STOP, JUMPDEST, PUSH0, PUSH0, REVERT];
         // Both sides revert, so the layout is ambiguous and the fallthrough is path 0.
-        let both_revert = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            8,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::PUSH0,
-            opcode::REVERT,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::PUSH0,
-            opcode::REVERT,
-        ];
+        let both_revert =
+            [PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, PUSH0, REVERT, JUMPDEST, PUSH0, PUSH0, REVERT];
         // The taken side branches again before it can revert.
         let taken_branches = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            6,
-            opcode::JUMPI,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            14,
-            opcode::JUMPI,
-            opcode::STOP,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::PUSH0,
-            opcode::REVERT,
+            PUSH1, 0, PUSH1, 6, JUMPI, STOP, JUMPDEST, PUSH1, 0, PUSH1, 14, JUMPI, STOP, STOP,
+            JUMPDEST, PUSH0, PUSH0, REVERT,
         ];
         for (bytecode, expected) in [
             (&solc[..], [(5, None), (8, Some(4))]),
@@ -1338,31 +1754,9 @@ mod tests {
         // The success path of solc's `require(c, "m"); revert Foo();` reaches a straight-line
         // revert, while the failure code encodes the message through a dynamic jump. The failing
         // side is the one that starts inside the require.
-        let solc = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            7,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::JUMP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::PUSH0,
-            opcode::REVERT,
-        ];
+        let solc = [PUSH1, 0, PUSH1, 7, JUMPI, PUSH0, JUMP, JUMPDEST, PUSH0, PUSH0, REVERT];
         // Solar's cold block follows an unmapped `JUMPDEST` and is not provably reverting.
-        let solar = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            6,
-            opcode::JUMPI,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::JUMP,
-        ];
+        let solar = [PUSH1, 0, PUSH1, 6, JUMPI, STOP, JUMPDEST, PUSH0, JUMP];
         for (bytecode, source_map, expected) in [
             (&solc[..], "10:20:0;;;;;;50:13:0;;;", [(5, None), (7, Some(4))]),
             // Both sides start inside the span, as for `require(c, E(1)); assembly { invalid() }`.
@@ -1379,28 +1773,8 @@ mod tests {
     fn yul_if_paths_follow_the_body() {
         // `cond; PUSH dest; JUMPI`, then the body or the code after the `if`. The `if` spans bytes
         // 10..30 and its body 20..30.
-        let body_falls_through = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            7,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::POP,
-            opcode::JUMPDEST,
-            opcode::STOP,
-        ];
-        let body_is_taken = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            6,
-            opcode::JUMPI,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::POP,
-        ];
+        let body_falls_through = [PUSH1, 0, PUSH1, 7, JUMPI, PUSH0, POP, JUMPDEST, STOP];
+        let body_is_taken = [PUSH1, 0, PUSH1, 6, JUMPI, STOP, JUMPDEST, PUSH0, POP];
         let kind = BranchKind::YulIf(SourceLocation {
             source_id: 0,
             contract_name: "T".into(),
@@ -1430,17 +1804,7 @@ mod tests {
             bytes: 22..30,
             lines: 1..2,
         });
-        let bytecode = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            7,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::POP,
-            opcode::JUMPDEST,
-            opcode::STOP,
-        ];
+        let bytecode = [PUSH1, 0, PUSH1, 7, JUMPI, PUSH0, POP, JUMPDEST, STOP];
         for (source_map, expected) in [
             // The jump's push is mapped to the `continue`, inside the body.
             ("12:5:0;25:2:0;12:5:0;50:5:0;;50:5:0;", [(7, Some(4)), (5, None)]),
@@ -1456,20 +1820,7 @@ mod tests {
         // An outer `if` whose body holds another conditional jump. The `if` spans bytes 10..30 and
         // its body 22..30. The outer jump is at pc 4 and the nested one at pc 9.
         let bytecode = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            12,
-            opcode::JUMPI,
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            11,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::JUMPDEST,
-            opcode::JUMPDEST,
-            opcode::STOP,
+            PUSH1, 0, PUSH1, 12, JUMPI, PUSH1, 0, PUSH1, 11, JUMPI, PUSH0, JUMPDEST, JUMPDEST, STOP,
         ];
         let kind = BranchKind::YulIf(SourceLocation {
             source_id: 0,
@@ -1499,27 +1850,13 @@ mod tests {
             lines: 1..2,
         });
         let bytecode = |back_edge, jump| {
-            [
-                opcode::PUSH1,
-                0,
-                opcode::PUSH1,
-                11,
-                opcode::JUMPI,
-                opcode::JUMPDEST,
-                opcode::PUSH1,
-                0,
-                opcode::PUSH1,
-                back_edge,
-                jump,
-                opcode::JUMPDEST,
-                opcode::STOP,
-            ]
+            [PUSH1, 0, PUSH1, 11, JUMPI, JUMPDEST, PUSH1, 0, PUSH1, back_edge, jump, JUMPDEST, STOP]
         };
         let source_map = "12:5:0;;;25:2:0;;;;;;50:5:0;";
         let find =
             |bytecode: [u8; 13]| find_branch_anchors(&bytecode, &[(10, kind.clone())], source_map);
         // The back edge's executions are not the `if`'s, and both paths discount them.
-        let anchors = find(bytecode(5, opcode::JUMP));
+        let anchors = find(bytecode(5, JUMP));
         assert_eq!(
             anchors.anchors.iter().map(|anchor| anchor.instruction).collect::<Vec<_>>(),
             [5, 11]
@@ -1529,29 +1866,15 @@ mod tests {
         assert_eq!(anchors.entries.get(&1), Some(&vec![(10, false)]));
         // A conditional jump back to the head counts its taken executions, unless its own
         // fallthrough is a `JUMPDEST`, which others can enter.
-        let anchors = find(bytecode(5, opcode::JUMPI));
+        let anchors = find(bytecode(5, JUMPI));
         assert_eq!(anchors.anchors.len(), 2);
         assert!(anchors.entries.is_empty());
-        let conditional = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            12,
-            opcode::JUMPI,
-            opcode::JUMPDEST,
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            5,
-            opcode::JUMPI,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::STOP,
-        ];
+        let conditional =
+            [PUSH1, 0, PUSH1, 12, JUMPI, JUMPDEST, PUSH1, 0, PUSH1, 5, JUMPI, STOP, JUMPDEST, STOP];
         let anchors = find_branch_anchors(&conditional, &[(10, kind.clone())], source_map);
         assert_eq!(anchors.entries.get(&0), Some(&vec![(10, true)]));
         // A jump elsewhere leaves the fallthrough unshared.
-        let anchors = find(bytecode(11, opcode::JUMP));
+        let anchors = find(bytecode(11, JUMP));
         assert_eq!(anchors.anchors.len(), 2);
         assert!(anchors.entries.is_empty());
     }
@@ -1562,24 +1885,8 @@ mod tests {
         // behind a `JUMPDEST` mapped to the whole `if` (bytes 10..30, its body 22..30). The skip
         // side is an unmapped `JUMPDEST` that the body's own conditional jump also targets.
         let bytecode = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            9,
-            opcode::JUMPI,
-            opcode::JUMPDEST,
-            opcode::PUSH1,
-            0,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::DUP1,
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            5,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::STOP,
+            PUSH1, 0, PUSH1, 9, JUMPI, JUMPDEST, PUSH1, 0, STOP, JUMPDEST, DUP1, PUSH1, 0, PUSH1,
+            5, JUMPI, PUSH0, STOP,
         ];
         let kind = BranchKind::YulIf(SourceLocation {
             source_id: 0,
@@ -1604,29 +1911,8 @@ mod tests {
     fn requires_share_a_revert_block() {
         // Both requires jump to the same revert block, the first through a `PUSH; JUMP` stub.
         let bytecode = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            15,
-            opcode::JUMPI,
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            19,
-            opcode::JUMPI,
-            opcode::STOP,
-            opcode::INVALID,
-            opcode::INVALID,
-            opcode::INVALID,
-            opcode::INVALID,
-            opcode::JUMPDEST,
-            opcode::PUSH1,
-            19,
-            opcode::JUMP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::PUSH0,
-            opcode::REVERT,
+            PUSH1, 0, PUSH1, 15, JUMPI, PUSH1, 0, PUSH1, 19, JUMPI, STOP, INVALID, INVALID,
+            INVALID, INVALID, JUMPDEST, PUSH1, 19, JUMP, JUMPDEST, PUSH0, PUSH0, REVERT,
         ];
         // Each require maps its condition and jump. Other code lies outside both spans.
         let source_map = format!(
@@ -1658,7 +1944,7 @@ mod tests {
         let analysis = SourceAnalysis::for_test(items, vec![(0, BranchKind::Ternary(arms))]);
         let source_map = sourcemap::parse(source_map).unwrap();
         let ic_pc_map = IcPcMap::new(bytecode);
-        let anchors = find_anchors(bytecode, &source_map, &ic_pc_map, &analysis);
+        let anchors = find_anchors(bytecode, &source_map, &ic_pc_map, &analysis, &[]);
         (0..anchors.anchors.len())
             .map(|i| (anchors.anchors[i].instruction, anchors.jumps.get(&i).copied()))
             .collect()
@@ -1668,21 +1954,7 @@ mod tests {
     fn ternary_paths_follow_the_arms() {
         // `cond; PUSH dest; JUMPI`, then the code of the fallthrough arm, then `dest`, which holds
         // the code of the jump target arm.
-        let bytecode = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            8,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::POP,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH1,
-            0,
-            opcode::POP,
-            opcode::STOP,
-        ];
+        let bytecode = [PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, POP, STOP, JUMPDEST, PUSH1, 0, POP, STOP];
         // Path 0 is the false arm and path 1 the true arm. `(pc, jump)` is the fallthrough for
         // `(5, None)` and the jump target for `(8, Some(4))`.
         let false_falls_through = [(5, None), (8, Some(4))];
@@ -1717,9 +1989,8 @@ mod tests {
 
     #[test]
     fn ternary_anchor_rejects_missing_node_mapping() {
-        let loc =
-            SourceLocation { source_id: 0, contract_name: "T".into(), bytes: 10..30, lines: 1..2 };
-        let bytecode = [opcode::PUSH1, 6, opcode::JUMPI, opcode::PUSH1, 7, opcode::JUMPI];
+        let loc = location(10..30);
+        let bytecode = [PUSH1, 6, JUMPI, PUSH1, 7, JUMPI];
         // A contained inner span must never substitute for the missing outer decision.
         let inner_only = sourcemap::parse("15:5:0;;;").unwrap();
         let ic_pc_map = IcPcMap::new(&bytecode);
@@ -1728,47 +1999,17 @@ mod tests {
     }
 
     fn source_location(start: u32, len: u32) -> SourceLocation {
-        SourceLocation {
-            source_id: 0,
-            contract_name: "T".into(),
-            bytes: start..start + len,
-            lines: 1..2,
-        }
+        location(start..start + len)
     }
 
     fn constant_error_stub() -> Vec<u8> {
-        vec![
-            opcode::PUSH4,
-            0xe3,
-            0x37,
-            0x2e,
-            0x2d,
-            opcode::PUSH0,
-            opcode::MSTORE,
-            opcode::PUSH1,
-            4,
-            opcode::PUSH1,
-            28,
-            opcode::REVERT,
-        ]
+        vec![PUSH4, 0xe3, 0x37, 0x2e, 0x2d, PUSH0, MSTORE, PUSH1, 4, PUSH1, 28, REVERT]
     }
 
     #[test]
     fn shared_revert_guards_use_their_own_incoming_edge() {
         let mut bytecode = vec![
-            opcode::PUSH0,
-            opcode::ISZERO,
-            opcode::PUSH1,
-            12,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::ISZERO,
-            opcode::PUSH1,
-            12,
-            opcode::JUMPI,
-            opcode::POP,
-            opcode::STOP,
-            opcode::JUMPDEST,
+            PUSH0, ISZERO, PUSH1, 12, JUMPI, PUSH0, ISZERO, PUSH1, 12, JUMPI, POP, STOP, JUMPDEST,
         ];
         bytecode.extend(constant_error_stub());
         let text = InstIter::new(&bytecode)
@@ -1822,11 +2063,9 @@ mod tests {
         assert_eq!(hits, vec![(0, 1)], "the shared destination must not cover the other guard");
     }
 
-    #[test]
-    fn revert_guard_rejects_ambiguous_payloads_and_decisions() {
-        let mut bytecode = vec![opcode::PUSH0, opcode::PUSH1, 16, opcode::JUMPI];
+    fn assert_no_revert_guard(mut bytecode: Vec<u8>, statement: SourceLocation) {
         bytecode.extend(constant_error_stub());
-        bytecode.push(opcode::JUMPDEST);
+        bytecode.push(JUMPDEST);
         bytecode.extend(constant_error_stub());
         let text = InstIter::new(&bytecode)
             .enumerate()
@@ -1838,47 +2077,28 @@ mod tests {
         let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
         let guard = super::super::RevertGuard {
             condition: source_location(10, 10),
-            statement: source_location(10, 10),
+            statement,
             function: source_location(0, 100),
             selector: [0xe3, 0x37, 0x2e, 0x2d],
         };
         assert!(index.revert_guard(0, &guard).is_none());
+    }
+
+    #[test]
+    fn revert_guard_rejects_ambiguous_payloads_and_decisions() {
+        assert_no_revert_guard(vec![PUSH0, PUSH1, 16, JUMPI], source_location(10, 10));
         assert!(
-            constant_revert_selector(&[opcode::PUSH1, 4, opcode::PUSH0, opcode::REVERT], 0)
-                .is_none(),
+            constant_revert_selector(&[PUSH1, 4, PUSH0, REVERT], 0).is_none(),
             "uninitialized memory is unknown"
         );
     }
 
     #[test]
     fn revert_guard_does_not_treat_unknown_as_the_opposite_path() {
-        let mut bytecode = vec![
-            opcode::PUSH0,
-            opcode::PUSH1,
-            19,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::MLOAD,
-            opcode::POP,
-        ];
-        bytecode.extend(constant_error_stub());
-        bytecode.push(opcode::JUMPDEST);
-        bytecode.extend(constant_error_stub());
-        let text = InstIter::new(&bytecode)
-            .enumerate()
-            .map(|(ic, _)| if ic < 3 { "10:10:0" } else { "-1:-1:-1" })
-            .collect::<Vec<_>>()
-            .join(";");
-        let source_map = sourcemap::parse(&text).unwrap();
-        let ic_pc_map = IcPcMap::new(&bytecode);
-        let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
-        let guard = super::super::RevertGuard {
-            condition: source_location(10, 10),
-            statement: source_location(10, 40),
-            function: source_location(0, 100),
-            selector: [0xe3, 0x37, 0x2e, 0x2d],
-        };
-        assert!(index.revert_guard(0, &guard).is_none());
+        assert_no_revert_guard(
+            vec![PUSH0, PUSH1, 19, JUMPI, PUSH0, MLOAD, POP],
+            source_location(10, 40),
+        );
     }
 
     fn erased_call_hint(source_id: usize) -> UniqueCallee {
@@ -1890,18 +2110,7 @@ mod tests {
 
     #[test]
     fn erased_call_distinguishes_entries_from_completions() {
-        let bytecode = [
-            opcode::PUSH1,
-            4,
-            opcode::JUMP,
-            opcode::INVALID,
-            opcode::JUMPDEST,
-            opcode::PUSH1,
-            8,
-            opcode::JUMP,
-            opcode::JUMPDEST,
-            opcode::STOP,
-        ];
+        let bytecode = [PUSH1, 4, JUMP, INVALID, JUMPDEST, PUSH1, 8, JUMP, JUMPDEST, STOP];
         let maps = [
             // Both labels have the function span, but only pc 4 is entered from the caller.
             ("100:10:0;;-1:-1:-1;10:20:0;12:1:0;;10:20:0;12:1:0", 0, Some(4)),
@@ -1932,8 +2141,7 @@ mod tests {
 
     #[test]
     fn erased_tail_call_can_fall_through_into_a_reverting_callee() {
-        let bytecode =
-            [opcode::PUSH1, 0, opcode::JUMPDEST, opcode::PUSH0, opcode::PUSH0, opcode::REVERT];
+        let bytecode = [PUSH1, 0, JUMPDEST, PUSH0, PUSH0, REVERT];
         let source_map = sourcemap::parse("100:10:0;10:20:0;12:1:0;;;").unwrap();
         let ic_pc_map = IcPcMap::new(&bytecode);
         let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
@@ -1943,20 +2151,8 @@ mod tests {
 
     #[test]
     fn erased_call_rejects_two_externally_entered_labels() {
-        let bytecode = [
-            opcode::PUSH1,
-            4,
-            opcode::JUMP,
-            opcode::INVALID,
-            opcode::JUMPDEST,
-            opcode::STOP,
-            opcode::PUSH1,
-            10,
-            opcode::JUMP,
-            opcode::INVALID,
-            opcode::JUMPDEST,
-            opcode::STOP,
-        ];
+        let bytecode =
+            [PUSH1, 4, JUMP, INVALID, JUMPDEST, STOP, PUSH1, 10, JUMP, INVALID, JUMPDEST, STOP];
         let source_map =
             sourcemap::parse("100:10:0;;-1:-1:-1;10:20:0;;100:10:0;;-1:-1:-1;10:20:0;").unwrap();
         let ic_pc_map = IcPcMap::new(&bytecode);
@@ -1966,18 +2162,7 @@ mod tests {
 
     #[test]
     fn erased_call_rejects_entries_shared_with_other_callers() {
-        let bytecode = [
-            opcode::PUSH1,
-            8,
-            opcode::JUMP,
-            opcode::INVALID,
-            opcode::PUSH1,
-            8,
-            opcode::JUMP,
-            opcode::INVALID,
-            opcode::JUMPDEST,
-            opcode::STOP,
-        ];
+        let bytecode = [PUSH1, 8, JUMP, INVALID, PUSH1, 8, JUMP, INVALID, JUMPDEST, STOP];
         for map in [
             // A jump from the hinted caller cannot disambiguate a shared entry.
             "100:5:0;;-1:-1:-1;130:5:0;;-1:-1:-1;10:20:0;12:1:0",
@@ -1995,7 +2180,7 @@ mod tests {
 
     #[test]
     fn alias_statements_require_a_unique_normal_return() {
-        let bytecode = [opcode::JUMPDEST, opcode::PUSH1, 42, opcode::SWAP1, opcode::JUMP];
+        let bytecode = [JUMPDEST, PUSH1, 42, SWAP1, JUMP];
         let source_map = sourcemap::parse("10:20:0;;;10:20:0:o").unwrap();
         let ic_pc_map = IcPcMap::new(&bytecode);
         let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
@@ -2016,10 +2201,8 @@ mod tests {
         let brace_entry = sourcemap::parse("10:19:0;;;29:1:0:o").unwrap();
         let index = AnchorIndex::new(&bytecode, &brace_entry, &ic_pc_map);
         assert!(index.alias_return(0, &source_location(10, 20)).is_none());
-        for unsupported in
-            [opcode::MLOAD, opcode::JUMPI, opcode::CALL, opcode::INVALID, opcode::REVERT]
-        {
-            let bytecode = [opcode::JUMPDEST, unsupported, opcode::SWAP1, opcode::JUMP];
+        for unsupported in [MLOAD, JUMPI, CALL, INVALID, REVERT] {
+            let bytecode = [JUMPDEST, unsupported, SWAP1, JUMP];
             let ic_pc_map = IcPcMap::new(&bytecode);
             let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
             assert!(index.alias_return(0, &source_location(10, 20)).is_none());
@@ -2028,91 +2211,21 @@ mod tests {
 
     #[test]
     fn statement_anchors_do_not_depend_on_cold_stub_order() {
-        let loc =
-            SourceLocation { source_id: 0, contract_name: "T".into(), bytes: 10..30, lines: 1..2 };
+        let loc = location(10..30);
         for (bytecode, expected) in [
-            (
-                vec![
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::REVERT,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::RETURN,
-                ],
-                3,
-            ),
-            (
-                vec![
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::RETURN,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::REVERT,
-                ],
-                0,
-            ),
-            (vec![opcode::PUSH0, opcode::PUSH0, opcode::INVALID], 0),
-            (vec![opcode::PUSH0, opcode::PUSH0, opcode::REVERT], 0),
-            (
-                vec![
-                    opcode::PUSH0,
-                    opcode::PUSH1,
-                    7,
-                    opcode::JUMPI,
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::REVERT,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                ],
-                0,
-            ),
+            (vec![PUSH0, PUSH0, REVERT, JUMPDEST, PUSH0, PUSH0, RETURN], 3),
+            (vec![PUSH0, PUSH0, RETURN, JUMPDEST, PUSH0, PUSH0, REVERT], 0),
+            (vec![PUSH0, PUSH0, INVALID], 0),
+            (vec![PUSH0, PUSH0, REVERT], 0),
+            (vec![PUSH0, PUSH1, 7, JUMPI, PUSH0, PUSH0, REVERT, JUMPDEST, STOP], 0),
             // A JUMPDEST-led failure stub before the real code is skipped.
-            (
-                vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::REVERT,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::RETURN,
-                ],
-                4,
-            ),
+            (vec![JUMPDEST, PUSH0, PUSH0, REVERT, JUMPDEST, PUSH0, PUSH0, RETURN], 4),
             // Code falling through into the stub's JUMPDEST is not part of the failure run.
-            (
-                vec![
-                    opcode::PUSH0,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::REVERT,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                ],
-                0,
-            ),
+            (vec![PUSH0, JUMPDEST, PUSH0, PUSH0, REVERT, JUMPDEST, STOP], 0),
             // Adjacent JUMPDESTs lead the same failure stub.
-            (
-                vec![
-                    opcode::JUMPDEST,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::REVERT,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                ],
-                5,
-            ),
+            (vec![JUMPDEST, JUMPDEST, PUSH0, PUSH0, REVERT, JUMPDEST, STOP], 5),
             // A JUMPDEST-led failure stub is still the fallback when it is the only candidate.
-            (vec![opcode::JUMPDEST, opcode::PUSH0, opcode::PUSH0, opcode::REVERT], 0),
+            (vec![JUMPDEST, PUSH0, PUSH0, REVERT], 0),
         ] {
             let count = InstIter::new(&bytecode).count();
             let source_map =
@@ -2125,44 +2238,21 @@ mod tests {
 
     #[test]
     fn statement_anchor_skips_blocks_reached_only_from_inside() {
-        let loc =
-            SourceLocation { source_id: 0, contract_name: "T".into(), bytes: 10..30, lines: 1..2 };
+        let loc = location(10..30);
         // Code outside the span (`0:100`) jumps over a block that belongs to the span, and which
         // is laid out before the span's entry.
         for (bytecode, source_map, expected) in [
             // The entry falls through from outside, and the earlier block is only jumped to from
             // inside.
             (
-                vec![
-                    opcode::PUSH1,
-                    5,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![PUSH1, 5, JUMP, JUMPDEST, STOP, JUMPDEST, PUSH1, 3, JUMP],
                 "0:100:0;;15:5:0;;0:100:0;12:3:0;",
                 6,
             ),
             // A return address pushed from inside, before a call, does not make the earlier
             // block an entry.
             (
-                vec![
-                    opcode::PUSH1,
-                    5,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    3,
-                    opcode::PUSH1,
-                    5,
-                    opcode::JUMP,
-                ],
+                vec![PUSH1, 5, JUMP, JUMPDEST, STOP, JUMPDEST, PUSH1, 3, PUSH1, 5, JUMP],
                 "0:100:0;;15:5:0;;0:100:0;12:3:0;;;",
                 6,
             ),
@@ -2170,176 +2260,80 @@ mod tests {
             // not a way in: the dynamically entered block stays the anchor.
             (
                 vec![
-                    opcode::PUSH0,
-                    opcode::CALLDATALOAD,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
+                    PUSH0,
+                    CALLDATALOAD,
+                    JUMP,
+                    JUMPDEST,
+                    PUSH1,
                     3,
-                    opcode::PUSH0,
-                    opcode::MSTORE,
-                    opcode::PUSH1,
+                    PUSH0,
+                    MSTORE,
+                    PUSH1,
                     0x20,
-                    opcode::PUSH0,
-                    opcode::RETURN,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
+                    PUSH0,
+                    RETURN,
+                    JUMPDEST,
+                    STOP,
                 ],
                 "0:100:0;;;15:5:0;;;;;;;;;;",
                 3,
             ),
             // The entry is jumped to from outside.
             (
-                vec![
-                    opcode::PUSH1,
-                    5,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![PUSH1, 5, JUMP, JUMPDEST, STOP, JUMPDEST, PUSH1, 3, JUMP],
                 "0:100:0;;15:5:0;;16:4:0;12:3:0;",
                 5,
             ),
             // An unmapped `JUMPDEST` belongs to the block it leads, so it does not make the code
             // after it an entry.
             (
-                vec![
-                    opcode::PUSH1,
-                    7,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![PUSH1, 7, JUMP, JUMPDEST, JUMPDEST, PUSH0, STOP, JUMPDEST, PUSH1, 3, JUMP],
                 "0:100:0;;15:5:0;-1:-1:-1;15:5:0;;16:4:0;12:3:0;",
                 7,
             ),
             // A jump mapped to a longer span that starts inside the item, as the parent
             // expression's merge label does, does not make the earlier block an entry.
             (
-                vec![
-                    opcode::PUSH1,
-                    5,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![PUSH1, 5, JUMP, JUMPDEST, STOP, JUMPDEST, PUSH1, 3, JUMP],
                 "0:100:0;;10:50:0;;16:4:0;10:50:0;",
                 5,
             ),
             // A block that is also entered from outside, as a loop head is, stays an entry.
+            (vec![JUMPDEST, JUMPDEST, PUSH1, 1, JUMP], "0:100:0;12:3:0;15:2:0;;", 1),
             (
-                vec![opcode::JUMPDEST, opcode::JUMPDEST, opcode::PUSH1, 1, opcode::JUMP],
-                "0:100:0;12:3:0;15:2:0;;",
-                1,
-            ),
-            (
-                vec![
-                    opcode::PUSH1,
-                    5,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    3,
-                    opcode::STOP,
-                    opcode::PUSH1,
-                    3,
-                    opcode::STOP,
-                ],
+                vec![PUSH1, 5, JUMP, JUMPDEST, STOP, JUMPDEST, PUSH1, 3, STOP, PUSH1, 3, STOP],
                 "0:100:0;;15:5:0;;12:3:0;;;0:100:0;;",
                 3,
             ),
             // An unmapped push belongs to the code it follows, so a join that only an unmapped
             // `PUSH; JUMP` out of the item's own code reaches is not an entry.
             (
-                vec![
-                    opcode::PUSH1,
-                    5,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![PUSH1, 5, JUMP, JUMPDEST, STOP, JUMPDEST, PUSH0, PUSH1, 3, JUMP],
                 "0:100:0;;15:5:0;;16:4:0;12:3:0;-1:-1:-1;",
                 5,
             ),
             // The same push after code outside the item is a way in from outside.
             (
-                vec![
-                    opcode::PUSH1,
-                    5,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![PUSH1, 5, JUMP, JUMPDEST, STOP, JUMPDEST, PUSH0, PUSH1, 3, JUMP],
                 "0:100:0;;15:5:0;;16:4:0;0:100:0;-1:-1:-1;",
                 3,
             ),
             // A push from outside to an unmapped `JUMPDEST` makes the block it leads an entry.
             (
-                vec![
-                    opcode::PUSH1,
-                    4,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![PUSH1, 4, JUMP, JUMPDEST, JUMPDEST, PUSH1, 3, JUMP],
                 "0:100:0;;15:5:0;-1:-1:-1;12:3:0;;",
                 5,
             ),
             // A block that nothing is known to reach is an entry even when a later block is
             // entered from outside.
             (
-                vec![
-                    opcode::PUSH1,
-                    7,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![PUSH1, 7, JUMP, JUMPDEST, STOP, JUMPDEST, STOP, JUMPDEST, PUSH1, 3, JUMP],
                 "0:100:0;;15:5:0;;16:4:0;;17:3:0;;",
                 5,
             ),
             // The lowest instruction stays the anchor when nothing is known to reach it, as with
             // a function entered by a dynamic jump.
-            (
-                vec![opcode::STOP, opcode::JUMPDEST, opcode::PUSH0, opcode::STOP],
-                "0:100:0;15:5:0;;",
-                1,
-            ),
+            (vec![STOP, JUMPDEST, PUSH0, STOP], "0:100:0;15:5:0;;", 1),
         ] {
             let source_map = sourcemap::parse(source_map).unwrap();
             let ic_pc_map = IcPcMap::new(&bytecode);
@@ -2350,21 +2344,10 @@ mod tests {
 
     #[test]
     fn function_anchor_prefers_jumped_to_entry_over_earlier_body_block() {
-        let loc =
-            SourceLocation { source_id: 0, contract_name: "T".into(), bytes: 10..30, lines: 1..2 };
+        let loc = location(10..30);
         // A body block (inner span) is laid out before the entry JUMPDEST (exact span), which a
         // call site jumps to.
-        let bytecode = [
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::STOP,
-            opcode::PUSH1,
-            3,
-            opcode::JUMP,
-        ];
+        let bytecode = [JUMPDEST, PUSH0, STOP, JUMPDEST, PUSH0, STOP, PUSH1, 3, JUMP];
         let ic_pc_map = IcPcMap::new(&bytecode);
         for (source_map, expected) in [
             // Call site outside the function.
@@ -2379,41 +2362,28 @@ mod tests {
             let source_map = sourcemap::parse(source_map).unwrap();
             let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
             assert_eq!(index.simple(0, &loc).unwrap().instruction, 0);
-            assert_eq!(index.function(0, &loc).unwrap().instruction, expected, "{source_map:?}");
+            assert_eq!(
+                index
+                    .function(0, &loc, &Reach::new(&SourceAnalysis::default(), &[]))
+                    .unwrap()
+                    .0
+                    .instruction,
+                expected,
+                "{source_map:?}"
+            );
         }
 
         // A lower exact-span `JUMPDEST` that nothing jumps to, such as a via-IR return point, and
         // an exact-span failure stub that only the function itself jumps to are not the entry.
         for (bytecode, source_map, expected) in [
             (
-                vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![JUMPDEST, PUSH0, STOP, JUMPDEST, PUSH0, STOP, PUSH1, 3, JUMP],
                 "10:20:0;;;;;;0:100:0;",
                 3,
             ),
             (
                 vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::REVERT,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                    opcode::PUSH1,
-                    0,
-                    opcode::JUMPI,
-                    opcode::PUSH1,
-                    4,
-                    opcode::JUMP,
+                    JUMPDEST, PUSH0, PUSH0, REVERT, JUMPDEST, STOP, PUSH1, 0, JUMPI, PUSH1, 4, JUMP,
                 ],
                 "10:20:0;;;;;;12:3:0;;0:100:0;",
                 4,
@@ -2421,57 +2391,20 @@ mod tests {
             // An unmapped jump belongs to the code it follows: inside the function it is not a
             // call from outside, so the lowest instruction stays the anchor.
             (
-                vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![JUMPDEST, PUSH0, STOP, JUMPDEST, PUSH0, STOP, JUMPDEST, PUSH0, PUSH1, 3, JUMP],
                 "15:5:0;;;10:20:0;;;12:3:0;;-1:-1:-1;",
                 0,
             ),
             // After code outside the function it is a call from outside.
             (
-                vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![JUMPDEST, PUSH0, STOP, JUMPDEST, PUSH0, STOP, JUMPDEST, PUSH0, PUSH1, 3, JUMP],
                 "15:5:0;;;10:20:0;;;0:100:0;;-1:-1:-1;",
                 3,
             ),
             // A public function's ABI wrapper (jumped to by the dispatcher) falls into its body
             // (jumped to by internal calls), which is the anchor that runs on both paths.
             (
-                vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::POP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::PUSH1,
-                    0,
-                    opcode::JUMP,
-                    opcode::PUSH1,
-                    3,
-                    opcode::JUMP,
-                ],
+                vec![JUMPDEST, PUSH0, POP, JUMPDEST, PUSH0, STOP, PUSH1, 0, JUMP, PUSH1, 3, JUMP],
                 "10:20:0;;;;;;0:100:0;;;",
                 3,
             ),
@@ -2479,23 +2412,8 @@ mod tests {
             // the body.
             (
                 vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    13,
-                    opcode::JUMPI,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::PUSH1,
-                    0,
-                    opcode::JUMP,
-                    opcode::PUSH1,
-                    4,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::REVERT,
+                    JUMPDEST, PUSH1, 13, JUMPI, JUMPDEST, PUSH0, STOP, PUSH1, 0, JUMP, PUSH1, 4,
+                    JUMP, JUMPDEST, PUSH0, PUSH0, REVERT,
                 ],
                 "10:20:0;;;;;;0:100:0;;;;10:20:0;;;",
                 4,
@@ -2504,19 +2422,8 @@ mod tests {
             // lowest candidate does not fall into a tail shared with other code.
             (
                 vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    4,
-                    opcode::JUMPI,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::PUSH1,
-                    0,
-                    opcode::JUMP,
-                    opcode::PUSH1,
-                    4,
-                    opcode::JUMP,
+                    JUMPDEST, PUSH1, 4, JUMPI, JUMPDEST, PUSH0, STOP, PUSH1, 0, JUMP, PUSH1, 4,
+                    JUMP,
                 ],
                 "10:20:0;;;;;;0:100:0;;;",
                 0,
@@ -2525,27 +2432,8 @@ mod tests {
             // call, does not end the run either.
             (
                 vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    13,
-                    opcode::JUMPI,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::PUSH1,
-                    0,
-                    opcode::JUMP,
-                    opcode::PUSH1,
-                    4,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    17,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::PUSH0,
-                    opcode::REVERT,
+                    JUMPDEST, PUSH1, 13, JUMPI, JUMPDEST, PUSH0, STOP, PUSH1, 0, JUMP, PUSH1, 4,
+                    JUMP, JUMPDEST, PUSH1, 17, JUMP, JUMPDEST, PUSH0, PUSH0, REVERT,
                 ],
                 "10:20:0;;;;;;0:100:0;;;;-1:-1:-1;;;;;;",
                 4,
@@ -2554,38 +2442,14 @@ mod tests {
             // end the run, but a mapped `JUMP` does.
             (
                 vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    4,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::PUSH1,
-                    0,
-                    opcode::JUMP,
-                    opcode::PUSH1,
-                    4,
-                    opcode::JUMP,
+                    JUMPDEST, PUSH1, 4, JUMP, JUMPDEST, PUSH0, STOP, PUSH1, 0, JUMP, PUSH1, 4, JUMP,
                 ],
                 "10:20:0;;-1:-1:-1;10:20:0;;;0:100:0;;;",
                 4,
             ),
             (
                 vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH1,
-                    4,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::STOP,
-                    opcode::PUSH1,
-                    0,
-                    opcode::JUMP,
-                    opcode::PUSH1,
-                    4,
-                    opcode::JUMP,
+                    JUMPDEST, PUSH1, 4, JUMP, JUMPDEST, PUSH0, STOP, PUSH1, 0, JUMP, PUSH1, 4, JUMP,
                 ],
                 "10:20:0;;12:3:0;10:20:0;;;0:100:0;;;",
                 0,
@@ -2594,19 +2458,8 @@ mod tests {
             // preferred when no other candidate falls through into it.
             (
                 vec![
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::JUMP,
-                    opcode::JUMPDEST,
-                    opcode::PUSH0,
-                    opcode::JUMPDEST,
-                    opcode::STOP,
-                    opcode::PUSH1,
-                    0,
-                    opcode::JUMP,
-                    opcode::PUSH1,
-                    5,
-                    opcode::JUMP,
+                    JUMPDEST, PUSH0, JUMP, JUMPDEST, PUSH0, JUMPDEST, STOP, PUSH1, 0, JUMP, PUSH1,
+                    5, JUMP,
                 ],
                 "10:20:0;;;12:3:0;;10:20:0;;0:100:0;;;",
                 0,
@@ -2615,16 +2468,30 @@ mod tests {
             let source_map = sourcemap::parse(source_map).unwrap();
             let ic_pc_map = IcPcMap::new(&bytecode);
             let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
-            assert_eq!(index.function(0, &loc).unwrap().instruction, expected);
+            assert_eq!(
+                index
+                    .function(0, &loc, &Reach::new(&SourceAnalysis::default(), &[]))
+                    .unwrap()
+                    .0
+                    .instruction,
+                expected
+            );
         }
 
         // An exact-span instruction that nothing jumps to is not an entry, as in an inlined
         // constructor whose exact span only marks its trailing cleanup.
-        let bytecode = [opcode::PUSH0, opcode::POP, opcode::PUSH0, opcode::POP, opcode::STOP];
+        let bytecode = [PUSH0, POP, PUSH0, POP, STOP];
         let source_map = sourcemap::parse("15:5:0;;10:20:0;;").unwrap();
         let ic_pc_map = IcPcMap::new(&bytecode);
         let index = AnchorIndex::new(&bytecode, &source_map, &ic_pc_map);
-        assert_eq!(index.function(0, &loc).unwrap().instruction, 0);
+        assert_eq!(
+            index
+                .function(0, &loc, &Reach::new(&SourceAnalysis::default(), &[]))
+                .unwrap()
+                .0
+                .instruction,
+            0
+        );
     }
 
     /// Returns the `(instruction, jump)` of the anchors for the paths of an `if` spanning bytes
@@ -2679,10 +2546,40 @@ mod tests {
                 hits: 0,
             })
             .collect();
-        let analysis = SourceAnalysis::for_test(items, vec![(0, BranchKind::If(arms))]);
+        let callees =
+            arms.then_callees.iter().chain(&arms.else_callees).cloned().collect::<Vec<_>>();
+        let mut analysis = SourceAnalysis::for_test(items, vec![(0, BranchKind::If(arms))]);
+        for callee in &callees {
+            analysis = analysis.with_callee_calls(callee, 1);
+        }
         let source_map = sourcemap::parse(source_map).unwrap();
         let ic_pc_map = IcPcMap::new(bytecode);
-        find_anchors(bytecode, &source_map, &ic_pc_map, &analysis)
+        find_anchors(bytecode, &source_map, &ic_pc_map, &analysis, &[])
+    }
+
+    #[test]
+    fn if_arm_without_a_jump_counts_the_run_of_its_function() {
+        // The condition has no jump, and the then arm calls the function at 100..110, which the
+        // compiler inlined, so its run is the arm's. The first instruction of the run anchors it.
+        let anchors = |bytecode: &[u8], source_map| {
+            let anchors =
+                find_if_anchors_calling(bytecode, source_map, false, false, Some(100..110), None);
+            (0..anchors.anchors.len()).map(|i| anchors.anchors[i].instruction).collect::<Vec<_>>()
+        };
+        // A failure stub after the run, as with an overflow check's panic, is not the run. The
+        // `STOP` that ends the run is mapped to the enclosing function at 92..171.
+        let run_then_stub = [
+            opcode::PUSH0,
+            opcode::POP,
+            opcode::STOP,
+            opcode::PUSH0,
+            opcode::PUSH0,
+            opcode::REVERT,
+        ];
+        assert_eq!(anchors(&run_then_stub, "102:3:0;;92:79:0;102:3:0;;"), [0]);
+        // A function that only fails has nothing but the stub, which is then its run.
+        let only_stub = [opcode::PUSH0, opcode::PUSH0, opcode::REVERT];
+        assert_eq!(anchors(&only_stub, "102:3:0;;"), [0]);
     }
 
     #[test]
@@ -2690,33 +2587,11 @@ mod tests {
         // `cond; PUSH exit; JUMPI`, then the code after the `if` and, at `exit`, an epilogue. The
         // `if` is mapped to 10..70, its condition to 12..15, the code after it to 80..85, and the
         // epilogue to the enclosing function, as with a `break` that leaves a loop.
-        let after_then_exit = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            8,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::POP,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::RETURN,
-        ];
+        let after_then_exit =
+            [PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, POP, STOP, JUMPDEST, PUSH0, RETURN];
         // The same code with the epilogue first, as when the compiler jumps over it.
-        let exit_then_after = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            8,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::PUSH0,
-            opcode::RETURN,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::STOP,
-        ];
+        let exit_then_after =
+            [PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, PUSH0, RETURN, JUMPDEST, PUSH0, STOP];
         // The arm is the taken edge: its count is the jump's minus the fallthrough's.
         let taken = [(8, Some(4))];
         // The arm is the fallthrough edge: its count is the hits of the instruction after the jump.
@@ -2745,19 +2620,7 @@ mod tests {
     #[test]
     fn if_edges_follow_the_arm_with_code() {
         // An else arm with code tells the sides apart, so the then arm without code is the other.
-        let bytecode = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            8,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::POP,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::STOP,
-        ];
+        let bytecode = [PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, POP, STOP, JUMPDEST, PUSH0, STOP];
         // Path 0 counts the jump's edge and path 1 anchors on the code of its own.
         assert_eq!(
             if_anchors(&bytecode, "12:3:0;;10:60:0;63:3:0;;;80:5:0;;", true),
@@ -2777,20 +2640,7 @@ mod tests {
         // Neither arm has code of its own: each calls a function that the compiler inlined, so
         // the source map attributes its code to the function. The then arm calls the function at
         // 100..110 and the else arm the one at 120..130.
-        let bytecode = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            8,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::POP,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::POP,
-            opcode::STOP,
-        ];
+        let bytecode = [PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, POP, STOP, JUMPDEST, PUSH0, POP, STOP];
         // Each flag makes the arm call the function at 100..110 for the then arm and 120..130 for
         // the else arm.
         let anchors = |source_map, then_calls: bool, else_calls: bool| {
@@ -2832,19 +2682,8 @@ mod tests {
     fn if_edges_are_not_guessed_when_ambiguous() {
         // Without a next statement in the block, as when the `if` ends a loop body, the skip side
         // is not known to reach any code, so a `break` is told apart by its jump target only.
-        let after_then_exit = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            8,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::POP,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::RETURN,
-        ];
+        let after_then_exit =
+            [PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, POP, STOP, JUMPDEST, PUSH0, RETURN];
         let anchors = find_if_anchors_after(
             &after_then_exit,
             "12:3:0;;10:60:0;80:5:0;;;0:100:0;;",
@@ -2855,36 +2694,15 @@ mod tests {
 
         // The skip side runs code that is mapped to the function, and joins the other side's
         // code, as with `if (c) { x = 2; }` when the constant feeds the join point.
-        let joined = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            6,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::STOP,
-        ];
+        let joined = [PUSH1, 0, PUSH1, 6, JUMPI, PUSH0, JUMPDEST, PUSH0, STOP];
         assert!(if_anchors(&joined, "12:3:0;;10:60:0;0:100:0;10:60:0;80:5:0;;", false).is_empty());
 
         // The fallthrough is a `JUMPDEST` that other code can enter. A static jump to it is
         // discounted from its hits, but a push of its address that no jump consumes, such as a
         // return address, may enter it any number of times.
         let entered = |entry: &[u8]| {
-            let mut bytecode = vec![
-                opcode::PUSH1,
-                0,
-                opcode::PUSH1,
-                8,
-                opcode::JUMPI,
-                opcode::JUMPDEST,
-                opcode::PUSH0,
-                opcode::RETURN,
-                opcode::JUMPDEST,
-                opcode::PUSH0,
-                opcode::STOP,
-            ];
+            let mut bytecode =
+                vec![PUSH1, 0, PUSH1, 8, JUMPI, JUMPDEST, PUSH0, RETURN, JUMPDEST, PUSH0, STOP];
             bytecode.extend_from_slice(entry);
             let source_map =
                 format!("12:3:0;;10:60:0;0:100:0;;;80:5:0;;;{}", ";".repeat(entry.len()));
@@ -2893,55 +2711,23 @@ mod tests {
         };
         assert_eq!(entered(&[]), (1, None));
         // `PUSH1 5; JUMP` at pc 11 and 13.
-        assert_eq!(entered(&[opcode::PUSH1, 5, opcode::JUMP]), (1, Some(vec![(13, false)])));
-        assert_eq!(entered(&[opcode::PUSH1, 5, opcode::PUSH1, 0, opcode::JUMP]), (0, None));
+        assert_eq!(entered(&[PUSH1, 5, JUMP]), (1, Some(vec![(13, false)])));
+        assert_eq!(entered(&[PUSH1, 5, PUSH1, 0, JUMP]), (0, None));
         // A constant that no jump follows is not an entry.
-        assert_eq!(entered(&[opcode::PUSH1, 5, opcode::POP]), (1, None));
+        assert_eq!(entered(&[PUSH1, 5, POP]), (1, None));
 
         // A second jump inside the `if` and outside its arms, as in `if (a && b)`, may enter the
         // arm too.
         let and = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            13,
-            opcode::JUMPI,
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            13,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::POP,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::RETURN,
+            PUSH1, 0, PUSH1, 13, JUMPI, PUSH1, 0, PUSH1, 13, JUMPI, PUSH0, POP, STOP, JUMPDEST,
+            PUSH0, RETURN,
         ];
         assert!(if_anchors(&and, "12:3:0;;12:3:0;;;10:60:0;80:5:0;;;0:100:0;;", false).is_empty());
 
         // A jump to a failure in the condition, such as an overflow check, cannot enter the arm.
         let checked = [
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            16,
-            opcode::JUMPI,
-            opcode::PUSH1,
-            0,
-            opcode::PUSH1,
-            13,
-            opcode::JUMPI,
-            opcode::PUSH0,
-            opcode::POP,
-            opcode::STOP,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::RETURN,
-            opcode::JUMPDEST,
-            opcode::PUSH0,
-            opcode::PUSH0,
-            opcode::REVERT,
+            PUSH1, 0, PUSH1, 16, JUMPI, PUSH1, 0, PUSH1, 13, JUMPI, PUSH0, POP, STOP, JUMPDEST,
+            PUSH0, RETURN, JUMPDEST, PUSH0, PUSH0, REVERT,
         ];
         assert_eq!(
             if_anchors(&checked, "12:3:0;;12:3:0;;;10:60:0;80:5:0;;;0:100:0;;;12:3:0;;;", false),
@@ -2953,34 +2739,22 @@ mod tests {
         // the arm's side does, as when a `break` leaves a loop that is followed by a revert.
         let jumps_around_check = |next: [u8; 3], arm_end: u8, source_map: &str| {
             let mut bytecode = vec![
-                opcode::PUSH1,
-                0,
-                opcode::PUSH1,
-                8,
-                opcode::JUMPI,
-                opcode::PUSH0,
-                opcode::PUSH0,
-                opcode::REVERT,
-                opcode::JUMPDEST,
-                opcode::PUSH1,
-                0,
-                opcode::PUSH1,
-                17,
-                opcode::JUMPI,
+                PUSH1, 0, PUSH1, 8, JUMPI, PUSH0, PUSH0, REVERT, JUMPDEST, PUSH1, 0, PUSH1, 17,
+                JUMPI,
             ];
             bytecode.extend_from_slice(&next);
-            bytecode.extend_from_slice(&[opcode::JUMPDEST, opcode::PUSH0, arm_end]);
+            bytecode.extend_from_slice(&[JUMPDEST, PUSH0, arm_end]);
             if_anchors(&bytecode, source_map, false)
         };
         let mapped = "12:3:0;;;;;;;;;10:60:0;80:5:0;;;0:100:0;;";
-        let next = [opcode::PUSH0, opcode::POP, opcode::STOP];
-        let next_reverts = [opcode::PUSH0, opcode::PUSH0, opcode::REVERT];
-        assert_eq!(jumps_around_check(next, opcode::RETURN, mapped), [(17, Some(13))]);
-        assert_eq!(jumps_around_check(next_reverts, opcode::RETURN, mapped), [(17, Some(13))]);
-        assert_eq!(jumps_around_check(next, opcode::REVERT, mapped), [(17, Some(13))]);
+        let next = [PUSH0, POP, STOP];
+        let next_reverts = [PUSH0, PUSH0, REVERT];
+        assert_eq!(jumps_around_check(next, RETURN, mapped), [(17, Some(13))]);
+        assert_eq!(jumps_around_check(next_reverts, RETURN, mapped), [(17, Some(13))]);
+        assert_eq!(jumps_around_check(next, REVERT, mapped), [(17, Some(13))]);
         // With Solar, both the check's failure and the revert that the arm's side leads to can be
         // mapped to no source, so only the jumps' own spans tell the check from the `if`'s jump.
         let unmapped = "12:3:0;;;0:0:-1;;;12:3:0;;;10:60:0;80:5:0;;;0:0:-1;;";
-        assert_eq!(jumps_around_check(next, opcode::REVERT, unmapped), [(17, Some(13))]);
+        assert_eq!(jumps_around_check(next, REVERT, unmapped), [(17, Some(13))]);
     }
 }

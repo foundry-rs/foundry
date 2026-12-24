@@ -121,7 +121,7 @@
         "FOUNDRY_CACHE",
         "DAPP_CACHE"
       ],
-      "description": "Whether to cache compiler output so that unchanged sources are not recompiled.\n\nThe cache is stored in `cache_path`. When disabled, every build compiles all sources. The\n`--no-cache` flag disables the cache for one run, and `force` (or `--force`) clears it\nbefore building. The cache is also bypassed while `deny` is `warnings` or `notes`, so that\nwarnings are reported on every build."
+      "description": "Whether to cache compiler output so that unchanged sources are not recompiled.\n\nThe cache is stored in `cache_path`. When disabled, every build compiles and lints all\nsources. The `--no-cache` flag disables the cache for one run, and `force` (or `--force`)\nclears it before building. The compiler cache is also bypassed while `deny` is `warnings`\nor `notes`, so that warnings are reported on every build."
     },
     {
       "key": "cache_path",
@@ -134,7 +134,7 @@
         "DAPP_CACHE_PATH",
         "DAPP_TEST_CACHE_PATH"
       ],
-      "description": "Directory for the compiler cache and other project caches, relative to the project root.\n\nIt holds the compiler cache file (`solidity-files-cache.json`), the `forge coverage` and\nexternal compiler caches, and the sensitive parts of `forge script` broadcast logs, such as\nRPC URLs, which are kept out of `broadcast`. `test_failures_file` and `mutation_dir`\ndefault to paths under `cache` but are set separately, so changing `cache_path` does not\nmove them. The `--cache-path` flag overrides this setting."
+      "description": "Directory for the compiler cache and other project caches, relative to the project root.\n\nIt holds the compiler cache file (`solidity-files-cache.json`), the last lint-on-build\nresult (`lint-cache.json`), which `forge build` replays while the lint inputs are\nunchanged, the `forge coverage` and external compiler caches, and the sensitive parts of\n`forge script` broadcast logs, such as RPC URLs, which are kept out of `broadcast`.\n`test_failures_file` and `mutation_dir` default to paths under `cache` but are set\nseparately, so changing `cache_path` does not move them. The `--cache-path` flag overrides\nthis setting."
     },
     {
       "key": "dynamic_test_linking",
@@ -1154,7 +1154,7 @@
       "env": [
         "FOUNDRY_FUZZ_MUTATION_WEIGHT_CMP"
       ],
-      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
+      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution, or with argument values solved to flip them.\n\nValues are solved for calls that add coverage, by running the call again once for each\n`uint`, `int` or `address` word of its static arguments, up to 16 words, with that word\nchanged by one. A comparison operand that moves by exactly one with the word is then solved\nfor it. These extra calls run only with a corpus directory and EVM edge coverage, and in\ninvariant tests only on the first worker and not with `call_override`.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
     },
     {
       "key": "fuzz.failure_persist_dir",
@@ -1618,7 +1618,7 @@
       "env": [
         "FOUNDRY_INVARIANT_MUTATION_WEIGHT_CMP"
       ],
-      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
+      "description": "Relative weight of the coverage-guided mutation that replaces call arguments with operands\nof comparisons seen during execution, or with argument values solved to flip them.\n\nValues are solved for calls that add coverage, by running the call again once for each\n`uint`, `int` or `address` word of its static arguments, up to 16 words, with that word\nchanged by one. A comparison operand that moves by exactly one with the word is then solved\nfor it. These extra calls run only with a corpus directory and EVM edge coverage, and in\ninvariant tests only on the first worker and not with `call_override`.\n\nMutation strategies are picked in proportion to their weights, and `0` disables a strategy.\nIf every `mutation_weight_*` key is 0, all of them fall back to their defaults. At 0, EVM\ncomparison operands are not captured unless branch frontiers are."
     },
     {
       "key": "invariant.failure_persist_dir",
@@ -2052,7 +2052,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_DYNAMIC_LENGTHS"
       ],
-      "description": "Sets of lengths for dynamic ABI inputs, keyed by ABI argument name or generated symbolic\nname.\n\nKeys are argument names or generated names such as `calldata_0`. Each value is a set of\nlengths, such as `{ data = [3] }`; every length becomes a separate calldata shape, and\nnested dynamic values explore the cross product. These lengths take precedence over every\nother length setting."
+      "description": "Sets of lengths for dynamic ABI inputs, keyed by ABI argument name or generated symbolic\nname.\n\nKeys are argument names, array elements of them such as `\"data[1]\"`, or generated names\nsuch as `calldata_0`. Each value is a set of lengths, such as `{ data = [3] }`; every\nlength becomes a separate calldata shape, and nested dynamic values explore the cross\nproduct. These lengths take precedence over every other length setting."
     },
     {
       "key": "symbolic.default_array_lengths",
@@ -2513,7 +2513,20 @@
         "DAPP_INITIAL_BALANCE",
         "DAPP_TEST_INITIAL_BALANCE"
       ],
-      "description": "The balance, in wei, given to each test contract and to the accounts that deploy and call\nit.\n\nForge sets it on the test contract before deployment, so it is available in the\nconstructor, and then resets the test `sender` and Forge's internal caller and library\ndeployer accounts to it. Write it as a decimal or hexadecimal string, such as\n`\"0xffffffffffffffffffffffff\"`; TOML integers are rejected. The `--initial-balance` flag\noverrides it."
+      "description": "The balance, in wei, given to each test contract and to the accounts that deploy and call\nit.\n\nForge tests on Tempo default to zero because Tempo has no native token. An explicit\nbalance overrides this default. Scripts keep the configured balance.\nForge sets it on the test contract before deployment, so it is available in the\nconstructor, and then resets the test `sender` and Forge's internal caller and library\ndeployer accounts to it. Write it as a decimal or hexadecimal string, such as\n`\"0xffffffffffffffffffffffff\"`; TOML integers are rejected. The `--initial-balance` flag\noverrides it."
+    },
+    {
+      "key": "deny_tempo_native_value",
+      "section": null,
+      "type": "boolean",
+      "table": false,
+      "default": "false",
+      "env": [
+        "FOUNDRY_DENY_TEMPO_NATIVE_VALUE",
+        "DAPP_DENY_TEMPO_NATIVE_VALUE",
+        "DAPP_TEST_DENY_TEMPO_NATIVE_VALUE"
+      ],
+      "description": "Fail Tempo tests that successfully use nonzero native value.\n\n`forge test` and `forge fuzz run` check `CALL`, `CALLCODE`, `CREATE`, `CREATE2` and\n`SELFDESTRUCT` to another account, ignoring rolled-back operations. Funding an account\nwith `vm.deal` alone is allowed. Symbolic tests do not support this check, and tests on\nother networks ignore it. It applies to a whole run, so inline config cannot change it.\nUse `--tempo.deny-native-value=false` to disable it for a single run."
     },
     {
       "key": "block_number",
@@ -2815,7 +2828,7 @@
       "type": "table",
       "table": true,
       "default": null,
-      "description": "Which chains and RPC endpoints have their fork state cached on disk.\n\nFork data (accounts, storage and block data) is cached per chain and block under\n`~/.foundry/cache/rpc/<chain>/<block>/`, so later runs of the same fork block reuse it\ninstead of fetching it again. A fork is cached only if both `chains` and `endpoints` match\nit. Local development chains (chain IDs 99, 1337 and 31337) are never cached.\n`no_storage_caching` disables caching regardless of this table, and `forge cache clean`\nremoves the cache.\n\n```toml\n[profile.default.rpc_storage_caching]\nchains = [\"mainnet\", \"optimism\"]\nendpoints = \"remote\"\n```"
+      "description": "Which chains and RPC endpoints have their fork state cached on disk.\n\nFork data (accounts, storage and block data) is cached per chain and block under\n`~/.foundry/cache/rpc/<chain>/<block>`, so later runs of the same fork block reuse it\ninstead of fetching it again. A fork is cached only if both `chains` and `endpoints` match\nit. Local development chains (chain IDs 99, 1337 and 31337) are never cached.\n`no_storage_caching` disables caching regardless of this table. `path` stores the cache in\nanother directory, such as one inside the project; `forge cache clean` only removes the\ncache in the default directory.\n\n```toml\n[profile.default.rpc_storage_caching]\nchains = [\"mainnet\", \"optimism\"]\nendpoints = \"remote\"\npath = \"fork-cache\"\n```"
     },
     {
       "key": "rpc_storage_caching.chains",
@@ -2834,6 +2847,14 @@
       "description": "RPC endpoints whose fork state is cached.\n\nValid values:\n\n- `\"all\"`: cache every endpoint.\n- `\"remote\"`: cache endpoints whose URL contains neither `localhost:` nor `127.0.0.1:`.\n- Any other string: a regular expression; endpoints whose URL matches it are cached."
     },
     {
+      "key": "rpc_storage_caching.path",
+      "section": null,
+      "type": "string (path)",
+      "table": false,
+      "default": null,
+      "description": "Directory the fork state is cached in, instead of `~/.foundry/cache/rpc`.\n\nA relative path is resolved against the project root, so the cache of pinned fork blocks\ncan be kept with the project. To commit it, choose a directory that is not ignored, for\nexample not inside `cache/`. A cached block is reused only by forks of the same RPC URL,\nheaders and JWT; a fork from another source fetches the state again and overwrites the\ncached block. `forge cache` only manages the default directory."
+    },
+    {
       "key": "no_storage_caching",
       "section": null,
       "type": "boolean",
@@ -2844,7 +2865,7 @@
         "DAPP_NO_STORAGE_CACHING",
         "DAPP_TEST_NO_STORAGE_CACHING"
       ],
-      "description": "Whether to disable on-disk caching of fork state entirely.\n\nWhen enabled, every account and storage slot is fetched from the endpoint and nothing is\nread from or written to `~/.foundry/cache/rpc`, overriding `rpc_storage_caching`. This also\napplies to forks created by cheatcodes, and stops `fork_prefetch` from warming a new fork\nblock from an older cache. The `--no-storage-caching` flag enables it for a single run."
+      "description": "Whether to disable on-disk caching of fork state entirely.\n\nWhen enabled, every account and storage slot is fetched from the endpoint and nothing is\nread from or written to the fork cache, overriding `rpc_storage_caching`. This also\napplies to forks created by cheatcodes, and stops `fork_prefetch` from warming a new fork\nblock from an older cache. The `--no-storage-caching` flag enables it for a single run."
     },
     {
       "key": "no_fork_bal",
@@ -3473,7 +3494,7 @@
       "type": "array of string (glob)",
       "table": false,
       "default": "[]",
-      "description": "Glob patterns of the source files whose structs get bindings.\n\nWhen set, only matching files are included. When empty, all project source files are\nincluded except those in library directories."
+      "description": "Glob patterns of the source files whose structs get bindings.\n\nEach pattern is matched against the file's absolute path and its path relative to the\nproject root, such as `src/**/*.sol`, and also matches any file whose name contains the\npattern. When set, only matching files are included. When empty, all project source files\nare included except those in library directories."
     },
     {
       "key": "bind_json.exclude",
@@ -3481,7 +3502,7 @@
       "type": "array of string (glob)",
       "table": false,
       "default": "[]",
-      "description": "Glob patterns of source files whose structs get no bindings.\n\nApplied after `include`."
+      "description": "Glob patterns of source files whose structs get no bindings.\n\nMatched like `include`, so `src/legacy/**` excludes everything under `src/legacy`. Applied\nafter `include`."
     },
     {
       "key": "fs_permissions",

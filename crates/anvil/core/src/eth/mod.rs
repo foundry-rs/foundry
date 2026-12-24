@@ -22,16 +22,12 @@ use alloy_rpc_types::{
     },
 };
 use alloy_rpc_types_mev::EthCallBundle;
-use alloy_serde::WithOtherFields;
-use foundry_common::serde_helpers::{
-    deserialize_number, deserialize_number_opt, deserialize_number_seq, deserialize_u64_seq,
-    deserialize_u64_seq_opt,
-};
+use alloy_serde::{WithOtherFields, json_rpc};
+use foundry_common::serde_helpers::deserialize_u64_seq_opt;
 
 pub mod block;
 pub mod subscription;
 pub mod transaction;
-pub mod wallet;
 
 pub mod serde_helpers;
 use self::serde_helpers::*;
@@ -298,6 +294,11 @@ pub enum EthRequest {
     #[serde(rename = "eth_getTransactionByHash", with = "sequence")]
     EthGetTransactionByHash(TxHash),
 
+    /// Base's `base_transactionStatus` endpoint.
+    #[cfg(feature = "base")]
+    #[serde(rename = "base_transactionStatus", with = "sequence")]
+    BaseTransactionStatus(TxHash),
+
     #[serde(rename = "eth_pendingTransactions", with = "empty_params")]
     EthPendingTransactions(()),
 
@@ -387,7 +388,7 @@ pub enum EthRequest {
 
     #[serde(rename = "eth_feeHistory")]
     EthFeeHistory(
-        #[serde(deserialize_with = "deserialize_number")] U256,
+        #[serde(deserialize_with = "json_rpc::deserialize")] U256,
         BlockNumber,
         #[serde(default)] Vec<f64>,
     ),
@@ -561,12 +562,12 @@ pub enum EthRequest {
     #[serde(rename = "anvil_mine", alias = "hardhat_mine")]
     Mine(
         /// Number of blocks to mine, if not set `1` block is mined
-        #[serde(default, deserialize_with = "deserialize_number_opt")]
+        #[serde(default, deserialize_with = "json_rpc::opt::deserialize")]
         Option<U256>,
         /// The time interval between each block in seconds, defaults to `1` seconds
         /// The interval is applied only to blocks mined in the given method invocation, not to
         /// blocks mined afterwards. Set this to `0` to instantly mine _all_ blocks
-        #[serde(default, deserialize_with = "deserialize_number_opt")]
+        #[serde(default, deserialize_with = "json_rpc::opt::deserialize")]
         Option<U256>,
     ),
 
@@ -579,7 +580,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setIntervalMining",
         alias = "evm_setIntervalMining",
-        deserialize_with = "deserialize_u64_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     SetIntervalMining(u64),
 
@@ -621,7 +622,7 @@ pub enum EthRequest {
         alias = "hardhat_setBalance",
         alias = "tenderly_setBalance"
     )]
-    SetBalance(Address, #[serde(deserialize_with = "deserialize_number")] U256),
+    SetBalance(Address, #[serde(deserialize_with = "json_rpc::deserialize")] U256),
 
     /// Increases the balance of an account.
     #[serde(
@@ -629,7 +630,7 @@ pub enum EthRequest {
         alias = "hardhat_addBalance",
         alias = "tenderly_addBalance"
     )]
-    AddBalance(Address, #[serde(deserialize_with = "deserialize_number")] U256),
+    AddBalance(Address, #[serde(deserialize_with = "json_rpc::deserialize")] U256),
 
     /// Modifies the ERC20 balance of an account.
     #[serde(
@@ -637,11 +638,11 @@ pub enum EthRequest {
         alias = "hardhat_dealERC20",
         alias = "anvil_setERC20Balance"
     )]
-    DealERC20(Address, Address, #[serde(deserialize_with = "deserialize_number")] U256),
+    DealERC20(Address, Address, #[serde(deserialize_with = "json_rpc::deserialize")] U256),
 
     /// Modifies the TIP-20 balance of an account.
     #[serde(rename = "anvil_dealTIP20")]
-    DealTIP20(Address, Address, #[serde(deserialize_with = "deserialize_number")] U256),
+    DealTIP20(Address, Address, #[serde(deserialize_with = "json_rpc::deserialize")] U256),
 
     /// Sets the ERC20 allowance for a spender
     #[serde(rename = "anvil_setERC20Allowance")]
@@ -649,7 +650,7 @@ pub enum EthRequest {
         Address,
         Address,
         Address,
-        #[serde(deserialize_with = "deserialize_number")] U256,
+        #[serde(deserialize_with = "json_rpc::deserialize")] U256,
     ),
 
     /// Sets the code of a contract
@@ -658,7 +659,7 @@ pub enum EthRequest {
 
     /// Sets the nonce of an address
     #[serde(rename = "anvil_setNonce", alias = "hardhat_setNonce", alias = "evm_setAccountNonce")]
-    SetNonce(Address, #[serde(deserialize_with = "deserialize_number")] U256),
+    SetNonce(Address, #[serde(deserialize_with = "json_rpc::deserialize")] U256),
 
     /// Writes a single slot of the account's storage
     #[serde(rename = "anvil_setStorageAt", alias = "hardhat_setStorageAt")]
@@ -688,7 +689,7 @@ pub enum EthRequest {
     SetNextBlockParentBeaconBlockRoot(B256),
 
     /// Sets the chain id
-    #[serde(rename = "anvil_setChainId", deserialize_with = "deserialize_u64_seq")]
+    #[serde(rename = "anvil_setChainId", deserialize_with = "json_rpc::seq::deserialize")]
     SetChainId(u64),
 
     /// Enable or disable logging
@@ -703,7 +704,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setMinGasPrice",
         alias = "hardhat_setMinGasPrice",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     SetMinGasPrice(U256),
 
@@ -711,7 +712,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setNextBlockBaseFeePerGas",
         alias = "hardhat_setNextBlockBaseFeePerGas",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     SetNextBlockBaseFeePerGas(U256),
 
@@ -721,7 +722,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setTime",
         alias = "evm_setTime",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     EvmSetTime(U256),
 
@@ -756,7 +757,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_revert",
         alias = "evm_revert",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     EvmRevert(U256),
 
@@ -764,7 +765,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_increaseTime",
         alias = "evm_increaseTime",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     EvmIncreaseTime(U256),
 
@@ -772,7 +773,7 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setNextBlockTimestamp",
         alias = "evm_setNextBlockTimestamp",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     EvmSetNextBlockTimeStamp(U256),
 
@@ -780,14 +781,17 @@ pub enum EthRequest {
     #[serde(
         rename = "anvil_setBlockGasLimit",
         alias = "evm_setBlockGasLimit",
-        deserialize_with = "deserialize_number_seq"
+        deserialize_with = "json_rpc::seq::deserialize"
     )]
     EvmSetBlockGasLimit(U256),
 
     /// Similar to `evm_increaseTime` but takes sets a block timestamp `interval`.
     ///
     /// The timestamp of the next block will be computed as `lastBlock_timestamp + interval`.
-    #[serde(rename = "anvil_setBlockTimestampInterval", deserialize_with = "deserialize_u64_seq")]
+    #[serde(
+        rename = "anvil_setBlockTimestampInterval",
+        deserialize_with = "json_rpc::seq::deserialize"
+    )]
     EvmSetBlockTimeStampInterval(u64),
 
     /// Removes a `anvil_setBlockTimestampInterval` if it exists
@@ -911,7 +915,7 @@ pub enum EthRequest {
     #[serde(rename = "ots_getTransactionBySenderAndNonce")]
     OtsGetTransactionBySenderAndNonce(
         Address,
-        #[serde(deserialize_with = "deserialize_number")] U256,
+        #[serde(deserialize_with = "json_rpc::deserialize")] U256,
     ),
 
     /// Returns the transaction by sender and nonce
@@ -919,7 +923,7 @@ pub enum EthRequest {
     #[serde(rename = "eth_getTransactionBySenderAndNonce")]
     EthGetTransactionBySenderAndNonce(
         Address,
-        #[serde(deserialize_with = "deserialize_number")] U256,
+        #[serde(deserialize_with = "json_rpc::deserialize")] U256,
     ),
 
     /// Otterscan's `ots_getTransactionBySenderAndNonce` endpoint
@@ -956,7 +960,7 @@ pub enum EthRequest {
         /// validator_token
         Address,
         /// amount
-        #[serde(deserialize_with = "deserialize_number")]
+        #[serde(deserialize_with = "json_rpc::deserialize")]
         U256,
     ),
 
@@ -1394,11 +1398,44 @@ mod tests {
             EthRequest::Rollback(depth) => assert_eq!(depth, None),
             req => panic!("unexpected request: {req:?}"),
         }
+        // Like other u64 params, rollback rejects negative zero.
+        assert!(parse(r#"{"method": "anvil_rollback", "params": [-0]}"#).is_err());
 
         assert!(
             parse(r#"{"method": "anvil_setIntervalMining", "params": ["0x10000000000000000"]}"#)
                 .is_err()
         );
+        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": []}"#).is_err());
+        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": [1, 2]}"#).is_err());
+        assert!(parse(r#"{"method": "anvil_setIntervalMining", "params": null}"#).is_err());
+    }
+
+    #[test]
+    fn test_u256_params_accept_json_numbers_above_u64() {
+        let parse = |s: &str| {
+            let value: serde_json::Value = serde_json::from_str(s).unwrap();
+            serde_json::from_value::<EthRequest>(value)
+        };
+
+        // JSON integers above `u64::MAX` reach the deserializer as `u128` from a `Value`.
+        match parse(
+            r#"{"method": "anvil_setBalance", "params": ["0x00000000000000000000000000000000000000aa", 20000000000000000000]}"#,
+        )
+        .unwrap()
+        {
+            EthRequest::SetBalance(_, balance) => {
+                assert_eq!(balance, U256::from(20_000_000_000_000_000_000u128))
+            }
+            req => panic!("unexpected request: {req:?}"),
+        }
+        match parse(r#"{"method": "anvil_setMinGasPrice", "params": [20000000000000000000]}"#)
+            .unwrap()
+        {
+            EthRequest::SetMinGasPrice(price) => {
+                assert_eq!(price, U256::from(20_000_000_000_000_000_000u128))
+            }
+            req => panic!("unexpected request: {req:?}"),
+        }
     }
 
     #[test]

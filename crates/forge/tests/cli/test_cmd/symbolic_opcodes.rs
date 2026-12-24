@@ -1,18 +1,20 @@
-use foundry_common::sh_eprintln;
-use foundry_test_utils::{forgetest_init, str, util::OutputExt};
+use super::symbolic_helpers::{
+    assert_symbolic_witness, json_test_result, symbolic_contract, symbolic_test,
+};
+use foundry_test_utils::{forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt};
 
-use super::symbolic_helpers::{assert_symbolic_witness, z3_available};
-use crate::skip_unless_z3;
-
-#[forgetest_init]
-fn symbolic_opcode_byte_and_signextend_accept_symbolic_index(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_opcode_byte_and_signextend_accept_symbolic_index because z3 is not available"
-        );
-        return;
+/// Asserts that the output contains each suite block, in any order of the suites.
+fn assert_suites(mut output: OutputAssert, suites: &[&str]) -> OutputAssert {
+    for suite in suites {
+        output = output.stdout_eq(format!("...\n{suite}...\n"));
     }
+    output
+}
 
+// BYTE, SIGNEXTEND, the shifts and EXP accept symbolic operands, and GAS may feed a CALL's gas
+// operand.
+#[forgetest_init]
+fn symbolic_opcodes_accept_symbolic_operands(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicByteSignextend.t.sol",
         r#"
@@ -45,34 +47,6 @@ contract SymbolicByteSignextend {
 }
 "#,
     );
-
-    let stdout =
-        assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkSymbolic"]))
-            .success()
-            .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicByteSignextend.t.sol:SymbolicByteSignextend
-[PASS] checkSymbolicByteIndex(uint8) ([METRICS])
-[PASS] checkSymbolicSignextendIndex(uint8) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-            .get_output()
-            .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic BYTE index"), "{stdout}");
-    assert!(!stdout.contains("symbolic SIGNEXTEND index"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_shift_opcodes_accept_symbolic_amount(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_shift_opcodes_accept_symbolic_amount because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicShift.t.sol",
         r#"
@@ -103,114 +77,6 @@ contract SymbolicShift {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicShiftAmount",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicShift.t.sol:SymbolicShift
-[PASS] checkSymbolicShiftAmount(uint16) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic shift amount"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_clz_opcode(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_clz_opcode");
-
-    prj.add_test(
-        "SymbolicClz.t.sol",
-        r#"
-import {Test} from "forge-std/Test.sol";
-
-contract SymbolicClz is Test {
-    address constant TARGET = address(0xC12);
-
-    function setUp() public {
-        // Returns clz(calldataload(0)).
-        vm.etch(TARGET, hex"5f351e5f5260205ff3");
-    }
-
-    function clz(uint256 x) internal view returns (bool ok, uint256 r) {
-        bytes memory out;
-        (ok, out) = TARGET.staticcall(abi.encode(x));
-        if (ok) r = abi.decode(out, (uint256));
-    }
-
-    function checkClz(uint256 x) public view {
-        (bool ok, uint256 r) = clz(x);
-        assertTrue(ok);
-        if (x == 0) {
-            assertEq(r, 256);
-        } else {
-            assertLt(r, 256);
-            assertEq(x >> (255 - r), 1);
-        }
-    }
-
-    function checkClzWitness(uint256 x) public view {
-        (, uint256 r) = clz(x);
-        assertTrue(r != 255);
-    }
-
-    function checkClzBeforeOsaka(uint256 x) public view {
-        (bool ok,) = clz(x);
-        assertFalse(ok);
-    }
-}
-"#,
-    );
-
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkClz(Witness)?\\("]))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicClz.t.sol:SymbolicClz
-[PASS] checkClz(uint256) ([METRICS])
-[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkClzWitness(uint256) ([METRICS])
-Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-
-    // CLZ is an Osaka opcode, so earlier forks halt on it.
-    cmd.forge_fuse();
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--evm-version",
-        "prague",
-        "--match-test",
-        "checkClzBeforeOsaka",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicClz.t.sol:SymbolicClz
-[PASS] checkClzBeforeOsaka(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_exp_accepts_larger_bounded_symbolic_base(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_exp_accepts_larger_bounded_symbolic_base because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExp.t.sol",
         r#"
@@ -247,38 +113,6 @@ contract SymbolicExp {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicExpBase",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 3 tests for test/SymbolicExp.t.sol:SymbolicExp
-[PASS] checkSymbolicExpBase(uint8) ([METRICS])
-[PASS] checkSymbolicExpBasePinnedConstantExponent(uint256) ([METRICS])
-[PASS] checkSymbolicExpBasePinnedSymbolicExponent(uint256,uint8) ([METRICS])
-Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic EXP base"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_exp_accepts_bounded_symbolic_exponent(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_exp_accepts_bounded_symbolic_exponent because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpExponent.t.sol",
         r#"
@@ -298,37 +132,6 @@ contract SymbolicExpExponent {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicExpExponent",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicExpExponent.t.sol:SymbolicExpExponent
-[PASS] checkRequireLeBoundsExponent(uint256) ([METRICS])
-[PASS] checkSymbolicExpExponent(uint8) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic EXP exponent"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_exp_accepts_wider_symbolic_exponent_for_concrete_base(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_exp_accepts_wider_symbolic_exponent_for_concrete_base because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicExpWideExponent.t.sol",
         r#"
@@ -343,38 +146,8 @@ contract SymbolicExpWideExponent {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicExpWideExponent",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicExpWideExponent.t.sol:SymbolicExpWideExponent
-[PASS] checkSymbolicExpWideExponent(uint8) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic EXP exponent"), "{stdout}");
-}
-
-// A packed field extracted with shifts, as solar emits it, bounds the exponent through the shift
-// width even though the shifted operand has no bound of its own.
-#[forgetest_init]
-fn symbolic_exp_bounds_exponent_extracted_by_shifts(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_exp_bounds_exponent_extracted_by_shifts because z3 is not available"
-        );
-        return;
-    }
-
+    // A packed field extracted with shifts, as solar emits it, bounds the exponent through the
+    // shift width even though the shifted operand has no bound of its own.
     prj.add_test(
         "SymbolicExpShiftedExponent.t.sol",
         r#"
@@ -395,65 +168,55 @@ contract SymbolicExpShiftedExponent {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkShiftedFieldExponent",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicExpShiftedExponent.t.sol:SymbolicExpShiftedExponent
-[PASS] checkShiftedFieldExponent(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic EXP exponent"), "{stdout}");
-}
-
-// The engine does not model gas consumption, so `GAS` / `gasleft()` must fail
-// closed instead of returning a concrete max value or a symbolic approximation
-// that can produce non-replaying counterexamples.
-#[forgetest_init]
-fn symbolic_gasleft_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gasleft_reports_unsupported");
-
+    // A power-of-two base turns EXP into a shift, so an unbounded exponent still runs, as in the
+    // `exp(0x100, offset)` that legacy codegen emits for storage `bytes` writes.
     prj.add_test(
-        "SymbolicGasLeftBound.t.sol",
+        "SymbolicExpPowerOfTwo.t.sol",
         r#"
-contract SymbolicGasLeftBound {
-    function checkGasLeftIsBounded() public view {
-        assert(gasleft() > 2 ** 200);
+contract SymbolicExpPowerOfTwo {
+    bytes stored;
+
+    function checkPow256(uint256 x) public pure {
+        uint256 r;
+        unchecked {
+            r = 256 ** x;
+        }
+        if (x < 32) {
+            assert(r == 1 << (8 * x));
+        } else {
+            assert(r == 0);
+        }
+    }
+
+    function checkPow8(uint256 x) public pure {
+        uint256 r;
+        unchecked {
+            r = 8 ** x;
+        }
+        if (x < 86) {
+            assert(r == 1 << (3 * x));
+        } else {
+            assert(r == 0);
+        }
+    }
+
+    function checkPow16Witness(uint256 x) public pure {
+        uint256 r;
+        unchecked {
+            r = 16 ** x;
+        }
+        assert(r != 1 << 252);
+    }
+
+    function checkBytesPush(bytes memory data) public {
+        stored = data;
+        stored.push(0x01);
+        assert(stored.length == data.length + 1);
+        assert(stored[data.length] == 0x01);
     }
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkGasLeftIsBounded",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicGasLeftBound.t.sol:SymbolicGasLeftBound
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasLeftIsBounded() ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_gas_can_be_used_as_call_operand(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_can_be_used_as_call_operand");
-
     prj.add_test(
         "SymbolicGasCallOperand.t.sol",
         r#"
@@ -491,30 +254,83 @@ contract SymbolicGasCallOperand {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkGasOnlyFeedsCall",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicGasCallOperand.t.sol:SymbolicGasCallOperand
+    let stdout = assert_suites(
+        assert_symbolic_witness(cmd.args(symbolic_test("^check"))).failure(),
+        &[
+            r#"Ran 2 tests for test/SymbolicByteSignextend.t.sol:SymbolicByteSignextend
+[PASS] checkSymbolicByteIndex(uint8) ([METRICS])
+[PASS] checkSymbolicSignextendIndex(uint8) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicShift.t.sol:SymbolicShift
+[PASS] checkSymbolicShiftAmount(uint16) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 3 tests for test/SymbolicExp.t.sol:SymbolicExp
+[PASS] checkSymbolicExpBase(uint8) ([METRICS])
+[PASS] checkSymbolicExpBasePinnedConstantExponent(uint256) ([METRICS])
+[PASS] checkSymbolicExpBasePinnedSymbolicExponent(uint256,uint8) ([METRICS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 2 tests for test/SymbolicExpExponent.t.sol:SymbolicExpExponent
+[PASS] checkRequireLeBoundsExponent(uint256) ([METRICS])
+[PASS] checkSymbolicExpExponent(uint8) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicExpWideExponent.t.sol:SymbolicExpWideExponent
+[PASS] checkSymbolicExpWideExponent(uint8) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicExpShiftedExponent.t.sol:SymbolicExpShiftedExponent
+[PASS] checkShiftedFieldExponent(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 4 tests for test/SymbolicExpPowerOfTwo.t.sol:SymbolicExpPowerOfTwo
+[PASS] checkBytesPush(bytes) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPow16Witness(uint256) ([METRICS])
+[PASS] checkPow256(uint256) ([METRICS])
+[PASS] checkPow8(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicGasCallOperand.t.sol:SymbolicGasCallOperand
 [PASS] checkGasOnlyFeedsCall(uint128) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
+"#,
+        ],
+    )
     .get_output()
     .stdout_lossy();
 
-    assert!(!stdout.contains("GAS/gasleft() not modeled"), "{stdout}");
+    for unsupported in [
+        "symbolic BYTE index",
+        "symbolic SIGNEXTEND index",
+        "symbolic shift amount",
+        "symbolic EXP base",
+        "symbolic EXP exponent",
+        "GAS/gasleft() not modeled",
+    ] {
+        assert!(!stdout.contains(unsupported), "{stdout}");
+    }
 }
 
+// The engine does not model gas consumption, so `GAS` / `gasleft()` must fail closed instead of
+// returning a concrete max value or a symbolic approximation that can produce non-replaying
+// counterexamples, as must an explicit CALL gas limit. Only the bytes that reach a callee matter,
+// so copying the provably zero high bytes of a word whose low byte depends on `gasleft()` stays
+// supported. A Keccak modeling assumption must not pass as a proof, and solc folds `keccak256` of a
+// string literal into a constant whose preimage comes from the source literals.
 #[forgetest_init]
-fn symbolic_explicit_call_gas_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_explicit_call_gas_reports_unsupported");
-
+fn symbolic_gas_and_keccak_report_unsupported(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicGasLeftBound.t.sol",
+        r#"
+contract SymbolicGasLeftBound {
+    function checkGasLeftIsBounded() public view {
+        assert(gasleft() > 2 ** 200);
+    }
+}
+"#,
+    );
     prj.add_test(
         "SymbolicExplicitCallGas.t.sol",
         r#"
@@ -573,28 +389,6 @@ contract SymbolicExplicitCallGas {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "check"]))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Ran 7 tests for test/SymbolicExplicitCallGas.t.sol:SymbolicExplicitCallGas
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkCallCodeGasComputed(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkCallGasOne() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkCallGasThirtyTwo() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkCallGasZero() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkDelegateCallGasSymbolic(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkStaticCallGasLarge() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkTransferGasCap() ([METRICS])
-Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_gas_derived_call_operand_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_derived_call_operand_reports_unsupported");
-
     prj.add_test(
         "SymbolicDerivedGasCallOperand.t.sol",
         r#"
@@ -625,30 +419,6 @@ contract SymbolicDerivedGasCallOperand {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkDerivedGasCallOperand",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicDerivedGasCallOperand.t.sol:SymbolicDerivedGasCallOperand
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkDerivedGasCallOperand() ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-// Only the bytes that actually reach the callee matter: the 31 high bytes of a word whose
-// low byte depends on `gasleft()` are provably zero, so copying just those into CALL input
-// must stay supported.
-#[forgetest_init]
-fn symbolic_gas_excluded_call_calldata_bytes_supported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_excluded_call_calldata_bytes_supported");
-
     prj.add_test(
         "SymbolicGasExcludedCallData.t.sol",
         r#"
@@ -687,28 +457,6 @@ contract SymbolicGasExcludedCallData {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicGasExcludedCallData",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicGasExcludedCallData.t.sol:SymbolicGasExcludedCallData
-[PASS] checkGasExcludedFromCallData() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasIncludedInCallData() ([METRICS])
-Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_gas_in_call_calldata_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_in_call_calldata_reports_unsupported");
-
     prj.add_test(
         "SymbolicGasCallData.t.sol",
         r#"
@@ -736,22 +484,6 @@ contract SymbolicGasCallData {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkGasInCallData"]))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicGasCallData.t.sol:SymbolicGasCallData
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasInCallData() ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_gas_as_call_target_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_as_call_target_reports_unsupported");
-
     prj.add_test(
         "SymbolicGasCallTarget.t.sol",
         r#"
@@ -766,27 +498,6 @@ contract SymbolicGasCallTarget {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkGasAsCallTarget",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicGasCallTarget.t.sol:SymbolicGasCallTarget
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasAsCallTarget() ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_gas_as_call_input_bounds_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gas_as_call_input_bounds_reports_unsupported");
-
     prj.add_test(
         "SymbolicGasCallInputBounds.t.sol",
         r#"
@@ -812,41 +523,6 @@ contract SymbolicGasCallInputBounds {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkGasAsCallInputOffset",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicGasCallInputBounds.t.sol:SymbolicGasCallInputBounds
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasAsCallInputOffset() ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-// Plan-compliant target behavior for the `GAS` / `gasleft()` opcode: any
-// symbolic path that branches on `gasleft()` should taint the result as
-// Incomplete (Unsupported), because gas is not modeled symbolically and a
-// bounded-symbolic approximation produces non-replaying counterexamples.
-//
-// The contract below has two branches gated by `gasleft()`:
-//   - the `low gas` branch is concretely unreachable under any normal forge transaction gas limit;
-//   - the `high gas` branch is the only one a concrete replay can ever take.
-//
-// A correct symbolic engine should refuse to draw conclusions: rather than
-// PASS (if it silently treated `gasleft` as always high) or FAIL with a
-// non-replaying counterexample (if it lets Z3 pick `gasleft = 50`), it should
-// emit a `[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic
-// execution feature: GAS/gasleft() not modeled]` result.
-#[forgetest_init]
-fn symbolic_gasleft_branch_reports_unsupported(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_gasleft_branch_reports_unsupported");
-
     prj.add_test(
         "SymbolicGasLeftIncomplete.t.sol",
         r#"
@@ -864,33 +540,6 @@ contract SymbolicGasLeftIncomplete {
 }
 "#,
     );
-
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkGasGuardedBranch",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicGasLeftIncomplete.t.sol:SymbolicGasLeftIncomplete
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasGuardedBranch(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-// Plan-compliant target behavior for the symbolic Keccak heuristic: any
-// result reached on a path whose proof obligation reduces to a Keccak
-// property (e.g. `keccak(x) != 0` by uninterpreted-output assumption)
-// must surface explicit Keccak/SHA3 vocabulary — either tainted as
-// Incomplete or carrying a user-facing warning — because the engine does
-// not model SHA3 collision resistance as a real cryptographic proof.
-#[forgetest_init]
-fn symbolic_keccak_dependent_safe_result_must_taint_incomplete(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_keccak_dependent_safe_result_must_taint_incomplete");
-
     prj.add_test(
         "SymbolicKeccakHeuristic.t.sol",
         r#"
@@ -905,44 +554,155 @@ contract SymbolicKeccakHeuristic {
 }
 "#,
     );
+    // A failing path whose only model contradicts the symbolic Keccak heuristic leaves the run
+    // incomplete without hiding counterexamples that other paths find.
+    prj.add_test(
+        "SymbolicKeccakInvalidModel.t.sol",
+        r#"
+contract SymbolicKeccakInvalidModel {
+    // Breadth-first exploration reaches the hash-equality failure before the other one.
+    /// forge-config: default.symbolic.exploration_order = "bfs"
+    function checkOtherPathFails(string memory s, uint256 x) public pure {
+        // `keccak256("admin")`, not spelled as a literal so its preimage stays unknown.
+        if (keccak256(bytes(s)) != 0xf23ec0bb4210edd5cba85afd05127efcd2fc6a781bfed49188da1081670b22d8) {
+            assert(x != 6);
+        } else {
+            assert(x != 5);
+        }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicKeccakLiteral.t.sol",
+        r#"
+contract SymbolicKeccakLiteral {
+    // Solc hashes the raw byte of an escape that is not UTF-8.
+    function checkEscapedLiteralHashImpliesInput(bytes memory s) public pure {
+        if (keccak256(s) == keccak256("\xff")) {
+            assert(s.length == 1 && s[0] == 0xff);
+        }
+    }
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkKeccakNeverZero",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicKeccakHeuristic.t.sol:SymbolicKeccakHeuristic
-[FAIL: incomplete symbolic execution (Error): solver error: solver model does not satisfy path constraints involving symbolic Keccak heuristic] checkKeccakNeverZero(uint256) ([METRICS])
+    function checkLiteralHashImpliesInput(string memory s) public pure {
+        if (keccak256(bytes(s)) == keccak256("ab")) {
+            assert(bytes(s)[0] == "a" && bytes(s)[1] == "b");
+        }
+    }
+
+    function checkLiteralHashFindsInput(string memory s) public pure {
+        assert(keccak256(bytes(s)) != keccak256("ab"));
+    }
+}
+"#,
+    );
+
+    assert_suites(
+        assert_symbolic_witness(cmd.args(symbolic_test("^check"))).failure(),
+        &[
+            r#"Ran 1 test for test/SymbolicGasLeftBound.t.sol:SymbolicGasLeftBound
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasLeftIsBounded() ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    // Require explicit Keccak/SHA3 vocabulary in the result line; a bare
-    // "incomplete" for unrelated reasons (e.g. solver-error) does not
-    // satisfy the plan's "heuristic paths are visible, not silently
-    // presented as proof-grade" acceptance criterion.
-    let lowered = stdout.to_lowercase();
-    let has_keccak_signal = lowered.contains("keccak heuristic")
-        || lowered.contains("sha3 heuristic")
-        || lowered.contains("symbolic keccak")
-        || lowered.contains("symbolic sha3")
-        || lowered.contains("heuristic keccak");
-    assert!(
-        has_keccak_signal,
-        "expected Keccak-heuristic taint or warning in output, got:\n{stdout}"
+"#,
+            r#"Ran 7 tests for test/SymbolicExplicitCallGas.t.sol:SymbolicExplicitCallGas
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkCallCodeGasComputed(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkCallGasOne() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkCallGasThirtyTwo() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkCallGasZero() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkDelegateCallGasSymbolic(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkStaticCallGasLarge() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkTransferGasCap() ([METRICS])
+Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicDerivedGasCallOperand.t.sol:SymbolicDerivedGasCallOperand
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: explicit CALL gas limit not modeled] checkDerivedGasCallOperand() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 2 tests for test/SymbolicGasExcludedCallData.t.sol:SymbolicGasExcludedCallData
+[PASS] checkGasExcludedFromCallData() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasIncludedInCallData() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicGasCallData.t.sol:SymbolicGasCallData
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasInCallData() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicGasCallTarget.t.sol:SymbolicGasCallTarget
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasAsCallTarget() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicGasCallInputBounds.t.sol:SymbolicGasCallInputBounds
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasAsCallInputOffset() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicGasLeftIncomplete.t.sol:SymbolicGasLeftIncomplete
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: GAS/gasleft() not modeled] checkGasGuardedBranch(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicKeccakHeuristic.t.sol:SymbolicKeccakHeuristic
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkKeccakNeverZero(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 1 test for test/SymbolicKeccakInvalidModel.t.sol:SymbolicKeccakInvalidModel
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOtherPathFails(string,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+            r#"Ran 3 tests for test/SymbolicKeccakLiteral.t.sol:SymbolicKeccakLiteral
+[PASS] checkEscapedLiteralHashImpliesInput(bytes) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLiteralHashFindsInput(string) ([METRICS])
+[PASS] checkLiteralHashImpliesInput(string) ([METRICS])
+Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
+"#,
+        ],
     );
 }
 
+// CLZ is an Osaka opcode and SLOTNUM, DUPN, SWAPN, and EXCHANGE are Amsterdam opcodes, so earlier
+// forks halt on them.
 #[forgetest_init]
-fn symbolic_amsterdam_opcodes_follow_active_spec(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_amsterdam_opcodes_follow_active_spec");
+fn symbolic_opcodes_follow_active_spec(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicClz.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
 
+contract SymbolicClz is Test {
+    address constant TARGET = address(0xC12);
+
+    function setUp() public {
+        // Returns clz(calldataload(0)).
+        vm.etch(TARGET, hex"5f351e5f5260205ff3");
+    }
+
+    function clz(uint256 x) internal view returns (bool ok, uint256 r) {
+        bytes memory out;
+        (ok, out) = TARGET.staticcall(abi.encode(x));
+        if (ok) r = abi.decode(out, (uint256));
+    }
+
+    function checkClz(uint256 x) public view {
+        (bool ok, uint256 r) = clz(x);
+        assertTrue(ok);
+        if (x == 0) {
+            assertEq(r, 256);
+        } else {
+            assertLt(r, 256);
+            assertEq(x >> (255 - r), 1);
+        }
+    }
+
+    function checkClzWitness(uint256 x) public view {
+        (, uint256 r) = clz(x);
+        assertTrue(r != 255);
+    }
+
+    function checkClzBeforeOsaka(uint256 x) public view {
+        (bool ok,) = clz(x);
+        assertFalse(ok);
+    }
+}
+"#,
+    );
     prj.add_test(
         "SymbolicAmsterdamOpcodes.t.sol",
         r#"
@@ -1026,7 +786,35 @@ contract SymbolicAmsterdamOpcodes is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
+    assert_symbolic_witness(cmd.args(symbolic_test("checkClz(Witness)?\\(")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicClz.t.sol:SymbolicClz
+[PASS] checkClz(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkClzWitness(uint256) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--evm-version",
+        "prague",
+        "--match-test",
+        "checkClzBeforeOsaka",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 1 test for test/SymbolicClz.t.sol:SymbolicClz
+[PASS] checkClzBeforeOsaka(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
         "test",
         "--symbolic",
         "--evm-version",
@@ -1062,6 +850,452 @@ Suite result: FAILED. 4 passed; 1 failed; 0 skipped; [ELAPSED]
 Ran 1 test for test/SymbolicAmsterdamOpcodes.t.sol:SymbolicAmsterdamOpcodes
 [PASS] checkHaltBeforeAmsterdam(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_keccak_nested_preimage_hash_constraints_stay_coupled(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicNestedPreimageCoupling.t.sol",
+        r#"
+contract SymbolicNestedPreimageCoupling {
+    uint256 slot;
+
+    function checkNestedPreimageCoupling(uint256 x, uint256 y) external {
+        // 64-byte preimage keeps `h` out of the 32-byte bucket of `kh`, `ky`, and `kz`, so `h` is
+        // coupled to the remaining path constraints only through `kh`'s preimage.
+        uint256 h = uint256(keccak256(abi.encode(x, x)));
+        uint256 kh = uint256(keccak256(abi.encode(h))) ^ 1;
+        uint256 ky = uint256(keccak256(abi.encode(y))) ^ 1;
+        uint256 kz = uint256(keccak256(abi.encode(y ^ 1))) ^ 1;
+        if (h < 2) {
+            slot = 1;
+            if (y < 2) {
+                slot = 2;
+                if (kh != ky) {
+                    slot = 3;
+                    if (kh != kz) {
+                        slot = 4;
+                        assert(slot == 0);
+                    }
+                }
+            }
+        }
+    }
+
+    function checkNestedHashRecomputeStaysCoupled(uint256 leaf, uint256 leaf2, uint256 sib)
+        external
+        pure
+    {
+        // The roots' preimages share no variable; only their inner hashes can be congruent.
+        require(leaf == leaf2);
+        uint256 a = uint256(keccak256(abi.encode(keccak256(abi.encode(leaf, sib)), uint256(7))));
+        uint256 b = uint256(keccak256(abi.encode(keccak256(abi.encode(leaf2, sib)), uint256(7))));
+        if ((a & 1) == 0) {
+            if ((b & 1) == 1) {
+                assert(false);
+            }
+        }
+    }
+
+    function checkRangePinnedNestedHashesStayCoupled(uint256 x) external pure {
+        // Ranges keep `p` and `q` out of the outer preimages, and their inner hashes never pair, so
+        // only the bounds on both inner outputs can force the outer preimages equal.
+        uint256 p = uint256(keccak256(abi.encode(uint256(1), x))) & 0xff;
+        uint256 q = uint256(keccak256(abi.encode(uint256(2), x))) & 0xff;
+        require(p >= 7 && p <= 7);
+        require(q >= 7 && q <= 7);
+        if ((uint256(keccak256(abi.encode(p, uint256(3)))) & 1) == 0) {
+            if ((uint256(keccak256(abi.encode(q, uint256(3)))) & 1) == 1) {
+                assert(false);
+            }
+        }
+    }
+
+    function checkSharedInputSingleHashBranchesStayCoupled(address account) external pure {
+        uint256 solHash = uint256(keccak256(abi.encodePacked(bytes1(0xff), account)));
+        uint256 asmHash;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, calldataload(0x04))
+            mstore8(add(ptr, 0x0b), 0xff)
+            asmHash := keccak256(add(ptr, 0x0b), 0x15)
+        }
+        if ((solHash & 1) == 0) {
+            if ((asmHash & 1) == 1) {
+                assert(false);
+            }
+        }
+    }
+
+    function checkConstPreimageCoupling(uint256 x, uint256 y) external pure {
+        uint256 h = uint256(keccak256(abi.encode(x, x)));
+        require(h == 5);
+        require(y == 5);
+        assert((uint256(keccak256(abi.encode(h))) & 1) == (uint256(keccak256(abi.encode(y))) & 1));
+    }
+
+    function checkConstPreimageSeparateBranches(uint256 x, uint256 y) external pure {
+        uint256 h = uint256(keccak256(abi.encode(x, x)));
+        require(h == 5);
+        require(y == 5);
+        if ((uint256(keccak256(abi.encode(h))) & 1) == 0) {
+            if ((uint256(keccak256(abi.encode(y))) & 1) == 1) {
+                assert(false);
+            }
+        }
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--match-contract",
+        "SymbolicNestedPreimageCoupling",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 6 tests for test/SymbolicNestedPreimageCoupling.t.sol:SymbolicNestedPreimageCoupling
+[PASS] checkConstPreimageCoupling(uint256,uint256) ([METRICS])
+[PASS] checkConstPreimageSeparateBranches(uint256,uint256) ([METRICS])
+[PASS] checkNestedHashRecomputeStaysCoupled(uint256,uint256,uint256) ([METRICS])
+[PASS] checkNestedPreimageCoupling(uint256,uint256) ([METRICS])
+[PASS] checkRangePinnedNestedHashesStayCoupled(uint256) ([METRICS])
+[PASS] checkSharedInputSingleHashBranchesStayCoupled(address) ([METRICS])
+Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_independent_keccak_branches_stay_pruned(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicIndependentKeccakBranches.t.sol",
+        r#"
+contract SymbolicIndependentKeccakBranches {
+    function checkIndependentKeccakBranches(
+        uint256 x1,
+        uint256 x2,
+        uint256 x3,
+        uint256 x4,
+        uint256 x5,
+        uint256 x6
+    ) external pure {
+        uint256 c;
+        if (uint256(keccak256(abi.encode(x1))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x2))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x3))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x4))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x5))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x6))) & 1 == 0) c++;
+        assert(c <= 6);
+    }
+
+    function checkIndependentAddressKeccakBranches(
+        address x1,
+        address x2,
+        address x3,
+        address x4
+    ) external pure {
+        uint256 c;
+        if (uint256(keccak256(abi.encode(x1))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x2))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x3))) & 1 == 0) c++;
+        if (uint256(keccak256(abi.encode(x4))) & 1 == 0) c++;
+        assert(c <= 4);
+    }
+}
+"#,
+    );
+
+    let output = cmd
+        .args([
+            "test",
+            "--symbolic",
+            "--json",
+            "--match-contract",
+            "SymbolicIndependentKeccakBranches",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let uint_result = json_test_result(
+        &output,
+        "checkIndependentKeccakBranches(uint256,uint256,uint256,uint256,uint256,uint256)",
+    );
+    assert_eq!(uint_result["symbolic"]["status"], "pass", "{uint_result}");
+    assert_eq!(
+        uint_result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+        "expected 0 SMT queries, got {uint_result}"
+    );
+    assert_eq!(
+        uint_result["symbolic"]["solver"]["stats"]["solver_queries"], 1,
+        "expected 1 solver query, got {uint_result}"
+    );
+
+    let addr_result = json_test_result(
+        &output,
+        "checkIndependentAddressKeccakBranches(address,address,address,address)",
+    );
+    assert_eq!(addr_result["symbolic"]["status"], "pass", "{addr_result}");
+    assert_eq!(
+        addr_result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
+        "expected 0 SMT queries for distinct-address branches, got {addr_result}"
+    );
+}
+
+// Equal lengths and equal bytes in range make two hashes equal, whatever solver command decides it.
+// Hashes that can differ must not be proved equal.
+#[forgetest_init]
+fn symbolic_length_keccak_congruence(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicLengthKeccak.t.sol",
+        r#"
+contract SymbolicLengthKeccak {
+    // Two spellings of `x + y`, which only the solver finds equal.
+    function sums(uint256 x, uint256 y) internal pure returns (uint256 a, uint256 b) {
+        unchecked {
+            (a, b) = (x + y, (x | y) + (x & y));
+        }
+    }
+
+    // Only the solver finds `x`, so the engine cannot guess a counterexample.
+    modifier solved(uint256 x) {
+        require(x ^ (x >> 1) == 0x1234567);
+        _;
+    }
+
+    function hash(uint256[4] memory words, uint256 len) internal pure returns (uint16 h) {
+        assembly {
+            h := and(keccak256(words, len), 0xffff)
+        }
+    }
+
+    function hash(uint256 word, uint256 len) internal pure returns (uint16 h) {
+        assembly {
+            mstore(0, word)
+            h := and(keccak256(0, len), 0xffff)
+        }
+    }
+
+    function checkEqualInputs(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        assert(hash(a, len) == hash(b, len));
+    }
+
+    function checkEqualInputsInTwoPairs(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        assert(hash(a, len) ^ hash(~a, len) == hash(b, len) ^ hash(~b, len));
+    }
+
+    function checkEqualInputsOf128Bytes(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 128);
+        (uint256 a, uint256 b) = sums(x, y);
+        assert(hash([x, y, x, a], len) == hash([x, y, x, b], len));
+    }
+
+    function checkEqualLengths(uint256 x, uint256 y) external pure {
+        (uint256 a, uint256 b) = sums(x, y);
+        assert(hash(x, a & 31) == hash(x, b & 31));
+    }
+
+    function checkEqualToConstantLength(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 8);
+        (uint256 a, uint256 b) = sums(x, y);
+        // Only the solver finds that this leaves a length of 7.
+        require(len % 4 == 3 && len > 4);
+        assert(hash(a, len) == hash(b, 7));
+    }
+
+    function checkBytesPastTheLengthAreIgnored(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 7);
+        assert(hash(x, len) == hash(x ^ (y >> 56), len));
+    }
+
+    function checkEmptyInputs(uint256 len, uint256 len2, uint256 x, uint256 y) external pure {
+        require(len <= 32 && len2 <= 32 && len + len2 == 0);
+        assert(hash(x, len) == hash(y, len2));
+    }
+
+    function checkManyHashesBesideConstantLengths(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        uint16 h;
+        for (uint256 i = 0; i < 70; ++i) {
+            h ^= hash(x ^ i, len);
+        }
+        assert(h & hash(a, 32) == h & hash(b, 32));
+    }
+
+    function checkEqualInputsBesideConstantLengths(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        require(uint256(hash(a, 32)) + hash(b, 32) + hash(~a, 32) + hash(~b, 32) > 5);
+        assert(hash(a, len) == hash(b, len));
+    }
+
+    function checkFindsDifferentLastByte(uint256 len, uint256 x) external pure solved(x) {
+        require(len <= 32);
+        assert(hash(x, len) == hash(x ^ 1, len));
+    }
+
+    function checkFindsDifferentLength(uint256 len, uint256 x) external pure solved(x) {
+        require(len < 32);
+        assert(hash(x, len) == hash(x, len + 1));
+    }
+
+    function checkFindsDifferentConstantLength(uint256 len, uint256 x) external pure solved(x) {
+        require(len <= 8 && len % 4 == 3);
+        assert(hash(x, len) == hash(x, 7));
+    }
+
+    function checkFindsDifferentByteInUnequalBuffers(uint256 len, uint256 x) external pure solved(x) {
+        require(len <= 64);
+        uint16 h = hash([x, 0, 0, 0], len);
+        require(len <= 33);
+        assert(h == hash([x, uint256(1) << 248, 0, 0], len));
+    }
+
+    function checkFindsBugBehindManyPairs(uint256 len, uint256 x, uint256 y, uint256 z)
+        external
+        pure
+        solved(z)
+    {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        for (uint256 i = 0; i < 2; ++i) {
+            uint16 h;
+            for (uint256 j = 0; j < 5; ++j) {
+                unchecked {
+                    h ^= hash(a + 5 * i + j, len) ^ hash(b + 5 * i + j, len);
+                }
+            }
+            if (h != 0) return;
+        }
+        assert(false);
+    }
+
+    function checkBeyond128BytesIsIncomplete(uint256 len, uint256 x, uint256 y) external pure {
+        require(len <= 129);
+        (uint256 a, uint256 b) = sums(x, y);
+        uint256[5] memory words = [x, y, x, a, 0];
+        uint256 h;
+        uint256 h2;
+        assembly {
+            h := and(keccak256(words, len), 0xffff)
+            mstore(add(words, 0x60), b)
+            h2 := and(keccak256(words, len), 0xffff)
+        }
+        assert(h == h2);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicLengthKeccakUndecided.t.sol",
+        r#"
+abstract contract HardHashes {
+    // The axiom for these two hashes makes each query on them too hard for the timeout.
+    function hashesEqual(uint256 len, uint256 x, uint256 y) internal pure returns (bool equal) {
+        require(len <= 128);
+        uint256[4] memory a;
+        uint256[4] memory b;
+        unchecked {
+            for (uint256 i = 0; i < 4; ++i) {
+                (a[i], b[i]) = (x + y + i, (x | y) + (x & y) + i);
+            }
+        }
+        assembly {
+            equal := eq(and(keccak256(a, len), 0xffff), and(keccak256(b, len), 0xffff))
+        }
+    }
+}
+
+contract HardHashesHandler is HardHashes {
+    uint256 public steps;
+
+    function step(uint256 len, uint256 x, uint256 y) external {
+        if (hashesEqual(len, x, y)) ++steps;
+    }
+}
+
+contract SymbolicLengthKeccakUndecided is HardHashes {
+    HardHashesHandler handler;
+
+    function setUp() public {
+        handler = new HardHashesHandler();
+    }
+
+    function targetContracts() public view returns (address[] memory targets) {
+        targets = new address[](1);
+        targets[0] = address(handler);
+    }
+
+    function checkPassesWithoutTheAxiom(uint256 len, uint256 x, uint256 y) external pure {
+        if (hashesEqual(len, x, y)) assert(len <= 128);
+    }
+
+    // The timeout bounds the whole run here, so one undecided query must not use it up.
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 0
+    function invariant_violationIsFound() public view {
+        assert(handler.steps() == 0);
+    }
+}
+"#,
+    );
+
+    // Only the default z3 command returns a model with each answer. Others need a second query.
+    for solver in ["z3 -in -smt2", "z3 -smt2 -in"] {
+        cmd.forge_fuse().args(symbolic_contract("SymbolicLengthKeccak$"));
+        assert_symbolic_witness(cmd.args([
+            "--symbolic-solver-command",
+            solver,
+            "--symbolic-max-solver-queries",
+            "9",
+        ]))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 15 tests for test/SymbolicLengthKeccak.t.sol:SymbolicLengthKeccak
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkBeyond128BytesIsIncomplete(uint256,uint256,uint256) ([METRICS])
+[PASS] checkBytesPastTheLengthAreIgnored(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEmptyInputs(uint256,uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualInputs(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualInputsBesideConstantLengths(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualInputsInTwoPairs(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualInputsOf128Bytes(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualLengths(uint256,uint256) ([METRICS])
+[PASS] checkEqualToConstantLength(uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsBugBehindManyPairs(uint256,uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentByteInUnequalBuffers(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentConstantLength(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentLastByte(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentLength(uint256,uint256) ([METRICS])
+[PASS] checkManyHashesBesideConstantLengths(uint256,uint256,uint256) ([METRICS])
+Suite result: FAILED. 9 passed; 6 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    }
+
+    cmd.forge_fuse().args(symbolic_contract("SymbolicLengthKeccakUndecided"));
+    assert_symbolic_witness(cmd.args(["--symbolic-timeout", "6"])).failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicLengthKeccakUndecided.t.sol:SymbolicLengthKeccakUndecided
+[PASS] checkPassesWithoutTheAxiom(uint256,uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=step(uint256,uint256,uint256) [ARGS]
+ invariant_violationIsFound() ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

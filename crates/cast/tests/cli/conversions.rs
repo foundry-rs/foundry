@@ -64,6 +64,16 @@ Error: unexpected length
 }
 
 #[casttest]
+fn rlp_bare_hex_with_exponent(cmd: _) {
+    cmd.args(["to-rlp", "1e10"]).assert_success().stdout_eq("0x821e10\n");
+    cmd.cast_fuse().args(["to-rlp", "1E10"]).assert_success().stdout_eq("0x821e10\n");
+    cmd.cast_fuse().args(["to-rlp", "10"]).assert_success().stdout_eq("0x0a\n");
+    cmd.cast_fuse().args(["to-rlp", r#"[10,"1e10"]"#]).assert_success().stdout_eq("0xc40a821e10\n");
+    cmd.cast_fuse().args(["to-rlp", "[1e10]"]).assert_failure();
+    cmd.cast_fuse().args(["to-rlp", "1e2"]).assert_failure();
+}
+
+#[casttest]
 fn to_bytes_memory(cmd: _) {
     cmd.args(["to-bytes-memory", "0x1234"]).assert_success().stdout_eq(str![[r#"
 0x00000000000000000000000000000000000000000000000000000000000000021234000000000000000000000000000000000000000000000000000000000000
@@ -457,6 +467,15 @@ Error: invalid hex data: 01zz
 "#]]);
     cmd.cast_fuse().args(["concat-hex", "0x00", "0x01"]).assert_success().stdout_eq("0x0001\n");
     cmd.cast_fuse().args(["concat-hex", "1", "2"]).assert_success().stdout_eq("0x12\n");
+    // A joined result with an odd number of digits is not valid hex data.
+    cmd.cast_fuse().args(["concat-hex", "0x123", "0x45"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 12345
+
+"#]]);
+    cmd.cast_fuse().args(["concat-hex", "0x1"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 1
+
+"#]]);
 }
 
 #[casttest]

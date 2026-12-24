@@ -1,6 +1,7 @@
-use crate::{Config, DEPRECATIONS, Warning};
+use crate::{Config, DEPRECATIONS, Warning, soldeer::SoldeerConfig};
 use figment::{
     Error, Figment, Metadata, Profile, Provider,
+    providers::Serialized,
     value::{Dict, Map, Value},
 };
 use heck::ToSnakeCase;
@@ -49,6 +50,11 @@ const VYPER_KEYS: &[&str] = &[
 /// serialization.
 const DOC_KEYS: &[&str] =
     &["out", "title", "book", "homepage", "repository", "commit", "path", "ignore"];
+
+/// Allowed keys for StorageCachingConfig.
+/// Required because `path` uses `skip_serializing_if = "Option::is_none"` and is excluded from the
+/// default serialization.
+const RPC_STORAGE_CACHING_KEYS: &[&str] = &["chains", "endpoints", "path"];
 
 /// Allowed keys for SymbolicConfig.
 /// Required because some compatibility aliases and empty length collections are skipped by default
@@ -157,13 +163,9 @@ impl<P: Provider> WarningsProvider<P> {
 
     /// Creates a new figment warnings provider.
     pub fn for_figment(provider: P, figment: &Figment) -> Self {
-        let old_warnings = {
-            let warnings_res = figment.extract_inner(Self::WARNINGS_KEY);
-            if warnings_res.as_ref().err().is_some_and(|err| err.missing()) {
-                Ok(vec![])
-            } else {
-                warnings_res
-            }
+        let old_warnings = match figment.extract_inner(Self::WARNINGS_KEY) {
+            Err(err) if err.missing() => Ok(Vec::new()),
+            warnings => warnings,
         };
         Self::new(provider, figment.profile().clone(), old_warnings)
     }
@@ -205,199 +207,144 @@ impl<P: Provider> WarningsProvider<P> {
         out.extend(deprecated_profile_keys.into_iter().filter_map(deprecated_key_warning));
         self.collect_deprecated_label_warnings(&data, profiles.clone(), &mut out);
 
-        // Add warning for unknown keys within profiles (root keys only here).
-        if let Ok(default_map) = figment::providers::Serialized::defaults(&Config::default()).data()
+        // Check profile keys before standalone sections to preserve warning order.
+        if let Ok(default_map) = Serialized::defaults(&Config::default()).data()
             && let Some(default_dict) = default_map.get(&Config::DEFAULT_PROFILE)
         {
-            let mut allowed_keys: BTreeSet<String> = default_dict.keys().cloned().collect();
-            allowed_keys.insert("external_compilers".to_string());
-            for profile_map in profiles.clone() {
-                for (profile, value) in profile_map {
-                    let Some(profile_dict) = value.as_dict() else {
-                        continue;
-                    };
+            let source = self
+                .provider
+                .metadata()
+                .source
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| Config::FILE_NAME.to_string());
+            let allowed = |key: &str| key == "external_compilers" || default_dict.contains_key(key);
+            for (profile, value) in profiles.flatten() {
+                let Some(profile_dict) = value.as_dict() else {
+                    continue;
+                };
 
-                    let source = self
-                        .provider
-                        .metadata()
-                        .source
-                        .map(|s| s.to_string())
-                        .unwrap_or(Config::FILE_NAME.to_string());
-                    for key in profile_dict.keys() {
-                        let is_not_deprecated = !Self::is_deprecated_profile_key(key);
-                        let is_not_allowed = !allowed_keys.contains(key)
-                            && !allowed_keys.contains(&key.to_snake_case());
-                        let is_not_reserved =
-                            !RESERVED_KEYS.contains(&key.as_str()) && key != Self::WARNINGS_KEY;
-                        let is_not_backward_compatible =
-                            !BACKWARD_COMPATIBLE_KEYS.contains(&key.as_str());
+                for key in profile_dict.keys() {
+                    if !Self::is_deprecated_profile_key(key)
+                        && !allowed(key)
+                        && !allowed(&key.to_snake_case())
+                        && !RESERVED_KEYS.contains(&key.as_str())
+                        && key != Self::WARNINGS_KEY
+                        && !BACKWARD_COMPATIBLE_KEYS.contains(&key.as_str())
+                    {
+                        out.push(Warning::UnknownKey {
+                            key: key.clone(),
+                            profile: profile.clone(),
+                            source: source.clone(),
+                        });
+                    }
+                }
 
-                        if is_not_deprecated
-                            && is_not_allowed
-                            && is_not_reserved
-                            && is_not_backward_compatible
-                        {
-                            out.push(Warning::UnknownKey {
-                                key: key.clone(),
-                                profile: profile.clone(),
-                                source: source.clone(),
-                            });
+                for (section, value) in profile_dict {
+                    if let Some(dict) = value.as_dict() {
+                        Self::collect_section_warnings(
+                            section,
+                            dict,
+                            default_dict,
+                            &source,
+                            &mut out,
+                        );
+                    } else if let Some(items) = value.as_array() {
+                        let keys = match section.as_str() {
+                            "compilation_restrictions" => COMPILATION_RESTRICTIONS_KEYS,
+                            "additional_compiler_profiles" => SETTINGS_OVERRIDES_KEYS,
+                            "external_compilers" => EXTERNAL_COMPILER_KEYS,
+                            _ => continue,
+                        };
+                        for item in items.iter().filter_map(Value::as_dict) {
+                            Self::warn_unknown_keys(
+                                section,
+                                item,
+                                |key| keys.contains(&key),
+                                &source,
+                                &mut out,
+                            );
                         }
                     }
-
-                    // Add warning for unknown keys in nested sections within profiles.
-                    self.collect_nested_section_warnings(
-                        profile_dict,
-                        default_dict,
-                        &source,
-                        &mut out,
-                    );
                 }
             }
 
-            // Add warning for unknown keys in standalone sections.
-            self.collect_standalone_section_warnings(&data, default_dict, &mut out);
+            for &section in Config::STANDALONE_SECTIONS {
+                if let Some(dict) = data.get(&Profile::new(section)) {
+                    // `Config::soldeer` is None by default. Only standalone Soldeer tables
+                    // have historically been checked against the section's own defaults.
+                    if section == "soldeer" {
+                        if let Ok(defaults) = Serialized::defaults(SoldeerConfig::default()).data()
+                        {
+                            Self::warn_unknown_keys(
+                                section,
+                                dict,
+                                |key| defaults.values().any(|d| d.contains_key(key)),
+                                &source,
+                                &mut out,
+                            );
+                        }
+                    } else {
+                        Self::collect_section_warnings(
+                            section,
+                            dict,
+                            default_dict,
+                            &source,
+                            &mut out,
+                        );
+                    }
+                }
+            }
         }
 
         Ok(out)
     }
 
-    /// Collects warnings for unknown keys in standalone sections like `[lint]`, `[fmt]`, etc.
-    fn collect_standalone_section_warnings(
-        &self,
-        data: &Map<Profile, Dict>,
-        default_dict: &Dict,
-        out: &mut Vec<Warning>,
-    ) {
-        let source = self
-            .provider
-            .metadata()
-            .source
-            .map(|s| s.to_string())
-            .unwrap_or(Config::FILE_NAME.to_string());
-
-        for section_name in Config::STANDALONE_SECTIONS {
-            // Get the section from the parsed data
-            let section_profile = Profile::new(section_name);
-            let Some(section_dict) = data.get(&section_profile) else {
-                continue;
-            };
-
-            if Self::collect_entry_warnings(section_name, section_dict, &source, out) {
-                continue;
-            }
-
-            // Get allowed keys for this section from the default config
-            // Special case for vyper: VyperConfig uses skip_serializing_if on all Option fields,
-            // so the default serialization produces an empty dict. Use explicit keys instead.
-            let allowed_keys: BTreeSet<String> = if *section_name == "vyper" {
-                VYPER_KEYS.iter().map(|s| s.to_string()).collect()
-            } else if *section_name == "doc" {
-                DOC_KEYS.iter().map(|s| s.to_string()).collect()
-            } else if *section_name == "tracing" {
-                TRACING_KEYS.iter().map(|s| s.to_string()).collect()
-            } else if *section_name == "symbolic" {
-                SYMBOLIC_KEYS.iter().map(|s| s.to_string()).collect()
-            } else {
-                let Some(default_section_value) = default_dict.get(*section_name) else {
-                    continue;
-                };
-                let Some(default_section_dict) = default_section_value.as_dict() else {
-                    continue;
-                };
-                default_section_dict.keys().cloned().collect()
-            };
-
-            for key in section_dict.keys() {
-                let is_not_allowed =
-                    !allowed_keys.contains(key) && !allowed_keys.contains(&key.to_snake_case());
-                if is_not_allowed {
-                    out.push(Warning::UnknownSectionKey {
-                        key: key.clone(),
-                        section: section_name.to_string(),
-                        source: source.clone(),
-                    });
-                }
-            }
-        }
-    }
-
-    /// Collects warnings for unknown keys in nested sections within profiles,
-    /// like `compilation_restrictions`.
-    fn collect_nested_section_warnings(
-        &self,
-        profile_dict: &Dict,
-        default_dict: &Dict,
+    fn collect_section_warnings(
+        section: &str,
+        dict: &Dict,
+        defaults: &Dict,
         source: &str,
         out: &mut Vec<Warning>,
     ) {
-        // Check nested sections that are dicts (like `lint`, `fmt` when defined in profile)
-        for (key, value) in profile_dict {
-            let Some(nested_dict) = value.as_dict() else {
-                // Also check arrays of dicts (like `compilation_restrictions`)
-                if let Some(arr) = value.as_array() {
-                    // Get allowed keys for known array item types
-                    let allowed_keys = Self::get_array_item_allowed_keys(key);
-
-                    if allowed_keys.is_empty() {
-                        continue;
-                    }
-
-                    for item in arr {
-                        let Some(item_dict) = item.as_dict() else {
-                            continue;
-                        };
-                        for item_key in item_dict.keys() {
-                            let is_not_allowed = !allowed_keys.contains(item_key)
-                                && !allowed_keys.contains(&item_key.to_snake_case());
-                            if is_not_allowed {
-                                out.push(Warning::UnknownSectionKey {
-                                    key: item_key.clone(),
-                                    section: key.clone(),
-                                    source: source.to_string(),
-                                });
-                            }
-                        }
-                    }
+        if Self::collect_entry_warnings(section, dict, source, out) {
+            return;
+        }
+        let keys = match section {
+            "vyper" => VYPER_KEYS,
+            "doc" => DOC_KEYS,
+            "symbolic" => SYMBOLIC_KEYS,
+            "tracing" => TRACING_KEYS,
+            "rpc_storage_caching" => RPC_STORAGE_CACHING_KEYS,
+            _ => {
+                if let Some(allowed) = defaults.get(section).and_then(Value::as_dict) {
+                    Self::warn_unknown_keys(
+                        section,
+                        dict,
+                        |key| allowed.contains_key(key),
+                        source,
+                        out,
+                    );
                 }
-                continue;
-            };
-
-            if Self::collect_entry_warnings(key, nested_dict, source, out) {
-                continue;
+                return;
             }
+        };
+        Self::warn_unknown_keys(section, dict, |key| keys.contains(&key), source, out);
+    }
 
-            // Get allowed keys from the default config for this nested section
-            // Special case for vyper: VyperConfig uses skip_serializing_if on all Option fields,
-            // so the default serialization produces an empty dict. Use explicit keys instead.
-            let allowed_keys: BTreeSet<String> = if key == "vyper" {
-                VYPER_KEYS.iter().map(|s| s.to_string()).collect()
-            } else if key == "doc" {
-                DOC_KEYS.iter().map(|s| s.to_string()).collect()
-            } else if key == "symbolic" {
-                SYMBOLIC_KEYS.iter().map(|s| s.to_string()).collect()
-            } else if key == "tracing" {
-                TRACING_KEYS.iter().map(|s| s.to_string()).collect()
-            } else {
-                let Some(default_value) = default_dict.get(key) else {
-                    continue;
-                };
-                let Some(default_nested_dict) = default_value.as_dict() else {
-                    continue;
-                };
-                default_nested_dict.keys().cloned().collect()
-            };
-
-            for nested_key in nested_dict.keys() {
-                let is_not_allowed = !allowed_keys.contains(nested_key)
-                    && !allowed_keys.contains(&nested_key.to_snake_case());
-                if is_not_allowed {
-                    out.push(Warning::UnknownSectionKey {
-                        key: nested_key.clone(),
-                        section: key.clone(),
-                        source: source.to_string(),
-                    });
-                }
+    fn warn_unknown_keys(
+        section: &str,
+        dict: &Dict,
+        allowed: impl Fn(&str) -> bool,
+        source: &str,
+        out: &mut Vec<Warning>,
+    ) {
+        for key in dict.keys() {
+            if !allowed(key) && !allowed(&key.to_snake_case()) {
+                out.push(Warning::UnknownSectionKey {
+                    key: key.clone(),
+                    section: section.to_string(),
+                    source: source.to_string(),
+                });
             }
         }
     }
@@ -429,20 +376,6 @@ impl<P: Provider> WarningsProvider<P> {
             }
         }
         true
-    }
-
-    /// Returns the allowed keys for array item types based on the section name.
-    fn get_array_item_allowed_keys(section_name: &str) -> BTreeSet<String> {
-        match section_name {
-            "compilation_restrictions" => {
-                COMPILATION_RESTRICTIONS_KEYS.iter().map(|s| s.to_string()).collect()
-            }
-            "additional_compiler_profiles" => {
-                SETTINGS_OVERRIDES_KEYS.iter().map(|s| s.to_string()).collect()
-            }
-            "external_compilers" => EXTERNAL_COMPILER_KEYS.iter().map(|s| s.to_string()).collect(),
-            _ => BTreeSet::new(),
-        }
     }
 
     fn collect_deprecated_label_warnings<'a>(

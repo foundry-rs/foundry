@@ -1,5 +1,4 @@
-use super::assert_symbolic_witness;
-use crate::skip_unless_z3;
+use super::{assert_symbolic_witness, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // ---------------------------------------------------------------------------
@@ -10,8 +9,6 @@ use foundry_test_utils::{forgetest_init, str};
 // engine on modular / divisibility reasoning (`bv-urem` over bounded `n`).
 #[forgetest_init]
 fn devdacian_rarely_false_parity(prj: _, cmd: _) {
-    skip_unless_z3!("devdacian_rarely_false_parity");
-
     prj.add_test(
         "DevdacianRarelyFalse.t.sol",
         r#"
@@ -37,7 +34,7 @@ contract DevdacianRarelyFalse is Test {
 
     // Modular constraint with non-power-of-two offset uniquely solvable by SMT
     // (bv-urem over bounded n); fuzzers cannot stumble on it.
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkRarelyFalse"]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkRarelyFalse")))
         .failure()
         .stdout_eq(str![[r#"
 ...

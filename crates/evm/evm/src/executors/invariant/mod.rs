@@ -12,7 +12,7 @@ use crate::{
         },
         fuzz::{
             FuzzBranchFrontier, FuzzFrontierRecorder, StatefulFuzzBranchFrontierArtifact,
-            merge_frontiers, write_frontier_artifact,
+            input_to_state_patches, merge_frontiers, write_frontier_artifact,
         },
         worker_seed,
     },
@@ -33,7 +33,7 @@ use evm2::evm::PendingState;
 use eyre::{ContextCompat, Result, eyre};
 use foundry_common::{
     TestFunctionExt,
-    contracts::{ContractsByAddress, ContractsByArtifact},
+    contracts::{ContractData, ContractsByAddress, ContractsByArtifact},
     sh_eprintln,
 };
 use foundry_config::{FuzzCorpusConfig, InvariantConfig, InvariantDepthMode, InvariantWorkers};
@@ -51,6 +51,7 @@ use foundry_evm_fuzz::{
         ArtifactFilters, FuzzRunIdentifiedContracts, InvariantContract, RandomCallGenerator,
         SenderFilters, TargetedContract, TargetedContracts,
     },
+    sequence::WordPatch,
     strategies::{EvmFuzzState, FuzzState, TxGenerator, override_call_strat},
 };
 use foundry_evm_traces::{CallTraceArena, SparsedTraceArena};
@@ -631,6 +632,8 @@ struct InvariantTestRun<FEN: FoundryEvmNetwork> {
     inputs: Vec<BasicTxDetails>,
     // Per-call EVM comparison operands (parallel to `inputs`), captured for I2S corpus mutation.
     cmp_seq: Vec<Vec<crate::inspectors::CmpOperands>>,
+    // Per-call argument words measured to flip a comparison (parallel to `cmp_seq`).
+    patch_seq: Vec<Vec<WordPatch>>,
     // Current invariant run executor.
     executor: Executor<FEN>,
     // Invariant run stat reports (eg. gas usage).
@@ -659,6 +662,8 @@ struct InvariantTestRun<FEN: FoundryEvmNetwork> {
 struct RecordedCallSequence {
     inputs: Vec<BasicTxDetails>,
     cmp_seq: Vec<Vec<crate::inspectors::CmpOperands>>,
+    /// Per-call argument words measured to flip a comparison, recorded only for corpus feedback.
+    patch_seq: Vec<Vec<WordPatch>>,
 }
 
 /// Immutable state selected once for a logical invariant campaign and cloned into each worker.
@@ -686,9 +691,12 @@ impl<FEN: FoundryEvmNetwork> InvariantTestRun<FEN> {
         inputs.push(first_input);
         let mut cmp_seq = Vec::with_capacity(prefix.len() + depth);
         cmp_seq.resize_with(prefix.len(), Vec::new);
+        let mut patch_seq = Vec::with_capacity(prefix.len() + depth);
+        patch_seq.resize_with(prefix.len(), Vec::new);
         Self {
             inputs,
             cmp_seq,
+            patch_seq,
             executor,
             fuzz_runs: Vec::with_capacity(depth),
             created_contracts: vec![],
@@ -714,6 +722,8 @@ impl<FEN: FoundryEvmNetwork> InvariantTestRun<FEN> {
         self.inputs.shrink_to_fit();
         self.cmp_seq.clear();
         self.cmp_seq.shrink_to_fit();
+        self.patch_seq.clear();
+        self.patch_seq.shrink_to_fit();
     }
 }
 
@@ -838,16 +848,18 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             invariant_worker_collects_evm_cmp_log(&self.config, 0, actual_worker_count),
         );
         let dynamic = self.dynamic_target_ctx();
+        let replay_target = ReplayTarget {
+            stateless: None,
+            fuzzed_contracts: Some(&replay_targets),
+            dynamic: Some(&dynamic),
+            senders: Some(&campaign_seed.sender_filters),
+        };
         let mut corpus_seed = WorkerCorpusSeed::load_from_disk(
             &self.config.corpus,
             None,
             Some(&corpus_replay_executor),
-            ReplayTarget {
-                stateless: None,
-                fuzzed_contracts: Some(&replay_targets),
-                dynamic: Some(&dynamic),
-                senders: Some(&campaign_seed.sender_filters),
-            },
+            replay_target,
+            self.config.corpus.mutates_evm_comparisons().then_some(actual_worker_count),
         )?;
         if invariant_contract.is_optimization()
             && let Some(best_value) = corpus_seed.optimization_best_value
@@ -1165,6 +1177,8 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             .then(|| RecordedCallSequence {
                 inputs: start.prefix.to_vec(),
                 cmp_seq: vec![Vec::new(); start.prefix.len()],
+                // Frontier recording reads only the comparisons.
+                patch_seq: Vec::new(),
             });
 
             // Create current invariant run data.
@@ -1190,6 +1204,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             }
 
             let mut call_cmp_values = Vec::new();
+            let mut call_patches = Vec::new();
             let mut call_new_coverage = false;
             let mut run_reverts = 0u64;
             let mut coverage_prefix_len = 0;
@@ -1262,6 +1277,36 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                 .then(|| error::snapshot_edge_fingerprint(call_result))
                                 .flatten();
                             call_new_coverage = corpus_manager.merge_edge_coverage(call_result);
+                            // The call is not committed yet, so its shifted runs see the same
+                            // pre-state. Calls rejected by `vm.assume` are popped, so they are
+                            // not solved. With `call_override`, shifted runs would pick random
+                            // callbacks from the shared call generator, so they are skipped.
+                            call_patches.clear();
+                            if call_new_coverage
+                                && !discarded
+                                && collect_corpus_cmp
+                                && config.corpus.mutates_evm_comparisons()
+                                && current_run
+                                    .executor
+                                    .inspector()
+                                    .fuzzer
+                                    .as_ref()
+                                    .is_none_or(|fuzzer| fuzzer.call_generator.is_none())
+                                && let Some(function) = invariant_test
+                                    .targeted_contracts
+                                    .targets()
+                                    .fuzzed_artifacts(current_tx)
+                                    .1
+                                    .cloned()
+                            {
+                                call_patches = input_to_state_patches(
+                                    &current_run.executor,
+                                    current_tx,
+                                    &function,
+                                    &call_cmp_values,
+                                    true,
+                                );
+                            }
                             if call_new_coverage {
                                 current_run.new_coverage = true;
                             }
@@ -1330,16 +1375,23 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                         corpus_run
                                             .cmp_seq
                                             .push(std::mem::take(&mut call_cmp_values));
+                                        corpus_run
+                                            .patch_seq
+                                            .push(std::mem::take(&mut call_patches));
                                     }
                                 } else if result.reverted && !preserve_revert && call_new_coverage {
                                     let mut cmp_seq = std::mem::take(&mut current_run.cmp_seq);
                                     cmp_seq.push(std::mem::take(&mut call_cmp_values));
+                                    let mut patch_seq = std::mem::take(&mut current_run.patch_seq);
+                                    patch_seq.push(std::mem::take(&mut call_patches));
                                     corpus_run = Some(RecordedCallSequence {
                                         inputs: current_run.inputs.clone(),
                                         cmp_seq,
+                                        patch_seq,
                                     });
                                 } else if !result.reverted || preserve_revert {
                                     current_run.cmp_seq.push(std::mem::take(&mut call_cmp_values));
+                                    current_run.patch_seq.push(std::mem::take(&mut call_patches));
                                 }
                                 if call_new_coverage {
                                     coverage_prefix_len = corpus_run
@@ -1413,6 +1465,8 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                 run_cancelled = outcome.cancelled;
                                 outcome.continues
                             } else {
+                                // Sample handler calls between invariant checks too.
+                                current_run.run_traces.extend(result.traces);
                                 true
                             };
 
@@ -1566,14 +1620,19 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             let mut corpus_cmp_seq = corpus_run
                 .as_ref()
                 .map_or(current_run.cmp_seq.as_slice(), |history| history.cmp_seq.as_slice());
+            let mut corpus_patch_seq = corpus_run
+                .as_ref()
+                .map_or(current_run.patch_seq.as_slice(), |history| history.patch_seq.as_slice());
             if current_run.new_coverage && !invariant_contract.is_optimization() {
                 corpus_inputs = &corpus_inputs[..coverage_prefix_len];
                 corpus_cmp_seq = &corpus_cmp_seq[..coverage_prefix_len];
+                corpus_patch_seq = &corpus_patch_seq[..coverage_prefix_len];
             }
             if worker_count > 1 {
                 corpus_manager.process_inputs_for_campaign(
                     corpus_inputs,
                     corpus_cmp_seq,
+                    corpus_patch_seq,
                     current_run.new_coverage,
                     optimization,
                 );
@@ -1581,6 +1640,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                 corpus_manager.process_inputs(
                     corpus_inputs,
                     corpus_cmp_seq,
+                    corpus_patch_seq,
                     current_run.new_coverage,
                     optimization,
                 );
@@ -1996,16 +2056,10 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             }
         }
 
-        // Insert `targetArtifacts` into the executor `targeted_abi`, if they have not been seen
-        // before.
+        // Keep excluded targets in the map. An empty map would allow unrelated artifacts.
         for contract in targeted_artifacts {
             let identifier = self.validate_selected_contract(contract, &[])?;
-
-            if !self.artifact_filters.targeted.contains_key(&identifier)
-                && !self.artifact_filters.excluded.contains(&identifier)
-            {
-                self.artifact_filters.targeted.insert(identifier, vec![]);
-            }
+            self.artifact_filters.targeted.entry(identifier).or_default();
         }
         Ok(())
     }
@@ -2159,12 +2213,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         for IInvariantTest::FuzzInterface { addr, artifacts } in &interfaces {
             // Identifiers are specified as an array, so we loop through them.
             for identifier in artifacts {
-                // Try to find the contract by name or identifier in the project's contracts.
-                if let Some((_, contract_data)) =
-                    self.project_contracts.iter().find(|(artifact, _)| {
-                        &artifact.name == identifier || &artifact.identifier() == identifier
-                    })
-                {
+                if let Some(contract_data) = self.find_target_interface(identifier) {
                     let abi = &contract_data.abi;
                     combined
                         // Check if there's an entry for the given key in the 'combined' map.
@@ -2183,6 +2232,11 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                                 contract_data.storage_layout.as_ref().map(Arc::clone);
                             contract
                         });
+                } else {
+                    eyre::bail!(
+                        "Target interface `{identifier}` for {addr} not found in the compiled artifacts. \
+                         Import the interface directly in the invariant test."
+                    );
                 }
             }
         }
@@ -2190,6 +2244,36 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         targeted_contracts.extend(combined.inner);
 
         Ok(())
+    }
+
+    /// Prefer exact identifiers, including explicitly versioned artifacts.
+    fn find_target_interface(&self, identifier: &str) -> Option<&ContractData> {
+        let (source, name) = match identifier.rsplit_once(':') {
+            Some((source, name)) => (Some(source), name),
+            None => (None, identifier),
+        };
+        let mut candidates = self
+            .project_contracts
+            .iter()
+            .filter(|(id, _)| source.is_none_or(|source| id.source.to_string_lossy() == source));
+        if let Some((_, contract)) = candidates.clone().find(|(id, _)| id.name == name) {
+            return Some(contract);
+        }
+
+        // Only ignore compiler suffixes. Standalone sources like IToken.errors.sol also produce
+        // dotted artifact names when AST output is enabled.
+        candidates.find_map(|(id, contract)| {
+            let (base, suffix) = id.name.split_once('.')?;
+            if base != name {
+                return None;
+            }
+            let v = &id.version;
+            let version = format!("{}.{}.{}", v.major, v.minor, v.patch);
+            (suffix == id.profile
+                || suffix == version
+                || suffix == format!("{version}.{}", id.profile))
+            .then_some(contract)
+        })
     }
 
     /// Selects the functions to fuzz based on the contract method `targetSelectors()` and

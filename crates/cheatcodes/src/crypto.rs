@@ -13,7 +13,10 @@ use alloy_signer_local::{
 };
 use alloy_sol_types::SolValue;
 use foundry_common::{
-    tempo::configurable_account::{self, p256_public_key, select_owners, sign_p256_low_s},
+    tempo::{
+        configurable_account::{self, p256_public_key, select_owners, sign_p256_low_s},
+        pq::{PqKeyType, PqSigningKey},
+    },
     wallet::{derive_private_key, derive_private_key_with_language},
 };
 use foundry_wallets::WalletSigner;
@@ -339,6 +342,36 @@ impl Cheatcode for publicKeyP256Call {
     }
 }
 
+impl Cheatcode for signMlDsa65Call {
+    fn apply_context_free(&self) -> Result {
+        let Self { privateKey, digest } = self;
+        Ok(ml_dsa_65_key(privateKey).sign_hash(digest).to_bytes().abi_encode())
+    }
+}
+
+impl Cheatcode for publicKeyMlDsa65Call {
+    fn apply_context_free(&self) -> Result {
+        let Self { privateKey } = self;
+        let key = ml_dsa_65_key(privateKey);
+        Ok((key.public_key(), key.address()).abi_encode_params())
+    }
+}
+
+impl Cheatcode for signSlhDsa128sCall {
+    fn apply_context_free(&self) -> Result {
+        let Self { privateKey, digest } = self;
+        Ok(slh_dsa_128s_key(privateKey)?.sign_hash(digest).to_bytes().abi_encode())
+    }
+}
+
+impl Cheatcode for publicKeySlhDsa128sCall {
+    fn apply_context_free(&self) -> Result {
+        let Self { privateKey } = self;
+        let key = slh_dsa_128s_key(privateKey)?;
+        Ok((B256::from_slice(&key.public_key()), key.address()).abi_encode())
+    }
+}
+
 impl Cheatcode for ecAffineToProjectiveCall {
     fn apply_context_free(&self) -> Result {
         let Self { pointX, pointY } = self;
@@ -567,6 +600,7 @@ fn owner_key_address(key: &OwnerKey) -> Result<Address> {
             let (x, y) = p256_public_key(&parse_private_key_p256(&key.privateKey)?);
             Ok(derive_p256_address(&x, &y))
         }
+        OwnerKeyType::MlDsa65 => Ok(ml_dsa_65_key(&key.privateKey).address()),
         _ => bail!("invalid owner key type"),
     }
 }
@@ -603,8 +637,19 @@ fn sign_owner_approval(key: &OwnerKey, digest: &B256) -> Result<PrimitiveSignatu
                 webauthn_data: webauthn_data.into(),
             }))
         }
+        OwnerKeyType::MlDsa65 => Ok(ml_dsa_65_key(&key.privateKey).sign_hash(digest)),
         _ => bail!("invalid owner key type"),
     }
+}
+
+/// Returns the ML-DSA-65 key generated from `seed`.
+fn ml_dsa_65_key(seed: &U256) -> PqSigningKey {
+    PqSigningKey::from_ml_dsa_65_seed(&B256::from(*seed))
+}
+
+/// Parses a FIPS 205 encoded SLH-DSA-SHAKE-128s private key.
+fn slh_dsa_128s_key(private_key: &[u8]) -> Result<PqSigningKey> {
+    Ok(PqSigningKey::from_bytes(PqKeyType::SlhDsa128s, private_key)?)
 }
 
 /// Signs `digest` on secp256k1 using a user-supplied ephemeral nonce `k` (no RFC6979).

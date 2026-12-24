@@ -24,6 +24,8 @@ pub struct ExtTester {
     pub install_commands: Vec<Vec<String>>,
     pub python_packages: Vec<String>,
     pub verbosity: String,
+    /// Builds with the sibling Solar binary instead of solc.
+    pub solar: bool,
 }
 
 impl ExtTester {
@@ -41,6 +43,7 @@ impl ExtTester {
             install_commands: vec![],
             python_packages: vec![],
             verbosity: "-vvv".to_string(),
+            solar: false,
         }
     }
 
@@ -59,6 +62,12 @@ impl ExtTester {
     /// Sets the number of fuzz runs.
     pub const fn fuzz_runs(mut self, fuzz_runs: u32) -> Self {
         self.fuzz_runs = fuzz_runs;
+        self
+    }
+
+    /// Builds and tests the project with the sibling Solar binary instead of solc.
+    pub const fn solar(mut self) -> Self {
+        self.solar = true;
         self
     }
 
@@ -210,8 +219,11 @@ impl ExtTester {
         let (prj, mut test_cmd) = self.setup_forge_prj(true);
 
         // Stable paths preserve compiler-cache remappings across fresh fixture checkouts.
+        // Solar runs keep their own cache, so they do not replace the solc artifacts.
+        let cache_key =
+            if self.solar { format!("{}-solar", self.rev) } else { self.rev.to_string() };
         let cached_root = std::env::var_os("FOUNDRY_EXTERNAL_TEST_CACHE")
-            .map(|root| PathBuf::from(root).join(self.org).join(self.name).join(self.rev));
+            .map(|root| PathBuf::from(root).join(self.org).join(self.name).join(cache_key));
         let mut cache_lock = cached_root.as_ref().map(|root| {
             fs::create_dir_all(root.parent().unwrap()).unwrap();
             crate::fd_lock::new_lock(root.with_extension("lock"))
@@ -231,6 +243,9 @@ impl ExtTester {
         // Run the tests.
         test_cmd.arg("test");
         test_cmd.args(&self.args);
+        if self.solar {
+            test_cmd.arg("--use").arg(prj.ensure_foundry_bin("solar"));
+        }
         test_cmd.args([
             format!("--fuzz-runs={}", self.fuzz_runs),
             "--ffi".to_string(),

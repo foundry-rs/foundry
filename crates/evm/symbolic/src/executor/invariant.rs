@@ -228,16 +228,14 @@ impl SymbolicExecutor {
                                 &mut after,
                                 &mut completed_paths,
                             ) {
-                                Ok(Some(outcome)) => {
-                                    if !matches!(outcome.status, CallStatus::Success) {
-                                        candidate_states.push(outcome.state);
-                                    }
+                                Ok(Some(outcome)) if outcome.status != CallStatus::Success => {
+                                    candidate_states.push(outcome.state);
                                 }
+                                Ok(Some(_)) => {}
                                 Ok(None) => break,
                                 Err(error) => {
-                                    if record_candidate_limitation(limitation, error) {
-                                        stop_after_predicate = true;
-                                    }
+                                    stop_after_predicate =
+                                        record_candidate_limitation(limitation, error);
                                     break;
                                 }
                             }
@@ -294,8 +292,9 @@ impl SymbolicExecutor {
         state.call_depth = 0;
         state.call_depth_base = 0;
         state.assertion_failed = false;
-        // Like Forge, expectations end with the root call; only a met count 0 one can remain.
-        state.expected_emit = None;
+        state.state_snapshot_failure = false;
+        // Like Forge, expectations end with the root call; only met ones can remain.
+        state.expected_emits.clear();
         // Each sequence call runs with a fresh block hash overlay.
         state.block.block_hashes.clear();
         state.origin = sender;
@@ -335,6 +334,23 @@ impl SymbolicExecutor {
         )?;
         debug_assert!(outcomes.len() <= 1);
         Ok(outcomes.pop())
+    }
+
+    /// Returns the invariant counterexample of the sequence `steps` that ends in `state`.
+    pub(super) fn invariant_counterexample(
+        &mut self,
+        kind: SymbolicInvariantCounterexampleKind,
+        steps: &[SequenceStepTemplate],
+        state: &PathState,
+        completed_paths: usize,
+    ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
+        let (sequence, storage) = self.materialize_sequence(steps, state, true)?;
+        Ok(SymbolicInvariantRunResult::Counterexample {
+            kind,
+            sequence,
+            storage,
+            stats: self.stats_with_paths(completed_paths),
+        })
     }
 
     pub(super) fn materialize_sequence(

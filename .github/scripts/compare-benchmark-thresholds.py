@@ -42,6 +42,26 @@ def mean_of(value, key):
     return positive_number(value, f"{key} mean")
 
 
+def runs_overlap(base, candidate, key):
+    """Returns whether the median nightly run was no slower than the second-slowest stable run.
+
+    The runner's speed can change between the stable and nightly runs, so a mean delta counts as
+    a regression only when the typical nightly run is slower than the stable runs. Each side
+    ignores one outlier run, which would otherwise hide a slowdown of every other run: the
+    nightly side by using its median, the stable side by skipping its slowest run. Results
+    without run statistics never overlap.
+    """
+    if not isinstance(base, dict) or not isinstance(candidate, dict):
+        return False
+    times = base.get("times")
+    if not isinstance(times, list) or not times or "median" not in candidate:
+        return False
+    times = sorted(positive_number(time, f"{key} stable time") for time in times)
+    slowest = times[-2] if len(times) > 1 else times[0]
+    median = positive_number(candidate["median"], f"{key} nightly median")
+    return median <= slowest
+
+
 def load_rules(path):
     config = load_object(path, "threshold config")
     if (
@@ -101,7 +121,9 @@ def compare(base, candidate, rules):
             regression = rule["regression_percent"]
             alert = rule["alert"]
             suffix = "" if alert else " (advisory)"
-            if delta >= regression:
+            if delta >= regression and runs_overlap(base[key], candidate[key], key):
+                verdict = "⚠️ Inconclusive, runs overlap" + suffix
+            elif delta >= regression:
                 verdict = "❌ Regression" + suffix
                 has_regression |= alert
             elif delta >= warning:

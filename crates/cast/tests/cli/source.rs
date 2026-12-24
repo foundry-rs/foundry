@@ -6,7 +6,7 @@ use axum::{Json, Router, extract::Query, routing::get};
 use foundry_config::Config;
 use foundry_test_utils::{
     TestCommand,
-    rpc::{spawn_rpc_proxy_canned_method, spawn_rpc_proxy_method_error},
+    rpc::{blockscout_api_key, spawn_rpc_proxy_canned_method, spawn_rpc_proxy_method_error},
 };
 
 #[cfg(unix)]
@@ -463,7 +463,7 @@ fn flaky_fetch_artifact_from_etherscan(cmd: _) {
 // <https://github.com/foundry-rs/foundry/issues/4776>
 #[casttest]
 fn flaky_fetch_src_blockscout(cmd: _) {
-    let url = "https://eth.blockscout.com/api";
+    let url = "https://api.blockscout.com/1/api";
 
     let weth = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
 
@@ -474,6 +474,8 @@ fn flaky_fetch_src_blockscout(cmd: _) {
         "1",
         "--explorer-api-url",
         url,
+        "--etherscan-api-key",
+        &blockscout_api_key(),
         "--flatten",
     ])
     .assert_success()

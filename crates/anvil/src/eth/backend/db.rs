@@ -20,7 +20,7 @@ use anvil_core::eth::{
 use evm2::evm::{
     AccountChangeRef, BlockStateAccumulator, DbResult, DynDatabase, StateChangeSink, StorageChange,
 };
-use foundry_common::errors::FsPathError;
+use foundry_common::{errors::FsPathError, provider::RetryProvider};
 use foundry_evm_core::evm::{FoundryDatabase, existing_account};
 use foundry_evm_hardforks::FoundryHardfork;
 use foundry_primitives::{FoundryHeader, FoundryReceiptEnvelope, FoundryTxEnvelope};
@@ -41,7 +41,7 @@ use std::{
 };
 
 pub use super::env::{BlobExcessGasAndPrice, BlockEnv, SpecId};
-pub use evm2::{AccountInfo, bytecode::Bytecode};
+pub use evm2::{AccountInfo, bytecode::Bytecode, constants::BLOCK_HASH_HISTORY};
 pub use foundry_evm_core::{backend::RevertStateSnapshotAction, state_snapshot::StateSnapshots};
 pub use foundry_fork_db::{DatabaseError, DatabaseResult};
 
@@ -53,9 +53,6 @@ pub type BlockchainDbMeta = foundry_fork_db::cache::BlockchainDbMeta<BlockEnv>;
 
 /// The RPC-backed fork cache handle.
 pub type SharedBackend<N> = foundry_fork_db::SharedBackend<N, BlockEnv>;
-
-/// Number of preceding block hashes available to the EVM's `BLOCKHASH` opcode.
-pub(crate) const BLOCKHASH_HISTORY: u64 = 256;
 
 /// Execution inputs needed to replay a locally stored Monad block faithfully.
 #[cfg(feature = "monad")]
@@ -96,7 +93,7 @@ impl<'de> Deserialize<'de> for ForkReplayedBlock {
 /// Inserts a block hash, discards entries outside the EVM-visible cache, and returns its head.
 pub(crate) fn cache_block_hash(block_hashes: &mut U256Map<B256>, number: U256, hash: B256) -> U256 {
     let head = block_hashes.keys().copied().max().map_or(number, |head| head.max(number));
-    let min_number = head.saturating_sub(U256::from(BLOCKHASH_HISTORY));
+    let min_number = head.saturating_sub(U256::from(BLOCK_HASH_HISTORY));
     block_hashes.retain(|cached, _| *cached >= min_number && *cached <= head);
     if number >= min_number {
         block_hashes.insert(number, hash);
@@ -243,7 +240,7 @@ impl From<&AccountInfo> for SnapshotAccount {
 
 impl From<SnapshotAccount> for AccountInfo {
     fn from(account: SnapshotAccount) -> Self {
-        let code = account.code.filter(|code| !code.is_empty()).map(Bytecode::new_raw);
+        let code = account.code.filter(|code| !code.is_empty()).map(Bytecode::from_stored);
         Self {
             extension: account.extension.into(),
             ..Self::new(account.balance, account.nonce, account.code_hash, code)
@@ -909,6 +906,16 @@ pub trait MaybeForkedDatabase {
     fn maybe_flush_cache(&self) -> Result<(), String>;
 
     fn maybe_inner(&self) -> Result<&BlockchainDb, String>;
+
+    /// Reads missing fork state from `provider` from now on, and labels the fork cache with its
+    /// `source_id` so it is not reused for the previous endpoint.
+    fn maybe_set_fork_source(
+        &self,
+        _provider: RetryProvider,
+        _source_id: B256,
+    ) -> Result<(), String> {
+        Err("not supported".to_string())
+    }
 }
 
 /// Anvil's mutable state database.
@@ -940,7 +947,7 @@ pub trait Db: MaybeFullDatabase + MaybeForkedDatabase + Send + Sync {
             info.code = None;
         } else {
             info.code_hash = keccak256(&code);
-            info.code = Some(Bytecode::new_raw(code));
+            info.code = Some(Bytecode::from_stored(code));
         }
         self.insert_account(address, info);
         Ok(())
@@ -985,7 +992,7 @@ pub trait Db: MaybeFullDatabase + MaybeForkedDatabase + Send + Sync {
                         nonce,
                         // set automatically from the code.
                         KECCAK256_EMPTY,
-                        (!account.code.is_empty()).then(|| Bytecode::new_raw(account.code)),
+                        (!account.code.is_empty()).then(|| Bytecode::from_stored(account.code)),
                     )
                 },
             );
@@ -1106,10 +1113,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
                 continue;
             }
 
-            let mut account = accounts.remove(address).unwrap_or_default();
-            account.info = overlay.info.clone();
-            account.account_state = overlay.account_state.clone();
-            account.storage.extend(overlay.storage.clone());
+            let account = merge_overlay(accounts.remove(address).unwrap_or_default(), overlay);
             accounts.insert(*address, account);
         }
         Some(accounts)
@@ -1127,11 +1131,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
             return Some(overlay.clone());
         }
 
-        let mut account = self.db.maybe_full_account(address)?;
-        account.info = overlay.info.clone();
-        account.account_state = overlay.account_state.clone();
-        account.storage.extend(overlay.storage.clone());
-        Some(account)
+        Some(merge_overlay(self.db.maybe_full_account(address)?, overlay))
     }
 
     fn clear_into_state_snapshot(&mut self) -> StateSnapshot {
@@ -1147,8 +1147,7 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
 
         for (addr, acc) in &self.cache.accounts {
             account_storage.insert(*addr, acc.storage.clone());
-            if matches!(acc.account_state, AccountState::NotExisting | AccountState::StorageCleared)
-            {
+            if acc.account_state.is_storage_cleared() {
                 account_states.insert(*addr, acc.account_state.clone());
             }
             let mut info = acc.info.clone();
@@ -1188,6 +1187,14 @@ impl<T: MaybeFullDatabase> MaybeFullDatabase for CacheDB<T> {
         }
         self.cache.block_hashes = block_hashes;
     }
+}
+
+/// Applies a cached account that keeps the underlying storage over `account`.
+fn merge_overlay(mut account: DbAccount, overlay: &DbAccount) -> DbAccount {
+    account.info = overlay.info.clone();
+    account.account_state = overlay.account_state.clone();
+    account.storage.extend(overlay.storage.clone());
+    account
 }
 
 impl MaybeFullDatabase for EmptyDb {
@@ -1896,6 +1903,24 @@ mod test {
         };
         assert_eq!(code(1), Bytecode::new_eip7702(delegate).original_bytes());
         assert_eq!(code(2), Bytecode::new_eip7702(delegate).original_bytes());
+    }
+
+    #[test]
+    fn deserializes_malformed_delegation_snapshot_code() {
+        let code = Bytes::from_static(&[0xef, 0x01, 0x00, 0x01]);
+        let snapshot = serde_json::from_value::<StateSnapshot>(serde_json::json!({
+            "accounts": {
+                "0x0000000000000000000000000000000000000001": {
+                    "balance": "0x0", "nonce": 0, "code_hash": keccak256(&code), "code": code
+                }
+            },
+            "storage": {},
+            "block_hashes": {}
+        }))
+        .unwrap();
+
+        let account = &snapshot.accounts[&Address::with_last_byte(1)];
+        assert_eq!(account.code.as_ref().unwrap().original_bytes(), code);
     }
 
     #[test]

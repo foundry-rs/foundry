@@ -264,21 +264,28 @@ pub fn now() -> Duration {
 }
 
 /// Common setup for all CLI tools. Does not include [tracing subscriber](subscriber).
-pub fn common_setup() -> Vec<String> {
+pub fn common_setup() -> Result<Vec<String>> {
     install_crypto_provider();
     crate::handler::install();
-    let warnings = load_dotenv();
+    let warnings = load_dotenv()?;
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        unsafe {
+            std::env::set_var("RUST_MIN_STACK", "8388608");
+        }
+    }
     enable_paint();
-    warnings
+    Ok(warnings)
 }
 
-/// Loads dotenv files from the cwd and project root, deferring diagnostics until shell setup.
-pub fn load_dotenv() -> Vec<String> {
-    // we only want the .env file of the cwd and project root
-    // `find_project_root` calls `current_dir` internally so both paths are either both `Ok` or
-    // both `Err`
+/// Loads the file selected by `FOUNDRY_ENV_FILE`, or the project and working directory
+/// `.env` files. Relative paths resolve from the working directory. Errors are fatal for
+/// explicitly selected files and returned as warnings for discovered files.
+pub fn load_dotenv() -> Result<Vec<String>> {
     let mut paths = Vec::new();
-    if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
+    let selected = std::env::var_os("FOUNDRY_ENV_FILE").filter(|path| !path.is_empty());
+    if let Some(path) = &selected {
+        paths.push(PathBuf::from(path));
+    } else if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
         let project_env = project_root.join(".env");
         if project_env.is_file() {
             paths.push(project_env);
@@ -302,10 +309,13 @@ pub fn load_dotenv() -> Vec<String> {
                 }
                 _ => err.to_string(),
             };
+            if selected.is_some() {
+                eyre::bail!("Failed to load FOUNDRY_ENV_FILE {}: {reason}", path.display());
+            }
             warnings.push(format!("Failed to load {}: {}", path.display(), reason));
         }
     }
-    warnings
+    Ok(warnings)
 }
 
 /// Sets the default [`yansi`] color output condition.
@@ -314,19 +324,11 @@ pub fn enable_paint() {
     yansi::whenever(yansi::Condition::cached(enable));
 }
 
-/// This force installs the default crypto provider.
-///
-/// This is necessary in case there are more than one available backends enabled in rustls (ring,
-/// aws-lc-rs).
+/// Installs aws-lc-rs as the process-wide rustls crypto provider.
 ///
 /// This should be called high in the main fn.
-///
-/// See also:
-///   <https://github.com/snapview/tokio-tungstenite/issues/353#issuecomment-2455100010>
-///   <https://github.com/awslabs/aws-sdk-rust/discussions/1257>
 pub fn install_crypto_provider() {
-    // https://github.com/snapview/tokio-tungstenite/issues/353
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install default rustls crypto provider");
 }
@@ -886,6 +888,9 @@ ignore them in the `.gitignore` file."
             .arg("--literal-pathspecs")
             .stderr(self.stderr())
             .args(["submodule", "update", "--progress", "--init"])
+            // Clone new submodules in parallel since cloning waits on the network;
+            // `git config --global submodule.fetchJobs 1` keeps git's own behavior.
+            .args((!self.has_fetch_jobs_config()).then_some("--jobs=8"))
             .args(self.shallow.then_some("--depth=1"))
             .args(force.then_some("--force"))
             .args(remote.then_some("--remote"))
@@ -895,6 +900,11 @@ ignore them in the `.gitignore` file."
             .args(paths)
             .exec()
             .map(drop)
+    }
+
+    /// Returns whether the user configured `submodule.fetchJobs`, which `--jobs` would override.
+    fn has_fetch_jobs_config(self) -> bool {
+        self.cmd().args(["config", "--get", "submodule.fetchJobs"]).exec().is_ok()
     }
 
     pub fn submodule_foreach(self, recursive: bool, cmd: impl AsRef<OsStr>) -> Result<()> {
@@ -1642,14 +1652,21 @@ mod tests {
         prj_file.sync_all().unwrap();
 
         let browser = env::var_os("BROWSER");
-        unsafe { env::remove_var("BROWSER") };
+        let selected = env::var_os("FOUNDRY_ENV_FILE");
+        unsafe {
+            env::remove_var("BROWSER");
+            env::remove_var("FOUNDRY_ENV_FILE");
+        }
         let cwd = env::current_dir().unwrap();
         env::set_current_dir(&nested).unwrap();
-        load_dotenv();
+        let result = load_dotenv();
         env::set_current_dir(cwd).unwrap();
 
         let loaded_browser = env::var_os("BROWSER");
         unsafe {
+            if let Some(selected) = selected {
+                env::set_var("FOUNDRY_ENV_FILE", selected);
+            }
             if let Some(browser) = browser {
                 env::set_var("BROWSER", browser);
             } else {
@@ -1657,6 +1674,7 @@ mod tests {
             }
         }
 
+        assert!(result.unwrap().is_empty());
         assert_eq!(env::var("TESTCWDKEY").unwrap(), "cwd_val");
         assert_eq!(env::var("TESTPRJKEY").unwrap(), "prj_val");
         assert_eq!(loaded_browser.as_deref(), Some(OsStr::new("./project-browser")));

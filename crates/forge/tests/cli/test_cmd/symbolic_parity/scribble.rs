@@ -1,13 +1,10 @@
-use super::assert_symbolic_witness;
-use crate::skip_unless_z3;
+use super::{assert_symbolic_witness, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // Scribble/Harvey-style instrumented property: the annotation is represented
 // as an inserted assert, which is what the engine ultimately has to prove.
 #[forgetest_init]
 fn scribble_instrumented_erc20_supply_property(prj: _, cmd: _) {
-    skip_unless_z3!("scribble_instrumented_erc20_supply_property");
-
     prj.add_test(
         "ScribbleInstrumentedSupply.t.sol",
         r#"
@@ -29,12 +26,7 @@ contract ScribbleInstrumentedSupply {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSupplyAnnotation",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_test("checkSupplyAnnotation")))
     .failure()
     .stdout_eq(str![[r#"
 ...

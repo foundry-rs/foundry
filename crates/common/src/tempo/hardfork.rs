@@ -1,18 +1,15 @@
 //! Tempo hardfork activation queries.
 
-use super::{keeps_fee_token_unset, resolve_and_set_fee_token};
+use super::{fee_token_balance, keeps_fee_token_unset, resolve_and_set_fee_token};
 use crate::{FoundryTransactionBuilder, provider::is_rpc_method_not_found};
 use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::{Address, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
-use alloy_sol_types::SolCall;
 use alloy_transport::{TransportError, TransportErrorKind};
 use eyre::Result;
 use serde::Deserialize;
-use tempo_alloy::{
-    chainspec::hardfork::TempoHardfork, contracts::precompiles::ITIP20, rpc::ForkSchedule,
-};
+use tempo_alloy::{chainspec::hardfork::TempoHardfork, rpc::ForkSchedule};
 use tempo_primitives::transaction::{FEE_PAYER_SIGNATURE_MARKER, TEMPO_EXPIRING_NONCE_KEY};
 
 #[derive(Debug, Deserialize)]
@@ -25,12 +22,25 @@ struct AnvilNodeInfo {
 /// Returns whether `hardfork` is active at the head of the chain behind `provider`.
 ///
 /// Queries `tempo_forkSchedule` and falls back to `anvil_nodeInfo` for older Anvil nodes, which do
-/// not serve the fork schedule. Fails when neither source reports a hardfork known to this build.
+/// not serve the fork schedule. When the active hardfork is newer than the ones this build knows,
+/// the schedule still tells whether `hardfork` is active. Fails when neither source tells.
 pub async fn is_tempo_hardfork_active<N: Network, P: Provider<N>>(
     provider: &P,
     hardfork: TempoHardfork,
 ) -> Result<bool> {
-    Ok(active_tempo_hardfork(provider).await? >= hardfork)
+    let schedule = match fork_schedule(provider).await {
+        Ok(schedule) => schedule,
+        Err(err) => return Ok(anvil_hardfork_or(provider, err).await? >= hardfork),
+    };
+    match active_hardfork(&schedule) {
+        Ok(active) => Ok(active >= hardfork),
+        Err(err) => schedule
+            .schedule
+            .iter()
+            .find(|fork| fork.name.parse().ok() == Some(hardfork))
+            .map(|fork| fork.active)
+            .ok_or_else(|| err.into()),
+    }
 }
 
 /// Returns the Tempo hardfork active on the RPC, falling back to `anvil_nodeInfo` for nodes that
@@ -38,13 +48,9 @@ pub async fn is_tempo_hardfork_active<N: Network, P: Provider<N>>(
 pub async fn active_tempo_hardfork<N: Network, P: Provider<N>>(
     provider: &P,
 ) -> Result<TempoHardfork> {
-    match fork_schedule_hardfork(provider).await {
-        Ok(hardfork) => Ok(hardfork),
-        Err(err) if is_rpc_method_not_found(&err) => match anvil_tempo_hardfork(provider).await {
-            Ok(Some(hardfork)) => Ok(hardfork),
-            _ => Err(err.into()),
-        },
-        Err(err) => Err(err.into()),
+    match fork_schedule(provider).await {
+        Ok(schedule) => Ok(active_hardfork(&schedule)?),
+        Err(err) => Ok(anvil_hardfork_or(provider, err).await?),
     }
 }
 
@@ -158,14 +164,7 @@ pub async fn held_fallback_fee_tokens<N: Network, P: Provider<N>>(
     let mut held = Vec::new();
     if fallback_tokens.len() > 1 {
         for &token in fallback_tokens {
-            // A fallback token missing from this chain, like OUSD on a devnet, fails the lookup.
-            let request = N::TransactionRequest::default()
-                .with_to(token)
-                .with_input(ITIP20::balanceOfCall { account }.abi_encode());
-            if let Ok(output) = provider.call(request).await
-                && let Ok(balance) = ITIP20::balanceOfCall::abi_decode_returns(&output)
-                && balance > U256::ZERO
-            {
+            if fee_token_balance(provider, token, account).await > U256::ZERO {
                 held.push(token);
             }
         }
@@ -176,11 +175,29 @@ pub async fn held_fallback_fee_tokens<N: Network, P: Provider<N>>(
     held
 }
 
-async fn fork_schedule_hardfork<N: Network, P: Provider<N>>(
+async fn fork_schedule<N: Network, P: Provider<N>>(
     provider: &P,
+) -> Result<ForkSchedule, TransportError> {
+    provider.raw_request("tempo_forkSchedule".into(), ()).await
+}
+
+/// Returns the active hardfork of `schedule`, or an error when this build does not know it.
+fn active_hardfork(schedule: &ForkSchedule) -> Result<TempoHardfork, TransportError> {
+    schedule.active.parse().map_err(TransportErrorKind::custom)
+}
+
+/// Returns the hardfork `anvil_nodeInfo` reports if `err` says that the node does not serve the
+/// fork schedule, otherwise `err`.
+async fn anvil_hardfork_or<N: Network, P: Provider<N>>(
+    provider: &P,
+    err: TransportError,
 ) -> Result<TempoHardfork, TransportError> {
-    let schedule = provider.raw_request::<_, ForkSchedule>("tempo_forkSchedule".into(), ()).await?;
-    schedule.active.parse::<TempoHardfork>().map_err(TransportErrorKind::custom)
+    if is_rpc_method_not_found(&err)
+        && let Ok(Some(hardfork)) = anvil_tempo_hardfork(provider).await
+    {
+        return Ok(hardfork);
+    }
+    Err(err)
 }
 
 async fn anvil_tempo_hardfork<N: Network, P: Provider<N>>(
@@ -227,6 +244,22 @@ mod tests {
         asserter.push_success(&serde_json::json!({ "active": "FutureFork", "schedule": [] }));
         let provider = mocked_provider(asserter);
         assert!(is_tempo_hardfork_active(&provider, TempoHardfork::T3).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tempo_fork_schedule_answers_for_known_hardforks_below_an_unknown_one() {
+        for (hardfork, expected) in [(TempoHardfork::T3, Some(true)), (TempoHardfork::T4, None)] {
+            let asserter = Asserter::new();
+            asserter.push_success(&serde_json::json!({
+                "active": "FutureFork",
+                "schedule": [
+                    { "name": "T3", "activationTime": 0, "active": true },
+                    { "name": "FutureFork", "activationTime": 1, "active": true },
+                ],
+            }));
+            let provider = mocked_provider(asserter);
+            assert_eq!(is_tempo_hardfork_active(&provider, hardfork).await.ok(), expected);
+        }
     }
 
     #[test]

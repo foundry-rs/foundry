@@ -849,6 +849,18 @@ contract Ecrecover {
         aliasSig.s = replacement;
         return ecrecover(hash, sig.v, sig.r, sig.s); //~WARN: `ecrecover` call does not reject malleable signatures
     }
+
+    // Recoveries flushed together by assembly are reported in source order.
+    function manyRecoveriesBeforeAssembly(bytes32 hash, uint8 v, bytes32 r, bytes32 s) external pure {
+        address a = ecrecover(hash, v, r, s); //~WARN: `ecrecover` call does not reject malleable signatures
+        address b = ecrecover(hash, v, r, s); //~WARN: `ecrecover` call does not reject malleable signatures
+        address c = ecrecover(hash, v, r, s); //~WARN: `ecrecover` call does not reject malleable signatures
+        address d = ecrecover(hash, v, r, s); //~WARN: `ecrecover` call does not reject malleable signatures
+        address e = ecrecover(hash, v, r, s); //~WARN: `ecrecover` call does not reject malleable signatures
+        address f = ecrecover(hash, v, r, s); //~WARN: `ecrecover` call does not reject malleable signatures
+        assembly {}
+        a = b = c = d = e = f;
+    }
 }
 
 contract SameNameEcrecover {

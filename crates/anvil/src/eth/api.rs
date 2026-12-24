@@ -16,8 +16,11 @@ use crate::{
     ClientFork, LoggingManager, Miner, MiningMode, StorageInfo,
     eth::{
         backend::{
-            self, db::SerializableState, mem::MIN_TRANSACTION_GAS,
-            notifications::ChainNotifications, tempo_consensus::TempoConsensusIdentity,
+            self,
+            db::SerializableState,
+            mem::{MIN_TRANSACTION_GAS, ReorgBlockState},
+            notifications::ChainNotifications,
+            tempo_consensus::TempoConsensusIdentity,
             validate::TransactionValidator,
         },
         error::{
@@ -58,7 +61,7 @@ use alloy_network::{
 };
 use alloy_primitives::{
     Address, B64, B256, Bytes, TxHash, TxKind, U64, U256,
-    map::{AddressSet, B256Set, HashMap, HashSet},
+    map::{AddressMap, AddressSet, B256Set, HashMap, HashSet},
 };
 use alloy_rlp::{EMPTY_STRING_CODE, Encodable, Header, PayloadView};
 use alloy_rpc_types::{
@@ -140,6 +143,8 @@ use tokio::{
 #[cfg(feature = "base")]
 use crate::eth::backend::mem::eip8130_max_fee_charge;
 #[cfg(feature = "base")]
+use anvil_core::types::{BaseTransactionStatus, BaseTransactionStatusResponse};
+#[cfg(feature = "base")]
 use base_common_base_tx::{IntrinsicGas, NonceManagerSlots as NonceManagerStorage};
 #[cfg(feature = "base")]
 use base_common_consensus::{
@@ -177,6 +182,7 @@ struct MineDetailedTestHook {
 /// The entry point for executing eth api RPC call - The Eth RPC interface.
 ///
 /// This type is cheap to clone and can be used concurrently
+#[derive(Clone)]
 pub struct EthApi<N: Network> {
     /// The transaction pool
     pool: Arc<Pool<N::TxEnvelope>>,
@@ -212,29 +218,6 @@ pub struct EthApi<N: Network> {
     nonce_locks: Arc<RwLock<HashMap<Address, Arc<tokio::sync::Mutex<()>>>>>,
     #[cfg(test)]
     mine_detailed_test_hook: Option<Arc<MineDetailedTestHook>>,
-}
-
-impl<N: Network> Clone for EthApi<N> {
-    fn clone(&self) -> Self {
-        Self {
-            pool: self.pool.clone(),
-            pool_snapshots: self.pool_snapshots.clone(),
-            backend: self.backend.clone(),
-            is_mining: self.is_mining,
-            signers: self.signers.clone(),
-            fee_history_cache: self.fee_history_cache.clone(),
-            fee_history_limit: self.fee_history_limit,
-            miner: self.miner.clone(),
-            logger: self.logger.clone(),
-            filters: self.filters.clone(),
-            transaction_order: self.transaction_order.clone(),
-            net_listening: self.net_listening,
-            lifecycle: self.lifecycle.clone(),
-            nonce_locks: self.nonce_locks.clone(),
-            #[cfg(test)]
-            mine_detailed_test_hook: self.mine_detailed_test_hook.clone(),
-        }
-    }
 }
 
 // == impl EthApi<N: Network> generic methods ==
@@ -346,39 +329,44 @@ impl<N: Network> EthApi<N> {
     /// Enables or disables, based on the single boolean argument, the automatic mining of new
     /// blocks with each new transaction submitted to the network.
     ///
+    /// Interval mining, if enabled, keeps running.
+    ///
     /// Handler for ETH RPC call: `evm_setAutomine`
     pub async fn anvil_set_auto_mine(&self, enable_automine: bool) -> Result<()> {
         rpc_info!("evm_setAutomine");
-        if self.miner.is_auto_mine() {
-            if enable_automine {
-                return Ok(());
-            }
-            self.miner.set_mining_mode(MiningMode::None);
-        } else if enable_automine {
+        if self.miner.is_auto_mine() == enable_automine {
+            return Ok(());
+        }
+        let auto = if enable_automine {
             let listener = self.pool.add_ready_listener();
             let window = self.backend.node_config.read().await.transaction_coalescing_window;
-            let mode = MiningMode::instant(1_000, listener).with_coalescing_window(window);
-            self.miner.set_mining_mode(mode);
-        }
+            MiningMode::instant(1_000, listener).with_coalescing_window(window).into_parts().0
+        } else {
+            None
+        };
+        self.miner.update_mining_mode(|mode| MiningMode::from_parts(auto, mode.into_parts().1));
         Ok(())
     }
 
     /// Sets the mining behavior to interval with the given interval (seconds)
     ///
+    /// Interval mining replaces automine. An interval of zero only stops interval mining.
+    ///
     /// Handler for ETH RPC call: `evm_setIntervalMining`
     pub fn anvil_set_interval_mining(&self, secs: u64) -> Result<()> {
         rpc_info!("evm_setIntervalMining");
-        let mining_mode = if secs == 0 {
-            MiningMode::None
-        } else {
+        let interval = (secs != 0).then(|| {
             let block_time = Duration::from_secs(secs);
 
             // This ensures that memory limits are stricter in interval-mine mode
             self.backend.update_interval_mine_block_time(block_time);
 
-            MiningMode::FixedBlockTime(FixedBlockTimeMiner::new(block_time))
-        };
-        self.miner.set_mining_mode(mining_mode);
+            FixedBlockTimeMiner::new(block_time)
+        });
+        self.miner.update_mining_mode(|mode| {
+            let auto = if interval.is_none() { mode.into_parts().0 } else { None };
+            MiningMode::from_parts(auto, interval)
+        });
         Ok(())
     }
 
@@ -505,10 +493,12 @@ impl<N: Network> EthApi<N> {
         // the new nonce promotes with them.
         #[cfg(feature = "base")]
         self.invalidate_base_eip8130_pool();
-        // Drop the queued transactions that the new nonce made stale, before the ready ones are
+        // Drop the transactions that the new nonce made stale, before the ready ones are
         // relinked.
         self.pool.prune_account_nonces(&[(address, nonce.saturating_to())].into_iter().collect());
         self.pool.set_sender_nonce(address, nonce.saturating_to());
+        // Pruning a stale transaction may unblock its dependents without announcing them.
+        self.miner.retry_ready_transactions(Duration::ZERO);
         Ok(())
     }
 
@@ -564,6 +554,8 @@ impl<N: Network> EthApi<N> {
             .into());
         }
         self.backend.set_base_fee(basefee.saturating_to());
+        // A lower base fee may make waiting transactions mineable.
+        self.miner.retry_ready_transactions(Duration::ZERO);
         Ok(())
     }
 
@@ -803,14 +795,25 @@ impl<N: Network> EthApi<N> {
                         .to_string(),
                 ));
             }
-            Some((fork, provider, endpoint_identity))
+            // The fork database's worker reads missing state with its own provider.
+            let backend_provider = validation_config.fork_provider(&url)?;
+            validation_config.fork_urls = vec![url.clone()];
+            let source_id = validation_config.fork_source_id(&url);
+            Some((fork, provider, (backend_provider, source_id), endpoint_identity))
         } else {
             None
         };
 
         let _mining = self.backend.lock_mining().await;
+        if let Some((fork, _, (backend_provider, source_id), _)) = &staged_fork {
+            fork.database
+                .read()
+                .await
+                .maybe_set_fork_source(backend_provider.clone(), *source_id)
+                .map_err(BlockchainError::Message)?;
+        }
         let mut node_config = self.backend.node_config.write().await;
-        if let Some((fork, provider, endpoint_identity)) = staged_fork {
+        if let Some((fork, provider, _, endpoint_identity)) = staged_fork {
             let mut config = fork.config.write();
             trace!(target: "backend", "Updated fork rpc from \"{}\" to \"{}\"", config.eth_rpc_url().map(redact_url).unwrap_or_else(|| "none".to_string()), redact_url(&url));
             config.provider = provider;
@@ -854,11 +857,6 @@ impl<N: Network> EthApi<N> {
         rx.await.map_err(|_| BlockchainError::Internal("blocking task panicked".to_string()))?
     }
 
-    /// Updates the `TransactionOrder`
-    pub fn set_transaction_order(&self, order: TransactionOrder) {
-        *self.transaction_order.write() = order;
-    }
-
     /// Returns the chain ID used for transaction
     pub fn chain_id(&self) -> u64 {
         self.backend.chain_id().to::<u64>()
@@ -872,11 +870,6 @@ impl<N: Network> EthApi<N> {
     /// Returns the current instance's ID.
     pub fn instance_id(&self) -> B256 {
         self.backend.instance_id()
-    }
-
-    /// Resets the instance ID.
-    pub fn reset_instance_id(&self) {
-        self.backend.reset_instance_id();
     }
 
     /// Returns the first signer that can sign for the given address
@@ -977,26 +970,24 @@ impl<N: Network> EthApi<N> {
 
     /// Resets the node on the lifecycle task.
     async fn reset(&self, forking: Option<Forking>) -> Result<()> {
+        let mining;
         let warning = if let Some(forking) = forking {
             let staged = self.backend.prepare_fork_reset(forking, self.instance_id()).await?;
             // Stop an old-context block before publishing the replacement DB and environment.
-            let _mining = self.backend.lock_mining().await;
-            let warning = self.backend.commit_fork_reset(staged).await?;
-            self.pool.clear();
-            self.pool_snapshots.lock().clear();
-            self.fee_history_cache.lock().clear();
-            warning
+            mining = self.backend.lock_mining().await;
+            self.backend.commit_fork_reset(staged).await?
         } else {
-            // Unlike fork preparation, memory preparation snapshots live local fee state and does
-            // no remote I/O. Keep that snapshot and its publication under one mining guard.
-            let _mining = self.backend.lock_mining().await;
+            // Unlike fork preparation, memory preparation does no remote I/O. Keep it and its
+            // publication under one mining guard.
+            mining = self.backend.lock_mining().await;
             let staged = self.backend.prepare_memory_reset().await?;
             self.backend.commit_memory_reset(staged).await?;
-            self.pool.clear();
-            self.pool_snapshots.lock().clear();
-            self.fee_history_cache.lock().clear();
             None
         };
+        self.pool.clear();
+        self.pool_snapshots.lock().clear();
+        self.fee_history_cache.lock().clear();
+        drop(mining);
         // Diagnostics describe the completed reset and must not hold its state locks.
         if let Some(warning) = warning {
             let _ = sh_warn!("{warning}");
@@ -1193,7 +1184,7 @@ impl<N: Network> EthApi<N> {
     pub fn accounts(&self) -> Result<Vec<Address>> {
         rpc_info!("eth_accounts");
         let mut unique = AddressSet::default();
-        let mut accounts: Vec<Address> = Vec::new();
+        let mut accounts = Vec::new();
         for signer in self.signers.iter() {
             accounts.extend(signer.accounts().into_iter().filter(|acc| unique.insert(*acc)));
         }
@@ -1204,7 +1195,7 @@ impl<N: Network> EthApi<N> {
                 .into_iter()
                 .filter(|acc| unique.insert(*acc)),
         );
-        Ok(accounts.into_iter().collect())
+        Ok(accounts)
     }
 
     /// Returns the number of most recent block.
@@ -1248,12 +1239,7 @@ impl<N: Network> EthApi<N> {
     pub async fn block_transaction_count_by_hash(&self, hash: B256) -> Result<Option<U256>> {
         rpc_info!("eth_getBlockTransactionCountByHash");
         let block = self.backend.block_by_hash(hash).await?;
-        let txs = block.map(|b| match b.transactions() {
-            BlockTransactions::Full(txs) => U256::from(txs.len()),
-            BlockTransactions::Hashes(txs) => U256::from(txs.len()),
-            BlockTransactions::Uncle => U256::ZERO,
-        });
-        Ok(txs)
+        Ok(block.map(|b| U256::from(b.transactions().len())))
     }
 
     /// Returns the number of uncles in a block with given hash.
@@ -1690,15 +1676,7 @@ impl<N: Network> EthApi<N> {
         rpc_info!("trace_call");
         let block_id = block_id.unwrap_or_default();
         let block_request = self.trace_block_request(block_id).await?;
-        let inner = request.as_ref();
-        let fees = FeeDetails::new(
-            inner.gas_price,
-            inner.max_fee_per_gas,
-            inner.max_priority_fee_per_gas,
-            inner.max_fee_per_blob_gas,
-        )?
-        .or_zero_fees();
-
+        let fees = FeeDetails::for_call(&request)?;
         self.backend.trace_call(request, fees, trace_types, block_request, block_id).await
     }
 
@@ -1853,28 +1831,59 @@ impl EthApi<FoundryNetwork> {
     pub async fn anvil_load_state(&self, buf: Bytes) -> Result<bool> {
         rpc_info!("anvil_loadState");
         let loaded = self.backend.load_state_bytes(buf).await?;
-        #[cfg(feature = "base")]
         if loaded {
+            #[cfg(feature = "base")]
             self.invalidate_base_eip8130_pool();
+            let _mining = self.backend.lock_mining().await;
+            self.prune_pool_to_account_nonces().await;
         }
         Ok(loaded)
+    }
+
+    /// Drops the pooled transactions that the current account nonces made stale and lets the
+    /// miner select the rest again, after the chain state moved without mining them, like a state
+    /// load, reorg or rollback. The caller holds the mining lock.
+    ///
+    /// The state change already took effect, so a sender whose nonce can't be read, e.g. after a
+    /// fork error, is skipped instead of failing the call.
+    async fn prune_pool_to_account_nonces(&self) {
+        let senders = self
+            .pool
+            .ready_transactions()
+            .chain(self.pool.pending_transactions())
+            .map(|tx| *tx.pending_transaction.sender())
+            .collect::<AddressSet>();
+        let mut nonces = AddressMap::default();
+        for sender in senders {
+            match self.backend.current_nonce(sender).await {
+                Ok(nonce) => {
+                    nonces.insert(sender, nonce);
+                }
+                Err(err) => warn!(target: "node", ?sender, ?err, "failed to read nonce for pool"),
+            }
+        }
+        self.pool.prune_account_nonces(&nonces);
+        self.miner.retry_ready_transactions(Duration::ZERO);
     }
 
     async fn block_request(
         &self,
         block_number: Option<BlockId>,
     ) -> Result<BlockRequest<FoundryTxEnvelope>> {
-        let block_request = match block_number {
-            Some(BlockId::Number(BlockNumber::Pending)) => {
-                let pending_txs = self.pool.ready_transactions().collect();
-                BlockRequest::Pending(pending_txs)
-            }
-            _ => {
-                let number = self.backend.ensure_block_number(block_number).await?;
-                BlockRequest::Number(number)
-            }
-        };
-        Ok(block_request)
+        if block_number == Some(BlockId::Number(BlockNumber::Pending)) {
+            return Ok(BlockRequest::Pending(self.pool.ready_transactions().collect()));
+        }
+        Ok(BlockRequest::Number(self.backend.ensure_block_number(block_number).await?))
+    }
+
+    /// Pending requests and the fork block itself use local state.
+    fn pre_fork_block(
+        &self,
+        request: &BlockRequest<FoundryTxEnvelope>,
+    ) -> Option<(ClientFork, u64)> {
+        let BlockRequest::Number(number) = *request else { return None };
+        let fork = self.get_fork()?;
+        fork.predates_fork(number).then_some((fork, number))
     }
 
     /// Returns account information after replaying a block through a transaction index.
@@ -1941,15 +1950,7 @@ impl EthApi<FoundryNetwork> {
             .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
         self.ensure_typed_transaction_supported(&transaction)?;
 
-        #[cfg(feature = "base")]
-        let is_eip8130 = transaction.is_eip8130();
-        let pending_transaction = PendingTransaction::new(transaction).map_err(|error| {
-            #[cfg(feature = "base")]
-            if is_eip8130 {
-                return BlockchainError::Eip8130TransactionRejected(error.to_string());
-            }
-            BlockchainError::RecoveryError(error)
-        })?;
+        let pending_transaction = new_pending_transaction(transaction)?;
         let block_request = self.trace_block_request(block_number.unwrap_or_default()).await?;
 
         self.backend
@@ -2016,25 +2017,32 @@ impl EthApi<FoundryNetwork> {
         self.run_lifecycle_transition(async move { api.rollback(depth).await }).await
     }
 
+    /// Returns the current height and the height of the common ancestor `depth` blocks below it,
+    /// which must not precede the genesis block. `operation` names the unwind in the error.
+    fn unwind_heights(&self, depth: u64, operation: &str) -> Result<(u64, u64)> {
+        let current_height = self.backend.best_number();
+        let genesis = if self.get_fork().is_some() { 0 } else { self.backend.genesis_number() };
+        let common_height = current_height.checked_sub(depth).filter(|h| *h >= genesis).ok_or(
+            BlockchainError::RpcError(RpcError::invalid_params(format!(
+                "{operation} depth must not exceed current chain height: current height {current_height}, depth {depth}, genesis {genesis}"
+            ))),
+        )?;
+        Ok((current_height, common_height))
+    }
+
     /// Rolls back the chain on the lifecycle task.
     async fn rollback(&self, depth: Option<u64>) -> Result<()> {
         let mining_guard = self.backend.lock_mining().await;
         let depth = depth.unwrap_or(1);
 
-        // Check reorg depth doesn't exceed current chain height
-        let current_height = self.backend.best_number();
-        let genesis = if self.get_fork().is_some() { 0 } else { self.backend.genesis_number() };
-        let common_height = current_height.checked_sub(depth).filter(|h| *h >= genesis).ok_or(
-            BlockchainError::RpcError(RpcError::invalid_params(format!(
-                "Rollback depth must not exceed current chain height: current height {current_height}, depth {depth}, genesis {genesis}"
-            ))),
-        )?;
+        let (_, common_height) = self.unwind_heights(depth, "Rollback")?;
 
         // Get the common ancestor block
         let common_block =
             self.rollback_block(common_height).await?.ok_or(BlockchainError::BlockNotFound)?;
 
         self.rollback_backend(common_block, &mining_guard).await?;
+        self.prune_pool_to_account_nonces().await;
         Ok(())
     }
 
@@ -2095,13 +2103,7 @@ impl EthApi<FoundryNetwork> {
             request.as_mut().populate_blob_hashes();
         }
         let inner = request.as_ref();
-        let fees = FeeDetails::new(
-            inner.gas_price,
-            inner.max_fee_per_gas,
-            inner.max_priority_fee_per_gas,
-            inner.max_fee_per_blob_gas,
-        )?
-        .or_zero_fees();
+        let fees = FeeDetails::for_call(inner)?;
 
         #[cfg(feature = "base")]
         if self.backend.is_base() && request.is_base() {
@@ -2224,42 +2226,32 @@ impl EthApi<FoundryNetwork> {
         // We assume it's a transfer if we have no input data.
         // Skip this optimization for Tempo mode since native ETH transfers are not allowed
         // and Tempo AA transactions have higher intrinsic gas costs (~46k).
-        if !self.backend.is_tempo() {
-            let to = inner.to.as_ref().and_then(TxKind::to);
-
-            // check certain fields to see if the request could be a simple transfer
-            let maybe_transfer = (inner.input.input().is_none()
-                || inner.input.input().is_some_and(|data| data.is_empty()))
-                && inner.authorization_list.is_none()
-                && inner.access_list.is_none()
-                && inner.blob_versioned_hashes.is_none();
-
-            if maybe_transfer
-                && let Some(to) = to
-                && !self.backend.is_precompile(to, &block_env)
-                && let Ok(target_code) = self.backend.get_code_with_state(&state, *to)
-                && target_code.as_ref().is_empty()
-            {
-                // Execute the transfer to account for fork-dependent gas costs and validation.
-                // With no bytecode or authorizations, a successful run receives no refunds and
-                // its gas used is the exact gas required. A new-account state charge can make
-                // this probe fail, in which case estimation continues below.
-                let probe = self.backend.call_with_state_typed_gas_limit(
-                    &state,
-                    request.clone(),
-                    fees.clone(),
-                    block_env.clone(),
-                    GasEstimateCallOptions::new(
-                        highest_gas_limit.min(MIN_TRANSACTION_GAS) as u64,
-                        disable_fee_charge,
-                        monad_context.clone(),
-                        ConsoleLogs::Never,
-                        precompile_overrides.clone(),
-                    ),
-                );
-                if let Ok(GasEstimationCallResult::Success(gas)) = probe.try_into() {
-                    return Ok(gas);
-                }
+        if !self.backend.is_tempo()
+            && is_simple_transfer_request(inner)
+            && let Some(to) = inner.to.as_ref().and_then(TxKind::to)
+            && !self.backend.is_precompile(to, &block_env)
+            && let Ok(target_code) = self.backend.get_code_with_state(&state, *to)
+            && target_code.as_ref().is_empty()
+        {
+            // Execute the transfer to account for fork-dependent gas costs and validation.
+            // With no bytecode or authorizations, a successful run receives no refunds and
+            // its gas used is the exact gas required. A new-account state charge can make
+            // this probe fail, in which case estimation continues below.
+            let probe = self.backend.call_with_state_typed_gas_limit(
+                &state,
+                request.clone(),
+                fees.clone(),
+                block_env.clone(),
+                GasEstimateCallOptions::new(
+                    highest_gas_limit.min(MIN_TRANSACTION_GAS) as u64,
+                    disable_fee_charge,
+                    monad_context.clone(),
+                    ConsoleLogs::Never,
+                    precompile_overrides.clone(),
+                ),
+            );
+            if let Ok(GasEstimationCallResult::Success(gas)) = probe.try_into() {
+                return Ok(gas);
             }
         }
 
@@ -2371,6 +2363,10 @@ impl EthApi<FoundryNetwork> {
             }
             EthRequest::EthGetTransactionByHash(hash) => {
                 self.transaction_by_hash(hash).await.to_rpc_result()
+            }
+            #[cfg(feature = "base")]
+            EthRequest::BaseTransactionStatus(hash) => {
+                self.base_transaction_status(hash).await.to_rpc_result()
             }
             EthRequest::EthPendingTransactions(_) => {
                 self.pending_transactions().await.to_rpc_result()
@@ -2885,6 +2881,30 @@ impl EthApi<FoundryNetwork> {
         Err(BlockchainError::NoSignerAvailable)
     }
 
+    /// Signs `typed_tx` as `from`, or impersonates `from` if it is impersonated.
+    async fn sign_or_impersonate(
+        &self,
+        typed_tx: FoundryTypedTx,
+        from: Address,
+    ) -> Result<PendingTransaction<FoundryTxEnvelope>> {
+        if self.is_impersonated(from) {
+            let transaction = self.backend.impersonated_transaction(typed_tx, from).await?;
+            self.ensure_typed_transaction_supported(&transaction)?;
+            Ok(PendingTransaction::with_impersonated(transaction, from))
+        } else {
+            let transaction = self.sign_request(&from, typed_tx)?;
+            self.ensure_typed_transaction_supported(&transaction)?;
+            Ok(PendingTransaction::new(transaction)?)
+        }
+    }
+
+    /// Returns `from`, or the first account if it is `None`.
+    fn sender_or_first_account(&self, from: Option<Address>) -> Result<Address> {
+        from.map(Ok).unwrap_or_else(|| {
+            self.accounts()?.first().copied().ok_or(BlockchainError::NoSignerAvailable)
+        })
+    }
+
     async fn inner_raw_transaction(&self, hash: B256) -> Result<Option<Bytes>> {
         match self.pool.get_transaction(hash) {
             Some(tx) => Ok(Some(tx.transaction.encoded_2718().into())),
@@ -2902,11 +2922,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_getBalance");
         let block_request = self.block_request(block_number).await?;
 
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             return Ok(fork.get_balance(address, number).await?);
         }
 
@@ -2924,11 +2940,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_getAccount");
         let block_request = self.block_request(block_number).await?;
 
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             return Ok(fork.get_account(address, number.into()).await?);
         }
 
@@ -2983,11 +2995,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_getStorageAt");
         let block_request = self.block_request(block_number).await?;
 
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             return Ok(B256::from(
                 fork.storage_at(address, index, Some(BlockNumber::Number(number))).await?,
             ));
@@ -3019,11 +3027,7 @@ impl EthApi<FoundryNetwork> {
 
         let block_request = self.block_request(block_number).await?;
 
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             let mut result: HashMap<Address, Vec<B256>> = HashMap::default();
             for (address, slots) in requests {
                 let mut values = Vec::with_capacity(slots.len());
@@ -3199,12 +3203,9 @@ impl EthApi<FoundryNetwork> {
         block_number: Option<BlockId>,
         nonce_key: Option<U256>,
     ) -> Result<U256> {
-        let Some(nonce_key) = nonce_key else {
+        let Some(nonce_key) = nonce_key.filter(|key| !key.is_zero()) else {
             return self.transaction_count(address, block_number).await;
         };
-        if nonce_key.is_zero() {
-            return self.transaction_count(address, block_number).await;
-        }
 
         let block_request = self.block_request(block_number).await?;
         let timestamp = self.backend.block_request_timestamp(&block_request).await?;
@@ -3240,12 +3241,7 @@ impl EthApi<FoundryNetwork> {
         }
 
         let block = self.backend.block_by_number(block_number).await?;
-        let txs = block.map(|b| match b.transactions() {
-            BlockTransactions::Full(txs) => U256::from(txs.len()),
-            BlockTransactions::Hashes(txs) => U256::from(txs.len()),
-            BlockTransactions::Uncle => U256::ZERO,
-        });
-        Ok(txs)
+        Ok(block.map(|b| U256::from(b.transactions().len())))
     }
 
     /// Returns the code at given address at given time (block number).
@@ -3254,11 +3250,7 @@ impl EthApi<FoundryNetwork> {
     pub async fn get_code(&self, address: Address, block_number: Option<BlockId>) -> Result<Bytes> {
         rpc_info!("eth_getCode");
         let block_request = self.block_request(block_number).await?;
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             return Ok(fork.get_code(address, number).await?);
         }
         self.backend.get_code(address, Some(block_request)).await
@@ -3314,9 +3306,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_signTransaction");
         let request = self.parse_transaction_request(request)?;
 
-        let from = request.from().map(Ok).unwrap_or_else(|| {
-            self.accounts()?.first().copied().ok_or(BlockchainError::NoSignerAvailable)
-        })?;
+        let from = self.sender_or_first_account(request.from())?;
 
         let nonce = self.request_nonce_for_transaction(&request, from).await?;
 
@@ -3336,9 +3326,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_sendTransaction");
         let request = self.parse_transaction_request(request)?;
 
-        let from = request.from().map(Ok).unwrap_or_else(|| {
-            self.accounts()?.first().copied().ok_or(BlockchainError::NoSignerAvailable)
-        })?;
+        let from = self.sender_or_first_account(request.from())?;
         // Keep nonce selection and pool insertion atomic with respect to other requests from
         // this sender. Explicit nonces retain the pool's normal replacement behavior.
         let _nonce_guard = if request.nonce().is_none() {
@@ -3351,17 +3339,10 @@ impl EthApi<FoundryNetwork> {
 
         let typed_tx = self.build_tx_request(request, nonce).await?;
 
-        // if the sender is currently impersonated we need to "bypass" signing
-        let pending_transaction = if self.is_impersonated(from) {
-            let transaction = self.backend.impersonated_transaction(typed_tx, from).await?;
-            self.ensure_typed_transaction_supported(&transaction)?;
+        let pending_transaction = self.sign_or_impersonate(typed_tx, from).await?;
+        if pending_transaction.transaction.is_impersonated() {
             trace!(target : "node", ?from, "eth_sendTransaction: impersonating");
-            PendingTransaction::with_impersonated(transaction, from)
-        } else {
-            let transaction = self.sign_request(&from, typed_tx)?;
-            self.ensure_typed_transaction_supported(&transaction)?;
-            PendingTransaction::new(transaction)?
-        };
+        }
         self.add_pending_transaction(pending_transaction).await
     }
 
@@ -3377,9 +3358,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_resend");
         let mut request = self.parse_transaction_request(request)?;
 
-        let from = request.from().map(Ok).unwrap_or_else(|| {
-            self.accounts()?.first().copied().ok_or(BlockchainError::NoSignerAvailable)
-        })?;
+        let from = self.sender_or_first_account(request.from())?;
         let nonce = request.nonce().ok_or_else(|| {
             BlockchainError::InvalidTransactionRequest(
                 "missing transaction nonce in transaction spec".to_string(),
@@ -3400,17 +3379,10 @@ impl EthApi<FoundryNetwork> {
 
         let typed_tx = self.build_tx_request(request, nonce).await?;
 
-        let pending_transaction = if self.is_impersonated(from) {
-            let transaction = self.backend.impersonated_transaction(typed_tx, from).await?;
-            self.ensure_typed_transaction_supported(&transaction)?;
+        let pending_transaction = self.sign_or_impersonate(typed_tx, from).await?;
+        if pending_transaction.transaction.is_impersonated() {
             trace!(target : "node", ?from, "eth_resend: impersonating");
-            PendingTransaction::with_impersonated(transaction, from)
-        } else {
-            let transaction = self.sign_request(&from, typed_tx)?;
-            self.ensure_typed_transaction_supported(&transaction)?;
-            PendingTransaction::new(transaction)?
-        };
-
+        }
         self.add_pending_transaction(pending_transaction).await
     }
 
@@ -3469,10 +3441,7 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<FoundryTxReceipt> {
         rpc_info!("eth_sendTransactionSync");
         let hash = self.send_transaction(request).await?;
-
-        let receipt = self.check_transaction_inclusion(hash, None).await?;
-
-        Ok(receipt)
+        self.check_transaction_inclusion(hash, None).await
     }
 
     /// Sends signed transaction, returning its hash.
@@ -3526,15 +3495,7 @@ impl EthApi<FoundryNetwork> {
             trace!(target: "node", tx = ?transaction.hash(), ?classification, "classified transaction lane");
         }
 
-        #[cfg(feature = "base")]
-        let is_eip8130 = transaction.is_eip8130();
-        let pending_transaction = PendingTransaction::new(transaction).map_err(|error| {
-            #[cfg(feature = "base")]
-            if is_eip8130 {
-                return BlockchainError::Eip8130TransactionRejected(error.to_string());
-            }
-            BlockchainError::RecoveryError(error)
-        })?;
+        let pending_transaction = new_pending_transaction(transaction)?;
 
         self.add_pending_transaction(pending_transaction).await
     }
@@ -3583,9 +3544,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_sendRawTransactionSync");
 
         let hash = self.send_raw_transaction(tx).await?;
-        let receipt = self.check_transaction_inclusion(hash, timeout_ms).await?;
-
-        Ok(receipt)
+        self.check_transaction_inclusion(hash, timeout_ms).await
     }
 
     /// Signs a raw Tempo transaction as the node's fee payer (sponsor) and returns the fully
@@ -3693,11 +3652,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_call");
         ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             if overrides.has_state() || overrides.has_block() {
                 return Err(BlockchainError::EvmOverrideError(
                     "not available on past forked blocks".to_string(),
@@ -3707,22 +3662,12 @@ impl EthApi<FoundryNetwork> {
         }
 
         #[cfg(feature = "base")]
-        if self.backend.is_base()
-            && serde_json::to_value(&request)
-                .and_then(serde_json::from_value::<BaseTransactionRequest>)
-                .is_ok_and(|request| request.as_base_tx().is_some())
-        {
+        if self.backend.is_base() && is_base_tx_request(&request) {
             let timestamp = self.backend.block_request_timestamp(&block_request).await?;
             self.backend.ensure_base_eip8130_active_at(timestamp)?;
         }
 
-        let fees = FeeDetails::new(
-            request.gas_price,
-            request.max_fee_per_gas,
-            request.max_priority_fee_per_gas,
-            request.max_fee_per_blob_gas,
-        )?
-        .or_zero_fees();
+        let fees = FeeDetails::for_call(&request)?;
         // this can be blocking for a bit, especially in forking mode
         // <https://github.com/foundry-rs/foundry/issues/6036>
         self.on_blocking_task(|this| async move {
@@ -3743,16 +3688,16 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<Vec<Vec<EthCallResponse>>> {
         rpc_info!("eth_callMany");
         let StateContext { transaction_index, block_number } = state_context.unwrap_or_default();
-        if transaction_index.is_some_and(|index| index.index().is_some()) {
-            return Err(BlockchainError::RpcError(RpcError::invalid_params(
-                "transactionIndex is not supported for eth_callMany yet".to_string(),
-            )));
-        }
+        let tx_index = transaction_index.and_then(|index| index.index());
 
         let block_request = self.block_request(block_number).await?;
         if let BlockRequest::Number(number) = block_request
             && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
+            // The transactions of the fork block itself are only known to the fork.
+            && (fork.predates_fork(number)
+                || (tx_index.is_some()
+                    && fork.predates_fork_inclusive(number)
+                    && self.backend.get_block(number).is_none()))
         {
             return Ok(fork
                 .call_many(
@@ -3764,7 +3709,7 @@ impl EthApi<FoundryNetwork> {
         }
 
         self.on_blocking_task(|this| async move {
-            this.backend.call_many(bundles, Some(block_request), state_override).await
+            this.backend.call_many(bundles, Some(block_request), tx_index, state_override).await
         })
         .await
     }
@@ -3786,10 +3731,7 @@ impl EthApi<FoundryNetwork> {
         }
 
         let block_request = self.block_request(Some(bundle.state_block_number.into())).await?;
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, _)) = self.pre_fork_block(&block_request) {
             return Ok(fork.call_bundle(bundle).await?);
         }
 
@@ -3856,35 +3798,27 @@ impl EthApi<FoundryNetwork> {
                 data: None,
             }));
         }
-        let block_id = block_number;
+        let header_not_found = || {
+            BlockchainError::RpcError(RpcError {
+                code: ErrorCode::ServerError(-32000),
+                message: "header not found".into(),
+                data: None,
+            })
+        };
         let block_request =
             self.block_request(block_number).await.map_err(|error| match error {
                 BlockchainError::BlockOutOfRange(_, _) | BlockchainError::BlockNotFound => {
-                    BlockchainError::RpcError(RpcError {
-                        code: ErrorCode::ServerError(-32000),
-                        message: "header not found".into(),
-                        data: None,
-                    })
+                    header_not_found()
                 }
                 error => error,
             })?;
 
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
-            let block_id = match block_id {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
+            let block_id = match block_number {
                 Some(BlockId::Hash(hash)) => BlockId::Hash(hash),
                 _ => number.into(),
             };
-            let base_block = fork.fetch_block(block_id).await?.ok_or_else(|| {
-                BlockchainError::RpcError(RpcError {
-                    code: ErrorCode::ServerError(-32000),
-                    message: "header not found".into(),
-                    data: None,
-                })
-            })?;
+            let base_block = fork.fetch_block(block_id).await?.ok_or_else(header_not_found)?;
             request.block_state_calls = sanitize_simulation_blocks(
                 request.block_state_calls,
                 base_block.header.number(),
@@ -3963,11 +3897,7 @@ impl EthApi<FoundryNetwork> {
         let deadline = Instant::now() + REPLAY_TIMEOUT;
         ensure_blob_fee_has_hashes(&request, false)?;
         let block_request = self.block_request(block_number).await?;
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             if state_override.is_some() {
                 return Err(BlockchainError::EvmOverrideError(
                     "not available on past forked blocks".to_string(),
@@ -3978,11 +3908,7 @@ impl EthApi<FoundryNetwork> {
         let typed_request = self.parse_transaction_request(request.clone())?;
 
         #[cfg(feature = "base")]
-        if self.backend.is_base()
-            && serde_json::to_value(&request)
-                .and_then(serde_json::from_value::<BaseTransactionRequest>)
-                .is_ok_and(|request| request.as_base_tx().is_some())
-        {
+        if self.backend.is_base() && is_base_tx_request(&request) {
             let timestamp = self.backend.block_request_timestamp(&block_request).await?;
             self.backend.ensure_base_eip8130_active_at(timestamp)?;
             return Err(BlockchainError::InvalidTransactionRequest(
@@ -4046,10 +3972,7 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("eth_fillTransaction");
         let mut request = self.parse_transaction_request(request)?;
 
-        let from = match request.from() {
-            Some(from) => from,
-            None => self.accounts()?.first().copied().ok_or(BlockchainError::NoSignerAvailable)?,
-        };
+        let from = self.sender_or_first_account(request.from())?;
 
         let nonce = self.request_nonce_for_transaction(&request, from).await?;
 
@@ -4096,6 +4019,29 @@ impl EthApi<FoundryNetwork> {
         }
 
         Ok(tx)
+    }
+
+    /// Returns whether the transaction is in the pool or mined.
+    ///
+    /// Handler for RPC call: `base_transactionStatus`
+    #[cfg(feature = "base")]
+    pub async fn base_transaction_status(
+        &self,
+        hash: B256,
+    ) -> Result<BaseTransactionStatusResponse> {
+        rpc_info!("base_transactionStatus");
+        if !self.backend.is_base() {
+            return Err(RpcError::invalid_params(
+                "base_transactionStatus is only supported on Base networks",
+            )
+            .into());
+        }
+        // Receipts include fork-block transactions but not ones the remote mined after the fork.
+        let known =
+            self.pool.contains(&hash) || self.backend.transaction_receipt(hash).await?.is_some();
+        let status =
+            if known { BaseTransactionStatus::Known } else { BaseTransactionStatus::Unknown };
+        Ok(BaseTransactionStatusResponse { status })
     }
 
     fn build_pool_transaction(
@@ -4523,17 +4469,8 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<GethTrace> {
         rpc_info!("debug_traceCall");
         let block_request = self.block_request(block_number).await?;
-        let fees = FeeDetails::new(
-            request.gas_price,
-            request.max_fee_per_gas,
-            request.max_priority_fee_per_gas,
-            request.max_fee_per_blob_gas,
-        )?
-        .or_zero_fees();
-
-        let result: std::result::Result<GethTrace, BlockchainError> =
-            self.backend.call_with_tracing(request, fees, Some(block_request), opts).await;
-        result
+        let fees = FeeDetails::for_call(&request)?;
+        self.backend.call_with_tracing(request, fees, Some(block_request), opts).await
     }
 
     /// Traces calls sequentially on top of the same block.
@@ -4571,14 +4508,21 @@ impl EthApi<FoundryNetwork> {
             // unwind blocks this call already mined, and so an interval's time increase stays
             // paired with the block it was applied for.
             let _mining_guard = this.backend.lock_mining_owned().await;
+            let time = this.backend.time();
             // mine all the blocks
-            for _ in 0..blocks.saturating_to::<u64>() {
-                // If we have an interval, jump forwards in time to the "next" timestamp
-                let pending_increase =
-                    interval.map(|interval| this.backend.time().apply_time_increase(interval));
+            for index in 0..blocks.saturating_to::<u64>() {
+                // With an interval, the first block jumps forwards in time by it and later blocks
+                // follow their parent plus it, so time spent mining cannot widen a gap.
+                let pending_increase = interval.map(|interval| {
+                    if interval > 0 && index > 0 {
+                        time.apply_logical_time_increase(interval)
+                    } else {
+                        time.apply_time_increase(interval)
+                    }
+                });
                 if let Err(error) = this.mine_one_locked(pin_timestamp).await {
                     if let Some(pending) = pending_increase {
-                        this.backend.time().revert_time_increase(pending);
+                        time.revert_time_increase(pending);
                     }
                     return Err(error);
                 }
@@ -4666,6 +4610,22 @@ impl EthApi<FoundryNetwork> {
         Err(BlockchainError::Message("Unable to find storage slot".to_string()))
     }
 
+    /// Sets the storage slot of `token_address` that holds the result of `calldata` to `value`.
+    async fn set_erc20_storage_slot(
+        &self,
+        token_address: Address,
+        calldata: Bytes,
+        value: U256,
+        what: &str,
+    ) -> Result<()> {
+        let slot =
+            self.find_erc20_storage_slot(token_address, calldata, value).await.map_err(|_| {
+                BlockchainError::Message(format!("Unable to set ERC20 {what}, no slot found"))
+            })?;
+        self.anvil_set_storage_at(token_address, slot.into(), value.into()).await?;
+        Ok(())
+    }
+
     /// Deals ERC20 tokens to a address
     ///
     /// Handler for RPC call: `anvil_dealERC20`
@@ -4691,17 +4651,7 @@ impl EthApi<FoundryNetwork> {
         }
 
         let calldata = IERC20::balanceOfCall { target: address }.abi_encode().into();
-
-        // Find the storage slot that contains the balance
-        let slot =
-            self.find_erc20_storage_slot(token_address, calldata, balance).await.map_err(|_| {
-                BlockchainError::Message("Unable to set ERC20 balance, no slot found".to_string())
-            })?;
-
-        // Set the storage slot to the desired balance
-        self.anvil_set_storage_at(token_address, slot.into(), balance.into()).await?;
-
-        Ok(())
+        self.set_erc20_storage_slot(token_address, calldata, balance, "balance").await
     }
 
     /// Deals TIP-20 tokens to an address.
@@ -4745,17 +4695,7 @@ impl EthApi<FoundryNetwork> {
         }
 
         let calldata = IERC20::allowanceCall { owner, spender }.abi_encode().into();
-
-        // Find the storage slot that contains the allowance
-        let slot =
-            self.find_erc20_storage_slot(token_address, calldata, amount).await.map_err(|_| {
-                BlockchainError::Message("Unable to set ERC20 allowance, no slot found".to_string())
-            })?;
-
-        // Set the storage slot to the desired allowance
-        self.anvil_set_storage_at(token_address, slot.into(), amount.into()).await?;
-
-        Ok(())
+        self.set_erc20_storage_slot(token_address, calldata, amount, "allowance").await
     }
 
     /// Recognizes a canonical Monad protocol envelope without requiring its reserved sender to be
@@ -4799,6 +4739,39 @@ impl EthApi<FoundryNetwork> {
             .map_err(BlockchainError::redact_fork_request)
     }
 
+    /// Builds and signs a JSON transaction of `anvil_reorg`, estimating a missing gas limit on
+    /// `gas_estimation_block`.
+    async fn reorg_json_transaction(
+        &self,
+        request: FoundryTransactionRequest,
+        from: Address,
+        nonce: u64,
+        fee_defaults: Option<TransactionFeeDefaults>,
+        estimate_gas: impl AsyncFnOnce(FoundryTransactionRequest) -> Result<u128>,
+    ) -> Result<PendingTransaction<FoundryTxEnvelope>> {
+        let typed_tx = self
+            .build_tx_request_with_fee_defaults(request, nonce, fee_defaults, estimate_gas)
+            .await?;
+        let protocol_pending = {
+            #[cfg(feature = "monad")]
+            {
+                if from == monad_evm2::staking::constants::SYSTEM_ADDRESS {
+                    self.monad_protocol_reorg_transaction(&typed_tx.clone().into_impersonated())
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "monad"))]
+            {
+                None
+            }
+        };
+        match protocol_pending {
+            Some(pending) => Ok(pending),
+            None => self.sign_or_impersonate(typed_tx, from).await,
+        }
+    }
+
     /// Reorgs the chain on the lifecycle task.
     async fn reorg(&self, options: ReorgOptions) -> Result<()> {
         let mining_guard = self.backend.lock_mining().await;
@@ -4818,14 +4791,7 @@ impl EthApi<FoundryNetwork> {
         }
         tx_block_pairs.sort_by_key(|a| a.1);
 
-        // Check reorg depth doesn't exceed current chain height
-        let current_height = self.backend.best_number();
-        let genesis = if self.get_fork().is_some() { 0 } else { self.backend.genesis_number() };
-        let common_height = current_height.checked_sub(depth).filter(|h| *h >= genesis).ok_or(
-            BlockchainError::RpcError(RpcError::invalid_params(format!(
-                "Reorg depth must not exceed current chain height: current height {current_height}, depth {depth}, genesis {genesis}"
-            ))),
-        )?;
+        let (current_height, common_height) = self.unwind_heights(depth, "Reorg")?;
 
         // Get the common ancestor block
         let common_block =
@@ -4871,19 +4837,18 @@ impl EthApi<FoundryNetwork> {
 
         // Convert the transaction requests to pool transactions if they exist, otherwise use empty
         // hashmap
-        let block_pool_txs = if tx_block_pairs.is_empty() {
+        let mut block_pool_txs = if tx_block_pairs.is_empty() {
             HashMap::default()
         } else {
             // Manage nonces for each signer
             // address -> cumulative nonce
             let mut nonces: HashMap<Address, u64> = HashMap::default();
 
-            let mut txs: HashMap<u64, Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>> =
-                HashMap::default();
+            let mut txs = HashMap::<_, Vec<_>>::default();
             for pair in tx_block_pairs {
                 let (tx_data, block_index) = pair;
 
-                let pending = match tx_data {
+                let (pending, rebuild) = match tx_data {
                     TransactionData::Raw(bytes) => {
                         let decoded = FoundryTxEnvelope::decode_2718_exact(bytes.as_ref())
                             .map_err(|_| BlockchainError::FailedToDecodeSignedTransaction)?;
@@ -4900,11 +4865,12 @@ impl EthApi<FoundryNetwork> {
                                 None
                             }
                         };
-                        if let Some(pending) = protocol_pending {
+                        let pending = if let Some(pending) = protocol_pending {
                             pending
                         } else {
                             PendingTransaction::new(decoded)?
-                        }
+                        };
+                        (pending, None)
                     }
 
                     TransactionData::JSON(request) => {
@@ -4919,12 +4885,7 @@ impl EthApi<FoundryNetwork> {
                         } else {
                             request.inner.into()
                         };
-                        let from = request.from().map(Ok).unwrap_or_else(|| {
-                            self.accounts()?
-                                .first()
-                                .copied()
-                                .ok_or(BlockchainError::NoSignerAvailable)
-                        })?;
+                        let from = self.sender_or_first_account(request.from())?;
 
                         // Get the nonce at the common block
                         let curr_nonce = nonces.entry(from).or_insert(
@@ -4934,62 +4895,86 @@ impl EthApi<FoundryNetwork> {
                             )
                             .await?,
                         );
-
-                        // Build typed transaction request. Estimate missing gas on the common
-                        // block: the head this reorg discards can price storage more cheaply than
-                        // the state these transactions execute on.
-                        let typed_tx = self
-                            .build_tx_request_with_fee_defaults(
-                                request,
-                                *curr_nonce,
-                                fee_defaults,
-                                BlockRequest::Number(common_block.header.number()),
-                            )
-                            .await?;
-
-                        // Increment nonce
+                        let nonce = *curr_nonce;
                         *curr_nonce += 1;
 
-                        let protocol_pending = {
-                            #[cfg(feature = "monad")]
-                            {
-                                if from == monad_evm2::staking::constants::SYSTEM_ADDRESS {
-                                    self.monad_protocol_reorg_transaction(
-                                        &typed_tx.clone().into_impersonated(),
+                        // A missing gas limit is estimated again once the earlier transactions of
+                        // its block have run on the new chain; this build only validates it.
+                        let rebuild =
+                            request.gas_limit().is_none().then(|| (request.clone(), from, nonce));
+                        let pending = self
+                            .reorg_json_transaction(
+                                request,
+                                from,
+                                nonce,
+                                fee_defaults,
+                                async |request| {
+                                    self.do_estimate_gas_typed(
+                                        request,
+                                        BlockRequest::Number(common_block.header.number()),
                                     )
-                                } else {
-                                    None
-                                }
-                            }
-                            #[cfg(not(feature = "monad"))]
-                            {
-                                None
-                            }
-                        };
-                        if let Some(pending) = protocol_pending {
-                            pending
-                        } else if self.is_impersonated(from) {
-                            let transaction =
-                                self.backend.impersonated_transaction(typed_tx, from).await?;
-                            self.ensure_typed_transaction_supported(&transaction)?;
-                            PendingTransaction::with_impersonated(transaction, from)
-                        } else {
-                            let transaction = self.sign_request(&from, typed_tx)?;
-                            self.ensure_typed_transaction_supported(&transaction)?;
-                            PendingTransaction::new(transaction)?
-                        }
+                                    .await
+                                },
+                            )
+                            .await?;
+                        (pending, rebuild)
                     }
                 };
 
                 let pooled = PoolTransaction::new(pending).with_replay();
-                txs.entry(block_index).or_default().push(Arc::new(pooled));
+                txs.entry(block_index).or_default().push((Arc::new(pooled), rebuild));
             }
 
             txs
         };
 
         self.rollback_backend(common_block, &mining_guard).await?;
-        self.backend.reorg(depth, block_pool_txs, &replaced_blocks, &mining_guard).await?;
+        for (index, replaced_block) in (0..depth).zip(replaced_blocks) {
+            let mut block_txs = Vec::new();
+            let mut state = ReorgBlockState::default();
+            for (pooled, rebuild) in block_pool_txs.remove(&index).unwrap_or_default() {
+                let pooled = match rebuild {
+                    Some((request, from, nonce)) => {
+                        let pending = self
+                            .reorg_json_transaction(
+                                request,
+                                from,
+                                nonce,
+                                fee_defaults,
+                                async |request| {
+                                    self.backend
+                                        .prefetch_impersonated_configurable_accounts([
+                                            request.from()
+                                        ])
+                                        .await;
+                                    self.backend
+                                        .with_reorg_block_state(
+                                            &mut state,
+                                            &block_txs,
+                                            replaced_block,
+                                            |state, block, monad_context| {
+                                                self.do_estimate_gas_with_state(
+                                                    request,
+                                                    state,
+                                                    block,
+                                                    monad_context,
+                                                    PrecompileOverrides::default(),
+                                                )
+                                            },
+                                        )
+                                        .await
+                                },
+                            )
+                            .await?;
+                        Arc::new(PoolTransaction::new(pending).with_replay())
+                    }
+                    None => pooled,
+                };
+                block_txs.push(pooled);
+            }
+            self.backend.mine_reorg_block(block_txs, replaced_block, &mining_guard).await?;
+        }
+        self.prune_pool_to_account_nonces().await;
         Ok(())
     }
 
@@ -5139,38 +5124,18 @@ impl EthApi<FoundryNetwork> {
     /// Handler for ETH RPC call: `txpool_content`
     pub async fn txpool_content(&self) -> Result<TxpoolContent<AnyRpcTransaction>> {
         rpc_info!("txpool_content");
-        self.build_txpool_content(None)
+        Ok(self.build_txpool_content(None))
     }
 
     /// Builds the txpool content, optionally filtered to a single sender.
     ///
     /// When `filter` is `Some`, only transactions from that sender are converted, avoiding the
     /// cost of building RPC transactions for unrelated senders.
-    fn build_txpool_content(
-        &self,
-        filter: Option<Address>,
-    ) -> Result<TxpoolContent<AnyRpcTransaction>> {
+    fn build_txpool_content(&self, filter: Option<Address>) -> TxpoolContent<AnyRpcTransaction> {
         let mut content = TxpoolContent::<AnyRpcTransaction>::default();
-        fn convert(tx: Arc<PoolTransaction<FoundryTxEnvelope>>) -> Result<AnyRpcTransaction> {
-            let from = *tx.pending_transaction.sender();
-            let tx = transaction_build(
-                Some(tx.hash()),
-                tx.pending_transaction.transaction.clone(),
-                None,
-                None,
-                None,
-            );
-
-            let WithOtherFields { inner: mut tx, other } = tx.0;
-
-            // we set the from field here explicitly to the set sender of the pending transaction,
-            // in case the transaction is impersonated.
-            tx.inner = Recovered::new_unchecked(tx.inner.into_inner(), from);
-
-            let tx = AnyRpcTransaction(WithOtherFields { inner: tx, other });
-
-            Ok(tx)
-        }
+        let convert = |tx: Arc<PoolTransaction<FoundryTxEnvelope>>| {
+            self.build_pool_transaction(tx.pending_transaction.clone())
+        };
 
         for pending in self.pool.ready_transactions() {
             let sender = *pending.pending_transaction.sender();
@@ -5179,7 +5144,7 @@ impl EthApi<FoundryNetwork> {
             }
             let entry = content.pending.entry(sender).or_default();
             let key = txpool_transaction_key(&pending.pending_transaction);
-            entry.insert(key, convert(pending)?);
+            entry.insert(key, convert(pending));
         }
         for queued in self.pool.pending_transactions() {
             let sender = *queued.pending_transaction.sender();
@@ -5188,10 +5153,10 @@ impl EthApi<FoundryNetwork> {
             }
             let entry = content.queued.entry(sender).or_default();
             let key = txpool_transaction_key(&queued.pending_transaction);
-            entry.insert(key, convert(queued)?);
+            entry.insert(key, convert(queued));
         }
 
-        Ok(content)
+        content
     }
 
     /// Returns the details of all transactions currently pending for inclusion in the next
@@ -5206,7 +5171,7 @@ impl EthApi<FoundryNetwork> {
         from: Address,
     ) -> Result<TxpoolContentFrom<AnyRpcTransaction>> {
         rpc_info!("txpool_contentFrom");
-        let mut content = self.build_txpool_content(Some(from))?;
+        let mut content = self.build_txpool_content(Some(from));
         Ok(content.remove_from(&from))
     }
 }
@@ -5271,11 +5236,7 @@ impl EthApi<FoundryNetwork> {
         overrides: EvmOverrides,
     ) -> Result<u128> {
         let block_request = self.block_request(block_number).await?;
-        // check if the number predates the fork, if in fork mode
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             if overrides.has_state() || overrides.has_block() {
                 return Err(BlockchainError::EvmOverrideError(
                     "not available on past forked blocks".to_string(),
@@ -5454,13 +5415,14 @@ impl EthApi<FoundryNetwork> {
     /// Mines exactly one block while the caller holds the mining lock.
     async fn mine_one_locked(&self, pin_timestamp: bool) -> Result<()> {
         let transactions = self.pool.ready_transactions().collect::<Vec<_>>();
-        let outcome = self
+        let mut outcome = self
             .backend
             .mine_block_locked(transactions, pin_timestamp, false)
             .await
             .map_err(BlockchainError::redact_fork_request)?;
 
         trace!(target: "node", blocknumber = ?outcome.block_number, "mined block");
+        self.pool.add_expired_transactions(&mut outcome);
         if let Some(delay) = self.pool.on_mined_block(outcome) {
             self.miner.retry_ready_transactions(delay);
         }
@@ -5543,8 +5505,10 @@ impl EthApi<FoundryNetwork> {
                     .collect();
             }
         }
-        self.build_tx_request_with_fee_defaults(request, nonce, None, BlockRequest::Pending(prefix))
-            .await
+        self.build_tx_request_with_fee_defaults(request, nonce, None, async |request| {
+            self.do_estimate_gas_typed(request, BlockRequest::Pending(prefix)).await
+        })
+        .await
     }
 
     async fn build_tx_request_with_fee_defaults(
@@ -5552,7 +5516,7 @@ impl EthApi<FoundryNetwork> {
         mut request: FoundryTransactionRequest,
         nonce: u64,
         fee_defaults: Option<TransactionFeeDefaults>,
-        gas_estimation_block: BlockRequest<FoundryTxEnvelope>,
+        estimate_gas: impl AsyncFnOnce(FoundryTransactionRequest) -> Result<u128>,
     ) -> Result<FoundryTypedTx> {
         let from = request.from().or(self.accounts()?.first().copied());
         if let Some(from) = from {
@@ -5567,16 +5531,22 @@ impl EthApi<FoundryNetwork> {
         if request.kind().is_none() && !is_tempo_batch {
             request.set_kind(TxKind::default());
         }
+        let gas_price = || fee_defaults.map_or_else(|| self.gas_price(), |fees| fees.gas_price);
+        // Pre-London chains have no EIP-1559 fees, so a request without fees is a legacy one.
+        if !self.backend.is_eip1559()
+            && request.preferred_type().is_eip1559()
+            && request.max_fee_per_gas().is_none()
+            && request.max_priority_fee_per_gas().is_none()
+        {
+            request.set_gas_price(gas_price());
+        }
         if request.gas_limit().is_none() {
             let fallback_gas_limit = {
                 let evm_env = self.backend.evm_env().read();
                 self.backend.fallback_tx_gas_limit(&evm_env)
             };
-            let estimated_gas = self
-                .do_estimate_gas_typed(request.clone(), gas_estimation_block)
-                .await
-                .map(|v| v as u64)
-                .unwrap_or_else(|_| {
+            let estimated_gas =
+                estimate_gas(request.clone()).await.map(|v| v as u64).unwrap_or_else(|_| {
                     if is_simple_transfer_request(request.as_ref()) {
                         MIN_TRANSACTION_GAS as u64
                     } else {
@@ -5588,7 +5558,6 @@ impl EthApi<FoundryNetwork> {
 
         // Fill missing tx type specific fields
         if let Err((tx_type, _)) = request.missing_keys() {
-            let gas_price = || fee_defaults.map_or_else(|| self.gas_price(), |fees| fees.gas_price);
             if tx_type.is_legacy() || tx_type.is_eip2930() {
                 request.gas_price().is_none().then(|| request.set_gas_price(gas_price()));
             }
@@ -5654,10 +5623,7 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<u64> {
         let block_request = self.block_request(block_number).await?;
 
-        if let BlockRequest::Number(number) = block_request
-            && let Some(fork) = self.get_fork()
-            && fork.predates_fork(number)
-        {
+        if let Some((fork, number)) = self.pre_fork_block(&block_request) {
             return Ok(fork.get_nonce(address, number).await?);
         }
 
@@ -5865,6 +5831,9 @@ impl EthApi<FoundryNetwork> {
             ))
         };
         let incoming_cost = max_fee_charge(incoming)?;
+        // An expired transaction can wait in the pool while its fee cap is too low, but it can
+        // never be included, so it reserves nothing.
+        let now = self.backend.eip8130_pool_timestamp_ms();
         let mut reserved = U256::ZERO;
         for pooled in self.pool.all_transactions() {
             if pooled.provides == replacing_markers {
@@ -5875,7 +5844,9 @@ impl EthApi<FoundryNetwork> {
             else {
                 continue;
             };
-            if signed.tx().payer.unwrap_or(*pooled.pending_transaction.sender()) != payer {
+            if signed.tx().payer.unwrap_or(*pooled.pending_transaction.sender()) != payer
+                || signed.tx().is_expired_at(now)
+            {
                 continue;
             }
             reserved = reserved.saturating_add(max_fee_charge(signed)?);
@@ -6162,8 +6133,7 @@ impl EthApi<FoundryNetwork> {
 
 fn is_simple_transfer_request(request: &TransactionRequest) -> bool {
     request.to.as_ref().and_then(TxKind::to).is_some()
-        && (request.input.input().is_none()
-            || request.input.input().is_some_and(|data| data.is_empty()))
+        && request.input.input().is_none_or(|data| data.is_empty())
         && request.authorization_list.is_none()
         && request.access_list.is_none()
         && request.blob_versioned_hashes.is_none()
@@ -6178,19 +6148,19 @@ fn required_marker(provided_nonce: u64, on_chain_nonce: u64, from: Address) -> V
 }
 
 fn tempo_nonce_marker(sender: Address, nonce_key: U256, nonce: u64) -> TxMarker {
-    let mut marker = b"tempo-nonce".to_vec();
-    marker.extend_from_slice(sender.as_slice());
-    marker.extend_from_slice(&nonce_key.to_be_bytes::<32>());
-    marker.extend_from_slice(&nonce.to_be_bytes());
-    marker
+    nonce_lane_marker(b"tempo-nonce", sender, nonce_key, nonce)
 }
 
 #[cfg(feature = "base")]
 fn eip8130_channel_marker(sender: Address, nonce_key: U256, nonce_sequence: u64) -> TxMarker {
-    let mut marker = b"base-eip8130-channel".to_vec();
+    nonce_lane_marker(b"base-eip8130-channel", sender, nonce_key, nonce_sequence)
+}
+
+fn nonce_lane_marker(prefix: &[u8], sender: Address, nonce_key: U256, nonce: u64) -> TxMarker {
+    let mut marker = prefix.to_vec();
     marker.extend_from_slice(sender.as_slice());
     marker.extend_from_slice(&nonce_key.to_be_bytes::<32>());
-    marker.extend_from_slice(&nonce_sequence.to_be_bytes());
+    marker.extend_from_slice(&nonce.to_be_bytes());
     marker
 }
 
@@ -6255,6 +6225,30 @@ fn normalize_fee_payer_service_encoding(raw: &[u8]) -> Option<Vec<u8>> {
     Header { list: true, payload_length: payload.len() }.encode(&mut normalized);
     normalized.extend_from_slice(&payload);
     Some(normalized)
+}
+
+/// Recovers the sender of a signed transaction, reporting a rejected Base EIP-8130 transaction
+/// as such.
+fn new_pending_transaction(
+    transaction: FoundryTxEnvelope,
+) -> Result<PendingTransaction<FoundryTxEnvelope>> {
+    #[cfg(feature = "base")]
+    let is_eip8130 = transaction.is_eip8130();
+    PendingTransaction::new(transaction).map_err(|error| {
+        #[cfg(feature = "base")]
+        if is_eip8130 {
+            return BlockchainError::Eip8130TransactionRejected(error.to_string());
+        }
+        BlockchainError::RecoveryError(error)
+    })
+}
+
+/// Returns whether `request` is a Base EIP-8130 transaction request.
+#[cfg(feature = "base")]
+fn is_base_tx_request(request: &WithOtherFields<TransactionRequest>) -> bool {
+    serde_json::to_value(request)
+        .and_then(serde_json::from_value::<BaseTransactionRequest>)
+        .is_ok_and(|request| request.as_base_tx().is_some())
 }
 
 /// EIP-2718 encodes a transaction held in its JSON-RPC form, reporting the types anvil cannot
@@ -6509,22 +6503,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn memory_reset_stages_live_fees_after_active_mining() {
+    async fn memory_reset_waits_for_active_mining() {
         let (api, _handle) = spawn(NodeConfig::test()).await;
         api.backend.set_base_fee(123);
 
         // Model an in-flight miner that publishes its final fee update before completing. Reset
-        // must wait to snapshot that state until mining finishes.
+        // must wait until mining finishes, and the published fee must not leak into the reset.
         let mining = api.backend.lock_mining().await;
         let mut reset = std::pin::pin!(api.anvil_reset(None));
-        assert!(futures::poll!(reset.as_mut()).is_pending());
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut reset).await.is_err());
 
         api.backend.set_base_fee(456);
         drop(mining);
         tokio::time::timeout(Duration::from_secs(5), reset).await.unwrap().unwrap();
 
-        assert_eq!(api.backend.evm_env().read().block_env.basefee, 456);
-        assert_eq!(api.base_fee().unwrap(), Some(U256::from(crate::eth::fees::INITIAL_BASE_FEE)));
+        let initial = crate::eth::fees::INITIAL_BASE_FEE;
+        assert_eq!(api.backend.evm_env().read().block_env.basefee, initial);
+        assert_eq!(api.base_fee().unwrap(), Some(U256::from(initial)));
     }
 
     // Gas estimation runs the call at the highest gas limit, then once per step of a binary
@@ -6665,6 +6660,36 @@ mod tests {
         let rewards = fee_history.reward.unwrap();
         assert_eq!(rewards.len(), count as usize);
         assert!(rewards.iter().all(|reward| reward.len() == 1));
+    }
+
+    // Cache entries from the previous chain must not survive `anvil_reset` merely because the new
+    // chain reuses the same block number.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fee_history_ignores_stale_cache_after_reset() {
+        let (api, _handle) = spawn(NodeConfig::test()).await;
+        let cached = async || {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(item) = api.fee_history_cache.lock().get(&1) {
+                        break item.clone();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap()
+        };
+        api.anvil_set_next_block_base_fee_per_gas(U256::from(123)).await.unwrap();
+        api.mine_one().await.unwrap();
+        let stale = cached().await;
+
+        api.anvil_reset(None).await.unwrap();
+        api.mine_one().await.unwrap();
+        cached().await;
+        api.fee_history_cache.lock().insert(1, stale);
+
+        let history = api.fee_history(U256::ONE, BlockNumber::Number(1), vec![]).await.unwrap();
+        assert_eq!(history.base_fee_per_gas[0], crate::eth::fees::INITIAL_BASE_FEE as u128);
     }
 
     #[tokio::test(flavor = "multi_thread")]

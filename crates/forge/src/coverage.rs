@@ -2,10 +2,7 @@
 
 use crate::result::{TestKind, TestOutcome, TestResult, TestStatus};
 use alloy_primitives::map::{HashMap, HashSet};
-use comfy_table::{
-    Attribute, Cell, Color, Row, Table,
-    presets::{ASCII_FULL, ASCII_MARKDOWN},
-};
+use comfy_table::{Attribute, Cell, Color, Row, Table};
 use foundry_common::{fs, shell};
 use foundry_compilers::artifacts::Source;
 use foundry_evm::core::bytecode::InstIter;
@@ -43,12 +40,7 @@ pub struct CoverageSummaryReporter {
 
 impl Default for CoverageSummaryReporter {
     fn default() -> Self {
-        let mut table = Table::new();
-        if shell::is_markdown() {
-            table.load_style(ASCII_MARKDOWN);
-        } else {
-            table.load_style(ASCII_FULL.with_rounded_corners());
-        }
+        let mut table = shell::table();
 
         table.set_header(vec![
             Cell::new("File"),
@@ -149,6 +141,28 @@ impl CoverageReporter for LcovReporter {
                         .or_insert(item.hits);
                 }
             }
+            // A taken branch evaluated its line, so the line is not left unhit, which `genhtml`
+            // rejects. A condition that the optimizer proved has no code of its own. `LH` counts
+            // the line items of those lines as hit too, to match the `DA` records.
+            let mut raised_lines = HashSet::new();
+            for item in &items {
+                if matches!(item.kind, CoverageItemKind::Branch { .. })
+                    && let Some(hits) = line_hits.get_mut(&item.loc.lines.start)
+                {
+                    if *hits == 0 && item.hits > 0 {
+                        raised_lines.insert(item.loc.lines.start);
+                    }
+                    *hits = (*hits).max(item.hits);
+                }
+            }
+            let raised_line_hits = items
+                .iter()
+                .filter(|item| {
+                    matches!(item.kind, CoverageItemKind::Line)
+                        && item.hits == 0
+                        && raised_lines.contains(&item.loc.lines.start)
+                })
+                .count();
 
             let mut recorded_lines = HashSet::new();
 
@@ -210,7 +224,7 @@ impl CoverageReporter for LcovReporter {
 
             // Line summary
             writeln!(out, "LF:{}", summary.line_count)?;
-            writeln!(out, "LH:{}", summary.line_hits)?;
+            writeln!(out, "LH:{}", summary.line_hits + raised_line_hits)?;
 
             // Branch summary
             writeln!(out, "BRF:{}", summary.branch_count)?;
@@ -452,7 +466,7 @@ impl CoverageReporter for DebugReporter {
 
     fn report(&mut self, report: &CoverageReport) -> eyre::Result<()> {
         for (path, items) in report.items_by_file() {
-            let src = fs::read_to_string(path)?;
+            let src = Source::read(path)?.content;
             sh_println!("{}:", path.display())?;
             for item in items {
                 sh_println!("- {}", item.fmt_with_source(Some(&src)))?;
@@ -638,7 +652,8 @@ impl LineNumberCache {
         let line_offsets = match self.line_offsets.entry(path.to_path_buf()) {
             hash_map::Entry::Occupied(o) => o.into_mut(),
             hash_map::Entry::Vacant(v) => {
-                let text = fs::read_to_string(self.root.join(path))?;
+                // Source map offsets refer to the LF-normalized source.
+                let text = Source::read(&self.root.join(path))?.content;
                 let mut line_offsets = vec![0];
                 for line in text.lines() {
                     let line_offset = line.as_ptr() as usize - text.as_ptr() as usize;

@@ -36,7 +36,7 @@ use evm2::{
     evm::{Cache, InMemoryDB},
     interpreter::{InstrStop, op as opcode},
 };
-use eyre::Result;
+use eyre::{Result, ensure};
 use foundry_common::{
     LIBRARY_DEPLOYER, TestFunctionExt, TestFunctionKind, contracts::ContractsByAddress,
 };
@@ -53,7 +53,7 @@ use foundry_evm::{
         CallResult, DynamicTargetCtx, EvmError, Executor, ITest, InvariantReplayOptions,
         MinimizationReplayInput, RawCallResult, RawFailure, ShowmapOpts, ShowmapReplayTarget,
         StatelessReplayTarget, canonical_replay_dirs,
-        fuzz::FuzzedExecutor,
+        fuzz::{FuzzedExecutor, comparison_result},
         invariant::{
             CandidateReplay, CheckSequenceFailureSite, CheckSequenceOptions, CheckSequenceOutcome,
             HandlerAssertionFailure, InvariantExecutor, InvariantFuzzError, LiveInvariantSolution,
@@ -117,6 +117,26 @@ struct FuzzBranchFrontierArtifact {
     frontiers: Vec<FuzzBranchFrontierRecord>,
 }
 
+impl FuzzBranchFrontierArtifact {
+    fn read(path: &Path, kind: &str, schema: &str, version: u32) -> Option<Self> {
+        let artifact = foundry_common::fs::read_json_file::<Self>(path)
+            .inspect_err(|err| {
+                debug!(%err, path = %path.display(), "failed to read {kind} branch frontier artifact");
+            })
+            .ok()?;
+        if artifact.schema != schema || artifact.version != version {
+            warn!(
+                schema = %artifact.schema,
+                version = artifact.version,
+                path = %path.display(),
+                "unsupported {kind} branch frontier artifact"
+            );
+            return None;
+        }
+        Some(artifact)
+    }
+}
+
 #[derive(Deserialize)]
 struct FuzzBranchFrontierRecord {
     id: u64,
@@ -128,6 +148,13 @@ struct FuzzBranchFrontierRecord {
     sequence_index: Option<usize>,
     site: FuzzBranchFrontierSite,
     operands: FuzzBranchFrontierOperands,
+}
+
+impl FuzzBranchFrontierRecord {
+    const fn target(&self) -> SymbolicBranchTarget {
+        let FuzzBranchFrontierSite { address, pc, opcode } = self.site;
+        SymbolicBranchTarget::new(address, pc, opcode, self.operands.result)
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -270,18 +297,6 @@ fn sample_stateful_frontiers(
         .collect()
 }
 
-fn comparison_result(opcode: u8, lhs: U256, rhs: U256) -> Option<bool> {
-    match opcode {
-        opcode::EQ => Some(lhs == rhs),
-        opcode::LT => Some(lhs < rhs),
-        opcode::GT => Some(lhs > rhs),
-        opcode::SLT => Some(I256::from_raw(lhs) < I256::from_raw(rhs)),
-        opcode::SGT => Some(I256::from_raw(lhs) > I256::from_raw(rhs)),
-        opcode::ISZERO => Some(lhs.is_zero()),
-        _ => None,
-    }
-}
-
 fn frontier_comparison_flipped(
     site: FuzzBranchFrontierSite,
     observed_result: bool,
@@ -291,8 +306,7 @@ fn frontier_comparison_flipped(
         comparison.address == site.address
             && comparison.pc == site.pc
             && comparison.opcode == site.opcode
-            && comparison_result(comparison.opcode, comparison.op1, comparison.op2)
-                == Some(!observed_result)
+            && comparison_result(comparison).is_some_and(|result| result != observed_result)
     })
 }
 
@@ -337,7 +351,7 @@ pub(crate) fn count_runnable_invariant_campaign_anchors(
 
     let functions = abi
         .functions()
-        .filter(|func| filter.matches_test_function(func))
+        .filter(|func| filter.matches_test_function_in_contract(scope.contract_name, func))
         .filter(|func| {
             function_matches_network_pass(
                 scope.all_override_networks,
@@ -382,7 +396,14 @@ pub(crate) fn inline_config_for(
     func: Option<&Function>,
 ) -> Result<Config> {
     let function = func.map(|f| f.name.as_str()).unwrap_or("");
-    Ok(config.merge_inline_provider(inline_config.provide(contract_name, function))?)
+    let merged = config.merge_inline_provider(inline_config.provide(contract_name, function))?;
+    // Each network pass resolves this check once, so an inline value would have no effect.
+    ensure!(
+        merged.deny_tempo_native_value == config.deny_tempo_native_value,
+        "deny_tempo_native_value cannot be changed in inline config; set it in foundry.toml or \
+         pass --tempo.deny-native-value"
+    );
+    Ok(merged)
 }
 
 /// Returns whether predicates can share a concrete campaign. Symbolic execution checks one
@@ -479,6 +500,9 @@ pub struct ContractRunner<'a, FEN: FoundryEvmNetwork> {
     mcr: &'a MultiContractRunner<FEN>,
     /// Number of matching invariant campaign anchors in the current test pass.
     num_invariant_campaign_anchors: usize,
+    /// Whether setup records its CREATE2 deployments and Keccak preimages, which only symbolic
+    /// execution reads.
+    record_symbolic_setup: bool,
 }
 
 pub(crate) struct ContractRunnerContext<'a> {
@@ -516,6 +540,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             tcfg,
             mcr,
             num_invariant_campaign_anchors: context.num_invariant_campaign_anchors,
+            record_symbolic_setup: false,
         }
     }
 
@@ -536,9 +561,9 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
     /// Deploys the test contract inside the runner from the sending account, and optionally runs
     /// the `setUp` function on the test contract.
     pub fn setup(&mut self, call_setup: bool) -> TestSetup {
-        self.executor.set_collect_setup_storage(true);
+        self.executor.set_collect_setup_storage(true, self.record_symbolic_setup);
         let result = self._setup(call_setup);
-        self.executor.set_collect_setup_storage(false);
+        self.executor.set_collect_setup_storage(false, false);
         result.unwrap_or_else(|err| {
             if matches!(err.downcast_ref::<EvmError<FEN>>(), Some(EvmError::Skip(_))) {
                 TestSetup::skipped(err.to_string())
@@ -860,6 +885,19 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
         )
     }
 
+    /// Returns whether a test of `kind` may run symbolic execution, which compares its CREATE2
+    /// addresses with those setup created. Any fuzz or invariant test counts, whichever symbolic
+    /// modes are on, so a new mode cannot skip recording.
+    const fn may_run_symbolically(&self, kind: TestFunctionKind) -> bool {
+        self.mcr.tcfg.symbolic_artifact_replay.is_some()
+            || matches!(
+                kind,
+                TestFunctionKind::SymbolicTest
+                    | TestFunctionKind::FuzzTest { .. }
+                    | TestFunctionKind::InvariantTest
+            )
+    }
+
     /// Returns the test functions selected by `filter` that run in the current network pass.
     fn matching_test_functions(
         &self,
@@ -982,6 +1020,14 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             }
         }
 
+        // Recording keeps each distinct initcode and hash input, so only a suite whose selected
+        // tests may run symbolic execution records them.
+        let record_symbolic_setup = selected_functions.iter().any(|func| {
+            let kind =
+                test_matcher.test_function_kind(self.name, func, generated_symbolic_regression);
+            self.may_run_symbolically(kind)
+        });
+
         // Invariant testing requires tracing to figure out what contracts were created.
         // For regular test runs we disable debug-level setup traces as an optimization.
         // In `forge test --debug`, keep setup traces in debug mode so setup failures are
@@ -999,6 +1045,7 @@ impl<'a, FEN: FoundryEvmNetwork> ContractRunner<'a, FEN> {
             prev_tracer
         });
 
+        self.record_symbolic_setup = record_symbolic_setup;
         let setup_time = Instant::now();
         let mut setup = self.setup(call_setup);
         debug!("finished setting up in {:?}", setup_time.elapsed());
@@ -2198,6 +2245,20 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             return self.result;
         }
 
+        if self.evm_opts.deny_native_value
+            && (kind.is_symbolic_test()
+                || (kind.is_invariant_test()
+                    && self.config.symbolic.enabled
+                    && !is_optimization_invariant(func)))
+        {
+            self.result.single_fail(Some(
+                "deny_tempo_native_value (--tempo.deny-native-value) is not supported with \
+                 symbolic execution"
+                    .into(),
+            ));
+            return self.result;
+        }
+
         match kind {
             TestFunctionKind::UnitTest { .. } => self.run_unit_test(func),
             TestFunctionKind::FuzzTest { .. } => self.run_fuzz_test(func),
@@ -2288,7 +2349,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
     ) -> SymbolicRunInput<'f> {
         SymbolicRunInput {
             executor: ExecutorView::new(self.executor.as_ref())
-                .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.fuzz_literals),
+                .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.fuzz_literals)
+                .with_legacy_failed_target(
+                    self.executor.legacy_assertions().then_some(self.address),
+                ),
             target: self.address,
             sender,
             function: func,
@@ -2297,6 +2361,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             collect_success_input,
             corpus_seeds,
             branch_target,
+            fuzz_fail_on_revert: None,
         }
     }
 
@@ -2413,29 +2478,14 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         };
 
         let frontier_path = frontier_dir.join(FUZZ_BRANCH_FRONTIER_FILE);
-        let artifact = match foundry_common::fs::read_json_file::<FuzzBranchFrontierArtifact>(
+        let Some(artifact) = FuzzBranchFrontierArtifact::read(
             &frontier_path,
-        ) {
-            Ok(artifact) => artifact,
-            Err(err) => {
-                debug!(
-                    %err,
-                    path = %frontier_path.display(),
-                    "failed to read fuzz branch frontier artifact"
-                );
-                return Vec::new();
-            }
-        };
-
-        if artifact.schema != FUZZ_BRANCH_FRONTIER_SCHEMA || artifact.version != 1 {
-            warn!(
-                schema = %artifact.schema,
-                version = artifact.version,
-                path = %frontier_path.display(),
-                "unsupported fuzz branch frontier artifact"
-            );
+            "fuzz",
+            FUZZ_BRANCH_FRONTIER_SCHEMA,
+            1,
+        ) else {
             return Vec::new();
-        }
+        };
         let signature = func.signature();
         if artifact.test != signature {
             warn!(
@@ -2500,13 +2550,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 debug!(id = frontier.id, "skipping fuzz branch frontier with incompatible call");
                 continue;
             };
-            let target = SymbolicBranchTarget::new(
-                frontier.site.address,
-                frontier.site.pc,
-                frontier.site.opcode,
-                frontier.operands.result,
-            );
-            imported.push((frontier.id, call.sender, target, input));
+            imported.push((frontier.id, call.sender, frontier.target(), input));
             imported_ids.push(frontier.id);
             imported_pcs.push(frontier.site.pc);
             imported_selectors.extend(selector);
@@ -2565,28 +2609,14 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             return Vec::new();
         };
         let frontier_path = frontier_dir.join(FUZZ_BRANCH_FRONTIER_FILE);
-        let artifact = match foundry_common::fs::read_json_file::<FuzzBranchFrontierArtifact>(
+        let Some(artifact) = FuzzBranchFrontierArtifact::read(
             &frontier_path,
-        ) {
-            Ok(artifact) => artifact,
-            Err(err) => {
-                debug!(
-                    %err,
-                    path = %frontier_path.display(),
-                    "failed to read invariant branch frontier artifact"
-                );
-                return Vec::new();
-            }
-        };
-        if artifact.schema != STATEFUL_FUZZ_BRANCH_FRONTIER_SCHEMA || artifact.version != 2 {
-            warn!(
-                schema = %artifact.schema,
-                version = artifact.version,
-                path = %frontier_path.display(),
-                "unsupported invariant branch frontier artifact"
-            );
+            "invariant",
+            STATEFUL_FUZZ_BRANCH_FRONTIER_SCHEMA,
+            2,
+        ) else {
             return Vec::new();
-        }
+        };
         let signature = invariant_contract.anchor().signature();
         // Boolean frontiers describe handler execution, so their recorded predicate anchor is
         // provenance; candidates are replayed against the currently selected predicates.
@@ -2734,13 +2764,36 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         }
         let symbolic_config = self.config.symbolic.clone();
         let mut symbolic = SymbolicExecutor::new(symbolic_config.clone());
-        let result =
-            symbolic.run(self.symbolic_run_input(func, self.sender, false, corpus_seeds, None));
+        // A fuzz test run symbolically keeps failing on reverts, as in a fuzz campaign.
+        let input = SymbolicRunInput {
+            fuzz_fail_on_revert: func
+                .test_function_kind()
+                .is_fuzz_test()
+                .then_some(self.config.fuzz.fail_on_revert),
+            ..self.symbolic_run_input(func, self.sender, false, corpus_seeds, None)
+        };
+        let result = symbolic.run(input);
 
         let (status, reason, counterexample, symbolic_result) = match result {
             SymbolicRunResult::Safe { stats, .. } => {
                 (TestStatus::Success, None, None, SymbolicResult::pass(&symbolic_config, stats))
             }
+            // Like a concrete test that calls `vm.skip(true)`, the test is skipped, but it is not
+            // a proof.
+            SymbolicRunResult::Skipped { reason, stats } => (
+                TestStatus::Skipped,
+                reason,
+                None,
+                SymbolicResult::incomplete(
+                    &symbolic_config,
+                    SymbolicStopReason::Stuck,
+                    "every symbolic path skipped the test",
+                    stats,
+                    SymbolicReplayMetadata::not_required(),
+                    SymbolicCallTrace::none(),
+                    None,
+                ),
+            ),
             SymbolicRunResult::Incomplete { kind, reason, stats } => (
                 TestStatus::Failure,
                 Some(format!("incomplete symbolic execution ({kind:?}): {reason}")),
@@ -2922,12 +2975,22 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             });
         // A path the test frame itself failed must not replay into a revert the engine prunes. A
         // failure the engine reports inside a call, which Forge returns to the test as a
-        // catchable revert, can replay into any later revert.
-        let pruned_revert = test_frame_failure && replay_reverted_without_symbolic_failure(&raw);
+        // catchable revert, can replay into any later revert. A fuzz test passes or fails as in a
+        // fuzz campaign, where a revert fails it unless `fail_on_revert` ignores its reverter.
+        let fuzz_test = func.test_function_kind().is_fuzz_test();
+        let pruned_revert =
+            !fuzz_test && test_frame_failure && replay_reverted_without_symbolic_failure(&raw);
         if rejected_by_assume
             || svm_exhausted
             || out_of_gas
             || pruned_revert
+            || (fuzz_test
+                && should_ignore_revert(
+                    self.config.fuzz.fail_on_revert,
+                    self.address,
+                    raw.reverter,
+                    self.executor.inspector().extra_cheatcode_addresses(),
+                ))
             || self.executor.is_raw_call_success(
                 self.address,
                 Cow::Borrowed(&raw.state_changeset),
@@ -3483,6 +3546,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     );
                     continue;
                 }
+                SymbolicRunResult::Skipped { .. } => {
+                    warn!(id, test = %func.signature(), "targeted symbolic frontier skipped");
+                    continue;
+                }
                 SymbolicRunResult::Counterexample { args, calldata, fallback, .. } => {
                     let mut inputs = vec![SymbolicConcreteInput { args, calldata }];
                     // The engine preferred this input to one that needs nonzero unwritten
@@ -3936,12 +4003,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             }
 
             let mut symbolic = SymbolicExecutor::new(self.config.symbolic.clone());
-            let target = SymbolicBranchTarget::new(
-                frontier.site.address,
-                frontier.site.pc,
-                frontier.site.opcode,
-                frontier.operands.result,
-            );
+            let target = frontier.target();
             let search = symbolic.search_branch_target(SymbolicRunInput {
                 executor: ExecutorView::new(&prefix_executor)
                     .with_project(&self.cr.mcr.known_contracts, &self.cr.mcr.invariant_literals),
@@ -3953,6 +4015,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 collect_success_input: false,
                 corpus_seeds: vec![input],
                 branch_target: Some(target),
+                fuzz_fail_on_revert: None,
             });
             if let SymbolicRunResult::Incomplete { kind, reason, .. } = &search.execution {
                 debug!(
@@ -4096,6 +4159,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             }
             SymbolicRunResult::Incomplete { kind, reason, .. } => {
                 warn!(?kind, %reason, test = %func.signature(), "symbolic fuzz corpus seeding incomplete");
+                return;
+            }
+            SymbolicRunResult::Skipped { .. } => {
+                warn!(test = %func.signature(), "symbolic fuzz corpus seeding skipped");
                 return;
             }
             SymbolicRunResult::Counterexample { .. } => {
@@ -4541,18 +4608,20 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             if failure_site.is_some_and(|expected| expected != confirmed_failure_site) {
                 continue;
             }
-            if replay_invariant != anchor && !fuzz_failure_replay {
+            let is_anchor = replay_invariant == anchor;
+            if !fuzz_failure_replay && (!is_anchor || is_campaign) {
                 let is_revert = match confirmed_failure_site {
-                    SymbolicInvariantFailureSite::Invariant { selector, .. }
-                        if selector == replay_invariant.selector() =>
-                    {
-                        false
-                    }
                     SymbolicInvariantFailureSite::SequenceCall { .. }
                         if fail_on_revert && !replay.sequence_assertion_failure =>
                     {
                         true
                     }
+                    SymbolicInvariantFailureSite::Invariant { selector, .. }
+                        if selector == replay_invariant.selector() =>
+                    {
+                        false
+                    }
+                    _ if is_anchor => false,
                     _ => continue,
                 };
                 confirmed_persisted_invariants.insert(replay_anchor_idx);
@@ -4571,30 +4640,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                     storage,
                     confirmed_failure_site,
                 ));
-                continue;
-            }
-            if is_campaign && !fuzz_failure_replay {
-                let is_revert = matches!(
-                    confirmed_failure_site,
-                    SymbolicInvariantFailureSite::SequenceCall { .. }
-                ) && fail_on_revert
-                    && !replay.sequence_assertion_failure;
-                confirmed_persisted_invariants.insert(replay_anchor_idx);
-                replayed_predicate_failures.push((
-                    replay_invariant.name.clone(),
-                    InvariantFuzzError::from_replayed_invariant(
-                        self.address,
-                        replay_invariant,
-                        txes,
-                        replay.reason,
-                        invariant_config,
-                        fail_on_revert,
-                        assertion_failure,
-                        is_revert,
-                    ),
-                    storage,
-                    confirmed_failure_site,
-                ));
+                if !is_anchor {
+                    continue;
+                }
                 evm.skip_fresh_runs();
                 break;
             }
@@ -4796,8 +4844,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             let unsupported_domain_reason = symbolic_invariant_unsupported_domain_reason(
                 invariant_config,
                 &sender_filters,
-                &targeted,
                 &symbolic_targets,
+                evm.executor.legacy_assertions(),
             );
 
             let mut symbolic_invariant_config = invariant_config.clone();
@@ -4829,6 +4877,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 check_interval: invariant_config.check_interval,
                 fail_on_revert: anchor_fail_on_revert,
                 ffi_enabled: self.config.ffi,
+                dynamic_targets: targeted.is_updatable.then(|| evm.dynamic_target_ctx()),
             }) {
                 SymbolicInvariantRunResult::Safe(stats) => {
                     self.result.record_symbolic(match unsupported_domain_reason {
@@ -5172,6 +5221,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         let mut any_failure_persisted = false;
 
         if success {
+            let replay_start = self.result.traces.len();
             if let Some(best_value) = invariant_result.optimization_best_value {
                 // Optimization mode: replay and shrink to find shortest best sequence.
                 let targets = targeted.targets().keys().copied().collect::<Vec<_>>();
@@ -5195,6 +5245,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         optimization_value,
                         ..
                     }) if !sequence.is_empty() => {
+                        if !invariant_result.gas_report_traces.is_empty() {
+                            self.result.gas_report_skip =
+                                replay_start..replay_start + sequence.len();
+                        }
                         counterexample = Some(CounterExample::Sequence(
                             invariant_result.optimization_best_sequence.len(),
                             sequence,
@@ -5227,6 +5281,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 invariant_config.show_solidity,
             ) {
                 error!(%err, "Failed to replay last invariant run");
+            } else if !invariant_result.gas_report_traces.is_empty() {
+                // Replay adds one trace per input before the invariant and afterInvariant.
+                self.result.gas_report_skip =
+                    replay_start..replay_start + invariant_result.last_run_inputs.len();
             }
         } else {
             // Total broken invariants in this campaign, used to decorate the shrink progress bar
@@ -5798,6 +5856,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
         // Apply before test configured functions (if any).
         if self.cr.contract.abi.functions().any(|func| func.name.is_before_test_setup()) {
+            // `beforeTestSetup` only changes this test's state, so only a test that may run
+            // symbolically records its CREATE2 deployments and Keccak preimages.
+            let generated = is_generated_symbolic_regression_contract(&self.cr.contract.abi);
+            let kind = self.cr.test_matcher().test_function_kind(self.cr.name, func, generated);
+            let record_symbolic_setup = self.cr.may_run_symbolically(kind);
             for calldata in self.executor.call_sol_default(
                 address,
                 &ITest::beforeTestSetupCall { testSelector: func.selector() },
@@ -5805,10 +5868,10 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 debug!(?calldata, spec=?self.executor.spec_id(), "applying before_test_setup");
                 // Apply before test configured calldata.
                 let executor = self.executor.to_mut();
-                executor.set_collect_setup_storage(true);
+                executor.set_collect_setup_storage(true, record_symbolic_setup);
                 let call_result =
                     executor.transact_raw(self.tcfg.sender, address, calldata, U256::ZERO);
-                executor.set_collect_setup_storage(false);
+                executor.set_collect_setup_storage(false, false);
                 let Ok(call_result) = call_result else {
                     self.result.single_fail(None);
                     return Err(());
@@ -6315,11 +6378,13 @@ fn replay_ran_out_of_gas<FEN: FoundryEvmNetwork>(raw: &RawCallResult<FEN>) -> bo
 
 /// Returns whether a replay reverted in a way symbolic execution prunes, such as a `require` the
 /// concrete inputs fail before the modeled failure, so it does not confirm the counterexample. A
-/// failed `vm.assert*` still fails the test when the call reverts afterwards.
+/// failed `vm.assert*`, or a failure that `vm.revertToState` restored away, still fails the test
+/// when the call reverts afterwards.
 fn replay_reverted_without_symbolic_failure<FEN: FoundryEvmNetwork>(
     raw: &RawCallResult<FEN>,
 ) -> bool {
     raw.failed_assertion.is_none()
+        && !raw.has_state_snapshot_failure
         && raw.exit_reason == Some(InstrStop::Revert)
         && !is_symbolic_failure_revert(&raw.result)
 }
@@ -6673,9 +6738,12 @@ pub(crate) fn effective_test_function_kind(
 fn symbolic_invariant_unsupported_domain_reason(
     invariant_config: &InvariantConfig,
     sender_filters: &SenderFilters,
-    targets: &FuzzRunIdentifiedContracts,
     symbolic_targets: &[SymbolicInvariantTarget],
+    legacy_assertions: bool,
 ) -> Option<&'static str> {
+    if legacy_assertions {
+        return Some("symbolic execution does not model the legacy_assertions failed() call");
+    }
     if sender_filters.targeted.is_empty() {
         return Some("symbolic invariant execution requires explicit target senders");
     }
@@ -6690,9 +6758,6 @@ fn symbolic_invariant_unsupported_domain_reason(
     }
     if invariant_config.call_override {
         return Some("symbolic invariant execution does not model call override targets");
-    }
-    if targets.is_updatable {
-        return Some("symbolic invariant execution does not model dynamically updatable targets");
     }
     if invariant_config.corpus.payable_value_weight > 0
         && symbolic_targets
@@ -6728,14 +6793,12 @@ fn solve_live_invariant_frontier<FEN: FoundryEvmNetwork>(
     {
         return outcome;
     }
-    let Some(selector) =
-        call.call_details.calldata.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok())
-    else {
+    let Some(selector) = call.call_details.calldata.get(..4).map(Selector::from_slice) else {
         return outcome;
     };
     let function = targets
         .get(&call.call_details.target)
-        .and_then(|target| target.fuzzed_function_by_selector(Selector::from(selector)).cloned());
+        .and_then(|target| target.fuzzed_function_by_selector(selector).cloned());
     let Some(function) = function else { return outcome };
     let Ok(args) = function.abi_decode_input(&call.call_details.calldata[4..]) else {
         return outcome;
@@ -6770,11 +6833,13 @@ fn solve_live_invariant_frontier<FEN: FoundryEvmNetwork>(
             calldata: call.call_details.calldata.clone(),
         }],
         branch_target: Some(SymbolicBranchTarget::new(cmp.address, cmp.pc, cmp.opcode, result)),
+        fuzz_fail_on_revert: None,
     });
     let stats = match &search.execution {
         SymbolicRunResult::Safe { stats, .. }
         | SymbolicRunResult::Counterexample { stats, .. }
-        | SymbolicRunResult::Incomplete { stats, .. } => stats,
+        | SymbolicRunResult::Incomplete { stats, .. }
+        | SymbolicRunResult::Skipped { stats, .. } => stats,
     };
     outcome.solver_queries = stats.solver_queries;
     outcome.solver_time_ms = stats.solver_time_ms;
@@ -6853,6 +6918,7 @@ fn replay_fuzz_minimize<FEN: FoundryEvmNetwork>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::test::{FilterArgs, RerunFailure};
     use foundry_common::EmptyTestFilter;
     use foundry_config::NatSpec;
 
@@ -7117,11 +7183,11 @@ mod tests {
         assert!(!frontier_comparison_flipped(site, true, &[comparison(address, 8, 2, 1)]));
     }
 
-    fn count_anchors(abi: &JsonAbi, inline_config: &InlineConfig) -> usize {
+    fn anchor_count(abi: &JsonAbi, inline_config: &InlineConfig, filter: &dyn TestFilter) -> usize {
         let config = Config::default();
         count_runnable_invariant_campaign_anchors(
             abi,
-            &EmptyTestFilter::default(),
+            filter,
             InvariantCampaignScope {
                 config: &config,
                 inline_config,
@@ -7142,7 +7208,15 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(count_anchors(&abi, &InlineConfig::new()), 3);
+        let inline_config = InlineConfig::new();
+        assert_eq!(anchor_count(&abi, &inline_config, &EmptyTestFilter::default()), 3);
+
+        let mut filter = FilterArgs::default().merge_with_config(&Config::default());
+        filter.set_rerun_failures(vec![RerunFailure {
+            contract: CONTRACT_NAME.to_owned(),
+            test: "invariantOptimizeA()".to_owned(),
+        }]);
+        assert_eq!(anchor_count(&abi, &inline_config, &filter), 1);
     }
 
     #[test]
@@ -7162,7 +7236,7 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(count_anchors(&abi, &inline_config), 2);
+        assert_eq!(anchor_count(&abi, &inline_config, &EmptyTestFilter::default()), 2);
     }
 
     #[test]
@@ -7230,7 +7304,7 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(count_anchors(&abi, &inline_config), 2);
+        assert_eq!(anchor_count(&abi, &inline_config, &EmptyTestFilter::default()), 2);
     }
 
     #[test]

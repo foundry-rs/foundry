@@ -1,8 +1,17 @@
 //! Contains various tests for `forge test` with precompiles.
 
 use alloy_chains::NamedChain;
+use alloy_primitives::{B256, U256, hex};
+use anvil::{NodeConfig, spawn};
+use foundry_common::tempo::pq::{PqKeyType, PqSigningKey};
 use foundry_evm_networks::NetworkConfigs;
-use foundry_test_utils::{rpc::next_rpc_endpoint, str, util::OutputExt};
+use foundry_test_utils::{
+    rpc::{self, next_rpc_endpoint},
+    str,
+    util::OutputExt,
+};
+use serde_json::json;
+use std::sync::atomic::Ordering;
 
 #[forgetest_init]
 fn precompile_trace_decoding(prj: _, cmd: _) {
@@ -798,7 +807,7 @@ Ran 1 test for test/TempoT14ConfigurableAccount.t.sol:TempoT14ConfigurableAccoun
 [PASS] test_derived_account_matches_precompile() ([GAS])
 Traces:
   [..] TempoT14ConfigurableAccountTest::test_derived_account_matches_precompile()
-    ├─ [..] ConfigurableAccount::deriveAccount(0x0000000000000000000000000000000000000000000000000000000000000000, 2, [(0x22F8f1c700f14B68f0B4987348685d08A67f8444, 1), (0x2529d5fD061c1d4E7350Bec775cE38FbB39a434a, 1), (0xe05fcC23807536bEe418f142D19fa0d21BB0cfF7, 1)]) [staticcall]
+    ├─ [..] ConfigurableAccount::deriveAccount(0x0000000000000000000000000000000000000000000000000000000000000000, 2, [ConfigurableAccountOwner({ owner: 0x22F8f1c700f14B68f0B4987348685d08A67f8444, weight: 1 }), ConfigurableAccountOwner({ owner: 0x2529d5fD061c1d4E7350Bec775cE38FbB39a434a, weight: 1 }), ConfigurableAccountOwner({ owner: 0xe05fcC23807536bEe418f142D19fa0d21BB0cfF7, weight: 1 })]) [staticcall]
     │   └─ ← [Return] 0xFf9A5F2996A1C7EA2F1739C754589F995BC688D1
     └─ ← [Stop]
 
@@ -807,6 +816,125 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]]);
+}
+
+// Signatures made by the post-quantum cheatcodes verify in the T15 precompiles, and their private
+// keys stay out of traces.
+#[forgetest_init]
+fn tempo_t15_post_quantum_signatures_verify(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.networks = NetworkConfigs::with_tempo();
+        config.hardfork = Some("tempo:T15".parse::<foundry_config::FoundryHardfork>().unwrap());
+    });
+    let slh_dsa_key = PqSigningKey::random(PqKeyType::SlhDsa128s).private_key();
+
+    prj.add_test(
+        "TempoT15PostQuantum.t.sol",
+        &r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "forge-std/Test.sol";
+
+interface TempoVm {
+    struct ConfigurableAccountOwner { address owner; uint8 weight; }
+    struct ConfigurableAccountConfig { bytes32 salt; uint64 version; uint8 threshold; ConfigurableAccountOwner[] owners; }
+    enum OwnerKeyType { Secp256k1, P256, WebAuthn, MlDsa65 }
+    struct OwnerKey { OwnerKeyType keyType; uint256 privateKey; }
+
+    function deriveConfigurableAccount(ConfigurableAccountConfig calldata config) external pure returns (address account);
+    function configurableAccountDigest(address account, uint64 version, bytes32 digest) external pure returns (bytes32);
+    function encodeConfigurableAccountSignature(address account, ConfigurableAccountConfig calldata config, bytes[] calldata ownerSignatures) external pure returns (bytes memory signature);
+    function signConfigurableAccount(OwnerKey[] calldata ownerKeys, address account, ConfigurableAccountConfig calldata config, bytes32 digest) external pure returns (bytes memory signature);
+    function signMlDsa65(uint256 privateKey, bytes32 digest) external pure returns (bytes memory signature);
+    function publicKeyMlDsa65(uint256 privateKey) external pure returns (bytes memory publicKey, address keyAddr);
+    function signSlhDsa128s(bytes calldata privateKey, bytes32 digest) external pure returns (bytes memory signature);
+    function publicKeySlhDsa128s(bytes calldata privateKey) external pure returns (bytes32 publicKey, address keyAddr);
+}
+
+interface ISignatureVerifier {
+    function recover(bytes32 hash, bytes calldata signature) external view returns (address signer);
+    function verify(address signer, bytes32 hash, bytes calldata signature) external view returns (bool);
+    function verifyConfigurableAccount(address account, bytes32 hash, bytes calldata signature) external view returns (bool);
+}
+
+contract TempoT15PostQuantumTest is Test {
+    TempoVm constant tempoVm = TempoVm(address(bytes20(uint160(uint256(keccak256("hevm cheat code"))))));
+    ISignatureVerifier constant verifier = ISignatureVerifier(address(bytes20(hex"5165300000000000000000000000000000000000")));
+
+    uint256 constant ML_DSA_KEY = 0xCA5E;
+    bytes constant SLH_DSA_KEY = hex"<slh-dsa-key>";
+    bytes32 digest = keccak256("tempo t15 post-quantum");
+
+    function test_ml_dsa_65_signature_verifies() public view {
+        (bytes memory publicKey, address signer) = tempoVm.publicKeyMlDsa65(ML_DSA_KEY);
+        bytes memory signature = tempoVm.signMlDsa65(ML_DSA_KEY, digest);
+        assertEq(publicKey.length, 1952);
+        assertEq(signature.length, 1 + 1952 + 3309);
+        assertEq(uint8(signature[0]), 0x0a);
+        assertEq(verifier.recover(digest, signature), signer);
+        assertFalse(verifier.verify(address(this), digest, signature));
+    }
+
+    function test_slh_dsa_128s_signature_verifies() public view {
+        (bytes32 publicKey, address signer) = tempoVm.publicKeySlhDsa128s(SLH_DSA_KEY);
+        bytes memory signature = tempoVm.signSlhDsa128s(SLH_DSA_KEY, digest);
+        // The private key ends with the public key.
+        assertEq(publicKey, bytes32(vm.parseBytes("0x<slh-dsa-public-key>")));
+        assertEq(signature.length, 1 + 32 + 7856);
+        assertEq(uint8(signature[0]), 0x06);
+        assertEq(verifier.recover(digest, signature), signer);
+        assertFalse(verifier.verify(address(this), digest, signature));
+    }
+
+    function test_owners_sign_for_configurable_account() public view {
+        (, address mlDsaOwner) = tempoVm.publicKeyMlDsa65(ML_DSA_KEY);
+        (, address slhDsaOwner) = tempoVm.publicKeySlhDsa128s(SLH_DSA_KEY);
+        TempoVm.ConfigurableAccountConfig memory config;
+        config.threshold = 1;
+        config.owners = new TempoVm.ConfigurableAccountOwner[](2);
+        bool mlDsaFirst = mlDsaOwner < slhDsaOwner;
+        config.owners[mlDsaFirst ? 0 : 1] = TempoVm.ConfigurableAccountOwner(mlDsaOwner, 1);
+        config.owners[mlDsaFirst ? 1 : 0] = TempoVm.ConfigurableAccountOwner(slhDsaOwner, 1);
+        address account = tempoVm.deriveConfigurableAccount(config);
+
+        TempoVm.OwnerKey[] memory keys = new TempoVm.OwnerKey[](1);
+        keys[0] = TempoVm.OwnerKey(TempoVm.OwnerKeyType.MlDsa65, ML_DSA_KEY);
+        bytes memory signature = tempoVm.signConfigurableAccount(keys, account, config, digest);
+        assertTrue(verifier.verifyConfigurableAccount(account, digest, signature));
+
+        bytes[] memory approvals = new bytes[](1);
+        approvals[0] = tempoVm.signSlhDsa128s(
+            SLH_DSA_KEY, tempoVm.configurableAccountDigest(account, 0, digest)
+        );
+        signature = tempoVm.encodeConfigurableAccountSignature(account, config, approvals);
+        assertTrue(verifier.verifyConfigurableAccount(account, digest, signature));
+    }
+}
+   "#
+        .replace("<slh-dsa-key>", &hex::encode(&slh_dsa_key))
+        .replace("<slh-dsa-public-key>", &hex::encode(&slh_dsa_key[32..])),
+    );
+
+    cmd.args(["test", "--mc", "TempoT15PostQuantumTest"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 3 tests for test/TempoT15PostQuantum.t.sol:TempoT15PostQuantumTest
+[PASS] test_ml_dsa_65_signature_verifies() ([GAS])
+[PASS] test_owners_sign_for_configurable_account() ([GAS])
+[PASS] test_slh_dsa_128s_signature_verifies() ([GAS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    let traces = cmd
+        .forge_fuse()
+        .args(["test", "--mc", "TempoT15PostQuantumTest", "-vvvvv"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert!(traces.contains(r#"signSlhDsa128s("<pk>", "#), "{traces}");
+    assert!(traces.contains(r#"signMlDsa65("<pk>", "#), "{traces}");
+    assert!(!traces.contains(&hex::encode(&slh_dsa_key[..32])), "{traces}");
 }
 
 // tests transfer using celo precompile.
@@ -997,4 +1125,268 @@ Ran 4 tests for test/ArbSysGas.t.sol:ArbSysGasTest
 Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+}
+
+// HyperEVM's read precompiles return HyperCore state, which a fork reads from its endpoint. A call
+// pays the warm account access cost and 1000 gas plus 33 per byte of input and output.
+#[forgetest_init]
+async fn hyperevm_fork_read_precompile(prj: _, cmd: _) {
+    let (_api, handle) =
+        spawn(NodeConfig::test().with_chain_id(Some(NamedChain::Hyperliquid as u64))).await;
+    let anvil = handle.http_endpoint();
+    let (answering, calls) = rpc::spawn_rpc_proxy_canned_method(
+        anvil.clone(),
+        "eth_call",
+        json!(B256::from(U256::from(1234))),
+    )
+    .await;
+    let error = async |code, message| {
+        rpc::spawn_rpc_proxy_method_error(anvil.clone(), "eth_call", code, message).await
+    };
+    let rejecting = error(-32003, "EVM error: PrecompileError").await;
+    let unavailable = error(-32003, "state unavailable").await;
+
+    prj.add_test(
+        "HyperEvmRead.t.sol",
+        &r#"
+import "forge-std/Test.sol";
+
+address constant ORACLE_PX = 0x0000000000000000000000000000000000000807;
+
+function oraclePx(uint256 gasLimit) view returns (bool success, uint256 px, uint256 gasUsed) {
+    assembly {
+        mstore(0, 1)
+        let before := gas()
+        success := staticcall(gasLimit, ORACLE_PX, 0, 32, 0, 32)
+        gasUsed := sub(before, gas())
+        px := mload(0)
+    }
+}
+
+contract HyperEvmReadTest is Test {
+    // The precompiles are warm in calls that start on the fork.
+    function setUp() public {
+        vm.createSelectFork("<answering>");
+    }
+
+    function test_read() public {
+        (bool success, uint256 px, uint256 gasUsed) = oraclePx(gasleft());
+        assertTrue(success);
+        assertEq(px, 1234);
+        // 100 for the warm access and 3112 inside the precompile, plus the surrounding stack
+        // operations. A cold access alone would cost 2600.
+        assertGe(gasUsed, 3212);
+        assertLt(gasUsed, 3300);
+
+        (success, px,) = oraclePx(3112);
+        assertTrue(success);
+        assertEq(px, 1234);
+        (success,,) = oraclePx(3111);
+        assertFalse(success);
+
+        // Code at the address runs instead: `PUSH1 7 PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN`.
+        vm.etch(ORACLE_PX, hex"600760005260206000f3");
+        (success, px,) = oraclePx(gasleft());
+        assertTrue(success);
+        assertEq(px, 7);
+    }
+
+    function test_mock_leaves_other_inputs_to_the_endpoint() public {
+        vm.mockCall(ORACLE_PX, abi.encode(2), abi.encode(42));
+
+        (, bytes memory output) = ORACLE_PX.staticcall(abi.encode(2));
+        assertEq(abi.decode(output, (uint256)), 42);
+        (, output) = ORACLE_PX.staticcall(abi.encode(3));
+        assertEq(abi.decode(output, (uint256)), 1234);
+    }
+
+    // An endpoint without a precompile at the address answers without data.
+    function test_unused_address_is_an_empty_account() public {
+        vm.createSelectFork("<origin>");
+
+        (bool success, uint256 px, uint256 gasUsed) = oraclePx(gasleft());
+        assertTrue(success);
+        assertEq(px, 1);
+        assertLt(gasUsed, 200);
+    }
+
+    function test_rejected_input_uses_all_gas() public {
+        vm.createSelectFork("<rejecting>");
+
+        (bool success,, uint256 gasUsed) = oraclePx(50000);
+        assertFalse(success);
+        assertGe(gasUsed, 50000);
+    }
+
+    // An endpoint that cannot answer fails the test instead of reverting the call, which the
+    // caller could take for a result. `read` is not `view`, so with isolation, the default, it
+    // runs as a nested transaction.
+    function test_endpoint_error_fails() public {
+        vm.createSelectFork("<unavailable>");
+
+        try this.read() {} catch {}
+    }
+
+    function read() external {
+        oraclePx(gasleft());
+    }
+}
+   "#
+        .replace("<answering>", &answering)
+        .replace("<origin>", &anvil)
+        .replace("<rejecting>", &rejecting)
+        .replace("<unavailable>", &unavailable),
+    );
+
+    cmd.args(["test", "--nmt", "test_endpoint_error_fails"]).assert_success();
+    // Equal calls are read from the endpoint once: the two tests on this fork read one input each.
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    cmd.forge_fuse()
+        .args(["test", "--mt", "test_endpoint_error_fails"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+No files changed, compilation skipped
+
+Ran 1 test for test/HyperEvmRead.t.sol:HyperEvmReadTest
+[FAIL: EVM error; database error: failed to process AnyRequest: failed to read HyperEVM precompile 0x0000000000000000000000000000000000000807; error code -32003: state unavailable] test_endpoint_error_fails() (block: 0) ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
+
+Failing tests:
+Encountered 1 failing test in test/HyperEvmRead.t.sol:HyperEvmReadTest
+[FAIL: EVM error; database error: failed to process AnyRequest: failed to read HyperEVM precompile 0x0000000000000000000000000000000000000807; error code -32003: state unavailable] test_endpoint_error_fails() (block: 0) ([GAS])
+
+Encountered a total of 1 failing tests, 0 tests succeeded
+
+Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing test in the debugger
+
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--mt", "test_endpoint_error_fails", "--no-isolate"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+No files changed, compilation skipped
+
+Ran 1 test for test/HyperEvmRead.t.sol:HyperEvmReadTest
+[FAIL: EVM error; database error: failed to process AnyRequest: failed to read HyperEVM precompile 0x0000000000000000000000000000000000000807; error code -32003: state unavailable] test_endpoint_error_fails() (block: 0) ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
+
+Failing tests:
+Encountered 1 failing test in test/HyperEvmRead.t.sol:HyperEvmReadTest
+[FAIL: EVM error; database error: failed to process AnyRequest: failed to read HyperEVM precompile 0x0000000000000000000000000000000000000807; error code -32003: state unavailable] test_endpoint_error_fails() (block: 0) ([GAS])
+
+Encountered a total of 1 failing tests, 0 tests succeeded
+
+Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing test in the debugger
+
+"#]]);
+}
+
+#[forgetest_init]
+fn tempo_precompile_storage_accesses(prj: _, cmd: _) {
+    prj.update_config(|config| config.networks = NetworkConfigs::with_tempo());
+    prj.add_test(
+        "TempoPrecompileStorage.t.sol",
+        r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "forge-std/Test.sol";
+
+interface ITIP20 {
+    function balanceOf(address account) external view returns (uint256);
+    function totalSupply() external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
+}
+
+contract TempoPrecompileStorageTest is Test {
+    ITIP20 constant PATH_USD = ITIP20(address(bytes20(hex"20C0000000000000000000000000000000000000")));
+    address constant FEE_MANAGER = address(bytes20(hex"feec000000000000000000000000000000000000"));
+    uint256 constant TOTAL_SUPPLY_SLOT = 8;
+    uint256 constant BALANCES_SLOT = 9;
+
+    address alice = makeAddr("alice");
+    address bob = makeAddr("bob");
+
+    function balanceSlot(address account) internal pure returns (bytes32) {
+        return keccak256(abi.encode(account, BALANCES_SLOT));
+    }
+
+    function test_accesses_records_precompile_reads() public {
+        // Fee handling reads fee manager storage before the test call, while not recording.
+        vm.record();
+        PATH_USD.balanceOf(alice);
+        vm.stopRecord();
+        PATH_USD.balanceOf(bob);
+        (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(PATH_USD));
+        assertEq(reads.length, 1);
+        assertEq(reads[0], balanceSlot(alice));
+        assertEq(writes.length, 0);
+        (bytes32[] memory feeReads,) = vm.accesses(FEE_MANAGER);
+        assertEq(feeReads.length, 0);
+    }
+
+    function test_accesses_records_precompile_writes() public {
+        deal(address(PATH_USD), alice, 10e6);
+        vm.record();
+        vm.prank(alice);
+        PATH_USD.transfer(bob, 1e6);
+        (, bytes32[] memory writes) = vm.accesses(address(PATH_USD));
+        bool aliceWritten;
+        bool bobWritten;
+        for (uint256 i; i < writes.length; i++) {
+            aliceWritten = aliceWritten || writes[i] == balanceSlot(alice);
+            bobWritten = bobWritten || writes[i] == balanceSlot(bob);
+        }
+        assertTrue(aliceWritten);
+        assertTrue(bobWritten);
+    }
+
+    function test_deal_tip20() public {
+        uint256 supply = PATH_USD.totalSupply();
+        deal(address(PATH_USD), alice, 1234e6);
+        assertEq(PATH_USD.balanceOf(alice), 1234e6);
+        assertEq(PATH_USD.totalSupply(), supply);
+        assertEq(vm.load(address(PATH_USD), balanceSlot(alice)), bytes32(uint256(1234e6)));
+
+        deal(address(PATH_USD), bob, 1e6, true);
+        assertEq(PATH_USD.totalSupply(), supply + 1e6);
+        assertEq(vm.load(address(PATH_USD), bytes32(TOTAL_SUPPLY_SLOT)), bytes32(supply + 1e6));
+
+        vm.prank(alice);
+        PATH_USD.transfer(bob, 1e6);
+        assertEq(PATH_USD.balanceOf(alice), 1233e6);
+        assertEq(PATH_USD.balanceOf(bob), 2e6);
+    }
+
+    function test_deal_tip20_after_revert_to_state() public {
+        uint256 snapshot = vm.snapshotState();
+        deal(address(PATH_USD), alice, 1e6);
+        vm.revertToState(snapshot);
+        deal(address(PATH_USD), alice, 7e6);
+        assertEq(PATH_USD.balanceOf(alice), 7e6);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "TempoPrecompileStorageTest"]).assert_success().stdout_eq(str![[
+        r#"
+...
+Ran 4 tests for test/TempoPrecompileStorage.t.sol:TempoPrecompileStorageTest
+[PASS] test_accesses_records_precompile_reads() ([GAS])
+[PASS] test_accesses_records_precompile_writes() ([GAS])
+[PASS] test_deal_tip20() ([GAS])
+[PASS] test_deal_tip20_after_revert_to_state() ([GAS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#
+    ]]);
 }

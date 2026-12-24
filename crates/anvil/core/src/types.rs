@@ -1,8 +1,7 @@
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_rpc_types::TransactionRequest;
-use alloy_serde::WithOtherFields;
-use foundry_common::serde_helpers::deserialize_number;
+use alloy_serde::{WithOtherFields, json_rpc};
 use serde::{Deserialize, Serialize};
 
 /// Represents the options used in `anvil_reorg`
@@ -109,6 +108,24 @@ pub struct TempoTokenMint {
     /// The account receiving the tokens.
     pub to: Address,
     /// The amount in the token's smallest units.
-    #[serde(deserialize_with = "deserialize_number")]
+    #[serde(deserialize_with = "json_rpc::deserialize")]
     pub amount: U256,
+}
+
+/// Whether a transaction is known to the node, as reported by `base_transactionStatus`.
+#[cfg(feature = "base")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BaseTransactionStatus {
+    /// The transaction is neither in the pool nor mined.
+    Unknown,
+    /// The transaction is in the pool or mined.
+    Known,
+}
+
+/// The response of `base_transactionStatus`.
+#[cfg(feature = "base")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseTransactionStatusResponse {
+    /// The status of the queried transaction.
+    pub status: BaseTransactionStatus,
 }

@@ -3,10 +3,10 @@
 use crate::utils::http_provider_with_signer;
 use alloy_consensus::{Sealed, Typed2718};
 use alloy_eips::{Decodable2718, Encodable2718};
-use alloy_network::{EthereumWallet, ReceiptResponse, TransactionBuilder};
+use alloy_network::{AnyNetwork, EthereumWallet, ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, address, b256, keccak256};
 use alloy_provider::{
-    Provider,
+    PendingTransactionBuilder, Provider,
     ext::{DebugApi, TxPoolApi},
 };
 use alloy_rpc_types::{
@@ -53,6 +53,17 @@ sol! {
         function timestampMs() external view returns (uint64);
         function setTimestampMillisPart(uint16 timestampMillisPart) external;
     }
+}
+
+fn base(upgrade: BaseUpgrade) -> NodeConfig {
+    NodeConfig::test_base().with_hardfork(Some(upgrade.into()))
+}
+
+async fn send_envelope(
+    provider: &RetryProvider,
+    envelope: &FoundryTxEnvelope,
+) -> PendingTransactionBuilder<AnyNetwork> {
+    provider.send_raw_transaction(&envelope.encoded_2718()).await.unwrap()
 }
 
 fn eip8130_envelope_with(
@@ -256,8 +267,7 @@ fn eip8130_simulation_request_with_call(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_node_info_and_call_use_native_evm() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Beryl)).await;
     let provider = handle.http_provider();
 
     let node_info = api.anvil_node_info().await.unwrap();
@@ -281,9 +291,7 @@ async fn base_node_info_and_call_use_native_evm() {
 #[tokio::test(flavor = "multi_thread")]
 async fn base_activation_admin_override_is_used() {
     let admin = Address::repeat_byte(0xaa);
-    let config = NodeConfig::test_base()
-        .with_hardfork(Some(BaseUpgrade::Beryl.into()))
-        .with_base_activation_admin(Some(admin));
+    let config = base(BaseUpgrade::Beryl).with_base_activation_admin(Some(admin));
     let (_api, handle) = spawn(config).await;
     let output = handle
         .http_provider()
@@ -301,8 +309,7 @@ async fn base_activation_admin_override_is_used() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_azul_excludes_beryl_precompiles() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Azul.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Azul)).await;
     let output = handle
         .http_provider()
         .call(
@@ -331,13 +338,12 @@ async fn base_anvil_node_info_infers_native_network() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_fork_call_and_trace_use_native_evm() {
-    let source_config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()));
+    let source_config = base(BaseUpgrade::Beryl);
     let (source_api, source_handle) = spawn(source_config).await;
     source_api.mine_one().await.unwrap();
     // The fork resolves Base mainnet's current upgrade (Denim), which seeds no activation admin,
     // and the local source never wrote one to storage, so pin it explicitly.
-    let target_config = NodeConfig::test_base()
-        .with_hardfork(Some(BaseUpgrade::Beryl.into()))
+    let target_config = base(BaseUpgrade::Beryl)
         .with_base_activation_admin(Some(MAINNET_BERYL_ACTIVATION_ADMIN))
         .with_eth_rpc_url(Some(source_handle.http_endpoint()));
     let (_target_api, target_handle) = spawn(target_config).await;
@@ -362,8 +368,7 @@ async fn base_fork_call_and_trace_use_native_evm() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_standalone_mines_ordinary_transaction() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Beryl)).await;
     let accounts: Vec<_> = handle.dev_wallets().collect();
     let from = accounts[0].address();
     let to = accounts[1].address();
@@ -391,13 +396,14 @@ async fn base_standalone_mines_ordinary_transaction() {
     assert_eq!(receipt.from(), from);
     assert_eq!(receipt.to(), Some(to));
     assert_eq!(provider.get_balance(to).await.unwrap(), before + value);
-    assert!(provider.get_balance(Predeploys::L1_FEE_VAULT).await.unwrap() > U256::ZERO);
+    let l1_fee_vault = provider.get_balance(Predeploys::L1_FEE_VAULT).await.unwrap();
+    assert!(l1_fee_vault > U256::ZERO);
+    assert_eq!(receipt.other.get_deserialized::<U256>("l1Fee").unwrap().unwrap(), l1_fee_vault);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_standalone_denim_initializes_base_time() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Denim)).await;
     let provider = handle.http_provider();
 
     assert!(!provider.get_code_at(Predeploys::BASE_TIME).await.unwrap().is_empty());
@@ -447,8 +453,7 @@ async fn base_standalone_denim_initializes_base_time() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_standalone_denim_mines_base_time_updates() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Denim)).await;
     let provider = handle.http_provider();
 
     for expected_millis_part in [200, 400, 600, 800, 0] {
@@ -472,8 +477,7 @@ async fn base_standalone_denim_mines_base_time_updates() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_standalone_denim_system_transactions_are_valid() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Denim)).await;
     let provider = handle.http_provider();
 
     api.mine_one().await.unwrap();
@@ -532,8 +536,7 @@ async fn base_standalone_denim_system_transactions_are_valid() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_standalone_denim_pending_state_includes_system_transactions() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Denim)).await;
     let provider = handle.http_provider();
     let call = WithOtherFields::new(
         TransactionRequest::default()
@@ -558,7 +561,7 @@ async fn base_standalone_denim_pending_state_includes_system_transactions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_fork_denim_preserves_l1_fee_state() {
-    let source_config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()));
+    let source_config = base(BaseUpgrade::Beryl);
     let (source_api, source_handle) = spawn(source_config).await;
     // Give the source chain L1 fee parameters that differ from the standalone defaults.
     for slot in 0..9u64 {
@@ -577,9 +580,8 @@ async fn base_fork_denim_preserves_l1_fee_state() {
         source_handle.http_provider().get_code_at(Predeploys::BASE_TIME).await.unwrap().is_empty()
     );
 
-    let target_config = NodeConfig::test_base()
-        .with_hardfork(Some(BaseUpgrade::Denim.into()))
-        .with_eth_rpc_url(Some(source_handle.http_endpoint()));
+    let target_config =
+        base(BaseUpgrade::Denim).with_eth_rpc_url(Some(source_handle.http_endpoint()));
     let (target_api, target_handle) = spawn(target_config).await;
     let provider = target_handle.http_provider();
 
@@ -621,8 +623,7 @@ async fn base_fork_denim_preserves_l1_fee_state() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_standalone_mines_deposit_transaction() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Beryl)).await;
     let provider = handle.http_provider();
     let accounts: Vec<_> = handle.dev_wallets().collect();
     let from = accounts[0].address();
@@ -642,7 +643,7 @@ async fn base_standalone_mines_deposit_transaction() {
         input: Bytes::new(),
     }));
 
-    let pending = provider.send_raw_transaction(&envelope.encoded_2718()).await.unwrap();
+    let pending = send_envelope(&provider, &envelope).await;
     let receipt = pending.get_receipt().await.unwrap();
 
     assert!(receipt.status());
@@ -652,8 +653,7 @@ async fn base_standalone_mines_deposit_transaction() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_standalone_includes_failed_deposit_transaction() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Beryl)).await;
     let provider = handle.http_provider();
     let from = handle.dev_wallets().next().unwrap().address();
     let target = Address::repeat_byte(0xcc);
@@ -670,13 +670,7 @@ async fn base_standalone_includes_failed_deposit_transaction() {
         input: Bytes::new(),
     }));
 
-    let receipt = provider
-        .send_raw_transaction(&envelope.encoded_2718())
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send_envelope(&provider, &envelope).await.get_receipt().await.unwrap();
 
     assert!(!receipt.status());
     assert_eq!(provider.get_balance(from).await.unwrap(), sender_before + U256::from(1_000));
@@ -685,8 +679,7 @@ async fn base_standalone_includes_failed_deposit_transaction() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_call_and_estimate_are_read_only() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let sender = handle.dev_wallets().next().unwrap().address();
     let request = eip8130_simulation_request(sender);
@@ -707,8 +700,7 @@ async fn base_eip8130_call_and_estimate_are_read_only() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_estimate_includes_sponsored_payer_auth() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let wallets: Vec<_> = handle.dev_wallets().collect();
     let sender = wallets[0].address();
@@ -734,8 +726,7 @@ async fn base_eip8130_estimate_includes_sponsored_payer_auth() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_simulation_and_nonce_key_are_rejected_before_everest() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Cobalt.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Cobalt)).await;
     let provider = handle.http_provider();
     let sender = handle.dev_wallets().next().unwrap().address();
 
@@ -761,8 +752,7 @@ async fn base_eip8130_simulation_and_nonce_key_are_rejected_before_everest() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_estimate_validates_sender() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let wallets: Vec<_> = handle.dev_wallets().collect();
     let sender = wallets[0].address();
@@ -814,8 +804,7 @@ async fn base_eip8130_estimate_validates_sender() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_estimate_surfaces_phase_revert() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let sender = handle.dev_wallets().next().unwrap().address();
     let target = Address::repeat_byte(0xee);
@@ -829,8 +818,7 @@ async fn base_eip8130_estimate_surfaces_phase_revert() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_debug_trace_call_inspects_protocol_calls() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let sender = handle.dev_wallets().next().unwrap().address();
     let target = address!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee01");
@@ -856,26 +844,23 @@ async fn base_eip8130_debug_trace_call_inspects_protocol_calls() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_debug_trace_transaction_inspects_protocol_calls() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
     let target = address!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee02");
     api.anvil_set_code(target, Bytes::from_static(&[0x60, 0x01, 0x50, 0x00])).await.unwrap();
-    let receipt = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with(
-                &signer,
-                vec![vec![Call { to: target, value: U256::ZERO, data: Bytes::new() }]],
-                Bytes::new(),
-            )
-            .encoded_2718(),
-        )
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send_envelope(
+        &provider,
+        &eip8130_envelope_with(
+            &signer,
+            vec![vec![Call { to: target, value: U256::ZERO, data: Bytes::new() }]],
+            Bytes::new(),
+        ),
+    )
+    .await
+    .get_receipt()
+    .await
+    .unwrap();
 
     let trace = provider
         .debug_trace_transaction(
@@ -894,8 +879,7 @@ async fn base_eip8130_debug_trace_transaction_inspects_protocol_calls() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_nonce_key_rpc_reads_channel_state() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let sender = handle.dev_wallets().next().unwrap().address();
     let nonce_key = U256::from(7);
@@ -929,8 +913,7 @@ async fn base_eip8130_nonce_key_rpc_reads_channel_state() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_txpool_keeps_independent_nonce_channels() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
@@ -938,16 +921,10 @@ async fn base_eip8130_txpool_keeps_independent_nonce_channels() {
     let first_key = U256::ONE;
     let second_key = U256::from(2);
 
-    let first = provider
-        .send_raw_transaction(&eip8130_envelope_with_nonce(&signer, first_key, 0, 0).encoded_2718())
-        .await
-        .unwrap();
-    let second = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce(&signer, second_key, 0, 0).encoded_2718(),
-        )
-        .await
-        .unwrap();
+    let first =
+        send_envelope(&provider, &eip8130_envelope_with_nonce(&signer, first_key, 0, 0)).await;
+    let second =
+        send_envelope(&provider, &eip8130_envelope_with_nonce(&signer, second_key, 0, 0)).await;
     let status = provider.txpool_status().await.unwrap();
     assert_eq!(status.pending, 2);
     let content = provider.txpool_content().await.unwrap();
@@ -970,40 +947,35 @@ async fn base_eip8130_txpool_keeps_independent_nonce_channels() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_txpool_orders_channel_heads_by_fee() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
 
-    let low = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce_and_fees(
-                &signer,
-                U256::ONE,
-                0,
-                0,
-                1_000_000_000,
-                1_000_000_000,
-            )
-            .encoded_2718(),
-        )
-        .await
-        .unwrap();
-    let high = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce_and_fees(
-                &signer,
-                U256::from(2),
-                0,
-                0,
-                2_000_000_000,
-                2_000_000_000,
-            )
-            .encoded_2718(),
-        )
-        .await
-        .unwrap();
+    let low = send_envelope(
+        &provider,
+        &eip8130_envelope_with_nonce_and_fees(
+            &signer,
+            U256::ONE,
+            0,
+            0,
+            1_000_000_000,
+            1_000_000_000,
+        ),
+    )
+    .await;
+    let high = send_envelope(
+        &provider,
+        &eip8130_envelope_with_nonce_and_fees(
+            &signer,
+            U256::from(2),
+            0,
+            0,
+            2_000_000_000,
+            2_000_000_000,
+        ),
+    )
+    .await;
 
     api.mine_one().await.unwrap();
     let high = high.get_receipt().await.unwrap();
@@ -1015,26 +987,21 @@ async fn base_eip8130_txpool_orders_channel_heads_by_fee() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_txpool_promotes_filled_channel_gap() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
     let sender = signer.address();
     let nonce_key = U256::from(11);
 
-    let sequence_one = provider
-        .send_raw_transaction(&eip8130_envelope_with_nonce(&signer, nonce_key, 1, 0).encoded_2718())
-        .await
-        .unwrap();
+    let sequence_one =
+        send_envelope(&provider, &eip8130_envelope_with_nonce(&signer, nonce_key, 1, 0)).await;
     let status = provider.txpool_status().await.unwrap();
     assert_eq!(status.pending, 0);
     assert_eq!(status.queued, 1);
 
-    let sequence_zero = provider
-        .send_raw_transaction(&eip8130_envelope_with_nonce(&signer, nonce_key, 0, 0).encoded_2718())
-        .await
-        .unwrap();
+    let sequence_zero =
+        send_envelope(&provider, &eip8130_envelope_with_nonce(&signer, nonce_key, 0, 0)).await;
     let status = provider.txpool_status().await.unwrap();
     assert_eq!(status.pending, 2);
     assert_eq!(status.queued, 0);
@@ -1053,8 +1020,7 @@ async fn base_eip8130_txpool_promotes_filled_channel_gap() {
 // an ordinary transaction queued behind one is kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_set_nonce_keeps_queued_successor() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let accounts = handle.dev_wallets().collect::<Vec<_>>();
@@ -1070,12 +1036,8 @@ async fn base_eip8130_set_nonce_keeps_queued_successor() {
         )
     };
 
-    provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce(&signer, U256::ZERO, 5, 0).encoded_2718(),
-        )
+    send_envelope(&provider, &eip8130_envelope_with_nonce(&signer, U256::ZERO, 5, 0))
         .await
-        .unwrap()
         .tx_hash();
     let successor = provider.send_transaction(transfer(6)).await.unwrap();
     api.anvil_set_nonce(sender, U256::from(5)).await.unwrap();
@@ -1090,19 +1052,16 @@ async fn base_eip8130_set_nonce_keeps_queued_successor() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_txpool_enforces_lane_replacement_price() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
     let nonce_key = U256::from(12);
-    let original = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce_and_fee(&signer, nonce_key, 0, 0, 1_000_000_000)
-                .encoded_2718(),
-        )
-        .await
-        .unwrap();
+    let original = send_envelope(
+        &provider,
+        &eip8130_envelope_with_nonce_and_fee(&signer, nonce_key, 0, 0, 1_000_000_000),
+    )
+    .await;
     let original_hash = *original.tx_hash();
     let error = provider
         .send_raw_transaction(
@@ -1114,13 +1073,11 @@ async fn base_eip8130_txpool_enforces_lane_replacement_price() {
     assert!(error.to_string().contains("replacement transaction underpriced"), "{error}");
     assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 
-    let replacement = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce_and_fee(&signer, nonce_key, 0, 0, 2_000_000_000)
-                .encoded_2718(),
-        )
-        .await
-        .unwrap();
+    let replacement = send_envelope(
+        &provider,
+        &eip8130_envelope_with_nonce_and_fee(&signer, nonce_key, 0, 0, 2_000_000_000),
+    )
+    .await;
     let replacement_hash = *replacement.tx_hash();
     assert_ne!(original_hash, replacement_hash);
     assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
@@ -1134,55 +1091,47 @@ async fn base_eip8130_txpool_enforces_lane_replacement_price() {
 async fn base_eip8130_txpool_replaces_nonce_free_by_replay_id() {
     let genesis_timestamp =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let config = NodeConfig::test_base()
-        .with_hardfork(Some(BaseUpgrade::Zenith.into()))
-        .with_genesis_timestamp(Some(genesis_timestamp));
+    let config = base(BaseUpgrade::Zenith).with_genesis_timestamp(Some(genesis_timestamp));
     let (api, handle) = spawn(config).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
     let now = api.anvil_node_info().await.unwrap().current_block_timestamp;
     let valid_before = (now + 10) * 1_000;
-    let original = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce_and_fee(
-                &signer,
-                TxBaseConstants::NONCE_KEY_MAX,
-                0,
-                valid_before,
-                1_000_000_000,
-            )
-            .encoded_2718(),
-        )
-        .await
-        .unwrap();
+    let original = send_envelope(
+        &provider,
+        &eip8130_envelope_with_nonce_and_fee(
+            &signer,
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            valid_before,
+            1_000_000_000,
+        ),
+    )
+    .await;
     let original_hash = *original.tx_hash();
-    let replacement = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce_and_fee(
-                &signer,
-                TxBaseConstants::NONCE_KEY_MAX,
-                0,
-                valid_before,
-                2_000_000_000,
-            )
-            .encoded_2718(),
-        )
-        .await
-        .unwrap();
-    let independent = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce_and_fee(
-                &signer,
-                TxBaseConstants::NONCE_KEY_MAX,
-                0,
-                valid_before + 1,
-                1_000_000_000,
-            )
-            .encoded_2718(),
-        )
-        .await
-        .unwrap();
+    let replacement = send_envelope(
+        &provider,
+        &eip8130_envelope_with_nonce_and_fee(
+            &signer,
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            valid_before,
+            2_000_000_000,
+        ),
+    )
+    .await;
+    let independent = send_envelope(
+        &provider,
+        &eip8130_envelope_with_nonce_and_fee(
+            &signer,
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            valid_before + 1,
+            1_000_000_000,
+        ),
+    )
+    .await;
     let replacement_hash = *replacement.tx_hash();
     let independent_hash = *independent.tx_hash();
     assert_eq!(provider.txpool_status().await.unwrap().pending, 2);
@@ -1197,29 +1146,25 @@ async fn base_eip8130_txpool_replaces_nonce_free_by_replay_id() {
 async fn base_eip8130_rejects_mined_nonce_free_replay_at_admission() {
     let genesis_timestamp =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let config = NodeConfig::test_base()
-        .with_hardfork(Some(BaseUpgrade::Zenith.into()))
-        .with_genesis_timestamp(Some(genesis_timestamp));
+    let config = base(BaseUpgrade::Zenith).with_genesis_timestamp(Some(genesis_timestamp));
     let (_api, handle) = spawn(config).await;
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
     let valid_before = (genesis_timestamp + 20) * 1_000;
-    provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce_and_fee(
-                &signer,
-                TxBaseConstants::NONCE_KEY_MAX,
-                0,
-                valid_before,
-                1_000_000_000,
-            )
-            .encoded_2718(),
-        )
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send_envelope(
+        &provider,
+        &eip8130_envelope_with_nonce_and_fee(
+            &signer,
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            valid_before,
+            1_000_000_000,
+        ),
+    )
+    .await
+    .get_receipt()
+    .await
+    .unwrap();
 
     let error = provider
         .send_raw_transaction(
@@ -1240,20 +1185,17 @@ async fn base_eip8130_rejects_mined_nonce_free_replay_at_admission() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_txpool_drops_expired_nonce_free_transaction() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
     let now = api.anvil_node_info().await.unwrap().current_block_timestamp;
     let valid_before = (now + 1) * 1_000;
-    let pending = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce(&signer, TxBaseConstants::NONCE_KEY_MAX, 0, valid_before)
-                .encoded_2718(),
-        )
-        .await
-        .unwrap();
+    let pending = send_envelope(
+        &provider,
+        &eip8130_envelope_with_nonce(&signer, TxBaseConstants::NONCE_KEY_MAX, 0, valid_before),
+    )
+    .await;
     let hash = *pending.tx_hash();
 
     api.evm_increase_time(U256::from(2)).await.unwrap();
@@ -1267,18 +1209,15 @@ async fn base_eip8130_txpool_drops_expired_nonce_free_transaction() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_snapshot_revert_restores_channel_nonce() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
     let sender = signer.address();
     let nonce_key = U256::from(13);
     let snapshot = api.evm_snapshot().await.unwrap();
 
-    provider
-        .send_raw_transaction(&eip8130_envelope_with_nonce(&signer, nonce_key, 0, 0).encoded_2718())
+    send_envelope(&provider, &eip8130_envelope_with_nonce(&signer, nonce_key, 0, 0))
         .await
-        .unwrap()
         .get_receipt()
         .await
         .unwrap();
@@ -1296,32 +1235,24 @@ async fn base_eip8130_snapshot_revert_restores_channel_nonce() {
     assert_eq!(nonce, U256::ZERO);
 
     let valid_before = (api.anvil_node_info().await.unwrap().current_block_timestamp + 100) * 1_000;
-    let receipt = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce(&signer, nonce_key, 0, valid_before).encoded_2718(),
-        )
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt =
+        send_envelope(&provider, &eip8130_envelope_with_nonce(&signer, nonce_key, 0, valid_before))
+            .await
+            .get_receipt()
+            .await
+            .unwrap();
     assert!(receipt.status());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_snapshot_revert_clears_pending_transactions() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
     let snapshot = api.evm_snapshot().await.unwrap();
-    let _pending = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce(&signer, U256::from(15), 0, 0).encoded_2718(),
-        )
-        .await
-        .unwrap();
+    let _pending =
+        send_envelope(&provider, &eip8130_envelope_with_nonce(&signer, U256::from(15), 0, 0)).await;
     assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 
     assert!(api.evm_revert(snapshot).await.unwrap());
@@ -1333,17 +1264,12 @@ async fn base_eip8130_snapshot_revert_clears_pending_transactions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_state_cheat_clears_pending_transactions() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
-    let _pending = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_nonce(&signer, U256::from(16), 0, 0).encoded_2718(),
-        )
-        .await
-        .unwrap();
+    let _pending =
+        send_envelope(&provider, &eip8130_envelope_with_nonce(&signer, U256::from(16), 0, 0)).await;
     assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 
     api.anvil_set_balance(signer.address(), U256::ONE).await.unwrap();
@@ -1355,8 +1281,7 @@ async fn base_eip8130_state_cheat_clears_pending_transactions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_standalone_mines_eip8130_transaction() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
     let sender = signer.address();
@@ -1364,13 +1289,7 @@ async fn base_standalone_mines_eip8130_transaction() {
     assert_eq!(provider.get_code_at(NONCE_MANAGER).await.unwrap().as_ref(), &[0xef]);
     let envelope = eip8130_envelope(&signer);
 
-    let receipt = provider
-        .send_raw_transaction(&envelope.encoded_2718())
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send_envelope(&provider, &envelope).await.get_receipt().await.unwrap();
 
     assert!(receipt.status());
     let receipt_json = serde_json::to_value(&receipt).unwrap();
@@ -1387,17 +1306,10 @@ async fn base_standalone_mines_eip8130_transaction() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_rejects_protocol_nonce_replay_at_admission() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
-    provider
-        .send_raw_transaction(&eip8130_envelope(&signer).encoded_2718())
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    send_envelope(&provider, &eip8130_envelope(&signer)).await.get_receipt().await.unwrap();
 
     let error = provider
         .send_raw_transaction(
@@ -1411,8 +1323,7 @@ async fn base_eip8130_rejects_protocol_nonce_replay_at_admission() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_rejects_invalid_auth_at_admission() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
 
@@ -1433,8 +1344,7 @@ async fn base_eip8130_rejects_invalid_auth_at_admission() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_receipt_reports_phase_statuses_and_metadata() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
     let sender = signer.address();
@@ -1446,13 +1356,7 @@ async fn base_eip8130_receipt_reports_phase_statuses_and_metadata() {
         Bytes::from_static(&[0xaa]),
     );
 
-    let receipt = provider
-        .send_raw_transaction(&envelope.encoded_2718())
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send_envelope(&provider, &envelope).await.get_receipt().await.unwrap();
     let value = serde_json::to_value(receipt).unwrap();
 
     assert_eq!(value["phaseStatuses"], serde_json::json!(["0x1"]));
@@ -1462,18 +1366,15 @@ async fn base_eip8130_receipt_reports_phase_statuses_and_metadata() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_sponsored_receipt_reports_payer() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let sender = PrivateKeySigner::from_bytes(&B256::with_last_byte(0x42)).unwrap();
     let payer = handle.dev_wallets().next().unwrap().clone();
     assert_eq!(provider.get_balance(sender.address()).await.unwrap(), U256::ZERO);
     let payer_before = provider.get_balance(payer.address()).await.unwrap();
 
-    let receipt = provider
-        .send_raw_transaction(&sponsored_eip8130_envelope(&sender, &payer).encoded_2718())
+    let receipt = send_envelope(&provider, &sponsored_eip8130_envelope(&sender, &payer))
         .await
-        .unwrap()
         .get_receipt()
         .await
         .unwrap();
@@ -1487,8 +1388,7 @@ async fn base_eip8130_sponsored_receipt_reports_payer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_sponsored_tx_rejects_unfunded_payer() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let sender = handle.dev_wallets().next().unwrap().clone();
     let payer = PrivateKeySigner::from_bytes(&B256::with_last_byte(0x43)).unwrap();
@@ -1504,20 +1404,17 @@ async fn base_eip8130_sponsored_tx_rejects_unfunded_payer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_txpool_reserves_pending_payer_balance() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let sender = PrivateKeySigner::from_bytes(&B256::with_last_byte(0x44)).unwrap();
     let payer = handle.dev_wallets().next().unwrap().clone();
     api.anvil_set_balance(payer.address(), U256::from(300_000_000_000_000u64)).await.unwrap();
-    let _first = provider
-        .send_raw_transaction(
-            &sponsored_eip8130_envelope_with_nonce(&sender, &payer, U256::from(30), 0)
-                .encoded_2718(),
-        )
-        .await
-        .unwrap();
+    let _first = send_envelope(
+        &provider,
+        &sponsored_eip8130_envelope_with_nonce(&sender, &payer, U256::from(30), 0),
+    )
+    .await;
 
     let error = provider
         .send_raw_transaction(
@@ -1531,10 +1428,61 @@ async fn base_eip8130_txpool_reserves_pending_payer_balance() {
     assert_eq!(provider.txpool_status().await.unwrap().pending, 1);
 }
 
+// An expired transaction waiting for a lower base fee leaves the pool with the next block, freeing
+// its lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn base_eip8130_expired_waiting_transaction_leaves_the_pool() {
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
+    let provider = handle.http_provider();
+    let mut wallets = handle.dev_wallets();
+    let signer = wallets.next().unwrap();
+    let other = wallets.next().unwrap().address();
+    api.anvil_set_mining_paused(true).await.unwrap();
+    let now = api.anvil_node_info().await.unwrap().current_block_timestamp;
+    let _expired = send_envelope(
+        &provider,
+        &eip8130_envelope_with_nonce_and_fees(
+            &signer,
+            U256::from(30),
+            0,
+            (now + 1) * 1_000,
+            1_000_000_000,
+            1_000_000_000,
+        ),
+    )
+    .await;
+    api.anvil_set_next_block_base_fee_per_gas(U256::from(40_000_000_000u64)).await.unwrap();
+    api.anvil_set_mining_paused(false).await.unwrap();
+
+    // The first block past its expiry drops the underpriced transaction.
+    api.evm_increase_time(U256::from(2)).await.unwrap();
+    let tx = TransactionRequest::default()
+        .from(other)
+        .to(other)
+        .max_fee_per_gas(100_000_000_000)
+        .max_priority_fee_per_gas(1_000_000_000);
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    assert_eq!(provider.txpool_status().await.unwrap().pending, 0);
+
+    // Its lane takes a new transaction with the same tip instead of rejecting it as an underpriced
+    // replacement.
+    let _fresh = send_envelope(
+        &provider,
+        &eip8130_envelope_with_nonce_and_fees(
+            &signer,
+            U256::from(30),
+            0,
+            0,
+            40_000_000_000,
+            1_000_000_000,
+        ),
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_receipt_reports_partial_phase_revert() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
     let success = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1");
@@ -1552,13 +1500,7 @@ async fn base_eip8130_receipt_reports_partial_phase_revert() {
         Bytes::new(),
     );
 
-    let receipt = provider
-        .send_raw_transaction(&envelope.encoded_2718())
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send_envelope(&provider, &envelope).await.get_receipt().await.unwrap();
     let value = serde_json::to_value(receipt).unwrap();
 
     assert_eq!(value["status"], "0x0");
@@ -1567,8 +1509,7 @@ async fn base_eip8130_receipt_reports_partial_phase_revert() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_eip8130_same_block_receipts_keep_phase_statuses_isolated() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let signer = handle.dev_wallets().next().unwrap().clone();
@@ -1578,31 +1519,27 @@ async fn base_eip8130_same_block_receipts_keep_phase_statuses_isolated() {
     api.anvil_set_code(reverter, Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xfd]))
         .await
         .unwrap();
-    let first = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_channel_calls(
-                &signer,
-                U256::from(20),
-                vec![vec![Call { to: success, value: U256::ZERO, data: Bytes::new() }]],
-            )
-            .encoded_2718(),
-        )
-        .await
-        .unwrap();
-    let second = provider
-        .send_raw_transaction(
-            &eip8130_envelope_with_channel_calls(
-                &signer,
-                U256::from(21),
-                vec![
-                    vec![Call { to: success, value: U256::ZERO, data: Bytes::new() }],
-                    vec![Call { to: reverter, value: U256::ZERO, data: Bytes::new() }],
-                ],
-            )
-            .encoded_2718(),
-        )
-        .await
-        .unwrap();
+    let first = send_envelope(
+        &provider,
+        &eip8130_envelope_with_channel_calls(
+            &signer,
+            U256::from(20),
+            vec![vec![Call { to: success, value: U256::ZERO, data: Bytes::new() }]],
+        ),
+    )
+    .await;
+    let second = send_envelope(
+        &provider,
+        &eip8130_envelope_with_channel_calls(
+            &signer,
+            U256::from(21),
+            vec![
+                vec![Call { to: success, value: U256::ZERO, data: Bytes::new() }],
+                vec![Call { to: reverter, value: U256::ZERO, data: Bytes::new() }],
+            ],
+        ),
+    )
+    .await;
 
     api.mine_one().await.unwrap();
     let first = serde_json::to_value(first.get_receipt().await.unwrap()).unwrap();
@@ -1614,8 +1551,7 @@ async fn base_eip8130_same_block_receipts_keep_phase_statuses_isolated() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_beryl_rejects_eip8130_transaction() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Beryl)).await;
     let signer = handle.dev_wallets().next().unwrap().clone();
 
     let err = handle
@@ -1673,8 +1609,7 @@ async fn base_time_ms(provider: &RetryProvider, block: BlockId) -> u64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_denim_interval_cadence() {
-    let config = NodeConfig::test_base()
-        .with_hardfork(Some(BaseUpgrade::Denim.into()))
+    let config = base(BaseUpgrade::Denim)
         .with_genesis_timestamp(Some(1_000u64))
         .with_genesis_block_number(Some(17u64))
         .with_blocktime(Some(Duration::from_millis(200)));
@@ -1694,9 +1629,7 @@ async fn base_denim_interval_cadence() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_fork_denim_continues_every_parent_phase() {
-    let config = NodeConfig::test_base()
-        .with_hardfork(Some(BaseUpgrade::Denim.into()))
-        .with_genesis_block_number(Some(2u64));
+    let config = base(BaseUpgrade::Denim).with_genesis_block_number(Some(2u64));
     let (source_api, source_handle) = spawn(config).await;
     let admin = B256::from(U256::from(0x1234));
     source_api
@@ -1706,9 +1639,7 @@ async fn base_fork_denim_continues_every_parent_phase() {
     let source_provider = source_handle.http_provider();
     for _ in 0..5 {
         let before = base_time_ms(&source_provider, BlockId::latest()).await;
-        let config = NodeConfig::test_base()
-            .with_hardfork(Some(BaseUpgrade::Denim.into()))
-            .with_eth_rpc_url(Some(source_handle.http_endpoint()));
+        let config = base(BaseUpgrade::Denim).with_eth_rpc_url(Some(source_handle.http_endpoint()));
         let (api, handle) = spawn(config).await;
         let provider = handle.http_provider();
         assert_eq!(
@@ -1731,9 +1662,7 @@ async fn base_fork_denim_continues_every_parent_phase() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_denim_time_controls_and_state_restore() {
-    let config = NodeConfig::test_base()
-        .with_hardfork(Some(BaseUpgrade::Denim.into()))
-        .with_genesis_timestamp(Some(1_000u64));
+    let config = base(BaseUpgrade::Denim).with_genesis_timestamp(Some(1_000u64));
     let (api, handle) = spawn(config).await;
     let provider = handle.http_provider();
     for _ in 0..4 {
@@ -1766,8 +1695,7 @@ async fn base_denim_time_controls_and_state_restore() {
     assert_eq!(base_time_ms(&provider, BlockId::latest()).await, 3_000_800);
 
     let dump = api.anvil_dump_state(Some(true)).await.unwrap();
-    let (loaded_api, loaded_handle) =
-        spawn(NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()))).await;
+    let (loaded_api, loaded_handle) = spawn(base(BaseUpgrade::Denim)).await;
     loaded_api.anvil_load_state(dump).await.unwrap();
     loaded_api.mine_one().await.unwrap();
     assert_eq!(base_time_ms(&loaded_handle.http_provider(), BlockId::latest()).await, 3_001_000);
@@ -1775,9 +1703,7 @@ async fn base_denim_time_controls_and_state_restore() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_denim_failed_deposit_preserves_state_and_time_override() {
-    let config = NodeConfig::test_base()
-        .with_hardfork(Some(BaseUpgrade::Denim.into()))
-        .with_genesis_timestamp(Some(1_000u64));
+    let config = base(BaseUpgrade::Denim).with_genesis_timestamp(Some(1_000u64));
     let (api, handle) = spawn(config).await;
     let provider = handle.http_provider();
     let code = provider.get_code_at(Predeploys::BASE_TIME).await.unwrap();
@@ -1802,8 +1728,7 @@ async fn base_denim_failed_deposit_preserves_state_and_time_override() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_denim_system_deposits_do_not_retry_unfittable_transaction() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Denim)).await;
     let accounts: Vec<_> = handle.dev_wallets().collect();
     let signer: EthereumWallet = accounts[0].clone().into();
     let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
@@ -1840,9 +1765,7 @@ async fn base_denim_system_deposits_do_not_retry_unfittable_transaction() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_denim_memory_reset_reinstalls_base_time() {
-    let config = NodeConfig::test_base()
-        .with_hardfork(Some(BaseUpgrade::Denim.into()))
-        .with_genesis_timestamp(Some(1_000u64));
+    let config = base(BaseUpgrade::Denim).with_genesis_timestamp(Some(1_000u64));
     let (api, handle) = spawn(config).await;
     let provider = handle.http_provider();
     api.mine_one().await.unwrap();
@@ -1856,13 +1779,11 @@ async fn base_denim_memory_reset_reinstalls_base_time() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_denim_load_pre_denim_state_installs_base_time() {
-    let (source, _source_handle) =
-        spawn(NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()))).await;
+    let (source, _source_handle) = spawn(base(BaseUpgrade::Beryl)).await;
     source.mine_one().await.unwrap();
     let dump = source.anvil_dump_state(Some(true)).await.unwrap();
 
-    let (api, handle) =
-        spawn(NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()))).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Denim)).await;
     let provider = handle.http_provider();
     api.anvil_load_state(dump).await.unwrap();
     let parent = provider.get_block(BlockId::latest()).await.unwrap().unwrap().header.timestamp;
@@ -1878,7 +1799,7 @@ async fn base_denim_load_pre_denim_state_installs_base_time() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_denim_rejected_state_load_is_atomic() {
-    let config = || NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()));
+    let config = || base(BaseUpgrade::Denim);
     let sentinel = Address::repeat_byte(0x77);
 
     let (source, _source_handle) = spawn(config()).await;
@@ -1910,11 +1831,9 @@ async fn base_denim_rejected_state_load_is_atomic() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_inferred_denim_fork_resets_to_pre_denim() {
-    let (denim, denim_handle) =
-        spawn(NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()))).await;
+    let (denim, denim_handle) = spawn(base(BaseUpgrade::Denim)).await;
     denim.mine_one().await.unwrap();
-    let (beryl, beryl_handle) =
-        spawn(NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()))).await;
+    let (beryl, beryl_handle) = spawn(base(BaseUpgrade::Beryl)).await;
     beryl.mine_one().await.unwrap();
 
     let (api, handle) =
@@ -1937,11 +1856,9 @@ async fn base_inferred_denim_fork_resets_to_pre_denim() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_fork_denim_rejects_pre_jovian_l1_block() {
-    let (source, source_handle) =
-        spawn(NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()))).await;
+    let (source, source_handle) = spawn(base(BaseUpgrade::Beryl)).await;
     let denim_fork = |block: u64| {
-        NodeConfig::test_base()
-            .with_hardfork(Some(BaseUpgrade::Denim.into()))
+        base(BaseUpgrade::Denim)
             .with_eth_rpc_url(Some(source_handle.http_endpoint()))
             .with_fork_block_number(Some(block))
             .with_no_storage_caching(true)
@@ -1987,8 +1904,7 @@ async fn base_fork_denim_rejects_pre_jovian_l1_block() {
 /// response, which may echo the fork URL.
 #[tokio::test(flavor = "multi_thread")]
 async fn base_denim_fork_reset_omits_upstream_response() {
-    let (source, source_handle) =
-        spawn(NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Beryl.into()))).await;
+    let (source, source_handle) = spawn(base(BaseUpgrade::Beryl)).await;
     source.mine_one().await.unwrap();
     let (fork_url, fail_account) = spawn_rpc_proxy_unreachable_account(
         source_handle.http_endpoint(),
@@ -1996,9 +1912,9 @@ async fn base_denim_fork_reset_omits_upstream_response() {
     )
     .await;
     let (api, _handle) = spawn(
-        NodeConfig::test_base()
-            .with_hardfork(Some(BaseUpgrade::Denim.into()))
+        base(BaseUpgrade::Denim)
             .with_eth_rpc_url(Some(fork_url))
+            .fork_request_retries(Some(0))
             .with_fork_block_number(Some(1u64))
             .with_no_storage_caching(true),
     )
@@ -2019,8 +1935,7 @@ async fn base_denim_fork_reset_omits_upstream_response() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_standalone_denim_pending_receipts_include_system_transactions() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Denim.into()));
-    let (_api, handle) = spawn(config).await;
+    let (_api, handle) = spawn(base(BaseUpgrade::Denim)).await;
     let provider = handle.http_provider();
 
     let block = provider.get_block(BlockId::pending()).await.unwrap().unwrap();
@@ -2034,8 +1949,7 @@ async fn base_standalone_denim_pending_receipts_include_system_transactions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn base_reset_restores_genesis_state() {
-    let config = NodeConfig::test_base().with_hardfork(Some(BaseUpgrade::Zenith.into()));
-    let (api, handle) = spawn(config).await;
+    let (api, handle) = spawn(base(BaseUpgrade::Zenith)).await;
     let provider = handle.http_provider();
     let read_state = async || {
         let mut slots = Vec::new();
@@ -2075,14 +1989,13 @@ async fn base_reset_restores_genesis_state() {
 async fn base_eip8130_fork_drops_expired_tx_after_deferred_fork_error() {
     // Base's own chains don't enable EIP-8130 yet, so the fork runs as a development chain.
     let chain_id = 31337;
-    let config = NodeConfig::test_base()
-        .with_hardfork(Some(BaseUpgrade::Zenith.into()))
-        .with_chain_id(Some(chain_id));
+    let config = base(BaseUpgrade::Zenith).with_chain_id(Some(chain_id));
     let (_source_api, source_handle) = spawn(config.clone()).await;
     let target = Address::random();
     let (fork_url, fail_account) =
         spawn_rpc_proxy_unreachable_account(source_handle.http_endpoint(), target).await;
-    let (api, handle) = spawn(config.with_eth_rpc_url(Some(fork_url))).await;
+    let (api, handle) =
+        spawn(config.with_eth_rpc_url(Some(fork_url)).fork_request_retries(Some(0))).await;
     api.anvil_set_auto_mine(false).await.unwrap();
     let provider = handle.http_provider();
     let now = api.anvil_node_info().await.unwrap().current_block_timestamp;
@@ -2108,8 +2021,7 @@ async fn base_eip8130_fork_drops_expired_tx_after_deferred_fork_error() {
         signature.as_bytes().into(),
         Bytes::new(),
     ));
-    let expiring =
-        *provider.send_raw_transaction(&expiring.encoded_2718()).await.unwrap().tx_hash();
+    let expiring = *send_envelope(&provider, &expiring).await.tx_hash();
 
     // The transfer's recipient read fails upstream, and it pays more, so it runs first.
     fail_account.store(true, Ordering::SeqCst);
@@ -2127,4 +2039,66 @@ async fn base_eip8130_fork_drops_expired_tx_after_deferred_fork_error() {
     let status = provider.txpool_status().await.unwrap();
     assert_eq!((status.pending, status.queued), (1, 0));
     assert!(provider.get_transaction_by_hash(expiring).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn base_transaction_status_reports_pool_and_mined_transactions() {
+    let (api, handle) = spawn(NodeConfig::test_base().with_no_mining(true)).await;
+    let provider = handle.http_provider();
+    let accounts = handle.dev_wallets().collect::<Vec<_>>();
+    let status = |hash: B256| {
+        provider.raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+    };
+    // Forked before the transaction exists, so only its remote ever sees it.
+    let (_fork_api, fork_handle) =
+        spawn(NodeConfig::test_base().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
+    let fork_provider = fork_handle.http_provider();
+    let fork_status = |hash: B256| {
+        fork_provider.raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+    };
+
+    let pending = provider
+        .send_transaction(
+            TransactionRequest::default()
+                .with_from(accounts[0].address())
+                .with_to(accounts[1].address())
+                .with_value(U256::ONE)
+                .into(),
+        )
+        .await
+        .unwrap();
+    let hash = *pending.tx_hash();
+    let known = serde_json::json!({ "status": "Known" });
+    assert_eq!(status(hash).await.unwrap(), known);
+
+    api.mine_one().await.unwrap();
+    assert!(pending.get_receipt().await.unwrap().status());
+    assert_eq!(status(hash).await.unwrap(), known);
+
+    let unknown = serde_json::json!({ "status": "Unknown" });
+    assert_eq!(status(B256::repeat_byte(0x42)).await.unwrap(), unknown);
+    assert_eq!(fork_status(hash).await.unwrap(), unknown);
+
+    // Forked after the transaction was mined, so it is part of this chain's history.
+    let (_fork_api, fork_handle) =
+        spawn(NodeConfig::test_base().with_eth_rpc_url(Some(handle.http_endpoint()))).await;
+    assert_eq!(
+        fork_handle
+            .http_provider()
+            .raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+            .await
+            .unwrap(),
+        known
+    );
+
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let error = handle
+        .http_provider()
+        .raw_request::<_, serde_json::Value>("base_transactionStatus".into(), (hash,))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "server returned an error response: error code -32602: base_transactionStatus is only supported on Base networks"
+    );
 }

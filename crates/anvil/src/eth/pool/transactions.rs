@@ -167,14 +167,7 @@ where
     type Error = eyre::Error;
     fn try_from(value: AnyRpcTransaction) -> Result<Self, Self::Error> {
         let typed_transaction = T::try_from(value).map_err(Into::into)?;
-        let pending_transaction = PendingTransaction::new(typed_transaction)?;
-        Ok(Self {
-            pending_transaction,
-            requires: vec![],
-            provides: vec![],
-            priority: TransactionPriority::default(),
-            is_replay: false,
-        })
+        Ok(Self::new(PendingTransaction::new(typed_transaction)?))
     }
 }
 
@@ -573,6 +566,20 @@ impl<T> ReadyTransactions<T> {
         self.ready_tx.read().get(hash).cloned()
     }
 
+    /// Returns the ready transactions that `f` selects, without ranking them.
+    pub fn select(
+        &self,
+        mut f: impl FnMut(&PoolTransaction<T>) -> bool,
+    ) -> Vec<Arc<PoolTransaction<T>>> {
+        self.ready_tx
+            .read()
+            .values()
+            .map(|tx| &tx.transaction.transaction)
+            .filter(|tx| f(tx))
+            .cloned()
+            .collect()
+    }
+
     pub const fn provided_markers(&self) -> &HashMap<TxMarker, TxHash> {
         &self.provided_markers
     }
@@ -581,12 +588,6 @@ impl<T> ReadyTransactions<T> {
         let id = self.id;
         self.id = self.id.wrapping_add(1);
         id
-    }
-
-    /// Removes the transactions from the ready queue and returns the removed transactions.
-    /// This will also remove all transactions that depend on those.
-    pub fn clear_transactions(&mut self, tx_hashes: &[TxHash]) -> Vec<Arc<PoolTransaction<T>>> {
-        self.remove_with_markers(tx_hashes.to_vec(), None)
     }
 
     /// Removes the transactions that provide the marker

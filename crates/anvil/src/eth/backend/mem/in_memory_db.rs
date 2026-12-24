@@ -2,17 +2,17 @@
 
 use crate::{
     eth::backend::db::{
-        AccountInfo, AccountState, BLOCKHASH_HISTORY, BlockEnv, BlockchainDb, Bytecode, Cache,
+        AccountInfo, AccountState, BLOCK_HASH_HISTORY, BlockEnv, BlockchainDb, Bytecode, Cache,
         CacheDB, DatabaseRef, DatabaseResult, Db, DbAccount, EmptyDb, MaybeForkedDatabase,
         MaybeFullDatabase, RevertStateSnapshotAction, SerializableAccountRecord, SerializableBlock,
         SerializableHistoricalStates, SerializableState, SerializableTransaction, StateDb,
         StateSnapshot, StateSnapshots, cache_block_hash,
     },
-    mem::state::{StateRootCache, state_root},
+    mem::state::{DirtyAccount, StateRootCache, record_dirty_changes, state_root},
 };
 use alloy_primitives::{
     Address, B256, Bytes, U256,
-    map::{AddressMap, B256Map, HashSet},
+    map::{AddressMap, B256Map},
 };
 use evm2::evm::BlockStateAccumulator;
 use imbl::HashMap as PersistentMap;
@@ -73,7 +73,7 @@ impl StateRootDb {
             self.block_hash_head = None;
             return;
         };
-        let min_number = head.saturating_sub(U256::from(BLOCKHASH_HISTORY));
+        let min_number = head.saturating_sub(U256::from(BLOCK_HASH_HISTORY));
         block_hashes.retain(|cached, _| *cached >= min_number && *cached <= head);
         self.block_hash_head = Some(head);
     }
@@ -83,15 +83,9 @@ impl StateRootDb {
 #[derive(Debug, Default)]
 pub(crate) struct HistoricalStateCache {
     state: Option<PersistentStateDb>,
-    dirty: AddressMap<DirtyHistoricalAccount>,
+    dirty: AddressMap<DirtyAccount>,
     /// Disables recording and snapshot caching; set when historical snapshots are never taken.
     disabled: bool,
-}
-
-#[derive(Debug, Default)]
-struct DirtyHistoricalAccount {
-    storage: HashSet<U256>,
-    reset_storage: bool,
 }
 
 impl HistoricalStateCache {
@@ -104,16 +98,7 @@ impl HistoricalStateCache {
         if self.disabled {
             return;
         }
-        for (address, delta) in changes.accounts() {
-            let dirty = self.dirty.entry(address).or_default();
-            dirty.reset_storage |= delta.original.is_none() || delta.current.is_none();
-        }
-        for address in changes.storage_wipes() {
-            self.dirty.entry(address).or_default().reset_storage = true;
-        }
-        for (key, _) in changes.storage() {
-            self.dirty.entry(key.address()).or_default().storage.insert(key.key());
-        }
+        record_dirty_changes(&mut self.dirty, changes);
     }
 
     pub(crate) fn record_account(&mut self, address: Address) {
@@ -136,7 +121,7 @@ impl HistoricalStateCache {
         }
         let Some(state) = &mut self.state else { return };
         if is_next {
-            let min_number = number.saturating_sub(U256::from(BLOCKHASH_HISTORY));
+            let min_number = number.saturating_sub(U256::from(BLOCK_HASH_HISTORY));
             if min_number > U256::ZERO {
                 state.block_hashes.remove(&(min_number - U256::ONE));
             }
@@ -145,7 +130,7 @@ impl HistoricalStateCache {
         }
 
         let head = state.block_hashes.keys().copied().max().map_or(number, |head| head.max(number));
-        let min_number = head.saturating_sub(U256::from(BLOCKHASH_HISTORY));
+        let min_number = head.saturating_sub(U256::from(BLOCK_HASH_HISTORY));
         state.block_hashes.retain(|cached, _| *cached >= min_number && *cached <= head);
         if number >= min_number {
             state.block_hashes.insert(number, hash);
@@ -175,16 +160,14 @@ impl HistoricalStateCache {
                 continue;
             };
 
-            let mut storage = if dirty.reset_storage {
+            let storage = if dirty.reset_storage {
                 account.storage.iter().map(|(slot, value)| (*slot, *value)).collect()
             } else {
-                state
+                let mut storage = state
                     .accounts
                     .get(&address)
                     .map(|account| account.storage.clone())
-                    .unwrap_or_default()
-            };
-            if !dirty.reset_storage {
+                    .unwrap_or_default();
                 for slot in dirty.storage {
                     if let Some(value) = account.storage.get(&slot) {
                         storage.insert(slot, *value);
@@ -192,7 +175,8 @@ impl HistoricalStateCache {
                         storage.remove(&slot);
                     }
                 }
-            }
+                storage
+            };
 
             let info = account_info_with_code(&account.info, &cache.contracts);
             if let Some(code) = &info.code {
@@ -453,7 +437,7 @@ impl Db for StateRootDb {
         let is_next =
             self.block_hash_head.is_some_and(|head| number == head.saturating_add(U256::ONE));
         if is_next {
-            let min_number = number.saturating_sub(U256::from(BLOCKHASH_HISTORY));
+            let min_number = number.saturating_sub(U256::from(BLOCK_HASH_HISTORY));
             if min_number > U256::ZERO {
                 self.inner.inner.cache.block_hashes.remove(&(min_number - U256::ONE));
             }
@@ -584,45 +568,7 @@ impl Db for MemDb {
         transactions: Vec<SerializableTransaction>,
         historical_states: Option<SerializableHistoricalStates>,
     ) -> DatabaseResult<Option<SerializableState>> {
-        let accounts = self
-            .inner
-            .cache
-            .accounts
-            .clone()
-            .into_iter()
-            .filter(|(_, v)| v.account_state != AccountState::NotExisting)
-            .map(|(k, v)| -> DatabaseResult<_> {
-                let code = if let Some(code) = v.info.code {
-                    code
-                } else {
-                    self.inner.code_by_hash_ref(v.info.code_hash)?
-                };
-                Ok((
-                    k,
-                    SerializableAccountRecord {
-                        nonce: v.info.nonce,
-                        balance: v.info.balance,
-                        code: code.original_bytes(),
-                        extension: Bytes::copy_from_slice(&v.info.extension),
-                        storage: v.storage.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
-                    },
-                ))
-            })
-            .collect::<Result<_, _>>()?;
-
-        Ok(Some(SerializableState {
-            block: Some(at),
-            accounts,
-            best_block_number: Some(best_number),
-            blocks,
-            transactions,
-            #[cfg(feature = "monad")]
-            monad_block_participants: Default::default(),
-            #[cfg(feature = "monad")]
-            monad_block_replay_profiles: Default::default(),
-            historical_states,
-            fork_replayed_blocks: Default::default(),
-        }))
+        dump_cache_db(&self.inner, at, best_number, blocks, transactions, historical_states)
     }
 
     /// Creates a new snapshot
@@ -694,6 +640,56 @@ impl MaybeForkedDatabase for MemDb {
     fn maybe_inner(&self) -> Result<&BlockchainDb, String> {
         Err("not supported".to_string())
     }
+}
+
+/// Dumps the existing accounts of `db`, with their code and storage, as a [`SerializableState`].
+pub(crate) fn dump_cache_db<D: DatabaseRef>(
+    db: &CacheDB<D>,
+    at: BlockEnv,
+    best_number: u64,
+    blocks: Vec<SerializableBlock>,
+    transactions: Vec<SerializableTransaction>,
+    historical_states: Option<SerializableHistoricalStates>,
+) -> DatabaseResult<Option<SerializableState>> {
+    let accounts = db
+        .cache
+        .accounts
+        .iter()
+        .filter(|(_, account)| account.account_state != AccountState::NotExisting)
+        .map(|(address, account)| -> DatabaseResult<_> {
+            let code = match &account.info.code {
+                Some(code) => code.clone(),
+                None => db.code_by_hash_ref(account.info.code_hash)?,
+            };
+            Ok((
+                *address,
+                SerializableAccountRecord {
+                    nonce: account.info.nonce,
+                    balance: account.info.balance,
+                    code: code.original_bytes(),
+                    extension: Bytes::copy_from_slice(&account.info.extension),
+                    storage: account
+                        .storage
+                        .iter()
+                        .map(|(k, v)| ((*k).into(), (*v).into()))
+                        .collect(),
+                },
+            ))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Some(SerializableState {
+        block: Some(at),
+        accounts,
+        best_block_number: Some(best_number),
+        blocks,
+        transactions,
+        #[cfg(feature = "monad")]
+        monad_block_participants: Default::default(),
+        #[cfg(feature = "monad")]
+        monad_block_replay_profiles: Default::default(),
+        historical_states,
+        fork_replayed_blocks: Default::default(),
+    }))
 }
 
 #[cfg(test)]
@@ -846,7 +842,7 @@ mod tests {
         }
 
         let block_hashes = &db.inner.inner.cache.block_hashes;
-        assert_eq!(block_hashes.len(), BLOCKHASH_HISTORY as usize + 1);
+        assert_eq!(block_hashes.len(), BLOCK_HASH_HISTORY as usize + 1);
         assert!(!block_hashes.contains_key(&U256::from(766)));
         assert!(block_hashes.contains_key(&U256::from(767)));
         assert!(block_hashes.contains_key(&U256::from(768)));
@@ -858,7 +854,7 @@ mod tests {
         db.insert_block_hash(U256::from(1_024), B256::from(U256::from(1_024)));
 
         let block_hashes = &db.inner.inner.cache.block_hashes;
-        assert_eq!(block_hashes.len(), BLOCKHASH_HISTORY as usize + 1);
+        assert_eq!(block_hashes.len(), BLOCK_HASH_HISTORY as usize + 1);
         assert!(!block_hashes.contains_key(&U256::from(767)));
         assert!(block_hashes.contains_key(&U256::from(768)));
         assert!(block_hashes.contains_key(&U256::from(1_024)));
@@ -888,7 +884,7 @@ mod tests {
 
     fn assert_block_hash_window(db: &StateRootDb, min: u64, head: u64) {
         let block_hashes = &db.inner.inner.cache.block_hashes;
-        assert_eq!(block_hashes.len(), BLOCKHASH_HISTORY as usize + 1);
+        assert_eq!(block_hashes.len(), BLOCK_HASH_HISTORY as usize + 1);
         assert!(
             block_hashes
                 .keys()

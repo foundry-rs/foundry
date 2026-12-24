@@ -13,6 +13,7 @@
 //! [`ConfigurableAccountSigner`] signs its transactions with `0x05` signatures from local owner
 //! keys.
 
+use super::{is_tempo_hardfork_active, pq::PqSigningKey};
 use crate::FoundryTransactionBuilder;
 use alloy_consensus::BlockHeader;
 use alloy_network::{BlockResponse, Network, TransactionBuilder};
@@ -28,6 +29,7 @@ use base64::{
 };
 use eyre::{Context, Result};
 use foundry_wallets::WalletSigner;
+use itertools::Itertools;
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +43,7 @@ use std::{
 use tempo_alloy::{
     TempoNetwork,
     accounts::{TempoAccessKey, TempoAccountsStore, TempoAccountsWallet},
+    chainspec::hardfork::TempoHardfork,
     contracts::precompiles::{
         CONFIGURABLE_ACCOUNT_ADDRESS,
         IConfigurableAccount::{
@@ -316,35 +319,23 @@ pub async fn config_from_logs<N: Network, P: Provider<N>>(
 
 /// Rebuilds the configuration that a configuration event announces.
 pub fn config_from_log(log: &Log) -> Result<Option<ConfigurableAccountConfig>> {
-    let owners = |owners: Vec<AbiOwner>| {
-        owners
-            .into_iter()
-            .map(|owner| ConfigurableAccountOwner { owner: owner.owner, weight: owner.weight })
-            .collect()
-    };
-    let config = match log.topic0() {
+    let (salt, version, threshold, owners) = match log.topic0() {
         Some(&ConfigurableAccountConfigUpdated::SIGNATURE_HASH) => {
             let event = ConfigurableAccountConfigUpdated::decode_log_data(log.data())?;
-            ConfigurableAccountConfig {
-                salt: event.salt,
-                version: event.version,
-                threshold: event.threshold,
-                owners: owners(event.owners),
-            }
+            (event.salt, event.version, event.threshold, event.owners)
         }
         // TIP-1113 installs version one.
         Some(&AccountUpgraded::SIGNATURE_HASH) => {
             let event = AccountUpgraded::decode_log_data(log.data())?;
-            ConfigurableAccountConfig {
-                salt: event.salt,
-                version: 1,
-                threshold: event.threshold,
-                owners: owners(event.owners),
-            }
+            (event.salt, 1, event.threshold, event.owners)
         }
         _ => return Ok(None),
     };
-    Ok(Some(config))
+    let owners = owners
+        .into_iter()
+        .map(|owner| ConfigurableAccountOwner { owner: owner.owner, weight: owner.weight })
+        .collect();
+    Ok(Some(ConfigurableAccountConfig { salt, version, threshold, owners }))
 }
 
 /// Returns `config`'s owners as `IConfigurableAccount` encodes them.
@@ -364,27 +355,38 @@ pub fn simulation_spec(
     config: &ConfigurableAccountConfig,
     approvals: &[(Address, PrimitiveSignatureType)],
 ) -> ConfigurableAccountSimulationSpec {
+    let approval =
+        |owner, key_type| ConfigurableAccountSimulationApproval { owner, key_type, key_data: None };
     let mut approvals = if approvals.is_empty() {
         quorum(&config.owners, config.threshold, true)
             .into_iter()
-            .map(|owner| ConfigurableAccountSimulationApproval {
-                owner,
-                key_type: None,
-                key_data: None,
-            })
+            .map(|owner| approval(owner, None))
             .collect::<Vec<_>>()
     } else {
-        approvals
-            .iter()
-            .map(|(owner, key_type)| ConfigurableAccountSimulationApproval {
-                owner: *owner,
-                key_type: Some(*key_type),
-                key_data: None,
-            })
-            .collect()
+        approvals.iter().map(|&(owner, key_type)| approval(owner, Some(key_type))).collect()
     };
     approvals.sort_by_key(|approval| approval.owner);
     ConfigurableAccountSimulationSpec { signer: Some(account), config: config.clone(), approvals }
+}
+
+/// Returns the owner quorum that gas estimation models for `account` when the approving owners are
+/// not known: the most approvals any valid signing set can need, each as the largest signature
+/// the chain accepts, which is an SLH-DSA one from T15 and a maximum-size `WebAuthn` one before.
+///
+/// When the node does not tell whether T15 is active the approvals are `WebAuthn` ones, because
+/// nodes that predate T15 reject the SLH-DSA key type.
+pub async fn largest_quorum_spec<P: Provider<TempoNetwork>>(
+    provider: &P,
+    account: Address,
+    config: &ConfigurableAccountConfig,
+) -> ConfigurableAccountSimulationSpec {
+    let mut spec = simulation_spec(account, config, &[]);
+    if matches!(is_tempo_hardfork_active(provider, TempoHardfork::T15).await, Ok(true)) {
+        for approval in &mut spec.approvals {
+            approval.key_type = Some(PrimitiveSignatureType::SlhDsa128);
+        }
+    }
+    spec
 }
 
 /// Makes `tx` a Tempo transaction from `account`, whose gas estimate models the owner quorum of
@@ -512,7 +514,8 @@ pub fn combine_approvals(
         let owner = approval.recover_signer(&digest).map_err(|_| {
             eyre::eyre!(
                 "signature {} does not verify against the owner digest {digest}; owners sign it \
-                 with `cast wallet sign --no-hash {digest}`, adding `--p256` for a raw P-256 owner",
+                 with `cast wallet sign --no-hash {digest}`, adding `--p256` for a raw P-256 owner \
+                 or `--key-type` for a post-quantum owner",
                 index + 1
             )
         })?;
@@ -566,9 +569,9 @@ pub fn initial_approvers(
     approvals.iter().filter_map(|approval| approval.recover_signer(&digest).ok()).collect()
 }
 
-/// Parses an owner approval: a hex Tempo primitive signature (65-byte secp256k1, `0x01` P-256 or
-/// `0x02` WebAuthn), a JSON signature, or a WebAuthn assertion made in a browser. A value naming
-/// an existing file is read from it.
+/// Parses an owner approval: a hex Tempo primitive signature (65-byte secp256k1, `0x01` P-256,
+/// `0x02` WebAuthn, `0x06` SLH-DSA or `0x0a` ML-DSA), a JSON signature, or a WebAuthn assertion
+/// made in a browser. A value naming an existing file is read from it.
 pub fn parse_owner_signature(value: &str) -> Result<PrimitiveSignature> {
     let value = value.trim();
     if !value.starts_with('{') && !value.starts_with("0x") && Path::new(value).is_file() {
@@ -731,6 +734,8 @@ pub enum ConfigurableAccountOwnerKey {
     Wallet(Arc<WalletSigner>),
     /// A locally signable key from the Tempo Accounts store.
     Accounts(Box<TempoAccessKey>),
+    /// A post-quantum key (T15).
+    PostQuantum(Arc<PqSigningKey>),
 }
 
 impl ConfigurableAccountOwnerKey {
@@ -739,11 +744,12 @@ impl ConfigurableAccountOwnerKey {
         match self {
             Self::Wallet(signer) => signer.address(),
             Self::Accounts(key) => key.address(),
+            Self::PostQuantum(key) => key.address(),
         }
     }
 
     /// The signature type of the key's approvals.
-    const fn key_type(&self) -> PrimitiveSignatureType {
+    fn key_type(&self) -> PrimitiveSignatureType {
         match self {
             Self::Wallet(_) => PrimitiveSignatureType::Secp256k1,
             Self::Accounts(key) => match key.signature_type() {
@@ -751,6 +757,7 @@ impl ConfigurableAccountOwnerKey {
                 SignatureType::WebAuthn => PrimitiveSignatureType::WebAuthn,
                 _ => PrimitiveSignatureType::Secp256k1,
             },
+            Self::PostQuantum(key) => key.key_type().into(),
         }
     }
 
@@ -768,6 +775,7 @@ impl ConfigurableAccountOwnerKey {
         Ok(match self {
             Self::Wallet(signer) => PrimitiveSignature::Secp256k1(signer.sign_hash(digest).await?),
             Self::Accounts(key) => key.sign_hash(digest).await?,
+            Self::PostQuantum(key) => key.sign_hash(digest),
         })
     }
 }
@@ -775,6 +783,12 @@ impl ConfigurableAccountOwnerKey {
 impl From<WalletSigner> for ConfigurableAccountOwnerKey {
     fn from(signer: WalletSigner) -> Self {
         Self::Wallet(Arc::new(signer))
+    }
+}
+
+impl From<PqSigningKey> for ConfigurableAccountOwnerKey {
+    fn from(key: PqSigningKey) -> Self {
+        Self::PostQuantum(Arc::new(key))
     }
 }
 
@@ -855,14 +869,13 @@ impl ConfigurableAccountSigner {
                 let skipped = if skipped.is_empty() {
                     String::new()
                 } else {
-                    let owners = skipped.iter().map(ToString::to_string).collect::<Vec<_>>();
                     let short = match u16::from(config.threshold).saturating_sub(weight) {
                         0 => String::new(),
                         short => format!(", so the others are weight {short} short"),
                     };
                     format!(
                         " The hardware wallet owners {} cannot sign a raw hash{short}.",
-                        owners.join(", ")
+                        skipped.iter().join(", ")
                     )
                 };
                 let local = if owners.is_empty() && skipped.is_empty() {
@@ -870,8 +883,7 @@ impl ConfigurableAccountSigner {
                 } else if owners.is_empty() {
                     "no local key that can sign a raw hash is an owner".to_string()
                 } else {
-                    let keys = owners.iter().map(ToString::to_string).collect::<Vec<_>>();
-                    let keys = keys.join(", ");
+                    let keys = owners.iter().join(", ");
                     if weight < u16::from(config.threshold) {
                         format!("the local owner keys {keys} reach weight {weight}")
                     } else {
@@ -885,12 +897,12 @@ impl ConfigurableAccountSigner {
                     .owners
                     .iter()
                     .map(|owner| format!("{} (weight {})", owner.owner, owner.weight))
-                    .collect::<Vec<_>>();
+                    .join(", ");
                 eyre::eyre!(
                     "{account} is a Tempo configurable account that needs owner weight {}, but \
                      {local}.{skipped} Its owners are {}. {hint}",
                     config.threshold,
-                    all.join(", "),
+                    all,
                 )
             },
         )?;
@@ -914,6 +926,11 @@ impl ConfigurableAccountSigner {
     /// account itself.
     pub fn sender(&self) -> Address {
         self.parent.unwrap_or(self.account)
+    }
+
+    /// The configurable account when it signs as an access key, else `None`.
+    pub fn access_key(&self) -> Option<Address> {
+        self.parent.map(|_| self.account)
     }
 
     /// The account's current configuration.
@@ -1263,6 +1280,39 @@ mod tests {
         let mut owners = (0x10..0x19).map(|byte| (byte, 1)).collect::<Vec<_>>();
         owners.push((0xff, 2));
         assert_eq!(quorum(9, &owners), [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0xff]);
+    }
+
+    /// Unknown owners are modeled with the largest signature the active hardfork accepts, and a
+    /// failed hardfork lookup does not fail the estimate.
+    #[tokio::test]
+    async fn largest_quorum_uses_the_largest_known_signature() {
+        let config = ConfigurableAccountConfig {
+            salt: B256::ZERO,
+            version: 1,
+            threshold: 1,
+            owners: vec![ConfigurableAccountOwner { owner: PASSKEY_OWNER, weight: 1 }],
+        };
+        let slh_dsa = Some(PrimitiveSignatureType::SlhDsa128);
+        let t15 = json!([{ "name": "T15", "activationTime": 0, "active": true }]);
+        // `None` leaves the mock without a response, so the hardfork query fails.
+        for (active, schedule, key_type) in [
+            (Some("T14"), json!([]), None),
+            (Some("T15"), json!([]), slh_dsa),
+            (Some("FutureFork"), t15, slh_dsa),
+            (Some("FutureFork"), json!([]), None),
+            (None, json!([]), None),
+        ] {
+            let asserter = Asserter::new();
+            if let Some(active) = active {
+                asserter.push_success(&json!({ "active": active, "schedule": schedule }));
+            }
+            let provider = AlloyProviderBuilder::new()
+                .network::<TempoNetwork>()
+                .connect_mocked_client(asserter);
+            let spec = largest_quorum_spec(&provider, PASSKEY_OWNER, &config).await;
+            let key_types = spec.approvals.iter().map(|a| a.key_type).collect::<Vec<_>>();
+            assert_eq!(key_types, [key_type], "{active:?}");
+        }
     }
 
     /// Among equally small quorums, local signing keeps address order instead of preferring

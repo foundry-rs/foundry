@@ -1,17 +1,17 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, z3_available};
-use crate::skip_unless_z3;
-use foundry_common::sh_eprintln;
+use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, symbolic_contract};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
-#[forgetest_init]
-fn symbolic_call_contains_invalid_child_halt(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_call_contains_invalid_child_halt because z3 is not available"
-        );
-        return;
+/// Asserts that none of `reasons`, unsupported-feature messages, appear in `stdout`.
+fn assert_absent(stdout: &str, reasons: &[&str]) {
+    for reason in reasons {
+        assert!(!stdout.contains(reason), "{stdout}");
     }
+}
 
+// A child frame that halts exceptionally, stops after a call of its own, or runs an undefined or
+// stack-underflowing opcode fails or returns no data without stopping the symbolic run.
+#[forgetest_init]
+fn symbolic_call_frames_halt_without_stopping_the_run(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicInvalidChildCall.t.sol",
         r#"
@@ -38,16 +38,9 @@ contract SymbolicInvalidChildCall {
 "#,
     );
 
-    cmd.args(["test", "--symbolic", "--match-test", "checkInvalidChildCall"]).assert_success();
-}
-
-// A callee that stops, by STOP or by running past the end of its code, after a call of its own
-// returns no data, not the return data of that call. Initcode that does the same deploys no code,
-// and a callee that hits INVALID after a call reverts with no data.
-#[forgetest_init]
-fn symbolic_stopped_callee_returns_no_data(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_stopped_callee_returns_no_data");
-
+    // A callee that stops, by STOP or by running past the end of its code, after a call of its
+    // own returns no data, not the return data of that call. Initcode that does the same deploys
+    // no code, and a callee that hits INVALID after a call reverts with no data.
     prj.add_test(
         "SymbolicStoppedCallee.t.sol",
         r#"
@@ -119,19 +112,6 @@ contract SymbolicStoppedCallee is Test {
 "#,
     );
 
-    cmd.args(["test", "--symbolic", "--match-test", "checkStoppedCalleeReturnsNoData"])
-        .assert_success();
-}
-
-#[forgetest_init]
-fn symbolic_assume_no_revert_does_not_prune_invalid_child_halt(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_assume_no_revert_does_not_prune_invalid_child_halt because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicAssumeNoRevertInvalidChild.t.sol",
         r#"
@@ -170,28 +150,119 @@ contract SymbolicAssumeNoRevertInvalidChild is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicAssumeNoRevertInvalidChild",
-    ]))
+    prj.add_test(
+        "SymbolicInvalidOpcode.t.sol",
+        &r#"
+import "forge-std/Test.sol";
+
+contract SymbolicInvalidOpcode is Test {
+    uint256 marker;
+
+    function checkCallToStackOverflowFails(uint256 value) public {
+        // Init code that returns a runtime of one PUSH0 more than the stack holds.
+        bytes memory init = hex"61040180600a5f395ff3PUSH0S";
+        address child;
+        assembly ("memory-safe") {
+            child := create(0, add(init, 0x20), mload(init))
+        }
+        assertEq(child.code.length, 1025);
+        marker = value;
+        (bool ok, bytes memory output) = child.call("");
+        assert(!ok);
+        assertEq(output.length, 0);
+        assertEq(marker, value);
+    }
+
+    function checkCallToFullStackSucceeds() public {
+        // Init code that returns a runtime that fills the stack and stops.
+        bytes memory init = hex"61040180600a5f395ff3FULL_STACK";
+        address child;
+        assembly ("memory-safe") {
+            child := create(0, add(init, 0x20), mload(init))
+        }
+        assertEq(child.code.length, 1025);
+        (bool ok,) = child.call("");
+        assert(ok);
+    }
+
+    function checkCallToStackUnderflowFails(uint256 value) public {
+        address child = address(0xC0DE);
+        // ADD with an empty stack.
+        vm.etch(child, hex"01");
+        marker = value;
+        (bool ok, bytes memory output) = child.call("");
+        assert(!ok);
+        assertEq(output.length, 0);
+        assertEq(marker, value);
+    }
+
+    function checkCallToUndefinedOpcodeFails(uint256 value) public {
+        address child = address(0xC0DE);
+        // 0xCC is not an opcode.
+        vm.etch(child, hex"cc");
+        marker = value;
+        (bool ok, bytes memory output) = child.call("");
+        assert(!ok);
+        assertEq(output.length, 0);
+        assertEq(marker, value);
+    }
+
+    function checkCreateWithStackUnderflowFails(uint256 value) public {
+        // ADDMOD with two of its three operands.
+        bytes memory initcode = hex"6001600208";
+        uint64 nonce = vm.getNonce(address(this));
+        marker = value;
+        address created;
+        assembly ("memory-safe") {
+            created := create(0, add(initcode, 0x20), mload(initcode))
+        }
+        assertEq(created, address(0));
+        assertEq(vm.getNonce(address(this)), nonce + 1);
+        assertEq(marker, value);
+    }
+}
+"#
+        .replace("PUSH0S", &"5f".repeat(1025))
+        .replace("FULL_STACK", &format!("{}00", "5f".repeat(1024))),
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract(
+        "^(SymbolicInvalidChildCall|SymbolicStoppedCallee|SymbolicAssumeNoRevertInvalidChild|SymbolicInvalidOpcode)$",
+    )))
     .failure()
-    .stdout_eq(str![[r#"
+    .stdout_eq(
+        str![[r#"
 ...
+Ran 1 test for test/SymbolicInvalidChildCall.t.sol:SymbolicInvalidChildCall
+[PASS] checkInvalidChildCall() ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStoppedCallee.t.sol:SymbolicStoppedCallee
+[PASS] checkStoppedCalleeReturnsNoData(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
 Ran 2 tests for test/SymbolicAssumeNoRevertInvalidChild.t.sol:SymbolicAssumeNoRevertInvalidChild
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertInvalidChild() ([METRICS])
 [PASS] checkAssumeNoRevertSkipsRevertingCreate(uint256) ([METRICS])
 Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 5 tests for test/SymbolicInvalidOpcode.t.sol:SymbolicInvalidOpcode
+[PASS] checkCallToFullStackSucceeds() ([METRICS])
+[PASS] checkCallToStackOverflowFails(uint256) ([METRICS])
+[PASS] checkCallToStackUnderflowFails(uint256) ([METRICS])
+[PASS] checkCallToUndefinedOpcodeFails(uint256) ([METRICS])
+[PASS] checkCreateWithStackUnderflowFails(uint256) ([METRICS])
+Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]]
+        .unordered(),
+    );
 }
 
-// CALLDATALOAD and CALLDATACOPY with symbolic offsets, destination and size are modeled.
+// CALLDATALOAD and CALLDATACOPY with symbolic offsets, destination and size, and CALL with a
+// symbolic input offset and bounded symbolic input and output sizes are modeled.
 #[forgetest_init]
-fn symbolic_calldata_ops_accept_symbolic_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_calldata_ops_accept_symbolic_operands");
-
+fn symbolic_calldata_and_call_memory_operands_accept_symbolic_values(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicCalldataLoad.t.sol",
         r#"
@@ -301,53 +372,6 @@ contract SymbolicCalldataCopyDestAndSize {
 }
 "#,
     );
-
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkSymbolicCalldataLoad|checkSymbolicCalldataCopy|checkSymbolicCalldataCopyDest|checkSymbolicCalldataCopySize|checkCalldataCopyDestAndSize)\\(",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicCalldataCopySize.t.sol:SymbolicCalldataCopySize
-[PASS] checkSymbolicCalldataCopySize(uint8) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicCalldataLoad.t.sol:SymbolicCalldataLoad
-[PASS] checkSymbolicCalldataLoad(uint16,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicCalldataCopyDest.t.sol:SymbolicCalldataCopyDest
-[PASS] checkSymbolicCalldataCopyDest(uint16,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicCalldataCopy.t.sol:SymbolicCalldataCopy
-[PASS] checkSymbolicCalldataCopy(uint16,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicCalldataCopyDestAndSize.t.sol:SymbolicCalldataCopyDestAndSize
-[PASS] checkCalldataCopyDestAndSize(uint8,uint8,bytes32) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]].unordered())
-    .get_output()
-    .stdout_lossy();
-    for reason in [
-        "symbolic CALLDATACOPY dest",
-        "symbolic CALLDATACOPY offset",
-        "symbolic CALLDATACOPY size",
-        "symbolic CALLDATALOAD offset",
-    ] {
-        assert!(!stdout.contains(reason), "{stdout}");
-    }
-}
-
-// CALL with a symbolic input offset and bounded symbolic input and output sizes is modeled.
-#[forgetest_init]
-fn symbolic_call_accepts_symbolic_memory_operands(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_accepts_symbolic_memory_operands");
 
     prj.add_test(
         "SymbolicCallInputOffset.t.sol",
@@ -460,16 +484,33 @@ contract SymbolicCallInputSize {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkSymbolicCallInputOffset|checkSymbolicCallOutputSize|checkSymbolicCallInputSize)\\(",
-    ]))
+    let stdout = assert_symbolic(cmd.args(symbolic_contract(
+        "^Symbolic(Calldata(Load|Copy|CopyDest|CopySize|CopyDestAndSize)|Call(InputOffset|OutputSize|InputSize))$",
+    )))
     .success()
     .stdout_eq(
         str![[r#"
 ...
+Ran 1 test for test/SymbolicCalldataCopySize.t.sol:SymbolicCalldataCopySize
+[PASS] checkSymbolicCalldataCopySize(uint8) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicCalldataLoad.t.sol:SymbolicCalldataLoad
+[PASS] checkSymbolicCalldataLoad(uint16,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicCalldataCopyDest.t.sol:SymbolicCalldataCopyDest
+[PASS] checkSymbolicCalldataCopyDest(uint16,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicCalldataCopy.t.sol:SymbolicCalldataCopy
+[PASS] checkSymbolicCalldataCopy(uint16,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicCalldataCopyDestAndSize.t.sol:SymbolicCalldataCopyDestAndSize
+[PASS] checkCalldataCopyDestAndSize(uint8,uint8,bytes32) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
 Ran 1 test for test/SymbolicCallInputSize.t.sol:SymbolicCallInputSize
 [PASS] checkSymbolicCallInputSize(uint8,uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
@@ -487,22 +528,24 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     )
     .get_output()
     .stdout_lossy();
-    for reason in
-        ["symbolic CALL input offset", "symbolic CALL input size", "symbolic CALL output size"]
-    {
-        assert!(!stdout.contains(reason), "{stdout}");
-    }
+    assert_absent(
+        &stdout,
+        &[
+            "symbolic CALLDATACOPY dest",
+            "symbolic CALLDATACOPY offset",
+            "symbolic CALLDATACOPY size",
+            "symbolic CALLDATALOAD offset",
+            "symbolic CALL input offset",
+            "symbolic CALL input size",
+            "symbolic CALL output size",
+        ],
+    );
 }
 
+// Typed, low-level and `svm.createCalldata` external calls to known, symbolic and unknown targets
+// and selectors run their callees and find the counterexamples they hide.
 #[forgetest_init]
-fn symbolic_executes_typed_external_call(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_executes_typed_external_call because z3 is not available"
-        );
-        return;
-    }
-
+fn symbolic_external_calls_find_counterexamples(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicExternalCall.t.sol",
         r#"
@@ -526,39 +569,10 @@ contract SymbolicExternalCall {
 "#,
     );
 
-    let stdout =
-        assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkExternal"]))
-            .failure()
-            .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicExternalCall.t.sol:SymbolicExternalCall
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExternal(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-            .get_output()
-            .stdout_lossy();
-
-    assert!(!stdout.contains("unsupported symbolic execution feature: external CALL"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_executes_low_level_external_call(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_executes_low_level_external_call because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicLowLevelCall.t.sol",
         r#"
-contract Helper {
-    function inc(uint256 x) external returns (uint256) {
-        return x + 1;
-    }
-}
+import {Helper} from "./SymbolicExternalCall.t.sol";
 
 contract SymbolicLowLevelCall {
     Helper helper;
@@ -577,31 +591,6 @@ contract SymbolicLowLevelCall {
 }
 "#,
     );
-
-    let stdout =
-        assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkLowLevel"]))
-            .failure()
-            .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicLowLevelCall.t.sol:SymbolicLowLevelCall
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLowLevel(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-            .get_output()
-            .stdout_lossy();
-
-    assert!(!stdout.contains("unsupported symbolic execution feature: external CALL"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_external_call_with_symbolic_selector_finds_backdoor(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_external_call_with_symbolic_selector_finds_backdoor because z3 is not available"
-        );
-        return;
-    }
 
     prj.add_test(
         "SymbolicSelectorBackdoor.t.sol",
@@ -634,35 +623,6 @@ contract SymbolicSelectorBackdoor {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkNoBackdoor",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicSelectorBackdoor.t.sol:SymbolicSelectorBackdoor
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoBackdoor(bytes4,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic external CALL selector"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_external_call_with_symbolic_target_finds_backdoor(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_external_call_with_symbolic_target_finds_backdoor because z3 is not available"
-        );
-        return;
-    }
 
     prj.add_test(
         "SymbolicTargetBackdoor.t.sol",
@@ -702,35 +662,6 @@ contract SymbolicTargetBackdoor is Test {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkNoBadTarget",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicTargetBackdoor.t.sol:SymbolicTargetBackdoor
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoBadTarget(address,uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic CALL target outside known contracts"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_call_target_explores_mock_mismatch(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_call_target_explores_mock_mismatch because z3 is not available"
-        );
-        return;
-    }
 
     prj.add_test(
         "SymbolicTargetMockMismatch.t.sol",
@@ -782,29 +713,8 @@ contract SymbolicTargetMockMismatch is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicTargetMockMismatch",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicTargetMockMismatch.t.sol:SymbolicTargetMockMismatch
-[PASS] checkMockedSymbolicTargetAlwaysHits(address) ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMockedSymbolicTargetMayMiss(address,address) ([METRICS])
-Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-// A failure inside one symbolic-target candidate must keep that candidate's constraints, so the
-// counterexample picks the failing target and inputs and replays.
-#[forgetest_init]
-fn symbolic_call_target_failure_keeps_candidate_state(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_target_failure_keeps_candidate_state");
-
+    // A failure inside one symbolic-target candidate must keep that candidate's constraints, so
+    // the counterexample picks the failing target and inputs and replays.
     prj.add_test(
         "SymbolicTargetFailureState.t.sol",
         r#"
@@ -848,28 +758,191 @@ contract SymbolicTargetFailureState is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicTargetFailureState",
-    ]))
+    prj.add_test(
+        "SymbolicTargetDefaultOff.t.sol",
+        r#"
+contract SymbolicTargetDefaultOff {
+    function checkTarget(address target) public {
+        (bool ok,) = target.call("");
+        require(ok);
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicSvmCreateCalldata.t.sol",
+        r#"
+interface Svm {
+    function createCalldata(string calldata name) external returns (bytes memory);
+    function createCalldata(string calldata name, bool includeViewAndPureFunctions)
+        external
+        returns (bytes memory);
+    function createCalldata(string calldata filename, string calldata name) external returns (bytes memory);
+    function createCalldata(address target) external returns (bytes memory);
+}
+
+interface IEmpty {}
+
+contract OneSelectorTarget {
+    uint256 value;
+
+    function ping(uint256 newValue, bytes calldata memo) external {
+        value = newValue ^ memo.length;
+    }
+
+    function last() external view returns (uint256) {
+        return value;
+    }
+}
+
+contract BackdoorToken {
+    address public immutable holder;
+    uint256 public holderBalance = 100;
+
+    constructor(address holder_) {
+        holder = holder_;
+    }
+
+    function transfer(address to, uint256 amount) external {
+        require(msg.sender == holder && to != address(0));
+        holderBalance -= amount;
+    }
+
+    function backdoor(address to, uint256 amount) external {
+        require(to != address(0));
+        holderBalance -= amount;
+    }
+}
+
+contract SymbolicSvmCreateCalldata {
+    address constant SVM_ADDRESS = address(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    address constant HOLDER = address(0x1001);
+    OneSelectorTarget target;
+    BackdoorToken token;
+
+    function setUp() public {
+        target = new OneSelectorTarget();
+        token = new BackdoorToken(HOLDER);
+    }
+
+    /// forge-config: default.symbolic.max_calldata_bytes = 132
+    function checkSvmCreateCalldataDispatch() public {
+        bytes memory data = Svm(SVM_ADDRESS).createCalldata("SymbolicSvmCreateCalldata.t.sol", "OneSelectorTarget");
+        (bool ok,) = address(target).call(data);
+        assert(ok == (selectorOf(data) == OneSelectorTarget.ping.selector));
+    }
+
+    /// forge-config: default.symbolic.max_calldata_bytes = 132
+    function checkSvmCreateCalldataViewFunctions() public {
+        bytes memory data = Svm(SVM_ADDRESS).createCalldata("OneSelectorTarget", true);
+        (bool ok,) = address(target).call(data);
+        bytes4 selector = selectorOf(data);
+        assert(
+            ok == (selector == OneSelectorTarget.ping.selector || selector == OneSelectorTarget.last.selector)
+        );
+    }
+
+    /// forge-config: default.symbolic.max_calldata_bytes = 100
+    function checkSvmCreateCalldataNoBackdoor() public {
+        checkNoBackdoor(Svm(SVM_ADDRESS).createCalldata("BackdoorToken"));
+    }
+
+    /// forge-config: default.symbolic.max_calldata_bytes = 100
+    function checkSvmCreateCalldataAddressNoBackdoor() public {
+        checkNoBackdoor(Svm(SVM_ADDRESS).createCalldata(address(token)));
+    }
+
+    /// forge-config: default.symbolic.max_calldata_bytes = 100
+    function checkSvmCreateCalldataFallbackNoBackdoor() public {
+        checkNoBackdoor(Svm(SVM_ADDRESS).createCalldata("IEmpty"));
+    }
+
+    function checkSvmCreateCalldataUnknownContract() public {
+        Svm(SVM_ADDRESS).createCalldata("MissingContract");
+    }
+
+    function checkNoBackdoor(bytes memory data) internal {
+        uint256 balance = token.holderBalance();
+        (bool ok,) = address(token).call(data);
+        assert(!ok || token.holderBalance() >= balance);
+    }
+
+    function selectorOf(bytes memory data) internal pure returns (bytes4 selector) {
+        if (data.length >= 4) {
+            assembly {
+                selector := mload(add(data, 0x20))
+            }
+        }
+    }
+}
+"#,
+    );
+
+    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract(
+        "^Symbolic(ExternalCall|LowLevelCall|SelectorBackdoor|TargetBackdoor|TargetMockMismatch|TargetFailureState|TargetDefaultOff|SvmCreateCalldata)$",
+    )))
     .failure()
-    .stdout_eq(str![[r#"
+    .stdout_eq(
+        str![[r#"
 ...
+Ran 1 test for test/SymbolicExternalCall.t.sol:SymbolicExternalCall
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExternal(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicLowLevelCall.t.sol:SymbolicLowLevelCall
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLowLevel(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicSelectorBackdoor.t.sol:SymbolicSelectorBackdoor
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoBackdoor(bytes4,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicTargetBackdoor.t.sol:SymbolicTargetBackdoor
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoBadTarget(address,uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 2 tests for test/SymbolicTargetMockMismatch.t.sol:SymbolicTargetMockMismatch
+[PASS] checkMockedSymbolicTargetAlwaysHits(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMockedSymbolicTargetMayMiss(address,address) ([METRICS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+
 Ran 2 tests for test/SymbolicTargetFailureState.t.sol:SymbolicTargetFailureState
 [FAIL: next call did not revert as expected; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectRevertOnSymbolicTarget(address,uint256) ([METRICS])
 [FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0xb3de648b0000000000000000000000000000000000000000000000000000000000003039 to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkForbiddenCallOnSymbolicTarget(address,uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicTargetDefaultOff.t.sol:SymbolicTargetDefaultOff
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkTarget(address) ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 6 tests for test/SymbolicSvmCreateCalldata.t.sol:SymbolicSvmCreateCalldata
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmCreateCalldataAddressNoBackdoor() ([METRICS])
+[PASS] checkSvmCreateCalldataDispatch() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmCreateCalldataFallbackNoBackdoor() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmCreateCalldataNoBackdoor() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic svm.createCalldata unknown contract] checkSvmCreateCalldataUnknownContract() ([METRICS])
+[PASS] checkSvmCreateCalldataViewFunctions() ([METRICS])
+Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
-"#]]);
+"#]]
+        .unordered(),
+    )
+    .get_output()
+    .stdout_lossy();
+    assert_absent(
+        &stdout,
+        &[
+            "unsupported symbolic execution feature: external CALL",
+            "symbolic external CALL selector",
+            "symbolic CALL target outside known contracts",
+        ],
+    );
 }
 
 // Call targets: known and symbolic targets, unknown selectors and failing callees.
 #[forgetest_init]
 fn symbolic_call_targets_and_dispatch(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_targets_and_dispatch");
-
     prj.add_test(
         "SymbolicTargetDefaultAuto.t.sol",
         r#"
@@ -998,87 +1071,6 @@ contract SymbolicExternalRequire {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkTarget|checkDelegateTarget|checkUnknownSelector|checkRequireCall)\\(",
-    ]))
-    .success()
-    .stdout_eq(
-        str![[r#"
-...
-Ran 1 test for test/SymbolicTargetDefaultAuto.t.sol:SymbolicTargetDefaultAuto
-[PASS] checkTarget(address,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicExternalRequire.t.sol:SymbolicExternalRequire
-[PASS] checkRequireCall(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicDelegateTarget.t.sol:SymbolicDelegateTarget
-[PASS] checkDelegateTarget(address,uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicUnknownSelector.t.sol:SymbolicUnknownSelector
-[PASS] checkUnknownSelector(bytes4) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]
-        .unordered(),
-    )
-    .get_output()
-    .stdout_lossy();
-    for reason in [
-        "symbolic CALL target",
-        "symbolic external CALL selector",
-        "unsupported symbolic execution feature: external CALL",
-    ] {
-        assert!(!stdout.contains(reason), "{stdout}");
-    }
-}
-
-#[forgetest_init]
-fn symbolic_external_call_with_unbounded_symbolic_target_requires_config(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_external_call_with_unbounded_symbolic_target_requires_config because z3 is not available"
-        );
-        return;
-    }
-
-    prj.add_test(
-        "SymbolicTargetDefaultOff.t.sol",
-        r#"
-contract SymbolicTargetDefaultOff {
-    function checkTarget(address target) public {
-        (bool ok,) = target.call("");
-        require(ok);
-    }
-}
-"#,
-    );
-
-    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkTarget"]))
-        .failure()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicTargetDefaultOff.t.sol:SymbolicTargetDefaultOff
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkTarget(address) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
-}
-
-#[forgetest_init]
-fn symbolic_external_call_with_empty_unknown_target_is_modeled(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_external_call_with_empty_unknown_target_is_modeled because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicUnboundedTarget.t.sol",
         r#"
@@ -1111,43 +1103,13 @@ contract SymbolicUnboundedTarget is Test {
 "#,
     );
 
-    let stdout =
-        assert_symbolic_witness(cmd.args(["test", "--symbolic", "--match-test", "checkUnbounded"]))
-            .success()
-            .stdout_eq(str![[r#"
-...
-Ran 2 tests for test/SymbolicUnboundedTarget.t.sol:SymbolicUnboundedTarget
-[PASS] checkUnbounded(address) ([METRICS])
-[PASS] checkUnboundedInsufficientValue(address) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-            .get_output()
-            .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic CALL target outside known contracts"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_svm_create_bytes4_can_drive_selector_dispatch(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_svm_create_bytes4_can_drive_selector_dispatch because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
         "SymbolicSvmBytes4Selector.t.sol",
         r#"
+import {OneSelectorTarget} from "./SymbolicUnknownSelector.t.sol";
+
 interface Svm {
     function createBytes4(string calldata name) external returns (bytes4);
-}
-
-contract OneSelectorTarget {
-    function ping() external pure returns (uint256) {
-        return 1;
-    }
 }
 
 contract SymbolicSvmBytes4Selector {
@@ -1171,177 +1133,57 @@ contract SymbolicSvmBytes4Selector {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSvmBytes4Selector",
-    ]))
+    let stdout = assert_symbolic(cmd.args(symbolic_contract(
+        "^Symbolic(TargetDefaultAuto|DelegateTarget|UnknownSelector|ExternalRequire|UnboundedTarget|SvmBytes4Selector)$",
+    )))
     .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicSvmBytes4Selector.t.sol:SymbolicSvmBytes4Selector
-[PASS] checkSvmBytes4Selector() ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic external CALL selector"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_svm_create_calldata_follows_contract_abi(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_svm_create_calldata_follows_contract_abi because z3 is not available"
-        );
-        return;
-    }
-
-    prj.add_test(
-        "SymbolicSvmCreateCalldata.t.sol",
-        r#"
-interface Svm {
-    function createCalldata(string calldata name) external returns (bytes memory);
-    function createCalldata(string calldata name, bool includeViewAndPureFunctions)
-        external
-        returns (bytes memory);
-    function createCalldata(string calldata filename, string calldata name) external returns (bytes memory);
-    function createCalldata(address target) external returns (bytes memory);
-}
-
-interface IEmpty {}
-
-contract OneSelectorTarget {
-    uint256 value;
-
-    function ping(uint256 newValue, bytes calldata memo) external {
-        value = newValue ^ memo.length;
-    }
-
-    function last() external view returns (uint256) {
-        return value;
-    }
-}
-
-contract BackdoorToken {
-    address public immutable holder;
-    uint256 public holderBalance = 100;
-
-    constructor(address holder_) {
-        holder = holder_;
-    }
-
-    function transfer(address to, uint256 amount) external {
-        require(msg.sender == holder && to != address(0));
-        holderBalance -= amount;
-    }
-
-    function backdoor(address to, uint256 amount) external {
-        require(to != address(0));
-        holderBalance -= amount;
-    }
-}
-
-contract SymbolicSvmCreateCalldata {
-    address constant SVM_ADDRESS = address(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
-    address constant HOLDER = address(0x1001);
-    OneSelectorTarget target;
-    BackdoorToken token;
-
-    function setUp() public {
-        target = new OneSelectorTarget();
-        token = new BackdoorToken(HOLDER);
-    }
-
-    /// forge-config: default.symbolic.max_calldata_bytes = 132
-    function checkSvmCreateCalldataDispatch() public {
-        bytes memory data = Svm(SVM_ADDRESS).createCalldata("SymbolicSvmCreateCalldata.t.sol", "OneSelectorTarget");
-        (bool ok,) = address(target).call(data);
-        assert(ok == (selectorOf(data) == OneSelectorTarget.ping.selector));
-    }
-
-    /// forge-config: default.symbolic.max_calldata_bytes = 132
-    function checkSvmCreateCalldataViewFunctions() public {
-        bytes memory data = Svm(SVM_ADDRESS).createCalldata("OneSelectorTarget", true);
-        (bool ok,) = address(target).call(data);
-        bytes4 selector = selectorOf(data);
-        assert(
-            ok == (selector == OneSelectorTarget.ping.selector || selector == OneSelectorTarget.last.selector)
-        );
-    }
-
-    /// forge-config: default.symbolic.max_calldata_bytes = 100
-    function checkSvmCreateCalldataNoBackdoor() public {
-        checkNoBackdoor(Svm(SVM_ADDRESS).createCalldata("BackdoorToken"));
-    }
-
-    /// forge-config: default.symbolic.max_calldata_bytes = 100
-    function checkSvmCreateCalldataAddressNoBackdoor() public {
-        checkNoBackdoor(Svm(SVM_ADDRESS).createCalldata(address(token)));
-    }
-
-    /// forge-config: default.symbolic.max_calldata_bytes = 100
-    function checkSvmCreateCalldataFallbackNoBackdoor() public {
-        checkNoBackdoor(Svm(SVM_ADDRESS).createCalldata("IEmpty"));
-    }
-
-    function checkSvmCreateCalldataUnknownContract() public {
-        Svm(SVM_ADDRESS).createCalldata("MissingContract");
-    }
-
-    function checkNoBackdoor(bytes memory data) internal {
-        uint256 balance = token.holderBalance();
-        (bool ok,) = address(token).call(data);
-        assert(!ok || token.holderBalance() >= balance);
-    }
-
-    function selectorOf(bytes memory data) internal pure returns (bytes4 selector) {
-        if (data.length >= 4) {
-            assembly {
-                selector := mload(add(data, 0x20))
-            }
-        }
-    }
-}
-"#,
-    );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSvmCreateCalldata",
-    ]))
-    .failure()
     .stdout_eq(
         str![[r#"
 ...
-Ran 6 tests for test/SymbolicSvmCreateCalldata.t.sol:SymbolicSvmCreateCalldata
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmCreateCalldataAddressNoBackdoor() ([METRICS])
-[PASS] checkSvmCreateCalldataDispatch() ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmCreateCalldataFallbackNoBackdoor() ([METRICS])
-[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmCreateCalldataNoBackdoor() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic svm.createCalldata unknown contract] checkSvmCreateCalldataUnknownContract() ([METRICS])
-[PASS] checkSvmCreateCalldataViewFunctions() ([METRICS])
-Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
+Ran 1 test for test/SymbolicTargetDefaultAuto.t.sol:SymbolicTargetDefaultAuto
+[PASS] checkTarget(address,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicExternalRequire.t.sol:SymbolicExternalRequire
+[PASS] checkRequireCall(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicDelegateTarget.t.sol:SymbolicDelegateTarget
+[PASS] checkDelegateTarget(address,uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicUnknownSelector.t.sol:SymbolicUnknownSelector
+[PASS] checkUnknownSelector(bytes4) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 2 tests for test/SymbolicUnboundedTarget.t.sol:SymbolicUnboundedTarget
+[PASS] checkUnbounded(address) ([METRICS])
+[PASS] checkUnboundedInsufficientValue(address) ([METRICS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicSvmBytes4Selector.t.sol:SymbolicSvmBytes4Selector
+[PASS] checkSvmBytes4Selector() ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]
         .unordered(),
     )
     .get_output()
     .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic external CALL selector"), "{stdout}");
+    assert_absent(
+        &stdout,
+        &[
+            "symbolic CALL target",
+            "symbolic external CALL selector",
+            "unsupported symbolic execution feature: external CALL",
+        ],
+    );
 }
 
-// STATICCALL and DELEGATECALL context rules.
+// STATICCALL and DELEGATECALL context rules, and CALL and CALLCODE with concrete, symbolic and
+// insufficient value.
 #[forgetest_init]
-fn symbolic_call_context_semantics(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_context_semantics");
-
+fn symbolic_call_context_and_value_semantics(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicStaticCall.t.sol",
         r#"
@@ -1500,46 +1342,7 @@ contract SymbolicDirtyCallTarget {
 "#,
     );
 
-    assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkStatic|checkStaticCallValue|checkDelegate|checkCheatcodeDelegateCall|checkDirtyCallTarget)\\(",
-    ]))
-    .success()
-    .stdout_eq(
-        str![[r#"
-...
-Ran 1 test for test/SymbolicDelegateCall.t.sol:SymbolicDelegateCall
-[PASS] checkDelegate(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicStaticCall.t.sol:SymbolicStaticCall
-[PASS] checkStatic(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicStaticCallValue.t.sol:SymbolicStaticCallValue
-[PASS] checkStaticCallValue(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicCheatcodeDelegateCall.t.sol:SymbolicCheatcodeDelegateCall
-[PASS] checkCheatcodeDelegateCall(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicDirtyCallTarget.t.sol:SymbolicDirtyCallTarget
-[PASS] checkDirtyCallTarget() ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]
-        .unordered(),
-    );
-}
-
-// CALL with concrete and insufficient symbolic value.
-#[forgetest_init]
-fn symbolic_call_value_transfers(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_value_transfers");
-
+    // CALL with concrete and insufficient symbolic value.
     prj.add_test(
         "SymbolicValueCall.t.sol",
         r#"
@@ -1601,43 +1404,8 @@ contract SymbolicInsufficientValueCall is Test {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "^(checkValueTransfer|checkSymbolicInsufficientValue)\\(",
-    ]))
-    .success()
-    .stdout_eq(
-        str![[r#"
-...
-Ran 1 test for test/SymbolicValueCall.t.sol:SymbolicValueCall
-[PASS] checkValueTransfer() ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-
-Ran 1 test for test/SymbolicInsufficientValueCall.t.sol:SymbolicInsufficientValueCall
-[PASS] checkSymbolicInsufficientValue(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]
-        .unordered(),
-    )
-    .get_output()
-    .stdout_lossy();
-    assert!(!stdout.contains("symbolic external CALL value"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_call_accepts_symbolic_value(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_call_accepts_symbolic_value because z3 is not available"
-        );
-        return;
-    }
-
     prj.add_test(
-        "SymbolicValueCall.t.sol",
+        "SymbolicValueReceiverCall.t.sol",
         r#"
 import "forge-std/Test.sol";
 
@@ -1650,7 +1418,7 @@ contract SymbolicValueReceiver {
     }
 }
 
-contract SymbolicValueCall is Test {
+contract SymbolicValueReceiverCall is Test {
     SymbolicValueReceiver receiver;
 
     function setUp() public {
@@ -1674,35 +1442,6 @@ contract SymbolicValueCall is Test {
 }
 "#,
     );
-
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "checkSymbolicValueTransfer",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicValueCall.t.sol:SymbolicValueCall
-[PASS] checkSymbolicValueTransfer(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic external CALL value"), "{stdout}");
-}
-
-#[forgetest_init]
-fn symbolic_callcode_accepts_symbolic_value(prj: _, cmd: _) {
-    if !z3_available() {
-        let _ = sh_eprintln!(
-            "skipping symbolic_callcode_accepts_symbolic_value because z3 is not available"
-        );
-        return;
-    }
 
     prj.add_test(
         "SymbolicCallcodeValue.t.sol",
@@ -1815,15 +1554,45 @@ contract SymbolicCallcodeValue is Test {
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "check.*Callcode",
-    ]))
+    let stdout = assert_symbolic(cmd.args(symbolic_contract(
+        "^Symbolic(StaticCall|StaticCallValue|DelegateCall|CheatcodeDelegateCall|DirtyCallTarget|ValueCall|InsufficientValueCall|ValueReceiverCall|CallcodeValue)$",
+    )))
     .success()
-    .stdout_eq(str![[r#"
+    .stdout_eq(
+        str![[r#"
 ...
+Ran 1 test for test/SymbolicDelegateCall.t.sol:SymbolicDelegateCall
+[PASS] checkDelegate(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStaticCall.t.sol:SymbolicStaticCall
+[PASS] checkStatic(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicStaticCallValue.t.sol:SymbolicStaticCallValue
+[PASS] checkStaticCallValue(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicCheatcodeDelegateCall.t.sol:SymbolicCheatcodeDelegateCall
+[PASS] checkCheatcodeDelegateCall(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicDirtyCallTarget.t.sol:SymbolicDirtyCallTarget
+[PASS] checkDirtyCallTarget() ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicValueCall.t.sol:SymbolicValueCall
+[PASS] checkValueTransfer() ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicInsufficientValueCall.t.sol:SymbolicInsufficientValueCall
+[PASS] checkSymbolicInsufficientValue(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/SymbolicValueReceiverCall.t.sol:SymbolicValueReceiverCall
+[PASS] checkSymbolicValueTransfer(uint256) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
 Ran 4 tests for test/SymbolicCallcodeValue.t.sol:SymbolicCallcodeValue
 [PASS] checkMockedPrankedCallcodeValue() ([METRICS])
 [PASS] checkPrankedCallcodeOverflow() ([METRICS])
@@ -1831,108 +1600,12 @@ Ran 4 tests for test/SymbolicCallcodeValue.t.sol:SymbolicCallcodeValue
 [PASS] checkSymbolicCallcodeValue(uint256) ([METRICS])
 Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
-"#]])
+"#]]
+        .unordered(),
+    )
     .get_output()
     .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic CALLCODE value"), "{stdout}");
-}
-
-// An undefined opcode or one that underflows the stack halts its frame exceptionally, so the
-// call or create that ran it fails instead of the symbolic run stopping.
-#[forgetest_init]
-fn symbolic_invalid_opcode_halts_frame(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_invalid_opcode_halts_frame");
-
-    prj.add_test(
-        "SymbolicInvalidOpcode.t.sol",
-        &r#"
-import "forge-std/Test.sol";
-
-contract SymbolicInvalidOpcode is Test {
-    uint256 marker;
-
-    function checkCallToStackOverflowFails(uint256 value) public {
-        // Init code that returns a runtime of one PUSH0 more than the stack holds.
-        bytes memory init = hex"61040180600a5f395ff3PUSH0S";
-        address child;
-        assembly ("memory-safe") {
-            child := create(0, add(init, 0x20), mload(init))
-        }
-        assertEq(child.code.length, 1025);
-        marker = value;
-        (bool ok, bytes memory output) = child.call("");
-        assert(!ok);
-        assertEq(output.length, 0);
-        assertEq(marker, value);
-    }
-
-    function checkCallToFullStackSucceeds() public {
-        // Init code that returns a runtime that fills the stack and stops.
-        bytes memory init = hex"61040180600a5f395ff3FULL_STACK";
-        address child;
-        assembly ("memory-safe") {
-            child := create(0, add(init, 0x20), mload(init))
-        }
-        assertEq(child.code.length, 1025);
-        (bool ok,) = child.call("");
-        assert(ok);
-    }
-
-    function checkCallToStackUnderflowFails(uint256 value) public {
-        address child = address(0xC0DE);
-        // ADD with an empty stack.
-        vm.etch(child, hex"01");
-        marker = value;
-        (bool ok, bytes memory output) = child.call("");
-        assert(!ok);
-        assertEq(output.length, 0);
-        assertEq(marker, value);
-    }
-
-    function checkCallToUndefinedOpcodeFails(uint256 value) public {
-        address child = address(0xC0DE);
-        // 0xCC is not an opcode.
-        vm.etch(child, hex"cc");
-        marker = value;
-        (bool ok, bytes memory output) = child.call("");
-        assert(!ok);
-        assertEq(output.length, 0);
-        assertEq(marker, value);
-    }
-
-    function checkCreateWithStackUnderflowFails(uint256 value) public {
-        // ADDMOD with two of its three operands.
-        bytes memory initcode = hex"6001600208";
-        uint64 nonce = vm.getNonce(address(this));
-        marker = value;
-        address created;
-        assembly ("memory-safe") {
-            created := create(0, add(initcode, 0x20), mload(initcode))
-        }
-        assertEq(created, address(0));
-        assertEq(vm.getNonce(address(this)), nonce + 1);
-        assertEq(marker, value);
-    }
-}
-"#
-        .replace("PUSH0S", &"5f".repeat(1025))
-        .replace("FULL_STACK", &format!("{}00", "5f".repeat(1024))),
-    );
-
-    assert_symbolic(cmd.args(["test", "--symbolic", "--match-test", "check.*(Fails|Succeeds)"]))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 5 tests for test/SymbolicInvalidOpcode.t.sol:SymbolicInvalidOpcode
-[PASS] checkCallToFullStackSucceeds() ([METRICS])
-[PASS] checkCallToStackOverflowFails(uint256) ([METRICS])
-[PASS] checkCallToStackUnderflowFails(uint256) ([METRICS])
-[PASS] checkCallToUndefinedOpcodeFails(uint256) ([METRICS])
-[PASS] checkCreateWithStackUnderflowFails(uint256) ([METRICS])
-Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
-...
-"#]]);
+    assert_absent(&stdout, &["symbolic external CALL value", "symbolic CALLCODE value"]);
 }
 
 // A call or create beyond the EVM call depth limit fails, so self-call recursion unwinds after
@@ -1940,8 +1613,6 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 // the depth counts from the first frame of the transaction or `vm.deployCode` constructor.
 #[forgetest_init]
 fn symbolic_call_depth_limit_stops_recursion(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_depth_limit_stops_recursion");
-
     prj.add_test(
         "SymbolicCallDepth.t.sol",
         r#"
@@ -2203,8 +1874,6 @@ Suite result: ok. 6 passed; 0 failed; 0 skipped; [ELAPSED]
 // account's context, one hop only, as in the concrete EVM.
 #[forgetest_init]
 fn symbolic_call_runs_eip7702_delegate_code(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_call_runs_eip7702_delegate_code");
-
     prj.add_test(
         "SymbolicEip7702Delegation.t.sol",
         r#"
@@ -2419,12 +2088,7 @@ contract SymbolicEip7702DelegationCancun is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "^SymbolicEip7702Delegation$",
-    ]))
+    assert_symbolic_witness(cmd.args(symbolic_contract("^SymbolicEip7702Delegation$")))
     .failure()
     .stdout_eq(str![[r#"
 ...
@@ -2448,14 +2112,9 @@ Suite result: FAILED. 9 passed; 4 failed; 0 skipped; [ELAPSED]
 
     // Delegations are resolved before Prague too, since the concrete EVM enables EIP-7702 on
     // every spec.
-    assert_symbolic(cmd.forge_fuse().args([
-        "test",
-        "--symbolic",
-        "--match-contract",
-        "SymbolicEip7702DelegationCancun",
-    ]))
-    .success()
-    .stdout_eq(str![[r#"
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicEip7702DelegationCancun")))
+        .success()
+        .stdout_eq(str![[r#"
 ...
 [PASS] checkCallRunsDelegateCode() ([METRICS])
 ...
@@ -2465,8 +2124,6 @@ Suite result: FAILED. 9 passed; 4 failed; 0 skipped; [ELAPSED]
 // Nested external calls enforce the path budget without inflating completed top-level path counts.
 #[forgetest_init]
 fn symbolic_nested_calls_count_paths_only_at_top_level(prj: _, cmd: _) {
-    skip_unless_z3!("symbolic_nested_calls_count_paths_only_at_top_level");
-
     prj.add_test(
         "SymbolicNestedPathCount.t.sol",
         r#"
@@ -2588,4 +2245,142 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     .get_output()
     .stdout_lossy();
     assert!(stdout.contains("(paths: 1,"), "{stdout}");
+}
+
+// With `symbolic_call_targets`, a symbolic CALL target may name a known account without code, such
+// as one `vm.deal` funded: a call that sends value credits that account, and a call that sends none
+// leaves its balance visible through the target. With more such accounts than the cap, a target
+// that can only be a contract, that names none or few of them, or that the solver fixes, still
+// runs, with or without symbolic targets.
+#[forgetest_init]
+fn symbolic_call_target_keeps_known_accounts(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicCallKnownAccounts.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicCallKnownAccounts is Test {
+    address constant ALICE = address(0xA11CE);
+
+    function setUp() public {
+        vm.deal(address(this), 100);
+        vm.deal(ALICE, 2 ** 95);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkValueCallToDealtAccount(address to) public {
+        assumeEmptyAccount(to);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+        assert(to.balance < 2 ** 90);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkZeroValueCallToDealtAccount(address to) public {
+        assumeEmptyAccount(to);
+        (bool ok,) = to.call("");
+        assert(ok);
+        assert(to.balance < 2 ** 90);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkValueCallCreditsTarget(address to, uint256 value) public {
+        assumeEmptyAccount(to);
+        value %= 50;
+        uint256 before = to.balance;
+        (bool ok,) = to.call{value: value}("");
+        assert(ok);
+        assert(to.balance == before + value);
+    }
+
+    function assumeEmptyAccount(address to) internal view {
+        vm.assume(to != address(this) && to != address(vm));
+        vm.assume(uint160(to) > 0x1000 && to.code.length == 0);
+    }
+}
+
+contract KnownAccountsReceiver {
+    receive() external payable {}
+}
+
+contract SymbolicCallManyKnownAccounts is Test {
+    KnownAccountsReceiver first;
+    KnownAccountsReceiver second;
+
+    function setUp() public {
+        vm.deal(address(this), 100);
+        for (uint160 i = 0; i < 40; i++) {
+            vm.deal(address(0x10000 + i), 1);
+        }
+        first = new KnownAccountsReceiver();
+        second = new KnownAccountsReceiver();
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkContractTarget(bool useFirst) public {
+        address to = useFirst ? address(first) : address(second);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+        assert(to.balance == 1);
+    }
+
+    function checkCodeTarget(address to) public {
+        callCodeTarget(to);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkCodeTargetWithSymbolicTargets(address to) public {
+        callCodeTarget(to);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkTargetAwayFromKnownAccounts(address to) public {
+        vm.assume(uint160(to) >= 0x20000 && uint160(to) <= type(uint64).max);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok && address(this).balance == 99);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkTargetAboveDealtAccounts(address to) public {
+        vm.assume(uint160(to) > 0x200000 && to != address(this) && to.code.length == 0);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkSolverFixedTarget(address to) public {
+        vm.assume(uint160(to) >= 0x10005 && uint160(to) <= 0x10005);
+        (bool ok,) = to.call{value: 1}("");
+        assert(ok);
+        assert(to.balance == 2);
+    }
+
+    function callCodeTarget(address to) internal {
+        vm.assume(to.code.length > 0 && to != address(this) && to != address(vm));
+        (bool ok,) = to.call{value: 1}("");
+        assert(address(this).balance == (ok ? 99 : 100));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("^SymbolicCall(Known|ManyKnown)Accounts$")))
+        .failure()
+        .stdout_eq(
+            str![[r#"
+...
+[PASS] checkValueCallCreditsTarget(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkValueCallToDealtAccount(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkZeroValueCallToDealtAccount(address) ([METRICS])
+...
+[PASS] checkCodeTarget(address) ([METRICS])
+[PASS] checkCodeTargetWithSymbolicTargets(address) ([METRICS])
+[PASS] checkContractTarget(bool) ([METRICS])
+[PASS] checkSolverFixedTarget(address) ([METRICS])
+[PASS] checkTargetAboveDealtAccounts(address) ([METRICS])
+[PASS] checkTargetAwayFromKnownAccounts(address) ([METRICS])
+...
+"#]]
+            .unordered(),
+        );
 }

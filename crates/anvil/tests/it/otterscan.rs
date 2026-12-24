@@ -1,7 +1,7 @@
 //! Tests for otterscan endpoints.
 
 use crate::abi::Multicall;
-use alloy_network::TransactionResponse;
+use alloy_network::{AnyNetwork, AnyTransactionReceipt, TransactionResponse};
 use alloy_primitives::{Address, B256, Bytes, U256, address, bytes, hex, keccak256};
 use alloy_provider::Provider;
 use alloy_rpc_types::{
@@ -13,6 +13,19 @@ use alloy_sol_types::{SolCall, SolError, SolValue, sol};
 use anvil::{NodeConfig, spawn};
 use foundry_evm_hardforks::EthereumHardfork;
 use std::collections::VecDeque;
+
+/// Sends `tx` and waits for its receipt.
+async fn send(
+    provider: &impl Provider<AnyNetwork>,
+    tx: TransactionRequest,
+) -> AnyTransactionReceipt {
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap()
+}
+
+/// A transfer of 100 wei to a random address.
+fn transfer() -> TransactionRequest {
+    TransactionRequest::default().to(Address::random()).value(U256::from(100))
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn erigon_get_header_by_number() {
@@ -37,21 +50,12 @@ async fn ots_get_api_level() {
 async fn ots_get_internal_operations_contract_deploy() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
-    let sender = handle.dev_accounts().next().unwrap();
 
     let contract_receipt =
         Multicall::deploy_builder(&provider).send().await.unwrap().get_receipt().await.unwrap();
 
     let res = api.ots_get_internal_operations(contract_receipt.transaction_hash).await.unwrap();
-    assert_eq!(
-        res,
-        [InternalOperation {
-            r#type: OperationType::OpCreate,
-            from: sender,
-            to: contract_receipt.contract_address.unwrap(),
-            value: U256::ZERO
-        }],
-    );
+    assert_eq!(res, []);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -65,16 +69,11 @@ async fn ots_get_internal_operations_contract_transfer() {
 
     let amount = handle.genesis_balance().checked_div(U256::from(2u64)).unwrap();
 
-    let tx = TransactionRequest::default().to(to).value(amount).from(from);
-    let tx = WithOtherFields::new(tx);
-
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt =
+        send(&provider, TransactionRequest::default().to(to).value(amount).from(from)).await;
 
     let res = api.ots_get_internal_operations(receipt.transaction_hash).await.unwrap();
-    assert_eq!(
-        res,
-        [InternalOperation { r#type: OperationType::OpTransfer, from, to, value: amount }],
-    );
+    assert_eq!(res, []);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -114,16 +113,63 @@ async fn ots_get_internal_operations_contract_create2() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ots_get_internal_operations_contract_selfdestruct_london() {
-    ots_get_internal_operations_contract_selfdestruct(EthereumHardfork::London).await;
+async fn ots_get_internal_operations_contract_transfer_and_create() {
+    sol!(
+        #[sol(rpc, bytecode = "6080604052348015600e575f80fd5b506101228061001c5f395ff3fe608060405260043610601b575f3560e01c8063c040622614601f575b5f80fd5b60256027565b005b60405133905f9060019082818181858883f19350505050158015604c573d5f803e3d5ffd5b50600260405160599060c1565b6040518091039082f09050801580156073573d5f803e3d5ffd5b506001600160a01b0316635c36b1866040518163ffffffff1660e01b81526004015f604051808303815f87803b15801560aa575f80fd5b505af115801560bb573d5f803e3d5ffd5b50505050565b6048806100ce8339019056fe6080604052603980600f5f395ff3fe6080604052348015600e575f80fd5b50600436106026575f3560e01c80635c36b18614602a575b5f80fd5b00fea164736f6c6343000819000aa164736f6c6343000819000a")]
+        contract Contract {
+            function run() external payable {
+                payable(msg.sender).transfer(1);
+                new Child{value: 2}().ping();
+            }
+        }
+
+        // contract Child {
+        //     constructor() payable {}
+        //     function ping() external {}
+        // }
+    );
+
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_accounts().next().unwrap();
+
+    let contract_address = Contract::deploy_builder(&provider).from(sender).deploy().await.unwrap();
+    let contract = Contract::new(contract_address, &provider);
+
+    let receipt = contract
+        .run()
+        .from(sender)
+        .value(U256::from(3))
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+
+    // The value-carrying top-level call and the zero-value `ping` call are not reported.
+    let res = api.ots_get_internal_operations(receipt.transaction_hash).await.unwrap();
+    assert_eq!(
+        res,
+        [
+            InternalOperation {
+                r#type: OperationType::OpTransfer,
+                from: contract_address,
+                to: sender,
+                value: U256::from(1),
+            },
+            InternalOperation {
+                r#type: OperationType::OpCreate,
+                from: contract_address,
+                to: contract_address.create(1),
+                value: U256::from(2),
+            },
+        ],
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ots_get_internal_operations_contract_selfdestruct_cancun() {
-    ots_get_internal_operations_contract_selfdestruct(EthereumHardfork::Cancun).await;
-}
-
-async fn ots_get_internal_operations_contract_selfdestruct(hardfork: EthereumHardfork) {
+async fn ots_get_internal_operations_contract_selfdestruct() {
     sol!(
         #[sol(rpc, bytecode = "608080604052607f908160108239f3fe6004361015600c57600080fd5b6000803560e01c6375fc8e3c14602157600080fd5b346046578060031936011260465773dcdd539da22bffaa499dbea4d37d086dde196e75ff5b80fdfea264697066735822122080a9ad005cc408b2d4e30ca11216d8e310700fbcdf58a629d6edbb91531f9c6164736f6c63430008190033")]
         contract Contract {
@@ -134,31 +180,31 @@ async fn ots_get_internal_operations_contract_selfdestruct(hardfork: EthereumHar
         }
     );
 
-    let (api, handle) = spawn(NodeConfig::test().with_hardfork(Some(hardfork.into()))).await;
-    let provider = handle.http_provider();
+    for hardfork in [EthereumHardfork::London, EthereumHardfork::Cancun] {
+        let (api, handle) = spawn(NodeConfig::test().with_hardfork(Some(hardfork.into()))).await;
+        let provider = handle.http_provider();
 
-    let sender = handle.dev_accounts().next().unwrap();
-    let value = U256::from(69);
+        let sender = handle.dev_accounts().next().unwrap();
+        let value = U256::from(69);
 
-    let contract_address =
-        Contract::deploy_builder(&provider).from(sender).value(value).deploy().await.unwrap();
-    let contract = Contract::new(contract_address, &provider);
+        let contract_address =
+            Contract::deploy_builder(&provider).from(sender).value(value).deploy().await.unwrap();
+        let contract = Contract::new(contract_address, &provider);
 
-    let receipt = contract.goodbye().send().await.unwrap().get_receipt().await.unwrap();
+        let receipt = contract.goodbye().send().await.unwrap().get_receipt().await.unwrap();
 
-    let expected_to = address!("0xDcDD539DA22bfFAa499dBEa4d37d086Dde196E75");
-    let expected_value = value;
-
-    let res = api.ots_get_internal_operations(receipt.transaction_hash).await.unwrap();
-    assert_eq!(
-        res,
-        [InternalOperation {
-            r#type: OperationType::OpSelfDestruct,
-            from: contract_address,
-            to: expected_to,
-            value: expected_value,
-        }],
-    );
+        let res = api.ots_get_internal_operations(receipt.transaction_hash).await.unwrap();
+        assert_eq!(
+            res,
+            [InternalOperation {
+                r#type: OperationType::OpSelfDestruct,
+                from: contract_address,
+                to: address!("0xDcDD539DA22bfFAa499dBEa4d37d086Dde196E75"),
+                value,
+            }],
+            "{hardfork}",
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -302,8 +348,7 @@ async fn ots_trace_transaction_create_selfdestruct() {
     );
 
     let tx = TransactionRequest::default().from(sender).input(factory_init.clone().into());
-    let tx = WithOtherFields::new(tx.value(value).gas_limit(1_000_000));
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send(&provider, tx.value(value).gas_limit(1_000_000)).await;
     let factory = receipt.contract_address.unwrap();
     let child = factory.create2(B256::ZERO, keccak256(&child_init));
     // CREATE2 used the factory's first nonce.
@@ -364,13 +409,7 @@ async fn ots_trace_transaction_precompile_calls() {
     // CALL(GAS, 4, 0, 0, 0, 0, 0), CALL(GAS, 4, 1, 0, 0, 0, 0).
     let init = bytes!("0x5f5f5f5f5f60045af1505f5f5f5f600160045af150");
     let tx = TransactionRequest::default().from(sender).input(init.clone().into()).value(U256::ONE);
-    let receipt = provider
-        .send_transaction(WithOtherFields::new(tx))
-        .await
-        .unwrap()
-        .get_receipt()
-        .await
-        .unwrap();
+    let receipt = send(&provider, tx).await;
     let contract = receipt.contract_address.unwrap();
 
     let res = api.ots_trace_transaction(receipt.transaction_hash).await.unwrap();
@@ -429,10 +468,7 @@ async fn ots_get_transaction_error_no_error() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
-    // Send a successful transaction
-    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(100));
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send(&provider, transfer()).await;
 
     let res = api.ots_get_transaction_error(receipt.transaction_hash).await.unwrap();
     assert!(res.is_empty(), "{res}");
@@ -440,31 +476,17 @@ async fn ots_get_transaction_error_no_error() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ots_get_block_details() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
+    for by_hash in [false, true] {
+        let (api, handle) = spawn(NodeConfig::test()).await;
+        let receipt = send(&handle.http_provider(), transfer()).await;
 
-    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(100));
-    let tx = WithOtherFields::new(tx);
-    provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
-
-    let result = api.ots_get_block_details(1.into()).await.unwrap();
-
-    assert_eq!(result.block.transaction_count, 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn ots_get_block_details_by_hash() {
-    let (api, handle) = spawn(NodeConfig::test()).await;
-    let provider = handle.http_provider();
-
-    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(100));
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
-
-    let block_hash = receipt.block_hash.unwrap();
-    let result = api.ots_get_block_details_by_hash(block_hash).await.unwrap();
-
-    assert_eq!(result.block.transaction_count, 1);
+        let result = if by_hash {
+            api.ots_get_block_details_by_hash(receipt.block_hash.unwrap()).await.unwrap()
+        } else {
+            api.ots_get_block_details(1.into()).await.unwrap()
+        };
+        assert_eq!(result.block.transaction_count, 1, "by hash: {by_hash}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -472,14 +494,11 @@ async fn ots_get_block_transactions() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
-    // disable automine
     api.anvil_set_auto_mine(false).await.unwrap();
 
     let mut hashes = VecDeque::new();
     for i in 0..10 {
-        let tx =
-            TransactionRequest::default().to(Address::random()).value(U256::from(100)).nonce(i);
-        let tx = WithOtherFields::new(tx);
+        let tx = WithOtherFields::new(transfer().nonce(i));
         let pending_receipt =
             provider.send_transaction(tx).await.unwrap().register().await.unwrap();
         hashes.push_back(*pending_receipt.tx_hash());
@@ -487,19 +506,18 @@ async fn ots_get_block_transactions() {
 
     api.mine_one().await.unwrap();
 
+    // Pages start from the end of the block and keep block order within a page.
     let page_size = 3;
-    for page in 0..4 {
+    for (page, len) in [3, 3, 3, 1, 0].into_iter().enumerate() {
         let result = api.ots_get_block_transactions(1, page, page_size).await.unwrap();
 
-        assert!(result.receipts.len() <= page_size);
-        let len = result.receipts.len();
-        assert!(len <= page_size);
+        assert_eq!(result.receipts.len(), len);
         assert_eq!(result.fullblock.transaction_count, 10);
 
-        result.receipts.iter().enumerate().for_each(|(i, receipt)| {
-            let expected = hashes.pop_front();
-            assert_eq!(expected, Some(receipt.receipt.transaction_hash));
-            assert_eq!(expected, result.fullblock.block.transactions.hashes().nth(i));
+        let expected = hashes.split_off(hashes.len() - len);
+        result.receipts.iter().zip(&expected).enumerate().for_each(|(i, (receipt, hash))| {
+            assert_eq!(*hash, receipt.receipt.transaction_hash);
+            assert_eq!(Some(*hash), result.fullblock.block.transactions.hashes().nth(i));
         });
     }
 
@@ -515,10 +533,7 @@ async fn ots_search_transactions_before() {
     let mut hashes = vec![];
 
     for i in 0..7 {
-        let tx =
-            TransactionRequest::default().to(Address::random()).value(U256::from(100)).nonce(i);
-        let tx = WithOtherFields::new(tx);
-        let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+        let receipt = send(&provider, transfer().nonce(i)).await;
         hashes.push(receipt.transaction_hash);
     }
 
@@ -530,7 +545,6 @@ async fn ots_search_transactions_before() {
         assert_eq!(result.first_page, i == 0);
         assert_eq!(result.last_page, i == 3);
 
-        // check each individual hash
         result.txs.iter().for_each(|tx| {
             assert_eq!(hashes.pop(), Some(tx.tx_hash()));
         });
@@ -547,9 +561,7 @@ async fn ots_search_transactions_block_number_above_head() {
     let provider = handle.http_provider();
     let sender = handle.dev_accounts().next().unwrap();
 
-    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(100));
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send(&provider, transfer()).await;
 
     let result = api.ots_search_transactions_before(sender, u64::MAX, 10).await.unwrap();
     assert!(result.first_page);
@@ -571,10 +583,7 @@ async fn ots_search_transactions_after() {
     let mut hashes = VecDeque::new();
 
     for i in 0..7 {
-        let tx =
-            TransactionRequest::default().to(Address::random()).value(U256::from(100)).nonce(i);
-        let tx = WithOtherFields::new(tx);
-        let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+        let receipt = send(&provider, transfer().nonce(i)).await;
         hashes.push_front(receipt.transaction_hash);
     }
 
@@ -586,7 +595,6 @@ async fn ots_search_transactions_after() {
         assert_eq!(result.first_page, i == 3);
         assert_eq!(result.last_page, i == 0);
 
-        // check each individual hash
         result.txs.iter().rev().for_each(|tx| {
             assert_eq!(hashes.pop_back(), Some(tx.tx_hash()));
         });
@@ -606,9 +614,7 @@ async fn ots_search_transactions_after_same_block_order() {
     api.anvil_set_auto_mine(false).await.unwrap();
     let mut hashes = vec![];
     for i in 0..3 {
-        let tx =
-            TransactionRequest::default().to(Address::random()).value(U256::from(100)).nonce(i);
-        let tx = WithOtherFields::new(tx);
+        let tx = WithOtherFields::new(transfer().nonce(i));
         hashes.push(*provider.send_transaction(tx).await.unwrap().tx_hash());
     }
     api.evm_mine(None).await.unwrap();
@@ -624,8 +630,7 @@ async fn ots_search_transactions_after_same_block_order() {
 async fn ots_search_transactions_start_at_state_history() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
-    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(100));
-    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+    send(&provider, transfer()).await;
     // Without historical states, the loaded block cannot be replayed to trace it.
     let state = api.anvil_dump_state(None).await.unwrap();
 
@@ -633,9 +638,7 @@ async fn ots_search_transactions_start_at_state_history() {
     assert!(api.anvil_load_state(state).await.unwrap());
     let provider = handle.http_provider();
     let sender = handle.dev_accounts().next().unwrap();
-    let tx = TransactionRequest::default().to(Address::random()).value(U256::from(100));
-    let tx = WithOtherFields::new(tx);
-    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    let receipt = send(&provider, transfer()).await;
     let hash = receipt.transaction_hash;
 
     // A full page does not visit older blocks.
@@ -663,23 +666,8 @@ async fn ots_get_transaction_by_sender_and_nonce() {
     let provider = handle.http_provider();
     let sender = handle.dev_accounts().next().unwrap();
 
-    let tx1 = WithOtherFields::new(
-        TransactionRequest::default()
-            .from(sender)
-            .to(Address::random())
-            .value(U256::from(100))
-            .nonce(0),
-    );
-    let tx2 = WithOtherFields::new(
-        TransactionRequest::default()
-            .from(sender)
-            .to(Address::random())
-            .value(U256::from(100))
-            .nonce(1),
-    );
-
-    let receipt1 = provider.send_transaction(tx1).await.unwrap().get_receipt().await.unwrap();
-    let receipt2 = provider.send_transaction(tx2).await.unwrap().get_receipt().await.unwrap();
+    let receipt1 = send(&provider, transfer().from(sender).nonce(0)).await;
+    let receipt2 = send(&provider, transfer().from(sender).nonce(1)).await;
 
     let result1 =
         api.ots_get_transaction_by_sender_and_nonce(sender, U256::ZERO).await.unwrap().unwrap();

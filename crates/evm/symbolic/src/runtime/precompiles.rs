@@ -5,19 +5,17 @@ use evm2::interpreter::gas::CALL_STIPEND;
 const SECP256K1_ORDER: U256 =
     U256::from_be_bytes(hex!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"));
 
-pub(crate) fn precompile_number(address: Address) -> Option<u8> {
-    let bytes = address.as_slice();
-    if bytes[..PRECOMPILE_ADDRESS_LEADING_ZEROS].iter().any(|byte| *byte != 0) {
-        return None;
-    }
-    match bytes[PRECOMPILE_ADDRESS_LEADING_ZEROS] {
-        1..=10 => Some(bytes[PRECOMPILE_ADDRESS_LEADING_ZEROS]),
-        _ => None,
-    }
-}
+/// Address of `P256VERIFY`, which Osaka adds and BSC has before it.
+pub(crate) const P256VERIFY_ADDRESS: Address =
+    address!("0x0000000000000000000000000000000000000100");
 
 pub(crate) fn precompile_number_for_spec(address: Address, spec_id: SpecId) -> Option<u8> {
-    match precompile_number(address)? {
+    let (zeros, number) = address.as_slice().split_at(PRECOMPILE_ADDRESS_LEADING_ZEROS);
+    if zeros.iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    match number[0] {
+        0 | 11.. => None,
         5..=8 if spec_id < SpecId::BYZANTIUM => None,
         9 if spec_id < SpecId::ISTANBUL => None,
         10 if spec_id < SpecId::CANCUN => None,
@@ -127,8 +125,7 @@ pub(crate) fn execute_symbolic_precompile(
             let full_len = SymExpr::constant(cx, U256::from(32));
             let empty_len = SymExpr::zero(cx);
             let len = SymExpr::ite(cx, recovered, full_len, empty_len);
-            let mut bytes = vec![SymExpr::zero(cx); 12];
-            bytes.extend((12..32).map(|idx| byte_word(cx, U256::from(idx), word.clone())));
+            let bytes = address_bytes(cx, &word);
             let bytes = SymBytes::exprs(cx, bytes);
             Ok(Some(SymReturnData { len_word: len, bytes }))
         }
@@ -141,8 +138,7 @@ pub(crate) fn execute_symbolic_precompile(
         Some(3) => {
             let input = input.materialize(cx);
             let word = symbolic_hash_word_with_len(cx, "ripemd160", input, input_len);
-            let mut bytes = vec![SymExpr::zero(cx); 12];
-            bytes.extend((12..32).map(|idx| byte_word(cx, U256::from(idx), word.clone())));
+            let bytes = address_bytes(cx, &word);
             Ok(Some(SymReturnData::from_byte_exprs(cx, bytes)))
         }
         Some(4) => Ok(Some(SymReturnData { len_word: input_len, bytes: input })),
@@ -169,12 +165,9 @@ pub(crate) fn execute_symbolic_precompile(
             }
             // BLAKE2f costs one gas per round, from the first four input bytes.
             let (min_rounds, max_rounds) = symbolic_input_word_range(cx, &input, input_len, 0, 4);
-            match precompile_gas_fits(gas, min_rounds.saturating_to(), max_rounds.saturating_to()) {
-                Some(true) => {}
-                Some(false) => return Ok(None),
-                None => {
-                    return Err(SymbolicError::Unsupported("symbolic blake2f precompile gas"));
-                }
+            let (min_gas, max_gas) = (min_rounds.saturating_to(), max_rounds.saturating_to());
+            if !precompile_gas_fits(gas, min_gas, max_gas, "symbolic blake2f precompile gas")? {
+                return Ok(None);
             }
             let flag = input.byte(cx, 212);
             match flag.as_const() {
@@ -239,10 +232,10 @@ pub(crate) fn symbolic_modexp_precompile(
     if spec_id.enables(SpecId::OSAKA) {
         // EIP-7823 rejects any length above 1024 bytes.
         let limit = MODEXP_INPUT_SIZE_LIMIT as u64;
-        if min_base_len > limit || min_exp_len > limit || min_mod_len > limit {
+        if [min_base_len, min_exp_len, min_mod_len].into_iter().any(|len| len > limit) {
             return Ok(None);
         }
-        if max_base_len > limit || max_exp_len > limit || max_mod_len > limit {
+        if [max_base_len, max_exp_len, max_mod_len].into_iter().any(|len| len > limit) {
             return Err(SymbolicError::Unsupported("symbolic modexp length header"));
         }
     }
@@ -271,10 +264,8 @@ pub(crate) fn symbolic_modexp_precompile(
     };
     let min_gas = modexp_gas(spec_id, min_base_len, min_exp_len, min_mod_len, &min_exp_highp);
     let max_gas = modexp_gas(spec_id, max_base_len, max_exp_len, max_mod_len, &max_exp_highp);
-    match precompile_gas_fits(gas, min_gas, max_gas) {
-        Some(true) => {}
-        Some(false) => return Ok(None),
-        None => return Err(SymbolicError::Unsupported("symbolic modexp precompile gas")),
+    if !precompile_gas_fits(gas, min_gas, max_gas, "symbolic modexp precompile gas")? {
+        return Ok(None);
     }
 
     if min_mod_len != max_mod_len {
@@ -331,15 +322,27 @@ fn modexp_gas(spec_id: SpecId, base_len: u64, exp_len: u64, mod_len: u64, exp_hi
 }
 
 /// Returns whether a precompile whose cost lies between `min_cost` and `max_cost` fits in
-/// `gas`, or `None` when that depends on symbolic input.
-const fn precompile_gas_fits(gas: u64, min_cost: u64, max_cost: u64) -> Option<bool> {
+/// `gas`, or `Unsupported(reason)` when that depends on symbolic input.
+const fn precompile_gas_fits(
+    gas: u64,
+    min_cost: u64,
+    max_cost: u64,
+    reason: &'static str,
+) -> Result<bool, SymbolicError> {
     if max_cost <= gas {
-        Some(true)
+        Ok(true)
     } else if min_cost > gas {
-        Some(false)
+        Ok(false)
     } else {
-        None
+        Err(SymbolicError::Unsupported(reason))
     }
+}
+
+/// Returns the 32 bytes of the address in the low 160 bits of `word`.
+fn address_bytes(cx: &mut SymCx, word: &SymExpr) -> Vec<SymExpr> {
+    let mut bytes = vec![SymExpr::zero(cx); 12];
+    bytes.extend((12..32).map(|idx| byte_word(cx, U256::from(idx), word.clone())));
+    bytes
 }
 
 /// Returns the smallest and largest big-endian values of the `len` input bytes at `offset`,
@@ -381,4 +384,11 @@ pub(crate) fn symbolic_fixed_len_precompile_output(
     }
     bytes.truncate(output_len);
     SymReturnData::from_byte_exprs(cx, bytes)
+}
+
+/// Returns the SHA256 hash of `input`, as the SHA256 precompile computes it.
+pub(crate) fn sha256_word(input: &[u8]) -> U256 {
+    let output = hash::run_sha256(input, &mut GasTracker::new(u64::MAX))
+        .expect("SHA256 succeeds with unlimited gas");
+    U256::from_be_slice(output.bytes())
 }

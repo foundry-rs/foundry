@@ -1,13 +1,10 @@
-use super::assert_symbolic_witness;
-use crate::skip_unless_z3;
+use super::{assert_symbolic_witness, symbolic_test};
 use foundry_test_utils::{forgetest_init, str};
 
 // Manticore-style multi-transaction state exploration: the bug requires a
 // setup transaction before the final assertion can fail.
 #[forgetest_init]
 fn manticore_multitx_state_machine(prj: _, cmd: _) {
-    skip_unless_z3!("manticore_multitx_state_machine");
-
     prj.add_test(
         "ManticoreMultiTx.t.sol",
         r#"
@@ -37,14 +34,8 @@ contract ManticoreMultiTx is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args([
-        "test",
-        "--symbolic",
-        "--match-test",
-        "invariant_neverArmed",
-    ]))
-    .failure()
-    .stdout_eq(str![[r#"
+    assert_symbolic_witness(cmd.args(symbolic_test("invariant_neverArmed"))).failure().stdout_eq(
+        str![[r#"
 ...
 Failing tests:
 Encountered 1 failing test in test/ManticoreMultiTx.t.sol:ManticoreMultiTx
@@ -59,5 +50,6 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 
 [SEED] (use `--fuzz-seed` to reproduce)
 
-"#]]);
+"#]],
+    );
 }

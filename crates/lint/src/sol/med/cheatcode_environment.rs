@@ -21,17 +21,19 @@ use crate::{
     linter::{Lint, ProjectLintEmitter, ProjectLintPass, ProjectSource},
     sol::{
         Severity, SolLint,
-        analysis::{arg_for_param, dispatched_function, for_each_child, is_exit_call, loop_update},
+        analysis::{
+            arg_for_param, cast_bits, dispatched_function, for_each_child, is_cheatcode_address,
+            is_exit_call, loop_update, project_source_indices,
+        },
     },
 };
-use alloy_primitives::{U256, keccak256, uint};
+use alloy_primitives::U256;
 use solar::{
     ast::{BinOpKind, ElementaryType, FunctionKind, UnOpKind},
-    interface::{Span, diagnostics::DiagId, source_map::FileName},
+    interface::{Span, diagnostics::DiagId},
     sema::{
         Gcx,
         builtins::Builtin,
-        eval::ConstValue,
         hir::{self, Expr, ExprKind, Function, FunctionId, Stmt, StmtKind, VariableId},
         ty::TyKind,
     },
@@ -45,7 +47,6 @@ declare_forge_lint!(
     "environment read may be reused across a Foundry environment mutation"
 );
 
-const CHEATCODE_ADDRESS: U256 = uint!(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D_U256);
 const MAX_STEPS: usize = 16_384;
 const MAX_PATHS: usize = 32;
 const MAX_CALL_DEPTH: usize = 8;
@@ -301,14 +302,7 @@ impl<'ast> ProjectLintPass<'ast> for CheatcodeEnvironment {
             return;
         }
         let gcx = ctx.gcx();
-        let input_sources = gcx
-            .hir
-            .sources_enumerated()
-            .filter_map(|(id, source)| {
-                let FileName::Real(path) = &source.file.name else { return None };
-                Some((id, sources.iter().find(|source| &source.path == path)?))
-            })
-            .collect::<HashMap<_, _>>();
+        let input_sources = project_source_indices(gcx, sources);
         for func in gcx.hir.functions() {
             if func.body.is_none()
                 || func.kind == FunctionKind::Modifier
@@ -730,7 +724,7 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
             self.use_value(value);
             return value.clone();
         }
-        if self.constant_word(expr, 0) == Some(CHEATCODE_ADDRESS) {
+        if is_cheatcode_address(self.gcx, expr) {
             return Value { cheatcode: true, ..Value::default() };
         }
         match &expr.kind {
@@ -894,7 +888,7 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
                     let mut value =
                         arguments.into_iter().next().map(|(_, value)| value).unwrap_or_default();
                     // Only address-preserving casts keep a proven cheatcode receiver.
-                    value.cheatcode &= self.cast_bits(callee).is_some_and(|bits| bits >= 160);
+                    value.cheatcode &= cast_bits(self.gcx, callee).is_some_and(|bits| bits >= 160);
                     return value;
                 }
                 let target = if let Some(contract) = self.contract {
@@ -1004,57 +998,6 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
             _ => return None,
         };
         Some((function, environments))
-    }
-
-    /// Evaluates the constant-address forms used by cheatcode declarations.
-    fn constant_word(&self, expr: &Expr<'_>, depth: usize) -> Option<U256> {
-        if depth >= 16 {
-            return None;
-        }
-        let expr = expr.peel_parens();
-        if let Ok(value) = self.gcx.const_eval().eval_expr(expr) {
-            return value.as_word();
-        }
-        if let Some(id) = self.gcx.resolved_variable(expr) {
-            let var = self.gcx.hir.variable(id);
-            return var
-                .is_constant()
-                .then_some(var.initializer)
-                .flatten()
-                .and_then(|init| self.constant_word(init, depth + 1));
-        }
-        match &expr.kind {
-            ExprKind::Call(callee, args)
-                if callee.split_call_options().1.is_none() && args.exprs().count() == 1 =>
-            {
-                let arg = args.exprs().next()?;
-                if self.gcx.resolved_builtin(callee) == Some(Builtin::Keccak256) {
-                    let ConstValue::Bytes(bytes, _) = self.gcx.const_eval().eval_expr(arg).ok()?
-                    else {
-                        return None;
-                    };
-                    return Some(keccak256(bytes.as_byte_str()).into());
-                }
-                let bits = self.cast_bits(callee)?;
-                let value = self.constant_word(arg, depth + 1)?;
-                Some(value & (U256::MAX >> (256 - bits)))
-            }
-            ExprKind::Payable(inner) => self.constant_word(inner, depth + 1),
-            _ => None,
-        }
-    }
-
-    fn cast_bits(&self, callee: &Expr<'_>) -> Option<usize> {
-        let TyKind::Type(ty) = self.gcx.type_of_expr(callee.id)?.kind else { return None };
-        match ty.kind {
-            TyKind::Contract(_) | TyKind::Elementary(ElementaryType::Address(_)) => Some(160),
-            TyKind::Elementary(ElementaryType::UInt(size) | ElementaryType::Int(size)) => {
-                Some(size.bits() as usize)
-            }
-            // A bytesN cast can change alignment. Only bytes32 preserves the complete word.
-            TyKind::Elementary(ElementaryType::FixedBytes(size)) if size.bits() == 256 => Some(256),
-            _ => None,
-        }
     }
 
     fn call(

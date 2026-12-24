@@ -1,5 +1,5 @@
 use super::{
-    test::{ProjectPathsAwareFilter, TestArgs, TestExecutionOptions},
+    test::{ProjectPathsAwareFilter, TestArgs, TestExecutionOptions, TestInputs},
     watch::WatchArgs,
 };
 use crate::coverage::{
@@ -11,21 +11,21 @@ use crate::coverage::{
 };
 use alloy_json_abi::StateMutability;
 use alloy_primitives::{
-    Address, B256, Bytes, U256, keccak256,
+    Address, B256, Bytes, Selector, U256, keccak256,
     map::{HashMap, HashSet},
 };
 use clap::{Parser, ValueHint};
 use eyre::Result;
-use foundry_cli::utils::{FoundryPathExt, LoadConfig, STATIC_FUZZ_SEED};
+use foundry_cli::utils::{LoadConfig, STATIC_FUZZ_SEED};
 use foundry_common::{
-    ContractsByArtifactBuilder, TestFilter, compile::ProjectCompiler, errors::convert_solar_errors,
+    ContractsByArtifactBuilder, compile::ProjectCompiler, errors::convert_solar_errors,
     version::SHORT_VERSION,
 };
 use foundry_compilers::{
     Artifact, ArtifactId, Graph, Project, ProjectCompileOutput, ProjectPathsConfig,
     VYPER_EXTENSIONS,
     artifacts::{
-        CompactBytecode, CompactDeployedBytecode, Source,
+        CompactBytecode, CompactDeployedBytecode, ConfigurableContractArtifact, Source,
         sourcemap::{self, SourceMap},
     },
     buildinfo::SourceEdit,
@@ -45,7 +45,7 @@ use globset::{Glob, GlobSetBuilder};
 use rayon::prelude::*;
 use semver::Version;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     ops::Range,
     path::{Path, PathBuf},
@@ -367,16 +367,13 @@ impl CoverageArgs {
         let files = (filter.args().path_pattern.is_some()
             || filter.args().path_pattern_inverse.is_some())
         .then(|| {
-            source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
-                .chain(
-                    source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS)
-                        // Preserve path-filter behavior for conventional test files while still
-                        // scanning non-test fixtures under the test root.
-                        .filter(|path| !path.is_sol_test() || filter.matches_path(path)),
-                )
-                // Coverage reports include scripts even though they are not test targets.
-                .chain(source_files_iter(&config.script, MultiCompilerLanguage::FILE_EXTENSIONS))
-                .collect::<BTreeSet<_>>()
+            // Coverage also builds scripts directly, independently of their importing tests.
+            TestInputs::collect(
+                config,
+                filter,
+                source_files_iter(&config.script, MultiCompilerLanguage::FILE_EXTENSIONS),
+            )
+            .files
         });
         let compile = |project: &Project| {
             let mut compiler = ProjectCompiler::new()
@@ -564,8 +561,12 @@ impl CoverageArgs {
                 .par_iter()
                 .filter(|artifact| artifact.contract_id.build_id == *build_id)
                 .map(|artifact| {
-                    let creation_code_anchors = artifact.creation.find_anchors(&source_analysis);
-                    let deployed_code_anchors = artifact.deployed.find_anchors(&source_analysis);
+                    // Creation code has no dispatcher, so no selector enters it.
+                    let creation_code_anchors =
+                        artifact.creation.find_anchors(&source_analysis, &[]);
+                    let deployed_code_anchors = artifact
+                        .deployed
+                        .find_anchors(&source_analysis, &artifact.function_selectors);
                     (artifact.contract_id.clone(), (creation_code_anchors, deployed_code_anchors))
                 })
                 .collect_vec_list();
@@ -581,7 +582,7 @@ impl CoverageArgs {
                 report.add_execution_anchors(
                     artifact.contract_id.clone(),
                     execution_anchors,
-                    artifact.function_selectors.iter().copied(),
+                    artifact.function_selectors.iter().map(|(selector, _)| *selector),
                     artifact.has_receive,
                     artifact.fallback_payable,
                 );
@@ -612,6 +613,7 @@ impl CoverageArgs {
         evm_opts: EvmOpts,
         filter: ProjectPathsAwareFilter,
     ) -> Result<()> {
+        let excluded = filter.args().coverage_pattern_inverse.clone();
         let inline_config = Arc::new(InlineConfig::new_parsed(output, &config)?);
         let outcome = self
             .test
@@ -620,7 +622,7 @@ impl CoverageArgs {
                 config,
                 evm_opts,
                 output,
-                &filter,
+                filter,
                 TestExecutionOptions::coverage(inline_config),
             )
             .await?;
@@ -710,10 +712,9 @@ impl CoverageArgs {
         }
 
         // Filter out ignored sources from the report.
-        let file_root = filter.paths().root.as_path();
-        if let Some(not_re) = &filter.args().coverage_pattern_inverse {
+        if let Some(not_re) = excluded {
             report.retain_sources(|path: &Path| {
-                let path = path.strip_prefix(file_root).unwrap_or(path);
+                let path = path.strip_prefix(project_root).unwrap_or(path);
                 !not_re.is_match(&path.to_string_lossy())
             });
         }
@@ -729,7 +730,7 @@ impl CoverageArgs {
                 .build()
                 .map_err(|e| eyre::eyre!("failed to build coverage.skip_files glob set: {e}"))?;
             report.retain_sources(|path: &Path| {
-                let path = path.strip_prefix(file_root).unwrap_or(path);
+                let path = path.strip_prefix(project_root).unwrap_or(path);
                 !set.is_match(path)
             });
         }
@@ -795,7 +796,7 @@ pub struct ArtifactData {
     pub contract_id: ContractId,
     pub creation: BytecodeData,
     pub deployed: BytecodeData,
-    pub function_selectors: Vec<[u8; 4]>,
+    pub function_selectors: Vec<([u8; 4], Arc<str>)>,
     pub has_receive: bool,
     pub fallback_payable: bool,
 }
@@ -804,14 +805,21 @@ impl ArtifactData {
     pub fn new(
         id: &ArtifactId,
         source_id: usize,
-        artifact: &impl Artifact,
+        artifact: &ConfigurableContractArtifact,
         source_edits: Option<&BTreeMap<u32, Vec<SourceEdit>>>,
     ) -> Option<Self> {
         let abi = artifact.get_abi();
-        let function_selectors = abi
-            .as_ref()
-            .map(|abi| abi.functions().map(|function| function.selector().into()).collect())
-            .unwrap_or_default();
+        // The ABI of a library leaves out functions that change state, and its struct parameters
+        // do not give the selectors that the compiler uses.
+        let function_selectors = artifact
+            .method_identifiers
+            .iter()
+            .flatten()
+            .filter_map(|(signature, selector)| {
+                let (name, _) = signature.split_once('(')?;
+                Some((selector.parse::<Selector>().ok()?.into(), Arc::from(name)))
+            })
+            .collect();
         let has_receive = abi.as_ref().is_some_and(|abi| abi.receive.is_some());
         let fallback_payable = abi
             .as_ref()
@@ -918,8 +926,20 @@ impl BytecodeData {
         Self { source_map, bytecode, ic_pc_map }
     }
 
-    pub fn find_anchors(&self, source_analysis: &SourceAnalysis) -> ItemAnchors {
-        find_anchors(&self.bytecode, &self.source_map, &self.ic_pc_map, source_analysis)
+    /// Finds the anchors of the code, which the external functions with the selectors and names
+    /// enter.
+    pub fn find_anchors(
+        &self,
+        source_analysis: &SourceAnalysis,
+        function_selectors: &[([u8; 4], Arc<str>)],
+    ) -> ItemAnchors {
+        find_anchors(
+            &self.bytecode,
+            &self.source_map,
+            &self.ic_pc_map,
+            source_analysis,
+            function_selectors,
+        )
     }
 }
 

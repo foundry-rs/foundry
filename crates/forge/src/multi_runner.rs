@@ -140,7 +140,7 @@ impl<FEN: FoundryEvmNetwork> MultiContractRunner<FEN> {
     ) -> impl Iterator<Item = &'a Function> + 'b {
         let matcher = self.test_function_matcher();
         self.matching_contracts(filter)
-            .flat_map(move |(id, c)| matcher.matching_test_functions(filter, id, &c.abi))
+            .flat_map(move |(id, c)| matcher.matching_test_functions(filter, id, &c.abi, false))
     }
 
     /// Returns an iterator over all test functions in contracts that match the filter.
@@ -151,7 +151,7 @@ impl<FEN: FoundryEvmNetwork> MultiContractRunner<FEN> {
         let matcher = self.test_function_matcher();
         self.contracts
             .iter()
-            .filter(|(id, _)| filter.matches_path(&id.source) && filter.matches_contract(&id.name))
+            .filter(|(id, _)| filter.matches_path(&id.source) && filter.matches_artifact(id))
             .flat_map(move |(id, c)| {
                 matcher.test_functions(id.identifier(), &c.abi, |_, _, kind| kind.is_any_test())
             })
@@ -179,14 +179,7 @@ impl<FEN: FoundryEvmNetwork> MultiContractRunner<FEN> {
         let mut out = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (id, c) in self.matching_contracts(filter) {
             let tests = matcher
-                .test_functions(id.identifier(), &c.abi, |contract_id, func, kind| {
-                    (!fuzz_only
-                        || matches!(
-                            kind,
-                            TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest
-                        ))
-                        && filter.matches_test_function_kind_in_contract(contract_id, func, kind)
-                })
+                .matching_test_functions(filter, id, &c.abi, fuzz_only)
                 .map(&format_test)
                 .collect::<Vec<_>>();
             if !tests.is_empty() {
@@ -494,6 +487,8 @@ pub struct TestRunnerConfig<FEN: FoundryEvmNetwork> {
     pub decode_internal: InternalTraceMode,
     /// Whether to record every opcode step without debugger snapshots.
     pub record_all_steps: bool,
+    /// Whether state diffs record every opcode step, for outputs that show all of them.
+    pub state_diff_all_steps: bool,
     /// Whether to enable call isolation.
     pub isolation: bool,
     /// Whether to exit early on test failure or if test run interrupted.
@@ -535,8 +530,8 @@ impl<FEN: FoundryEvmNetwork> TestRunnerConfig<FEN> {
         );
         self.spec_id = self.evm_env.spec;
         self.isolation = config.isolate;
-        // `line_coverage`, `debug`, `decode_internal` and `record_all_steps` are Forge-specific
-        // and not present in the config.
+        // `line_coverage`, `debug`, `decode_internal`, `record_all_steps` and
+        // `state_diff_all_steps` are Forge-specific and not present in the config.
         // TODO: `self.evm_opts` and `self.evm_env` are only partially reconfigured.
         self.evm_opts.always_use_create_2_factory = config.always_use_create_2_factory;
         self.evm_opts.no_fork_bal = config.no_fork_bal;
@@ -617,6 +612,7 @@ impl<FEN: FoundryEvmNetwork> TestRunnerConfig<FEN> {
             .with_decode_internal(self.decode_internal)
             .with_all_steps(self.record_all_steps)
             .with_verbosity(self.config.tracing.verbosity.max(self.evm_opts.verbosity))
+            .with_state_diff_all_steps(self.state_diff_all_steps)
     }
 }
 
@@ -641,6 +637,8 @@ pub struct MultiContractRunnerBuilder {
     pub decode_internal: InternalTraceMode,
     /// Whether to record every opcode step without debugger snapshots.
     pub record_all_steps: bool,
+    /// Whether state diffs record every opcode step, for outputs that show all of them.
+    pub state_diff_all_steps: bool,
     /// Whether to enable call isolation
     pub isolation: bool,
     /// Whether to exit early on test failure.
@@ -685,6 +683,7 @@ impl MultiContractRunnerBuilder {
             isolation: false,
             decode_internal: Default::default(),
             record_all_steps: false,
+            state_diff_all_steps: false,
             fail_fast: false,
             multi_network: Default::default(),
             showmap: None,
@@ -756,6 +755,11 @@ impl MultiContractRunnerBuilder {
 
     pub const fn set_record_all_steps(mut self, enable: bool) -> Self {
         self.record_all_steps = enable;
+        self
+    }
+
+    pub const fn set_state_diff_all_steps(mut self, enable: bool) -> Self {
+        self.state_diff_all_steps = enable;
         self
     }
 
@@ -996,6 +1000,7 @@ impl MultiContractRunnerBuilder {
                 debug: self.debug,
                 decode_internal: self.decode_internal,
                 record_all_steps: self.record_all_steps,
+                state_diff_all_steps: self.state_diff_all_steps,
                 inline_config,
                 isolation: self.isolation,
                 early_exit: EarlyExit::new(self.fail_fast),
@@ -1081,15 +1086,17 @@ impl<'a> TestFunctionMatcher<'a> {
         })
     }
 
-    /// Returns the test functions of `abi` that match `filter`.
-    fn matching_test_functions<'b>(
+    /// Returns matching tests, optionally restricted to fuzz tests and invariants.
+    pub(crate) fn matching_test_functions<'b>(
         self,
         filter: &dyn TestFilter,
         id: &ArtifactId,
         abi: &'b JsonAbi,
+        fuzz_only: bool,
     ) -> impl Iterator<Item = &'b Function> {
         self.test_functions(id.identifier(), abi, move |contract_id, func, kind| {
-            filter.matches_test_function_kind_in_contract(contract_id, func, kind)
+            (!fuzz_only || kind.is_fuzz_test() || kind.is_invariant_test())
+                && filter.matches_test_function_kind_in_contract(contract_id, func, kind)
         })
     }
 
@@ -1139,8 +1146,8 @@ impl<'a> TestFunctionMatcher<'a> {
     ) -> bool {
         external_artifact_is_test_eligible(&id.build_id)
             && filter.matches_path(&id.source)
-            && filter.matches_contract(&id.name)
-            && self.matching_test_functions(filter, id, abi).next().is_some()
+            && filter.matches_artifact(id)
+            && self.matching_test_functions(filter, id, abi, false).next().is_some()
     }
 }
 

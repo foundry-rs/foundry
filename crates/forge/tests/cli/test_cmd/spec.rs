@@ -2484,6 +2484,312 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// The local Tempo genesis has the zone contracts of the suite's hardfork, and the test contract
+// owns the ZoneFactory.
+#[forgetest_init]
+fn test_tempo_zone_contracts(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.solc = Some(OTHER_SOLC_VERSION.into());
+    });
+    prj.add_test(
+        "TempoZone.t.sol",
+        r#"
+pragma solidity >=0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+
+interface IZoneFactory {
+    struct CreateZoneParams {
+        address initialToken;
+        bool accessMode;
+        bool gatewayMode;
+        address[] allowedAccounts;
+        address[] zoneGateways;
+        address admin;
+        address[] sequencers;
+        uint8 threshold;
+        string rpcUrl;
+    }
+
+    function createZone(CreateZoneParams calldata params) external returns (uint32 zoneId, address portal);
+}
+
+interface IZonePortal {
+    function zoneId() external view returns (uint32);
+    function paused() external view returns (bool);
+    function isTokenEnabled(address token) external view returns (bool);
+    function depositCount() external view returns (uint64);
+}
+
+interface ITIP20 {
+    function balanceOf(address account) external view returns (uint256);
+    function transfer(address to, uint256 amount) external returns (bool);
+}
+
+abstract contract TempoZoneBase is Test {
+    IZoneFactory constant FACTORY = IZoneFactory(0x5aF2000000000000000000000000000000000000);
+    address constant PORTAL_IMPL = 0x5AD1000000000000000000000000000000000000;
+    ITIP20 constant PATH_USD = ITIP20(0x20C0000000000000000000000000000000000000);
+}
+
+/// forge-config: default.hardfork = "tempo:T15"
+contract TempoZoneTest is TempoZoneBase {
+    function test_create_zone_and_deposit() public {
+        IZoneFactory.CreateZoneParams memory params;
+        params.initialToken = address(PATH_USD);
+        params.admin = address(this);
+        params.sequencers = new address[](1);
+        params.sequencers[0] = address(this);
+        params.threshold = 1;
+        (uint32 zoneId, address portal) = FACTORY.createZone(params);
+
+        assertEq(zoneId, 1);
+        assertEq(IZonePortal(portal).zoneId(), zoneId);
+        assertFalse(IZonePortal(portal).paused());
+        assertTrue(IZonePortal(portal).isTokenEnabled(address(PATH_USD)));
+
+        // A TIP-1094 deposit address of zone 1.
+        PATH_USD.transfer(0x00000001fCFCFCfcFCFcFcfCfC01000000000000, 1e6);
+        assertEq(IZonePortal(portal).depositCount(), 1);
+        assertEq(PATH_USD.balanceOf(portal), 1e6);
+    }
+}
+
+/// forge-config: default.hardfork = "tempo:T9"
+contract TempoBeforeZonesTest is TempoZoneBase {
+    function test_no_zone_contracts() public view {
+        assertEq(address(FACTORY).code.length, 0);
+        assertEq(PORTAL_IMPL.code.length, 0);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "-j1", "--network", "tempo", "--mc", "TempoZoneTest|TempoBeforeZonesTest"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/TempoZone.t.sol:TempoBeforeZonesTest
+[PASS] test_no_zone_contracts() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/TempoZone.t.sol:TempoZoneTest
+[PASS] test_create_zone_and_deposit() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+async fn tempo_native_value_local_and_fork(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", "[profile.default]"); // Remove the template's explicit balance.
+    prj.add_test(
+        "NativeValue.t.sol",
+        r#"import {TestBase} from "forge-std/Base.sol";
+
+contract Jar is TestBase {
+    constructor() payable {}
+    function restore(uint256 id) external payable { require(vm.revertToState(id)); }
+    function destroy(address payable to) external { selfdestruct(to); }
+    function pay() external returns (bool, bytes memory) {
+        return address(0xABCD).call{value: 1}("");
+    }
+}
+
+contract NativeValueTest is TestBase {
+    function test_tempo() external {
+        vm.assertEq(address(this).balance, 0);
+        vm.assertEq(msg.sender.balance, 0);
+        (bool ok, bytes memory data) = address(0xABCD).call{value: 1}("");
+        vm.assertFalse(ok);
+        vm.assertEq(data.length, 0);
+
+        Jar jar = new Jar();
+        (ok, data) = jar.pay();
+        vm.assertFalse(ok);
+        vm.assertEq(data.length, 0);
+
+        // Manual state overrides still work and can make a nested payment succeed.
+        vm.deal(address(jar), 5);
+        (ok,) = jar.pay();
+        vm.assertTrue(ok);
+        vm.assertEq(address(jar).balance, 4);
+        vm.deal(address(jar), 1);
+    }
+
+    function deploy() external payable { new Jar{value: 1}(); }
+    function test_deal() public { vm.deal(address(this), 1); vm.assertEq(address(this).balance, 1); }
+    function test_create() public { test_deal(); this.deploy(); }
+    function test_direct() public { this.deploy{value: 1}(); }
+    function test_revert_after_expect() external { vm.expectRevert(); test_direct(); revert(); }
+
+    function payThenRevert() external {
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(ok);
+        revert("rollback");
+    }
+    function test_rollback() public {
+        test_deal();
+        vm.expectRevert("rollback");
+        this.payThenRevert();
+    }
+    function payAndRestore(Jar jar, uint256 id) external { jar.restore{value: 1}(id); }
+    function test_snapshot() external {
+        Jar jar = new Jar();
+        test_deal();
+        uint256 id = vm.snapshotState();
+        this.deploy();
+        require(vm.revertToState(id));
+        this.payAndRestore(jar, id);
+        require(address(jar).balance == 0);
+    }
+    function destroyFunded(address to) internal {
+        Jar jar = new Jar();
+        vm.deal(address(jar), 1);
+        jar.destroy(payable(to == address(0) ? address(jar) : to));
+    }
+    function test_selfdestruct() external { destroyFunded(address(0xABCD)); }
+    function test_selfdestruct_self() external { destroyFunded(address(0)); }
+    function test_sibling() external { test_create(); test_rollback(); }
+    function test_callcode() external {
+        test_deal();
+        bool ok;
+        assembly { ok := callcode(gas(), 0xabcd, 1, 0, 0, 0, 0) }
+        require(ok);
+    }
+    function test_handled() external {
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(!ok);
+        revert();
+    }
+    function testFuzz_create(uint256) external { test_create(); }
+    function prove_payment() external { test_create(); }
+
+    /// forge-config: default.networks.network = "ethereum"
+    function test_ethereum() external {
+        vm.assertEq(address(this).balance, type(uint96).max);
+        vm.deal(address(this), 1);
+        test_direct();
+    }
+
+    function test_override() external {
+        vm.assertEq(address(this).balance, type(uint96).max);
+        vm.assertEq(msg.sender.balance, type(uint96).max);
+        vm.deal(address(this), 0);
+    }
+}
+"#,
+    );
+
+    let (_api, handle) = anvil::spawn(anvil::NodeConfig::test_tempo()).await;
+    for args in [
+        ["--network", "tempo", "--no-isolate"],
+        ["--fork-url", &handle.http_endpoint(), "--isolate"],
+    ] {
+        cmd.forge_fuse().args(["test", "--mt", "test_tempo"]).args(args).env("RUST_LOG", "error");
+        cmd.assert_success().stderr_eq(str![[r#"
+Warning: vm.deal set a native balance. Tempo has no native token, so payments from this balance may succeed only in tests. Use forge-std's deal(token, to, amount) for token payments.
+
+"#]]);
+
+        let strict = [
+            "test",
+            "--tempo.deny-native-value",
+            "--nmt",
+            "test_(ethereum|override)|testFuzz|prove_",
+        ];
+        cmd.forge_fuse().args(strict).args(args).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: nonzero native value is not allowed in this test] test_callcode()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_create()[..] ([GAS])
+[PASS] test_deal()[..] ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: [..])] test_direct()[..] ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: [..])] test_handled()[..] ([GAS])
+[FAIL: EvmError: Revert] test_revert_after_expect()[..] ([GAS])
+[PASS] test_rollback()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_selfdestruct()[..] ([GAS])
+[PASS] test_selfdestruct_self()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_sibling()[..] ([GAS])
+[PASS] test_snapshot()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_tempo()[..] ([GAS])
+...
+"#]]);
+    }
+
+    prj.create_file("foundry.toml", "[profile.default]\ndeny_tempo_native_value = true");
+    let fuzz = ["fuzz", "run", "--network", "tempo", "--mt", "testFuzz_create", "--runs", "1"];
+    cmd.forge_fuse().args(fuzz).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: nonzero native value is not allowed in this test; counterexample: [..]] testFuzz_create(uint256) [..]
+...
+"#]]);
+    cmd.forge_fuse().args(fuzz).arg("--tempo.deny-native-value=false").assert_success();
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--symbolic", "--mt", "prove_payment"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: deny_tempo_native_value (--tempo.deny-native-value) is not supported with symbolic execution] prove_payment()[..]
+...
+"#]]);
+
+    // The Ethereum pass keeps its own default and does not warn on a nonzero deal.
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--mt", "test_ethereum"])
+        .arg("--tempo.deny-native-value")
+        .assert_success()
+        .stderr_eq(str![""]);
+    // Supplying the Ethereum default explicitly must override the Tempo default.
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--network",
+            "tempo",
+            "--mt",
+            "test_override",
+            "--initial-balance",
+            "0xffffffffffffffffffffffff",
+        ])
+        .assert_success()
+        .stderr_eq(str![""]);
+}
+
+// Inline config cannot change the native value check, so it fails instead of having no effect.
+#[forgetest_init]
+fn tempo_native_value_rejects_inline_config(prj: _, cmd: _) {
+    prj.add_test(
+        "InlineNativeValue.t.sol",
+        r#"
+contract InlineFunctionTest {
+    /// forge-config: default.deny_tempo_native_value = true
+    function test_inline() external {}
+    function test_plain() external {}
+}
+
+/// forge-config: default.deny_tempo_native_value = true
+contract InlineSuiteTest {
+    function test_suite() external {}
+}
+"#,
+    );
+
+    cmd.args(["test", "-j1", "--network", "tempo"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/InlineNativeValue.t.sol:InlineFunctionTest
+[FAIL: deny_tempo_native_value cannot be changed in inline config; set it in foundry.toml or pass --tempo.deny-native-value] test_inline() ([GAS])
+[PASS] test_plain() ([GAS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/InlineNativeValue.t.sol:InlineSuiteTest
+[FAIL: deny_tempo_native_value cannot be changed in inline config; set it in foundry.toml or pass --tempo.deny-native-value] setUp() ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--tempo.deny-native-value"])
+        .assert_success();
+}
+
 // A fork switch inside a Tempo transaction keeps the fee token the transaction resolved, so it
 // still settles on the selected fork.
 #[forgetest_init]

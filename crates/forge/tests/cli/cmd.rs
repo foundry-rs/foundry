@@ -3,7 +3,10 @@
 use crate::constants::*;
 use foundry_cli::utils::parse_json;
 use foundry_compilers::{
-    artifacts::{ConfigurableContractArtifact, Metadata, remappings::Remapping},
+    artifacts::{
+        ConfigurableContractArtifact, Metadata, output_selection::OutputSelection,
+        remappings::Remapping,
+    },
     solc::Solc,
 };
 use foundry_config::{
@@ -45,7 +48,8 @@ Options:
           Print help (see a summary with '-h')
 
   -j, --threads <THREADS>
-          Number of threads to use. Specifying 0 defaults to the number of logical cores
+          Number of threads to use; also caps parallel solc processes. Specifying 0 defaults to the
+          number of logical cores
           
           [alias: --jobs]
 
@@ -1675,6 +1679,29 @@ fn snapshot_debug_preserves_baseline(prj: _, cmd: _) {
 }
 
 #[forgetest]
+fn snapshot_no_matching_tests(prj: _, cmd: _) {
+    prj.add_test("Bench.t.sol", "contract Bench { function testGas() public pure {} }");
+    let path = prj.root().join(".gas-snapshot");
+    let baseline = b"Bench:testGas() (gas: 98765)";
+    fs::write(&path, baseline).unwrap();
+
+    let args = ["snapshot", "--match-test", "missing"];
+    cmd.args(args).assert_success();
+    assert_eq!(fs::read(path).unwrap(), baseline);
+
+    cmd.forge_fuse().args(args).args(["--snap", "new.snap"]).assert_success();
+    assert!(!prj.root().join("new.snap").exists());
+
+    for flag in ["--check", "--diff"] {
+        cmd.forge_fuse().args(args).arg(flag).assert_code(1).stderr_eq(str![[r#"
+...
+Error: cannot compare gas snapshots: no tests were executed
+
+"#]]);
+    }
+}
+
+#[forgetest]
 fn snapshot_distinguishes_same_named_tests(prj: _, cmd: _) {
     prj.add_test("a/Same.t.sol", "contract Same { function testGas() public {} }");
     prj.add_test(
@@ -2434,6 +2461,37 @@ fn solar_receives_threads(prj: _, cmd: _) {
     cmd.args(["build", "-j", "3"]).assert_success();
     let args = fs::read_to_string(args).unwrap();
     assert!(args.split_whitespace().any(|arg| arg == "--threads=3"), "{args}");
+}
+
+// Solc parallel compilation parts follow `-j` / `--threads`.
+#[forgetest]
+fn solc_split_respects_threads(prj: _, cmd: _) {
+    for i in 0..3 * OutputSelection::MIN_FILES_PER_PART {
+        prj.add_source(&format!("C{i}.sol"), &format!("contract C{i} {{}}"));
+    }
+
+    let split_parts = |stderr: &str| -> Vec<String> {
+        stderr
+            .lines()
+            .filter(|line| line.contains("compiling output selection in parts"))
+            .map(|line| {
+                line.split_whitespace()
+                    .find(|word| word.starts_with("parts="))
+                    .unwrap_or(line)
+                    .to_string()
+            })
+            .collect()
+    };
+
+    cmd.env("RUST_LOG", "foundry_compilers::compilers::solc=trace");
+    let single = cmd.args(["build", "--force", "-j", "1"]).assert_success();
+    let stderr = String::from_utf8_lossy(&single.get_output().stderr);
+    assert_eq!(split_parts(&stderr), Vec::<String>::new(), "{stderr}");
+
+    cmd.forge_fuse().env("RUST_LOG", "foundry_compilers::compilers::solc=trace");
+    let split = cmd.args(["build", "--force", "-j", "2"]).assert_success();
+    let stderr = String::from_utf8_lossy(&split.get_output().stderr);
+    assert_eq!(split_parts(&stderr), ["parts=2"], "{stderr}");
 }
 
 /// Writes a fake `solar` that reports the solc-compatible `version` and emits only the experimental
@@ -4020,7 +4078,7 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 +=====================================================================================================================+
 | Deployment Cost                                                | Deployment Size |       |        |       |         |
 |----------------------------------------------------------------+-----------------+-------+--------+-------+---------|
-|                                                         132471 |             396 |       |        |       |         |
+|                                                         132459 |             396 |       |        |       |         |
 |----------------------------------------------------------------+-----------------+-------+--------+-------+---------|
 |                                                                |                 |       |        |       |         |
 |----------------------------------------------------------------+-----------------+-------+--------+-------+---------|
@@ -4043,7 +4101,7 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
   {
     "contract": "test/FallbackWithCalldataTest.sol:CounterWithFallback",
     "deployment": {
-      "gas": 132471,
+      "gas": 132459,
       "size": 396
     },
     "functions": {
@@ -5672,8 +5730,11 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 #[forgetest]
 async fn gas_report_fuzz_invariant(prj: _, cmd: _) {
-    // speed up test by running with depth of 15
-    prj.update_config(|config| config.invariant.depth = 15);
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 3;
+        config.invariant.check_interval = 2;
+    });
 
     prj.insert_ds_test();
     prj.add_source(
@@ -5682,7 +5743,8 @@ async fn gas_report_fuzz_invariant(prj: _, cmd: _) {
 import "./test.sol";
 
 contract Foo {
-    function foo() public {}
+    uint256 public count;
+    function foo() public { count++; }
 }
 
 contract Bar {
@@ -5697,7 +5759,11 @@ contract FooBarTest is DSTest {
     }
 
     function invariant_dummy() public {
-        assertTrue(true);
+        assertTrue(targetContract.count() <= 3);
+    }
+
+    function invariant_max() public view returns (int256) {
+        return int256(targetContract.count());
     }
 
     function testFuzz_bar(uint256 _val) public {
@@ -5707,7 +5773,28 @@ contract FooBarTest is DSTest {
     "#,
     );
 
-    cmd.args(["test", "--gas-report"]).assert_success();
+    // Each mode reports all three handler calls and only the final invariant read.
+    let expected = str![[r#"
+[
+  {
+    "contract": "src/Contracts.sol:Foo",
+    "functions": {
+      "foo()": { "calls": 3, "...": "{...}" },
+      "count()": { "calls": 1, "...": "{...}" }
+    },
+    "...": "{...}"
+  },
+  { "contract": "src/Contracts.sol:Bar", "...": "{...}" }
+]
+"#]];
+    for (invariant, samples) in [("invariant_dummy", 1), ("invariant_max", 1), ("invariant_max", 0)]
+    {
+        prj.update_config(|config| config.invariant.gas_report_samples = samples);
+        cmd.forge_fuse()
+            .args(["test", "--gas-report", "--json", "--match-test"])
+            .arg(format!("testFuzz_bar|{invariant}"))
+            .assert_json_stdout(expected.clone());
+    }
 }
 
 // <https://github.com/foundry-rs/foundry/issues/5847>
@@ -5802,6 +5889,17 @@ Flattened file written at [..]flat.sol
 "#]]);
 
     assert!(out.exists(), "flattened file should have been written");
+}
+
+#[forgetest]
+fn flatten_missing_file_names_path(cmd: _) {
+    cmd.args(["flatten", "src/Missing.sol"]).assert_failure().stderr_eq(str![[r#"
+Error: could not resolve `src/Missing.sol`
+
+Context:
+- [..] (os error 2)
+
+"#]]);
 }
 
 // `forge init` writes its status prose to stderr and keeps stdout empty so agents

@@ -1,9 +1,15 @@
 //! Core test functionality tests
 
-use foundry_compilers::artifacts::output_selection::ContractOutputSelection;
-use foundry_test_utils::{str, util::OutputExt};
+use foundry_compilers::{
+    artifacts::output_selection::ContractOutputSelection, cache::CompilerCache,
+    multi::MultiCompilerSettings,
+};
+use foundry_test_utils::{
+    TestProject, str,
+    util::{OTHER_SOLC_VERSION, OutputExt, SOLC_VERSION},
+};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[forgetest_init]
 fn failing_test_after_failed_setup(prj: _, cmd: _) {
@@ -587,14 +593,14 @@ contract PaymentFailureTest is Test {
 Compiler run successful!
 
 Ran 1 test for test/PaymentFailure.t.sol:PaymentFailureTest
-[FAIL: EvmError: Revert] testCantPay() ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: insufficient funds)] testCantPay() ([GAS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
 
 Failing tests:
 Encountered 1 failing test in test/PaymentFailure.t.sol:PaymentFailureTest
-[FAIL: EvmError: Revert] testCantPay() ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: insufficient funds)] testCantPay() ([GAS])
 
 Encountered a total of 1 failing tests, 0 tests succeeded
 
@@ -602,6 +608,59 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing test in the debugger
 
 "#]]);
+}
+
+// An isolated call can also fail for reasons that have nothing to do with its value.
+#[forgetest_init]
+fn payment_hint_skips_unrelated_failures(prj: _, cmd: _) {
+    prj.add_test(
+        "PaymentHint.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PaymentHintTest is Test {
+    function testNonceOverflow() public {
+        vm.setNonceUnsafe(address(this), type(uint64).max);
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(ok);
+    }
+
+    function testUnfunded() public {
+        vm.deal(address(this), 0);
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(ok);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--isolate"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/PaymentHint.t.sol:PaymentHintTest
+[FAIL: EvmError: Revert] testNonceOverflow() ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: insufficient funds)] testUnfunded() ([GAS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest]
+fn rerun_keeps_empty_path_selection(prj: _, cmd: _) {
+    // Any fallback to compiling the whole project hits this syntax error.
+    prj.add_test("Excluded.t.sol", "contract Excluded {");
+    prj.create_file(
+        "cache/test-failures",
+        r#"{"version":1,"failures":[{"contract":"test/Gone.t.sol:Gone","test":"testGone"}]}"#,
+    );
+
+    cmd.args(["test", "--rerun", "--list", "--json", "--match-path", "test/Gone.t.sol"])
+        .assert_json_stdout("{}");
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--list", "--json", "--no-match-path", "test/Excluded.t.sol"])
+        .assert_json_stdout("{}");
+    cmd.forge_fuse()
+        .args(["test", "--rerun", "--json", "--match-path", "test/Gone.t.sol"])
+        .assert_json_stdout("{}");
 }
 
 #[forgetest_init]
@@ -649,6 +708,335 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
 ...
 "#]]);
+}
+
+const IMPORT_DEPLOY: &str = r#"import "../script/Deploy.s.sol";"#;
+const FAILING_SCRIPT: &str = r#"pragma solidity ^0.8.0;
+contract Deploy { function testDeploy() public pure { revert("broken"); } }"#;
+const FAILING_TEST: &str = "contract Selected { function testOther() public pure { revert(); } }";
+const SCRIPT_PROFILES: &str = r#"[profile.default]
+additional_compiler_profiles = [{ name = "prod", via_ir = true }]
+compilation_restrictions = [{ paths = "test/Prod*.sol", via_ir = true }]
+"#;
+
+fn add_prod_deploy(prj: &TestProject, script: &str) {
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    prj.add_script("Deploy.s.sol", script);
+    prj.add_test("Prod.t.sol", IMPORT_DEPLOY);
+}
+
+fn assert_script_job(prj: &TestProject, version: &str, profile: &str) {
+    let cache = CompilerCache::<MultiCompilerSettings>::read(prj.cache()).unwrap();
+    let entry = &cache.files[std::path::Path::new("script/Deploy.s.sol")];
+    assert_eq!(entry.artifacts_versions().count(), 1);
+    assert!(entry.contains(&version.parse().unwrap(), profile));
+}
+
+fn check_deploy(prj: &TestProject, args: &[&str]) {
+    let expected = r#"{"script/Deploy.s.sol:Deploy": {
+        "test_results": {"testDeploy()": {"status":"Failure", "reason":"broken", "...":"{...}"}},
+        "...":"{...}"
+    }}"#;
+    prj.forge_command()
+        .args(["test", "--json"])
+        .args(args)
+        .assert_json_stdout_with_status(false, expected);
+}
+
+#[forgetest]
+fn filtered_tests_share_script_importers_within_each_profile(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    let test = "function testDeploy() public pure {}";
+    for name in ["Alone", "First", "Second", "Shared"] {
+        prj.add_script(&format!("{name}.sol"), &format!("contract {name} {{ {test} }}"));
+    }
+    let first = r#"import "../script/First.sol";"#;
+    let second = r#"import "../script/Second.sol";"#;
+    prj.add_test("ProdA.t.sol", first);
+    prj.add_test("ProdB.t.sol", second);
+    // Both covers two jobs that Alternative could also build. Selected covers Shared indirectly.
+    let pair = format!(r#"{second} import "../script/Alone.sol";"#);
+    prj.add_test("Both.t.sol", &format!("{first} {pair}"));
+    prj.add_test("Base.sol", r#"import "../script/Shared.sol"; abstract contract Base {}"#);
+    let selected = format!("contract Selected is Base {{ {test} }}");
+    prj.add_test("Selected.t.sol", &format!(r#"import "./Base.sol"; {selected}"#));
+    prj.add_script("Invalid.sol", &format!("contract Invalid {{ constructor(uint) {{}} {test} }}"));
+    let other = r#"import "../script/Shared.sol"; import "../script/Invalid.sol";"#;
+    prj.add_test("Alternative.t.sol", &format!("{pair} {other} contract Alternative {{}}"));
+    cmd.args(["test", "--mt", "testDeploy", "--json"]).assert_json_stdout(str![[r#"
+{
+  "script/Alone.sol:Alone": "{...}",
+  "script/First.sol:First.default": "{...}",
+  "script/First.sol:First.prod": "{...}",
+  "script/Second.sol:Second.default": "{...}",
+  "script/Second.sol:Second.prod": "{...}",
+  "script/Shared.sol:Shared": "{...}",
+  "test/Selected.t.sol:Selected": "{...}"
+}
+"#]]);
+    assert!(!prj.artifacts().join("Alternative.t.sol").exists());
+}
+
+#[forgetest]
+fn filtered_tests_qualified_script_omits_unselected_importer(prj: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    // Huge passes ABI discovery but fails bytecode generation.
+    let params = ["uint"; 17].join(", ");
+    let huge = format!("contract Huge {{ function testHuge({params}) public pure {{}} }}");
+    prj.add_test("Huge.t.sol", &format!("{IMPORT_DEPLOY} {huge}"));
+
+    for args in [["--mc", r"^Deploy\.prod$"], ["--nmc", r"^Huge|\.default$"]] {
+        prj.clear();
+        check_deploy(&prj, &args);
+        assert_script_job(&prj, SOLC_VERSION, "prod");
+    }
+}
+
+#[forgetest]
+fn filtered_tests_script_keeps_unrelated_compiler_version(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    let test = "function testKeep() public pure {}";
+    let flexible =
+        format!("pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION}; {IMPORT_DEPLOY}");
+    let pinned = format!("pragma solidity ={OTHER_SOLC_VERSION};");
+    prj.add_test("A.t.sol", &format!("{flexible} contract A {{ {test} }}"));
+    prj.add_test("B.t.sol", &format!("{pinned} contract B {{ {test} }}"));
+    // Filtering out C allows A and B to share the older compiler.
+    prj.add_test("C.t.sol", "contract C { function testOther() public pure {} }");
+    let mut check = |args: &[&str]| {
+        prj.clear();
+        cmd.forge_fuse().args(["test", "--json"]).args(args).assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "script/Deploy.s.sol:Deploy": "{...}",
+  "test/A.t.sol:A": "{...}",
+  "test/B.t.sol:B": "{...}"
+}
+"#]],
+        );
+        assert_script_job(&prj, OTHER_SOLC_VERSION, "default");
+    };
+    check(&["--mt", "testKeep|testDeploy"]);
+    check(&["--mt", "testKeep|testDeploy", "--nmc", "^Never$"]);
+    check(&["--mc", "^(A|B|Deploy)$"]);
+
+    // The selected script can also lose its profile suffix as A changes compiler.
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    prj.add_test("Prod.t.sol", IMPORT_DEPLOY);
+    check(&["--mc", r"^(A|B|Deploy\.default)$"]);
+}
+
+#[forgetest]
+fn filtered_tests_script_versions_across_profiles(prj: _, cmd: _) {
+    prj.create_file("foundry.toml", SCRIPT_PROFILES);
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    let test = "function testKeep() public pure {}";
+    let flexible = format!("pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION};");
+    let pinned = format!("pragma solidity ={OTHER_SOLC_VERSION};");
+    // Resolve the pinned input first so discovery uses the newer compiler for A.
+    prj.add_test("Anchor.t.sol", FAILING_TEST);
+    prj.add_test("Default.t.sol", &format!("{flexible} {IMPORT_DEPLOY} contract A {{ {test} }}"));
+    prj.add_test("ProdB.t.sol", &format!("{pinned} {IMPORT_DEPLOY} contract B {{ {test} }}"));
+
+    // Filtering out the anchor lets both profiles use the older compiler.
+    cmd.args(["test", "--json", "--mt", "testKeep|testDeploy", "--nmc", r"\.prod$"])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "script/Deploy.s.sol:Deploy.default": {
+    "test_results": {"testDeploy()": {"status":"Failure", "reason":"broken", "...":"{...}"}},
+    "...":"{...}"
+  },
+  "test/Default.t.sol:A": "{...}",
+  "test/ProdB.t.sol:B": "{...}"
+}
+"#]],
+        );
+}
+
+#[forgetest]
+fn filtered_tests_script_versions_all_selected(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    // Discover two pinned versions before the importers, which share only 0.8.30 on their own.
+    prj.add_test("High.t.sol", "contract High {}");
+    prj.add_test("Low.t.sol", &format!("pragma solidity ={OTHER_SOLC_VERSION}; contract Low {{}}"));
+    let test = "function testKeep() public pure {}";
+    for (name, range) in [
+        ("Newer", format!(">=0.8.30 <={SOLC_VERSION}")),
+        ("Older", format!(">={OTHER_SOLC_VERSION} <=0.8.30")),
+    ] {
+        prj.add_test(
+            &format!("{name}.t.sol"),
+            &format!("pragma solidity {range}; {IMPORT_DEPLOY} contract {name} {{ {test} }}"),
+        );
+    }
+
+    cmd.args(["test", "--json", "--mt", "testKeep|testDeploy", "--nmc", "^Never$"])
+        .assert_json_stdout_with_status(
+            false,
+            str![[r#"
+{
+  "script/Deploy.s.sol:Deploy": "{...}",
+  "test/Newer.t.sol:Newer": "{...}",
+  "test/Older.t.sol:Older": "{...}"
+}
+"#]],
+        );
+    assert_script_job(&prj, "0.8.30", "default");
+}
+
+#[forgetest]
+fn filtered_tests_script_versions_explicit_on_selected_importer(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    let test = "function testKeep() public pure {}";
+    let flexible = format!("pragma solidity >={OTHER_SOLC_VERSION} <={SOLC_VERSION};");
+    let pinned = format!("pragma solidity ={OTHER_SOLC_VERSION};");
+    prj.add_test("Anchor.t.sol", FAILING_TEST);
+    prj.add_test("Flexible.t.sol", &format!("{flexible} {IMPORT_DEPLOY} contract A {{ {test} }}"));
+    prj.add_test("Older.t.sol", &format!("{pinned} {IMPORT_DEPLOY}"));
+    prj.add_test("Pinned.t.sol", &format!("{pinned} contract B {{ {test} }}"));
+
+    // A would share B's compiler without the explicit selection of the newer Deploy.
+    let pattern = format!(r"^(A|B|Deploy\.{})$", regex::escape(SOLC_VERSION));
+    cmd.args(["test", "--json", "--mc", &pattern]).assert_json_stdout_with_status(
+        false,
+        str![[r#"
+{
+  "script/Deploy.s.sol:Deploy": "{...}",
+  "test/Flexible.t.sol:A": "{...}",
+  "test/Pinned.t.sol:B": "{...}"
+}
+"#]],
+    );
+    assert_script_job(&prj, SOLC_VERSION, "default");
+}
+
+#[forgetest]
+fn filtered_tests_match_only_the_displayed_script_name(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test("Importer.t.sol", IMPORT_DEPLOY);
+
+    check_deploy(&prj, &["--nmc", "default"]);
+    cmd.args(["test", "--mc", r"^Deploy\.default$", "--json"]).assert_json_stdout("{}");
+}
+
+#[forgetest]
+fn filtered_tests_select_one_script_version_within_a_profile(prj: _, cmd: _) {
+    prj.add_script("Deploy.s.sol", FAILING_SCRIPT);
+    prj.add_test(
+        "Older.t.sol",
+        &format!("pragma solidity ={OTHER_SOLC_VERSION}; {IMPORT_DEPLOY} {FAILING_TEST}"),
+    );
+    prj.add_test("Newer.t.sol", IMPORT_DEPLOY);
+
+    // Selected imports the older build, but only the newer script should run.
+    let pattern = format!(r"^(Selected|Deploy\.{})$", regex::escape(SOLC_VERSION));
+    cmd.args(["test", "--json", "--mc", &pattern]).assert_json_stdout_with_status(
+        false,
+        json!({
+            format!("script/Deploy.s.sol:Deploy.{SOLC_VERSION}"): "{...}",
+            "test/Older.t.sol:Selected": "{...}"
+        })
+        .to_string(),
+    );
+}
+
+#[forgetest]
+fn filtered_tests_use_selected_script_profile_with_warm_cache(prj: _, cmd: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    prj.update_config(|c| c.dynamic_test_linking = false);
+    prj.add_test("Default.t.sol", &format!("{IMPORT_DEPLOY} {FAILING_TEST}"));
+
+    let both = r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
+    cmd.args(["test", "--json", "--mt", "testDeploy"]).assert_json_stdout_with_status(false, both);
+
+    // Both inputs are built, but only the prod script was selected.
+    cmd.forge_fuse()
+        .args(["test", "--json", "--mc", r"^(Deploy\.prod|Selected)$"])
+        .assert_json_stdout_with_status(
+            false,
+            r#"{"script/Deploy.s.sol:Deploy.prod":"{...}","test/Default.t.sol:Selected":"{...}"}"#,
+        );
+}
+
+#[forgetest]
+fn filtered_tests_separately_cached_script_profiles(prj: _, cmd: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    prj.update_config(|c| c.dynamic_test_linking = false);
+    prj.add_test("Default.t.sol", &format!("{IMPORT_DEPLOY} {FAILING_TEST}"));
+    check_deploy(&prj, &["--mc", r"^Deploy\.default$"]);
+    check_deploy(&prj, &["--mc", r"^Deploy\.prod$"]);
+
+    // The filtered run saved the failure as Deploy, without a profile suffix.
+    prj.forge_command().args(["test", "--rerun"]).assert_code(1).stdout_eq(str![[r#"
+...
+Ran 1 test for script/Deploy.s.sol:Deploy[..]
+[FAIL: broken] testDeploy() ([GAS])
+...
+"#]]);
+
+    // Separately cached profiles share a display name, but both failures must survive.
+    let both = r#"{"script/Deploy.s.sol:Deploy.default":"{...}","script/Deploy.s.sol:Deploy.prod":"{...}"}"#;
+    cmd.args(["test", "--json", "--mt", "testDeploy"]).assert_json_stdout_with_status(false, both);
+
+    // Both inputs are built, but only the prod script was selected.
+    cmd.forge_fuse()
+        .args(["test", "--json", "--mc", r"^(Deploy\.prod|Selected)$"])
+        .assert_json_stdout_with_status(
+            false,
+            r#"{"script/Deploy.s.sol:Deploy":"{...}","test/Default.t.sol:Selected":"{...}"}"#,
+        );
+}
+
+#[forgetest]
+fn rerun_keeps_script_profile_suffix(prj: _, cmd: _) {
+    add_prod_deploy(&prj, FAILING_SCRIPT);
+    prj.add_test("Default.t.sol", IMPORT_DEPLOY);
+    prj.create_file(
+        "cache/test-failures",
+        r#"{"version":1,"failures":[{"contract":"script/Deploy.s.sol:Deploy.prod","test":"testDeploy"}]}"#,
+    );
+
+    // A build of only the prod importer would record `Deploy`, which also selects the default job.
+    for _ in 0..2 {
+        cmd.forge_fuse().args(["test", "--rerun", "--json"]).assert_json_stdout_with_status(
+            false,
+            r#"{"script/Deploy.s.sol:Deploy.prod":"{...}"}"#,
+        );
+    }
+}
+
+#[forgetest]
+fn filtered_tests_keep_inline_config_across_script_names(prj: _, cmd: _) {
+    add_prod_deploy(
+        &prj,
+        r#"
+contract Deploy {
+    /// forge-config: default.fuzz.runs = 3
+    function testInline(uint256) public pure {}
+}
+"#,
+    );
+    prj.update_config(|c| c.dynamic_test_linking = false);
+    prj.add_test("Default.t.sol", IMPORT_DEPLOY);
+    let suite = json!({
+        "test_results": {"testInline(uint256)": {"kind": {"Fuzz": {"runs": 3, "...": "{...}"}}, "...": "{...}"}},
+        "...": "{...}"
+    });
+    for pattern in [r"^Deploy\.default$", r"^Deploy\.prod$"] {
+        cmd.forge_fuse()
+            .args(["test", "--json", "--mc", pattern])
+            .assert_json_stdout(json!({"script/Deploy.s.sol:Deploy": suite}).to_string());
+    }
+    cmd.forge_fuse().args(["test", "--json"]).assert_json_stdout(
+        json!({
+            "script/Deploy.s.sol:Deploy.default": suite,
+            "script/Deploy.s.sol:Deploy.prod": suite
+        })
+        .to_string(),
+    );
 }
 
 #[forgetest_init]
@@ -740,9 +1128,10 @@ contract TestFails is Test {
 "#;
     prj.add_test("RerunMixed.t.sol", source);
 
-    // Rerun selection must override the configured pattern, just as the initial CLI filter does.
+    // Ordinary reruns still override an explicit test pattern.
     cmd.args(["test", "--match-test", "^test[AB]", "-j1"]).assert_failure();
-    cmd.forge_fuse().args(["test", "--rerun", "-j1"]).assert_failure().stdout_eq(str![[r#"
+    cmd.forge_fuse().args(["test", "--rerun", "--mt", "testB", "-j1"]);
+    cmd.assert_failure().stdout_eq(str![[r#"
 No files changed, compilation skipped
 
 Ran 1 test for test/RerunMixed.t.sol:SetupFails

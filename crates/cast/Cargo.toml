@@ -86,12 +86,12 @@ reqwest.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
 tower.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 # bin
 foundry-cli.workspace = true
 
 clap = { version = "4", features = ["derive", "env", "unicode", "wrap_help"] }
-comfy-table.workspace = true
 itertools.workspace = true
 regex = { workspace = true, default-features = false }
 rpassword = "7"
@@ -140,6 +140,7 @@ tracy-allocator = ["foundry-cli/tracy-allocator"]
 aws-kms = ["foundry-wallets/aws-kms"]
 gcp-kms = ["foundry-wallets/gcp-kms"]
 turnkey = ["foundry-wallets/turnkey"]
+azure-key-vault = ["foundry-wallets/azure-key-vault"]
 touch-id = ["foundry-wallets/touch-id"]
 monad = [
     "anvil/monad",

@@ -3,7 +3,7 @@ use crate::{
     StorageInfo,
     eth::{
         backend::notifications::{ChainNotification, ChainNotifications},
-        error::ToRpcResponseResult,
+        error::{BlockchainError, ToRpcResponseResult},
     },
     pubsub::{filter_logs_ref, filter_removed_logs},
 };
@@ -12,10 +12,7 @@ use alloy_network::{AnyRpcTransaction, Network};
 use alloy_primitives::{TxHash, map::HashMap};
 use alloy_rpc_types::{Filter, FilteredParams, Log};
 use anvil_core::eth::subscription::SubscriptionId;
-use anvil_rpc::{
-    error::{ErrorCode, RpcError},
-    response::ResponseResult,
-};
+use anvil_rpc::response::ResponseResult;
 use futures::{Stream, StreamExt, channel::mpsc::Receiver};
 use std::{
     pin::Pin,
@@ -32,17 +29,12 @@ type FilterMap<N> = Arc<Mutex<HashMap<String, (EthFilter<N>, Instant)>>>;
 pub const ACTIVE_FILTER_TIMEOUT_SECS: u64 = 60 * 5;
 
 /// Contains all registered filters
+#[derive(Clone)]
 pub struct Filters<N: Network> {
     /// all currently active filters
     active_filters: FilterMap<N>,
     /// How long we keep a live the filter after the last poll
     keepalive: Duration,
-}
-
-impl<N: Network> Clone for Filters<N> {
-    fn clone(&self) -> Self {
-        Self { active_filters: self.active_filters.clone(), keepalive: self.keepalive }
-    }
 }
 
 impl<N: Network> std::fmt::Debug for Filters<N> {
@@ -119,11 +111,7 @@ where
             }
         }
         warn!(target: "node::filter", "No filter found for {}", id);
-        ResponseResult::error(RpcError {
-            code: ErrorCode::ServerError(-32000),
-            message: "filter not found".into(),
-            data: None,
-        })
+        Err::<(), _>(BlockchainError::FilterNotFound).to_rpc_result()
     }
 }
 

@@ -1513,7 +1513,7 @@ contract AContract {
 
         bool flag2;
         if (flag) flag2 = true;
-        else flag2 = false;
+        else delete flag2;
 
         if (flag2) return true;
         else return false;
@@ -2792,10 +2792,1870 @@ BRDA:18,4,0,16
     let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
     assert_lcov(cmd.arg("coverage").arg("--no-isolate"), expected.clone());
     assert_lcov(cmd.forge_fuse().args(optimized), expected.clone());
-    // Optimized Solar elides the final enum comparison and its source mapping, which Solar
-    // treats as best-effort: https://github.com/paradigmxyz/solar/issues/2758
     let solar = prj.ensure_foundry_bin("solar");
-    assert_lcov(cmd.forge_fuse().args(["coverage", "--no-isolate", "--use"]).arg(&solar), expected);
+    assert_lcov(cmd.forge_fuse().args(optimized).arg("--use").arg(&solar), expected);
+}
+
+// With via-IR and the optimizer, solc drops the jump of a condition it proves, so the arm that
+// remains runs whenever the `if` does and its path must count the `if`'s entries. The other
+// counts of the report are not asserted: via-IR source maps do not anchor them exactly.
+#[forgetest]
+fn if_arm_with_proved_condition_lcov(prj: _, cmd: _) {
+    prj.update_config(|config| config.via_ir = true);
+    prj.add_source(
+        "Gate.sol",
+        r#"
+contract Gate {
+    bool constant OPEN = true;
+
+    uint256 public total;
+
+    function check(uint256 kind) external {
+        if (kind == 0) {
+            addOne();
+        } else if (OPEN) {
+            addTwo();
+        }
+    }
+
+    function addOne() internal {
+        total += 1;
+    }
+
+    function addTwo() internal {
+        total += 2;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Gate.t.sol",
+        r#"
+import "../src/Gate.sol";
+
+contract GateTest {
+    function testGate() public {
+        Gate gate = new Gate();
+        gate.check(0);
+        for (uint256 i = 0; i < 2; i++) gate.check(1);
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+...
+BRDA:12,1,0,2
+...
+LH:5
+...
+"#]],
+    );
+}
+
+// An `if` in an internal function that nothing calls is not in the bytecode and has no jump, but
+// the function it calls runs from elsewhere. That run is not the arm's, so the arm stays unhit.
+#[forgetest]
+fn if_arm_in_uncalled_function_does_not_take_another_call_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Unused.sol",
+        r#"
+contract Unused {
+    bool constant OPEN = true;
+
+    uint256 public total;
+
+    function run() external {
+        bump();
+    }
+
+    function never() internal {
+        if (OPEN) {
+            bump();
+        }
+    }
+
+    function bump() internal {
+        total += 1;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Unused.t.sol",
+        r#"
+import "../src/Unused.sol";
+
+contract UnusedTest {
+    function testRun() public {
+        Unused unused = new Unused();
+        for (uint256 i = 0; i < 3; i++) unused.run();
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.arg("coverage").arg("--no-isolate"),
+        str![[r#"
+...
+BRDA:14,0,0,-
+...
+"#]],
+    );
+}
+
+// A public function also runs from outside, so the only internal call to it does not own its hits.
+#[forgetest]
+fn if_arm_calling_public_function_does_not_take_external_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Public.sol",
+        r#"
+contract Public {
+    bool constant OPEN = true;
+
+    uint256 public total;
+
+    function never() internal {
+        if (OPEN) {
+            bump();
+        }
+    }
+
+    function bump() public {
+        total += 1;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Public.t.sol",
+        r#"
+import "../src/Public.sol";
+
+contract PublicTest {
+    function testBump() public {
+        Public target = new Public();
+        for (uint256 i = 0; i < 3; i++) target.bump();
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.arg("coverage").arg("--no-isolate"),
+        str![[r#"
+...
+BRDA:10,0,0,-
+...
+"#]],
+    );
+}
+
+// A test that inherits the source and calls the arm's function directly is not in the report, but
+// its calls still count: in its bytecode the `if` is not compiled, so the arm has no jump and must
+// not take the function's hits.
+#[forgetest]
+fn if_arm_does_not_take_calls_of_an_inheriting_test_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "M.sol",
+        r#"
+abstract contract M {
+    uint256 public total;
+
+    function a(bool b) internal {
+        if (b) {
+            _b(7);
+        }
+    }
+
+    function _b(uint256 x) internal {
+        total |= x;
+    }
+}
+
+contract C is M {
+    function go(bool b) external {
+        a(b);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "M.t.sol",
+        r#"
+import "../src/M.sol";
+
+contract MTest is M {
+    function testGo() public {
+        new C().go(true);
+        new C().go(false);
+        _b(1);
+        _b(2);
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.arg("coverage").arg("--no-isolate"),
+        str![[r#"
+...
+BRDA:8,0,0,1
+...
+"#]],
+    );
+}
+
+// A call through a member access, such as `super.bump()`, is resolved statically and still runs the
+// function that the arm names, so the arm is not its only call.
+#[forgetest]
+fn if_arm_does_not_take_super_calls_lcov(prj: _, cmd: _) {
+    prj.update_config(|config| config.via_ir = true);
+    prj.add_source(
+        "Super.sol",
+        r#"
+contract Base {
+    uint256 public total;
+
+    function bump() internal {
+        total += 1;
+    }
+}
+
+contract Derived is Base {
+    function never() internal {
+        if (true) {
+            bump();
+        }
+    }
+
+    function run() external {
+        super.bump();
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Super.t.sol",
+        r#"
+import "../src/Super.sol";
+
+contract SuperTest {
+    function testRun() public {
+        Derived derived = new Derived();
+        derived.run();
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+...
+BRDA:14,0,0,-
+...
+"#]],
+    );
+}
+
+// A function pointer can run the function that an arm names from elsewhere, so a reference to the
+// function other than a call also keeps the arm from owning its hits.
+#[forgetest]
+fn if_arm_does_not_take_function_pointer_calls_lcov(prj: _, cmd: _) {
+    prj.update_config(|config| config.via_ir = true);
+    prj.add_source(
+        "Pointer.sol",
+        r#"
+contract Base {
+    uint256 public total;
+
+    function bump() internal {
+        total |= 7;
+    }
+}
+
+contract Derived is Base {
+    function never() internal {
+        if (true) {
+            bump();
+        }
+    }
+
+    function run() external {
+        function() internal f = bump;
+        f();
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Pointer.t.sol",
+        r#"
+import "../src/Pointer.sol";
+
+contract PointerTest {
+    function testRun() public {
+        Derived derived = new Derived();
+        derived.run();
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+...
+BRDA:14,0,0,-
+...
+"#]],
+    );
+}
+
+// The function pointer's value can be returned from a source without any call, which is walked
+// all the same.
+#[forgetest]
+fn if_arm_does_not_take_function_pointer_from_another_file_lcov(prj: _, cmd: _) {
+    prj.update_config(|config| config.via_ir = true);
+    prj.add_source(
+        "Base.sol",
+        r#"
+abstract contract Base {
+    uint256 public total;
+
+    function bump() internal {
+        total |= 7;
+    }
+
+    function never() internal {
+        if (true) {
+            bump();
+        }
+    }
+
+    function pointer() internal virtual returns (function() internal);
+
+    function run() external {
+        pointer()();
+    }
+}
+"#,
+    );
+    prj.add_source(
+        "Derived.sol",
+        r#"
+import "./Base.sol";
+
+contract Derived is Base {
+    function pointer() internal pure override returns (function() internal) {
+        return bump;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Pointer.t.sol",
+        r#"
+import "../src/Derived.sol";
+
+contract PointerTest {
+    function testRun() public {
+        Derived derived = new Derived();
+        derived.run();
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+...
+BRDA:12,0,0,-
+...
+"#]],
+    );
+}
+
+// A call of an abstract function runs its override, so a dead arm that calls the override must not
+// take the hits of the override that `run` dispatches to.
+#[forgetest]
+fn if_arm_calling_override_of_abstract_function_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Abstract.sol",
+        r#"
+abstract contract Base {
+    uint256 public total;
+    function run() external { _hook(); }
+    function _hook() internal virtual;
+}
+contract V is Base {
+    function never(bool b) internal { if (b) { _hook(); } }
+    function _hook() internal override { total = total | 1; }
+}
+"#,
+    );
+    prj.add_test(
+        "Abstract.t.sol",
+        r#"
+import "../src/Abstract.sol";
+
+contract AbstractTest {
+    function testRun() public {
+        V v = new V();
+        for (uint256 i = 0; i < 3; i++) v.run();
+    }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
+    let expected = str![[r#"
+...
+BRDA:10,0,0,-
+...
+"#]];
+    assert_lcov(cmd.args(optimized), expected.clone());
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(cmd.forge_fuse().args(optimized), expected.clone());
+    prj.update_config(|config| config.via_ir = false);
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(cmd.forge_fuse().args(optimized).arg("--use").arg(&solar), expected);
+}
+
+// The run of an inlined function is entered once per call only when the function always runs its
+// body. A modifier that runs `_` only sometimes makes the body run less often than the arm.
+#[forgetest]
+fn if_arm_calling_function_with_conditional_modifier_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Gate.sol",
+        r#"
+contract Gate {
+    uint256 public total;
+    modifier gate(bool allowed) { while (allowed) { _; break; } }
+    function bump(bool allowed) internal gate(allowed) { total += 1; }
+    function run(bool allowed) external {
+        if (true) { bump(allowed); }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Gate.t.sol",
+        r#"
+import "../src/Gate.sol";
+
+contract GateTest {
+    function testRun() public {
+        Gate gate = new Gate();
+        gate.run(false);
+        gate.run(true);
+        gate.run(false);
+    }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
+    // The arm is entered three times. Solc legacy counts them from its jump. Where the arm has no
+    // jump, the body runs once for the three calls, so the arm is left without hits.
+    assert_lcov(
+        cmd.args(optimized),
+        str![[r#"
+...
+BRDA:9,0,0,3
+...
+"#]],
+    );
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(
+        cmd.forge_fuse().args(optimized),
+        str![[r#"
+...
+BRDA:9,0,0,-
+...
+"#]],
+    );
+    prj.update_config(|config| config.via_ir = false);
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(
+        cmd.forge_fuse().args(optimized).arg("--use").arg(&solar),
+        str![[r#"
+...
+BRDA:9,0,0,-
+...
+"#]],
+    );
+}
+
+// An operator that a `using` directive binds to a function runs it from every use of the operator,
+// so a dead arm that calls the function by name must not take the hits of those uses.
+#[forgetest]
+fn if_arm_calling_operator_function_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Operator.sol",
+        r#"
+type Value is uint256;
+using {combine as +} for Value global;
+
+function combine(Value a, Value b) pure returns (Value) {
+    return Value.wrap(Value.unwrap(a) + Value.unwrap(b));
+}
+
+contract Operator {
+    Value public total;
+    function never(Value a, Value b) internal { if (true) { combine(a, b); } }
+    function run(Value a, Value b) external { total = a + b; }
+}
+"#,
+    );
+    prj.add_test(
+        "Operator.t.sol",
+        r#"
+import "../src/Operator.sol";
+
+contract OperatorTest {
+    function testRun() public {
+        Operator op = new Operator();
+        for (uint256 i = 0; i < 3; i++) op.run(Value.wrap(1), Value.wrap(2));
+    }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
+    let expected = str![[r#"
+...
+BRDA:13,0,0,-
+...
+"#]];
+    assert_lcov(cmd.args(optimized), expected.clone());
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(cmd.forge_fuse().args(optimized), expected.clone());
+    prj.update_config(|config| config.via_ir = false);
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(cmd.forge_fuse().args(optimized).arg("--use").arg(&solar), expected);
+}
+
+// A function that a library calls runs from there, and the library is not in the report, so its
+// calls count against the functions of the reported sources too.
+#[forgetest]
+fn if_arm_does_not_take_calls_of_a_library_lcov(prj: _, cmd: _) {
+    prj.add_lib(
+        "Base.sol",
+        r#"
+abstract contract Base {
+    uint256 public total;
+    function hook() internal virtual;
+    function run() public { hook(); }
+}
+"#,
+    );
+    prj.add_source(
+        "C.sol",
+        r#"
+import "../lib/Base.sol";
+
+contract C is Base {
+    bool constant FLAG = false;
+    function hook() internal override { total |= 1; }
+    function f() public { if (FLAG) { hook(); } }
+}
+"#,
+    );
+    prj.add_test(
+        "C.t.sol",
+        r#"
+import "../src/C.sol";
+
+contract CTest {
+    function testRun() public {
+        C c = new C();
+        c.run();
+        c.run();
+        c.run();
+        c.f();
+    }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize", "--via-ir"];
+    assert_lcov(
+        cmd.args(optimized),
+        str![[r#"
+...
+BRDA:9,0,0,-
+...
+"#]],
+    );
+}
+
+// Two external functions of a left-out base that call the same hook run the override in a reported
+// contract, so the override keeps its hits when the optimizer merges both entries.
+#[forgetest]
+fn override_of_a_left_out_base_keeps_hits_lcov(prj: _, cmd: _) {
+    prj.add_lib(
+        "Base.sol",
+        r#"
+abstract contract Base {
+    uint256 public total;
+    function _hook() internal virtual;
+    function run1() external { _hook(); }
+    function run2() external { _hook(); }
+}
+"#,
+    );
+    prj.add_source(
+        "Impl.sol",
+        r#"
+import "../lib/Base.sol";
+
+contract Impl is Base {
+    function _hook() internal override { total += 1; }
+}
+"#,
+    );
+    prj.add_test(
+        "Impl.t.sol",
+        r#"
+import "../src/Impl.sol";
+
+contract ImplTest {
+    function testRun() public {
+        Impl impl = new Impl();
+        impl.run1();
+        impl.run2();
+        impl.run2();
+    }
+}
+"#,
+    );
+
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"])
+            .arg("--use")
+            .arg(&solar),
+        str![[r#"
+TN:
+SF:src/Impl.sol
+DA:7,3
+FN:7,Impl._hook
+FNDA:3,Impl._hook
+...
+"#]],
+    );
+}
+
+// A function of a left-out base that the optimizer merges with the override of a hook that it does
+// not call runs the override's code too, so the override reports no hits.
+#[forgetest]
+fn override_merged_with_a_function_that_does_not_call_it_lcov(prj: _, cmd: _) {
+    prj.add_lib(
+        "Base.sol",
+        r#"
+abstract contract Base {
+    uint256 public total;
+    function _hook() internal virtual;
+    function run1() external { _hook(); }
+    function run2() external { _hook(); }
+    function other() external { total += 1; }
+}
+"#,
+    );
+    prj.add_source(
+        "Impl.sol",
+        r#"
+import "../lib/Base.sol";
+
+contract Impl is Base {
+    function _hook() internal override { total += 1; }
+}
+"#,
+    );
+    prj.add_test(
+        "Impl.t.sol",
+        r#"
+import "../src/Impl.sol";
+
+contract ImplTest {
+    function testRun() public {
+        Impl impl = new Impl();
+        impl.run1();
+        impl.run2();
+        impl.run2();
+        impl.other();
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/Impl.sol
+...
+FN:7,Impl._hook
+FNDA:0,Impl._hook
+...
+"#]],
+    );
+}
+
+// Two external functions with the same body can run as one block, which the entry of both selectors
+// reaches. Its hits are no function's own count, so its statement, line and function items all
+// report no hits, and the line summary agrees with the lines.
+#[forgetest]
+fn functions_with_the_same_body_get_no_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "M.sol",
+        r#"
+contract M {
+    uint256 public t;
+    function g2() external { t = t + 7; }
+    function g3() external { t = t + 7; }
+}
+"#,
+    );
+    prj.add_test(
+        "M.t.sol",
+        r#"
+import "../src/M.sol";
+
+contract MTest {
+    function testRun() public {
+        M m = new M();
+        m.g2();
+        m.g2();
+        m.g3();
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/M.sol
+DA:6,0
+FN:6,M.g2
+FNDA:0,M.g2
+DA:7,0
+FN:7,M.g3
+FNDA:0,M.g3
+FNF:2
+FNH:0
+LF:2
+LH:0
+BRF:0
+BRH:0
+end_of_record
+
+"#]],
+    );
+}
+
+// Via-IR merges two external functions with the same loop into one. The loop runs several times for
+// each call, so the calls of the other function do not bound what it adds to the merged code, and
+// neither the functions nor the loop's statements report hits.
+#[forgetest]
+fn shared_loop_has_no_hits_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "L.sol",
+        r#"
+contract L {
+    uint256 public t;
+    function g2() external {
+        for (uint256 i; i < 3; i++) {
+            t += 1;
+        }
+    }
+    function g3() external {
+        for (uint256 i; i < 3; i++) {
+            t += 1;
+        }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "L.t.sol",
+        r#"
+import "../src/L.sol";
+
+contract LTest {
+    function testRun() public {
+        L l = new L();
+        l.g2();
+        l.g3();
+    }
+}
+"#,
+    );
+
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/L.sol
+DA:6,0
+FN:6,L.g2
+FNDA:0,L.g2
+DA:7,0
+DA:8,0
+DA:11,0
+FN:11,L.g3
+FNDA:0,L.g3
+DA:12,0
+DA:13,0
+FNF:2
+FNH:0
+LF:6
+LH:0
+BRF:0
+BRH:0
+end_of_record
+
+"#]],
+    );
+}
+
+// A function that returns an immutable runs the code of the getter of that immutable, which the
+// optimizer merges. The getter was never called, so the function keeps all its calls.
+#[forgetest]
+fn function_merged_with_an_uncalled_getter_keeps_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "E.sol",
+        r#"
+contract E {
+    address public immutable baseAsset;
+    address public immutable other;
+    constructor(address a) { baseAsset = a; other = a; }
+    function asset() external view returns (address) { return baseAsset; }
+}
+"#,
+    );
+    prj.add_test(
+        "E.t.sol",
+        r#"
+import "../src/E.sol";
+
+contract ETest {
+    function testRun() public {
+        E e = new E(address(1));
+        e.asset();
+        e.asset();
+        e.asset();
+    }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
+    let expected = str![[r#"
+TN:
+SF:src/E.sol
+...
+FN:8,E.asset
+FNDA:3,E.asset
+...
+"#]];
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(cmd.args(optimized), expected);
+}
+
+// A helper that two test functions call runs for both, though the report has no items for test
+// functions. The optimizer merges the two calls into one block that both selectors enter.
+#[forgetest]
+fn helper_called_by_test_functions_keeps_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Helper.sol",
+        r#"
+abstract contract Helper {
+    uint256 public t;
+    function _bump() internal { t = t + 1; }
+}
+"#,
+    );
+    prj.add_test(
+        "Helper.t.sol",
+        r#"
+import "../src/Helper.sol";
+
+contract HelperTest is Helper {
+    function testOne() public { _bump(); }
+    function testTwo() public { _bump(); }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
+    let expected = str![[r#"
+TN:
+SF:src/Helper.sol
+...
+FNDA:2,Helper._bump
+...
+"#]];
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(cmd.args(optimized), expected.clone());
+    prj.update_config(|config| config.via_ir = false);
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(cmd.forge_fuse().args(optimized).arg("--use").arg(&solar), expected);
+}
+
+// The optimizer merges the revert of the same error in several functions into one stub. Each
+// function's guard jumps to it, and the executions of the guards of the other functions are not
+// the revert of this function.
+#[forgetest]
+fn shared_revert_stub_counts_the_guards_of_one_function_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "G.sol",
+        r#"
+contract G {
+    error NotOwner();
+    address public owner = msg.sender;
+    uint256 public x;
+    function setA(uint256 v) external { if (msg.sender != owner) revert NotOwner(); x = v; }
+    function setB(uint256 v) external { if (msg.sender != owner) revert NotOwner(); x = v + 1; }
+}
+"#,
+    );
+    prj.add_test(
+        "G.t.sol",
+        r#"
+import "../src/G.sol";
+
+contract Caller {
+    function a(G g) external { try g.setA(1) {} catch {} }
+    function b(G g) external { try g.setB(1) {} catch {} }
+}
+
+contract GTest {
+    function testRun() public {
+        G g = new G();
+        Caller c = new Caller();
+        for (uint256 i; i < 4; i++) g.setA(1);
+        for (uint256 i; i < 2; i++) c.a(g);
+        for (uint256 i; i < 3; i++) c.b(g);
+    }
+}
+"#,
+    );
+
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/G.sol
+DA:8,6
+BRDA:8,0,0,2
+FN:8,G.setA
+FNDA:6,G.setA
+DA:9,3
+BRDA:9,1,0,3
+FN:9,G.setB
+FNDA:3,G.setB
+FNF:2
+FNH:2
+LF:2
+LH:2
+BRF:2
+BRH:2
+end_of_record
+...
+"#]],
+    );
+}
+
+// With the optimizer, `setA` and `setC` compile to one body that both run, so no count belongs to
+// either. Their lines, functions and branches report no hits together, and `setB` keeps its own.
+#[forgetest]
+fn identical_require_bodies_report_no_hits_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "R.sol",
+        r#"
+contract R {
+    uint256 public x;
+    function setA(uint256 v) external { require(v > 10, "small"); x = v; }
+    function setB(uint256 v) external { require(v > 11, "other"); x = v + 1; }
+    function setC(uint256 v) external { require(v > 10, "small"); x = v; }
+}
+"#,
+    );
+    prj.add_test(
+        "R.t.sol",
+        r#"
+import "../src/R.sol";
+
+contract RTest {
+    function testRun() public {
+        R r = new R();
+        r.setA(20);
+        r.setA(30);
+        r.setB(40);
+        r.setC(50);
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/R.sol
+DA:6,0
+BRDA:6,0,0,-
+BRDA:6,0,1,-
+FN:6,R.setA
+FNDA:0,R.setA
+DA:7,1
+BRDA:7,1,0,0
+BRDA:7,1,1,1
+FN:7,R.setB
+FNDA:1,R.setB
+DA:8,0
+BRDA:8,2,0,-
+BRDA:8,2,1,-
+FN:8,R.setC
+FNDA:0,R.setC
+FNF:3
+FNH:1
+LF:3
+LH:1
+BRF:6
+BRH:1
+end_of_record
+
+"#]],
+    );
+}
+
+// An arm of an `if` without code counts the edge of the `if`'s jump. When two functions run that
+// jump as one body, the edge counts both, so the arm reports no hits like the rest of the body.
+// The calls of `g2` are still its own, and so is an `if` that one function runs alone.
+#[forgetest]
+fn codeless_if_arm_in_shared_code_reports_no_hits_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "A.sol",
+        r#"
+contract A {
+    uint256 public x;
+    function g2(uint256 v) external {
+        if (v > 10) return;
+        x = v;
+    }
+    function g3(uint256 v) external {
+        if (v > 10) return;
+        x = v;
+    }
+    function own(uint256 v) external {
+        if (v > 20) return;
+        x = v + 1;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "A.t.sol",
+        r#"
+import "../src/A.sol";
+
+contract ATest {
+    function testRun() public {
+        A a = new A();
+        a.g2(1);
+        for (uint256 i; i < 3; i++) a.g3(20);
+        for (uint256 i; i < 2; i++) a.own(30);
+        a.own(1);
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/A.sol
+DA:6,1
+FN:6,A.g2
+FNDA:1,A.g2
+DA:7,0
+BRDA:7,0,0,-
+DA:8,0
+DA:10,0
+FN:10,A.g3
+FNDA:0,A.g3
+DA:11,0
+BRDA:11,1,0,-
+DA:12,0
+DA:14,3
+FN:14,A.own
+FNDA:3,A.own
+DA:15,3
+BRDA:15,2,0,2
+DA:16,1
+FNF:3
+FNH:2
+LF:9
+LH:4
+BRF:3
+BRH:1
+end_of_record
+
+"#]],
+    );
+}
+
+// A library's ABI leaves out its functions that change state, and the selectors of functions with
+// struct parameters are not those of the ABI types. A helper that such functions call still runs
+// for all of them.
+#[forgetest]
+fn helper_called_by_library_functions_keeps_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Lib.sol",
+        r#"
+library Lib {
+    struct State { uint256 n; }
+    struct Params { uint256 v; }
+    function _add(State storage s, uint256 v) internal { s.n += v; }
+    function _double(uint256 v) internal pure returns (uint256) { return v * 2; }
+    function one(State storage s, Params memory p) external { _add(s, p.v); }
+    function two(State storage s, Params memory p) external { _add(s, p.v + 1); }
+    function three(Params memory p) external pure returns (uint256) { return _double(p.v); }
+    function four(Params memory p) external pure returns (uint256) { return _double(p.v + 1); }
+}
+"#,
+    );
+    prj.add_test(
+        "Lib.t.sol",
+        r#"
+import "../src/Lib.sol";
+
+contract LibTest {
+    Lib.State s;
+    function testRun() public {
+        Lib.one(s, Lib.Params(1));
+        Lib.two(s, Lib.Params(1));
+        Lib.two(s, Lib.Params(1));
+        Lib.three(Lib.Params(1));
+        Lib.four(Lib.Params(1));
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate"]),
+        str![[r#"
+TN:
+SF:src/Lib.sol
+...
+FNDA:3,Lib._add
+...
+FNDA:2,Lib._double
+...
+FNDA:1,Lib.one
+...
+FNDA:2,Lib.two
+...
+"#]],
+    );
+}
+
+// A function pointer in storage runs in functions that do not name its function, and via-IR runs it
+// through static jumps from each of them. The function keeps the calls through the pointer.
+#[forgetest]
+fn function_called_through_a_stored_pointer_keeps_calls_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Pointer.sol",
+        r#"
+library Lib {
+    struct S { uint256 n; uint256 m; }
+    function c() internal { S storage s; assembly { s.slot := 9 } s.n += 1; s.m += 2; }
+}
+contract Pointer {
+    uint256 public t;
+    function() internal p;
+    constructor() { p = a; }
+    function a() internal { t += 1; }
+    function b() internal { t += 2; }
+    function setB() external { p = b; }
+    function setC() external { p = Lib.c; }
+    function g1() external { p(); }
+    function g2() external { p(); t += 5; }
+}
+"#,
+    );
+    prj.add_test(
+        "Pointer.t.sol",
+        r#"
+import "../src/Pointer.sol";
+
+contract PointerTest {
+    function testRun() public {
+        Pointer p = new Pointer();
+        p.g1();
+        p.g2();
+        p.g2();
+        p.setB();
+        p.g1();
+        p.g2();
+        p.setC();
+        p.g1();
+        p.g1();
+        p.g2();
+        p.g2();
+    }
+}
+"#,
+    );
+
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/Pointer.sol
+...
+FNDA:4,Lib.c
+...
+FNDA:3,Pointer.a
+...
+FNDA:2,Pointer.b
+...
+"#]],
+    );
+}
+
+// An arm of an `if` with a proved condition has no jump, and it takes the hits of the function it
+// calls only when nothing else can run that function. Every `never` below is not compiled and its
+// function runs another way, so no arm may report hits, while the live control reports its own.
+// Solc legacy with the optimizer is the mode where a wrong attribution shows as hits.
+#[forgetest]
+fn if_arms_do_not_take_other_ways_to_run_a_function_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Matrix.sol",
+        r#"
+// C0: control, the only call of `T` is the arm of a live function.
+contract C0 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function live() external { if (true) { T(); } }
+}
+
+// C1: local function pointer.
+contract C1 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function never() internal { if (true) { T(); } }
+    function run() external { function() internal f = T; f(); }
+}
+
+// C2: state variable pointer.
+contract C2 {
+    uint256 public t;
+    function() internal p;
+    function T() internal { t += 1; }
+    function never() internal { if (true) { T(); } }
+    function run() external { p = T; p(); }
+}
+
+// C3: pointer passed as an argument.
+contract C3 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function never() internal { if (true) { T(); } }
+    function runit(function() internal f) internal { f(); }
+    function run() external { runit(T); }
+}
+
+// C4: pointer returned.
+contract C4 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function never() internal { if (true) { T(); } }
+    function get() internal pure returns (function() internal f) { f = T; }
+    function run() external { get()(); }
+}
+
+// C5: `super` and a virtual override.
+contract B5 {
+    uint256 public t;
+    function T() internal virtual { t += 1; }
+    function never() internal { if (true) { T(); } }
+}
+contract C5 is B5 {
+    function T() internal override { t += 2; super.T(); }
+    function run() external { T(); }
+}
+
+// C6: library `using for`.
+library L6 {
+    function T(uint256[] storage a) internal { a.push(1); }
+    function never(uint256[] storage a) internal { if (true) { T(a); } }
+}
+contract C6 {
+    using L6 for uint256[];
+    uint256[] a;
+    function run() external { a.T(); }
+}
+
+// C7: modifier.
+contract C7 {
+    uint256 public t;
+    modifier m() { T(); _; }
+    function T() internal { t += 1; }
+    function never() internal { if (true) { T(); } }
+    function run() external m {}
+}
+
+// C8: constructor of a derived contract.
+contract B8 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function never() internal { if (true) { T(); } }
+}
+contract C8 is B8 {
+    constructor() { T(); }
+}
+
+// C9: public function reached externally and internally.
+contract C9 {
+    uint256 public t;
+    function T() public { t += 1; }
+    function never() internal { if (true) { T(); } }
+}
+
+// C10: try/catch arm.
+contract C10 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function never() internal { if (true) { T(); } }
+    function bad() external pure { revert(); }
+    function run() external { try this.bad() {} catch { T(); } }
+}
+
+// C11: inheriting test.
+contract B11 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function never() internal { if (true) { T(); } }
+}
+
+// C12: the same function name in two contracts.
+contract A12 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function never() internal { if (true) { T(); } }
+}
+contract B12 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function run() external { T(); }
+}
+
+// C14: by-name call from a derived contract.
+contract B14 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function never() internal { if (true) { T(); } }
+}
+contract C14 is B14 {
+    function run() external { T(); }
+}
+
+// C15: free function used by two contracts.
+function F15(uint256[] storage a) {
+    a.push(1);
+}
+contract A15 {
+    uint256[] a;
+    function never() internal { if (true) { F15(a); } }
+}
+contract B15 {
+    uint256[] a;
+    function run() external { F15(a); }
+}
+
+// C16: by-name call from a contract in another file.
+contract B16 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function never() internal { if (true) { T(); } }
+}
+
+// C17: overloads.
+contract C17 {
+    uint256 public t;
+    function T() internal { t += 1; }
+    function T(uint256 x) internal { t += x; }
+    function never() internal { if (true) { T(); } }
+    function run() external { T(5); }
+}
+"#,
+    );
+    prj.add_source(
+        "Other.sol",
+        r#"
+import "./Matrix.sol";
+
+contract C16 is B16 {
+    function run() external { T(); }
+}
+"#,
+    );
+    prj.add_test(
+        "Matrix.t.sol",
+        r#"
+import "../src/Matrix.sol";
+import "../src/Other.sol";
+
+contract MatrixTest is B11 {
+    function testAll() public {
+        for (uint256 i = 0; i < 3; i++) {
+            new C0().live();
+            new C1().run();
+            new C2().run();
+            new C3().run();
+            new C4().run();
+            new C5().run();
+            new C6().run();
+            new C7().run();
+            new C8();
+            new C9().T();
+            new C10().run();
+            T();
+            new A12();
+            new B12().run();
+            new C14().run();
+            new A15();
+            new B15().run();
+            new C16().run();
+            new C17().run();
+        }
+    }
+}
+"#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+...
+SF:src/Matrix.sol
+...
+BRDA:8,0,0,3
+...
+BRDA:15,1,0,-
+...
+BRDA:24,2,0,-
+...
+BRDA:32,3,0,-
+...
+BRDA:41,4,0,-
+...
+BRDA:50,5,0,-
+...
+BRDA:60,6,0,-
+...
+BRDA:73,7,0,-
+...
+BRDA:81,8,0,-
+...
+BRDA:91,9,0,-
+...
+BRDA:98,10,0,-
+...
+BRDA:107,12,0,-
+...
+BRDA:114,13,0,-
+...
+BRDA:126,14,0,-
+...
+BRDA:138,15,0,-
+...
+BRDA:149,16,0,-
+...
+BRDA:157,17,0,-
+...
+"#]],
+    );
+}
+
+// An arm whose only code is a call to an internal function that the optimizer inlines has no code
+// of its own, so it counts the inlined run of the function. Solar places the overflow check's panic
+// stub of the function after the run, and enters the run from the dispatcher's jump.
+#[forgetest]
+fn if_arm_whose_only_code_is_a_call_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Gate.sol",
+        r#"
+contract Gate {
+    uint256 public total;
+
+    function bump() internal {
+        total += 1;
+    }
+
+    function live() external {
+        if (true) {
+            bump();
+        }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Gate.t.sol",
+        r#"
+import "../src/Gate.sol";
+
+contract GateTest {
+    function testLive() public {
+        Gate gate = new Gate();
+        for (uint256 i = 0; i < 3; i++) gate.live();
+    }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
+    let expected = str![[r#"
+...
+BRDA:12,0,0,3
+...
+"#]];
+    assert_lcov(cmd.args(optimized), expected.clone());
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(cmd.forge_fuse().args(optimized), expected.clone());
+    prj.update_config(|config| config.via_ir = false);
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(cmd.forge_fuse().args(optimized).arg("--use").arg(&solar), expected);
+}
+
+// Member accesses count against the function that type checking resolves them to, so a member of
+// another name space that is also called `bump` does not keep the live arm from counting.
+#[forgetest]
+fn if_arm_counts_when_other_members_share_its_function_name_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Names.sol",
+        r#"
+contract Other {
+    function bump() external {}
+}
+
+contract Names {
+    struct Slot {
+        uint256 bump;
+    }
+
+    uint256 public total;
+    Slot slot;
+
+    function bump() internal {
+        total += 1;
+    }
+
+    function live() external {
+        slot.bump = 1;
+        new Other().bump();
+        if (true) {
+            bump();
+        }
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Names.t.sol",
+        r#"
+import "../src/Names.sol";
+
+contract NamesTest {
+    function testLive() public {
+        Names names = new Names();
+        for (uint256 i = 0; i < 3; i++) names.live();
+    }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
+    let expected = str![[r#"
+...
+BRDA:23,0,0,3
+...
+"#]];
+    assert_lcov(cmd.args(optimized), expected.clone());
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(cmd.forge_fuse().args(optimized).arg("--use").arg(&solar), expected);
+}
+
+// `super` dispatches along the linearization of the most derived contract, so type checking cannot
+// say which function it runs: `Right` resolves `super.bump()` to `Root.bump`, but `Final.other()`
+// runs `Left.bump`. A dead arm that calls `Left.bump` must not borrow that run.
+#[forgetest]
+fn if_arm_with_super_call_in_derived_contract_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Super.sol",
+        r#"
+contract Root {
+    uint256 public total;
+    function bump() internal virtual { total += 10; }
+}
+contract Left is Root {
+    function bump() internal virtual override { total += 1; }
+    function neverCalled() internal { if (true) { bump(); } }
+}
+contract Right is Root {
+    function other() external { super.bump(); }
+}
+contract Final is Left, Right {
+    function bump() internal override(Left, Root) { total += 100; }
+}
+"#,
+    );
+    prj.add_test(
+        "Super.t.sol",
+        r#"
+import "../src/Super.sol";
+
+contract SuperTest {
+    function testOther() public {
+        Final f = new Final();
+        for (uint256 i = 0; i < 3; i++) f.other();
+    }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
+    let expected = str![[r#"
+...
+BRDA:10,0,0,-
+...
+"#]];
+    assert_lcov(cmd.args(optimized), expected.clone());
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(cmd.forge_fuse().args(optimized).arg("--use").arg(&solar), expected);
+}
+
+// The run of an inlined function is the arm's only when nothing else enters it: a loop in the
+// function, a function with the same body, which the optimizer can merge, and a dead arm next to a
+// live function with the same body must not change the arm's count.
+#[forgetest]
+fn if_arm_run_is_not_shared_with_loops_or_equal_bodies_lcov(prj: _, cmd: _) {
+    prj.add_source(
+        "Shared.sol",
+        r#"
+contract Looped {
+    uint256 public t;
+    function loopy() internal { for (uint256 i; i < 3; i++) { t += 1; } }
+    function live() external { if (true) { loopy(); } }
+}
+contract Equal {
+    uint256 public t;
+    function a() internal { t += 1; }
+    function b() internal { t += 1; }
+    function live() external { if (true) { a(); } }
+    function other() external { b(); }
+}
+contract Dead {
+    uint256 public t;
+    function a() internal { t += 1; }
+    function b() internal { t += 1; }
+    function never() internal { if (true) { a(); } }
+    function other() external { b(); }
+}
+// The optimizer can merge the body of `a` with the code of `g2`, which `g1`'s arm never runs.
+contract Merged {
+    uint256 public t;
+    function a() internal { t = t + 1; }
+    function g1() external { if (true) { a(); } }
+    function g2() external { t += 1; }
+}
+// Two external functions that both call `a` run its body, which the optimizer can merge into one
+// block that both selectors enter.
+contract Callers {
+    uint256 public t;
+    function a() internal { t = t + 1; }
+    function g1() external { a(); }
+    function g2() external { a(); }
+}
+// A function that is only referenced, through a library call, a bound call or a function pointer,
+// still runs for every function that references it.
+struct Counter { uint256 n; }
+library Counters {
+    function inc(Counter storage c) internal { c.n += 1; }
+}
+contract LibraryCallers {
+    using Counters for Counter;
+    Counter c;
+    function g1() external { Counters.inc(c); }
+    function g2() external { c.inc(); }
+}
+contract PointerCallers {
+    uint256 public t;
+    function a() internal { t = t + 1; }
+    function g1() external { function() internal f = a; f(); }
+    function g2() external { function() internal f = a; f(); }
+}
+contract ModifierCallers {
+    uint256 public t;
+    modifier bump() { a(); _; }
+    function a() internal { t = 42; }
+    function g1() external bump {}
+    function g2() external bump {}
+}
+"#,
+    );
+    prj.add_test(
+        "Shared.t.sol",
+        r#"
+import "../src/Shared.sol";
+
+contract SharedTest {
+    function testAll() public {
+        Looped looped = new Looped();
+        Equal equal = new Equal();
+        Dead dead = new Dead();
+        Merged merged = new Merged();
+        Callers callers = new Callers();
+        callers.g1();
+        callers.g2();
+        LibraryCallers libs = new LibraryCallers();
+        libs.g1();
+        libs.g2();
+        PointerCallers pointers = new PointerCallers();
+        pointers.g1();
+        pointers.g2();
+        ModifierCallers modifiers = new ModifierCallers();
+        modifiers.g1();
+        modifiers.g2();
+        for (uint256 i = 0; i < 3; i++) {
+            looped.live();
+            equal.live();
+        }
+        for (uint256 i = 0; i < 5; i++) {
+            equal.other();
+            dead.other();
+            merged.g2();
+        }
+    }
+}
+"#,
+    );
+
+    let optimized = ["coverage", "--no-isolate", "--keep-optimizer", "--optimize"];
+    assert_lcov(
+        cmd.args(optimized),
+        str![[r#"
+...
+BRDA:7,0,0,3
+...
+BRDA:13,1,0,3
+...
+BRDA:20,2,0,-
+...
+FNDA:0,Merged.a
+...
+BRDA:27,3,0,-
+...
+FNDA:5,Merged.g2
+...
+DA:34,2
+FN:34,Callers.a
+FNDA:2,Callers.a
+...
+DA:42,2
+FN:42,Counters.inc
+FNDA:2,Counters.inc
+...
+DA:52,2
+FN:52,PointerCallers.a
+FNDA:2,PointerCallers.a
+...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
+...
+"#]],
+    );
+    // Via-IR and Solar anchor fewer of the live arms, but no arm that does not run may report
+    // hits, also when the optimizer merges its function's code with another function's, and
+    // neither may its function or statements: merged code counts for no function, so `g2` reports
+    // no calls.
+    prj.update_config(|config| config.via_ir = true);
+    assert_lcov(
+        cmd.forge_fuse().args(optimized),
+        str![[r#"
+...
+BRDA:20,2,0,-
+...
+DA:26,0
+...
+FNDA:0,Merged.a
+...
+BRDA:27,3,0,-
+...
+FNDA:0,Merged.g2
+...
+DA:34,2
+FN:34,Callers.a
+FNDA:2,Callers.a
+...
+DA:42,2
+FN:42,Counters.inc
+FNDA:2,Counters.inc
+...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
+...
+"#]],
+    );
+    prj.update_config(|config| config.via_ir = false);
+    let solar = prj.ensure_foundry_bin("solar");
+    assert_lcov(
+        cmd.forge_fuse().args(optimized).arg("--use").arg(&solar),
+        str![[r#"
+...
+BRDA:20,2,0,-
+...
+FNDA:0,Merged.a
+...
+BRDA:27,3,0,-
+...
+DA:34,2
+FN:34,Callers.a
+FNDA:2,Callers.a
+...
+DA:42,2
+FN:42,Counters.inc
+FNDA:2,Counters.inc
+...
+DA:52,2
+FN:52,PointerCallers.a
+FNDA:2,PointerCallers.a
+...
+DA:59,2
+FN:59,ModifierCallers.a
+FNDA:2,ModifierCallers.a
+...
+"#]],
+    );
 }
 
 #[forgetest]
@@ -3171,6 +5031,99 @@ BRF:0
 BRH:0
 end_of_record
 
+"#]],
+    );
+}
+
+// Test that a fallback that the dispatcher also jumps to for the `receive` check is not merged
+// code, so it keeps its call count.
+#[forgetest]
+fn fallback_with_receive_counts_calls(prj: _, cmd: _) {
+    prj.insert_ds_test();
+    prj.add_source(
+        "AContract.sol",
+        r#"
+contract AContract {
+    uint256 public u;
+    fallback() external payable { u += 7; }
+    receive() external payable { u += 11; }
+}
+    "#,
+    );
+
+    prj.add_source(
+        "AContractTest.sol",
+        r#"
+import "./test.sol";
+import "./AContract.sol";
+
+contract AContractTest is DSTest {
+    function test_fallback() public {
+        AContract a = new AContract();
+        (bool success,) = address(a).call(hex"deadbeef");
+        require(success);
+    }
+}
+    "#,
+    );
+
+    assert_lcov(
+        cmd.arg("coverage"),
+        str![[r#"
+TN:
+SF:src/AContract.sol
+...
+FN:6,AContract.fallback
+FNDA:1,AContract.fallback
+...
+"#]],
+    );
+}
+
+// Test that two comparisons of a constant in a function, which the optimizer can merge into one
+// jump target, are not selector checks, so the statement after them keeps its hits.
+#[forgetest]
+fn constant_comparisons_are_not_selector_checks(prj: _, cmd: _) {
+    prj.insert_ds_test();
+    prj.add_source(
+        "AContract.sol",
+        r#"
+contract AContract {
+    uint256 public t = 0x12345678;
+    function f() external {
+        while (true) {
+            if (0x12345678 == t) break;
+            if (0x12131415 == t) break;
+            revert();
+        }
+        t = t + 1;
+    }
+}
+    "#,
+    );
+
+    prj.add_source(
+        "AContractTest.sol",
+        r#"
+import "./test.sol";
+import "./AContract.sol";
+
+contract AContractTest is DSTest {
+    function test_f() public {
+        new AContract().f();
+    }
+}
+    "#,
+    );
+
+    assert_lcov(
+        cmd.args(["coverage", "--no-isolate", "--keep-optimizer", "--optimize"]),
+        str![[r#"
+TN:
+SF:src/AContract.sol
+...
+DA:12,1
+...
 "#]],
     );
 }
@@ -5773,7 +7726,7 @@ Warning: excluding executed [..] code from coverage: it resembles `src/Target.so
 
 #[forgetest]
 fn coverage_bytecode_report(prj: _, cmd: _) {
-    prj.add_source(
+    let source = prj.add_source(
         "Counter.sol",
         "contract Counter { function get() public pure returns (uint256) { return 42; } }",
     );
@@ -5791,9 +7744,10 @@ contract CounterTest {
     );
     cmd.args(["coverage", "--report=bytecode"]).assert_success();
     // The deployed code's hits, over its own listing: the creation code is a separate report.
-    let asm = fs::read_to_string(prj.root().join("bytecode-coverage/Counter.asm")).unwrap();
+    let asm_path = prj.root().join("bytecode-coverage/Counter.asm");
+    let asm = fs::read_to_string(&asm_path).unwrap();
     assert_data_eq!(
-        asm,
+        asm.as_str(),
         str![[r#"
 [001] 00000000: PUSH1 0x80                     // src/Counter.sol: 3:1-3:81 (71-151)
 [001] 00000002: PUSH1 0x40                     // src/Counter.sol: 3:1-3:81 (71-151)
@@ -5813,10 +7767,10 @@ contract CounterTest {
 ...
 "#]]
     );
-    let creation =
-        fs::read_to_string(prj.root().join("bytecode-coverage/Counter.creation.asm")).unwrap();
+    let creation_path = prj.root().join("bytecode-coverage/Counter.creation.asm");
+    let creation = fs::read_to_string(&creation_path).unwrap();
     assert_data_eq!(
-        creation,
+        creation.as_str(),
         str![[r#"
 ...
 [001] 0000000e: JUMPDEST                       // src/Counter.sol: 3:1-3:81 (71-151)
@@ -5831,6 +7785,58 @@ contract CounterTest {
 ...
 "#]]
     );
+
+    let crlf = fs::read_to_string(&source).unwrap().replace('\n', "\r\n");
+    fs::write(&source, crlf).unwrap();
+    cmd.forge_fuse().args(["coverage", "--report=bytecode"]).assert_success();
+    assert_data_eq!(fs::read_to_string(&asm_path).unwrap(), asm);
+    assert_data_eq!(fs::read_to_string(&creation_path).unwrap(), creation);
+}
+
+// Debug report snippets come from compiler byte offsets, so CRLF sources must not shift them.
+#[forgetest]
+fn coverage_debug_report_crlf(prj: _, cmd: _) {
+    let source = prj.add_source(
+        "Counter.sol",
+        r#"
+contract Counter {
+    function get(uint256 x) public pure returns (uint256) {
+        if (x > 1) {
+            return 42;
+        } // 默认值
+        return 7;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Counter.t.sol",
+        r#"
+import "src/Counter.sol";
+
+contract CounterTest {
+    function testGet() public {
+        require(new Counter().get(2) == 42);
+    }
+}
+"#,
+    );
+    let crlf = fs::read_to_string(&source).unwrap().replace('\n', "\r\n");
+    fs::write(&source, crlf).unwrap();
+    cmd.args(["coverage", "--report=debug"]).assert_success().stdout_eq(str![[r#"
+...
+src/Counter.sol:
+- Line (location: (source ID: 0, lines: 5..11, bytes: 95..241), hits: 1) -> "function get(uint256 x) public p...认值[..]"
+- Function "get" (location: (source ID: 0, lines: 5..11, bytes: 95..241), hits: 1) -> "function get(uint256 x) public p...认值[..]"
+- Statement (location: (source ID: 0, lines: 6..7, bytes: 163..168), hits: 1) -> "x > 1"
+- Line (location: (source ID: 0, lines: 6..9, bytes: 159..204), hits: 1) -> "if (x > 1) {[..]}"
+- Branch (branch: 0, path: 0) (location: (source ID: 0, lines: 6..9, bytes: 159..204), hits: 1) -> "if (x > 1) {[..]}"
+- Line (location: (source ID: 0, lines: 7..8, bytes: 184..193), hits: 1) -> "return 42"
+- Statement (location: (source ID: 0, lines: 7..8, bytes: 184..193), hits: 1) -> "return 42"
+- Line (location: (source ID: 0, lines: 9..10, bytes: 226..234), hits: 0) -> "return 7"
+- Statement (location: (source ID: 0, lines: 9..10, bytes: 226..234), hits: 0) -> "return 7"
+...
+"#]]);
 }
 
 // Contracts that share a name get one bytecode listing each, under their source path.

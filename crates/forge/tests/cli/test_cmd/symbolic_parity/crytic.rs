@@ -1,5 +1,4 @@
-use super::json_test_result;
-use crate::skip_unless_z3;
+use super::{json_test_result, symbolic_test_json};
 use foundry_test_utils::forgetest_init;
 
 // ---------------------------------------------------------------------------
@@ -10,7 +9,6 @@ use foundry_test_utils::forgetest_init;
 // transfer to a specific address — symbolic execution should expose it.
 #[forgetest_init]
 fn crytic_properties_erc20_sum_invariant_buggy(prj: _, cmd: _) {
-    skip_unless_z3!("crytic_properties_erc20_sum_invariant_buggy");
     // A concrete fuzz fallback must not satisfy this symbolic parity test.
     prj.update_config(|config| config.invariant.runs = 0);
 
@@ -69,7 +67,7 @@ contract CryticPropertiesErc20Parity is Test {
     );
 
     let output = cmd
-        .args(["test", "--symbolic", "--json", "--match-test", "invariant_sumOfBalances"])
+        .args(symbolic_test_json("invariant_sumOfBalances"))
         .assert_failure()
         .get_output()
         .stdout

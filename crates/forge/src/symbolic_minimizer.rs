@@ -917,7 +917,7 @@ fn address_candidates(current: Address) -> Vec<Address> {
     candidates.push(Address::ZERO);
 
     let deadbeef = Address::from_word(B256::from(U256::from(0xdeadbeefu64)));
-    if current != deadbeef {
+    if deadbeef < current {
         candidates.push(deadbeef);
     }
 
@@ -1441,6 +1441,22 @@ mod tests {
         Address::from_word(B256::from(U256::from(value)))
     }
 
+    fn minimize_address_arg(
+        initial: Address,
+        limit: usize,
+        mut still_fails: impl FnMut(Address) -> bool,
+    ) -> (Address, usize, usize) {
+        let function = Function::parse("check(address)").unwrap();
+        let start = call(&function, vec![DynSolValue::Address(initial)]);
+        let minimized =
+            minimize_single_call_counterexample(&function, &start, limit, |candidate| {
+                still_fails(decoded(&function, candidate)[0].as_address().unwrap())
+            })
+            .unwrap();
+        let result = decoded(&function, &minimized.minimized_call)[0].as_address().unwrap();
+        (result, minimized.attempts, minimized.accepted)
+    }
+
     #[test]
     fn minimizes_common_abi_values_with_replay_predicate() {
         let abi =
@@ -1684,6 +1700,54 @@ mod tests {
                 DynSolValue::Uint(U256::from(2), 256),
             ])]
         );
+    }
+
+    #[test]
+    fn keeps_smallest_nonzero_address() {
+        let mut replayed = Vec::new();
+        let result = minimize_address_arg(address(1), TEST_MAX_MINIMIZATION_ATTEMPTS, |value| {
+            replayed.push(value);
+            !value.is_zero()
+        });
+
+        assert_eq!(result, (address(1), 1, 0));
+        assert_eq!(replayed, [Address::ZERO]);
+    }
+
+    #[test]
+    fn skips_larger_deadbeef_even_when_it_reproduces_the_failure() {
+        for limit in [2, TEST_MAX_MINIMIZATION_ATTEMPTS] {
+            let result = minimize_address_arg(address(1), limit, |value| {
+                value == address(1) || value == address(0xdeadbeef)
+            });
+            assert_eq!(result, (address(1), 1, 0));
+        }
+    }
+
+    #[test]
+    fn spends_tight_address_budget_on_byte_clearing() {
+        let result = minimize_address_arg(address(0x0101), 2, |value| !value.is_zero());
+        assert_eq!(result, (address(1), 2, 1));
+    }
+
+    #[test]
+    fn address_candidates_strictly_decrease() {
+        assert!(address_candidates(Address::ZERO).is_empty());
+        let deadbeef = address(0xdeadbeef);
+        let mut high = Address::ZERO;
+        high[0] = 1;
+        for (current, expect_deadbeef) in [
+            (address(0xdeadbeee), false),
+            (deadbeef, false),
+            (address(0xdeadbef0), true),
+            (high, true),
+            (Address::repeat_byte(0xff), true),
+        ] {
+            let candidates = address_candidates(current);
+            assert_eq!(candidates[0], Address::ZERO);
+            assert_eq!(candidates.contains(&deadbeef), expect_deadbeef);
+            assert!(candidates.iter().all(|candidate| *candidate < current));
+        }
     }
 
     #[test]

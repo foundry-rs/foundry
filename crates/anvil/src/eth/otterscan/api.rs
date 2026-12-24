@@ -160,13 +160,9 @@ impl EthApi<FoundryNetwork> {
         number: BlockNumber,
     ) -> Result<BlockDetails<AnyRpcHeader>> {
         rpc_info!("ots_getBlockDetails");
-
-        if let Some(block) = self.backend.block_by_number(number).await? {
-            let ots_block = self.build_ots_block_details(block).await?;
-            Ok(ots_block)
-        } else {
-            Err(BlockchainError::BlockNotFound)
-        }
+        let block =
+            self.backend.block_by_number(number).await?.ok_or(BlockchainError::BlockNotFound)?;
+        self.build_ots_block_details(block).await
     }
 
     /// For simplicity purposes, we return the entire block instead of emptying the values that
@@ -177,13 +173,9 @@ impl EthApi<FoundryNetwork> {
         hash: B256,
     ) -> Result<BlockDetails<AnyRpcHeader>> {
         rpc_info!("ots_getBlockDetailsByHash");
-
-        if let Some(block) = self.backend.block_by_hash(hash).await? {
-            let ots_block = self.build_ots_block_details(block).await?;
-            Ok(ots_block)
-        } else {
-            Err(BlockchainError::BlockNotFound)
-        }
+        let block =
+            self.backend.block_by_hash(hash).await?.ok_or(BlockchainError::BlockNotFound)?;
+        self.build_ots_block_details(block).await
     }
 
     /// Gets paginated transaction data for a certain block. Return data is similar to
@@ -196,10 +188,12 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<OtsBlockTransactions<AnyRpcTransaction, AnyRpcHeader>> {
         rpc_info!("ots_getBlockTransactions");
 
-        match self.backend.block_by_number_full(number.into()).await? {
-            Some(block) => self.build_ots_block_tx(block, page, page_size).await,
-            None => Err(BlockchainError::BlockNotFound),
-        }
+        let block = self
+            .backend
+            .block_by_number_full(number.into())
+            .await?
+            .ok_or(BlockchainError::BlockNotFound)?;
+        self.build_ots_block_tx(block, page, page_size).await
     }
 
     /// Address history navigation. searches backwards from certain point in time.
@@ -215,10 +209,7 @@ impl EthApi<FoundryNetwork> {
         // we go from given block (defaulting to best) down to first block
         // considering only post-fork (or post-genesis in non-fork mode)
         let from = if block_number == 0 { best } else { (block_number - 1).min(best) };
-        let to = self
-            .get_fork()
-            .map(|f| f.block_number() + 1)
-            .unwrap_or_else(|| self.backend.genesis_number() + 1);
+        let to = self.first_local_block() + 1;
 
         let first_page = from >= best;
         let mut last_page = false;
@@ -265,10 +256,7 @@ impl EthApi<FoundryNetwork> {
 
         let best = self.backend.best_number();
         // we go from the first post-fork (or post-genesis) block, up to the tip
-        let first_block = self
-            .get_fork()
-            .map(|f| f.block_number() + 1)
-            .unwrap_or_else(|| self.backend.genesis_number() + 1);
+        let first_block = self.first_local_block() + 1;
         let from = if block_number == 0 { first_block } else { block_number.saturating_add(1) };
         let to = best;
 
@@ -320,10 +308,7 @@ impl EthApi<FoundryNetwork> {
     ) -> Result<Option<B256>> {
         rpc_info!("ots_getTransactionBySenderAndNonce");
 
-        let from = self
-            .get_fork()
-            .map(|f| f.block_number() + 1)
-            .unwrap_or_else(|| self.backend.genesis_number() + 1);
+        let from = self.first_local_block() + 1;
         let to = self.backend.best_number();
 
         for n in (from..=to).rev() {
@@ -344,10 +329,7 @@ impl EthApi<FoundryNetwork> {
     pub async fn ots_get_contract_creator(&self, addr: Address) -> Result<Option<ContractCreator>> {
         rpc_info!("ots_getContractCreator");
 
-        let from = self
-            .get_fork()
-            .map(|f| f.block_number())
-            .unwrap_or_else(|| self.backend.genesis_number());
+        let from = self.first_local_block();
         let to = self.backend.best_number();
 
         // loop in reverse, since we want the latest deploy to the address
@@ -447,13 +429,18 @@ impl EthApi<FoundryNetwork> {
         // Preserve the total transaction count before pagination.
         let transaction_count = block.transactions().len();
 
+        // Like Erigon, pages start from the end of the block and keep block order within a page,
+        // which Otterscan relies on to reverse pages and resolve transaction indexes.
+        let page_end = transaction_count.saturating_sub(page.saturating_mul(page_size));
+        let page_start = page_end.saturating_sub(page_size);
+
         block.transactions = match block.transactions() {
-            BlockTransactions::Full(txs) => BlockTransactions::Full(
-                txs.iter().skip(page * page_size).take(page_size).cloned().collect(),
-            ),
-            BlockTransactions::Hashes(txs) => BlockTransactions::Hashes(
-                txs.iter().skip(page * page_size).take(page_size).copied().collect(),
-            ),
+            BlockTransactions::Full(txs) => {
+                BlockTransactions::Full(txs[page_start..page_end].to_vec())
+            }
+            BlockTransactions::Hashes(txs) => {
+                BlockTransactions::Hashes(txs[page_start..page_end].to_vec())
+            }
             BlockTransactions::Uncle => unreachable!(),
         };
 
@@ -520,16 +507,24 @@ impl EthApi<FoundryNetwork> {
 
         Ok(TransactionsWithReceipts { txs, receipts, first_page, last_page })
     }
+
+    /// Returns the fork block, or the genesis block when not forking.
+    fn first_local_block(&self) -> u64 {
+        self.get_fork().map_or_else(|| self.backend.genesis_number(), |fork| fork.block_number())
+    }
 }
 
 /// Returns the internal ETH transfers, contract creations, and self-destructs of a traced
 /// transaction.
+///
+/// Like Erigon, this omits the transaction's own top-level call or creation.
 fn ots_internal_operations(traces: Vec<CallTraceNode>) -> Vec<InternalOperation> {
     traces
         .into_iter()
         .filter_map(|node| {
             let r#type = match node.trace.kind {
                 _ if node.is_selfdestruct() => OperationType::OpSelfDestruct,
+                _ if node.parent.is_none() => return None,
                 CallKind::Call if !node.trace.value.is_zero() => OperationType::OpTransfer,
                 CallKind::Create => OperationType::OpCreate,
                 CallKind::Create2 => OperationType::OpCreate2,

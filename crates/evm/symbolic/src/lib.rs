@@ -6,7 +6,7 @@ use alloy_dyn_abi::{DynSolType, DynSolValue, JsonAbiExt};
 use alloy_json_abi::{Function, JsonAbi, StateMutability};
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{
-    Address, B256, Bytes, I256, Keccak256, U256, U512, hex, keccak256,
+    Address, B256, Bytes, I256, Keccak256, U256, U512, address, hex, keccak256,
     map::{HashMap, HashSet, IndexSet},
 };
 use alloy_signer::SignerSync;
@@ -17,7 +17,7 @@ use alloy_signer_local::{
 use alloy_sol_types::{SolCall, SolInterface};
 use base64::prelude::*;
 use evm2::{
-    EvmFeatures, SpecId,
+    EvmFeatures, SpecId, Version,
     bytecode::{Bytecode, JumpTable},
     constants::{CALL_DEPTH_LIMIT, EIP7702_BYTECODE_LEN},
     interpreter::{GasTracker, op as opcode},
@@ -34,7 +34,7 @@ use foundry_config::{
 use foundry_evm::{
     constants::{CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS},
     core::{abi::console, evm::FoundryEvmNetwork},
-    executors::Executor,
+    executors::{DynamicTargetCtx, Executor},
     inspectors::cheatcodes::{decode_cheatcode_call, parse_value},
 };
 use serde::{Deserialize, Serialize};
@@ -43,7 +43,6 @@ use std::{
     fmt::{self, Write as _},
     io::Write,
     ops::{ControlFlow, Deref, DerefMut},
-    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -91,44 +90,41 @@ enum SymbolicVmCheatcode {
 
 impl SymbolicVmCheatcode {
     fn from_selector(selector: [u8; 4]) -> Option<Self> {
-        match selector {
-            SymbolicVm::createAddressCall::SELECTOR => Some(Self::CreateAddress),
-            SymbolicVm::createBoolCall::SELECTOR => Some(Self::CreateBool),
-            SymbolicVm::createBytes_0Call::SELECTOR => Some(Self::CreateBytes),
-            SymbolicVm::createBytes_1Call::SELECTOR => Some(Self::CreateBytesSized),
+        let calldata = |target, view_flag| Self::CreateCalldata { target, view_flag };
+        Some(match selector {
+            SymbolicVm::createAddressCall::SELECTOR => Self::CreateAddress,
+            SymbolicVm::createBoolCall::SELECTOR => Self::CreateBool,
+            SymbolicVm::createBytes_0Call::SELECTOR => Self::CreateBytes,
+            SymbolicVm::createBytes_1Call::SELECTOR => Self::CreateBytesSized,
             SymbolicVm::createCalldata_0Call::SELECTOR => {
-                Some(Self::CreateCalldata { target: CreateCalldataTarget::Name, view_flag: false })
+                calldata(CreateCalldataTarget::Name, false)
             }
             SymbolicVm::createCalldata_1Call::SELECTOR => {
-                Some(Self::CreateCalldata { target: CreateCalldataTarget::Name, view_flag: true })
+                calldata(CreateCalldataTarget::Name, true)
             }
-            SymbolicVm::createCalldata_2Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::FileAndName,
-                view_flag: false,
-            }),
-            SymbolicVm::createCalldata_3Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::FileAndName,
-                view_flag: true,
-            }),
-            SymbolicVm::createCalldata_4Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::Address,
-                view_flag: false,
-            }),
-            SymbolicVm::createCalldata_5Call::SELECTOR => Some(Self::CreateCalldata {
-                target: CreateCalldataTarget::Address,
-                view_flag: true,
-            }),
-            SymbolicVm::createIntCall::SELECTOR => Some(Self::CreateInt),
-            SymbolicVm::createString_0Call::SELECTOR => Some(Self::CreateString),
-            SymbolicVm::createString_1Call::SELECTOR => Some(Self::CreateStringSized),
-            SymbolicVm::createUintCall::SELECTOR => Some(Self::CreateUint),
+            SymbolicVm::createCalldata_2Call::SELECTOR => {
+                calldata(CreateCalldataTarget::FileAndName, false)
+            }
+            SymbolicVm::createCalldata_3Call::SELECTOR => {
+                calldata(CreateCalldataTarget::FileAndName, true)
+            }
+            SymbolicVm::createCalldata_4Call::SELECTOR => {
+                calldata(CreateCalldataTarget::Address, false)
+            }
+            SymbolicVm::createCalldata_5Call::SELECTOR => {
+                calldata(CreateCalldataTarget::Address, true)
+            }
+            SymbolicVm::createIntCall::SELECTOR => Self::CreateInt,
+            SymbolicVm::createString_0Call::SELECTOR => Self::CreateString,
+            SymbolicVm::createString_1Call::SELECTOR => Self::CreateStringSized,
+            SymbolicVm::createUintCall::SELECTOR => Self::CreateUint,
             SymbolicVm::enableSymbolicStorageCall::SELECTOR
-            | Vm::setArbitraryStorage_0Call::SELECTOR => Some(Self::EnableSymbolicStorage),
-            SymbolicVm::snapshotStorageCall::SELECTOR => Some(Self::SnapshotStorage),
-            Vm::snapshotStateCall::SELECTOR => Some(Self::SnapshotState),
+            | Vm::setArbitraryStorage_0Call::SELECTOR => Self::EnableSymbolicStorage,
+            SymbolicVm::snapshotStorageCall::SELECTOR => Self::SnapshotStorage,
+            Vm::snapshotStateCall::SELECTOR => Self::SnapshotState,
             _ => {
                 let name = SymbolicVm::SymbolicVmCalls::name_by_selector(selector)?;
-                if let Some(bits) = name.strip_prefix("createUint") {
+                return if let Some(bits) = name.strip_prefix("createUint") {
                     bits.parse().ok().map(Self::CreateUintBits)
                 } else if let Some(bits) = name.strip_prefix("createInt") {
                     bits.parse().ok().map(Self::CreateIntBits)
@@ -136,9 +132,9 @@ impl SymbolicVmCheatcode {
                     bytes.parse().ok().map(Self::CreateBytesFixed)
                 } else {
                     None
-                }
+                };
             }
-        }
+        })
     }
 
     const fn min_input_words(self) -> usize {
@@ -247,6 +243,13 @@ pub enum SymbolicRunResult {
         /// Human-readable explanation of the unsupported construct or exhausted limit.
         reason: String,
         /// Execution counters collected before execution stopped.
+        stats: SymbolicStats,
+    },
+    /// No path succeeded or reverted, and a feasible path called `vm.skip(true)` at the test level.
+    Skipped {
+        /// The reason the first skipping path gave, if any.
+        reason: Option<String>,
+        /// Execution counters collected during the run.
         stats: SymbolicStats,
     },
 }
@@ -362,6 +365,10 @@ pub struct SymbolicInvariantRunInput<'a> {
     pub fail_on_revert: bool,
     /// Whether symbolic `vm.ffi` calls are allowed to execute subprocesses.
     pub ffi_enabled: bool,
+    /// Forge's discovery of new targets, set when it also targets project contracts that a
+    /// sequence creates or touches, as it does without `targetContract`. A sequence that reaches
+    /// such a contract makes the run incomplete instead of safe.
+    pub dynamic_targets: Option<DynamicTargetCtx<'a>>,
 }
 
 /// One concrete storage value required to replay a symbolic invariant candidate.
@@ -494,6 +501,12 @@ pub struct SymbolicEquivalenceEnv {
     /// Starting balances of the accounts the counterexample reads, keyed by the account that
     /// stands for them in the check.
     pub balances: Vec<(Address, U256)>,
+    /// Starting runtime bytecode of external accounts whose code size the counterexample
+    /// constrained to be non-empty, keyed by their concrete address in the counterexample.
+    pub code: Vec<(Address, Bytes)>,
+    /// Non-zero starting nonces of accounts whose `EXTCODEHASH` the counterexample constrained
+    /// to be non-empty without code or balance.
+    pub nonces: Vec<(Address, u64)>,
 }
 
 /// Outcome of a symbolic equivalence check.
@@ -519,6 +532,11 @@ pub enum SymbolicEquivalenceResult {
         unknown_calls: usize,
         /// Whether a path read `GAS`, which the model chooses freely.
         reads_gas: bool,
+        /// Whether a path read `ORIGIN`, which concrete replay equates to `env.caller`.
+        reads_origin: bool,
+        /// Whether the counterexample constrains `EXTCODEHASH` of unknown non-empty code to a
+        /// value other than the hash of replay's zero-filled placeholder bytecode.
+        unknown_codehash: bool,
         /// Execution counters collected before the counterexample was found.
         stats: SymbolicStats,
     },
@@ -611,6 +629,9 @@ pub struct SymbolicExecutor {
     folded_slots: runtime::FoldedSlots,
     /// Set while an equivalence check runs.
     equivalence: Option<EquivalenceMode>,
+    /// Unknown calls recorded on side A's current completed path, available for side B to reuse
+    /// when a call's inputs and ordinal provably match.
+    equivalence_side_a_calls: Option<Arc<[runtime::UnknownCall]>>,
     loop_merge: executor::LoopMerge,
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
@@ -646,4 +667,11 @@ enum DeferredIncomplete {
 
 const fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+/// Returns whether `code` may reside at `tx.origin` on `spec_id` under EIP-3607 and EIP-7702.
+pub fn is_valid_origin_code(spec_id: SpecId, code: &Bytecode) -> bool {
+    code.is_empty()
+        || (spec_id >= SpecId::PRAGUE
+            && (code.is_eip7702() || Bytecode::new_eip7702_raw(code.original_bytes()).is_ok()))
 }

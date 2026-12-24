@@ -8,8 +8,7 @@ use crate::{
     receipts::is_mined_receipt_for,
     recovery::{AttemptKind, DelegatedStatus},
     sequence::{
-        DelegatedResolution, ScriptSequenceKind, blocked_pending, completed_transaction_prefix,
-        operation_ordinal,
+        DelegatedResolution, ScriptSequenceKind, completed_transaction_prefix, operation_ordinal,
     },
     session::{
         SignerScope, insert_session_access_key_for_remaining_transactions,
@@ -51,9 +50,10 @@ use foundry_common::{
     },
     shell,
     tempo::{
-        TempoSponsor, active_tempo_hardfork,
+        TempoAccountSigner, TempoSponsor, active_tempo_hardfork,
         configurable_account::{
-            ConfigurableAccountSigner, detect_configurable_account, select_owners,
+            ConfigurableAccountSigner, detect_configurable_account, largest_quorum_spec,
+            select_owners,
         },
         estimate_sponsored_gas, explain_fee_allowance_error, inferred_fee_token, is_lane_nonce_key,
         lane_nonce, maybe_print_fee_token, resolve_and_set_fee_token, sets_user_fee_token,
@@ -87,7 +87,7 @@ pub enum SendTransactionKind<'a, N: Network> {
     Browser(N::TransactionRequest, &'a BrowserSigner<N>),
     Signed(N::TxEnvelope),
     AccessKey(N::TransactionRequest, Box<TempoAccountsWallet>),
-    ConfigurableAccount(N::TransactionRequest, &'a ConfigurableAccountSigner),
+    ConfigurableAccount(N::TransactionRequest, &'a TempoAccountSigner),
     /// A configurable account transaction that is saved for its owners to approve, not sent.
     OfflineOwners(N::TransactionRequest, &'a OfflineOwners),
     PreparedRaw(Bytes, TxHash),
@@ -176,15 +176,20 @@ where
 
         // A fee token inferred from the calls is pinned only if it covers the fee, which needs the
         // gas limit that `--skip-simulation` leaves unset.
-        if tempo_sponsor.is_none()
+        if !browser
+            && tempo_sponsor.is_none()
             && tx.gas_limit().is_none()
             && tx.fee_token().is_none()
             && inferred_fee_token::<N>(tx).is_some()
         {
-            estimate_gas(tx, provider, estimate_multiplier, hardfork, browser, false, None).await?;
+            estimate_gas(tx, provider, estimate_multiplier, hardfork, false, None).await?;
         }
 
-        let fee_token = if let Some(sponsor) = tempo_sponsor {
+        // A browser wallet signs a standard EVM transaction, which pins no fee token.
+        let fee_token = if browser {
+            foundry_common::tempo::ensure_browser_request::<N>(tx)?;
+            None
+        } else if let Some(sponsor) = tempo_sponsor {
             sponsor.resolve_and_set_fee_token(Some(provider), tx).await?;
             None
         } else {
@@ -200,16 +205,8 @@ where
         // gas to be re-estimated right before broadcasting.
         if !is_fixed_gas_limit && estimate_via_rpc {
             let sponsor = tempo_sponsor.map(TempoSponsor::sponsor);
-            estimate_gas(
-                tx,
-                provider,
-                estimate_multiplier,
-                hardfork,
-                browser,
-                sponsor.is_some(),
-                sponsor,
-            )
-            .await?;
+            estimate_gas(tx, provider, estimate_multiplier, hardfork, sponsor.is_some(), sponsor)
+                .await?;
         }
 
         if let Some(sponsor) = tempo_sponsor {
@@ -261,7 +258,7 @@ where
                 PreparedTransaction::Raw(payload, envelope.trie_hash())
             }
             Self::ConfigurableAccount(tx, account) => {
-                let payload = Bytes::from(tx.sign_with_configurable_account(account).await?);
+                let payload = Bytes::from(tx.sign_with_tempo_account(account).await?);
                 let envelope = N::TxEnvelope::decode_2718_exact(&payload)?;
                 PreparedTransaction::Raw(payload, envelope.trie_hash())
             }
@@ -650,10 +647,7 @@ where
             TransactionMaybeSigned::Signed { tx, .. } => Some(tx.trie_hash()),
             TransactionMaybeSigned::Unsigned(_) => None,
         });
-    hash.is_some_and(|hash| {
-        deployment.reverted.contains(&hash)
-            || deployment.receipts.iter().any(|receipt| receipt.transaction_hash() == hash)
-    })
+    hash.is_some_and(|hash| deployment.is_completed(hash))
 }
 
 /// Returns true if the operation was already submitted, or may have been: it has a recorded hash or
@@ -748,7 +742,7 @@ pub enum SendTransactionsKind<N: Network> {
         eth_wallets: AddressHashMap<EthereumWallet>,
         browser: Option<BrowserSigner<N>>,
         access_keys: HashMap<SignerScope, TempoAccountsWallet>,
-        configurable_accounts: HashMap<SignerScope, ConfigurableAccountSigner>,
+        configurable_accounts: HashMap<SignerScope, TempoAccountSigner>,
         offline_owners: HashMap<SignerScope, OfflineOwners>,
     },
 }
@@ -814,45 +808,18 @@ pub struct BundledState<FEN: FoundryEvmNetwork> {
 
 impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
     pub async fn wait_for_pending(mut self) -> Result<Self> {
-        let progress = ScriptProgress::default();
-        let progress_ref = &progress;
         let config = &self.script_config.config;
-        let submission_hashes = (0..self.sequence.sequences().len())
-            .map(|sequence| {
-                (
-                    self.sequence.submission_hashes(sequence),
-                    blocked_pending(self.sequence.sequences(), sequence),
-                )
-            })
+        let progress = &ScriptProgress::new(config.transaction_timeout, self.args.confirmations);
+        let pending = (0..self.sequence.sequences().len())
+            .map(|i| (self.sequence.rpc_url(i).to_owned(), self.sequence.pending_hashes(i)))
             .collect::<Vec<_>>();
-        let rpc_urls = (0..self.sequence.sequences().len())
-            .map(|sequence| self.sequence.rpc_url(sequence).to_owned())
-            .collect::<Vec<_>>();
-        let rpc_urls = &rpc_urls;
-        let futs = self
-            .sequence
-            .sequences_mut()
-            .iter_mut()
-            .zip(submission_hashes)
-            .enumerate()
-            .map(|(sequence_idx, (sequence, ((durable_hashes, replayable_hashes), blocked)))| async move {
-                let rpc_url = &rpc_urls[sequence_idx];
-                let provider =
-                    Arc::new(ProviderBuilder::from_config_with_url(config, rpc_url)?.build()?);
-                set_chain_poll_interval(&*provider, sequence.chain);
-                progress_ref
-                    .wait_for_pending(
-                        sequence_idx,
-                        sequence,
-                        &provider,
-                        self.script_config.config.transaction_timeout,
-                        self.args.confirmations,
-                        (&durable_hashes, &replayable_hashes),
-                        &blocked,
-                    )
-                    .await
-            })
-            .collect::<Vec<_>>();
+        let futs = self.sequence.sequences_mut().iter_mut().zip(pending).enumerate().map(
+            |(i, (sequence, (rpc, hashes)))| async move {
+                let provider = ProviderBuilder::from_config_with_url(config, &rpc)?.build()?;
+                set_chain_poll_interval(&provider, sequence.chain);
+                progress.wait_for_pending(i, sequence, &provider, hashes).await
+            },
+        );
 
         let errors = join_all(futs)
             .await
@@ -1050,7 +1017,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                 )
                                 .await?
                                 .is_some();
-                            if explicit || own_key_is_account {
+                            let account = if explicit || own_key_is_account {
                                 let tempo = if explicit { tempo } else { &own_key_tempo };
                                 tempo
                                     .configurable_account_owners(
@@ -1063,13 +1030,14 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                     .await?
                             } else {
                                 None
-                            }
+                            };
+                            account.map(|account| (provider, account))
                         }
                         _ => None,
                     };
                     // Owners that are not local approve the account's transactions elsewhere.
                     match account {
-                        Some((account, config, keys)) => {
+                        Some((provider, (account, config, mut keys))) => {
                             if select_owners(&config, |owner| {
                                 keys.iter().any(|key| key.address() == *owner)
                             })
@@ -1077,11 +1045,15 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             {
                                 configurable_accounts.insert(
                                     scope,
-                                    ConfigurableAccountSigner::new(account, config, keys, "")?,
+                                    ConfigurableAccountSigner::new(account, config, keys, "")?
+                                        .into(),
                                 );
                             } else {
+                                let quorum = largest_quorum_spec(&provider, account, &config).await;
+                                // Each of these keys approves the saved transactions.
+                                keys.retain(|key| config.owner_weight(key.address()).is_some());
                                 offline_owners
-                                    .insert(scope, OfflineOwners { account, config, keys });
+                                    .insert(scope, OfflineOwners { account, config, quorum, keys });
                             }
                         }
                         None if missing => missing_scopes.push(scope),
@@ -1201,7 +1173,10 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
             );
         }
 
-        let progress = ScriptProgress::default();
+        let progress = ScriptProgress::new(
+            self.script_config.config.transaction_timeout,
+            self.args.confirmations,
+        );
 
         for i in 0..self.sequence.sequences().len() {
             // In multichain runs, errors from a sequence are prefixed with its chain.
@@ -1485,7 +1460,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     let ordered = self.script_config.evm_opts.networks.is_tempo();
 
                     for (batch_number, batch) in transactions.chunks(batch_size).enumerate() {
-                        seq_progress.inner.write().set_status(&format!(
+                        seq_progress.lock().set_status(&format!(
                             "Sending transactions [{} - {}]",
                             batch_number * batch_size,
                             batch_number * batch_size + std::cmp::min(batch_size, batch.len()) - 1
@@ -1612,11 +1587,11 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             {
                                 // Try to resubmit the transaction
                                 let provider = provider.clone();
-                                let progress = seq_progress.inner.clone();
+                                let progress = seq_progress.clone();
                                 buffer.push(Box::pin(async move {
                                     debug!(err=?res, ?attempt, "retrying transaction ");
                                     let attempt = attempt + 1;
-                                    progress.write().set_status(&format!(
+                                    progress.lock().set_status(&format!(
                                         "retrying transaction {res:?} (attempt {attempt})"
                                     ));
                                     tokio::time::sleep(Duration::from_millis(1000 * attempt)).await;
@@ -1669,27 +1644,16 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                             // Checkpoint save
                             self.sequence.save(true, false)?;
 
-                            seq_progress.inner.write().tx_sent(tx_hash);
+                            seq_progress.lock().tx_sent(tx_hash);
                         }
 
                         // Checkpoint save
                         self.sequence.save(true, false)?;
-                        let (durable_hashes, replayable_hashes) =
-                            self.sequence.submission_hashes(i);
-                        let blocked = blocked_pending(self.sequence.sequences(), i);
+                        let hashes = self.sequence.pending_hashes(i);
                         sequence = self.sequence.sequences_mut().get_mut(i).unwrap();
 
-                        let result = progress
-                            .wait_for_pending(
-                                i,
-                                sequence,
-                                &provider,
-                                self.script_config.config.transaction_timeout,
-                                self.args.confirmations,
-                                (&durable_hashes, &replayable_hashes),
-                                &blocked,
-                            )
-                            .await;
+                        let result =
+                            progress.wait_for_pending(i, sequence, &provider, hashes).await;
                         // Checkpoint save, including reverts recorded before a failure.
                         self.sequence.save(true, false)?;
                         result?;
@@ -1698,8 +1662,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     }
 
                     if !awaiting_owners.is_empty() {
-                        seq_progress.inner.write().set_status("Awaiting owner approvals");
-                        seq_progress.inner.write().finish();
+                        seq_progress.lock().set_status("Awaiting owner approvals");
+                        seq_progress.lock().finish();
                         owner_approvals::export(&mut self.sequence, i, &provider, awaiting_owners)
                             .await?;
                         return Ok(true);
@@ -1724,14 +1688,14 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     1 => ", excluding 1 reverted transaction".to_string(),
                     n => format!(", excluding {n} reverted transactions"),
                 };
-                seq_progress.inner.write().set_status(&format!(
+                seq_progress.lock().set_status(&format!(
                     "Total Paid: {} {} ({} gas * avg {} gwei{excluded})\n",
                     paid.trim_end_matches('0'),
                     token_symbol,
                     total_gas,
                     avg_gas_price.trim_end_matches('0').trim_end_matches('.')
                 ));
-                seq_progress.inner.write().finish();
+                seq_progress.lock().finish();
                 Ok::<_, eyre::Report>(false)
             };
             // Later operations wait for the transactions saved for their owners.
@@ -2213,16 +2177,8 @@ impl BundledState<TempoEvmNetwork> {
             && batch_tx.fee_token.is_none()
             && inferred_fee_token::<TempoNetwork>(&batch_tx).is_some()
         {
-            estimate_gas(
-                &mut batch_tx,
-                provider.as_ref(),
-                multiplier,
-                hardfork,
-                false,
-                false,
-                None,
-            )
-            .await?;
+            estimate_gas(&mut batch_tx, provider.as_ref(), multiplier, hardfork, false, None)
+                .await?;
         }
         let fee_token = if let Some(sponsor) = &tempo_sponsor {
             sponsor.resolve_and_set_fee_token(Some(provider.as_ref()), &mut batch_tx).await?;
@@ -2241,7 +2197,6 @@ impl BundledState<TempoEvmNetwork> {
             provider.as_ref(),
             multiplier,
             hardfork,
-            false,
             tempo_sponsor.is_some(),
             tempo_sponsor.as_ref().map(TempoSponsor::sponsor),
         )
@@ -2489,7 +2444,6 @@ pub async fn estimate_gas<N: Network, P: Provider<N>>(
     provider: &P,
     estimate_multiplier: u64,
     hardfork: Option<FoundryHardfork>,
-    browser: bool,
     sponsored: bool,
     sponsor: Option<Address>,
 ) -> Result<()>
@@ -2500,7 +2454,7 @@ where
     // set in the request and omit the estimate altogether, so we remove it here
     tx.reset_gas_limit();
 
-    let request = if browser { tx.browser_wallet_gas_estimation_request() } else { tx.clone() };
+    let request = tx.clone();
     // The marker's lookup also caps the margin when the caller has no hardfork.
     let (estimate, resolved) = if sponsored {
         estimate_sponsored_gas(provider, request, sponsor, None)
@@ -3419,8 +3373,7 @@ mod tests {
             asserter.push_success(&alloy_primitives::U64::from(estimate));
             let mut tx = alloy_rpc_types::TransactionRequest::default();
 
-            let result =
-                estimate_gas(&mut tx, &provider, multiplier, None, false, false, None).await;
+            let result = estimate_gas(&mut tx, &provider, multiplier, None, false, None).await;
 
             assert_eq!(result.is_ok(), expected.is_some());
             assert_eq!(tx.gas, expected);
@@ -3439,7 +3392,7 @@ mod tests {
         let mut tx = TempoTransactionRequest::default();
         tx.inner.chain_id = Some(31337);
 
-        estimate_gas(&mut tx, &provider, 130, None, false, true, None).await.unwrap();
+        estimate_gas(&mut tx, &provider, 130, None, true, None).await.unwrap();
 
         assert_eq!(tx.inner.gas, Some(30_000_000));
         assert!(asserter.read_q().is_empty());

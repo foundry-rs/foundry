@@ -24,7 +24,6 @@ alloy-rpc-types-mev.workspace = true
 alloy-serde.workspace = true
 alloy-rlp.workspace = true
 alloy-eips.workspace = true
-alloy-eip5792.workspace = true
 alloy-consensus = { workspace = true, features = ["k256", "kzg"] }
 alloy-network.workspace = true
 alloy-dyn-abi = { workspace = true, features = ["std", "eip712"] }

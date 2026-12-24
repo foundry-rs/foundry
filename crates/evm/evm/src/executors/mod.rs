@@ -1116,10 +1116,15 @@ impl<FEN: FoundryEvmNetwork> Executor<FEN> {
             .unwrap_or_default()
     }
 
-    /// Enables returning retained storage observations from committing setup calls.
-    /// Disable this before running tests so campaigns do not copy setup-only metadata.
-    pub const fn set_collect_setup_storage(&mut self, enabled: bool) {
+    /// Enables returning retained storage observations from committing setup calls, and, with
+    /// `record_symbolic_setup`, recording the CREATE2 deployments and Keccak preimages that
+    /// symbolic execution compares its CREATE2 addresses and hashes with. Disable this before
+    /// running tests so campaigns do not copy setup-only metadata.
+    pub fn set_collect_setup_storage(&mut self, enabled: bool, record_symbolic_setup: bool) {
         self.collect_setup_storage = enabled;
+        if let Some(cheats) = self.inspector_mut().cheatcodes.as_deref_mut() {
+            cheats.core.record_symbolic_setup = enabled && record_symbolic_setup;
+        }
     }
 }
 
@@ -1471,6 +1476,8 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Moved out of the cheatcode state on conversion, like `skip_payloads`, so it resets per
     /// call.
     pub failed_assertion: Option<String>,
+    /// Additional context for an empty test revert after a rejected payment.
+    pub native_value_revert: Option<String>,
     /// Value-independent identity of how this call failed, recorded only while
     /// [`InspectorStack::collect_failure_identity`] is set: its failed assertions and failed
     /// frames, by the sites that failed, in order. Calls with the same identity failed the same
@@ -1530,6 +1537,7 @@ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
             skip_payloads: Vec::new(),
             post_execution_backend: None,
             failed_assertion: None,
+            native_value_revert: None,
             failure_identity: None,
             failure_halt: None,
             failure_provenance: None,
@@ -1558,12 +1566,23 @@ impl<FEN: FoundryEvmNetwork> RawCallResult<FEN> {
         SkipReason::decode(&self.result)
     }
 
+    fn revert_reason(&self, rd: &RevertDecoder) -> Option<String> {
+        match (self.exit_reason, self.result.as_ref(), &self.native_value_revert) {
+            (Some(InstrStop::Revert), [], Some(hint)) => Some(format!(
+                "EvmError: Revert (earlier operation with native value failed: {hint})"
+            )),
+            (status, data, _) => rd.maybe_decode(data, status),
+        }
+    }
+
     /// Converts the result of the call into an `EvmError`.
     pub fn into_evm_error(self, rd: Option<&RevertDecoder>) -> EvmError<FEN> {
         if let Some(reason) = self.skip_reason() {
             return EvmError::Skip(reason);
         }
-        let reason = rd.unwrap_or_default().decode(&self.result, self.exit_reason);
+        let reason = self
+            .revert_reason(rd.unwrap_or_default())
+            .unwrap_or_else(|| foundry_evm_core::decode::EMPTY_REVERT_DATA.to_owned());
         EvmError::Execution(Box::new(self.into_execution_error(reason)))
     }
 
@@ -1890,6 +1909,8 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
     let failure_provenance =
         cheatcodes.as_mut().and_then(|c| c.failure_provenance.as_mut()).and_then(|p| p.take());
 
+    let violation =
+        cheatcodes.as_mut().is_some_and(|c| std::mem::take(&mut c.unexpected_native_value));
     let mut raw = RawCallResult {
         exit_reason: Some(exit_reason),
         execution_cancelled: cancelled,
@@ -1914,6 +1935,7 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         state_changeset,
         suspended_storage: Vec::new(),
         evm_env,
+        native_value_revert: cheatcodes.as_mut().and_then(|c| c.native_value_revert.take()),
         cheatcodes,
         created_address,
         fork_block_number,
@@ -1926,6 +1948,16 @@ fn convert_executed_result<FEN: FoundryEvmNetwork>(
         failure_halt,
         failure_provenance,
     };
+    // Invariant handlers can ignore ordinary reverts, so report forbidden payments as assertions.
+    if violation && !raw.reverted {
+        let reason = "nonzero native value is not allowed in this test";
+        raw.failed_assertion.get_or_insert_with(|| reason.to_owned());
+        raw.reverted = true;
+        raw.exit_reason = Some(InstrStop::Revert);
+        raw.result = foundry_cheatcodes::Error::encode(reason);
+        raw.created_address = None;
+        raw.reverter = None;
+    }
     if sancov_edges {
         SancovGuard::append_edges_into(&mut raw);
     }
@@ -2866,10 +2898,10 @@ mod tests {
         assert!(!result.reverted);
     }
 
-    #[test]
-    fn campaign_deadline_interrupts_active_evm_execution() {
-        const GAS_LIMIT: u64 = 1 << 24;
-        let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(GAS_LIMIT));
+    const DEADLINE_GAS_LIMIT: u64 = 1 << 24;
+
+    fn assert_campaign_deadline(code: &'static [u8]) -> RawCallResult {
+        let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(DEADLINE_GAS_LIMIT));
         let cancellation = EvmExecutionCancellation::campaign(
             EarlyExit::new(false),
             Arc::new(AtomicBool::new(false)),
@@ -2878,42 +2910,28 @@ mod tests {
         executor.inspector_mut().set_execution_cancellation(cancellation);
 
         let target = Address::repeat_byte(0x11);
-        executor
-            .set_code(target, Bytecode::new_raw(Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56])))
-            .unwrap();
+        executor.set_code(target, Bytecode::new_raw(Bytes::from_static(code))).unwrap();
 
         let result = executor.transact_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
         assert!(result.execution_cancelled);
         assert!(!result.reverted);
         assert_eq!(result.exit_reason, Some(InstrStop::Stop));
-        assert!(result.gas_used < GAS_LIMIT, "execution ran out of gas instead of timing out");
+        result
+    }
+
+    #[test]
+    fn campaign_deadline_interrupts_active_evm_execution() {
+        let result = assert_campaign_deadline(&[0x5b, 0x60, 0x00, 0x56]);
+        assert!(
+            result.gas_used < DEADLINE_GAS_LIMIT,
+            "execution ran out of gas instead of timing out"
+        );
     }
 
     #[test]
     fn campaign_deadline_is_polled_at_calls() {
-        let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(1 << 24));
-        let cancellation = EvmExecutionCancellation::campaign(
-            EarlyExit::new(false),
-            Arc::new(AtomicBool::new(false)),
-            Some(Instant::now()),
-        );
-        executor.inspector_mut().set_execution_cancellation(cancellation);
-
-        let target = Address::repeat_byte(0x11);
         // PUSH0 x5; ADDRESS; GAS; CALL; STOP calls itself without a jump until the call stops.
-        executor
-            .set_code(
-                target,
-                Bytecode::new_raw(Bytes::from_static(&[
-                    0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00,
-                ])),
-            )
-            .unwrap();
-
-        let result = executor.transact_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
-        assert!(result.execution_cancelled);
-        assert!(!result.reverted);
-        assert_eq!(result.exit_reason, Some(InstrStop::Stop));
+        assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
     }
 
     #[test]
