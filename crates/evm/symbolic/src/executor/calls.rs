@@ -389,18 +389,26 @@ impl SymbolicExecutor {
         }
         // Like Forge, the call counts for every expectation it matches.
         let mut observed = true;
-        for idx in 0..state.expected_calls.len() {
-            if let Some(constraints) = self.expected_call_match_constraints(
-                state,
-                &state.expected_calls[idx],
-                callee,
-                value,
-                gas,
-                calldata,
-            )? {
+        let mut matched = Vec::<ExpectedCall>::new();
+        for mut expected in std::mem::take(&mut state.expected_calls) {
+            if let Some(constraints) = self
+                .expected_call_match_constraints(state, &expected, callee, value, gas, calldata)?
+            {
                 state.constraints = constraints;
-                observed &= state.expected_calls[idx].observe();
+                observed &= expected.observe();
+                // A call that matches two expectations with data of the same length shows that both
+                // have the same callee and data, which Forge registers as one.
+                if let Some(first) =
+                    matched.iter().find(|first| first.data.len() == expected.data.len())
+                {
+                    expected.callee = first.callee.clone();
+                    expected.data = first.data.clone();
+                    register_expected_call(&mut state.expected_calls, &mut self.cx, expected);
+                    continue;
+                }
+                matched.push(expected.clone());
             }
+            state.expected_calls.push(expected);
         }
         Ok(observed)
     }
@@ -482,11 +490,18 @@ impl SymbolicExecutor {
         calldata: &SymBytes,
     ) -> Result<Option<Address>, SymbolicError> {
         for idx in function_mock_order(state, calldata) {
-            if let Some(condition) =
-                state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
-                && let Some(constraints) = self.constraints_for_condition(state, condition)?
+            if let Some(condition) = state.function_mocks[idx].match_condition(
+                &mut self.cx,
+                &state.world,
+                callee,
+                calldata,
+            ) && let Some(constraints) = self.constraints_for_condition(state, condition)?
             {
                 state.constraints = constraints;
+                // The code would log, revert, and create contracts as the representative account.
+                if state.world.stands_for_free_address(callee) {
+                    self.defer_incomplete("symbolic vm.mockFunction callee");
+                }
                 return Ok(Some(state.function_mocks[idx].target()));
             }
         }
@@ -509,6 +524,7 @@ impl SymbolicExecutor {
         for idx in 0..state.function_mocks.len() {
             if let Some(condition) = state.function_mocks[idx].code_match_condition(
                 &mut self.cx,
+                &state.world,
                 &code_address,
                 calldata,
             ) && self.constraints_with_condition(state, condition)?.1
@@ -559,7 +575,7 @@ impl SymbolicExecutor {
         gas: &SymExpr,
         calldata: &SymBytes,
     ) -> Result<Option<Vec<SymBoolExpr>>, SymbolicError> {
-        match expected.match_condition(&mut self.cx, callee, value, gas, calldata)? {
+        match expected.match_condition(&mut self.cx, &state.world, callee, value, gas, calldata)? {
             Some(condition) => self.constraints_for_condition(state, condition),
             None => Ok(None),
         }
@@ -573,7 +589,7 @@ impl SymbolicExecutor {
         value: Option<U256>,
         calldata: &SymBytes,
     ) -> Result<Option<Vec<SymBoolExpr>>, SymbolicError> {
-        match mock.match_condition(&mut self.cx, callee, value, calldata) {
+        match mock.match_condition(&mut self.cx, &state.world, callee, value, calldata) {
             Some(condition) => self.constraints_for_condition(state, condition),
             None => Ok(None),
         }
@@ -2172,10 +2188,17 @@ impl SymbolicExecutor {
             return Err(SymbolicError::Unsupported("symbolic CALL target"));
         }
 
+        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         let mut parents = VecDeque::new();
         if outside_sat {
             let mut branch = state.clone();
             branch.constraints = outside_constraints;
+
+            // The codeless call answers no mock and counts for no expected call.
+            let hooked = branch.call_hook_condition(&mut self.cx, &target, &call_input);
+            if self.constraints_with_condition(&branch, hooked)?.1 {
+                self.defer_incomplete("mocked or expected symbolic CALL target");
+            }
 
             if matches!(kind, CallKind::DelegateCall) && branch.prank.has_active() {
                 return Err(SymbolicError::Unsupported("symbolic prank delegatecall"));
@@ -2303,7 +2326,6 @@ impl SymbolicExecutor {
             }
         }
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         if let Some(cheatcode_condition) = cheatcode_condition {
             let mut cheatcode_branch = state.clone();
             cheatcode_branch.constraints.push(cheatcode_condition);
@@ -2515,7 +2537,12 @@ impl SymbolicExecutor {
         function_mock_order(state, calldata)
             .into_iter()
             .filter_map(|idx| {
-                state.function_mocks[idx].match_condition(&mut self.cx, callee, calldata)
+                state.function_mocks[idx].match_condition(
+                    &mut self.cx,
+                    &state.world,
+                    callee,
+                    calldata,
+                )
             })
             .collect()
     }
@@ -2574,9 +2601,14 @@ impl SymbolicExecutor {
     ) -> Result<Vec<SymBoolExpr>, SymbolicError> {
         let mut conditions = Vec::new();
         for expected in &state.expected_calls {
-            if let Some(condition) =
-                expected.match_condition(&mut self.cx, code_address, value, gas, calldata)?
-            {
+            if let Some(condition) = expected.match_condition(
+                &mut self.cx,
+                &state.world,
+                code_address,
+                value,
+                gas,
+                calldata,
+            )? {
                 conditions.push(condition);
             }
         }
@@ -2586,9 +2618,13 @@ impl SymbolicExecutor {
             (std::cmp::Reverse(len), std::cmp::Reverse(has_value), std::cmp::Reverse(*idx))
         });
         for idx in mocks {
-            if let Some(condition) =
-                state.call_mocks[idx].match_condition(&mut self.cx, code_address, value, calldata)
-            {
+            if let Some(condition) = state.call_mocks[idx].match_condition(
+                &mut self.cx,
+                &state.world,
+                code_address,
+                value,
+                calldata,
+            ) {
                 conditions.push(condition);
             }
         }
