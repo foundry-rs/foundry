@@ -2,7 +2,7 @@
 
 use crate::{Cheatcode, CheatcodesCore, Error, Result, Vm::*};
 use alloy_dyn_abi::TypedData;
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{Address, B256, U256, keccak256, map::HashMap};
 use alloy_signer::{Signer, SignerSync};
 use alloy_signer_local::{
     MnemonicBuilder, PrivateKeySigner,
@@ -39,7 +39,7 @@ use ed25519_consensus::{
     VerificationKey as Ed25519VerificationKey,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 use tempo_primitives::transaction::{
     ConfigurableAccountConfig as TempoAccountConfig, ConfigurableAccountOwner as TempoAccountOwner,
     ConfigurableAccountSignature, KeychainSignature, MAX_CONFIGURABLE_ACCOUNT_SIGNATURES,
@@ -50,6 +50,15 @@ use tempo_primitives::transaction::{
 /// The BIP32 default derivation path prefix.
 const DEFAULT_DERIVATION_PATH_PREFIX: &str = "m/44'/60'/0'/0/";
 const PRIVATE_KEY_SIGNER_CACHE_LIMIT: usize = 64;
+
+/// How many signers each thread remembers.
+const THREAD_SIGNERS_LIMIT: usize = 256;
+
+thread_local! {
+    /// The signers that this thread derived. Unlike the state's signers, they outlive the fuzz run
+    /// that needed them, and most runs of a test use the same keys, such as those of `makeAddr`.
+    static THREAD_SIGNERS: RefCell<HashMap<U256, PrivateKeySigner>> = RefCell::default();
+}
 
 impl Cheatcode for createWallet_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
@@ -935,7 +944,17 @@ fn verify_ed25519(signature: &[u8], namespace: &[u8], message: &[u8], public_key
 }
 
 pub(super) fn parse_wallet(private_key: &U256) -> Result<PrivateKeySigner> {
-    parse_private_key(private_key).map(PrivateKeySigner::from)
+    THREAD_SIGNERS.with_borrow_mut(|signers| {
+        if let Some(signer) = signers.get(private_key) {
+            return Ok(signer.clone());
+        }
+        let signer = PrivateKeySigner::from(parse_private_key(private_key)?);
+        if signers.len() == THREAD_SIGNERS_LIMIT {
+            signers.clear();
+        }
+        signers.insert(*private_key, signer.clone());
+        Ok(signer)
+    })
 }
 
 pub(super) fn with_private_key_signer<R>(
@@ -1313,12 +1332,21 @@ mod tests {
             with_private_key_signer(&mut state, &private_key, |wallet| Ok(wallet.address()))
                 .unwrap();
         assert_eq!(state.private_key_signers.len(), 1);
+        assert!(THREAD_SIGNERS.with_borrow(|signers| signers.contains_key(&private_key)));
 
         let second =
             with_private_key_signer(&mut state, &private_key, |wallet| Ok(wallet.address()))
                 .unwrap();
         assert_eq!(state.private_key_signers.len(), 1);
         assert_eq!(first, second);
+
+        // Another state gets the signer that the thread remembers.
+        let mut state = CheatcodesCore::default();
+        let third =
+            with_private_key_signer(&mut state, &private_key, |wallet| Ok(wallet.address()))
+                .unwrap();
+        assert_eq!(state.private_key_signers.len(), 1);
+        assert_eq!(first, third);
     }
 
     #[test]
