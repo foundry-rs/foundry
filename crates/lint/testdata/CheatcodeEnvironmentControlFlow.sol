@@ -240,4 +240,16 @@ contract CheatcodeEnvironmentControlFlow {
         receiver.warp(200);
         return saved;
     }
+
+    function stamp(bool flag) internal view returns (uint256 time, bool result) {
+        time = block.timestamp; //~WARN: `block.timestamp` may be reused across `vm.warp`
+        if (flag) {}
+        result = flag;
+    }
+
+    function tupleWithNarrowedFlag(bool flag) public {
+        (uint256 saved, ) = stamp(flag);
+        vm.warp(1000);
+        vm.warp(saved);
+    }
 }

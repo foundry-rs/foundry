@@ -127,3 +127,15 @@ LL │         receiver.warp(200);
    ├ help: capture it with `vm.getBlockTimestamp()` instead
    ╰ help: https://getfoundry.sh/forge/linting/environment-read-across-mutation
 
+warning[environment-read-across-mutation]: `block.timestamp` may be reused across `vm.warp`
+   ╭▸ ROOT/testdata/CheatcodeEnvironmentControlFlow.sol:LL:CC
+   │
+LL │         time = block.timestamp;
+   │                ━━━━━━━━━━━━━━━
+   ‡
+LL │         vm.warp(1000);
+   │         ───────────── `vm.warp` changes this environment here
+   │
+   ├ help: capture it with `vm.getBlockTimestamp()` instead
+   ╰ help: https://getfoundry.sh/forge/linting/environment-read-across-mutation
+

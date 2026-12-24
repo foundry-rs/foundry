@@ -6,7 +6,7 @@
 //! compiler may reuse the earlier read. Branches retain separate states, and return, revert,
 //! break, and continue stop the corresponding path. External calls are not inlined: the callee
 //! has a separate EVM frame and its return data is already materialized.
-//! Differing helper return values and conditional-expression values are discarded instead of
+//! Helper returns with different read origins or cheatcode receivers are discarded to avoid
 //! combining components from mutually exclusive outcomes.
 //!
 //! This analysis runs before optimization and never changes executable code. Cheatcodes are
@@ -250,6 +250,13 @@ impl Value {
     fn part(&self, index: usize) -> Self {
         self.tuple.get(index).cloned().unwrap_or_default()
     }
+
+    fn same_sources(&self, other: &Self) -> bool {
+        self.reads == other.reads
+            && self.cheatcode == other.cheatcode
+            && self.tuple.len() == other.tuple.len()
+            && self.tuple.iter().zip(&other.tuple).all(|(a, b)| a.same_sources(b))
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -315,7 +322,6 @@ impl<'ast> ProjectLintPass<'ast> for CheatcodeEnvironment {
                 gcx,
                 contract: func.contract,
                 stack: vec![func.span],
-                reported: Default::default(),
                 discard_root_returns: func.modifiers.is_empty() && func.returns.is_empty(),
                 remaining: MAX_STEPS,
             };
@@ -334,7 +340,6 @@ struct Checker<'a, 'ast, 'gcx> {
     gcx: Gcx<'gcx>,
     contract: Option<hir::ContractId>,
     stack: Vec<Span>,
-    reported: std::collections::HashSet<(Span, Span)>,
     discard_root_returns: bool,
     remaining: usize,
 }
@@ -396,9 +401,7 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
             return Value::default();
         }
         for read in &state.seen.reads {
-            if read.environment == environment
-                && read.changed.is_some_and(|change| self.reported.insert((read.span, change.span)))
-            {
+            if read.environment == environment && read.changed.is_some() {
                 self.emit(*read);
             }
         }
@@ -1087,17 +1090,17 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
         if let Some(mut first) = output.next() {
             value = self.return_values(func, &first);
             self.use_value(&value);
-            let mut ambiguous = false;
             for other in output {
                 let returned = self.return_values(func, &other);
                 self.use_value(&returned);
-                ambiguous |= value != returned;
+                // Merge differing scalars, but never combine mutually exclusive sources
+                // such as `(block.number, nonVm)` and `(0, vm)`.
+                if value.same_sources(&returned) {
+                    value.merge(&returned);
+                } else {
+                    value = Value::default();
+                }
                 first.merge(&other);
-            }
-            // Component-wise joins can invent tuples that no execution returns, e.g.
-            // `(block.number, nonVm)` and `(0, vm)`. Keep only an unambiguous return value.
-            if ambiguous {
-                value = Value::default();
             }
             first.flow = Flow::Next;
             first.unchecked = state.unchecked;
