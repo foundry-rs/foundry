@@ -424,6 +424,29 @@ contract Silent {
         &format!("0x33{push_sender}14603357{push_sender}316036565b33315b5f5260205ff3"),
         &["--calldata-lengths", "0", "--value", "0"],
     );
+
+    // Both create a child that self-destructs 1 wei to `d`; A then returns the caller's balance
+    // change when the caller is `d`, B returns zero. A read through the caller must see the
+    // refund to `d` whether or not `d` is the default sender.
+    for d in [&push_sender[2..], "1111111111111111111111111111111111111111"] {
+        let prefix = format!("0x33317573{d}ff5f526016600a6001f050");
+        equivalence(
+            &mut cmd,
+            &format!("{prefix}33310373{d}3314025f5260205ff3"),
+            &format!("{prefix}505f5f5260205ff3"),
+            &["--calldata-lengths", "0", "--value", "1"],
+        )
+        .assert_failure();
+    }
+
+    // Reading the account that stands for the caller is not reading the caller's.
+    equivalence(
+        &mut cmd,
+        "0x73fe6db7c0fa6a7a9ad0290cee096cb3ccb25a3c75315f5260205ff3",
+        "0x33315f5260205ff3",
+        &["--calldata-lengths", "0", "--value", "0"],
+    )
+    .assert_failure();
 }
 
 // hevm's equivalence cases: STATICCALL(gas, 0x1234, 0, size, 0, 0) with the size pushed by `size`,
@@ -3740,7 +3763,7 @@ contract ShortReturnSoundnessTest {
     .stdout_lossy();
     let res: serde_json::Value = serde_json::from_str(res.trim()).unwrap();
     assert_eq!(res["status"], "equivalent", "{res}");
-    assert_eq!(res["stats"]["paths"], 18, "{res}");
+    assert_eq!(res["stats"]["paths"], 12, "{res}");
     assert_eq!(res["stats"]["smt_queries"], 0, "{res}");
 
     // Negative control: checking only `returndatasize() >= 31` leaves byte 31 of `mload(0x00)`
