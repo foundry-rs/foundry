@@ -26,6 +26,7 @@ use foundry_cheatcodes::CheatcodesBackend;
 use foundry_common::FoundryTransactionBuilder;
 use foundry_evm_core::{
     backend::{Backend, BackendResult, CowBackend, GLOBAL_FAIL_SLOT, handler_error},
+    cancellation::{Cancellation, CancellationGuard},
     constants::{
         CALLER, CHEATCODE_ADDRESS, CHEATCODE_CONTRACT_HASH, DEFAULT_CREATE2_DEPLOYER,
         DEFAULT_CREATE2_DEPLOYER_CODE, DEFAULT_CREATE2_DEPLOYER_DEPLOYER,
@@ -1241,7 +1242,7 @@ struct Execution<FEN: FoundryEvmNetwork> {
     state: PendingState,
     /// The environment after the transaction.
     env: EvmEnvFor<FEN>,
-    /// Whether the inspectors halted the execution due to cancellation.
+    /// Whether the cancellation stopped the execution.
     cancelled: bool,
 }
 
@@ -1258,6 +1259,8 @@ fn execute<FEN: FoundryEvmNetwork>(
     let edgecov_opcode = stack.inner.edgecov_opcode;
     let instrumented_edges = stack.inner.instrumented_edges;
     let instrumented_cmp_log = stack.inner.instrumented_cmp_log;
+    // The EVM only polls a cancellation that was active when it was created.
+    let cancellation = CancellationGuard::new(stack.inner.execution_cancellation.clone());
     let mut evm = backend.backend().create_evm();
     install_env::<FEN>(backend.backend(), &mut evm, env);
     match ext {
@@ -1286,10 +1289,8 @@ fn execute<FEN: FoundryEvmNetwork>(
     {
         env = EvmFactoryFor::<FEN>::default().env_with_spec(env, spec);
     }
-    Ok((
-        Execution { result, state: pending_state, env, cancelled: stack.execution_cancelled() },
-        evm,
-    ))
+    let cancelled = cancellation.cancelled();
+    Ok((Execution { result, state: pending_state, env, cancelled }, evm))
 }
 
 /// Returns the default environment of `FEN`.
@@ -1404,7 +1405,7 @@ impl<FEN: FoundryEvmNetwork> From<DeployResult<FEN>> for RawCallResult<FEN> {
 pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// The status of the call
     pub exit_reason: Option<InstrStop>,
-    /// Whether the call was halted by the execution cancellation inspector.
+    /// Whether the execution cancellation stopped the call.
     pub execution_cancelled: bool,
     /// Whether the call reverted or not
     pub reverted: bool,
@@ -2081,23 +2082,6 @@ impl EvmExecutionCancellation {
         Self::Campaign { early_exit, stop, deadline }
     }
 
-    /// Returns whether execution should stop, optionally polling a campaign deadline.
-    pub(crate) fn should_stop(&self, poll_deadline: bool) -> bool {
-        match self {
-            Self::EarlyExit(early_exit) => early_exit.should_stop(),
-            Self::Campaign { early_exit, stop, deadline } => {
-                if early_exit.should_stop() || stop.load(Ordering::Relaxed) {
-                    return true;
-                }
-                if poll_deadline && deadline.is_some_and(|deadline| Instant::now() > deadline) {
-                    stop.store(true, Ordering::Relaxed);
-                    return true;
-                }
-                false
-            }
-        }
-    }
-
     pub(crate) fn request_stop(&self) {
         if let Self::Campaign { stop, .. } = self {
             stop.store(true, Ordering::Relaxed);
@@ -2112,6 +2096,24 @@ impl EvmExecutionCancellation {
     pub(crate) const fn early_exit_ref(&self) -> &EarlyExit {
         match self {
             Self::EarlyExit(early_exit) | Self::Campaign { early_exit, .. } => early_exit,
+        }
+    }
+}
+
+impl Cancellation for EvmExecutionCancellation {
+    fn should_stop(&self) -> bool {
+        match self {
+            Self::EarlyExit(early_exit) => early_exit.should_stop(),
+            Self::Campaign { early_exit, stop, deadline } => {
+                if early_exit.should_stop() || stop.load(Ordering::Relaxed) {
+                    return true;
+                }
+                if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+                    stop.store(true, Ordering::Relaxed);
+                    return true;
+                }
+                false
+            }
         }
     }
 }
@@ -2157,7 +2159,7 @@ mod tests {
         Vm::{
             assertEq_1Call, assertGt_0Call, assertLt_0Call, assertTrue_1Call,
             broadcastRawTransactionCall, loadCall, mockCallRevert_1Call,
-            revertToStateAndDeleteCall, revertToStateCall, snapshotStateCall, storeCall,
+            revertToStateAndDeleteCall, revertToStateCall, sleepCall, snapshotStateCall, storeCall,
         },
     };
     use foundry_config::Config;
@@ -2858,7 +2860,7 @@ mod tests {
         executor.inspector_mut().set_early_exit(early_exit.clone());
 
         let target = Address::repeat_byte(0x11);
-        // JUMPDEST; PUSH1 0; JUMP loops until the inspector observes the interrupt.
+        // JUMPDEST; PUSH1 0; JUMP loops until `JUMPDEST` observes the interrupt.
         executor
             .set_code(target, Bytecode::new_raw(Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56])))
             .unwrap();
@@ -2900,6 +2902,24 @@ mod tests {
         assert!(!result.reverted);
     }
 
+    #[test]
+    fn surrounding_cancellation_does_not_stop_other_executions() {
+        let stop = Arc::new(AtomicBool::new(true));
+        let cancellation = EvmExecutionCancellation::campaign(EarlyExit::new(false), stop, None);
+        let surrounding = CancellationGuard::new(Some(Arc::new(cancellation)));
+
+        let mut executor = eth_executor(ExecutorBuilder::default().gas_limit(1 << 20));
+        let target = Address::repeat_byte(0x11);
+        // JUMPDEST; PUSH0; JUMP loops until it runs out of gas.
+        executor
+            .set_code(target, Bytecode::new_raw(Bytes::from_static(&[0x5b, 0x5f, 0x56])))
+            .unwrap();
+        let result = executor.transact_raw(CALLER, target, Bytes::new(), U256::ZERO).unwrap();
+        assert!(!result.execution_cancelled);
+        assert_eq!(result.exit_reason, Some(InstrStop::OutOfGas));
+        assert!(!surrounding.cancelled());
+    }
+
     const DEADLINE_GAS_LIMIT: u64 = 1 << 24;
 
     fn assert_campaign_deadline(code: &'static [u8]) -> RawCallResult {
@@ -2934,6 +2954,35 @@ mod tests {
     fn campaign_deadline_is_polled_at_calls() {
         // PUSH0 x5; ADDRESS; GAS; CALL; STOP calls itself without a jump until the call stops.
         assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+    }
+
+    #[test]
+    fn campaign_deadline_is_polled_after_every_call() {
+        let mut executor = eth_executor(
+            ExecutorBuilder::default()
+                .inspectors(|stack| stack.cheatcodes(cheats_config()).logs(false))
+                .gas_limit(DEADLINE_GAS_LIMIT),
+        );
+        let target = Address::repeat_byte(0x11);
+        // Loop over a log and a call that forwards the calldata to the cheatcodes: JUMPDEST; PUSH0;
+        // PUSH0; LOG0; CALLDATASIZE; PUSH0; PUSH0; CALLDATACOPY; PUSH0; PUSH0; CALLDATASIZE; PUSH0;
+        // PUSH0; PUSH20 cheatcodes; GAS; CALL; POP; PUSH0; JUMP.
+        let mut code = vec![
+            0x5b, 0x5f, 0x5f, 0xa0, 0x36, 0x5f, 0x5f, 0x37, 0x5f, 0x5f, 0x36, 0x5f, 0x5f, 0x73,
+        ];
+        code.extend_from_slice(CHEATCODE_ADDRESS.as_slice());
+        code.extend_from_slice(&[0x5a, 0xf1, 0x50, 0x5f, 0x56]);
+        executor.set_code(target, Bytecode::new_raw(code.into())).unwrap();
+
+        executor.inspector_mut().set_execution_deadline(
+            EarlyExit::new(false),
+            Instant::now() + Duration::from_millis(50),
+        );
+        let sleep = sleepCall { duration: U256::from(10) }.abi_encode();
+        let result = executor.transact_raw(CALLER, target, sleep.into(), U256::ZERO).unwrap();
+        assert!(result.execution_cancelled);
+        // Five sleeps reach the deadline.
+        assert!((1..=5).contains(&result.logs.len()), "{} calls", result.logs.len());
     }
 
     #[test]

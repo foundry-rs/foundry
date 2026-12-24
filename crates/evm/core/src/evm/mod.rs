@@ -120,13 +120,15 @@ pub trait FoundryEvmFactory: Clone + Debug + Default + Send + Sync + 'static {
     fn version(&self, spec: SpecOf<Self>, chain_id: u64) -> Version;
 
     /// Returns the execution config (dispatch tables) for `spec` with runtime `version`.
+    ///
+    /// Its opcode table must include Foundry's instructions, see `edgecov::with_instrumentation`.
+    /// If the execution that runs on this thread can be cancelled, the table must poll its
+    /// [`cancellation`](crate::cancellation), see `edgecov::select_config`.
     fn execution_config(
         &self,
         spec: SpecOf<Self>,
         version: Version,
-    ) -> ExecutionConfig<Self::Types> {
-        ExecutionConfig::for_spec_and_version(spec, version)
-    }
+    ) -> ExecutionConfig<Self::Types>;
 
     /// Returns the transaction handler registry for `spec`.
     fn tx_registry(&self, spec: SpecOf<Self>) -> TxRegistry<Self::Types, TxResult<Self::Types>>;

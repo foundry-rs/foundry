@@ -3031,7 +3031,7 @@ mod tests {
                 ])),
             )
             .unwrap();
-        // JUMPDEST; PUSH1 0; JUMP loops until the campaign stop reaches the inspector.
+        // JUMPDEST; PUSH1 0; JUMP loops until the campaign stop reaches it.
         executor
             .set_code(
                 handler_address,

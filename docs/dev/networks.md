@@ -119,8 +119,10 @@ state. Then implement the integration in layers.
    required.
 3. Add the concrete `FoundryEvmNetwork` and `FoundryEvmFactory` adapter under
    `crates/evm/core/src/evm/`. Implement `FoundryTxConversion` and `FoundryExecutionHooks` on the
-   evm2 type family. Keep conversions between RPC types and execution types at this boundary;
-   running-state hooks must use the supplied EVM, not a reconstructed factory.
+   evm2 type family. Build the execution config with `edgecov::with_instrumentation`, so that
+   campaign timeouts and interrupts can stop a running call and `EDGECOV` and `CMPLOG` work. Keep
+   conversions between RPC types and execution types at this boundary; running-state hooks must use
+   the supplied EVM, not a reconstructed factory.
 4. Thread the associated spec, block, transaction, halt, context, and journal types through typed
    execution code. Keep custom-family state and algorithms in concrete implementations instead of
    adding optional custom state to the generic backend. Avoid converting back to Ethereum types in
