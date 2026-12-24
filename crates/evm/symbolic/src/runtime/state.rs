@@ -2898,7 +2898,7 @@ impl ExpectedCall {
         callee: Address,
         value: Option<U256>,
         gas: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Result<Option<SymBoolExpr>, SymbolicError> {
         if !self.value.is_none_or(|expected| value == Some(expected))
             || !self.gas_matches(gas, value)?
@@ -3001,7 +3001,7 @@ impl CallMock {
         cx: &mut SymCx,
         callee: Address,
         value: Option<U256>,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Option<SymBoolExpr> {
         if !self.value.is_none_or(|expected| value == Some(expected)) {
             return None;
@@ -3052,8 +3052,9 @@ impl FunctionMock {
         self.callee == *callee && self.data.same_bytes(cx, data)
     }
 
-    pub(crate) fn calldata_len(&self) -> usize {
-        self.data.len()
+    /// Whether this mock matches every call with its selector rather than its full calldata.
+    pub(crate) fn matches_selector(&self) -> bool {
+        self.data.len() == 4
     }
 
     pub(crate) const fn target(&self) -> Address {
@@ -3066,12 +3067,9 @@ impl FunctionMock {
         &self,
         cx: &mut SymCx,
         code_address: &SymExpr,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Option<SymBoolExpr> {
-        if self.data.len() != calldata.len() && self.data.len() != 4 {
-            return None;
-        }
-        let data_condition = calldata.prefix_condition(cx, &self.data)?;
+        let data_condition = self.data_condition(cx, calldata)?;
         let callee_condition = SymBoolExpr::eq(cx, self.callee.clone(), code_address.clone());
         Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
     }
@@ -3080,9 +3078,19 @@ impl FunctionMock {
         &self,
         cx: &mut SymCx,
         callee: Address,
-        calldata: &SymBytes,
+        calldata: &SymCalldata,
     ) -> Option<SymBoolExpr> {
-        call_match_condition(cx, &self.callee, callee, &self.data, calldata)
+        let data_condition = self.data_condition(cx, calldata)?;
+        let callee_condition = self.callee.address_match_condition(cx, callee);
+        Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
+    }
+
+    fn data_condition(&self, cx: &mut SymCx, calldata: &SymCalldata) -> Option<SymBoolExpr> {
+        if self.matches_selector() {
+            calldata.prefix_condition(cx, &self.data)
+        } else {
+            calldata.eq_condition(cx, &self.data)
+        }
     }
 }
 
@@ -3093,7 +3101,7 @@ fn call_match_condition(
     word: &SymExpr,
     callee: Address,
     data: &SymBytes,
-    calldata: &SymBytes,
+    calldata: &SymCalldata,
 ) -> Option<SymBoolExpr> {
     let data_condition = calldata.prefix_condition(cx, data)?;
     let callee_condition = word.address_match_condition(cx, callee);
