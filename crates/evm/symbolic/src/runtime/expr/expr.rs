@@ -572,6 +572,14 @@ impl SymExpr {
         Self::from_kind(cx, SymExprKind::Var(symbol))
     }
 
+    /// Creates variable `name` for an input that replay sets to its model value, or to zero where
+    /// the model leaves it open.
+    pub(crate) fn replayable_input(cx: &mut SymCx, name: &str) -> Self {
+        let symbol = cx.intern(name);
+        cx.mark_replayable_input(symbol);
+        Self::get_var(cx, symbol)
+    }
+
     pub(crate) fn gas_left(cx: &mut SymCx, id: usize) -> Self {
         let symbol = cx.intern(&format!("gasleft_{id}"));
         Self::from_kind(cx, SymExprKind::GasLeft(symbol))

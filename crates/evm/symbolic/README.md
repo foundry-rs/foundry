@@ -844,8 +844,9 @@ environment and pre-state—including zero-filled placeholder bytecode (or a
 23-byte EIP-7702 delegation designator for `tx.origin` on Prague+) and
 pre-state nonces for external accounts—and printed with both results and every
 storage slot, balance, nonce and code that differs; the command then exits with
-a non-zero status. A model that plain execution does not reproduce, such as one
-that answers calls into unknown code, depends on `GAS`, constrains
+a non-zero status. Calldata, environment values and storage that the model
+leaves open replay as zero. A model that plain execution does not reproduce,
+such as one that answers calls into unknown code, depends on `GAS`, constrains
 `EXTCODEHASH` of unknown non-empty code (which placeholder bytecode cannot
 match), or needs `tx.origin` to differ from the sender on a path that reads
 `ORIGIN`, is reported as an incomplete check, never as a counterexample.

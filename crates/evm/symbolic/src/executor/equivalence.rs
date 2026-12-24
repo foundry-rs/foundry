@@ -96,10 +96,11 @@ impl EquivalenceEnv {
             value,
             timestamp,
             number,
-            prevrandao: SymExpr::var(cx, "env_prevrandao"),
+            // No constraint bounds this value or the blob base fee, so a model may leave them open.
+            prevrandao: SymExpr::replayable_input(cx, "env_prevrandao"),
             gas_limit,
             basefee,
-            blob_basefee: SymExpr::var(cx, "env_blobbasefee"),
+            blob_basefee: SymExpr::replayable_input(cx, "env_blobbasefee"),
             chain_id,
             coinbase,
             gas_price,
@@ -1208,6 +1209,11 @@ impl SymbolicExecutor {
             Some(_) => calldata.model_to_args(&mut self.cx, &model)?,
             None => Vec::new(),
         };
+        // Replay starts from empty storage, so a slot that the model leaves open holds zero, which
+        // the key of another slot may depend on.
+        for symbol in replayable_storage {
+            self.cx.mark_replayable_input(symbol);
+        }
         let storage = state_b.world.replay_storage_assignments(&self.cx, &model, false)?;
         let word = |expr: &SymExpr| -> Result<U256, SymbolicError> {
             Ok(expr.eval_model_if_complete(&model)?.unwrap_or_default())

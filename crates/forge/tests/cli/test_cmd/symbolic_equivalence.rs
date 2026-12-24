@@ -79,6 +79,26 @@ fn equivalence_compares_storage_from_empty_or_symbolic_state(cmd: _) {
     let out = not_equivalent(&mut cmd, STORE, STORE_AND_CLEAR, &[]);
     assert!(out.contains("storage slot 0x1: code-a "), "{out}");
     assert!(out.contains(", code-b 0x0"), "{out}");
+
+    // So may a slot whose key depends on raw calldata, a block value or another slot, even where
+    // any value of that input will do: `if (sload(key) != 0) revert(0, 32)` for the keys
+    // `calldataload(32)`, `prevrandao()`, `blobbasefee()` and `sload(0) + 1`, each against
+    // `revert(0, 0)`.
+    for code_a in [
+        "0x6020355461000d5760006000fd5b60206000fd",
+        "0x445461000b5760006000fd5b60206000fd",
+        "0x4a5461000b5760006000fd5b60206000fd",
+        "0x5f546001015461000f5760006000fd5b60206000fd",
+    ] {
+        equivalence(&mut cmd, code_a, "0x60006000fd", &[]).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: reverted with 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: reverted with no data
+Explored [..]
+
+"#]]);
+    }
 }
 
 // Checked against unchecked arithmetic, and reads of aliased mapping keys.
