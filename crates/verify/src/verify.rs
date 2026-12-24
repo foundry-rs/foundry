@@ -414,6 +414,13 @@ pub struct VerifyArgs {
     #[arg(long, help_heading = "Compiler options")]
     pub no_auto_detect: bool,
 
+    /// Disable dynamic test linking when finding the contract by its deployed code.
+    ///
+    /// Use this when the project is built with `--no-dynamic-test-linking`, so the lookup reuses
+    /// that build cache.
+    #[arg(long, help_heading = "Compiler options")]
+    pub no_dynamic_test_linking: bool,
+
     /// Specify the solc version, path, or executable name on `PATH` to build with.
     ///
     /// Valid values are in the format `x.y.z`, `solc:x.y.z`, `path/to/solc`, or `solc`.
@@ -531,6 +538,10 @@ impl FigmentProvider for VerifyArgs {
 
         if self.no_auto_detect {
             dict.insert("auto_detect_solc".to_string(), Value::serialize(false)?);
+        }
+
+        if self.no_dynamic_test_linking {
+            dict.insert("dynamic_test_linking".to_string(), Value::serialize(false)?);
         }
 
         if let Some(ref solc) = self.use_solc {

@@ -780,6 +780,7 @@ contract Broken {
             libraries: Vec::new(),
             root: Some(prj.root().to_path_buf()),
             ignore: None,
+            no_dynamic_test_linking: false,
         };
 
         let artifact = build_project(&args, &config).unwrap();

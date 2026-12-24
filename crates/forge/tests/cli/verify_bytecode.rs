@@ -103,13 +103,26 @@ async fn can_verify_bytecode_with_local_creation_data_fork(prj: _, cmd: _) {
         {"bytecode_type":"runtime", "match_type":"full"}
     ]"#,
     );
-    server.abort();
-
     // Verification reuses the build cache.
     cmd.forge_fuse().arg("build").assert_success().stdout_eq(str![[r#"
 No files changed, compilation skipped
 
 "#]]);
+
+    // A native build's cache is kept with `--no-dynamic-test-linking`.
+    cmd.forge_fuse().args(["build", "--no-dynamic-test-linking"]).assert_success();
+    cmd.forge_fuse()
+        .args(["verify-bytecode", &address, "src/Counter.sol:Counter", "--rpc-url", &rpc])
+        .args(["--verifier", "etherscan", "--verifier-url", &url, "--etherscan-api-key", "test"])
+        .args(["--json", "--no-dynamic-test-linking"])
+        .assert_success();
+    cmd.forge_fuse().args(["build", "--no-dynamic-test-linking"]).assert_success().stdout_eq(str![
+        [r#"
+No files changed, compilation skipped
+
+"#]
+    ]);
+    server.abort();
 }
 
 #[expect(clippy::too_many_arguments)]

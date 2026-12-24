@@ -1445,6 +1445,7 @@ async fn verify_by_address_reuses_build_cache(prj: _, cmd: _) {
         .stdout_lossy();
     let create = serde_json::from_str::<serde_json::Value>(&create).unwrap();
     let address = create["deployedTo"].as_str().unwrap();
+    let counter = address.to_string();
 
     let input = cmd
         .forge_fuse()
@@ -1495,4 +1496,17 @@ contract CounterFactory {
     let mut sources = input["sources"].as_object().unwrap().keys().collect::<Vec<_>>();
     sources.sort();
     assert_eq!(sources, ["src/Counter.sol", "test/CounterFactory.t.sol"]);
+
+    // A native build's cache is kept with `--no-dynamic-test-linking`.
+    cmd.forge_fuse().args(["build", "--no-dynamic-test-linking"]).assert_success();
+    cmd.forge_fuse()
+        .args(["verify-contract", &counter, "--show-standard-json-input", "--rpc-url"])
+        .args([rpc.as_str(), "--no-dynamic-test-linking"])
+        .assert_success();
+    cmd.forge_fuse().args(["build", "--no-dynamic-test-linking"]).assert_success().stdout_eq(str![
+        [r#"
+No files changed, compilation skipped
+
+"#]
+    ]);
 }
