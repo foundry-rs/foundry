@@ -78,6 +78,16 @@ impl VersionedSourceFiles {
         })
     }
 
+    /// Same as [Self::find_file] but also checks for the build, because every build of a file, such
+    /// as one per compiler profile, has its own source id and AST.
+    pub fn find_file_and_build(&self, path: &Path, build_id: &str) -> Option<&SourceFile> {
+        self.0.get(path).and_then(|sources| {
+            sources
+                .iter()
+                .find_map(|source| (source.build_id == build_id).then_some(&source.source_file))
+        })
+    }
+
     /// Finds the _first_ source file with the given id
     ///
     /// # Examples
