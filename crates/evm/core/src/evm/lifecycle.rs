@@ -47,9 +47,9 @@ use evm2::{
     Evm, EvmFeatures, EvmTypes, EvmTypesHost, ExecutedTx, Inspector, TxResult, TxResultWithState,
     bytecode::Bytecode,
     evm::{
-        AccountChanges, AccountFlags, AccountHandle, AccountInfo, Cache, CacheDB, DbResult,
-        DynDatabase, EmptyDB, JournalEntry, PendingState, PrewarmSet, State, StateCheckpoint,
-        StateSnapshot,
+        AccountChanges, AccountExtension, AccountFlags, AccountHandle, AccountInfo, Cache, CacheDB,
+        DbResult, DynDatabase, EmptyDB, JournalEntry, PendingState, PrewarmSet, State,
+        StateCheckpoint, StateSnapshot,
     },
 };
 use std::{iter, mem, sync::Arc};
@@ -239,6 +239,8 @@ pub enum PersistentWrite {
     },
     /// Sets an account's code.
     Code(Address, B256, Bytecode),
+    /// Sets an account's extension, such as the configuration of a Tempo configurable account.
+    Extension(Address, AccountExtension),
     /// Wipes an account's storage.
     Wipe(Address),
     /// Sets a storage slot.
@@ -349,6 +351,9 @@ impl PersistentWrite {
             }
             Self::Code(address, code_hash, code) => {
                 state.account(address)?.set_code(*code_hash, code.clone());
+            }
+            Self::Extension(address, extension) => {
+                state.account(address)?.set_extension(extension.clone());
             }
             Self::Wipe(address) => state.storage(address)?.wipe(),
             Self::Slot(address, key, value) => state.storage_slot(address, *key)?.set(*value),
@@ -1644,6 +1649,10 @@ pub fn merge_untracked_nested_changes<T: EvmTypesHost>(
                     replay: Replay::Delta,
                 });
             }
+            let extension = change.original.map(|info| &*info.extension).unwrap_or_default();
+            if *current.extension != *extension {
+                accepted.push(PersistentWrite::Extension(address, current.extension.clone()));
+            }
         }
         accepted.extend(
             change
@@ -2117,6 +2126,11 @@ fn apply_account(
             let code = code()?;
             record(PersistentWrite::Code(address, code_hash, code.clone()));
             account.set_code(code_hash, code);
+        }
+        let extension = info.map(|info| info.extension.clone()).unwrap_or_default();
+        if account.get().map(|info| &*info.extension).unwrap_or_default() != &*extension {
+            record(PersistentWrite::Extension(address, extension.clone()));
+            account.set_extension(extension);
         }
     }
     if wiped {
