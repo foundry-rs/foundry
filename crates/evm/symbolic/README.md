@@ -702,6 +702,16 @@ Mocks and `vm.expectCall` also apply to the call of a handler, a predicate, or
 `afterInvariant` itself, and to that of a stateless test. If a precompile runs
 for such a call, the run is incomplete.
 
+A `vm.expectRevert` that is still pending when a call of the sequence ends is
+settled as in Forge. A revert or halt that meets it counts as a success without
+effects, and a repeat count that is left stays pending for the next call.
+Otherwise the expectation ends with the call, unless `vm.assumeNoRevert` handled
+the revert. Unmet `vm.expectCall`, `vm.expectCreate`, and `vm.expectEmit`
+expectations stay pending for the next call. A handler call that returns with an
+unmet expectation counts as reverted, but its writes stay. One that itself ends
+in `INVALID`, the failed `assert` of Solidity before 0.8, fails an assertion
+unless an expectation is still pending.
+
 Within an invariant predicate or `afterInvariant`, including nested calls,
 `vm.assume` is supported only when the current path constraints imply its
 condition. If the assumption could reject a reachable state, symbolic execution

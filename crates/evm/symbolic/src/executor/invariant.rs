@@ -33,7 +33,7 @@ impl SymbolicExecutor {
         while let Some(mut outcome) =
             self.execute_sequence_call_next(executor, &mut call, completed_paths)?
         {
-            if !matches!(outcome.status, CallStatus::Success) {
+            if outcome.failed() {
                 return Ok(vec![InvariantCheckOutcome { failed: true, state: outcome.state }]);
             }
 
@@ -56,7 +56,7 @@ impl SymbolicExecutor {
             while let Some(after_outcome) =
                 self.execute_sequence_call_next(executor, &mut after_call, completed_paths)?
             {
-                let failed = !matches!(after_outcome.status, CallStatus::Success);
+                let failed = after_outcome.failed();
                 let checked_outcome = InvariantCheckOutcome { failed, state: after_outcome.state };
                 if failed {
                     return Ok(vec![checked_outcome]);
@@ -194,7 +194,7 @@ impl SymbolicExecutor {
                                 break;
                             }
                         };
-                        if !matches!(predicate_outcome.status, CallStatus::Success) {
+                        if predicate_outcome.failed() {
                             candidate_states.push(predicate_outcome.state);
                             continue;
                         }
@@ -228,7 +228,7 @@ impl SymbolicExecutor {
                                 &mut after,
                                 &mut completed_paths,
                             ) {
-                                Ok(Some(outcome)) if outcome.status != CallStatus::Success => {
+                                Ok(Some(outcome)) if outcome.failed() => {
                                     candidate_states.push(outcome.state);
                                 }
                                 Ok(Some(_)) => {}
@@ -294,8 +294,8 @@ impl SymbolicExecutor {
         state.call_depth_base = 0;
         state.assertion_failed = false;
         state.state_snapshot_failure = false;
-        // Like Forge, expectations end with the root call; only met ones can remain.
-        state.expected_emits.clear();
+        // Like Forge, a `vm.assumeNoRevert` ends with the root call.
+        state.assume_no_revert_next_call = None;
         // Each sequence call runs with a fresh block hash overlay.
         state.block.block_hashes.clear();
         state.origin = sender;

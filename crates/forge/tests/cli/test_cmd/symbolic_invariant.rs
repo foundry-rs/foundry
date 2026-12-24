@@ -2983,6 +2983,216 @@ contract SymbolicHandlerUnmetExpectRevert is Test {
     );
 }
 
+// As in Forge's invariant campaign, a pending `vm.expectRevert` is settled when a call of the
+// sequence ends, also by a revert or a halt, and `vm.assumeNoRevert` ends with the call. Other
+// unmet expectations stay pending for the next call.
+#[forgetest_init]
+fn symbolic_invariant_settles_pending_expectations(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicPendingExpectations.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PendingCallee {
+    function fails() external pure returns (uint256) {
+        revert();
+    }
+}
+
+abstract contract PendingBase is Test {
+    event Ping();
+
+    PendingCallee callee = new PendingCallee();
+    bool reached;
+
+    function setUp() public {
+        targetContract(address(this));
+        targetSender(address(0x1234));
+    }
+
+    // The block number that `leave` sets survives its revert. The caught revert would meet an
+    // expectation that is still pending.
+    function go() external virtual {
+        if (block.number == 42) {
+            try callee.fails() {} catch { reached = true; }
+        }
+    }
+
+    // The caught reverts meet an expectation that is still pending, which else fails this check.
+    function check() internal view {
+        try callee.fails() {} catch {}
+        try callee.fails() {} catch {}
+        assertFalse(reached);
+    }
+}
+
+// The revert does not meet the expectation, which ends with it.
+contract DroppedExpectation is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert(uint64(2));
+        revert();
+    }
+
+    function invariant_dropped() public view {
+        check();
+    }
+}
+
+// The revert is the second of three expected ones.
+contract KeptExpectation is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert(uint64(3));
+        callee.fails();
+        revert();
+    }
+
+    function go() external override {
+        if (block.number == 42) {
+            callee.fails();
+            reached = true;
+        }
+    }
+
+    function invariant_kept() public view {
+        check();
+    }
+}
+
+// A revert that meets the expectation is a success without effects, also in a predicate.
+contract MetExpectation is PendingBase {
+    function leave() external {
+        vm.expectRevert(uint64(2));
+        callee.fails();
+        reached = true;
+        revert();
+    }
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_met() public {
+        assertFalse(reached);
+        vm.expectRevert(uint64(2));
+        callee.fails();
+        revert();
+    }
+
+    function afterInvariant() public {
+        vm.expectRevert(uint64(2));
+        callee.fails();
+        revert();
+    }
+}
+
+// Only one value meets the expectation and leaves a count, which fails the invariant.
+contract AmbiguousExpectation is PendingBase {
+    error Reason(uint256);
+
+    function leave(uint256 x) external {
+        vm.expectRevert(abi.encodeWithSelector(Reason.selector, 1), uint64(3));
+        this.failWith(1);
+        failWith(x);
+    }
+
+    function failWith(uint256 x) public pure {
+        revert Reason(x);
+    }
+
+    function invariant_ambiguous() public pure {}
+}
+
+// A call that returns without meeting the expectation reverts, but Forge keeps its writes.
+contract ReturnedExpectation is PendingBase {
+    function leave() external {
+        vm.expectRevert();
+        reached = true;
+    }
+
+    function invariant_returned() public view {
+        assertFalse(reached);
+    }
+}
+
+contract RejectedAssumption is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert();
+        vm.assume(false);
+    }
+
+    function invariant_rejected() public view {
+        check();
+    }
+}
+
+// An `INVALID` fails an assertion only without a pending expectation.
+contract HaltedExpectation is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert();
+        assembly { invalid() }
+    }
+
+    function go() external override {
+        if (block.number == 42) assembly { invalid() }
+    }
+
+    function invariant_halted() public view {
+        check();
+    }
+}
+
+contract EndedAssumption is PendingBase {
+    function leave() external {
+        if (!reached) vm.assumeNoRevert();
+        reached = true;
+    }
+
+    function go() external override {
+        if (reached) callee.fails();
+    }
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_ended() public pure {}
+}
+
+contract UnmetEmit is PendingBase {
+    function leave() external {
+        vm.expectEmit();
+        emit Ping();
+        revert();
+    }
+
+    /// forge-config: default.invariant.check_interval = 0
+    function invariant_unmet() public pure {}
+}
+"#,
+    );
+
+    let output =
+        cmd.args(["test", "--symbolic", "--json"]).assert_failure().get_output().stdout.clone();
+    for (signature, status, replay) in [
+        ("invariant_dropped()", "fail_counterexample", "confirmed"),
+        ("invariant_kept()", "fail_counterexample", "confirmed"),
+        ("invariant_met()", "pass", "not_required"),
+        ("invariant_ambiguous()", "incomplete", "not_required"),
+        ("invariant_returned()", "fail_counterexample", "confirmed"),
+        ("invariant_rejected()", "fail_counterexample", "confirmed"),
+        ("invariant_halted()", "fail_counterexample", "confirmed"),
+        ("invariant_ended()", "fail_counterexample", "confirmed"),
+        ("invariant_unmet()", "fail_counterexample", "confirmed"),
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], status, "{signature}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], replay, "{signature}: {result}");
+    }
+}
+
 #[forgetest_init]
 fn symbolic_invariant_suite_checks_non_anchor_predicate(prj: _, cmd: _) {
     prj.update_config(|config| {

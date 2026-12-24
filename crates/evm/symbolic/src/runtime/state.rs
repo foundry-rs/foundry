@@ -742,8 +742,8 @@ pub(crate) struct PathState {
     pub(crate) reverter: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
-    /// Whether the test frame ended in a revert that a `vm.expectRevert` settled, whose writes
-    /// Forge rolls back before it calls `failed()` under `legacy_assertions`.
+    /// Whether the root frame ended in a revert that a `vm.expectRevert` settled, whose writes
+    /// Forge rolls back, also before it calls `failed()` under `legacy_assertions`.
     pub(crate) test_revert_expected: bool,
     /// Like Forge's `has_state_snapshot_failure`, `vm.revertToState` sets this when the global
     /// fail slot was set before the restore. Reverts and later writes to the slot keep it.
@@ -1386,6 +1386,10 @@ impl PathState {
     }
 
     pub(crate) fn take_reverted_top_level_effects(&mut self, mut reverted: Self) {
+        if reverted.returned_unmet {
+            *self = reverted;
+            return;
+        }
         let recorded_logs_len = self.recorded_logs.as_ref().map_or(0, Vec::len);
         let recorded_logs_generation = self.recorded_logs_generation;
         self.take_noncommitting_check_state(&mut reverted);
@@ -1400,7 +1404,6 @@ impl PathState {
         self.first_reverted_callee = reverted.first_reverted_callee;
         self.assertion_failed = reverted.assertion_failed;
         self.state_snapshot_failure = reverted.state_snapshot_failure;
-        self.assume_no_revert_next_call = reverted.assume_no_revert_next_call;
         self.expected_emits = reverted.expected_emits;
         // Like Forge's pranks, the root frames' pranks survive the revert. `self.prank` is
         // already parked in `reverted.root_pranks` under this frame's address.
@@ -2411,11 +2414,17 @@ impl PathState {
         emits.iter().position(|expected| !expected.found && !expected.is_forbidden())
     }
 
-    pub(crate) fn expectations_satisfied(&self) -> bool {
-        self.expected_revert.is_none()
-            && self.expected_emits.iter().all(|expected| expected.found || expected.is_forbidden())
-            && self.expected_calls.iter().all(ExpectedCall::is_satisfied)
-            && self.expected_creates.is_empty()
+    /// Settles the expectations of a root call that ends without a revert and returns whether all
+    /// are met. Like Forge, unmet expectations fail the call and stay pending for the next one,
+    /// except a `vm.expectRevert`, which ends with the call.
+    pub(crate) fn settle_expectations(&mut self) -> bool {
+        if self.expected_revert.take().is_some()
+            || !self.expected_calls.iter().all(ExpectedCall::is_satisfied)
+        {
+            return false;
+        }
+        self.expected_emits.retain(|expected| !expected.found && !expected.is_forbidden());
+        self.expected_emits.is_empty() && self.expected_creates.is_empty()
     }
 
     /// Sets a balance as `vm.deal` does, recording the write so it survives reverts.
@@ -2705,6 +2714,17 @@ impl ExpectedRevert {
     /// Returns whether at least one expected revert has already matched.
     pub(crate) const fn matched_any(&self) -> bool {
         self.remaining < self.count
+    }
+
+    /// Returns whether a failure of the frame that set the expectation can meet it. Outside
+    /// internal `expectRevert` mode, Forge requires a deeper call to have run: "call didn't revert
+    /// at a lower depth than cheatcode call depth".
+    pub(crate) const fn accepts_own_frame(&self, executor: &ExecutorView<'_>) -> bool {
+        executor.internal_expect_revert || self.deeper_frame_ran || self.matched_any()
+    }
+
+    pub(crate) const fn has_reason(&self) -> bool {
+        !matches!(self.data, ExpectedRevertData::Any)
     }
 
     pub(crate) fn match_condition(
@@ -3298,6 +3318,9 @@ pub(crate) struct CallFrame {
     pub(crate) mocked_code: Option<SymCode>,
     /// Whether a mock reverts the root call with `return_data`.
     pub(crate) mock_reverts: bool,
+    /// Whether this root frame returned with an expectation unmet, for which Forge reverts the
+    /// call but keeps its writes.
+    pub(crate) returned_unmet: bool,
 }
 
 impl CallFrame {
@@ -3326,6 +3349,7 @@ impl CallFrame {
             return_data: SymReturnData::empty(cx),
             mocked_code: None,
             mock_reverts: false,
+            returned_unmet: false,
         }
     }
 }

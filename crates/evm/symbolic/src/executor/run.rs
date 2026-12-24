@@ -645,7 +645,7 @@ impl SymbolicExecutor {
                         pending_skips.clear();
                         break;
                     }
-                    StepOutcome::Halt if state.expectations_satisfied() => {
+                    StepOutcome::Halt if state.settle_expectations() => {
                         let candidate = self.collect_branch_candidate(
                             branch_candidates.as_deref_mut(),
                             input.function,
@@ -1076,7 +1076,7 @@ impl SymbolicExecutor {
                                         );
                                     }
                                     CallStatus::Revert | CallStatus::ExceptionalHalt => {
-                                        if input.fail_on_revert {
+                                        if input.fail_on_revert && outcome.failed() {
                                             return self.invariant_counterexample(
                                                 SymbolicInvariantCounterexampleKind::Predicate,
                                                 &steps,
@@ -1084,10 +1084,10 @@ impl SymbolicExecutor {
                                                 completed_paths,
                                             );
                                         }
-                                        // A reverted top-level call cannot change persistent
-                                        // state, but it still consumes one invariant sequence
-                                        // step. Preserve the pre-call world together with the
-                                        // reverted branch constraints so end-only and periodic
+                                        // A top-level call that itself reverts cannot change
+                                        // persistent state, but it still consumes one invariant
+                                        // sequence step. Preserve the pre-call world together with
+                                        // the reverted branch constraints so end-only and periodic
                                         // invariant checks observe the same call schedule as the
                                         // concrete campaign.
                                         let mut reverted_state = sequence.state.clone();

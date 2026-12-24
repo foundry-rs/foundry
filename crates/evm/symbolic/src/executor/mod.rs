@@ -28,6 +28,18 @@ struct CallOutcome {
     state: PathState,
 }
 
+impl CallOutcome {
+    /// Returns whether Forge reports this root call as failed. A revert or halt that met a pending
+    /// `vm.expectRevert` counts as a success.
+    const fn failed(&self) -> bool {
+        match self.status {
+            CallStatus::Success => false,
+            CallStatus::Revert | CallStatus::ExceptionalHalt => !self.state.test_revert_expected,
+            CallStatus::Failure => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CallStatus {
     Success,
@@ -557,11 +569,7 @@ impl SymbolicExecutor {
                             StepOutcome::ExceptionalHalt => {
                                 // An exceptional halt returns no output.
                                 state.return_data = SymReturnData::empty(&mut self.cx);
-                                Self::failed_call_status(
-                                    sequence,
-                                    &state,
-                                    CallStatus::ExceptionalHalt,
-                                )
+                                self.halted_call_status(executor, sequence, &mut state, op)?
                             }
                             _ => CallStatus::Failure,
                         };
@@ -612,13 +620,76 @@ impl SymbolicExecutor {
             Ok(CallStatus::Success)
         } else if state.assertion_failed || self.global_fail_slot_set(executor, state)? {
             Ok(CallStatus::Failure)
-        } else if !state.expectations_satisfied() {
-            // Forge's inspector takes a pending `vm.expectRevert` off as the call ends.
-            state.expected_revert = None;
+        } else if !state.settle_expectations() {
+            state.returned_unmet = true;
             Ok(Self::failed_call_status(sequence, state, CallStatus::Revert))
         } else {
             Ok(CallStatus::Success)
         }
+    }
+
+    /// Like Forge, a sequence call that itself ends in `INVALID`, the failed `assert` of Solidity
+    /// before 0.8, fails an assertion, unless an expectation turns the halt into a revert.
+    fn halted_call_status(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        sequence: bool,
+        state: &mut PathState,
+        op: Option<u8>,
+    ) -> Result<CallStatus, SymbolicError> {
+        let status = if self.equivalence.is_some() || !sequence {
+            CallStatus::ExceptionalHalt
+        } else if let Some(expected) = state.expected_revert.take() {
+            if expected.has_reason() && expected.accepts_own_frame(executor) {
+                // Forge compares the reason with the name of the halt, which is not modeled.
+                self.defer_incomplete("symbolic vm.expectRevert pending at an exceptional halt");
+            } else {
+                self.settle_sequence_revert(executor, state, expected)?;
+            }
+            CallStatus::ExceptionalHalt
+        } else if state.settle_expectations() && op == Some(opcode::INVALID) {
+            CallStatus::Failure
+        } else {
+            CallStatus::ExceptionalHalt
+        };
+        Ok(Self::failed_call_status(sequence, state, status))
+    }
+
+    /// Settles the `vm.expectRevert` that is pending when a sequence call fails, as Forge's
+    /// `call_end` does. A failure that meets it counts as a success without effects and leaves an
+    /// expectation with a repeat count pending for the next call. Any other failure drops it.
+    fn settle_sequence_revert(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        mut expected: ExpectedRevert,
+    ) -> Result<(), SymbolicError> {
+        let constraints = state.constraints.len();
+        if self.root_revert_matches(executor, state, &expected)? {
+            state.test_revert_expected = true;
+            state.expected_revert = (!expected.consume_one()).then_some(expected);
+        } else if state.constraints.len() != constraints {
+            // The path continues where the revert does not meet the expectation.
+            self.defer_incomplete("ambiguous symbolic vm.expectRevert match");
+        }
+        Ok(())
+    }
+
+    /// Returns whether a failure of the root frame meets `expected`.
+    fn root_revert_matches(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        expected: &ExpectedRevert,
+    ) -> Result<bool, SymbolicError> {
+        if !expected.accepts_own_frame(executor) {
+            return Ok(false);
+        }
+        // A revert of the root frame itself has the called contract as its reverter.
+        let reverter = expected
+            .reverted_by(Some(state.address), state.first_failed_callee.or(Some(state.address)));
+        let return_data = state.return_data.clone();
+        self.expected_revert_matches(state, expected, reverter, &return_data)
     }
 }
 
