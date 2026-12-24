@@ -987,14 +987,17 @@ impl SymbolicExecutor {
         let initial = SequencePath { state: initial_state, steps: Vec::new() };
 
         // Like Forge, check the state right after `setUp` before any sequence call.
-        for outcome in self.execute_invariant_check(
+        let checks = self.execute_invariant_check(
             &input.executor,
             &initial.state,
             input.invariant_address,
             input.invariant,
             after_invariant_for(0),
             &mut completed_paths,
-        )? {
+        )?;
+        // Whether a check that a pass relies on completed on no path.
+        let mut unchecked = checks.is_empty();
+        for outcome in checks {
             if outcome.failed {
                 return self.invariant_counterexample(
                     SymbolicInvariantCounterexampleKind::Predicate,
@@ -1097,14 +1100,16 @@ impl SymbolicExecutor {
                                     input.depth,
                                     input.check_interval,
                                 ) {
-                                    for mut invariant_outcome in self.execute_invariant_check(
+                                    let checks = self.execute_invariant_check(
                                         &input.executor,
                                         &post_state,
                                         input.invariant_address,
                                         input.invariant,
                                         after_invariant_for(steps.len()),
                                         &mut completed_paths,
-                                    )? {
+                                    )?;
+                                    unchecked |= checks.is_empty();
+                                    for mut invariant_outcome in checks {
                                         if invariant_outcome.failed {
                                             return self.invariant_counterexample(
                                                 SymbolicInvariantCounterexampleKind::Predicate,
@@ -1139,6 +1144,8 @@ impl SymbolicExecutor {
             }
 
             if next_frontier.is_empty() {
+                // Without a completed call, only the state after `setUp` was checked.
+                unchecked |= depth == 0;
                 break;
             }
             frontier = next_frontier;
@@ -1157,6 +1164,13 @@ impl SymbolicExecutor {
                 reason: "symbolic invariant execution does not model targets discovered during \
                          the run"
                     .to_string(),
+                stats: self.stats_with_paths(completed_paths),
+            });
+        }
+        if unchecked {
+            return Ok(SymbolicInvariantRunResult::Incomplete {
+                kind: SymbolicStopReason::Stuck,
+                reason: "no successful symbolic paths".to_string(),
                 stats: self.stats_with_paths(completed_paths),
             });
         }

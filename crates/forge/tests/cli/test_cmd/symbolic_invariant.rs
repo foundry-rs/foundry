@@ -1520,6 +1520,125 @@ contract SymbolicTerminalRevertInvariant is Test {
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
 }
 
+// Handler calls and checks whose paths are all dropped, here by `symbolic.loop`, prove nothing. A
+// handler that can run only once, or that always reverts, still allows a pass.
+#[forgetest_init]
+fn symbolic_invariant_without_completed_paths_is_incomplete(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantCoverage.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract CoverageHandler is Test {
+    uint256[] public values;
+    bool initialized;
+
+    function pushOne() external {
+        values.push(1);
+    }
+
+    function pushThree() external {
+        for (uint256 i; i < 3; ++i) values.push(1);
+    }
+
+    function initialize() external {
+        vm.assume(!initialized);
+        initialized = true;
+    }
+
+    function alwaysReverts() external pure {
+        revert();
+    }
+
+    function sum() external view returns (uint256 total) {
+        for (uint256 i; i < values.length; ++i) total += values[i];
+    }
+}
+
+abstract contract CoverageBase is Test {
+    CoverageHandler handler = new CoverageHandler();
+
+    function target(bytes4 selector) internal {
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+}
+
+contract HandlerLoopCoverage is CoverageBase {
+    function setUp() public {
+        target(handler.pushThree.selector);
+    }
+
+    /// forge-config: default.symbolic.loop = 2
+    function invariant_handlerLoop() public pure {}
+}
+
+contract CheckLoopCoverage is CoverageBase {
+    function setUp() public {
+        handler.pushOne();
+        handler.pushOne();
+        target(handler.pushOne.selector);
+    }
+
+    // The state after `setUp` already exceeds the bound.
+    /// forge-config: default.symbolic.invariant_depth = 0
+    /// forge-config: default.symbolic.loop = 1
+    function invariant_initialCheckLoop() public view {
+        handler.sum();
+    }
+
+    // Only the state after two calls exceeds the bound.
+    /// forge-config: default.symbolic.loop = 3
+    function invariant_laterCheckLoop() public view {
+        handler.sum();
+    }
+}
+
+contract OneShotCoverage is CoverageBase {
+    function setUp() public {
+        target(handler.initialize.selector);
+    }
+
+    function invariant_oneShot() public pure {}
+}
+
+contract RevertCoverage is CoverageBase {
+    function setUp() public {
+        target(handler.alwaysReverts.selector);
+    }
+
+    /// forge-config: default.invariant.check_interval = 0
+    function invariant_allRevert() public pure {}
+}
+"#,
+    );
+
+    let output =
+        cmd.args(symbolic_contract_json("Coverage")).assert_success().get_output().stdout.clone();
+    for name in
+        ["invariant_handlerLoop()", "invariant_initialCheckLoop()", "invariant_laterCheckLoop()"]
+    {
+        let result = json_test_result(&output, name);
+        assert_eq!(result["symbolic"]["status"], "incomplete", "{name}: {result}");
+        assert_eq!(
+            result["symbolic"]["incomplete"]["reason"], "no successful symbolic paths",
+            "{name}: {result}"
+        );
+    }
+    for name in ["invariant_oneShot()", "invariant_allRevert()"] {
+        let result = json_test_result(&output, name);
+        assert_eq!(result["symbolic"]["status"], "pass", "{name}: {result}");
+    }
+}
+
 // Foundry cheatcode effects are not journaled with EVM state. A top-level revert
 // therefore rolls back contract storage but keeps effects such as `vm.mockCall`
 // for the next invariant call.

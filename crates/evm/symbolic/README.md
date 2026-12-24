@@ -701,6 +701,10 @@ reports incomplete instead of restricting the property to the accepted states.
 Assumptions in target handler calls continue to discard inputs normally, while a
 `vm.skip(true)` there reverts the call, as in Forge's invariant campaign.
 
+A run is incomplete instead of passing when assumptions or `symbolic.loop` drop
+every path of all handler calls, or every path of a check on a reached state.
+Reverted handler calls count as completed.
+
 Some invariant harnesses deploy dependency contracts in `setUp`, then rely on
 those dependencies having satisfiable environment state during the campaign. For
 example, a lending invariant may call an ERC20 mock for balances and allowances,
