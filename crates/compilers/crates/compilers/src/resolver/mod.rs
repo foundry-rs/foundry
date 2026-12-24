@@ -60,7 +60,7 @@ use semver::{Version, VersionReq};
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
-    io,
+    io, mem,
     path::{Path, PathBuf},
 };
 use yansi::{Color, Paint};
@@ -1046,17 +1046,20 @@ impl<'a> InputCandidates<'a> {
 }
 
 /// An iterator over a node and its dependencies
+///
+/// Yields the first node, then each of its dependencies once. A node in an import cycle depends on
+/// itself, so the first node can come twice.
 #[derive(Debug)]
 pub struct NodesIter<'a, P: SourceParser> {
     /// stack of nodes
     stack: VecDeque<usize>,
-    visited: HashSet<usize>,
+    visited: Vec<bool>,
     graph: &'a GraphEdges<P>,
 }
 
 impl<'a, P: SourceParser> NodesIter<'a, P> {
     fn new(start: usize, graph: &'a GraphEdges<P>) -> Self {
-        Self { stack: VecDeque::from([start]), visited: HashSet::new(), graph }
+        Self { stack: VecDeque::from([start]), visited: vec![false; graph.edges.len()], graph }
     }
 }
 
@@ -1065,9 +1068,11 @@ impl<P: SourceParser> Iterator for NodesIter<'_, P> {
     fn next(&mut self) -> Option<Self::Item> {
         let node = self.stack.pop_front()?;
 
-        if self.visited.insert(node) {
-            // push the node's direct dependencies to the stack if we haven't visited it already
-            self.stack.extend(self.graph.imported_nodes(node).iter().copied());
+        // Push the direct dependencies that were not visited yet.
+        for &import in self.graph.imported_nodes(node) {
+            if !mem::replace(&mut self.visited[import], true) {
+                self.stack.push_back(import);
+            }
         }
         Some(node)
     }
@@ -1443,7 +1448,7 @@ mod tests {
         std::fs::write(&bridge, r#"import "./Lib.sol";"#).unwrap();
         let sources = Sources::from([(
             root.clone(),
-            Source::new(r#"pragma solidity ^0.8.0; import "./Bridge.sol";"#),
+            Source::new(r#"pragma solidity ^0.8.0; import "./Bridge.sol"; import "./Lib.sol";"#),
         )]);
         let version = Version::new(0, 8, 25);
         let compiler = VersionsOnly(vec![CompilerVersion::Installed(version.clone())]);
