@@ -38,6 +38,7 @@ pub mod evm;
 pub mod fork;
 pub mod hardfork;
 pub mod ic;
+mod keccak;
 pub mod opts;
 pub mod precompiles;
 pub mod state_snapshot;
