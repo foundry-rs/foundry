@@ -2217,7 +2217,7 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/SymbolicNestedPathCount.t.sol:SymbolicNestedPathCount
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkProxiedBranches(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (2)] checkProxiedBranches(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]])

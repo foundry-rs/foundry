@@ -1302,6 +1302,82 @@ contract SymbolicInvariantIncompleteRunsFuzz is Test {
     assert_eq!(result["kind"]["Invariant"]["calls"], 2);
 }
 
+// A limit stops a run only when more work remains, and the result then reports the limit and the
+// paths completed so far.
+#[forgetest_init]
+fn symbolic_invariant_limits_report_completed_paths(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantLimits.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract LimitTarget {
+    uint256 public count;
+
+    function increment() external {
+        ++count;
+    }
+}
+
+contract EndlessTarget {
+    function spin() external {
+        while (true) {}
+    }
+}
+
+// The runs need three paths: the check after `setUp`, the handler call, and the check after it.
+contract PathLimits is Test {
+    LimitTarget target;
+
+    function setUp() public {
+        target = new LimitTarget();
+        targetContract(address(target));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.symbolic.max_paths = 3
+    function invariant_enoughPaths() public view {
+        assertLt(target.count(), 2);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 2
+    function invariant_tooFewPaths() public view {
+        assertLt(target.count(), 2);
+    }
+}
+
+contract DepthLimits is Test {
+    function setUp() public {
+        targetContract(address(new EndlessTarget()));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.symbolic.max_depth = 1000
+    function invariant_endlessHandler() public pure {}
+}
+"#,
+    );
+
+    let output =
+        cmd.args(symbolic_contract_json("Limits")).assert_success().get_output().stdout.clone();
+    let result = json_test_result(&output, "invariant_enoughPaths()");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 3, "{result}");
+    for (name, reason, paths) in [
+        ("invariant_tooFewPaths()", "symbolic path limit exceeded (2)", 2),
+        ("invariant_endlessHandler()", "symbolic depth limit exceeded (1000)", 1),
+    ] {
+        let result = json_test_result(&output, name);
+        assert_eq!(result["symbolic"]["incomplete"]["reason"], reason, "{name}: {result}");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], paths, "{name}: {result}");
+    }
+}
+
 // EIP-1153 transient storage is per-transaction scratch space. The symbolic
 // invariant runner must clear `state.world.transient_storage` at the boundary
 // of every top-level sequence step. The target below has two entry points:
@@ -3463,6 +3539,8 @@ contract SymbolicInvariantDeferredArithmeticBug is SymbolicInvariantDeferredBase
     );
     assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
     assert!(result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap() > 0);
+    // The retry does not count the paths that the first pass completed.
+    assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 5, "{result}");
 
     // The branch the first pass deferred hides the bug.
     let result = json_result(

@@ -79,7 +79,7 @@ impl CallPathBudget<'_> {
         path_limit: usize,
     ) -> Result<(), SymbolicError> {
         if self.used_paths(outcomes_len) >= path_limit {
-            return Err(SymbolicError::CallPathLimit);
+            return Err(SymbolicError::PathLimit(path_limit));
         }
         if let Self::Sequence(completed_paths) = self {
             **completed_paths += 1;
@@ -460,7 +460,7 @@ impl SymbolicExecutor {
             }
             let mut state = next.state;
             if budget.used_paths(outcomes.len()) >= path_limit {
-                return Err(SymbolicError::CallPathLimit);
+                return Err(SymbolicError::PathLimit(path_limit));
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
                 budget.record_completion(outcomes.len(), path_limit)?;
@@ -479,7 +479,7 @@ impl SymbolicExecutor {
             loop {
                 self.check_timeout()?;
                 if state.depth >= depth_limit {
-                    return Err(SymbolicError::Unsupported("symbolic depth limit exceeded"));
+                    return Err(SymbolicError::DepthLimit(depth_limit));
                 }
                 state.depth += 1;
 

@@ -1971,7 +1971,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_MAX_PATHS"
       ],
-      "description": "Maximum number of symbolic paths to explore per test.\n\nIt also caps how many calldata shapes dynamic length sets expand into. Reaching it makes\nthe result incomplete, except that a stateless test that reached a symbolic branch of a\nstack-only loop is rerun once with the paths that leave such loops through their exit\nmerged into one path per loop entry; the rerun's result is reported only when it passes or\nfinds a counterexample. `width` overrides it when set."
+      "description": "Maximum number of symbolic paths to explore per test.\n\nIt also caps how many calldata shapes dynamic length sets expand into. Exceeding it makes\nthe result incomplete, except that a stateless test that reached a symbolic branch of a\nstack-only loop is rerun once with the paths that leave such loops through their exit\nmerged into one path per loop entry; the rerun's result is reported only when it passes or\nfinds a counterexample. `width` overrides it when set."
     },
     {
       "key": "symbolic.invariant_depth",
