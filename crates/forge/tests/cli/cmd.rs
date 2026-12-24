@@ -1728,6 +1728,23 @@ Error: cannot compare gas snapshots: no tests were executed
 }
 
 #[forgetest]
+fn snapshot_round_trips_dollar_signs_in_test_names(prj: _, cmd: _) {
+    prj.add_test("Bank.t.sol", "contract Bank { function test$Transfer() public pure {} }");
+
+    cmd.arg("snapshot").assert_success();
+    assert_data_eq!(
+        read_string(prj.root().join(".gas-snapshot")),
+        str!["Bank:test$Transfer() (gas: [..])"]
+    );
+    cmd.forge_fuse().args(["snapshot", "--check"]).assert_success();
+    cmd.forge_fuse().args(["snapshot", "--diff"]).assert_success().stdout_eq(str![[r#"
+...
+━ Bank::test$Transfer() ([GAS] → [..] | 0 0.000%)
+
+"#]]);
+}
+
+#[forgetest]
 fn snapshot_distinguishes_same_named_tests(prj: _, cmd: _) {
     prj.add_test("a/Same.t.sol", "contract Same { function testGas() public {} }");
     prj.add_test(
