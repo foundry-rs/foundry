@@ -4,7 +4,7 @@
 //! snapshots and cheatcode policy live in [`ForkRegistry`](super::ForkRegistry) and
 //! [`ExecutionLifecycle`](super::ExecutionLifecycle), not here.
 
-use crate::fork::prefetch;
+use crate::{cancellation, fork::prefetch};
 use alloy_network::Network;
 use alloy_primitives::{Address, B256, Bytes, U256, map::B256Map};
 use evm2::{
@@ -203,8 +203,11 @@ impl<D: Clone> Clone for ForkDb<D> {
     }
 }
 
+/// Every read that can wait for the remote makes the next poll of the running execution check its
+/// cancellation, so that a loop over such reads stops after the current one.
 impl<N: Network, B: ForkBlockEnv> DynDatabase for ForkDb<SharedBackend<N, B>> {
     fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
+        cancellation::poll_soon();
         let info = self.db.account(*address).map_err(fatal)?.map(|info| self.code.account(info));
         // The fork cache reports accounts the remote does not hold as existing empty accounts.
         // From Spurious Dragon on an empty account does not exist (EIP-161), so load it as absent;
@@ -222,10 +225,12 @@ impl<N: Network, B: ForkBlockEnv> DynDatabase for ForkDb<SharedBackend<N, B>> {
     }
 
     fn get_storage(&mut self, address: &Address, key: &U256) -> DbResult<U256> {
+        cancellation::poll_soon();
         self.db.storage_at(*address, *key).map_err(fatal)
     }
 
     fn get_block_hash(&mut self, number: &U256) -> DbResult<B256> {
+        cancellation::poll_soon();
         self.db.block_hash(u64::try_from(*number).map_err(fatal)?).map_err(fatal)
     }
 }
