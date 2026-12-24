@@ -31,8 +31,8 @@ pub struct CheatcodesCore {
     pub config: Arc<CheatsConfig>,
     /// Solar compiler instance, to grant syntactic and semantic analysis capabilities
     pub analysis: Option<CheatcodeAnalysis>,
-    /// Address labels
-    pub labels: AddressHashMap<String>,
+    /// Address labels. Shared, so cloning the state per call is cheap.
+    pub labels: Arc<AddressHashMap<String>>,
     /// Test-scoped context holding data that needs to be reset every test run
     pub test_context: TestContext,
     /// Whether to commit FS changes such as file creations, writes and deletes.
@@ -48,7 +48,8 @@ pub struct CheatcodesCore {
     pub wallets: Option<Wallets>,
     /// Parsed secp256k1 private-key signers for repeated `vm.addr` / `vm.sign` calls. Symbolic
     /// execution also reads the signers cached by setUp for the public keys their addresses hash.
-    pub private_key_signers: HashMap<U256, PrivateKeySigner>,
+    /// Shared, so cloning the state per call is cheap.
+    pub private_key_signers: Arc<HashMap<U256, PrivateKeySigner>>,
     /// Mocked calls
     // **Note**: inner must a BTreeMap because of special `Ord` impl for `MockCallDataContext`
     pub mocked_calls: HashMap<Address, BTreeMap<MockCallDataContext, VecDeque<MockCallReturnData>>>,
@@ -97,7 +98,7 @@ impl CheatcodesCore {
     pub fn new(config: Arc<CheatsConfig>) -> Self {
         Self {
             analysis: None,
-            labels: config.labels.clone(),
+            labels: Arc::new(config.labels.clone()),
             config,
             test_context: Default::default(),
             fs_commit: true,
@@ -124,6 +125,17 @@ impl CheatcodesCore {
     /// Enables cheatcode analysis capabilities by providing a solar compiler instance.
     pub fn set_analysis(&mut self, analysis: CheatcodeAnalysis) {
         self.analysis = Some(analysis);
+    }
+
+    /// Gives this state its own copies of the maps that its clones share.
+    ///
+    /// Each EVM call clones the state, so states that run calls on different threads would
+    /// otherwise contend for the reference counts of these maps.
+    pub fn unshare(&mut self) {
+        Arc::make_mut(&mut self.labels);
+        Arc::make_mut(&mut self.private_key_signers);
+        Arc::make_mut(&mut self.create2_deployments);
+        Arc::make_mut(&mut self.setup_keccak_preimages);
     }
 
     /// Returns the configured wallets if available, else creates a new instance.

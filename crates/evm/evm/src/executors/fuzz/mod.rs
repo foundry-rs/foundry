@@ -69,7 +69,7 @@ struct WorkerState<FEN: FoundryEvmNetwork> {
     /// Counterexample if this worker found one
     counterexample: Option<(BasicTxDetails, RawCallResult<FEN>)>,
     /// Labels from the last successful case, even when tracing is disabled.
-    labels: AddressHashMap<String>,
+    labels: Arc<AddressHashMap<String>>,
     /// Traces collected by this worker
     ///
     /// Stores up to `max_traces_to_collect` which is `config.gas_report_samples / num_workers`
@@ -104,7 +104,7 @@ impl<FEN: FoundryEvmNetwork> WorkerState<FEN> {
             id: worker_id,
             gas_by_case: Vec::new(),
             counterexample: None,
-            labels: HashMap::default(),
+            labels: Default::default(),
             traces: Vec::new(),
             debug_bytecodes: HashMap::default(),
             breakpoints: None,
@@ -974,8 +974,12 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
             replay_target,
         )?;
         let mut executor = self.executor_f.clone();
-        // Stateless calls never commit their cheatcodes back to the worker.
-        executor.inspector_mut().take_labels = true;
+        // Workers run on separate threads, so each gets its own copy of the shared cheatcode state.
+        if rayon::current_num_threads() > 1
+            && let Some(cheatcodes) = &mut executor.inspector_mut().cheatcodes
+        {
+            cheatcodes.core.unshare();
+        }
         let frontier_limit = if self.config.corpus.capture_branch_frontiers() {
             self.config.corpus.frontier_limit
         } else {

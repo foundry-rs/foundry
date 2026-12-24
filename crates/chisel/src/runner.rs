@@ -10,6 +10,7 @@ use foundry_evm::{
     executors::{DeployResult, Executor, RawCallResult},
     traces::{TraceKind, Traces},
 };
+use std::sync::Arc;
 
 /// The function selector of the REPL contract's entrypoint, the `run()` function.
 static RUN_SELECTOR: [u8; 4] = [0xc0, 0x40, 0x62, 0x26];
@@ -104,7 +105,7 @@ impl<FEN: FoundryEvmNetwork> ChiselRunner<FEN> {
             gas_used,
             logs,
             traces: traces.map(|traces| vec![(TraceKind::Execution, traces)]).unwrap_or_default(),
-            labeled_addresses: labels,
+            labeled_addresses: Arc::unwrap_or_clone(labels),
             address,
             state: chisel_state,
         })

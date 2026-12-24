@@ -4313,7 +4313,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
 
             result.gas_by_case.push((raw_call_result.gas_used, raw_call_result.stipend));
             result.logs.extend(raw_call_result.logs.clone());
-            result.labels.extend(raw_call_result.labels.clone());
+            Arc::make_mut(&mut result.labels).extend((*raw_call_result.labels).clone());
             HitMaps::merge_opt(&mut result.line_coverage, raw_call_result.line_coverage.clone());
 
             let is_success =
