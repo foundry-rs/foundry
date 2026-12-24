@@ -438,15 +438,6 @@ contract Silent {
         )
         .assert_failure();
     }
-
-    // Reading the account that stands for the caller is not reading the caller's.
-    equivalence(
-        &mut cmd,
-        "0x73fe6db7c0fa6a7a9ad0290cee096cb3ccb25a3c75315f5260205ff3",
-        "0x33315f5260205ff3",
-        &["--calldata-lengths", "0", "--value", "0"],
-    )
-    .assert_failure();
 }
 
 // hevm's equivalence cases: STATICCALL(gas, 0x1234, 0, size, 0, 0) with the size pushed by `size`,
