@@ -1463,7 +1463,20 @@ No files changed, compilation skipped
 
 "#]]);
 
-    // Dynamic test linking rewrites a test contract that deploys another, so it is found natively.
+    // Dynamic test linking rewrites a test contract that deploys another, so it is found natively,
+    // even though a source copy matches it apart from metadata.
+    prj.add_source(
+        "CounterFactoryCopy.sol",
+        r#"
+import {Counter} from "./Counter.sol";
+
+contract CounterFactoryCopy {
+    function make() external returns (Counter) {
+        return new Counter();
+    }
+}
+"#,
+    );
     prj.add_test(
         "CounterFactory.t.sol",
         r#"

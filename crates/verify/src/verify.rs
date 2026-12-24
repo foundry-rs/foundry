@@ -989,7 +989,7 @@ impl VerifyArgs {
 
             // Match the build's dynamic test linking so the build cache stays valid. It rewrites
             // test contracts, so a contract that embeds one is only found by a native compile,
-            // which runs only when the first lookup has no unique match.
+            // which runs only when the first lookup has no unique exact match.
             let mut found = None;
             for dynamic_test_linking in [config.dynamic_test_linking, false] {
                 let output = ProjectCompiler::new()
@@ -999,11 +999,17 @@ impl VerifyArgs {
                 let contracts = ContractsByArtifact::new(
                     output.artifact_ids().map(|(id, artifact)| (id, artifact.clone().into())),
                 );
-                let result = contracts
-                    .find_by_deployed_code_exact_unambiguous(&code)
-                    .map(|found| found.map(|(id, _)| id.clone()));
-                if !dynamic_test_linking || matches!(result, Ok(Some(_))) {
-                    found = result?;
+                if !dynamic_test_linking {
+                    found = contracts
+                        .find_by_deployed_code_exact_unambiguous(&code)?
+                        .map(|(id, _)| id.clone());
+                    break;
+                }
+                // Trust only an exact match here: a match without metadata could be a copy of a
+                // test contract that dynamic linking rewrote.
+                found =
+                    contracts.find_by_deployed_code_exact_unique(&code).map(|(id, _)| id.clone());
+                if found.is_some() {
                     break;
                 }
             }
