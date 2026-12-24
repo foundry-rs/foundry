@@ -250,7 +250,8 @@ impl FoundryExecutionHooks for MonadEvmTypes {
     }
 }
 
-/// Monad's opcode table of `MONAD_SPEC_ID` with the [`edgecov`] instrumentation.
+/// Monad's opcode table of `MONAD_SPEC_ID` with Foundry's
+/// [instructions](edgecov::with_instrumentation).
 struct InstrumentedMonadConfig<
     const BASE_SPEC_ID: u32,
     const MONAD_SPEC_ID: u32,
@@ -262,8 +263,9 @@ impl<const BASE_SPEC_ID: u32, const MONAD_SPEC_ID: u32, const CANCELLABLE: bool>
 {
     const BASE_SPEC_ID: SpecId =
         SpecId::try_from_u32(BASE_SPEC_ID).expect("invalid Monad base spec id");
-    const OPCODE_CONFIG: &'static OpcodeConfig<MonadEvmTypes> = &edgecov::with_instrumentation(
-        monad_opcode_config::<BASE_SPEC_ID, MONAD_SPEC_ID>(),
-        CANCELLABLE,
-    );
+    const OPCODE_CONFIG: &'static OpcodeConfig<MonadEvmTypes> =
+        &edgecov::with_instrumentation::<_, Self>(
+            monad_opcode_config::<BASE_SPEC_ID, MONAD_SPEC_ID>(),
+            CANCELLABLE,
+        );
 }

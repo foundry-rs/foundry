@@ -12,7 +12,10 @@
 //! once it ran. Hits and operands are kept per thread in dense tables indexed by ID, and taken
 //! once the call ends.
 
-use crate::cancellation::{self, poll_at_jumpdests};
+use crate::{
+    cancellation::{self, poll_at_jumpdests},
+    keccak::cache_hashes,
+};
 use alloy_primitives::{Address, U256};
 use evm2::{
     EvmConfig, EvmTypesHost, ExecutionConfig, OpcodeConfig, SpecId, Version,
@@ -255,14 +258,16 @@ fn cmplog(cx: _) -> Result {
     })
 }
 
-/// Adds Foundry's instructions to `config`: the `EDGECOV` and `CMPLOG` probes and, if
-/// `cancellable`, the [`cancellation`] polls at `JUMPDEST`.
-pub(crate) const fn with_instrumentation<T: EvmTypesHost>(
+/// Adds Foundry's instructions to `config`: the `EDGECOV` and `CMPLOG` probes, the
+/// [`keccak`](crate::keccak) cache and, if `cancellable`, the [`cancellation`] polls at `JUMPDEST`.
+/// `C` is the config being built, whose base spec tells whether the network replaced `KECCAK256`.
+pub(crate) const fn with_instrumentation<T: EvmTypesHost, C: EvmConfig<T>>(
     mut config: OpcodeConfig<T>,
     cancellable: bool,
 ) -> OpcodeConfig<T> {
     config.set_instruction::<edgecov<T>>(EDGECOV, 0);
     config.set_instruction::<cmplog<T>>(CMPLOG, 0);
+    cache_hashes::<T, C>(&mut config);
     if cancellable {
         poll_at_jumpdests(&mut config);
     }
@@ -294,7 +299,7 @@ impl<T: EvmTypesHost, const BASE_SPEC_ID: u32, const CANCELLABLE: bool> EvmConfi
 {
     const BASE_SPEC_ID: SpecId = SpecId::try_from_u32(BASE_SPEC_ID).expect("invalid base spec id");
     const OPCODE_CONFIG: &'static OpcodeConfig<T> =
-        &with_instrumentation(OpcodeConfig::base::<Self>(), CANCELLABLE);
+        &with_instrumentation::<T, Self>(OpcodeConfig::base::<Self>(), CANCELLABLE);
 }
 
 /// The execution config of a network that runs the base opcode table, with the instrumentation.
@@ -354,8 +359,8 @@ mod tests {
         }
     }
 
-    /// Asserts that `F`'s opcode table for `spec` is its network's default table plus the probes
-    /// and, in an execution that can be cancelled, the polls.
+    /// Asserts that `F`'s opcode table for `spec` is its network's default table plus the probes,
+    /// the cache and, in an execution that can be cancelled, the polls.
     fn assert_adds_only_instrumentation<F: FoundryEvmFactory>(spec: SpecOf<F>) {
         let version = F::default().version(spec, 1);
         let default =
@@ -365,7 +370,7 @@ mod tests {
             let ours = F::default().execution_config(spec, version).opcode_view();
             for opcode in 0..=u8::MAX {
                 let expected = match opcode {
-                    EDGECOV | CMPLOG => OpcodeChange::Instruction,
+                    EDGECOV | CMPLOG | op::KECCAK256 => OpcodeChange::Instruction,
                     op::JUMPDEST if cancellable => OpcodeChange::Instruction,
                     _ => default.change(opcode),
                 };
