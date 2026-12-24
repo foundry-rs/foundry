@@ -386,7 +386,7 @@ pub struct FuzzTestResult {
     pub logs: Vec<Log>,
 
     /// Labeled addresses
-    pub labels: AddressHashMap<String>,
+    pub labels: Arc<AddressHashMap<String>>,
 
     /// Exemplary traces for a fuzz run of the test function
     ///
