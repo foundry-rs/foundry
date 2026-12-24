@@ -4117,6 +4117,17 @@ contract ReadsAfterCall is Distinct {
         }
     }
 
+    function undoneDeploy(address target, address factory) external distinct(target, factory) returns (bool r) {
+        require(target.code.length == 0);
+        try this.callAndRevert(factory) {} catch {}
+        assembly { r := call(gas(), target, 0, 0, 0, 0, 0) }
+    }
+
+    function callAfterUndone(address target, address factory) external distinct(target, factory) returns (bool r) {
+        try this.callAndRevert(factory) {} catch {}
+        assembly { r := call(gas(), target, 0, 0, 0, 0, 0) }
+    }
+
     function revertedCall(address target, address factory) external distinct(target, factory) returns (bool r) {
         uint256 sizeBefore = target.code.length;
         uint256 balanceBefore = target.balance;
@@ -4276,6 +4287,22 @@ contract AssumesUnchanged is Distinct {
         }
     }
 
+    function undoneDeploy(address target, address factory) external distinct(target, factory) returns (bool r) {
+        require(target.code.length == 0);
+        try this.callAndKeep(factory) {} catch {}
+        assembly { r := call(gas(), target, 0, 0, 0, 0, 0) }
+    }
+
+    function callAndKeep(address factory) external {
+        uint256 before = address(this).balance;
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        require(address(this).balance == before);
+    }
+
+    function callAfterUndone(address target, address factory) external distinct(target, factory) returns (bool r) {
+        assembly { r := call(gas(), target, 0, 0, 0, 0, 0) }
+    }
+
     function revertedCall(address target, address factory) external distinct(target, factory) returns (bool) {
         try this.callAndRevert(factory) {} catch {}
         return true;
@@ -4305,6 +4332,7 @@ contract AssumesUnchanged is Distinct {
         "childFundedAgain(address,address)",
         "childRefunded(address,address)",
         "hoistedCheck(address,address)",
+        "undoneDeploy(address,address)",
     ] {
         equivalence(&mut cmd, &reads, &assumes, &args(sig)).assert_failure().stderr_eq(str![[r#"
 Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers [..] calls into unknown code[..]
@@ -4327,6 +4355,7 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
         "twoCalls(address,address)",
         "sameCall(address,address,uint256,uint256)",
         "revertedCall(address,address)",
+        "callAfterUndone(address,address)",
     ] {
         assert_equivalent(&mut cmd, &reads, &assumes, &args(sig));
     }
