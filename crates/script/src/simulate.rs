@@ -21,7 +21,6 @@ use alloy_primitives::{
     utils::format_units,
 };
 use alloy_provider::Provider;
-use dialoguer::Confirm;
 use eyre::{Context, Result};
 use forge_script_sequence::{ScriptSequence, TransactionWithMetadata};
 use foundry_cheatcodes::Wallets;
@@ -32,7 +31,7 @@ use foundry_common::{
 };
 use foundry_config::Eip1559FeeEstimatePreset;
 use foundry_evm::{
-    core::evm::FoundryEvmNetwork,
+    core::evm::{FoundryEvmNetwork, tx_gas_limit_cap},
     executors::Executor,
     hardforks::ExecutionSpec,
     traces::{
@@ -370,19 +369,8 @@ impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {
                         "Script contains a transaction to {to} which does not contain any code."
                     )?;
 
-                    // Only prompt if we're broadcasting and we've not disabled interactivity.
-                    if self.args.should_broadcast() && !self.args.non_interactive {
-                        if !dialoguer::console::Term::stderr().is_term() {
-                            eyre::bail!(
-                                "transaction to {to} has no code; pass --non-interactive to continue without confirmation"
-                            );
-                        }
-                        if !Confirm::new()
-                            .with_prompt("Do you wish to continue?".to_string())
-                            .interact()?
-                        {
-                            eyre::bail!("User canceled the script.");
-                        }
+                    if self.args.should_broadcast() {
+                        self.args.confirm_broadcast(&format!("transaction to {to} has no code"))?;
                     }
 
                     final_txs.push_back(tx);
@@ -747,6 +735,7 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
         let mut new_sequence = VecDeque::new();
         let mut manager = ProvidersManager::<FEN::Network>::default();
         let mut sequences = vec![];
+        let mut above_gas_cap = false;
 
         // Peeking is used to check if the next rpc url is different. If so, it creates a
         // [`ScriptSequence`] from all the collected transactions up to this point.
@@ -834,6 +823,29 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
                 *total_gas += tx.gas().expect("gas is set");
             }
 
+            // The chain rejects such a transaction only once it is sent, after the ones before it.
+            if let Some(gas) = tx.tx().gas()
+                && let Some(cap) = tx_gas_limit_cap(
+                    provider_info.chain,
+                    now().as_secs(),
+                    self.execution_artifacts.rpc_data.hardforks.get(&tx_rpc).copied(),
+                )
+                && gas > u128::from(cap)
+            {
+                above_gas_cap = true;
+                let mut name = tx
+                    .contract_name
+                    .clone()
+                    .unwrap_or_else(|| tx.contract_address.unwrap_or_default().to_string());
+                if let Some(function) = &tx.function {
+                    name = format!("{name}.{function}");
+                }
+                sh_err!(
+                    "`{name}` is above the transaction gas limit of chain {} ({gas} > {cap}).",
+                    provider_info.chain
+                )?;
+            }
+
             new_sequence.push_back(tx);
             // We only create a [`ScriptSequence`] object when we collect all the rpc related
             // transactions.
@@ -849,6 +861,12 @@ impl<FEN: FoundryEvmNetwork> FilledTransactionsState<FEN> {
             sequences.push(sequence);
 
             new_sequence = VecDeque::new();
+        }
+
+        if above_gas_cap && self.args.should_broadcast() {
+            self.args.confirm_broadcast(
+                "transaction above the chain's transaction gas limit requires confirmation",
+            )?;
         }
 
         if !self.args.skip_simulation {
