@@ -24,6 +24,13 @@ use foundry_compilers_core::utils::canonicalized;
 /// Extensions acceptable by solc compiler.
 pub const SOLC_EXTENSIONS: &[&str] = &["sol", "yul"];
 
+/// Settings for the allocator of glibc that speed up Solc, which allocates and frees small objects
+/// all the time: reuse them from the per-thread cache instead of merging and splitting chunks, and
+/// back the heap with huge pages.
+///
+/// glibc ignores settings it does not know, and other C libraries ignore all of them.
+const SOLC_GLIBC_TUNABLES: &str = "glibc.malloc.tcache_count=65535:glibc.malloc.hugetlb=1";
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "spawn_tests.rs"]
 mod spawn_tests;
@@ -535,6 +542,10 @@ impl Solc {
         let mut cmd = Command::new(&self.solc);
         cmd.stdin(Stdio::piped()).stderr(Stdio::piped()).stdout(Stdio::piped());
         cmd.args(&self.extra_args);
+
+        if cfg!(target_os = "linux") && std::env::var_os("GLIBC_TUNABLES").is_none() {
+            cmd.env("GLIBC_TUNABLES", SOLC_GLIBC_TUNABLES);
+        }
 
         if !self.allow_paths.is_empty() {
             cmd.arg("--allow-paths");
