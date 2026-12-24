@@ -870,11 +870,13 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         self.inner.edgecov_opcode = yes;
     }
 
-    /// Drops the inspectors that only feed fuzz guidance: edge coverage, the fuzzer value
-    /// collector, and sancov collection. Calls whose coverage and collected values are never
-    /// merged back, such as invariant predicate checks, run faster without them.
+    /// Drops the inspectors that only feed fuzz guidance and coverage reports: edge and line
+    /// coverage, the fuzzer value collector, and sancov collection. Calls whose coverage and
+    /// collected values are never merged back, such as invariant predicate checks, run faster
+    /// without them.
     #[inline]
     pub fn disable_fuzz_instrumentation(&mut self) {
+        self.line_coverage = None;
         self.edge_coverage = None;
         self.fuzzer = None;
         self.sancov_edges = false;
