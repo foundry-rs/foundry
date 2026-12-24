@@ -1714,21 +1714,6 @@ impl<N: Network> Backend<N> {
         self.networks.execution_profile_name()
     }
 
-    /// Reconstructs a locally mined transaction, using on Monad the authoritative sender that its
-    /// stored record `mined` keeps.
-    #[cfg_attr(not(feature = "monad"), allow(unused_variables))]
-    fn pending_mined_transaction(
-        &self,
-        transaction: MaybeImpersonatedTransaction<FoundryTxEnvelope>,
-        mined: &TransactionInfo,
-    ) -> Result<PendingTransaction<FoundryTxEnvelope>, BlockchainError> {
-        #[cfg(feature = "monad")]
-        if self.is_monad() {
-            return Ok(PendingTransaction::with_sender(transaction, mined.from));
-        }
-        Ok(PendingTransaction::from_maybe_impersonated(transaction)?)
-    }
-
     #[cfg(not(feature = "monad"))]
     fn active_monad_context_for_mined_block(
         &self,
@@ -2467,7 +2452,7 @@ impl<N: Network> Backend<N> {
         for (index, (transaction, mined)) in
             block.body.transactions[..end].iter().zip(mined).enumerate()
         {
-            let pending = self.pending_mined_transaction(transaction.clone(), &mined.info)?;
+            let pending = PendingTransaction::with_sender(transaction.clone(), mined.info.from);
             let mut inspector = self.build_replay_inspector(&mined.info);
             let transaction_context = monad_execution_context_at(monad_context.as_ref(), index);
             let executed = self.replay_envelope_with_inspector_ref_and_context(
