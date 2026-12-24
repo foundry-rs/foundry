@@ -813,9 +813,13 @@ The model matches hevm's:
   their own, where each sees its own code.
 - The slot number, which `SLOTNUM` reads from Amsterdam on, is symbolic too.
 - Each code reads its own unconstrained `GAS`.
-- Unlike in hevm, the blob hashes of the transaction are unknown, but the same
-  for both codes. A replay has none, so a difference that needs a nonzero blob
-  hash is only looked for when there is no other, and makes the check incomplete.
+- Unlike in hevm, the blob hashes and what earlier calls of the transaction left
+  in transient storage are arbitrary, also with `--empty-storage`, but the same
+  for both codes. Accounts that a code creates start with empty transient
+  storage. A replay has no blobs and starts with empty transient storage, so a
+  difference that only shows with other values is looked for last and makes the
+  check incomplete. What a code leaves in transient storage is not compared,
+  because the comparison ends the transaction.
 - Calls into unknown code answer with fresh success flags and return data (at
   most `--max-returndata` bytes), as one fixed unknown function of the call's
   inputs: the n-th call of either code with the same target, value, calldata,

@@ -560,6 +560,192 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x did 
 }
 
 #[forgetest]
+fn equivalence_treats_transient_storage_at_entry_as_unknown(prj: _, cmd: _) {
+    // Earlier calls of the transaction may have written transient storage, also when persistent
+    // storage is still empty, but replay starts with none: `tload(0)` against zero and `tload(1)`.
+    let entry = "0x5f5c5f5260205ff3";
+    for (code_b, args) in [
+        ("0x60205ff3", &[][..]),
+        ("0x60205ff3", &["--empty-storage"]),
+        ("0x60015c5f5260205ff3", &[]),
+    ] {
+        equivalence(&mut cmd, entry, code_b, args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it depends on transient storage at entry
+
+"#]]);
+    }
+    // `tload(0) != 0 ? 1 : calldataload(0) == 5` against zero also differs without a transient
+    // value, which replay confirms.
+    let out = not_equivalent(
+        &mut cmd,
+        "0x5f5c60105760055f35145f5260205ff35b60015f5260205ff3",
+        "0x60205ff3",
+        &["--calldata-lengths", "32"],
+    );
+    assert!(out.contains(&format!("calldata 0x{:064x}\n", 5)), "{out}");
+
+    prj.add_source(
+        "Transient.sol",
+        r#"
+contract Reader {
+    fallback() external {
+        assembly {
+            mstore(0, tload(0))
+            return(0, 32)
+        }
+    }
+}
+
+contract Frames {
+    uint256 public transient entry;
+
+    function setAndRevert(uint256 value) external {
+        entry = value;
+        revert();
+    }
+
+    function reverted(uint256 value) external returns (uint256) {
+        try this.setAndRevert(value) {} catch {}
+        return entry;
+    }
+
+    function viewed() external view returns (uint256) {
+        return this.entry();
+    }
+
+    function delegated() external returns (uint256) {
+        (, bytes memory data) = address(new Reader()).delegatecall("");
+        return abi.decode(data, (uint256));
+    }
+
+    function overwritten(uint256 x, uint256 y) external returns (uint256 value) {
+        assembly {
+            tstore(x, 7)
+            value := tload(y)
+        }
+    }
+
+    function created() external returns (uint256) {
+        (, bytes memory data) = address(new Reader()).call("");
+        return abi.decode(data, (uint256));
+    }
+
+    function salted(bytes32 salt) external returns (uint256) {
+        (, bytes memory data) = address(new Reader{salt: salt}()).call("");
+        return abi.decode(data, (uint256));
+    }
+}
+
+contract Direct {
+    uint256 transient entry;
+
+    function reverted(uint256) external view returns (uint256) {
+        return entry;
+    }
+
+    function viewed() external view returns (uint256) {
+        return entry;
+    }
+
+    function delegated() external returns (uint256) {
+        new Reader();
+        return entry;
+    }
+
+    function overwritten(uint256 x, uint256 y) external view returns (uint256 value) {
+        assembly {
+            value := tload(y)
+        }
+        if (x == y) value = 7;
+    }
+
+    function created() external returns (uint256) {
+        new Reader();
+        return 0;
+    }
+
+    function salted(bytes32 salt) external returns (uint256) {
+        new Reader{salt: salt}();
+        return 0;
+    }
+}
+
+contract Swapped {
+    uint256 transient entry;
+
+    function reverted(uint256) external pure returns (uint256) {
+        return 0;
+    }
+
+    function viewed() external pure returns (uint256) {
+        return 0;
+    }
+
+    function delegated() external returns (uint256) {
+        new Reader();
+        return 0;
+    }
+
+    function overwritten(uint256 x, uint256 y) external pure returns (uint256) {
+        return x == y ? 7 : 0;
+    }
+
+    function created() external returns (uint256) {
+        new Reader();
+        return entry;
+    }
+
+    function salted(bytes32 salt) external returns (uint256) {
+        new Reader{salt: salt}();
+        return entry;
+    }
+}
+
+contract Guarded {
+    bool transient locked;
+    uint256 public total;
+
+    modifier nonReentrant() {
+        require(!locked);
+        locked = true;
+        _;
+        locked = false;
+    }
+
+    function add(uint256 amount) external nonReentrant returns (uint256) {
+        total += amount;
+        return total;
+    }
+}
+"#,
+    );
+    // Every frame at the contracts' account reads the same values, which reverts bring back, while
+    // accounts created in the call start with none.
+    let [frames, direct, swapped] = deployed_bytecodes(&mut cmd, ["Frames", "Direct", "Swapped"]);
+    for sig in [
+        "reverted(uint256)",
+        "viewed()",
+        "delegated()",
+        "overwritten(uint256,uint256)",
+        "created()",
+        "salted(bytes32)",
+    ] {
+        let args = ["--sig", sig, "--value", "0"];
+        assert_equivalent(&mut cmd, &frames, &direct, &args);
+        equivalence(&mut cmd, &frames, &swapped, &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it [..]depends on transient storage at entry
+
+"#]]);
+    }
+    // A lock in transient storage may be taken at entry, for both builds alike.
+    let [unoptimized] = deployed_bytecodes(&mut cmd, ["Guarded"]);
+    prj.update_config(|config| config.optimizer = Some(true));
+    let [optimized] = deployed_bytecodes(&mut cmd, ["Guarded"]);
+    assert_ne!(unoptimized, optimized);
+    assert_equivalent(&mut cmd, &unoptimized, &optimized, &[]);
+}
+
+#[forgetest]
 fn equivalence_deletes_self_destructed_accounts(prj: _, cmd: _) {
     // Before Cancun, a self-destructed account is deleted with its storage at transaction end:
     // `sstore(0, 42)` followed by `selfdestruct(address())` against `sstore(0, 42)`, `stop`.

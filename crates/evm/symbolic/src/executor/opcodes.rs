@@ -1093,6 +1093,9 @@ impl SymbolicExecutor {
                 }
             }
             opcode::TLOAD => {
+                if let Some(mode) = &mut self.equivalence {
+                    mode.uses_transient_storage = true;
+                }
                 let key = state.stack.pop()?;
                 let value = state.world.tload(&mut self.cx, state.storage_address, key);
                 state.stack.push(value)?;
@@ -1100,6 +1103,9 @@ impl SymbolicExecutor {
             opcode::TSTORE => {
                 if state.is_static {
                     return Ok(self.exceptional_halt(state));
+                }
+                if let Some(mode) = &mut self.equivalence {
+                    mode.uses_transient_storage = true;
                 }
                 let key = state.stack.pop()?;
                 let value = state.stack.pop()?;

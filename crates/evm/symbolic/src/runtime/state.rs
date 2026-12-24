@@ -3479,6 +3479,9 @@ pub(crate) struct SymbolicWorldState {
     /// abstracted. Must only be enabled together with `SymbolicExecutor::equivalence`, which gates
     /// executor-side harness interception identically.
     symbolic_accounts: bool,
+    /// Whether transient storage that the run did not write is unknown, as earlier calls of the
+    /// transaction may have written it. Otherwise, and in accounts created here, it is zero.
+    unknown_transient_storage: bool,
     /// Unknown external accounts whose code size or code hash was read, in first-seen order:
     /// `(address_word, account)` with `address_word` masked to 160 bits.
     symbolic_code_accounts: Vec<(SymExpr, Address)>,
@@ -3809,6 +3812,11 @@ impl SymbolicWorld {
         Arc::make_mut(&mut self.state).symbolic_accounts = true;
     }
 
+    /// Leaves the transient storage at the start of the current transaction's call unknown.
+    pub(crate) fn enable_unknown_transient_storage(&mut self) {
+        Arc::make_mut(&mut self.state).unknown_transient_storage = true;
+    }
+
     /// Records address words whose accounts have non-zero nonces during transaction execution.
     pub(crate) fn set_non_empty_nonce_words(&mut self, words: Vec<SymExpr>) {
         Arc::make_mut(&mut self.state).non_empty_nonce_words = words;
@@ -3843,7 +3851,12 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn tload(&self, cx: &mut SymCx, address: Address, key: SymExpr) -> SymExpr {
-        let base = SymExpr::zero(cx);
+        let base = if self.unknown_transient_storage && !self.created_accounts.contains(&address) {
+            let account = SymExpr::constant(cx, address_word(address));
+            unknown_function_word(cx, "transient_storage", vec![account, key.clone()])
+        } else {
+            SymExpr::zero(cx)
+        };
         StorageWrite::select_from(cx, &self.transient_storage, address, key, base)
     }
 
@@ -3859,6 +3872,7 @@ impl SymbolicWorld {
         let state = Arc::make_mut(&mut self.state);
         state.apply_pending_selfdestructs(cx);
         state.transient_storage.clear();
+        state.unknown_transient_storage = false;
         state.current_transaction_created_accounts.clear();
     }
 

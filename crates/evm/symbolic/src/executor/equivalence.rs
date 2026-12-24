@@ -139,10 +139,10 @@ impl SymbolicExecutor {
     ///
     /// Both codes run at one account from the same symbolic pre-state on shared symbolic calldata
     /// and a shared symbolic environment: sender, origin, call value, block values, gas price, blob
-    /// hashes, and the balances, code sizes and code hashes of accounts without known code. Each
-    /// program reads its own unconstrained `GAS`. Calls into unknown code are abstracted as one
-    /// fixed unknown function of their inputs, so equal calls of the two programs get equal
-    /// answers.
+    /// hashes, transient storage at entry, and the balances, code sizes and code hashes of accounts
+    /// without known code. Each program reads its own unconstrained `GAS`. Calls into unknown code
+    /// are abstracted as one fixed unknown function of their inputs, so equal calls of the two
+    /// programs get equal answers.
     ///
     /// The programs are equivalent when every pair of feasible paths agrees on success and on
     /// return or revert data and, when both succeed, on the emitted logs and on the storage,
@@ -173,18 +173,19 @@ impl SymbolicExecutor {
             max_returndata: input.max_returndata,
             reads_gas: false,
             reads_blob_hashes: false,
+            uses_transient_storage: false,
             unknown_transaction: false,
             ignore_out_of_gas: input.ignore_out_of_gas,
         });
         let mut completed_paths = 0;
         let mut result = self.run_equivalence_pass(&input, &mut completed_paths);
-        // A replay has no blob hashes, so the first pass reads them as zero and finds the
-        // differences that a replay confirms. Only programs that agree then and read a blob hash
-        // need the second pass, in which the hashes are unknown.
+        // A replay has no blob hashes and starts with empty transient storage, so the first pass
+        // reads both as zero and finds the differences that a replay confirms. Only programs that
+        // agree then and use either need the second pass, in which they are unknown.
         if matches!(result, Ok(None))
             && self.deferred_incomplete.is_none()
             && let Some(mode) = &mut self.equivalence
-            && mode.reads_blob_hashes
+            && (mode.reads_blob_hashes || mode.uses_transient_storage)
         {
             mode.reset_reads();
             mode.unknown_transaction = true;
@@ -197,6 +198,8 @@ impl SymbolicExecutor {
         let reads_gas = mode.is_some_and(|mode| mode.reads_gas);
         let reads_blob_hashes =
             mode.is_some_and(|mode| mode.unknown_transaction && mode.reads_blob_hashes);
+        let uses_transient_storage =
+            mode.is_some_and(|mode| mode.unknown_transaction && mode.uses_transient_storage);
         let stats = self.stats_with_paths(completed_paths);
         match result {
             Ok(Some(counterexample)) => SymbolicEquivalenceResult::Counterexample {
@@ -207,6 +210,7 @@ impl SymbolicExecutor {
                 unknown_calls: counterexample.unknown_calls,
                 reads_gas,
                 reads_blob_hashes,
+                uses_transient_storage,
                 reads_origin: counterexample.reads_origin,
                 unknown_codehash: counterexample.unknown_codehash,
                 stats,
@@ -576,6 +580,9 @@ impl SymbolicExecutor {
         root.persistent_accounts.clear();
         root.world.set_storage_layout(self.config.storage_layout);
         root.world.clear_transaction_scoped_state(cx);
+        if self.equivalence.is_some_and(|mode| mode.unknown_transaction) {
+            root.world.enable_unknown_transient_storage();
+        }
         root.world.install_code(input.address, code.clone());
         root.world.enable_symbolic_accounts();
         root.world.alias_symbolic_address(env.caller.clone(), input.sender);

@@ -535,8 +535,12 @@ pub enum SymbolicEquivalenceResult {
         /// Whether a path read `GAS`, which the model chooses freely.
         reads_gas: bool,
         /// Whether a path read a blob hash that the model chooses freely, while replay reads zero.
-        /// Such a counterexample is only returned when none exists with zero blob hashes.
+        /// Such a counterexample is only returned when none exists with zero blob hashes and empty
+        /// transient storage at entry.
         reads_blob_hashes: bool,
+        /// Whether a path read or wrote transient storage, whose values at entry the model chooses
+        /// freely, like blob hashes.
+        uses_transient_storage: bool,
         /// Whether a path read `ORIGIN`, which concrete replay equates to `env.caller`.
         reads_origin: bool,
         /// Whether the counterexample constrains `EXTCODEHASH` of unknown non-empty code to a
@@ -654,7 +658,10 @@ struct EquivalenceMode {
     reads_gas: bool,
     /// Whether a program read a blob hash.
     reads_blob_hashes: bool,
-    /// Whether the transaction's blob hashes are unknown instead of zero, as replay reads them.
+    /// Whether a program read or wrote transient storage, so that its values at entry may matter.
+    uses_transient_storage: bool,
+    /// Whether the transaction's blob hashes and what its earlier calls left in transient storage
+    /// are unknown instead of zero, as replay reads them.
     unknown_transaction: bool,
     /// Leave out inputs on which a program runs out of memory gas.
     ignore_out_of_gas: bool,
@@ -665,6 +672,7 @@ impl EquivalenceMode {
     const fn reset_reads(&mut self) {
         self.reads_gas = false;
         self.reads_blob_hashes = false;
+        self.uses_transient_storage = false;
     }
 }
 
