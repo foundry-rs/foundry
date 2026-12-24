@@ -1070,7 +1070,6 @@ impl SymbolicExecutor {
         Ok(SymBoolExpr::and(&mut self.cx, same))
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn materialize_equivalence(
         &mut self,
         input: &SymbolicEquivalenceInput<'_>,
