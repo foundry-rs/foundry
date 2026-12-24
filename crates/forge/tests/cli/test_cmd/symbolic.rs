@@ -16239,6 +16239,45 @@ contract SymbolicBranchModel {
     assert_eq!(stats["model_cache_hits"], 1, "{result}");
 }
 
+// A model of the path already satisfies one side of the next branch, so only the other side is
+// solved.
+#[forgetest_init]
+fn symbolic_reuses_path_model_for_branches(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicPathModel.t.sol",
+        r#"
+contract SymbolicPathModel {
+    function checkBits(uint16 x) public pure {
+        uint256 sum;
+        for (uint256 i; i < 4; ++i) {
+            if ((x >> i) & 1 == 1) sum += 1 << i;
+        }
+        assert(sum == x & 0xf);
+    }
+
+    function checkSigner(bytes32 a, bytes32 b, uint8 v, bytes32 r, bytes32 s) public pure {
+        address signer = ecrecover(a, v, r, s);
+        if (signer == address(0xBEEF) && a == b) assert(ecrecover(b, v, r, s) == signer);
+    }
+}
+"#,
+    );
+
+    let output = forge_stdout(&mut cmd, symbolic_contract_json("SymbolicPathModel"), true);
+    // The model leaves the second signer free, but equal inputs recover the same one.
+    let result = json_test_result(&output, "checkSigner(bytes32,bytes32,uint8,bytes32,bytes32)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    let result = json_test_result(&output, "checkBits(uint16)");
+    let stats = &result["symbolic"]["solver"]["stats"];
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    assert_eq!(stats["paths"], 16, "{result}");
+    // Only the first branch solves both sides, the other 14 branches and 16 assertions solve one.
+    assert!(
+        stats["solver_queries"].as_u64().is_some_and(|queries| queries <= 2 + 14 + 16),
+        "{result}"
+    );
+}
+
 #[forgetest_init]
 fn symbolic_rerun_runs_failed_checks(prj: _, cmd: _) {
     prj.add_test(
