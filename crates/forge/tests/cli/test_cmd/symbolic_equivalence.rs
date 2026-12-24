@@ -503,6 +503,38 @@ Error: equivalence check incomplete (Stuck): unsupported symbolic execution feat
     // A size beyond 64 bits runs out of gas before the limit check, `calldataload(0) > 2^64`.
     let out_of_gas_create = "0x5f35806801000000000000000010601257005b5f5ff000";
     assert_equivalent(&mut cmd, out_of_gas_create, "0x00", &ignore_oog);
+
+    // `returndatacopy(type(uint256).max, 0, 1)` halts on the empty return data before the
+    // out-of-range destination runs out of gas.
+    let copy_past_end =
+        "0x60015f7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff3e00";
+    equivalence(&mut cmd, copy_past_end, "0x00", &ignore_oog).assert_failure().stdout_eq(str![[
+        r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: reverted with no data
+  code-b: returned no data
+Explored [..]
+
+"#
+    ]]);
+    // A size beyond 64 bits runs out of gas first, `returndatacopy(0, 0, 2^64)`.
+    assert_equivalent(&mut cmd, "0x680100000000000000005f5f3e00", "0x00", &ignore_oog);
+
+    // `return staticcall(gas(), address(), 0, 1, 0, 0)` against `return 1`. The static frame, which
+    // has calldata, halts on the value of `call(gas(), 0, 1, type(uint256).max, 1, 0, 0)` before
+    // the out-of-range input runs out of gas.
+    let static_value = "0x366012575f5f60015f305afa5f5260205ff35b5f5f60015f1960015f5af100";
+    equivalence(&mut cmd, static_value, "0x60015f5260205ff3", &ignore_oog)
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
 }
 
 #[forgetest]

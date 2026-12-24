@@ -839,6 +839,10 @@ gas where the other doesn't is not equivalent; `--ignore-out-of-gas` leaves
 those inputs out, which compares the codes modulo gas as hevm and the Solidity
 optimizer do.
 
+With that flag, inputs on which an opcode halts for another reason before memory
+expands, such as a `RETURNDATACOPY` beyond the return data or a `CALL` that
+sends value in a static frame, are still compared.
+
 A counterexample is replayed through the concrete executor with the model's
 environment and pre-state—including zero-filled placeholder bytecode (or a
 23-byte EIP-7702 delegation designator for `tx.origin` on Prague+) and

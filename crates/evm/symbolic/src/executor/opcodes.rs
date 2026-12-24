@@ -337,7 +337,7 @@ impl SymbolicExecutor {
         self.guard_memory_access(state, worklist, valid_access)
     }
 
-    fn apply_memory_access_guard(
+    pub(super) fn apply_memory_access_guard(
         &mut self,
         state: &mut PathState,
         worklist: &mut VecDeque<PathState>,
@@ -906,12 +906,14 @@ impl SymbolicExecutor {
                 state.stack.push(size)?;
             }
             opcode::RETURNDATACOPY => {
+                // evm2 checks the return data range before memory expands, so the memory guard
+                // cannot drop an out-of-bounds copy as out of gas.
+                if let Some(outcome) = self.guard_returndata_copy_range(state, worklist)? {
+                    return Ok(outcome);
+                }
                 if let Some(outcome) =
                     self.guard_stack_memory_range(executor, state, worklist, 0, 2)?
                 {
-                    return Ok(outcome);
-                }
-                if let Some(outcome) = self.guard_returndata_copy_range(state, worklist)? {
                     return Ok(outcome);
                 }
                 let dest = state.stack.pop()?;
@@ -1684,6 +1686,18 @@ impl SymbolicExecutor {
         let size = &state.stack.peek(2)?.clone();
         self.ensure_gas_modeled(offset)?;
         self.ensure_gas_modeled(size)?;
+        // A size beyond the host word runs out of gas before the range is checked.
+        if state.upper_bound_usize(&mut self.cx, size).is_none() {
+            let size_fits = SymBoolExpr::cmp_word_const(
+                &mut self.cx,
+                SymCmpOp::Ule,
+                size,
+                U256::from(usize::MAX),
+            );
+            if let Some(outcome) = self.guard_memory_access(state, worklist, size_fits)? {
+                return Ok(Some(outcome));
+            }
+        }
         let return_data_len = state.return_data.len_word.clone();
         let offset_in_bounds = SymBoolExpr::cmp_word_expr(
             &mut self.cx,
