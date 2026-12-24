@@ -1,4 +1,4 @@
-use crate::utils::{http_provider, http_provider_with_signer};
+use crate::utils::{http_provider, http_provider_with_signer, zero_blob_sidecar};
 use alloy_consensus::{
     BlobTransactionSidecar, EthereumTxEnvelope, SidecarBuilder, SimpleCoder, Transaction,
     TxEip4844, proofs::calculate_transaction_root,
@@ -235,8 +235,7 @@ async fn cannot_exceed_six_blobs() {
 
     let provider = http_provider(&handle.http_endpoint());
 
-    let large_data = vec![1u8; DATA_GAS_PER_BLOB as usize * 6]; // 131072 is DATA_GAS_PER_BLOB and also BYTE_PER_BLOB
-    let sidecar = build_sidecar(&large_data);
+    let sidecar = zero_blob_sidecar(7);
     let tx = blob_tx(&provider, from, to, sidecar).await;
 
     let err = provider.send_transaction(tx).await.unwrap_err();
@@ -521,7 +520,7 @@ async fn simulate_v1_derives_blob_hashes_from_sidecars() {
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
     let contract = Address::with_last_byte(0x42);
-    let sidecar = build_sidecar(b"Hello World");
+    let sidecar = zero_blob_sidecar(1);
     let versioned_hash = sidecar.versioned_hash_for_blob(0).unwrap();
     let request = TransactionRequest::default()
         .with_from(accounts[0])
@@ -566,7 +565,7 @@ async fn call_defaults_blob_fee_cap_to_zero() {
     let blob_base_fee = U256::from(provider.get_blob_base_fee().await.unwrap());
     assert!(!blob_base_fee.is_zero());
 
-    let sidecar = build_sidecar(b"Hello World");
+    let sidecar = zero_blob_sidecar(1);
     let blob_call = TransactionRequest {
         from: Some(accounts[0]),
         to: Some(contract.into()),
@@ -622,7 +621,7 @@ async fn simulate_v1_defaults_blob_fee_cap_to_zero() {
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
     let contract = Address::with_last_byte(0x42);
-    let sidecar = build_sidecar(b"Hello World");
+    let sidecar = zero_blob_sidecar(1);
     let request = TransactionRequest {
         from: Some(accounts[0]),
         to: Some(contract.into()),
@@ -758,7 +757,7 @@ async fn simulate_v1_only_accounts_blobs_for_canonical_eip4844_transactions() {
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
     let wallets = handle.dev_wallets().collect::<Vec<_>>();
-    let sidecar = build_sidecar(b"Hello World");
+    let sidecar = zero_blob_sidecar(1);
     let authorization =
         Authorization { chain_id: U256::from(31337), address: accounts[2], nonce: 0 };
     let signature = wallets[1].sign_hash_sync(&authorization.signature_hash()).unwrap();
@@ -788,7 +787,7 @@ async fn simulate_v1_uses_canonical_blob_transaction_root() {
     let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
-    let sidecar = build_sidecar(b"Hello World");
+    let sidecar = zero_blob_sidecar(1);
     let request = TransactionRequest {
         from: Some(accounts[0]),
         to: Some(accounts[1].into()),
@@ -817,7 +816,7 @@ async fn simulate_v1_rejects_cumulative_blob_gas_overflow() {
     let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
-    let sidecar = build_sidecar(b"Hello World");
+    let sidecar = zero_blob_sidecar(1);
     let versioned_hash = sidecar.versioned_hash_for_blob(0).unwrap();
     let full_request = TransactionRequest {
         from: Some(accounts[0]),
@@ -862,7 +861,7 @@ async fn simulate_v1_uses_bpo_blob_gas_limits() {
         let (_api, handle) = spawn(node_config).await;
         let provider = http_provider(&handle.http_endpoint());
         let accounts = provider.get_accounts().await.unwrap();
-        let sidecar = build_sidecar(b"Hello World");
+        let sidecar = zero_blob_sidecar(1);
         let versioned_hash = sidecar.versioned_hash_for_blob(0).unwrap();
         let request = |blob_count| TransactionRequest {
             from: Some(accounts[0]),
@@ -909,7 +908,7 @@ async fn simulate_v1_updates_blob_schedule_at_bpo_timestamp() {
     let (_api, handle) = spawn(node_config).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
-    let sidecar = build_sidecar(b"Hello World");
+    let sidecar = zero_blob_sidecar(1);
     let versioned_hash = sidecar.versioned_hash_for_blob(0).unwrap();
     let request = |blob_count| TransactionRequest {
         from: Some(accounts[0]),
@@ -942,7 +941,7 @@ async fn simulate_v1_advances_excess_blob_gas() {
     let (_api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
     let provider = http_provider(&handle.http_endpoint());
     let accounts = provider.get_accounts().await.unwrap();
-    let sidecar = build_sidecar(b"Hello World");
+    let sidecar = zero_blob_sidecar(1);
     let versioned_hash = sidecar.versioned_hash_for_blob(0).unwrap();
     let request = |blob_count| TransactionRequest {
         from: Some(accounts[0]),
@@ -999,7 +998,7 @@ async fn estimate_gas_reserves_blob_fee() {
 
     // A sidecar-only request reserves the blob fee for the hashes its sidecar commits to. Input
     // data keeps it off the plain transfer path, so the balance caps the estimate.
-    let sidecar = build_sidecar(b"Hello World");
+    let sidecar = zero_blob_sidecar(1);
     let tx = TransactionRequest {
         max_fee_per_blob_gas: Some(2_000_000_000),
         blob_versioned_hashes: None,
@@ -1034,7 +1033,7 @@ async fn legacy_blob_call_runs_at_gas_price() {
     api.anvil_set_code(contract, Bytes::from_static(&[0x3a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]))
         .await
         .unwrap();
-    let sidecar = build_sidecar(b"Hello World");
+    let sidecar = zero_blob_sidecar(1);
     let gas_price = 2_000_000_000u128;
     let request = WithOtherFields::new(TransactionRequest {
         from: Some(accounts[0]),
@@ -1100,7 +1099,7 @@ async fn rejects_blob_fee_cap_without_blob_hashes() {
         max_fee_per_blob_gas: Some(1),
         ..Default::default()
     };
-    let sidecar = build_sidecar(b"Hello World");
+    let sidecar = zero_blob_sidecar(1);
     let empty_sidecar = BlobTransactionSidecar::new(vec![], vec![], vec![]);
     let all = ["eth_call", "eth_estimateGas", "eth_createAccessList"].as_slice();
 

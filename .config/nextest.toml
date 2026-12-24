@@ -77,7 +77,7 @@ retries = 0
 # The CI profile inherits the default filters, retries, timeouts, and groups.
 # Start the long tail before the short tests so it does not keep the runner idle at the end.
 [[profile.ci.overrides]]
-filter = "package(=forge) & binary(=cli) & (test(=test_cmd::testdata) | test(=test_cmd::symbolic_parity::halmos::minivat_linear_smoke_parity) | test(=test_cmd::symbolic_parity::openzeppelin::erc721_unique_ownership_passes) | test(=test_cmd::symbolic_invariant::symbolic_transient_storage_clears_between_sequence_steps))"
+filter = "(package(=forge) & binary(=cli) & (test(=test_cmd::testdata) | test(=test_cmd::symbolic_memory::symbolic_memory_returned_bytes_decode_resolves_locally) | test(=verify_bytecode::can_verify_bytecode_tempo_aa_deployments))) | (package(=foundry-evm-symbolic) & test(=runtime::solver::smt::int::tests::int_encoding_matches_bit_vectors_on_boundary_operands))"
 priority = 100
 
 # Let nextest queue these instead of occupying several test slots waiting for the same Cargo lock.

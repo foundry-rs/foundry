@@ -3246,6 +3246,7 @@ contract OverwriteStorageRegression is StorageRegressionBase {
 fn symbolic_emits_handler_assertion_regression(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.invariant.fail_on_revert = false;
+        config.invariant.runs = 0;
     });
     prj.add_test(
         "SymbolicRegressionHandler.t.sol",
@@ -3309,6 +3310,8 @@ contract SymbolicRegressionHandler is Test {
 fn symbolic_emits_multiple_handler_assertion_regressions(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.invariant.fail_on_revert = false;
+        // The symbolic run finds one of the bugs. The fixture leads the campaign to the other.
+        config.invariant.runs = 4;
     });
     prj.add_test(
         "SymbolicRegressionMultipleHandlers.t.sol",
@@ -3340,6 +3343,7 @@ contract SymbolicRegressionMultipleHandlersSecond {
 contract SymbolicRegressionMultipleHandlers is Test {
     SymbolicRegressionMultipleHandlersFirst first;
     SymbolicRegressionMultipleHandlersSecond second;
+    uint256[] public fixture_x = [7, 11];
 
     function setUp() public {
         first = new SymbolicRegressionMultipleHandlersFirst();

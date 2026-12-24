@@ -4245,7 +4245,8 @@ contract InvariantMetricsTest is Test {
    "#,
     );
 
-    let output = cmd.args(["test", "--json"]).assert_success();
+    // The campaign keeps every worker busy until its timeout, so do not start one per core.
+    let output = cmd.args(["test", "--json", "-j2"]).assert_success();
     serde_json::from_slice::<serde_json::Value>(&output.get_output().stdout).unwrap();
     output.stderr_eq(str![[r#"
 ...

@@ -2,12 +2,11 @@
 
 use crate::{
     abi::{Multicall, SimpleStorage, VendingMachine},
-    utils::{connect_pubsub_with_wallet, http_provider, http_provider_with_signer},
+    utils::{
+        connect_pubsub_with_wallet, http_provider, http_provider_with_signer, zero_blob_sidecar,
+    },
 };
-use alloy_consensus::{
-    BlobTransactionSidecar, SidecarBuilder, SignableTransaction, SimpleCoder, Transaction,
-    TxEip1559,
-};
+use alloy_consensus::{SignableTransaction, Transaction, TxEip1559};
 use alloy_network::{
     AnyRpcHeader, EthereumWallet, ReceiptResponse, TransactionBuilder, TransactionBuilder4844,
     TxSignerSync,
@@ -1308,12 +1307,6 @@ async fn test_fill_transaction_fills_nonce() {
     assert_eq!(filled.tx.nonce(), 1);
 }
 
-fn dummy_blob_sidecar() -> BlobTransactionSidecar {
-    let mut builder = SidecarBuilder::<SimpleCoder>::new();
-    builder.ingest(b"dummy blob");
-    builder.build().unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fill_transaction_eip4844_blob_fee() {
     let node_config = NodeConfig::test().with_hardfork(Some(EthereumHardfork::Cancun.into()));
@@ -1323,7 +1316,7 @@ async fn test_fill_transaction_eip4844_blob_fee() {
 
     // EIP-4844 blob transaction with sidecar but no blob fee
     let mut tx_req = TransactionRequest::default().with_from(from).with_to(Address::random());
-    tx_req.sidecar = Some(dummy_blob_sidecar().into());
+    tx_req.sidecar = Some(zero_blob_sidecar(1).into());
     tx_req.transaction_type = Some(3); // EIP-4844
 
     let filled = api.fill_transaction(WithOtherFields::new(tx_req)).await.unwrap();
@@ -1350,7 +1343,7 @@ async fn test_fill_transaction_eip4844_preserves_blob_fee() {
         .with_from(from)
         .with_to(Address::random())
         .with_max_fee_per_blob_gas(provided_blob_fee);
-    tx_req.sidecar = Some(dummy_blob_sidecar().into());
+    tx_req.sidecar = Some(zero_blob_sidecar(1).into());
     tx_req.transaction_type = Some(3); // EIP-4844
 
     let filled = api.fill_transaction(WithOtherFields::new(tx_req)).await.unwrap();

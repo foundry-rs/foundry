@@ -1,3 +1,4 @@
+use alloy_consensus::{Blob, BlobTransactionSidecar, Bytes48};
 use alloy_network::{Ethereum, EthereumWallet};
 use alloy_provider::{
     Identity, RootProvider, builder,
@@ -63,4 +64,18 @@ pub async fn ipc_provider_with_wallet(
     ProviderBuilder::new(ipc_endpoint)
         .build_with_wallet(wallet)
         .expect("failed to build Alloy IPC provider with signer")
+}
+
+/// Returns a valid sidecar with `count` all-zero blobs.
+///
+/// The commitment and the proof of such a blob are the point at infinity. Computing them would load
+/// the KZG trusted setup, which takes seconds in debug builds, in every test process.
+pub fn zero_blob_sidecar(count: usize) -> BlobTransactionSidecar {
+    let mut infinity = Bytes48::ZERO;
+    infinity[0] = 0xc0;
+    BlobTransactionSidecar::new(
+        vec![Blob::ZERO; count],
+        vec![infinity; count],
+        vec![infinity; count],
+    )
 }
