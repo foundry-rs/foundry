@@ -795,7 +795,7 @@ fn should_check_invariant(accepted: usize, check_interval: u32, is_optimization:
 fn accumulate_evm(dst: &mut EvmShowmap, src: Option<&HitMaps>) {
     let Some(maps) = src else { return };
     for (hash, hitmap) in maps.iter() {
-        for (pc, hits) in hitmap.iter() {
+        for (pc, hits) in hitmap.instruction_hits().iter() {
             let slot = dst.entry((*hash, pc)).or_default();
             *slot = slot.saturating_add(hits as u64);
         }

@@ -2908,6 +2908,7 @@ mod tests {
             Some(Instant::now()),
         );
         executor.inspector_mut().set_execution_cancellation(cancellation);
+        executor.inspector_mut().collect_line_coverage(true);
 
         let target = Address::repeat_byte(0x11);
         executor.set_code(target, Bytecode::new_raw(Bytes::from_static(code))).unwrap();
@@ -2931,7 +2932,12 @@ mod tests {
     #[test]
     fn campaign_deadline_is_polled_at_calls() {
         // PUSH0 x5; ADDRESS; GAS; CALL; STOP calls itself without a jump until the call stops.
-        assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+        let result =
+            assert_campaign_deadline(&[0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x00]);
+        // Line coverage does not count the call that did not run.
+        let coverage = result.line_coverage.unwrap();
+        let hits = coverage.values().map(|map| map.instruction_hits().iter().collect::<Vec<_>>());
+        assert_eq!(hits.collect::<Vec<_>>(), [(0..7).map(|pc| (pc, 1)).collect::<Vec<_>>()]);
     }
 
     #[test]

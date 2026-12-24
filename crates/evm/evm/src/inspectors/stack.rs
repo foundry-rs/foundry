@@ -1964,8 +1964,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
     /// Stops the frame because the execution was cancelled.
     #[cold]
     #[inline(never)]
-    const fn cancel_execution(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
+    fn cancel_execution(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         self.inner.execution_cancelled = true;
+        if let Some(line_coverage) = self.line_coverage() {
+            line_coverage.stop_before(interp);
+        }
         interp.set_stop(InstrStop::Stop);
     }
 
@@ -1977,9 +1980,9 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
     fn step_hooks(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         let opcode = interp.opcode();
         if self.inner.hooked_steps.contains(opcode) {
-            // Line coverage steps every opcode, so most of them reach only its hook. This mirrors
-            // what `step_hooks_slow` does for such an opcode. While a storage hook can run, the
-            // cheatcodes step every opcode, so none of them comes here.
+            // Most `JUMPDEST`s and `JUMPI`s that line coverage steps reach only its hook. This
+            // mirrors what `step_hooks_slow` does for such an opcode. While a storage hook can run,
+            // the cheatcodes step every opcode, so none of them comes here.
             let inner = &mut *self.inner;
             if !inner.line_coverage_slow_steps.contains(opcode)
                 && let Some(line_coverage) = inner.line_coverage.as_deref_mut()
@@ -2099,8 +2102,25 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             && let Some((cheats, backend, inner)) = self.cheats_and_backend()
         {
             crate::utils::cold_path();
+            let ran = interp.result().is_ok();
             cheats.step_end_hook(interp, backend, inner);
+            // A failed `expectEmit` or storage hook stops the frame after the instruction, when
+            // the interpreter is already at the next one.
+            if ran
+                && interp.result().is_err()
+                && let Some(line_coverage) = self.line_coverage()
+            {
+                line_coverage.stop_before(interp);
+            }
         }
+    }
+
+    /// Returns the line coverage inspector if it covers the running frame, which it does not for
+    /// the frames that a storage hook runs.
+    fn line_coverage(&mut self) -> Option<&mut LineCoverageCollector> {
+        let storage_hook_active =
+            self.cheatcodes.as_deref().is_some_and(Cheatcodes::is_storage_hook_active);
+        self.inner.line_coverage.as_deref_mut().filter(|_| !storage_hook_active)
     }
 
     /// Reads the opcodes the cheatcodes and the other step inspectors step again.
@@ -2307,6 +2327,12 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
 
     fn step_end(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         self.step_end_inlined(interp);
+    }
+
+    fn frame_end(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
+        if let Some(line_coverage) = self.line_coverage() {
+            Inspector::<TypesFor<FEN>>::frame_end(line_coverage, interp);
+        }
     }
 
     fn log(&mut self, log: &Log, host: &mut FoundryEvmFor<'_, FEN>) {
