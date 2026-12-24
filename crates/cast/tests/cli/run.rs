@@ -1549,6 +1549,19 @@ async fn cast_run_upstream_tx_through_amsterdam_fork(cmd: _) {
     }
 }
 
+// A Tempo hardfork must not replay an Ethereum transaction with Tempo's rules.
+#[casttest]
+async fn cast_run_hardfork_of_other_network(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    let hash = B256::ZERO.to_string();
+    cmd.args(["run", &hash, "--rpc-url", &handle.http_endpoint(), "--hardfork", "tempo:T8"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: hardfork `tempo:T8` conflicts with network config `ethereum`
+
+"#]]);
+}
+
 // Prefix transactions from system senders replay only with `--replay-system-txes`, which the
 // target observes: here a HyperEVM-style system transfer funds the account it reads and stores.
 #[casttest]

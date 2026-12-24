@@ -445,6 +445,61 @@ Error: hardfork `Shanghai` conflicts with network config `tempo`
     ]]);
 }
 
+// tests that `cast call --trace --hardfork` rejects a hardfork that doesn't belong to the network
+// that executes the call without it.
+#[casttest]
+async fn cast_call_trace_hardfork_of_other_network(prj: _, cmd: _) {
+    // Without `anvil_nodeInfo`, only the chain ID identifies the network.
+    let node = async |config: NodeConfig, chain_id: u64| {
+        let (_, handle) = anvil::spawn(config.with_chain_id(Some(chain_id))).await;
+        let rpc = handle.http_endpoint();
+        (handle, spawn_rpc_proxy_method_not_found_before(rpc, "anvil_nodeInfo", usize::MAX).await)
+    };
+    let (_, anvil) = anvil::spawn(NodeConfig::test()).await;
+    let (_mainnet, mainnet_rpc) = node(NodeConfig::test(), 1).await;
+    let (_unknown, unknown_rpc) = node(NodeConfig::test_tempo(), 98_765_432).await;
+
+    let token = PATH_USD_ADDRESS.to_string();
+    let mut call = |rpc: &str, args: &[&str]| {
+        cmd.cast_fuse()
+            .current_dir(prj.root())
+            .args(["call", &token, "decimals()(uint8)", "--trace", "--rpc-url", rpc])
+            .args(["--hardfork", "tempo:T8"])
+            .args(args)
+            .assert()
+    };
+
+    for rpc in [&anvil.http_endpoint(), &mainnet_rpc] {
+        call(rpc, &[]).failure().stderr_eq(str![[r#"
+Error: hardfork `tempo:T8` conflicts with network config `ethereum`
+
+"#]]);
+    }
+
+    // The network is unknown, selected with `--chain`, or configured.
+    for (rpc, args, configured) in [
+        (&unknown_rpc, &[][..], false),
+        (&anvil.http_endpoint(), &["--chain", "4217"], false),
+        (&anvil.http_endpoint(), &[], true),
+    ] {
+        if configured {
+            prj.update_config(|config| {
+                config.networks = foundry_evm_networks::NetworkConfigs::with_tempo();
+            });
+        }
+        call(rpc, args).success().stdout_eq(str![[r#"
+Traces:
+  [..] PathUSD::decimals()
+    └─ ← [Return] 6
+
+
+Transaction successfully executed.
+[GAS]
+
+"#]]);
+    }
+}
+
 // tests that `cast call --trace` executes the call with the configured gas limit or the limit given
 // via `--gas-limit` rather than running with an unbounded gas limit.
 // <https://github.com/foundry-rs/foundry/issues/15357>
