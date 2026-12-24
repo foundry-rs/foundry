@@ -5,7 +5,7 @@
 
 use super::{
     ConstraintContext, IntervalWalk, SymBinOp, SymBoolExpr, SymBoolExprKind, SymCmpOp, SymExpr,
-    SymExprKind, U256, WordInterval, euclidean_sum_dividend, rounded_down_dividend,
+    SymExprKind, U256, WordInterval, euclidean_sum_dividend, literal_order, rounded_down_dividend,
 };
 
 /// `anchor - below <= rounded <= anchor + above` over mathematical integers.
@@ -571,13 +571,8 @@ impl ConstraintContext {
         walk: &mut IntervalWalk,
     ) -> bool {
         self.facts.iter().any(|fact| {
-            let (scaled_small, scaled_large) = match fact.kind() {
-                SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right) => (left, right),
-                SymBoolExprKind::Not(inner) => match inner.kind() {
-                    SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => (right, left),
-                    _ => return false,
-                },
-                _ => return false,
+            let Some((scaled_small, scaled_large, _)) = literal_order(fact) else {
+                return false;
             };
             let (Some(k), Some(l)) = (
                 scaled_small.other_operand(SymBinOp::Mul, small),
@@ -701,16 +696,7 @@ impl ConstraintContext {
         }
         // Whether another conjunct asserts `x <= y`, including strict `<`.
         let asserted = |accept: &dyn Fn(&SymExpr, &SymExpr) -> bool| {
-            self.facts.iter().any(|fact| match fact.kind() {
-                SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right) => {
-                    accept(left, right)
-                }
-                SymBoolExprKind::Not(inner) => matches!(
-                    inner.kind(),
-                    SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) if accept(right, left)
-                ),
-                _ => false,
-            })
+            self.facts.iter().filter_map(literal_order).any(|(left, right, _)| accept(left, right))
         };
         // `a + b` must not wrap for `a + b <= k` to hold over the integers: from value ranges, or
         // from a checked addition's `b <= ~a` guard, which older compilers write as `b <= MAX - a`.
