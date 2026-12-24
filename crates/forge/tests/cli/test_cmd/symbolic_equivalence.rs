@@ -4062,6 +4062,13 @@ contract ReadsAfterCall is Distinct {
         return target.code.length;
     }
 
+    function paysPrecompile(address target) external payable returns (bool r) {
+        uint256 before = address(4).balance;
+        require(before < 1e30);
+        assembly { r := call(gas(), target, 1, 0, 0, 0, 0) }
+        return r && target == address(4) && address(4).balance == before + 1;
+    }
+
     function hoistedCheck(address target, address factory) external distinct(target, factory) {
         assembly {
             if iszero(extcodesize(target)) { revert(0, 0) }
@@ -4240,6 +4247,12 @@ contract AssumesUnchanged is Distinct {
         return 0;
     }
 
+    function paysPrecompile(address target) external payable returns (bool) {
+        require(address(4).balance < 1e30);
+        assembly { pop(call(gas(), target, 1, 0, 0, 0, 0)) }
+        return false;
+    }
+
     function hoistedCheck(address target, address factory) external distinct(target, factory) {
         assembly {
             pop(call(gas(), factory, 0, 0, 0, 0, 0))
@@ -4339,6 +4352,19 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
 
 "#]]);
     }
+
+    // A symbolic target may be a known account, whose balance the call then changes.
+    equivalence(&mut cmd, &reads, &assumes, &args("paysPrecompile(address)"))
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+  args:   (0x0000000000000000000000000000000000000004)
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
 
     // Deployed code neither changes nor goes away within a transaction, and none appears at an
     // account with a nonce, such as the sender. Self-destructing sends away the whole balance, a
