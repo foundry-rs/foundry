@@ -1,14 +1,17 @@
 //! Tests for commands using the preprocessed cache.
 
 use alloy_primitives::keccak256;
+use forge::workspace::copy_dir_recursive;
 use foundry_common::fs::read_json_file;
-use foundry_compilers::artifacts::{
-    ConfigurableContractArtifact, EvmVersion, remappings::Remapping,
+use foundry_compilers::{
+    artifacts::{ConfigurableContractArtifact, EvmVersion, remappings::Remapping},
+    cache::CompilerCache,
+    multi::MultiCompilerSettings,
 };
 use foundry_config::{CompilationRestrictions, SettingsOverrides};
 use foundry_test_utils::util::OutputExt;
 use itertools::Itertools;
-use std::fs;
+use std::{fs, path::Path};
 
 #[cfg(unix)]
 use foundry_compilers::{
@@ -6129,4 +6132,111 @@ Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
         config.always_use_create_2_factory = true;
     });
     cmd.forge_fuse().args(["test"]).assert_failure().stdout_eq(expected);
+}
+
+// Copying a project with its preprocessed cache must keep mock invalidation working.
+#[forgetest]
+fn preprocess_copied_project_invalidates_mocks(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.dynamic_test_linking = true;
+    });
+
+    prj.add_source(
+        "Base.sol",
+        r#"
+contract Base {
+    function baseVal() external pure returns (uint256) {
+        return 1;
+    }
+}
+"#,
+    );
+    prj.add_source(
+        "Other.sol",
+        r#"
+contract Other {
+    function val() external pure returns (uint256) {
+        return 1;
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Harness.sol",
+        r#"
+import {Base} from "../src/Base.sol";
+import {Other} from "../src/Other.sol";
+
+contract Harness is Base {
+    function deployOther() external returns (uint256) {
+        return new Other().val();
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "Harness.t.sol",
+        r#"
+import {Harness} from "./Harness.sol";
+
+contract HarnessTest {
+    function test_val() external {
+        Harness harness = new Harness();
+        require(harness.deployOther() == 1, "expected 1");
+    }
+}
+"#,
+    );
+
+    cmd.args(["test"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 1 test for test/Harness.t.sol:HarnessTest
+[PASS] test_val() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // Mock paths persisted in the cache must be relative to the project root.
+    let cache = read_json_file::<CompilerCache<MultiCompilerSettings>>(prj.cache()).unwrap();
+    assert!(cache.mocks.contains(&Path::new("test").join("Harness.sol")));
+    assert!(cache.mocks.iter().all(|path| path.is_relative()));
+
+    // Copy the full project, including `cache/` and `out/`, into a new directory.
+    let copied = tempfile::tempdir().unwrap();
+    copy_dir_recursive(prj.root(), copied.path()).unwrap();
+
+    // Without changes, the copied cache stays warm.
+    cmd.forge_fuse().cmd().current_dir(copied.path());
+    cmd.args(["test"]).assert_success().stdout_eq(str![[r#"
+No files changed, compilation skipped
+
+Ran 1 test for test/Harness.t.sol:HarnessTest
+[PASS] test_val() ([GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // Edit `src/Other.sol`'s body while keeping its interface identical.
+    fs::write(
+        copied.path().join("src/Other.sol"),
+        r#"// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+contract Other {
+    function val() external pure returns (uint256) {
+        return 2;
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    cmd.forge_fuse().cmd().current_dir(copied.path());
+    cmd.args(["test"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/Harness.t.sol:HarnessTest
+[FAIL: expected 1] test_val() ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }
