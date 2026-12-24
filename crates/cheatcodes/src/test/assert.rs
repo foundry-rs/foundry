@@ -945,15 +945,15 @@ impl FailureTrace {
     }
 }
 
-/// Records where a call failed, cheaply enough to run during campaigns, so a replay of the same
-/// input can be checked to fail the same way, unlike its revert data, exit reason and gas, which
-/// other failure paths can reproduce.
+/// Records where a call failed, so a replay of the same input can be checked to fail the same way,
+/// unlike its revert data, exit reason and gas, which other failure paths can reproduce.
+/// [`Self::for_replays_from_same_state`] is cheap enough to run during campaigns.
 ///
-/// Unlike [`FailureTrace`], sites include values such as return labels, so only runs of the same
+/// Unlike `FailureTrace`, sites include values such as return labels, so only runs of the same
 /// input are comparable.
 #[derive(Clone, Debug, Default)]
 pub struct FailureProvenance {
-    /// Frame index and site of the `REVERT` or `INVALID` instruction about to end a frame.
+    /// Frame index and site of the `REVERT` or `INVALID` instruction that ended a frame.
     pending_revert: Option<(usize, B256)>,
     /// Identity of the failed assertion made by the cheatcode call in progress.
     pub(crate) pending_assertion: Option<B256>,
@@ -972,11 +972,36 @@ pub struct FailureProvenance {
     /// Pc of the latest `JUMPI` of each frame in progress, taken or not, by the depth
     /// [`Self::record_revert`] receives.
     jumpis: Vec<usize>,
+    /// See [`Self::for_replays_from_same_state`].
+    replayed_from_same_state: bool,
+    /// Whether the call used a cheatcode that can give a replay another result.
+    used_host: bool,
 }
 
 impl FailureProvenance {
-    /// Returns the site of the instruction about to execute: the executing address, code and pc,
-    /// and the stack values that look like return labels of internal functions.
+    /// Records provenances to compare with those of replays from the same state, with the same
+    /// seed for the cheatcodes.
+    ///
+    /// Such a replay takes the same branches until a cheatcode gives it another result, for
+    /// example because it reads a file that changed. Branches are only recorded from the first
+    /// cheatcode that can do so, since stepping them slows down every frame.
+    pub fn for_replays_from_same_state() -> Self {
+        Self { replayed_from_same_state: true, ..Default::default() }
+    }
+
+    /// Records the branches of the rest of the call, which used a cheatcode that can give a replay
+    /// another result.
+    pub(crate) const fn use_host(&mut self) {
+        self.used_host = true;
+    }
+
+    /// Returns whether [`Self::record_jumpi`] needs the next branch.
+    pub(crate) const fn records_branches(&self) -> bool {
+        self.used_host || !self.replayed_from_same_state
+    }
+
+    /// Returns the site of the instruction a frame is at: the executing address, code and pc, and
+    /// the stack values that look like return labels of internal functions.
     fn site<FEN: FoundryEvmNetwork>(interpreter: &InterpreterFor<'_, '_, FEN>) -> B256 {
         let mut preimage = Vec::new();
         Self::site_preimage::<FEN>(interpreter, &mut preimage);
@@ -999,23 +1024,26 @@ impl FailureProvenance {
         }
     }
 
-    /// Records the site of the `REVERT` or `INVALID` instruction about to execute in the frame at
-    /// `depth`.
+    /// Records the site of the `REVERT` or `INVALID` instruction that ended the frame at `depth`.
     pub(crate) fn record_revert<FEN: FoundryEvmNetwork>(
         &mut self,
         interpreter: &InterpreterFor<'_, '_, FEN>,
         depth: usize,
     ) {
         // The optimizer shares revert blocks between checks, which the frame's latest branch
-        // tells apart.
+        // tells apart. It is unknown if no branch was recorded.
         let jumpi = self.jumpis.get(depth).copied().unwrap_or_default();
         let site = Self::site::<FEN>(interpreter);
         self.pending_revert =
             Some((depth, keccak256([site.as_slice(), &jumpi.to_be_bytes()].concat())));
     }
 
-    /// Records the `JUMPI` about to execute at `pc` in the frame at `depth`.
+    /// Records the `JUMPI` about to execute at `pc` in the frame at `depth`, if
+    /// [`Self::records_branches`].
     pub(crate) fn record_jumpi(&mut self, depth: usize, pc: usize) {
+        if !self.records_branches() {
+            return;
+        }
         if self.jumpis.len() <= depth {
             self.jumpis.resize(depth + 1, 0);
         }
@@ -1087,7 +1115,9 @@ impl FailureProvenance {
 
     /// Returns the provenance of the finished call, if known, and starts recording the next call.
     pub fn take(&mut self) -> Option<B256> {
-        let this = std::mem::take(self);
+        let next =
+            Self { replayed_from_same_state: self.replayed_from_same_state, ..Default::default() };
+        let this = std::mem::replace(self, next);
         (!this.unknown).then_some(this.hash)
     }
 

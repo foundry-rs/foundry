@@ -19,7 +19,8 @@ use evm2::{
 };
 use eyre::WrapErr;
 use foundry_cheatcodes::{
-    CheatcodeAnalysis, CheatcodesBackend, CheatcodesExecutor, Wallets, message_result,
+    CheatcodeAnalysis, CheatcodesBackend, CheatcodesExecutor, FailureProvenance, Wallets,
+    message_result,
 };
 use foundry_common::{compile::Analysis, sh_warn};
 use foundry_config::FuzzCorpusConfig;
@@ -949,12 +950,24 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
     /// Set whether to record the failure provenance of each call, see
     /// [`RawCallResult::failure_provenance`](crate::executors::RawCallResult::failure_provenance).
     ///
-    /// Only steps `JUMPI`, `REVERT` and `INVALID` and hashes the site of each call, so it can stay
-    /// set during campaigns.
+    /// Steps every `JUMPI`, which [`Self::collect_campaign_failure_provenance`] avoids.
     #[inline]
     pub fn collect_failure_provenance(&mut self, yes: bool) {
         if let Some(cheatcodes) = &mut self.cheatcodes {
             cheatcodes.failure_provenance = yes.then(Default::default);
+        }
+    }
+
+    /// Like [`Self::collect_failure_provenance`], for a campaign that replays its failures from
+    /// the state and with the seed they had, see
+    /// [`FailureProvenance::for_replays_from_same_state`].
+    ///
+    /// Steps no opcode unless the call uses a cheatcode that can give a replay another result, so
+    /// it can stay set during the campaign.
+    #[inline]
+    pub fn collect_campaign_failure_provenance(&mut self) {
+        if let Some(cheatcodes) = &mut self.cheatcodes {
+            cheatcodes.failure_provenance = Some(FailureProvenance::for_replays_from_same_state());
         }
     }
 
@@ -2127,8 +2140,8 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
     fn refresh_cheat_steps(&mut self) {
         let cheats = self.cheatcodes.as_deref();
         let hook_steps = cheats.map_or(OpcodeSet::EMPTY, Cheatcodes::hook_steps);
-        let records_branches = !hook_steps.contains(op::JUMPI)
-            && cheats.is_some_and(|cheats| cheats.failure_provenance.is_some());
+        let records_branches =
+            !hook_steps.contains(op::JUMPI) && cheats.is_some_and(Cheatcodes::records_branches);
         let inner = &mut *self.inner;
         inner.cheat_steps = hook_steps;
         inner.cheat_records_branches = records_branches;
@@ -2332,6 +2345,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
     fn frame_end(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
         if let Some(line_coverage) = self.line_coverage() {
             Inspector::<TypesFor<FEN>>::frame_end(line_coverage, interp);
+        }
+        if let Some(cheats) = self.cheatcodes.as_deref_mut() {
+            cheats.frame_end_hook(interp);
         }
     }
 
@@ -3302,10 +3318,7 @@ mod tests {
         );
         stack.cheatcodes.as_mut().unwrap().recording_accesses = false;
         stack.collect_failure_provenance(true);
-        assert_eq!(
-            slow_steps(&mut stack),
-            set(&[op::JUMPI, op::REVERT, op::INVALID, op::EXTCODESIZE])
-        );
+        assert_eq!(slow_steps(&mut stack), set(&[op::JUMPI, op::REVERT, op::EXTCODESIZE]));
 
         // Another inspector without a `step_end` hook takes every opcode.
         stack.collect_edge_coverage(true);
@@ -3335,10 +3348,11 @@ mod tests {
         stack.collect_failure_identity(false);
         assert_eq!(steps(&mut stack), OpcodeSet::EMPTY);
 
-        // Recording failure provenance only steps the instructions that end a frame early and the
-        // branches that lead to them.
+        // Recording failure provenance only steps branches, and nothing in a fuzz campaign.
         stack.collect_failure_provenance(true);
-        assert_eq!(steps(&mut stack), set(&[op::JUMPI, op::REVERT, op::INVALID]));
+        assert_eq!(steps(&mut stack), set(&[op::JUMPI]));
+        stack.collect_campaign_failure_provenance();
+        assert_eq!(steps(&mut stack), OpcodeSet::EMPTY);
         stack.collect_failure_provenance(false);
         assert_eq!(steps(&mut stack), OpcodeSet::EMPTY);
 

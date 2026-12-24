@@ -6999,6 +6999,8 @@ import {Test} from "forge-std/Test.sol";
 
 // Jumps to the calldata and reverts empty from either 3 or 7, at the same cost.
 address constant CHECK = address(0x12345);
+// Jumps to the calldata and branches from either 3 or 10, at the same cost, to a shared revert.
+address constant BRANCH = address(0x12346);
 
 contract Checker is Test {
     uint256 public marker;
@@ -7019,6 +7021,7 @@ contract UnidentifiedTest is Test {
 
     function setUp() public {
         vm.etch(CHECK, hex"5f35565b5f5ffd5b5f5ffd");
+        vm.etch(BRANCH, hex"5f35565b6001601157005b6001601157005b5f5ffd");
     }
 
     // Replays fail with the same data as the campaign, which only failed for nonzero inputs,
@@ -7041,7 +7044,16 @@ contract UnidentifiedTest is Test {
     // inputs, but from another revert. Only the campaign creates the marker, through a cheatcode
     // call that costs as much as the replay's environment read and that the replay never makes.
     function testFuzz_drift(uint256 x) public {
-        string memory marker = string.concat(vm.projectRoot(), "/drifted");
+        drift(x, "/drifted", CHECK, 4);
+    }
+
+    // As above, but both reach the same revert, from another branch.
+    function testFuzz_branch(uint256 x) public {
+        drift(x, "/branched", BRANCH, 7);
+    }
+
+    function drift(uint256 x, string memory file, address target, uint256 offset) internal {
+        string memory marker = string.concat(vm.projectRoot(), file);
         bool replay = vm.exists(marker);
         bytes4 write = bytes4(keccak256("writeFile(string,string)"));
         bytes4 read = bytes4(keccak256("envOr(string,string)"));
@@ -7058,10 +7070,10 @@ contract UnidentifiedTest is Test {
         uint256 dest;
         assembly {
             valid := or(replay, iszero(iszero(x)))
-            dest := add(3, mul(replay, 4))
+            dest := add(3, mul(replay, offset))
         }
         vm.assume(valid);
-        (bool ok,) = CHECK.call(abi.encode(dest));
+        (bool ok,) = target.call(abi.encode(dest));
         require(ok);
     }
 
@@ -7103,6 +7115,7 @@ contract UnidentifiedTest is Test {
         "testFuzz_replay",
         "testFuzz_fail",
         "testFuzz_drift",
+        "testFuzz_branch",
         "testFuzz_writes",
         "testFuzz_deadline",
     ] {
