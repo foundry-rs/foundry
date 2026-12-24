@@ -694,6 +694,19 @@ reaches a contract with project code that the artifact filters target and
 `setUp` did not deploy makes the run
 incomplete instead of passing.
 
+Without `targetSender`, Forge draws a random sender for each handler call, while
+symbolic sequences use only the default sender. They then prove an invariant only
+if no explored call depends on its sender. Otherwise the run is incomplete, and
+`setUp` has to name the senders with `targetSender`. A handler call depends on
+its sender once any of its frames reads it through `msg.sender`, `tx.origin`, or
+`vm.readCallers`, or makes a `DELEGATECALL` as the sender while a prank is
+active. A prank that a nested call leaves active also counts, as does the use of
+the storage of an account without code through `vm.load`, `vm.etch`, or
+`vm.mockFunction`, since Forge deletes an empty account that sends a call.
+An invariant predicate or `afterInvariant` that reads `tx.origin` or calls
+`vm.readCallers` counts too, since Forge can give it the origin of an earlier
+handler call that left a prank active.
+
 Within an invariant predicate or `afterInvariant`, including nested calls,
 `vm.assume` is supported only when the current path constraints imply its
 condition. If the assumption could reject a reachable state, symbolic execution

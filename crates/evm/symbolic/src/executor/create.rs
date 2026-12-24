@@ -394,6 +394,11 @@ impl SymbolicExecutor {
                 )
             });
         self.cx.restore_recording_concrete_ite_split(saved_ite_split);
+        // The caller drops a prank that the frame leaves active, which Forge may apply to calls of
+        // the sender.
+        if result.iter().flatten().any(|outcome| outcome.state.prank.has_active()) {
+            self.unobserved_sender = None;
+        }
         result
     }
 

@@ -3393,6 +3393,234 @@ contract SymbolicInvariantExcludedDiscovery is Test {
     );
 }
 
+// Without `targetSender`, Forge draws a random sender for each handler call. Sequences from the
+// default sender prove an invariant only if no call can tell that sender from another one.
+#[forgetest_init]
+fn symbolic_invariant_without_target_senders(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        // Predicates and `afterInvariant` still run from Forge's own default sender.
+        config.sender = address!("0x000000000000000000000000000000000000ABCD");
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantSenders.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+contract Probe {
+    address public origin = tx.origin;
+
+    function sender() external view returns (address) {
+        return msg.sender;
+    }
+
+    function nothing() external pure {}
+
+    function leavePrank() external {
+        VM.startPrank(address(0xA11CE));
+    }
+}
+
+contract Target {
+    uint256 public value;
+    Probe probe = new Probe();
+
+    function step(uint8 amount) external virtual {
+        if (value + amount < 5) value += amount;
+    }
+}
+
+contract NestedSenderTarget is Target {
+    function step(uint8) external override {
+        if (probe.sender() != address(this)) value = 5;
+    }
+}
+
+contract ProxyTarget is Target {
+    function step(uint8) external override {
+        (bool ok,) = address(probe).delegatecall(abi.encodeCall(Probe.nothing, ()));
+        require(ok);
+    }
+}
+
+contract OwnedTarget is Target {
+    function step(uint8) external override {
+        if (msg.sender == address(0xB0B)) value = 5;
+    }
+}
+
+contract OriginTarget is Target {
+    function step(uint8) external override {
+        if (new Probe().origin() == address(0xB0B)) value = 5;
+    }
+}
+
+contract CallersTarget is Target {
+    function step(uint8) external override {
+        (, address sender,) = VM.readCallers();
+        if (sender == address(0xB0B)) value = 5;
+    }
+}
+
+contract LeftPrankTarget is Target {
+    function step(uint8) external override {
+        probe.leavePrank();
+    }
+}
+
+contract PrankedProxyTarget is Target {
+    // A mock answers the DELEGATECALL, since the engine does not support others under a prank.
+    function step(uint8) external override {
+        bytes memory data = abi.encodeCall(Probe.nothing, ());
+        VM.mockCall(address(probe), data, new bytes(0));
+        VM.startPrank(address(0xA11CE));
+        (bool ok,) = address(probe).delegatecall(data);
+        VM.stopPrank();
+        require(ok);
+    }
+}
+
+contract LeftOriginTarget is Target {
+    function step(uint8) external override {
+        VM.startPrank(address(0xA11CE));
+    }
+}
+
+abstract contract SenderInvariant is Test {
+    Target target;
+
+    constructor(Target _target) {
+        target = _target;
+    }
+
+    function setUp() public virtual {
+        targetContract(address(target));
+        vm.store(address(0x7777), 0, bytes32(uint256(5)));
+    }
+
+    function invariant_holds() public virtual {
+        assertLt(target.value(), 5);
+    }
+}
+
+contract Plain is SenderInvariant(new Target()) {}
+
+contract NestedSender is SenderInvariant(new NestedSenderTarget()) {}
+
+contract Proxy is SenderInvariant(new ProxyTarget()) {}
+
+contract PredicateSender is SenderInvariant(new Target()) {
+    function invariant_holds() public view override {
+        assertEq(msg.sender, DEFAULT_SENDER);
+    }
+
+    function afterInvariant() public view {
+        assertEq(msg.sender, DEFAULT_SENDER);
+    }
+}
+
+contract TargetStorage is SenderInvariant(new Target()) {
+    function invariant_holds() public view override {
+        assertLt(uint256(vm.load(address(target), 0)), 5);
+    }
+}
+
+contract Owned is SenderInvariant(new OwnedTarget()) {}
+
+contract Origin is SenderInvariant(new OriginTarget()) {}
+
+contract Callers is SenderInvariant(new CallersTarget()) {}
+
+contract LeftPrank is SenderInvariant(new LeftPrankTarget()) {}
+
+contract LeftOrigin is SenderInvariant(new LeftOriginTarget()) {
+    function invariant_holds() public view override {
+        // After this call, Forge restores the origin of the handler call that left the prank.
+        target.value();
+        assertEq(tx.origin, DEFAULT_SENDER);
+    }
+}
+
+contract PrankedProxy is SenderInvariant(new PrankedProxyTarget()) {}
+
+contract ActivePrank is SenderInvariant(new ProxyTarget()) {
+    function setUp() public override {
+        super.setUp();
+        vm.startPrank(address(0xA11CE));
+    }
+}
+
+contract EmptyStorage is SenderInvariant(new Target()) {
+    function invariant_holds() public view override {
+        assertEq(uint256(vm.load(address(0x7777), 0)), 5);
+    }
+}
+
+contract EtchedStorage is SenderInvariant(new Target()) {
+    function invariant_holds() public override {
+        vm.etch(address(0x7777), address(target).code);
+        assertEq(Target(address(0x7777)).value(), 5);
+    }
+}
+
+contract MockedStorage is SenderInvariant(new Target()) {
+    function invariant_holds() public override {
+        vm.mockCall(address(0x7777), new bytes(0), new bytes(0));
+        assertEq(uint256(vm.load(address(0x7777), 0)), 5);
+    }
+}
+
+contract MockedFunction is SenderInvariant(new Target()) {
+    function setUp() public override {
+        super.setUp();
+        vm.mockFunction(address(0x7777), address(target), abi.encodeWithSignature("value()"));
+    }
+
+    function invariant_holds() public view override {
+        assertEq(Target(address(0x7777)).value(), 5);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_test_json("invariant_holds"));
+    let json: Value = serde_json::from_slice(&cmd.assert_success().get_output().stdout)
+        .expect("forge test --json output");
+    let symbolic = |contract: &str| {
+        &json[format!("test/SymbolicInvariantSenders.t.sol:{contract}")]["test_results"]["invariant_holds()"]
+            ["symbolic"]
+    };
+    for contract in ["Plain", "NestedSender", "Proxy", "PredicateSender", "TargetStorage"] {
+        let symbolic = symbolic(contract);
+        assert_eq!(symbolic["status"], "pass", "{contract}: {symbolic}");
+    }
+    for contract in [
+        "Owned",
+        "Origin",
+        "Callers",
+        "LeftPrank",
+        "LeftOrigin",
+        "PrankedProxy",
+        "ActivePrank",
+        "EmptyStorage",
+        "EtchedStorage",
+        "MockedStorage",
+        "MockedFunction",
+    ] {
+        let symbolic = symbolic(contract);
+        assert_eq!(symbolic["status"], "incomplete", "{contract}: {symbolic}");
+        assert_eq!(
+            symbolic["incomplete"]["reason"],
+            "symbolic invariant execution requires explicit target senders",
+            "{contract}: {symbolic}"
+        );
+    }
+}
+
 /// Runs `args`, asserts whether Forge succeeds, and returns the JSON result of `signature`.
 #[track_caller]
 fn json_result<I, A>(cmd: &mut TestCommand, args: I, success: bool, signature: &str) -> Value

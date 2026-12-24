@@ -2079,7 +2079,11 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             readCallersCall::SELECTOR => {
-                Ok(CheatcodeOutcome::Continue(state.read_callers_words(&mut self.cx)))
+                let words = state.read_callers_words(&mut self.cx);
+                for word in &words {
+                    self.observe_sender(word);
+                }
+                Ok(CheatcodeOutcome::Continue(words))
             }
             addrCall::SELECTOR => {
                 let private_key = read_constrained_word(&mut self.cx, 0, "symbolic vm.addr")?;
@@ -2221,6 +2225,7 @@ impl SymbolicExecutor {
             }
             loadCall::SELECTOR => {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
+                self.observe_account_storage(executor, state, target.clone())?;
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 self.resolve_folded_slot(&state.world, None, &slot);
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
@@ -2317,6 +2322,8 @@ impl SymbolicExecutor {
                         state.world.mark_eip2935_history_unknown();
                     }
                 }
+                let account = SymExpr::constant(&mut self.cx, address_word(target));
+                self.observe_account_storage(executor, state, account)?;
                 state.world.install_code(target, code);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
