@@ -1520,8 +1520,9 @@ contract SymbolicTerminalRevertInvariant is Test {
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
 }
 
-// Handler calls and checks whose paths are all dropped, here by `symbolic.loop`, prove nothing. A
-// handler that can run only once, or that always reverts, still allows a pass.
+// Handler calls and checks whose paths are all dropped, here by `symbolic.loop`, prove nothing, and
+// neither do end-of-sequence checks when no sequence gets that far. A handler that can run only
+// once, or that always reverts, still allows a pass.
 #[forgetest_init]
 fn symbolic_invariant_without_completed_paths_is_incomplete(prj: _, cmd: _) {
     prj.update_config(|config| {
@@ -1608,6 +1609,19 @@ contract OneShotCoverage is CoverageBase {
     }
 
     function invariant_oneShot() public pure {}
+
+    /// forge-config: default.invariant.check_interval = 0
+    function invariant_oneShotFinalCheck() public pure {}
+}
+
+contract AfterInvariantCoverage is CoverageBase {
+    function setUp() public {
+        target(handler.initialize.selector);
+    }
+
+    function invariant_oneShotAfterInvariant() public pure {}
+
+    function afterInvariant() public pure {}
 }
 
 contract RevertCoverage is CoverageBase {
@@ -1623,9 +1637,13 @@ contract RevertCoverage is CoverageBase {
 
     let output =
         cmd.args(symbolic_contract_json("Coverage")).assert_success().get_output().stdout.clone();
-    for name in
-        ["invariant_handlerLoop()", "invariant_initialCheckLoop()", "invariant_laterCheckLoop()"]
-    {
+    for name in [
+        "invariant_handlerLoop()",
+        "invariant_initialCheckLoop()",
+        "invariant_laterCheckLoop()",
+        "invariant_oneShotFinalCheck()",
+        "invariant_oneShotAfterInvariant()",
+    ] {
         let result = json_test_result(&output, name);
         assert_eq!(result["symbolic"]["status"], "incomplete", "{name}: {result}");
         assert_eq!(

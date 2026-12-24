@@ -1144,8 +1144,11 @@ impl SymbolicExecutor {
             }
 
             if next_frontier.is_empty() {
-                // Without a completed call, only the state after `setUp` was checked.
-                unchecked |= depth == 0;
+                // Without a completed call, only the state after `setUp` was checked. Without a
+                // full sequence, `afterInvariant` never ran, nor did the final check of a predicate
+                // that is not checked after every call.
+                unchecked |=
+                    depth == 0 || input.after_invariant.is_some() || input.check_interval != 1;
                 break;
             }
             frontier = next_frontier;

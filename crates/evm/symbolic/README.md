@@ -703,7 +703,9 @@ Assumptions in target handler calls continue to discard inputs normally, while a
 
 A run is incomplete instead of passing when assumptions or `symbolic.loop` drop
 every path of all handler calls, or every path of a check on a reached state.
-Reverted handler calls count as completed.
+With an `afterInvariant` hook or a `check_interval` other than 1, it is also
+incomplete when no sequence completes `invariant_depth` calls. Reverted handler
+calls count as completed.
 
 Some invariant harnesses deploy dependency contracts in `setUp`, then rely on
 those dependencies having satisfiable environment state during the campaign. For
