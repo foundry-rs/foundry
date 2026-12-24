@@ -137,11 +137,11 @@ pub struct RunArgs {
     /// nested calls, value, gas, emitted logs and revert data. It does not provide the
     /// opcode-level detail of a local run, so the local-execution-only flags (`--debug`,
     /// `--decode-internal`, `--trace-printer`, `--quick`, `--no-bal`, `--prestate-tracer`,
-    /// `--evm-version`) do not apply.
+    /// `--evm-version`, `--hardfork`) do not apply.
     #[arg(
         long,
         default_value_t = false,
-        conflicts_with_all = ["debug", "decode_internal", "trace_printer", "quick", "no_bal", "prestate_tracer", "evm_version"]
+        conflicts_with_all = ["debug", "decode_internal", "trace_printer", "quick", "no_bal", "prestate_tracer", "evm_version", "hardfork"]
     )]
     debug_trace_transaction: bool,
 
@@ -163,6 +163,12 @@ pub struct RunArgs {
     /// Overrides the version specified in the config.
     #[arg(long)]
     evm_version: Option<EvmVersion>,
+
+    /// The hardfork to replay the block with, instead of the one active at the block.
+    ///
+    /// Network-specific hardforks must be namespaced, for example `tempo:T5`.
+    #[arg(long, value_name = "HARDFORK", conflicts_with = "evm_version")]
+    hardfork: Option<FoundryHardfork>,
 
     /// Use current project artifacts for trace decoding.
     #[arg(long, visible_alias = "la")]
@@ -279,6 +285,7 @@ impl RunArgs {
 
         // Auto-detect network from fork chain ID when not explicitly configured.
         evm_opts.infer_network_from_fork().await?;
+        super::validate_hardfork_network(self.hardfork, evm_opts.networks)?;
 
         if self.debug_trace_transaction {
             return self.remote_trace(config, evm_opts).await;
@@ -1294,6 +1301,10 @@ impl figment::Provider for RunArgs {
 
         if let Some(evm_version) = self.evm_version {
             map.insert("evm_version".into(), figment::value::Value::serialize(evm_version)?);
+        }
+
+        if let Some(hardfork) = self.hardfork {
+            map.insert("hardfork".into(), figment::value::Value::serialize(hardfork)?);
         }
 
         Ok(Map::from([(Config::selected_profile(), map)]))
