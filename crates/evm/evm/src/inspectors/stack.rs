@@ -250,7 +250,6 @@ impl<BLOCK: Clone> InspectorStackBuilder<BLOCK> {
             let mut cheatcodes = Cheatcodes::new(config);
             cheatcodes.set_extra_cheatcode_addresses(self.extra_cheatcode_addresses);
             if let Some(analysis) = self.analysis {
-                stack.set_analysis(analysis.clone());
                 cheatcodes.core.set_analysis(CheatcodeAnalysis::new(analysis));
             }
             if let Some(wallets) = self.wallets {
@@ -327,7 +326,7 @@ macro_rules! changed {
 /// The collected results of [`InspectorStack`].
 pub struct InspectorData<FEN: FoundryEvmNetwork> {
     pub logs: Vec<Log>,
-    pub labels: AddressHashMap<String>,
+    pub labels: Arc<AddressHashMap<String>>,
     pub traces: Option<SparsedTraceArena>,
     pub line_coverage: Option<HitMaps>,
     pub edge_coverage: Option<EdgeCoverage>,
@@ -422,9 +421,6 @@ struct PendingCallTrace {
 /// See [`InspectorStack`].
 #[derive(Default, Clone, Debug)]
 pub struct InspectorStackInner {
-    /// Solar compiler instance, to grant syntactic and semantic analysis capabilities.
-    pub analysis: Option<Analysis>,
-
     // Inspectors.
     // These are boxed to reduce the size of the struct and slightly improve performance of the
     // `if let Some` checks.
@@ -455,8 +451,6 @@ pub struct InspectorStackInner {
     /// inspector.
     pub instrumented_cmp_log: bool,
     pub enable_isolation: bool,
-    /// Move labels out of disposable cheatcode state when collecting the call result.
-    pub(crate) take_labels: bool,
     /// Whether calls into fork contracts prefetch the remote state they are about to read, see
     /// [`Backend::prefetch_call`](foundry_evm_core::backend::Backend::prefetch_call).
     pub fork_prefetch: bool,
@@ -736,12 +730,6 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
     #[inline]
     pub fn new() -> Self {
         Self { cheatcodes: None, inner: InspectorStackInner::default() }
-    }
-
-    /// Set the solar compiler instance.
-    #[inline]
-    pub fn set_analysis(&mut self, analysis: Analysis) {
-        self.analysis = Some(analysis);
     }
 
     /// Set the cancellation state checked during EVM execution.
@@ -1092,7 +1080,6 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
                     edge_coverage,
                     log_collector,
                     tempo_labels,
-                    take_labels,
                     tracer,
                     transient_storage_tracer,
                     revert_diag,
@@ -1142,13 +1129,12 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
         InspectorData {
             logs: log_collector.and_then(|logs| logs.into_captured_logs()).unwrap_or_default(),
             labels: {
-                let mut labels = match &mut cheatcodes {
-                    Some(c) if take_labels => std::mem::take(&mut c.core.labels),
-                    Some(c) => c.core.labels.clone(),
-                    None => Default::default(),
-                };
-                if let Some(tempo_labels) = tempo_labels {
-                    labels.extend(tempo_labels.labels);
+                let mut labels =
+                    cheatcodes.as_ref().map(|c| c.core.labels.clone()).unwrap_or_default();
+                if let Some(tempo_labels) = tempo_labels
+                    && !tempo_labels.labels.is_empty()
+                {
+                    Arc::make_mut(&mut labels).extend(tempo_labels.labels);
                 }
                 labels
             },

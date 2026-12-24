@@ -14,7 +14,7 @@ use foundry_evm_core::{constants::DEFAULT_CREATE2_DEPLOYER, evm::FoundryEvmNetwo
 use foundry_evm_fuzz::strategies::BoundMutator;
 use proptest::prelude::Strategy;
 use rand::{Rng, RngCore, seq::SliceRandom};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 /// Contains locations of traces ignored via cheatcodes.
 ///
@@ -39,7 +39,7 @@ impl Cheatcode for labelCall {
             let chain_id = fork.context().execution_chain_id;
             ccx.state.chain_labels.insert((chain_id, *account), newLabel.clone());
         }
-        ccx.state.core.labels.insert(*account, newLabel.clone());
+        Arc::make_mut(&mut ccx.state.core.labels).insert(*account, newLabel.clone());
         Ok(Default::default())
     }
 }
