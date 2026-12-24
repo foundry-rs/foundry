@@ -18,9 +18,10 @@ execution contracts live in Rustdoc next to their owners:
   the cheatcodes step; the inspector stack's `inspector_config` combines it with the other
   inspectors' needs.
 - Replaced instructions: [`with_instrumentation`](../../crates/evm/core/src/edgecov.rs) puts
-  Foundry's versions of a few instructions into every network's opcode table: the coverage probes
-  and, for executions that can be cancelled, a `JUMPDEST` that polls the cancellation. Unlike a
-  stepped opcode, they keep a frame on evm2's fast interpreter loop.
+  Foundry's versions of a few instructions into every network's opcode table: the coverage probes,
+  a `KECCAK256` that remembers the hashes of short inputs, unless the network has its own as Monad
+  does, and, for executions that can be cancelled, a `JUMPDEST` that polls the cancellation. Unlike
+  a stepped opcode, they keep a frame on evm2's fast interpreter loop.
 
 revm does not execute anything, and no Foundry crate depends on it. The
 [block environment](../../crates/evm/core/src/fork/block_env.rs) that RPC fork caches and Anvil

@@ -262,7 +262,8 @@ impl FoundryEvmFactory for TempoEvmFactory {
     }
 }
 
-/// Tempo's opcode table of `BASE_SPEC_ID` with the [`edgecov`] instrumentation.
+/// Tempo's opcode table of `BASE_SPEC_ID` with Foundry's
+/// [instructions](edgecov::with_instrumentation).
 struct InstrumentedTempoConfig<const BASE_SPEC_ID: u32, const CANCELLABLE: bool>;
 
 impl<const BASE_SPEC_ID: u32, const CANCELLABLE: bool> EvmConfig<TempoEvmTypes>
@@ -271,5 +272,8 @@ impl<const BASE_SPEC_ID: u32, const CANCELLABLE: bool> EvmConfig<TempoEvmTypes>
     const BASE_SPEC_ID: SpecId =
         SpecId::try_from_u32(BASE_SPEC_ID).expect("invalid Tempo base spec id");
     const OPCODE_CONFIG: &'static OpcodeConfig<TempoEvmTypes> =
-        &edgecov::with_instrumentation(tempo_opcode_config::<BASE_SPEC_ID>(), CANCELLABLE);
+        &edgecov::with_instrumentation::<_, Self>(
+            tempo_opcode_config::<BASE_SPEC_ID>(),
+            CANCELLABLE,
+        );
 }
