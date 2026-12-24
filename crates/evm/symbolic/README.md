@@ -686,6 +686,14 @@ contract CounterInvariant is Test {
 }
 ```
 
+The checks at the end of a run are `afterInvariant` and, unless
+`invariant.check_interval` is 1, the invariant itself. They apply to sequences of
+`symbolic.invariant_depth` calls. With `invariant.depth_mode = "random"`, where a
+run can end earlier, they also apply to shorter sequences of at least
+`invariant.min_depth` calls. In the default `"fixed"` mode, shorter sequences do
+not get these checks, even when `invariant.depth` is below
+`symbolic.invariant_depth`.
+
 Forge reuses its invariant target discovery for target contracts, selectors, and
 senders. The symbolic executor chooses a bounded sequence from that discovered
 set, generates symbolic arguments with the same ABI model used for stateless
@@ -706,8 +714,8 @@ Assumptions in target handler calls continue to discard inputs normally, while a
 A run is incomplete instead of passing when assumptions or `symbolic.loop` drop
 every path of all handler calls, or every path of a check on a reached state.
 With an `afterInvariant` hook or a `check_interval` other than 1, it is also
-incomplete when no sequence completes `invariant_depth` calls. Reverted handler
-calls count as completed.
+incomplete when no sequence is long enough to get the checks at the end of a
+run. Reverted handler calls count as completed.
 
 Some invariant harnesses deploy dependency contracts in `setUp`, then rely on
 those dependencies having satisfiable environment state during the campaign. For

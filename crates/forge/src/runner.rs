@@ -4874,6 +4874,12 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 senders: sender_filters.targeted.clone(),
                 excluded_senders: sender_filters.excluded.clone(),
                 depth: symbolic_config.invariant_depth as usize,
+                min_depth: match invariant_config.depth_mode {
+                    InvariantDepthMode::Fixed => symbolic_config.invariant_depth,
+                    InvariantDepthMode::Random => {
+                        invariant_config.min_depth.min(invariant_config.depth).max(1)
+                    }
+                } as usize,
                 check_interval: invariant_config.check_interval,
                 fail_on_revert: anchor_fail_on_revert,
                 ffi_enabled: self.config.ffi,

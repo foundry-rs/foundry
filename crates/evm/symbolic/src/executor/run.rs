@@ -1010,6 +1010,36 @@ impl SymbolicExecutor {
         let mut frontier = vec![initial];
         for depth in 0..input.depth {
             self.check_timeout()?;
+            // A run can also end here. Longer runs do not make its final checks, so the paths of
+            // these checks do not continue the sequences.
+            if depth >= input.min_depth {
+                let checked =
+                    symbolic_invariant_should_check(depth, input.depth, input.check_interval);
+                let invariant = (!checked).then_some(input.invariant);
+                for sequence in &frontier {
+                    for check in invariant.into_iter().chain(input.after_invariant) {
+                        let checks = self.execute_invariant_check(
+                            &input.executor,
+                            &sequence.state,
+                            input.invariant_address,
+                            check,
+                            None,
+                            completed_paths,
+                        )?;
+                        unchecked |= checks.is_empty();
+                        for outcome in checks {
+                            if outcome.failed {
+                                return self.invariant_counterexample(
+                                    SymbolicInvariantCounterexampleKind::Predicate,
+                                    &sequence.steps,
+                                    &outcome.state,
+                                    *completed_paths,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let mut next_frontier = Vec::new();
             for sequence in frontier {
                 self.check_timeout()?;
@@ -1133,10 +1163,11 @@ impl SymbolicExecutor {
 
             if next_frontier.is_empty() {
                 // Without a completed call, only the state after `setUp` was checked. Without a
-                // full sequence, `afterInvariant` never ran, nor did the final check of a predicate
-                // that is not checked after every call.
-                unchecked |=
-                    depth == 0 || input.after_invariant.is_some() || input.check_interval != 1;
+                // sequence that is long enough to be a run, `afterInvariant` never ran, nor did the
+                // final check of a predicate that is not checked after every call.
+                unchecked |= depth == 0
+                    || (depth < input.min_depth
+                        && (input.after_invariant.is_some() || input.check_interval != 1));
                 break;
             }
             frontier = next_frontier;
