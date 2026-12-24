@@ -459,6 +459,7 @@ impl SymbolicExecutor {
             &state_a.unknown_calls,
             &state_b.unknown_calls,
         )?);
+        constraints.extend(self.unknown_account_axioms(&constraints, state_a, state_b));
         match self.is_sat_with_state(state_b, &constraints) {
             Ok(true) => self
                 .materialize_equivalence(
@@ -677,6 +678,9 @@ impl SymbolicExecutor {
             .unwrap_or_else(|| SymExpr::var(&mut self.cx, "unknown_world_0"));
         let caller_balance =
             state.world.balance_word_for_address(&mut self.cx, executor, caller)?;
+        let spendable =
+            state.world.current_balance_word_for_address(&mut self.cx, executor, caller)?;
+        state.link_account_constraints();
         let caller_world = state.world.clone();
 
         let pending_inputs = UnknownCallInputs {
@@ -695,11 +699,19 @@ impl SymbolicExecutor {
             self.matching_side_a_unknown_call(executor, state, &pending_inputs, &ordinal)?;
 
         let cx = &mut self.cx;
-        let (success, output_len, output, raw_world_after, raw_ether_in) =
+        let (success, output_len, output, raw_world_after, accounts_after, raw_ether_in) =
             if let Some(prior) = matched_a {
                 debug_assert_eq!(prior.world_after.is_some(), changes_state);
+                debug_assert_eq!(prior.accounts_after.is_some(), changes_state);
                 debug_assert_eq!(prior.ether_in.is_some(), changes_state);
-                (prior.success, prior.output_len, prior.output, prior.world_after, prior.ether_in)
+                (
+                    prior.success,
+                    prior.output_len,
+                    prior.output,
+                    prior.world_after,
+                    prior.accounts_after,
+                    prior.ether_in,
+                )
             } else {
                 let success = state.fresh_word(cx, "unknown_call_success");
                 state.constraints.push(SymBoolExpr::cmp_word_const(
@@ -723,15 +735,16 @@ impl SymbolicExecutor {
                     .collect::<Vec<_>>();
                 let output = SymBytes::concat(cx, words).slice_concrete(cx, 0, max);
                 let output = SymBytes::sized(cx, output, output_len.clone(), max);
-                let (world_after, ether_in) = if changes_state {
+                let (world_after, accounts_after, ether_in) = if changes_state {
                     (
                         Some(state.fresh_word(cx, "unknown_world")),
+                        Some(state.fresh_word(cx, "unknown_accounts")),
                         Some(state.fresh_word(cx, "unknown_call_ether_in")),
                     )
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
-                (success, output_len, output, world_after, ether_in)
+                (success, output_len, output, world_after, accounts_after, ether_in)
             };
 
         let (world_after, ether_in) = if changes_state {
@@ -741,8 +754,10 @@ impl SymbolicExecutor {
             // without running the caller's code, such as by self-destructing.
             let moved = SymExpr::binop(cx, SymBinOp::Mul, value.clone(), success.clone());
             let left = SymExpr::binop(cx, SymBinOp::Sub, caller_balance.clone(), moved.clone());
+            // `left` leaves out what earlier unknown calls changed, so it may be below zero.
+            let spendable = SymExpr::binop(cx, SymBinOp::Sub, spendable, moved.clone());
             let max_value = SymExpr::constant(cx, U256::MAX);
-            let room = SymExpr::binop(cx, SymBinOp::Sub, max_value, left.clone());
+            let room = SymExpr::binop(cx, SymBinOp::Sub, max_value, spendable);
             let ether_fits = SymBoolExpr::cmp(cx, SymCmpOp::Ule, ether_in.clone(), room);
             if !state.constraints.contains(&ether_fits) {
                 state.constraints.push(ether_fits);
@@ -757,6 +772,8 @@ impl SymbolicExecutor {
             }
             let balance = SymExpr::binop(cx, SymBinOp::Add, left, ether_in.clone());
             state.world.set_balance_word(caller, balance);
+            let accounts = accounts_after.clone().expect("state-changing call has accounts_after");
+            state.world.record_unknown_account_change(caller, accounts);
             (Some(world_after), Some(ether_in))
         } else {
             (None, None)
@@ -777,6 +794,7 @@ impl SymbolicExecutor {
             output_len: output_len.clone(),
             output: output.clone(),
             world_after: world_after.clone(),
+            accounts_after,
             ether_in,
         });
         state.unknown_world = Some(world_after.unwrap_or(world));
@@ -838,16 +856,12 @@ impl SymbolicExecutor {
         Ok(None)
     }
 
-    /// Returns constraints encoding that a call into a codeless, non-precompile unknown account
-    /// while the unknown external world is unchanged from the initial state succeeds with empty
-    /// return data and no external side effects (leaving `unknown_world` unchanged when it
-    /// transfers no value).
+    /// Returns constraints encoding that a call into an unknown account that is codeless at that
+    /// point and not a precompile succeeds with empty return data and no external side effects
+    /// beyond the value it transfers (leaving `unknown_world` unchanged when it transfers none).
     ///
-    /// Requiring `call.world == unknown_world_0` ensures an earlier state-changing unknown call
-    /// could not have deployed code at the target (zero-value codeless calls still chain because
-    /// the second implication equates `world_after == call.world`). Excluding possible
-    /// precompiles ensures symbolic targets that can name one (whose `EXTCODESIZE` is zero) are
-    /// not collapsed to empty-account calls.
+    /// Excluding possible precompiles ensures symbolic targets that can name one (whose
+    /// `EXTCODESIZE` is zero) are not collapsed to empty-account calls.
     ///
     /// Only constrains calls whose target's `codesize_*` symbol appears in `constraints`, so
     /// paths without `EXTCODESIZE` pay nothing.
@@ -869,7 +883,6 @@ impl SymbolicExecutor {
             return Ok(Vec::new());
         }
 
-        let initial_world = SymExpr::var(&mut self.cx, "unknown_world_0");
         let precompile_ranges = address_ranges(&possible_precompile_addresses(executor));
         let mut axioms = Vec::new();
         let mut seen = HashSet::<(SymExpr, SymExpr)>::default();
@@ -880,8 +893,14 @@ impl SymbolicExecutor {
             }
             let mut world = call.caller_world.clone();
             let codesize = world.extcode_size_word(&mut self.cx, executor, call.target.clone())?;
+            // The size at the call may only be tied to `constraints` through earlier or later
+            // sizes.
+            let size_constraints = world.take_account_constraints();
             let mut cs_vars = SymbolicVars::default();
             codesize.collect_eval_vars(&mut cs_vars);
+            for constraint in &size_constraints {
+                constraint.collect_vars(&mut cs_vars);
+            }
             if !cs_vars.iter().any(|&sym| {
                 path_vars.contains(&sym) && self.cx.symbol_name(sym).starts_with("codesize_")
             }) {
@@ -889,13 +908,8 @@ impl SymbolicExecutor {
             }
             let no_code = SymBoolExpr::eq_word_const(&mut self.cx, &codesize, U256::ZERO);
             let target = call.target.clone().address_operand(&mut self.cx);
-            let mut antecedent = Vec::with_capacity(2 + precompile_ranges.len());
+            let mut antecedent = Vec::with_capacity(1 + precompile_ranges.len());
             antecedent.push(no_code);
-            antecedent.push(SymBoolExpr::eq(
-                &mut self.cx,
-                call.world.clone(),
-                initial_world.clone(),
-            ));
             for &(lo, hi) in &precompile_ranges {
                 if lo == hi {
                     antecedent.push(
@@ -914,6 +928,7 @@ impl SymbolicExecutor {
                 continue;
             }
             seen.insert(key);
+            axioms.extend(size_constraints);
             let one = SymExpr::one(&mut self.cx);
             let zero = SymExpr::zero(&mut self.cx);
             let mut effects = vec![
@@ -922,6 +937,10 @@ impl SymbolicExecutor {
             ];
             if let Some(ether_in) = &call.ether_in {
                 effects.push(SymBoolExpr::eq(&mut self.cx, ether_in.clone(), zero));
+            }
+            if let Some(accounts_after) = &call.accounts_after {
+                let accounts = world.unknown_accounts(&mut self.cx);
+                effects.push(SymBoolExpr::eq(&mut self.cx, accounts_after.clone(), accounts));
             }
             let not_antecedent = antecedent.clone().not(&mut self.cx);
             let effects = SymBoolExpr::and(&mut self.cx, effects);
@@ -940,6 +959,56 @@ impl SymbolicExecutor {
             }
         }
         Ok(axioms)
+    }
+
+    /// Returns constraints encoding that unknown accounts have the same code, nonces and balances
+    /// after calls of A and B that left them in the same state.
+    fn unknown_account_axioms(
+        &mut self,
+        constraints: &[SymBoolExpr],
+        state_a: &PathState,
+        state_b: &PathState,
+    ) -> Vec<SymBoolExpr> {
+        let mut pairs = Vec::new();
+        for a in state_a.unknown_calls.iter().filter_map(|call| call.accounts_after.as_ref()) {
+            for b in state_b.unknown_calls.iter().filter_map(|call| call.accounts_after.as_ref()) {
+                if a != b {
+                    pairs.push((a, b));
+                }
+            }
+        }
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        let mut path_vars = SymbolicVars::default();
+        for constraint in constraints {
+            constraint.collect_vars(&mut path_vars);
+        }
+        let accounts =
+            union(state_a.world.symbolic_code_accounts(), state_b.world.symbolic_code_accounts());
+        let cx = &mut self.cx;
+        let mut axioms = Vec::new();
+        for (a, b) in pairs {
+            let mut same = Vec::new();
+            for (_, account) in &accounts {
+                for name in ["codesize", "codehash", "nonce", "balance_change"] {
+                    let left = SymbolicWorld::unknown_account_symbol(cx, name, *account, a);
+                    let right = SymbolicWorld::unknown_account_symbol(cx, name, *account, b);
+                    let equal = SymBoolExpr::eq(cx, left, right);
+                    let mut vars = SymbolicVars::default();
+                    equal.collect_vars(&mut vars);
+                    if vars.is_subset(&path_vars) {
+                        same.push(equal);
+                    }
+                }
+            }
+            if !same.is_empty() {
+                let differs = SymBoolExpr::eq(cx, a.clone(), b.clone()).not(cx);
+                let same = SymBoolExpr::and(cx, same);
+                axioms.push(SymBoolExpr::or(cx, vec![differs, same]));
+            }
+        }
+        axioms
     }
 
     /// Returns the constraints that make unknown code one fixed function: the n-th call of A and
@@ -979,6 +1048,9 @@ impl SymbolicExecutor {
                     words_equal(cx, &a.output, &b.output),
                 ];
                 if let (Some(left), Some(right)) = (&a.world_after, &b.world_after) {
+                    outputs.push(SymBoolExpr::eq(cx, left.clone(), right.clone()));
+                }
+                if let (Some(left), Some(right)) = (&a.accounts_after, &b.accounts_after) {
                     outputs.push(SymBoolExpr::eq(cx, left.clone(), right.clone()));
                 }
                 if let (Some(left), Some(right)) = (&a.ether_in, &b.ether_in) {
@@ -1283,6 +1355,7 @@ fn unknown_outputs_identical(a: &UnknownCall, b: &UnknownCall) -> bool {
         && a.output_len == b.output_len
         && a.output == b.output
         && a.world_after == b.world_after
+        && a.accounts_after == b.accounts_after
         && a.ether_in == b.ether_in
 }
 

@@ -320,13 +320,10 @@ impl Provider for BuildOpts {
             dict.insert("revert_strings".to_string(), revert.to_string().into());
         }
 
-        let mut data = Map::from([(Config::selected_profile(), dict)]);
         if self.disallow_linked_libraries {
-            // Environment variables use the global profile, which wins over named profiles.
-            data.entry(Profile::Global)
-                .or_default()
-                .insert("allow_linked_libraries".to_string(), false.into());
+            dict.insert("allow_linked_libraries".to_string(), false.into());
         }
-        Ok(data)
+
+        Ok(Map::from([(Config::selected_profile(), dict)]))
     }
 }

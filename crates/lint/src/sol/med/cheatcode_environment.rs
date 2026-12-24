@@ -6,8 +6,9 @@
 //! compiler may reuse the earlier read. Branches retain separate states, and return, revert,
 //! break, and continue stop the corresponding path. External calls are not inlined: the callee
 //! has a separate EVM frame and its return data is already materialized.
-//! Differing helper return values and conditional-expression values are discarded instead of
+//! Helper returns with different read origins or cheatcode receivers are discarded to avoid
 //! combining components from mutually exclusive outcomes.
+//! Conditional expressions discard differing branch values, even when only scalars differ.
 //!
 //! This analysis runs before optimization and never changes executable code. Cheatcodes are
 //! recognized by their resolved signature and constant receiver address, including local aliases
@@ -23,7 +24,7 @@ use crate::{
         Severity, SolLint,
         analysis::{
             arg_for_param, cast_bits, dispatched_function, for_each_child, is_cheatcode_address,
-            is_exit_call, loop_update, project_source_indices,
+            is_exit_call, lhs_local_var, loop_update, project_source_indices,
         },
     },
 };
@@ -250,6 +251,13 @@ impl Value {
     fn part(&self, index: usize) -> Self {
         self.tuple.get(index).cloned().unwrap_or_default()
     }
+
+    fn same_sources(&self, other: &Self) -> bool {
+        self.reads == other.reads
+            && self.cheatcode == other.cheatcode
+            && self.tuple.len() == other.tuple.len()
+            && self.tuple.iter().zip(&other.tuple).all(|(a, b)| a.same_sources(b))
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -315,6 +323,7 @@ impl<'ast> ProjectLintPass<'ast> for CheatcodeEnvironment {
                 gcx,
                 contract: func.contract,
                 stack: vec![func.span],
+                discard_root_returns: func.modifiers.is_empty() && func.returns.is_empty(),
                 remaining: MAX_STEPS,
             };
             let initial = State { return_parameters: func.returns.to_vec(), ..State::default() };
@@ -332,6 +341,7 @@ struct Checker<'a, 'ast, 'gcx> {
     gcx: Gcx<'gcx>,
     contract: Option<hir::ContractId>,
     stack: Vec<Span>,
+    discard_root_returns: bool,
     remaining: usize,
 }
 
@@ -480,6 +490,21 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
         states
     }
 
+    fn loop_distance(&self, cond: &Expr<'_>, state: &State) -> Option<usize> {
+        let ExprKind::Binary(lhs, op, rhs) = &cond.peel_parens().kind else { return None };
+        let value = |e| match self.gcx.resolved_variable(e).and_then(|id| state.locals.get(&id)) {
+            Some(Value { scalar: Some(Scalar::Uint(n)), .. }) => Some(*n),
+            Some(_) => None,
+            None => self.gcx.const_eval().eval_int(e).ok()?.as_u256(),
+        };
+        let (lo, hi) = match op.kind {
+            BinOpKind::Lt | BinOpKind::Le => (lhs, rhs),
+            BinOpKind::Gt | BinOpKind::Ge => (rhs, lhs),
+            _ => return None,
+        };
+        value(hi)?.checked_sub(value(lo)?)?.try_into().ok()
+    }
+
     fn stmt(
         &mut self,
         stmt: &'gcx Stmt<'gcx>,
@@ -523,7 +548,16 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
                 let known = self.expr(cond, &mut state).scalar.and_then(Scalar::as_bool);
                 let mut states = Vec::new();
                 if known != Some(false) {
-                    states.extend(self.stmt(then, state.clone(), continuation));
+                    let mut taken = state.clone();
+                    let (flag, negated) = match &cond.peel_parens().kind {
+                        ExprKind::Unary(op, inner) if op.kind == UnOpKind::Not => (*inner, true),
+                        _ => (*cond, false),
+                    };
+                    if let (None, Some(id)) = (known, lhs_local_var(self.gcx, flag)) {
+                        taken.locals.entry(id).or_default().scalar = Some(Scalar::Bool(!negated));
+                        state.locals.entry(id).or_default().scalar = Some(Scalar::Bool(negated));
+                    }
+                    states.extend(self.stmt(then, taken, continuation));
                 }
                 if known != Some(true) {
                     states.extend(otherwise.map_or_else(
@@ -535,9 +569,11 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
             }
             StmtKind::Loop(body, source) => {
                 // HIR includes the loop condition and its break edge in the body.
+                let (start, mut previous) = (self.remaining, None);
                 let mut active = vec![state];
                 let mut exits = Vec::new();
-                for _ in 0..MAX_LOOP_ITERATIONS {
+                for round in 1.. {
+                    let previous_paths = active.len();
                     let iteration = self.block(body.stmts, active, continuation);
                     active = Vec::new();
                     for mut state in iteration {
@@ -554,11 +590,32 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
                                     active.push(state);
                                 }
                             }
+                            Flow::Halt => {}
+                            Flow::Return if self.discard_root_returns && self.stack.len() == 1 => {}
                             _ => exits.push(state),
                         }
                     }
                     active.truncate(MAX_PATHS);
                     exits.truncate(MAX_PATHS);
+
+                    // Extend the default limit only if all paths approach the bound within budget.
+                    let average_cost = (start - self.remaining).div_ceil(round);
+                    if let [state, rest @ ..] = active.as_slice()
+                        && active.len() + exits.len() <= MAX_PATHS / 2
+                        && !matches!(source, hir::LoopSource::DoWhile)
+                        && let [Stmt { kind: StmtKind::If(cond, _, Some(other)), .. }] = body.stmts
+                        && matches!(other.kind, StmtKind::Break)
+                        && let Some(distance) = self.loop_distance(cond, state)
+                        && rest.iter().all(|s| self.loop_distance(cond, s) == Some(distance))
+                        && previous.replace(distance).is_some_and(|last| distance < last)
+                        && active.len() <= previous_paths
+                        && distance.saturating_mul(average_cost) < self.remaining / 2
+                    {
+                        continue;
+                    }
+                    if round >= MAX_LOOP_ITERATIONS || active.is_empty() {
+                        break;
+                    }
                 }
                 // Check the final for/while condition without executing another body. A loop
                 // exhausted exactly at the iteration budget still reaches following statements.
@@ -621,8 +678,12 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
                     .iter()
                     .enumerate()
                     .flat_map(|(index, clause)| {
-                        let input = if index == 0 { &state } else { &failure };
-                        self.block(clause.block.stmts, vec![input.clone()], continuation)
+                        let mut input = if index == 0 { state.clone() } else { failure.clone() };
+                        // Each call supplies fresh clause arguments, even on a loop back edge.
+                        for &arg in clause.args {
+                            input.locals.insert(arg, Value::default());
+                        }
+                        self.block(clause.block.stmts, vec![input], continuation)
                     })
                     .take(MAX_PATHS)
                     .collect();
@@ -1030,17 +1091,17 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
         if let Some(mut first) = output.next() {
             value = self.return_values(func, &first);
             self.use_value(&value);
-            let mut ambiguous = false;
             for other in output {
                 let returned = self.return_values(func, &other);
                 self.use_value(&returned);
-                ambiguous |= value != returned;
+                // Merge differing scalars, but never combine mutually exclusive sources
+                // such as `(block.number, nonVm)` and `(0, vm)`.
+                if value.same_sources(&returned) {
+                    value.merge(&returned);
+                } else {
+                    value = Value::default();
+                }
                 first.merge(&other);
-            }
-            // Component-wise joins can invent tuples that no execution returns, e.g.
-            // `(block.number, nonVm)` and `(0, vm)`. Keep only an unambiguous return value.
-            if ambiguous {
-                value = Value::default();
             }
             first.flow = Flow::Next;
             first.unchecked = state.unchecked;

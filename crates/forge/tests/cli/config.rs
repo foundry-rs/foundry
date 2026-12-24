@@ -781,6 +781,47 @@ fn eth_rpc_url_env_does_not_set_fork_url(prj: _) {
     );
 }
 
+#[forgetest]
+fn flags_override_environment_variables(prj: _, cmd: _) {
+    fs::write(prj.root().join(Config::FILE_NAME), "[profile.default]\n[profile.ci]\n").unwrap();
+    let mut config = |args: &[&str]| {
+        cmd.forge_fuse().args(["config", "--json"]).args(args);
+        cmd.env("FOUNDRY_ETH_RPC_URL", "http://127.0.0.1:1");
+        cmd.env("FOUNDRY_ETH_RPC_TIMEOUT", "1");
+        cmd.env("FOUNDRY_HARDFORK", "tempo:T14");
+        cmd.env("FOUNDRY_OPTIMIZER_RUNS", "1");
+        cmd.env("FOUNDRY_OUT", "env");
+        // `--rpc-timeout` reads this one, which ranks below `FOUNDRY_ETH_RPC_TIMEOUT`.
+        cmd.env("ETH_RPC_TIMEOUT", "3");
+        let output = cmd.assert_success();
+        let config: Config = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        (
+            config.eth_rpc_url.unwrap(),
+            config.eth_rpc_timeout.unwrap(),
+            config.hardfork.map(String::from).unwrap(),
+            config.optimizer_runs.unwrap(),
+            config.out,
+        )
+    };
+    for profile in ["default", "ci"] {
+        let args = ["--profile", profile];
+        assert_eq!(
+            config(&args),
+            ("http://127.0.0.1:1".into(), 1, "tempo:T14".into(), 1, "env".into())
+        );
+        let args = [
+            &args[..],
+            &["--rpc-url", "http://127.0.0.1:2", "--rpc-timeout", "2"],
+            &["--hardfork", "tempo:T12", "--optimizer-runs", "2", "--out", "flag"],
+        ]
+        .concat();
+        assert_eq!(
+            config(&args),
+            ("http://127.0.0.1:2".into(), 2, "tempo:T12".into(), 2, "flag".into())
+        );
+    }
+}
+
 // checks that we can set various config values
 #[forgetest_init]
 fn can_set_config_values(prj: _) {

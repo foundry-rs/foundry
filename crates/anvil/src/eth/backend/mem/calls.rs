@@ -113,11 +113,8 @@ impl<N: Network> Backend<N> {
         #[cfg(not(feature = "base"))]
         let is_eip8130 = false;
         let cap_by_balance = !tx.is_tempo() && !is_deposit(tx) && !is_eip8130;
-        let min_gas = if prepared.evm_env.cfg_env.spec >= SpecId::AMSTERDAM {
-            EIP2780_TX_BASE_COST
-        } else {
-            MIN_TRANSACTION_GAS as u64
-        };
+        let min_gas =
+            Version::new(prepared.evm_env.cfg_env.spec).gas_params.get(GasId::TxBaseStipend);
         let gas_price = tx.max_fee_per_gas();
         if gas_omitted && cap_by_balance && gas_price > 0 {
             let balance =

@@ -11,14 +11,24 @@ use alloy_rpc_types::Transaction as RpcTransaction;
 use alloy_serde::WithOtherFields;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
+use alloy_sol_types::SolCall;
 use evm2::{
     EvmFeatures, SpecId,
     bytecode::Bytecode,
-    evm::{AccountInfo, DbResult, DynDatabase, InMemoryDB},
+    evm::{AccountInfo, DbResult, DynDatabase, InMemoryDB, State},
 };
+use foundry_common::tempo::configurable_account::abi_owners;
 use std::num::NonZeroU64;
 use tempo_alloy::primitives::{TempoTransaction, TempoTxEnvelope, transaction::Call};
-use tempo_primitives::TempoSignature;
+use tempo_contracts::precompiles::{CONFIGURABLE_ACCOUNT_ADDRESS, IConfigurableAccount};
+use tempo_primitives::{
+    TempoSignature,
+    account::encode_config_commitment,
+    transaction::{
+        ConfigurableAccountConfig, ConfigurableAccountOwner, ConfigurableAccountSignature,
+        PrimitiveSignature, configurable_account_digest,
+    },
+};
 
 const GWEI: u128 = 1_000_000_000;
 pub(crate) const ETHER: u128 = 1_000_000_000_000_000_000;
@@ -417,6 +427,113 @@ fn tempo_factory_seeds_fork_precompiles_without_fetching() {
         evm.state_mut().storage_slot_untracked(&path_usd, &U256::from(7)).unwrap(),
         U256::from(42)
     );
+}
+
+/// A nested transaction that only changes an account's extension, by replacing the owners of a
+/// Tempo configurable account, merges the change on every path.
+#[test]
+fn nested_transactions_merge_account_extensions() {
+    let chain_id = 31337;
+    let owner = PrivateKeySigner::random();
+    let config = |version, owner| ConfigurableAccountConfig {
+        salt: B256::repeat_byte(0x5a),
+        version,
+        threshold: 1,
+        owners: vec![ConfigurableAccountOwner { owner, weight: 1 }],
+    };
+    let current = config(0, owner.address());
+    let next = config(1, Address::with_last_byte(0xB1));
+    let extension =
+        |config: &ConfigurableAccountConfig| encode_config_commitment(config.commitment().unwrap());
+    let account = current.derive_account().unwrap();
+
+    // The account's owner replaces itself in a signed transaction.
+    let tx = TempoTransaction {
+        chain_id,
+        gas_limit: 5_000_000,
+        calls: vec![Call {
+            to: TxKind::Call(CONFIGURABLE_ACCOUNT_ADDRESS),
+            value: U256::ZERO,
+            input: IConfigurableAccount::updateConfigCall {
+                current: IConfigurableAccount::ConfigurableAccountConfig {
+                    salt: current.salt,
+                    version: current.version,
+                    threshold: current.threshold,
+                    owners: abi_owners(&current),
+                },
+                threshold: next.threshold,
+                owners: abi_owners(&next),
+            }
+            .abi_encode()
+            .into(),
+        }],
+        ..Default::default()
+    };
+    let digest = configurable_account_digest(tx.signature_hash(), account, current.version);
+    let approval = PrimitiveSignature::Secp256k1(owner.sign_hash_sync(&digest).unwrap());
+    let signature =
+        ConfigurableAccountSignature::try_new(account, current.clone(), vec![approval]).unwrap();
+    let tx = TempoTxEnvelope::AA(tx.into_signed(TempoSignature::ConfigurableAccount(signature)));
+    let tx = TypesFor::<crate::evm::TempoEvmNetwork>::decode_tx(&tx.encoded_2718()).unwrap();
+    assert_eq!(tx.signer(), account);
+
+    let factory = tempo_evm::TempoEvmFactory::default();
+    let spec = tempo_hardfork::TempoHardfork::T14;
+    let env = EvmEnv::new(spec, factory.version(spec, chain_id), Default::default());
+    let mut info =
+        AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0xef])));
+    info.extension = extension(&current).into();
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(&account, info);
+    let stored = |state: &mut State<'_>| {
+        let info = state.account_info_untracked(&account).unwrap().unwrap();
+        Bytes::copy_from_slice(&info.extension)
+    };
+
+    // A tracked merge reverts with the enclosing call.
+    let mut lifecycle = ExecutionLifecycle::new(factory.clone(), db.clone(), env);
+    let mut evm = lifecycle.create_evm();
+    let features = evm.version().features;
+    let checkpoint = evm.state().checkpoint();
+    let nested =
+        lifecycle.prepare_nested(&mut evm, tx.clone(), None, None).execute(&mut evm, None, false);
+    assert!(lifecycle.store_executed(nested.unwrap()).status);
+    assert_eq!(stored(evm.state_mut()), extension(&next));
+    evm.state_mut().rollback(checkpoint, features);
+    assert_eq!(stored(evm.state_mut()), extension(&current));
+    drop(evm);
+
+    // An untracked merge into an account the running transaction loaded is replayed after the
+    // enclosing call reverts.
+    let mut lifecycle = ExecutionLifecycle::new(factory.clone(), db.clone(), env);
+    let mut evm = lifecycle.create_evm();
+    evm.state_mut().account(&account).unwrap();
+    let checkpoint = evm.state().checkpoint();
+    let mut nested = lifecycle
+        .prepare_nested(&mut evm, tx.clone(), None, None)
+        .execute(&mut evm, None, true)
+        .unwrap();
+    let persistent = nested.take_persistent();
+    assert!(lifecycle.store_executed(nested).status);
+    assert_eq!(stored(evm.state_mut()), extension(&next));
+    evm.state_mut().rollback(checkpoint, features);
+    assert_eq!(stored(evm.state_mut()), extension(&current));
+    PersistentWrite::apply_all(&persistent, evm.state_mut()).unwrap();
+    assert_eq!(stored(evm.state_mut()), extension(&next));
+    drop(evm);
+
+    // One into an account it had not loaded is accepted, and replayed when the running state is
+    // discarded.
+    let mut lifecycle = ExecutionLifecycle::new(factory, db.clone(), env);
+    let mut evm = lifecycle.create_evm();
+    let mut nested =
+        lifecycle.prepare_nested(&mut evm, tx, None, None).execute(&mut evm, None, true).unwrap();
+    let accepted = nested.take_accepted();
+    assert!(lifecycle.store_executed(nested).status);
+    assert_eq!(stored(evm.state_mut()), extension(&next));
+    let mut state = State::new(db);
+    PersistentWrite::apply_all(&accepted, &mut state).unwrap();
+    assert_eq!(stored(&mut state), extension(&next));
 }
 
 #[cfg(feature = "optimism")]

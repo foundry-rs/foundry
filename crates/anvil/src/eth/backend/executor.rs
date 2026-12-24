@@ -69,12 +69,16 @@ pub(crate) enum BlockExecutionKind {
     TransactionPrefix,
 }
 
-/// Ethereum-only consensus transition configuration for an Anvil block executor.
+/// Ethereum consensus transition configuration for an Anvil block executor, also used for Tempo's
+/// history call.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EthereumBlockTransitions {
     pub(crate) hardfork: EthereumHardfork,
     pub(crate) deposit_contract_address: Address,
     pub(crate) parent_beacon_block_root: Option<B256>,
+    /// Whether the EIP-2935 history call is the only system call, as on Tempo (TIP-1119). Such
+    /// blocks collect no execution requests, and their chains predeploy only the history contract.
+    pub(crate) history_only: bool,
     /// Whether Cancun and later blocks call the EIP-4788 beacon roots contract. Chains without a
     /// beacon chain, such as Scroll, never do.
     pub(crate) eip4788: bool,
@@ -118,6 +122,7 @@ pub(crate) fn system_call_prefetch_keys(
         slots.push((BEACON_ROOTS_ADDRESS, U256::from(slot + BEACON_ROOTS_HISTORY_BUFFER_LENGTH)));
     }
     if transitions.hardfork >= EthereumHardfork::Prague
+        && !transitions.history_only
         && transitions.execution_kind == BlockExecutionKind::Complete
     {
         for address in [WITHDRAWAL_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS] {
@@ -532,7 +537,8 @@ impl<'a, N: AnvilEvmNetwork> AnvilBlockExecutor<'a, N> {
         let requests = match self.ethereum_transitions {
             Some(transitions)
                 if transitions.execution_kind == BlockExecutionKind::Complete
-                    && transitions.hardfork >= EthereumHardfork::Prague =>
+                    && transitions.hardfork >= EthereumHardfork::Prague
+                    && !transitions.history_only =>
             {
                 let mut requests = Requests::default();
                 append_deposit_requests(
@@ -1098,6 +1104,7 @@ mod tests {
             hardfork,
             deposit_contract_address: Address::ZERO,
             parent_beacon_block_root: Some(B256::ZERO),
+            history_only: false,
             eip4788: true,
             execution_kind,
         };
