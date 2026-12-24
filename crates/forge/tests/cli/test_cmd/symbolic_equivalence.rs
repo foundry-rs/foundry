@@ -3981,12 +3981,14 @@ contract ReadsAfterCall is Distinct {
 
     function childBalance(address target, address factory) external distinct(target, factory) returns (uint256) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         return child.balance();
     }
 
     function childDestroyed(address target, address factory) external distinct(target, factory) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         child.destroy(payable(address(0x2000)));
     }
@@ -4174,13 +4176,15 @@ contract AssumesUnchanged is Distinct {
     }
 
     function childBalance(address target, address factory) external distinct(target, factory) returns (uint256) {
-        new Child();
+        Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         return 0;
     }
 
     function childDestroyed(address target, address factory) external distinct(target, factory) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         child.destroy(payable(address(0x3000)));
     }
@@ -4602,6 +4606,150 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
         "failedCall(address)",
         "staticCall(address)",
         "payments(address,address)",
+    ] {
+        assert_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
+    }
+}
+
+#[forgetest]
+fn equivalence_tracks_balances_by_address(prj: _, cmd: _) {
+    prj.add_source(
+        "Balances.sol",
+        r#"
+contract Empty {}
+
+contract Burner {
+    constructor() payable {}
+
+    function pay(address payable to) external {
+        selfdestruct(to);
+    }
+}
+
+abstract contract Payments {
+    address constant PAYEE = address(0x2000);
+    // Foundry's default sender, which is an ordinary account here.
+    address constant DEFAULT_SENDER = 0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38;
+
+    function pay(address payee, uint256 value) internal returns (bool success) {
+        assembly { success := call(gas(), payee, value, 0, 0, 0, 0) }
+    }
+}
+
+contract BalancesA is Payments {
+    function payment(address other) external returns (uint256 balance) {
+        require(pay(other, 1));
+        require(PAYEE.code.length == 0 && pay(PAYEE, 1));
+        balance = other.balance;
+    }
+
+    function selfDestruct(address payable to) external returns (uint256 balance) {
+        Burner burner = new Burner{value: 1}();
+        burner.pay(to);
+        balance = msg.sender.balance;
+    }
+
+    function fundedContract() external returns (uint256 balance) {
+        balance = address(new Empty()).balance;
+    }
+
+    function defaultSender() external view returns (uint256 balance) {
+        balance = DEFAULT_SENDER.balance;
+    }
+
+    function reads(address first, address second) external returns (uint256 a, uint256 b, uint256 size) {
+        require(second != address(this));
+        a = first.balance;
+        require(pay(PAYEE, 0));
+        b = second.balance;
+        size = second.code.length;
+    }
+
+    function forward(address payee, address other, uint256 value) external returns (uint256 balance) {
+        balance = other.balance;
+        bool success = pay(payee, value);
+        if (!success) revert();
+    }
+
+    function selfDestructs(address payable first, address payable second) external {
+        Burner a = new Burner{value: 1}();
+        Burner b = new Burner{value: 2}();
+        require(first != address(a) && first != address(b));
+        require(second != address(a) && second != address(b));
+        a.pay(first);
+        b.pay(second);
+    }
+}
+
+contract BalancesB is Payments {
+    function payment(address other) external returns (uint256 balance) {
+        require(pay(other, 1));
+        balance = other.balance;
+        require(PAYEE.code.length == 0 && pay(PAYEE, 1));
+    }
+
+    function selfDestruct(address payable to) external returns (uint256 balance) {
+        Burner burner = new Burner{value: 1}();
+        balance = msg.sender.balance;
+        burner.pay(to);
+    }
+
+    function fundedContract() external returns (uint256 balance) {
+        new Empty();
+        balance = 0;
+    }
+
+    function defaultSender() external view returns (uint256 balance) {
+        balance = msg.sender.balance;
+    }
+
+    function reads(address first, address second) external returns (uint256 a, uint256 b, uint256 size) {
+        require(second != address(this));
+        a = first.balance;
+        require(pay(PAYEE, 0));
+        size = second.code.length;
+        b = second.balance;
+    }
+
+    function forward(address payee, address other, uint256 value) external returns (uint256 balance) {
+        balance = other.balance;
+        require(pay(payee, value));
+    }
+
+    function selfDestructs(address payable first, address payable second) external {
+        Burner a = new Burner{value: 1}();
+        Burner b = new Burner{value: 2}();
+        require(first != address(a) && first != address(b));
+        require(second != address(a) && second != address(b));
+        b.pay(second);
+        a.pay(first);
+    }
+}
+"#,
+    );
+    let [code_a, code_b] = deployed_bytecodes(&mut cmd, ["BalancesA", "BalancesB"]);
+    let args = |sig| ["--sig", sig, "--promise-no-reent", "--value", "0", "--empty-storage"];
+
+    // Two addresses may name one account, so a payment to either changes the balance of both. A
+    // new contract may already have a balance.
+    for sig in ["payment(address)", "selfDestruct(address)", "fundedContract()", "defaultSender()"]
+    {
+        not_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
+    }
+
+    // The address that stands for the symbolic sender inside the check is no exception.
+    not_equivalent(
+        &mut cmd,
+        "0x73fe6db7c0fa6a7a9ad0290cee096cb3ccb25a3c75315f5260205ff3",
+        "0x33315f5260205ff3",
+        &["--calldata-lengths", "0", "--value", "0"],
+    );
+
+    // Neither the order of reads and payments nor how the addresses overlap matters.
+    for sig in [
+        "reads(address,address)",
+        "forward(address,address,uint256)",
+        "selfDestructs(address,address)",
     ] {
         assert_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
     }

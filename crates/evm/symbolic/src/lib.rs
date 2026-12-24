@@ -448,8 +448,6 @@ pub struct SymbolicEquivalenceInput<'a> {
     pub code_a: Bytes,
     /// Runtime bytecode of the second contract.
     pub code_b: Bytes,
-    /// Account that stands for the sender of the top-level call, whose address is symbolic.
-    pub sender: Address,
     /// Fixed call value of the top-level call; symbolic when `None`.
     pub value: Option<U256>,
     /// When set, calldata is limited to ABI-encoded calls of this function.
@@ -498,8 +496,7 @@ pub struct SymbolicEquivalenceEnv {
     pub coinbase: Address,
     /// Gas price.
     pub gas_price: U256,
-    /// Starting balances of the accounts the counterexample reads, keyed by the account that
-    /// stands for them in the check.
+    /// Starting balances of the accounts the counterexample reads.
     pub balances: Vec<(Address, U256)>,
     /// Starting runtime bytecode of external accounts whose code size the counterexample
     /// constrained to be non-empty, keyed by their concrete address in the counterexample.

@@ -13,7 +13,7 @@ use foundry_common::{sh_println, shell};
 use foundry_config::{Config, FoundryHardfork, SymbolicStorageLayout};
 use foundry_evm::{
     backend::Backend,
-    constants::{CALLER, CHEATCODE_ADDRESS, TEST_CONTRACT_ADDRESS},
+    constants::{CHEATCODE_ADDRESS, TEST_CONTRACT_ADDRESS},
     core::evm::{EthEvmNetwork, EvmFactoryFor},
     executors::{Executor, ExecutorBuilder},
     opts::{EvmOpts, ExecutionSpecContext, resolve_execution_spec},
@@ -170,7 +170,6 @@ impl EquivalenceArgs {
             address: TEST_CONTRACT_ADDRESS,
             code_a: code_a.clone(),
             code_b: code_b.clone(),
-            sender: CALLER,
             value: self.value,
             function: function.as_ref(),
             calldata_lengths: self.calldata_lengths.clone(),
@@ -226,8 +225,7 @@ impl EquivalenceArgs {
             ),
         };
 
-        let accounts = AccountMap { address: env.address, caller: env.caller };
-        prepare_replay(&mut executor, &env, &storage, &accounts, &calldata)?;
+        prepare_replay(&mut executor, &env, &storage, &calldata)?;
         let run_a = replay(&mut executor, &env, &code_a, &calldata)?;
         let run_b = replay(&mut executor, &env, &code_b, &calldata)?;
         let slots = run_a
@@ -430,24 +428,6 @@ impl EquivalenceArgs {
     }
 }
 
-/// Maps the accounts that stand for the symbolic address and sender to the model's choices.
-struct AccountMap {
-    address: Address,
-    caller: Address,
-}
-
-impl AccountMap {
-    fn map(&self, account: Address) -> Address {
-        if account == TEST_CONTRACT_ADDRESS {
-            self.address
-        } else if account == CALLER {
-            self.caller
-        } else {
-            account
-        }
-    }
-}
-
 /// Reads hex bytecode from a flag or a file.
 fn read_code(hex_code: Option<&str>, file: Option<&PathBuf>, flag: &str) -> Result<Bytes> {
     let text = match (hex_code, file) {
@@ -465,11 +445,10 @@ fn prepare_replay(
     executor: &mut Executor<EthEvmNetwork>,
     env: &SymbolicEquivalenceEnv,
     storage: &[SymbolicStorageAssignment],
-    accounts: &AccountMap,
     calldata: &Bytes,
 ) -> Result<()> {
     for (account, balance) in &env.balances {
-        executor.set_balance(accounts.map(*account), *balance)?;
+        executor.set_balance(*account, *balance)?;
     }
     for (account, nonce) in &env.nonces {
         executor.set_account_nonce(*account, *nonce)?;
@@ -491,11 +470,7 @@ fn prepare_replay(
         );
     }
     for assignment in storage {
-        executor.set_storage_slot(
-            accounts.map(assignment.address),
-            assignment.slot,
-            assignment.value,
-        )?;
+        executor.set_storage_slot(assignment.address, assignment.slot, assignment.value)?;
     }
     let evm_env = executor.evm_env_mut();
     evm_env.set_chain_id(env.chain_id.saturating_to());

@@ -307,7 +307,8 @@ Current modeling notes:
   from Cancun onward it only deletes contracts created in the same top-level
   symbolic transaction, otherwise it transfers balance and halts while
   preserving code and storage. Cancun beneficiaries must resolve to concrete
-  addresses; unresolved symbolic beneficiaries report incomplete.
+  addresses; unresolved symbolic beneficiaries report incomplete, except in
+  `forge equivalence`.
 - With call isolation (`isolate`, on by default), a `CALL`, `CREATE` (not
   `CREATE2`), or `vm.deployCode` made by the test, a handler, or an invariant
   predicate runs as its own transaction, as in concrete Forge: it starts with
@@ -796,8 +797,10 @@ The model matches hevm's:
   deployed contract.
 - The sender, the origin, the call value (unless `--value` fixes it), the
   block number, timestamp, prevrandao, gas limit, base fee, chain ID and
-  coinbase, the gas price, and the balances, code sizes and code hashes of
-  accounts without known code are symbolic. Unknown external account code sizes
+  coinbase, the gas price, the balances of all accounts, and the code sizes and
+  code hashes of accounts without known code are symbolic. Every account starts
+  below 2^128 wei, and one that a code creates may already hold ether, since
+  anyone can pay an address in advance. Unknown external account code sizes
   are bounded by the active fork's contract-size limit from Spurious Dragon
   onward (unbounded before Spurious Dragon). The sender and origin exclude the
   contracts' own account and precompiles: those of the hardfork and the
@@ -820,12 +823,13 @@ The model matches hevm's:
   callee then gets the value if it succeeds and may send ether back. It may also
   deploy code and move ether elsewhere, so `EXTCODESIZE`, `EXTCODEHASH` and
   `BALANCE` of another account may change after the call, except that code
-  present before it stays the same and that `msg.sender` and `tx.origin` get no
-  code, since their nonces are non-zero from Spurious Dragon on. A call that
-  fails changes nothing, and one to an account whose `EXTCODESIZE` is zero only
-  moves its value, unless the configured network has a precompile there. If the
-  account is none of those precompiles, the call also succeeds with empty return
-  data. `DELEGATECALL` and `CALLCODE` into unknown code stop the check.
+  present before it stays the same, that accounts the codes created lose no
+  ether, and that `msg.sender` and `tx.origin` get no code, since their nonces
+  are non-zero from Spurious Dragon on. A call that fails changes nothing, and
+  one to an account whose `EXTCODESIZE` is zero only moves its value, unless the
+  configured network has a precompile there. If the account is none of those
+  precompiles, the call also succeeds with empty return data. `DELEGATECALL` and
+  `CALLCODE` into unknown code stop the check.
 - Stack overflow and underflow, invalid jumps and undefined opcodes end the call
   as exceptional halts, and `PUSH` data past the end of code reads as zero.
 - `keccak256` of a region whose size may exceed the modeled bound is a symbol
@@ -833,10 +837,11 @@ The model matches hevm's:
 
 Gas is not priced, so balances only move by value transfers and
 self-destructs, and code that spends more gas to do the same thing is
-equivalent. Running out of memory gas is modeled, so a code that runs out of
-gas where the other doesn't is not equivalent; `--ignore-out-of-gas` leaves
-those inputs out, which compares the codes modulo gas as hevm and the Solidity
-optimizer do.
+equivalent. Addresses that may be equal, such as two arguments, share one
+balance where they are. Running out of memory gas is modeled, so a code that
+runs out of gas where the other doesn't is not equivalent;
+`--ignore-out-of-gas` leaves those inputs out, which compares the codes modulo
+gas as hevm and the Solidity optimizer do.
 
 A counterexample is replayed through the concrete executor with the model's
 environment and pre-state—including zero-filled placeholder bytecode (or a
@@ -1199,7 +1204,7 @@ Known incomplete, bounded, or approximate surfaces include:
 | Call depth limit | Calls and creates beyond the 1024 call depth limit fail, as on a node. As in concrete `forge test`, the depth counts from the first frame of the current transaction: under isolation, a `CALL` or `CREATE` from the test, handler, or invariant frame starts a new one, while any other call or create stays in the current transaction. A `vm.deployCode` constructor always starts a fresh depth budget. Reaching the limit nests 1024 frames, which needs a larger `--symbolic-max-depth` than the default. Concrete replay with the default gas limit runs out of gas first, so a counterexample that depends on reaching the limit can fail replay and report incomplete. |
 | Gas-dependent behavior | The engine does not use gas to prove properties, except precompile costs as described under Precompiles. A raw `GAS` / `gasleft()` value is tolerated only as the direct gas operand to a CALL-family opcode and is not used to model gas availability. Explicit or computed CALL-family gas caps report incomplete, including the caps emitted by Solidity `send` and `transfer`. Branches on observed gas may be explored through local solver witnesses, but they never produce counterexamples: arithmetic, call targets/values, calldata/returndata, memory/log offsets or sizes, `expectCall` gas matching, or counterexample models derived from observed gas report incomplete. Non-observable gas metering helpers are accepted as no-ops; observable gas read/snapshot helpers such as `lastCallGas`, `lastFrameGas`, `snapshotGasLastCall`, `snapshotGasLastFrame`, and `stopSnapshotGas` report incomplete and should not be used as symbolic properties. A counterexample whose concrete replay runs out of gas, including at the `SSTORE` stipend check or while paying for memory, did not replay the modeled failure and reports incomplete, unless a soft assertion failed first or the modeled failure is a memory access beyond `memory_limit` that the replay runs out of gas paying for at the same instruction. |
 | EIP-2935 history | On Prague and later, `vm.roll` and `vm.setBlockhash` write the history contract's storage as Forge does, and reverts undo the writes. A local `vm.etch` that replaces the history contract clears its ring as Forge does. Reads of that storage after a `vm.roll` whose old or new block number the path does not fix, or after such a `vm.etch` with symbolic code or over a ring slot written at a symbolic key, report incomplete. |
-| `SELFDESTRUCT` | Pre-Cancun deletion is modeled. Cancun/EIP-6780 is modeled for concrete beneficiaries: contracts created in the current top-level symbolic transaction are deleted, while existing contracts transfer balance and halt without deleting code or storage. Unresolved symbolic Cancun beneficiaries report incomplete. |
+| `SELFDESTRUCT` | Pre-Cancun deletion is modeled. Cancun/EIP-6780 is modeled for concrete beneficiaries: contracts created in the current top-level symbolic transaction are deleted, while existing contracts transfer balance and halt without deleting code or storage. Unresolved symbolic Cancun beneficiaries report incomplete, except in `forge equivalence`. |
 | Symbolic account/code queries | `BALANCE`, `EXTCODESIZE`, `EXTCODEHASH`, and `EXTCODECOPY` on symbolic addresses are scoped to the engine's known symbolic/overlay/code-cache candidates plus the documented empty-account fallback. They do not prove quantified properties over every possible fork/backend account. In `forge equivalence`, each state-changing call into unknown code may change an unknown account's code, unless it already has some or is `msg.sender` or `tx.origin`, and its balance. |
 | Cheatcode writes through symbolic addresses | `vm.deal` and `vm.store` through an address that the path does not fix also write each account the run knows, such as the test contract, `setUp` deployments, the cheatcode address, and precompiles something already touched, under the condition that the address names it, so they do not add paths. Later balance, storage, code, and nonce reads through that address see the account it names. A call to the address, or another cheatcode that takes it as an argument, such as `vm.prank`, or as an integer equal to it, first forks once per known account the address may name. `vm.etch`, `vm.setNonce`, and `vm.setNonceUnsafe` need concrete code and nonces, so they fork the same way, up to 32 accounts besides the precompiles, where `vm.etch` reverts, and `vm.store` forks over the precompiles, where it reverts. `vm.resetNonce`, `vm.makePersistent`, and `vm.revokePersistent` fork the same way. Under `vm.prank` or `vm.startPrank`, a sender or origin that the path does not fix stays lazy across zero-value non-isolated `CALL` and `STATICCALL` frames (and `origin` also stays lazy across value calls, isolated calls, `CREATE`, and `vm.deployCode`) unless `expectCall` or `mockFunction` hooks are active, settling only prior guarded cheatcode writes on the pranked word; when a call, `CREATE`, or `vm.deployCode` writes the pranked caller's account state (value-bearing or isolated calls, contract creation), active `expectCall`/`mockFunction` hooks require concrete resolution, or a concrete-address consumer (`SELFDESTRUCT`, `vm.coinbase`, `svm.createCalldata`, `svm.enableSymbolicStorage`, `svm.snapshotStorage`) takes the pranked word, it forks over the known accounts other than the precompiles then, so it also covers accounts the run learned after the prank, such as one `vm.etch` gave code, even after another cheatcode took the address. A call to such an address forks over the precompiles, the only place where an untouched precompile differs from an empty account. On a branch where a pranked sender names such a precompile, state the pranked call wrote, such as the nonce an isolated call bumps, shows through the address but not through the precompile's own address. Each of these forks reports incomplete when the run knows more than 32 accounts besides the precompiles, and on the remaining path the address is modeled as an empty account. Once the path fixes the address, for example with `vm.assume`, the state written through it, such as a balance, nonce, code, storage, or persistent flag, moves onto the account it names. A path that fixes the address to an account the run came to know only after that state was written, such as a contract deployed after `vm.deal`, reports incomplete, and so does one that fixes an address with code written through it inside a call. A contract created at a symbolic CREATE2 address stays at its symbolic address. Each fork can multiply the path count, so tests that use such an address in several of these ways may need a larger `--symbolic-max-paths`. `vm.isPersistent` only reads a free address, so it compares it with each persistent account and leaves later reads through it seeing the account it names. Accounts the run has not seen yet are not candidates. |
 | Symbolic CALL targets | Concrete targets and symbolic targets constrained to known deployed contracts or precompiles active on the current hardfork are supported (and value-sending `CALL`s or active `expectCall`/`mockFunction` hooks also include known codeless accounts as candidates where the target may name none of the other candidates; above 32 such accounts, only those the target can equal count, beyond which the path must fix the target, so each such call can multiply paths by up to 32, and accounts the run first touches after the call are not candidates). By default, a feasible symbolic target outside the known candidate set reports incomplete, except when the target is an unsplit prank word (such as a callback or refund to `msg.sender` or `tx.origin` after a stateless prank), which models the outside-candidate branch the same way as `symbolic_call_targets = true`. With `symbolic_call_targets = true` (or for an unsplit prank target), the outside-candidate branch is modeled as an empty-account/no-code successful call, including value transfer for `CALL`; it does not model arbitrary unknown external code or custom/future precompiles. Symbolic cheatcode addresses/selectors still report incomplete. |
