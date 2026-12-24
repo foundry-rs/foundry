@@ -644,6 +644,63 @@ fn abi_cache_preserves_cached_profiles_during_partial_compilation() {
     }
 }
 
+// Every profile compiles its own set of sources, so solc gives a shared file another id in each.
+#[test]
+fn artifacts_use_source_id_of_their_profile() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.set_solc("0.8.30");
+    let mut optimized = project.project().settings.clone();
+    optimized.solc.optimizer.enabled = Some(true);
+    optimized.solc.optimizer.runs = Some(10000);
+    project.project_mut().additional_settings.insert("optimized".to_string(), optimized);
+    project.add_source("Common", "pragma solidity ^0.8.0; contract Common {}").unwrap();
+    // Sorts before `Common`, and only the default profile compiles it.
+    project
+        .add_source(
+            "Another",
+            "pragma solidity ^0.8.0; import './Common.sol'; contract Another is Common {}",
+        )
+        .unwrap();
+    let optimized = project
+        .add_source(
+            "Optimized",
+            "pragma solidity ^0.8.0; import './Common.sol'; contract Optimized is Common {}",
+        )
+        .unwrap();
+    project.project_mut().restrictions.insert(
+        optimized,
+        RestrictionsWithVersion {
+            restrictions: MultiCompilerRestrictions {
+                solc: SolcRestrictions {
+                    optimizer_runs: Restriction { min: Some(10000), ..Default::default() },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            version: None,
+            compiler: None,
+        },
+    );
+
+    let output = project.compile().unwrap();
+    output.assert_success();
+    let builds = output.builds().collect::<BTreeMap<_, _>>();
+    assert_eq!(builds.len(), 2);
+    let mut common_ids = BTreeSet::new();
+    for (id, artifact) in output.artifact_ids() {
+        let source_id = artifact.id.unwrap();
+        assert_eq!(
+            builds[&id.build_id].source_id_to_path[&source_id], id.source,
+            "{} of profile {}",
+            id.name, id.profile
+        );
+        if id.source.ends_with("Common.sol") {
+            common_ids.insert(source_id);
+        }
+    }
+    assert_eq!(common_ids, BTreeSet::from([0, 1]));
+}
+
 #[test]
 fn preprocessor_state_replaces_only_compiled_profile() {
     #[derive(Debug)]

@@ -892,7 +892,7 @@ pub trait ArtifactOutput {
                     non_standalone_sources.insert(file);
 
                     // track `SourceFile`s that can be mapped to contracts
-                    let source_file = sources.find_file_and_version(file, &contract.version);
+                    let source_file = sources.find_file_and_build(file, &contract.build_id);
 
                     let artifact_path = Self::get_artifact_path(
                         &ctx,
