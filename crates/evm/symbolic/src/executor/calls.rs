@@ -609,6 +609,61 @@ impl SymbolicExecutor {
         Ok(true)
     }
 
+    /// Returns a concrete call input that Forge's console decodes or rejects like `input`, which
+    /// is `size` bytes long.
+    ///
+    /// The console rejects an unknown selector whatever follows it. Symbolic arguments of a known
+    /// function are assumed to be encoded correctly, so zeros stand for the arguments, which decode
+    /// unless the input is too short for the function.
+    fn concrete_console_input(
+        &mut self,
+        state: &mut PathState,
+        input: &SymBytes,
+        size: &BoundedCopySize,
+    ) -> Result<Vec<u8>, SymbolicError> {
+        let mut concrete = match input.concrete_bytes(&mut self.cx, "symbolic console input") {
+            Ok(input) => input,
+            Err(_) => {
+                // The size decides below whether the input holds a selector at all.
+                let selector = input.without_size().right_aligned_word(&mut self.cx, 0, 4);
+                let selector = match self.constrained_word_with_solver(state, &selector)? {
+                    Some(selector) => selector,
+                    None => {
+                        // Few selectors name a console function, so the path follows the revert.
+                        // Zero names none.
+                        self.defer_incomplete("symbolic console selector");
+                        U256::ZERO
+                    }
+                };
+                let mut concrete = vec![0; input.len()];
+                for (byte, selector) in concrete.iter_mut().zip(&selector.to_be_bytes::<32>()[28..])
+                {
+                    *byte = *selector;
+                }
+                concrete
+            }
+        };
+        // `input` is padded up to the bound of a symbolic size. The console accepts it from the
+        // shortest size that it decodes, and the path follows the revert of a shorter one.
+        if let BoundedCopySize::Symbolic { size, .. } = size
+            && let Some(min_size) = (0..=concrete.len())
+                .find(|&size| console::hh::ConsoleCalls::abi_decode(&concrete[..size]).is_ok())
+        {
+            let short = SymBoolExpr::cmp_word_const(
+                &mut self.cx,
+                SymCmpOp::Ult,
+                size,
+                U256::from(min_size),
+            );
+            if let Some(constraints) = self.constraints_for_condition(state, short)? {
+                self.defer_incomplete("symbolic console input size");
+                state.constraints = constraints;
+                concrete.truncate(min_size - 1);
+            }
+        }
+        Ok(concrete)
+    }
+
     /// Finishes a call that runs no callee code, such as a mock, a precompile, an account without
     /// code or a failed value transfer, applying a pending `vm.expectRevert` as Forge's
     /// `call_end` does. Like `join_call_outcome`, a mismatch fails the path.
@@ -1336,11 +1391,9 @@ impl SymbolicExecutor {
             // destination is the console address, so DELEGATECALL and CALLCODE run the console's
             // empty code instead.
             let error = if matches!(kind, CallKind::Call | CallKind::StaticCall) {
-                in_size
-                    .read_from_memory(&mut self.cx, &state.memory, in_offset)
-                    .concrete_bytes(&mut self.cx, "symbolic console input")
-                    .ok()
-                    .and_then(|input| console::hh::ConsoleCalls::abi_decode(&input).err())
+                let input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset);
+                let input = self.concrete_console_input(state, &input, &in_size)?;
+                console::hh::ConsoleCalls::abi_decode(&input).err()
             } else {
                 None
             };

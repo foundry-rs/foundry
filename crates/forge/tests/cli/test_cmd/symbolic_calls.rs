@@ -2388,7 +2388,8 @@ contract SymbolicCallManyKnownAccounts is Test {
 
 // A symbolic CALL or STATICCALL target may name Forge's console, which reverts a call it cannot
 // decode whatever code its address has, and is then the call's reverter. DELEGATECALL runs the
-// console's empty code.
+// console's empty code. The selector alone, or the size of the input, can decide that the console
+// cannot decode a call with symbolic arguments.
 #[forgetest_init]
 fn symbolic_call_target_may_be_the_console(prj: _, cmd: _) {
     prj.add_test(
@@ -2479,6 +2480,38 @@ contract SymbolicConsoleTarget is Test {
         assert(keccak256(err) == keccak256("FOUNDRY::ASSUME"));
     }
 
+    function checkUnknownSelector(uint256 argument) public {
+        (bool ok,) = CONSOLE.call(abi.encodeWithSelector(0x12345678, argument));
+        assert(ok);
+    }
+
+    function checkShortArgument(uint8 argument) public {
+        (bool ok,) = CONSOLE.call(abi.encodePacked(bytes4(keccak256("log(uint256)")), argument));
+        assert(ok);
+    }
+
+    function checkSymbolicSelector(bytes4 selector) public {
+        (bool ok,) = CONSOLE.call(abi.encodeWithSelector(selector, 1));
+        assert(ok);
+    }
+
+    // `log(uint256)` succeeds.
+    function checkSymbolicSelectorReverts(bytes4 selector) public {
+        (bool ok,) = CONSOLE.call(abi.encodeWithSelector(selector, 1));
+        assert(!ok);
+    }
+
+    // `log(uint256)` needs all 36 bytes.
+    function checkSymbolicSize(uint8 size) public {
+        vm.assume(size >= 4 && size <= 36);
+        bytes memory data = abi.encodeWithSignature("log(uint256)", 1);
+        assembly {
+            mstore(data, size)
+        }
+        (bool ok,) = CONSOLE.call(data);
+        assert(ok);
+    }
+
     function assumeEmptyAccount(address account) internal view {
         vm.assume(uint160(account) > 0x1000 && account.code.length == 0);
     }
@@ -2489,7 +2522,7 @@ contract SymbolicConsoleTarget is Test {
     assert_symbolic(cmd.args(symbolic_contract("^SymbolicConsoleTarget$"))).failure().stdout_eq(
         str![[r#"
 ...
-Ran 8 tests for test/SymbolicConsoleTarget.t.sol:SymbolicConsoleTarget
+Ran 13 tests for test/SymbolicConsoleTarget.t.sol:SymbolicConsoleTarget
 [PASS] checkDelegateTarget(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkEtchedTarget(address) ([METRICS])
 [PASS] checkHashTarget(bytes32) ([METRICS])
@@ -2497,8 +2530,13 @@ Ran 8 tests for test/SymbolicConsoleTarget.t.sol:SymbolicConsoleTarget
 [PASS] checkOtherPrankedSender(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkPrankedSender(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[]] checkReverter() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkShortArgument(uint8) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkStaticTarget(address) ([METRICS])
-Suite result: FAILED. 3 passed; 5 failed; 0 skipped; [ELAPSED]
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkSymbolicSelector(bytes4) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic console selector] checkSymbolicSelectorReverts(bytes4) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkSymbolicSize(uint8) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[[..]]] checkUnknownSelector(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 10 failed; 0 skipped; [ELAPSED]
 ...
 "#]]
         .unordered(),

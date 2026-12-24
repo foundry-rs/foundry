@@ -1240,7 +1240,10 @@ be modeled safely. The supported surface includes:
 - `addr`, `sign`, `deriveKey`, `rememberKey`, `rememberKeys`
 - `env*`, `envOr*`, `envExists`
 - `ffi`, gated by Forge's existing `--ffi` setting
-- console calls as no-ops
+- console calls as no-ops; as in Forge, a call reverts when no `console.log` function has its
+  selector or when its input is too short for the function. Symbolic arguments are otherwise
+  assumed to be encoded correctly, and a symbolic selector, or a symbolic size that may be too
+  short, reports incomplete
 - logs and expectations such as `recordLogs`, `getRecordedLogs`, `expectEmit`
 - call expectations and mocks for supported concrete and symbolic forms
 - snapshots and state/storage helper calls used by symbolic tests
