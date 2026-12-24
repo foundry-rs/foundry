@@ -538,6 +538,26 @@ Explored [..]
 }
 
 #[forgetest]
+fn equivalence_rejects_delegation_designators(cmd: _) {
+    // Execution follows a designator, `0xef0100` and an address, to the delegate's code. evm2
+    // rejects any other code with the prefix `0xef01`.
+    equivalence(&mut cmd, "0xef0100", "0xfe", &[]).assert_failure().stderr_eq(str![[r#"
+Error: --code-a is not valid runtime bytecode
+
+Context:
+- Eip7702 is not 23 bytes long
+
+"#]]);
+    let designator = "0xef01001111111111111111111111111111111111111111";
+    equivalence(&mut cmd, "0xfe", designator, &[]).assert_failure().stderr_eq(str![[r#"
+Error: --code-b is an EIP-7702 delegation designator; pass the code it delegates to instead
+
+"#]]);
+    // Other code that starts with 0xef halts at this undefined opcode.
+    assert_equivalent(&mut cmd, "0xef00", "0xfe", &[]);
+}
+
+#[forgetest]
 fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
     // Returns `extcodesize(calldataload(0)) == 5`.
     let size_is_five = "0x5f353b6005145f5260205ff3";

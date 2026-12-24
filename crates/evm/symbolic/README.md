@@ -788,6 +788,9 @@ forge equivalence --code-a "$(forge inspect A deployedBytecode)" \
 forge equivalence --code-a-file a.hex --code-b-file b.hex --sig "transfer(address,uint256)"
 ```
 
+Code that starts with `0xef01`, the prefix of an EIP-7702 delegation designator,
+is rejected.
+
 The model matches hevm's:
 
 - Calldata has a symbolic length of at most `--max-calldata` bytes (default

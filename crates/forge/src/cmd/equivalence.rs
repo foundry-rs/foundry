@@ -457,7 +457,15 @@ fn read_code(hex_code: Option<&str>, file: Option<&PathBuf>, flag: &str) -> Resu
         (None, None) => bail!("{flag} or {flag}-file is required"),
     };
     let text = text.split_whitespace().collect::<String>();
-    hex::decode(&text).map(Bytes::from).wrap_err_with(|| format!("{flag} is not valid hex"))
+    let code =
+        hex::decode(&text).map(Bytes::from).wrap_err_with(|| format!("{flag} is not valid hex"))?;
+    let bytecode = Bytecode::new_raw_checked(code.clone())
+        .wrap_err_with(|| format!("{flag} is not valid runtime bytecode"))?;
+    // Execution would follow the delegation, while the check compares the codes themselves.
+    if bytecode.is_eip7702() {
+        bail!("{flag} is an EIP-7702 delegation designator; pass the code it delegates to instead");
+    }
+    Ok(code)
 }
 
 /// Puts the counterexample's pre-state and block environment into the concrete executor.
