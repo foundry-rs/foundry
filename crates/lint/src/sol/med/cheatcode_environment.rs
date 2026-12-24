@@ -674,8 +674,12 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
                     .iter()
                     .enumerate()
                     .flat_map(|(index, clause)| {
-                        let input = if index == 0 { &state } else { &failure };
-                        self.block(clause.block.stmts, vec![input.clone()], continuation)
+                        let mut input = if index == 0 { state.clone() } else { failure.clone() };
+                        // Each call supplies fresh clause arguments, even on a loop back edge.
+                        for &arg in clause.args {
+                            input.locals.insert(arg, Value::default());
+                        }
+                        self.block(clause.block.stmts, vec![input], continuation)
                     })
                     .take(MAX_PATHS)
                     .collect();

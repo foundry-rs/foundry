@@ -121,6 +121,22 @@ contract CheatcodeEnvironmentControlFlow {
         vm.warp(saved);
     }
 
+    function isFirst(uint256 i) external pure returns (bool) { return i == 0; }
+
+    function tryReturnChangesAcrossIterations() public {
+        uint256 saved;
+        for (uint256 i; i < 2; ++i) {
+            try this.isFirst(i) returns (bool ok) {
+                if (ok) {
+                    saved = block.timestamp; //~WARN: `block.timestamp` may be reused across `vm.warp`
+                } else {
+                    vm.warp(1000);
+                    vm.warp(saved);
+                }
+            } catch {}
+        }
+    }
+
     function unknownBound(uint256 count) public {
         for (uint256 i; i < count; ++i) {
             vm.roll(block.number + 1); //~WARN: `block.number` may be reused across `vm.roll`
