@@ -2154,8 +2154,9 @@ mod tests {
         CheatsConfig,
         Vm::{
             assertEq_1Call, assertGt_0Call, assertLt_0Call, assertTrue_1Call,
-            broadcastRawTransactionCall, loadCall, mockCallRevert_1Call,
-            revertToStateAndDeleteCall, revertToStateCall, snapshotStateCall, storeCall,
+            broadcastRawTransactionCall, isIsolateModeCall, loadCall, mockCallRevert_1Call,
+            projectRootCall, revertToStateAndDeleteCall, revertToStateCall, snapshotStateCall,
+            storeCall,
         },
     };
     use foundry_config::Config;
@@ -3606,6 +3607,38 @@ mod tests {
         // replays that do.
         executor.inspector_mut().collect_failure_identity(false);
         assert_eq!(raw_failures(&mut executor).map(Option::unwrap), anchors);
+
+        // Fuzz campaigns tell the same failures apart, except for the pair that only differs in
+        // its branches: a replay from the same state cannot take another one.
+        executor.inspector_mut().collect_campaign_failure_provenance();
+        let campaign = raw_failures(&mut executor).map(Option::unwrap);
+        executor.inspector_mut().collect_failure_identity(true);
+        assert_eq!(raw_failures(&mut executor).map(Option::unwrap), campaign);
+        for ([a, b], [target, _]) in
+            campaign.as_chunks::<2>().0.iter().zip(runs.each_ref().map(|run| run.0).as_chunks().0)
+        {
+            assert_eq!(a.provenance == b.provenance, *target == checks);
+        }
+        // Unless it read something outside the EVM before.
+        for call in [projectRootCall::SELECTOR, isIsolateModeCall::SELECTOR] {
+            // PUSH4 call, PUSH0, MSTORE, CALL(GAS, CHEATCODE_ADDRESS, 0, 28, 4, 0, 0), then call
+            // the contract that branches with the calldata and revert empty.
+            let mut code = [&[0x63][..], &call, &[0x5f, 0x52, 0x5f, 0x5f, 0x60, 4]].concat();
+            code.extend_from_slice(&[0x60, 28, 0x5f, 0x73]);
+            code.extend_from_slice(CHEATCODE_ADDRESS.as_slice());
+            code.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+            code.extend_from_slice(&forwarder(checks, 1)[..32]);
+            code.extend_from_slice(&[0x5f, 0x5f, 0xfd]);
+            executor.set_code(forward, Bytecode::new_raw(code.into())).unwrap();
+            let [a, b] = [0x03, 0x0a].map(|branch| {
+                let calldata = U256::from(branch).to_be_bytes_vec().into();
+                let result = executor.call_raw(CALLER, forward, calldata, U256::ZERO).unwrap();
+                result.raw_failure().unwrap()
+            });
+            assert_eq!(a.provenance != b.provenance, call == projectRootCall::SELECTOR);
+        }
+        executor.inspector_mut().collect_failure_provenance(true);
+        executor.inspector_mut().collect_failure_identity(false);
 
         // A halt's instruction is not recorded, so replays of a call that halted cannot be
         // checked.

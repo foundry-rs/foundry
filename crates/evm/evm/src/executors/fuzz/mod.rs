@@ -296,7 +296,13 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         // Minimization replays the counterexample and needs to know whether it failed where the
         // campaign did.
         if minimize.is_some() {
-            self.executor_f.inspector_mut().collect_failure_provenance(true);
+            let inspector = self.executor_f.inspector_mut();
+            // Without a seed, replays draw other random values than the campaign.
+            if self.config.seed.is_some() {
+                inspector.collect_campaign_failure_provenance();
+            } else {
+                inspector.collect_failure_provenance(true);
+            }
         }
 
         let worker_ids = self.worker_ids();

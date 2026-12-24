@@ -2114,14 +2114,18 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     }
 
     /// Returns the opcodes the cheatcodes step: those of [`Self::hook_steps`], and `JUMPI` while
-    /// failure provenance is collected.
+    /// [`Self::records_branches`].
     ///
     /// This is the only place that decides which instructions the cheatcodes step: the inspector
     /// asks the EVM for these opcodes, and skips the hooks for every other instruction.
     pub fn steps(&self) -> OpcodeSet {
         let steps = self.hook_steps();
-        // Failure provenance records every branch, through [`Self::record_branch`].
-        if self.failure_provenance.is_some() { steps.union(opcodes([op::JUMPI])) } else { steps }
+        if self.records_branches() { steps.union(opcodes([op::JUMPI])) } else { steps }
+    }
+
+    /// Returns whether the failure provenance records branches, through [`Self::record_branch`].
+    pub fn records_branches(&self) -> bool {
+        self.failure_provenance.as_ref().is_some_and(FailureProvenance::records_branches)
     }
 
     /// Returns the opcodes at which [`Self::step_hook`] and [`Self::step_end_hook`] must run. The
@@ -2179,14 +2183,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         {
             steps = steps.union(opcodes([op::INVALID, op::RETURNDATACOPY]));
         }
-        if self.failure_provenance.is_some() {
-            steps = steps.union(opcodes([op::REVERT, op::INVALID]));
-        }
         steps
     }
 
     /// Records the `JUMPI` about to execute for the failure provenance, as [`Self::step_hook`]
-    /// does. Fuzz campaigns step every `JUMPI` only for this, so it skips the other hooks.
+    /// does. While [`Self::records_branches`], most `JUMPI`s are only stepped for this, so it skips
+    /// the other hooks.
     #[inline]
     pub fn record_branch(&mut self, interp: &InterpreterFor<'_, '_, FEN>) {
         if let Some(provenance) = &mut self.failure_provenance {
@@ -2227,6 +2229,15 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         }
     }
 
+    /// Called once when a frame stops, at the instruction that ended it.
+    pub fn frame_end_hook(&mut self, interp: &InterpreterFor<'_, '_, FEN>) {
+        if let Some(provenance) = &mut self.failure_provenance
+            && matches!(interp.opcode(), op::REVERT | op::INVALID)
+        {
+            provenance.record_revert::<FEN>(interp, usize::from(interp.message().depth) + 1);
+        }
+    }
+
     /// Called before each instruction in [`Self::steps`] executes.
     ///
     /// Kept out of line: it runs only while a cheatcode needs per-instruction work, and inlining
@@ -2245,12 +2256,8 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         if let Some(trace) = &mut self.failure_trace {
             trace.step::<FEN>(interp, depth);
         }
-        if let Some(provenance) = &mut self.failure_provenance {
-            match opcode {
-                op::JUMPI => provenance.record_jumpi(depth, self.pc),
-                op::REVERT | op::INVALID => provenance.record_revert::<FEN>(interp, depth),
-                _ => {}
-            }
+        if opcode == op::JUMPI {
+            self.record_branch(interp);
         }
 
         // Marks an `ORIGIN` or `GASPRICE` instruction whose pushed value `step_end` overrides.
@@ -4156,6 +4163,12 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
             }
         };
     }
+    if let Some(provenance) = &mut ccx.state.failure_provenance
+        && uses_host(calls, cheat)
+    {
+        provenance.use_host();
+    }
+
     let result = if ccx.state.core.config.blocked_cheatcodes.contains(&cheat.func.selector_bytes) {
         Err(fmt_err!("disabled during restricted execution"))
     } else if let Some(trace) = &mut ccx.state.failure_trace
@@ -4234,6 +4247,63 @@ const fn has_host_effects(call: &Vm::VmCalls) -> bool {
             | Vm::VmCalls::writeToml_0(_)
             | Vm::VmCalls::writeToml_1(_)
     )
+}
+
+/// Returns whether `call` of `cheatcode` can give a call that runs again from the same state with
+/// the same seed another result: it reads files or environment variables, uses state that runs
+/// share, or [has effects outside the EVM](has_host_effects).
+const fn uses_host(call: &Vm::VmCalls, cheatcode: &spec::Cheatcode<'_>) -> bool {
+    match call {
+        // Artifacts do not change while tests run.
+        Vm::VmCalls::deployCode_0(_)
+        | Vm::VmCalls::deployCode_1(_)
+        | Vm::VmCalls::deployCode_2(_)
+        | Vm::VmCalls::deployCode_3(_)
+        | Vm::VmCalls::deployCode_4(_)
+        | Vm::VmCalls::deployCode_5(_)
+        | Vm::VmCalls::deployCode_6(_)
+        | Vm::VmCalls::deployCode_7(_)
+        | Vm::VmCalls::getCode(_)
+        | Vm::VmCalls::getDeployedCode(_) => false,
+        // Resolve environment variables in the endpoints of the config.
+        Vm::VmCalls::createFork_1(_)
+        | Vm::VmCalls::createFork_2(_)
+        | Vm::VmCalls::createSelectFork_1(_)
+        | Vm::VmCalls::createSelectFork_2(_)
+        | Vm::VmCalls::getChain_0(_)
+        | Vm::VmCalls::getChain_1(_)
+        | Vm::VmCalls::rpcUrl(_)
+        | Vm::VmCalls::rpcUrlStructs(_)
+        | Vm::VmCalls::rpcUrls(_)
+        // Can download storage layouts.
+        | Vm::VmCalls::getStateDiff(_)
+        | Vm::VmCalls::getStateDiffJson(_)
+        // Read a file, which the mnemonic can name too.
+        | Vm::VmCalls::deriveKey_0(_)
+        | Vm::VmCalls::deriveKey_1(_)
+        | Vm::VmCalls::deriveKey_2(_)
+        | Vm::VmCalls::deriveKey_3(_)
+        | Vm::VmCalls::eip712HashStruct_0(_)
+        | Vm::VmCalls::eip712HashStruct_1(_)
+        | Vm::VmCalls::eip712HashType_0(_)
+        | Vm::VmCalls::eip712HashType_1(_)
+        | Vm::VmCalls::loadAllocs(_)
+        | Vm::VmCalls::rememberKeys_0(_)
+        | Vm::VmCalls::rememberKeys_1(_) => true,
+        _ => {
+            has_host_effects(call)
+                || !matches!(
+                    cheatcode.group,
+                    spec::Group::Crypto
+                        | spec::Group::Evm
+                        | spec::Group::Json
+                        | spec::Group::String
+                        | spec::Group::Testing
+                        | spec::Group::Toml
+                        | spec::Group::Utilities
+                )
+        }
+    }
 }
 
 /// Returns the gas a frame used, as reported by `lastCallGas` and `lastFrameGas`.
