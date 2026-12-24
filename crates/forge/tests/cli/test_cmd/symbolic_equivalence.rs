@@ -441,6 +441,15 @@ fn equivalence_reads_calldata_past_its_end_as_zero(cmd: _) {
     // sstore(0, calldataload(2^256 - 1)) vs sstore(0, 0).
     let load = "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff355f55";
     assert_equivalent(&mut cmd, load, "0x5f5f55", &[]);
+
+    // calldatacopy(0, 0, 32) vs mstore(0, calldataload(0)), each before return(0, 32), where
+    // calldata is the first 4 bytes of a symbolic word.
+    let copy = "0x60205f5f3760205ff3";
+    assert_equivalent(&mut cmd, copy, "0x5f355f5260205ff3", &["--calldata-lengths", "4"]);
+
+    // The copy of 32 bytes of calldata vs the copy in a call to itself with the first 4 of them.
+    let call_copy = "0x366004146019575f355f5260205f60045f305afa5060205ff35b60205f5f3760205ff3";
+    not_equivalent(&mut cmd, copy, call_copy, &["--calldata-lengths", "32"]);
 }
 
 #[forgetest]
