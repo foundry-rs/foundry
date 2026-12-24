@@ -95,7 +95,10 @@ pub fn run_command(args: Forge) -> Result<()> {
             if args.is_watch() {
                 block_on_watch(global, watch::watch_build(args))
             } else {
-                global.block_on(args.run(locked)).map(drop)
+                let output = global.block_on(args.run(locked))?;
+                // Freeing every artifact takes long, and the process exits next anyway.
+                std::mem::forget(output);
+                Ok(())
             }
         }
         ForgeSubcommand::VerifyContract(mut args) => {
