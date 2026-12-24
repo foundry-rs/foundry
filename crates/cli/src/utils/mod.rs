@@ -846,7 +846,7 @@ ignore them in the `.gitignore` file."
         if !gitmodules.is_file() {
             // Removing .gitmodules does not remove gitlinks from the index. Let Git handle
             // any remaining submodules, including those without a .gitmodules mapping.
-            return Ok(false);
+            return Ok(!self.has_gitlinks(paths)?);
         }
 
         let output = Command::new("git")
@@ -874,6 +874,21 @@ ignore them in the `.gitignore` file."
             }
         }
         Ok(true)
+    }
+
+    /// Returns true if the index contains submodules in `paths`, or anywhere if `paths` is empty.
+    ///
+    /// Unlike `git submodule status`, a shell script that starts many processes, this only reads
+    /// the index.
+    fn has_gitlinks(self, paths: &[OsString]) -> Result<bool> {
+        let mut cmd = self.cmd();
+        cmd.args(["ls-files", "--stage", "-z", "--"]);
+        if paths.is_empty() {
+            // Without a path, Git only lists files below the current directory.
+            cmd.arg(":/");
+        }
+        let files = cmd.args(paths).get_stdout_lossy()?;
+        Ok(files.split_terminator('\0').any(|file| file.starts_with("160000 ")))
     }
 
     /// Returns true if the given path has submodules by checking `git submodule status`
@@ -1836,21 +1851,21 @@ mod tests {
     }
 
     #[test]
-    fn keeps_submodule_status_without_gitmodules() {
+    fn skips_submodule_status_without_submodules() {
         let tmp = tempdir().unwrap();
         let git = Git::new(tmp.path());
         git.init().unwrap();
         fs::write(tmp.path().join("tracked"), "tracked file").unwrap();
         git.add(["tracked"]).unwrap();
 
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
 
         let nested = tmp.path().join("packages/contracts");
         fs::create_dir_all(&nested).unwrap();
         let git = git.root(&nested);
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
     }
 
     #[test]
@@ -1888,7 +1903,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_submodule_status_in_worktree_without_gitmodules() {
+    fn skips_submodule_status_in_worktree_without_submodules() {
         let tmp = tempdir().unwrap();
         let root = tmp.path().join("main");
         fs::create_dir(&root).unwrap();
@@ -1913,8 +1928,8 @@ mod tests {
 
         assert!(worktree.join(".git").is_file());
         let git = git.root(&worktree);
-        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
-        assert!(git.has_missing_dependencies(["lib"]).is_err());
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
     }
 
     #[test]
