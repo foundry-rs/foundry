@@ -1,7 +1,7 @@
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_engine, assert_symbolic_engine_witness,
-    assert_symbolic_witness, json_test_result, read_artifact_ref, symbolic_contract,
-    symbolic_contract_json, symbolic_test, symbolic_test_json,
+    assert_symbolic_engine, assert_symbolic_engine_witness, assert_symbolic_witness,
+    json_test_result, read_artifact_ref, symbolic_contract, symbolic_contract_json, symbolic_test,
+    symbolic_test_json,
 };
 use alloy_primitives::address;
 use foundry_test_utils::{TestCommand, forgetest_init, str, util::OutputExt};
@@ -1387,6 +1387,8 @@ contract DepthLimits is Test {
 // `poke(sentinel)` calls preceded it.
 #[forgetest_init]
 fn symbolic_transient_storage_clears_between_sequence_steps(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 0);
+
     prj.add_test(
         "SymbolicTransientStorageInvariant.t.sol",
         r#"
@@ -1412,6 +1414,7 @@ contract SymbolicTransientStorageInvariant is Test {
     function setUp() public {
         target = new TransientTarget();
         targetContract(address(target));
+        targetSender(address(this));
     }
 
     /// forge-config: default.symbolic.invariant_depth = 2
@@ -1422,14 +1425,8 @@ contract SymbolicTransientStorageInvariant is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(symbolic_test("invariant_transientClearsBetweenSteps")))
-        .success()
-        .stdout_eq(str![[r#"
-...
-Ran 1 test for test/SymbolicTransientStorageInvariant.t.sol:SymbolicTransientStorageInvariant
-[PASS] invariant_transientClearsBetweenSteps() ([METRICS])
-...
-"#]]);
+    let result = invariant_result(&mut cmd, "invariant_transientClearsBetweenSteps", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
 }
 
 // Each call of a sequence, including every invariant check, has the whole `symbolic.loop` bound.
