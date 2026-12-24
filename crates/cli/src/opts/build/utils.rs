@@ -1,3 +1,4 @@
+use crate::utils::FoundryPathExt;
 use eyre::{Result, WrapErr};
 use foundry_common::fs::canonicalize_path;
 use foundry_compilers::{
@@ -5,7 +6,7 @@ use foundry_compilers::{
     artifacts::{Source, Sources},
     multi::{MultiCompilerLanguage, MultiCompilerParser},
     resolver::ResolvedSources,
-    solc::{SOLC_EXTENSIONS, SolcLanguage, SolcVersionedInput},
+    solc::{SolcLanguage, SolcVersionedInput},
 };
 use foundry_config::Config;
 use rayon::prelude::*;
@@ -166,10 +167,6 @@ pub fn get_solar_sources_from_compile_output(
     target_paths: Option<&[PathBuf]>,
     ignored_paths: Option<&[PathBuf]>,
 ) -> Result<SolcVersionedInput> {
-    let is_solidity_file = |path: &Path| -> bool {
-        path.extension().and_then(|s| s.to_str()).is_some_and(|ext| SOLC_EXTENSIONS.contains(&ext))
-    };
-
     let is_ignored = |path: &Path| -> bool {
         ignored_paths.is_some_and(|ignored| ignored.iter().any(|ignored_path| path == ignored_path))
     };
@@ -180,7 +177,8 @@ pub fn get_solar_sources_from_compile_output(
     {
         let mut source_paths = HashSet::new();
         // Keep the source name used for relative imports, including symlinks.
-        for path in targets.iter().filter(|path| is_solidity_file(path) && path.is_file()) {
+        // Solar cannot parse Yul, so only `.sol` files are Solar sources.
+        for path in targets.iter().filter(|path| path.is_sol() && path.is_file()) {
             let path = std::path::absolute(path)?;
             if source_paths.insert(path.clone()) {
                 // `imports` already includes transitive dependencies.
@@ -202,7 +200,7 @@ pub fn get_solar_sources_from_compile_output(
             .files()
             .filter_map(|idx| {
                 let path = output.graph().node_path(idx).to_path_buf();
-                is_solidity_file(&path).then_some(path)
+                path.is_sol().then_some(path)
             })
             .collect()
     };

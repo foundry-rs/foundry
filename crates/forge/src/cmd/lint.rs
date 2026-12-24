@@ -90,7 +90,8 @@ impl LintArgs {
             }
         };
         let skip = SkipBuildFilters::new(config.skip.clone(), config.root.clone());
-        input.retain(|path| skip.is_match(path));
+        // Lint runs on Solar, which cannot parse Yul.
+        input.retain(|path| path.is_sol() && skip.is_match(path));
 
         if input.is_empty() {
             sh_status!("nothing to lint")?;
