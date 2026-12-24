@@ -9101,6 +9101,7 @@ async fn test_tempo_genesis_contract_nonces() {
             assert_eq!(provider.get_code_at(address).await.unwrap(), code, "{address}");
         }
         for address in active_tempo_precompile_addresses(TempoHardfork::T14).chain([
+            HISTORY_STORAGE_ADDRESS,
             PATH_USD,
             ALPHA_USD_ADDRESS,
             BETA_USD_ADDRESS,

@@ -533,7 +533,8 @@ impl<N: Network> Backend<N> {
             db.set_code(eip2935::HISTORY_STORAGE_ADDRESS, eip2935::HISTORY_STORAGE_CODE.clone())?;
         }
         if transitions.history_only {
-            return Ok(());
+            // Tempo's genesis deploys the history contract with nonce 1, as a CREATE would.
+            return db.set_nonce(eip2935::HISTORY_STORAGE_ADDRESS, 1);
         }
         if hardfork >= EthereumHardfork::Cancun {
             db.set_code(eip4788::BEACON_ROOTS_ADDRESS, eip4788::BEACON_ROOTS_CODE.clone())?;
