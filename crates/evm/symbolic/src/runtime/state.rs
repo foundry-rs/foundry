@@ -1156,8 +1156,8 @@ impl PathState {
         result
     }
 
-    /// Adds the equalities that the world's latest storage reads at fixed symbolic keys made, and
-    /// the preferences their zero-init reads made.
+    /// Adds the constraints on drawn values that the world's latest storage reads made, and the
+    /// preferences their zero-init reads made.
     pub(crate) fn link_slot_symbols(&mut self) {
         for link in self.world.take_slot_symbol_links() {
             if !self.constraints.contains(&link) {
@@ -3469,6 +3469,8 @@ pub(crate) struct SymbolicWorldState {
     arbitrary_storage_copies: HashMap<Address, Address>,
     arbitrary_storage_all: bool,
     zero_init_symbolic_storage: bool,
+    /// Account whose arbitrary storage only sets bits that the variables of a layout occupy.
+    declared_storage: Option<(Address, Arc<StorageLayout>)>,
     /// First base read of each symbolic key. Which `setUp` slot a key selects depends on the slot
     /// hashes the run has seen, so later reads reuse it.
     symbolic_key_base_reads: HashMap<(Address, SymExpr), SymExpr>,
@@ -3598,7 +3600,8 @@ pub(crate) struct SymbolicWorld {
     /// Snapshots the backend held when the run started, whose state the world cannot restore.
     backend_snapshots: HashSet<U256>,
     /// Equalities between the value a read at a fixed symbolic key draws and the first value of
-    /// its slot, for the path to add to its constraints.
+    /// its slot, and the bits that a declared layout keeps zero in a drawn value, for the path to
+    /// add to its constraints.
     slot_symbol_links: Vec<SymBoolExpr>,
     /// Conditions that zero-init reads at symbolic keys did not alias a slot `setUp` wrote at a
     /// key the run did not recognize, for the path to prefer in its counterexample models.
@@ -3651,6 +3654,11 @@ impl SymbolicWorld {
         let state = Arc::make_mut(&mut self.state);
         state.arbitrary_storage_all = matches!(layout, SymbolicStorageLayout::Generic);
         state.zero_init_symbolic_storage = matches!(layout, SymbolicStorageLayout::ZeroInit);
+    }
+
+    /// Keeps the bits of `address`'s arbitrary storage that no variable of `layout` occupies zero.
+    pub(crate) fn set_declared_storage(&mut self, address: Address, layout: Arc<StorageLayout>) {
+        Arc::make_mut(&mut self.state).declared_storage = Some((address, layout));
     }
 
     pub(crate) fn sload(
@@ -4840,6 +4848,23 @@ impl SymbolicWorld {
     ) -> SymExpr {
         let symbol = symbolic_storage_symbol(cx, owner, key);
         let drawn = SymExpr::get_var(cx, symbol);
+        if let Some((account, layout)) = &self.state.declared_storage
+            && *account == owner
+        {
+            // A key that the path fixed may only match the layout as its constant slot.
+            let bits = occupied_storage_bits(cx, layout, key).or_else(|| {
+                let slot = SymExpr::constant(cx, slot?);
+                occupied_storage_bits(cx, layout, &slot)
+            });
+            if let Some(bits) = bits
+                && bits != U256::MAX
+            {
+                let unoccupied = SymExpr::constant(cx, !bits);
+                let unoccupied = SymExpr::binop(cx, SymBinOp::And, drawn.clone(), unoccupied);
+                let clear = SymBoolExpr::eq_word_const(cx, &unoccupied, U256::ZERO);
+                self.slot_symbol_links.push(clear);
+            }
+        }
         let has_arbitrary_storage = self.arbitrary_storage_accounts.contains_key(&address);
         let copied = owner != address;
         if let Some(slot) = slot {
@@ -5057,7 +5082,7 @@ impl SymbolicWorld {
         symbol
     }
 
-    /// Returns the equalities that reads at fixed symbolic keys made since the last call.
+    /// Returns the constraints on drawn values that reads made since the last call.
     pub(crate) fn take_slot_symbol_links(&mut self) -> Vec<SymBoolExpr> {
         std::mem::take(&mut self.slot_symbol_links)
     }

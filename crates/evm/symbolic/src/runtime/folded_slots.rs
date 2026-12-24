@@ -31,7 +31,7 @@ use foundry_common::{
     namespaced_storage::unscoped_type_id,
     slot_identifier::{ENCODING_INPLACE, ENCODING_MAPPING},
 };
-use foundry_compilers::artifacts::{Storage, StorageLayout, StorageType};
+use foundry_compilers::artifacts::StorageType;
 use foundry_evm::fuzz::strategies::LiteralMaps;
 
 const MAX_NESTED_MAPPING_HASHES: usize = 1 << 18;
@@ -357,7 +357,7 @@ fn mapping_preimage(key: U256, slot: U256) -> (U256, [u8; 64]) {
     (keccak256(bytes).into(), bytes)
 }
 
-fn record_preimage_bytes(cx: &mut SymCx, hash: U256, bytes: &[u8]) {
+pub(crate) fn record_preimage_bytes(cx: &mut SymCx, hash: U256, bytes: &[u8]) {
     let preimage = bytes.iter().map(|&byte| SymExpr::constant(cx, U256::from(byte))).collect();
     cx.record_concrete_keccak_preimage(hash, preimage);
 }
@@ -388,7 +388,7 @@ fn record_literal_hashes(cx: &mut SymCx, literals: &LiteralMaps, deadline: Optio
 }
 
 /// Returns the members of the in-place struct type `ty`.
-fn struct_members(ty: &StorageType) -> Option<Vec<Storage>> {
+pub(crate) fn struct_members(ty: &StorageType) -> Option<Vec<Storage>> {
     let members = ty.other.get("members").filter(|_| ty.encoding == ENCODING_INPLACE)?;
     serde_json::from_value(members.clone()).ok()
 }

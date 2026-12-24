@@ -9,7 +9,8 @@ use clap::{Parser, ValueHint};
 use evm2::{EvmFeatures, bytecode::Bytecode, interpreter::InstrStop};
 use eyre::{Result, WrapErr, bail};
 use foundry_cli::utils::parse_uint;
-use foundry_common::{sh_println, shell};
+use foundry_common::{fs, sh_println, shell};
+use foundry_compilers::artifacts::StorageLayout;
 use foundry_config::{Config, FoundryHardfork, SymbolicStorageLayout};
 use foundry_evm::{
     backend::Backend,
@@ -26,6 +27,7 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
+    sync::Arc,
 };
 
 /// CLI arguments for `forge equivalence`.
@@ -66,6 +68,19 @@ pub struct EquivalenceArgs {
     /// Start from empty storage instead of arbitrary symbolic storage.
     #[arg(long)]
     pub empty_storage: bool,
+
+    /// File holding the storage layout both contracts share, as JSON from `forge inspect
+    /// <CONTRACT> storageLayout --json`.
+    ///
+    /// Storage bits that no declared variable occupies, such as the upper 96 bits of a slot that
+    /// only holds an `address`, then start at zero instead of arbitrary.
+    #[arg(
+        long,
+        value_name = "PATH",
+        value_hint = ValueHint::FilePath,
+        conflicts_with = "empty_storage"
+    )]
+    pub storage_layout: Option<PathBuf>,
 
     /// Fix the call value, in wei, instead of leaving it symbolic.
     #[arg(long, value_name = "WEI", value_parser = parse_uint::<U256>)]
@@ -115,6 +130,13 @@ impl EquivalenceArgs {
             .as_deref()
             .map(|sig| Function::parse(sig).wrap_err_with(|| format!("invalid --sig `{sig}`")))
             .transpose()?;
+
+        let storage_layout = self
+            .storage_layout
+            .as_deref()
+            .map(fs::read_json_file::<StorageLayout>)
+            .transpose()?
+            .map(Arc::new);
 
         let config = Config::load()?;
         let mut symbolic = config.symbolic.clone();
@@ -178,6 +200,7 @@ impl EquivalenceArgs {
             max_returndata: self.max_returndata,
             promise_no_reent: self.promise_no_reent,
             ignore_out_of_gas: self.ignore_out_of_gas,
+            storage_layout,
         });
 
         let (

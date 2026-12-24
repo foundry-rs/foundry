@@ -236,6 +236,9 @@ impl SymbolicExecutor {
         let code_a = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_a.clone()));
         let code_b = SymCode::from_bytecode(&mut self.cx, &Bytecode::new_raw(input.code_b.clone()));
         let env = EquivalenceEnv::new(&mut self.cx, input);
+        if let Some(layout) = &input.storage_layout {
+            record_declared_array_slots(&mut self.cx, layout);
+        }
 
         let max = self.config.max_calldata_bytes as usize;
         let calldatas = match input.function {
@@ -529,6 +532,9 @@ impl SymbolicExecutor {
         // accounts and must not block alias settlement.
         root.persistent_accounts.clear();
         root.world.set_storage_layout(self.config.storage_layout);
+        if let Some(layout) = &input.storage_layout {
+            root.world.set_declared_storage(input.address, layout.clone());
+        }
         root.world.clear_transaction_scoped_state(cx);
         root.world.install_code(input.address, code.clone());
         root.world.enable_symbolic_accounts();
@@ -641,6 +647,10 @@ impl SymbolicExecutor {
                 diffs.push(SymBoolExpr::eq(&mut self.cx, left, right).not(&mut self.cx));
             }
         }
+        // The caller checks the mismatch under B's constraints, so the constraints on the values
+        // these reads drew for either side go there.
+        state_b.constraints.extend(state_a.world.take_slot_symbol_links());
+        state_b.link_slot_symbols();
         for account in union(state_a.world.balance_addresses(), state_b.world.balance_addresses()) {
             let left = state_a.world.balance_word_for_address(&mut self.cx, executor, account)?;
             let right = state_b.world.balance_word_for_address(&mut self.cx, executor, account)?;

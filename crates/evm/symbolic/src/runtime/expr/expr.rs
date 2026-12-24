@@ -197,7 +197,7 @@ impl SymExpr {
         }
     }
 
-    fn keccak_preimage(&self, cx: &SymCx, len: usize) -> Option<Arc<[Self]>> {
+    pub(crate) fn keccak_preimage(&self, cx: &SymCx, len: usize) -> Option<Arc<[Self]>> {
         match self.kind() {
             SymExprKind::Keccak { len: hashed, bytes, .. }
                 if hashed.as_const() == Some(U256::from(len)) && bytes.len() >= len =>
@@ -211,7 +211,7 @@ impl SymExpr {
         }
     }
 
-    fn storage_layout_key(&self, cx: &mut SymCx) -> Option<(Self, Self)> {
+    pub(crate) fn storage_layout_key(&self, cx: &mut SymCx) -> Option<(Self, Self)> {
         match self.kind() {
             SymExprKind::Keccak { .. } => Some((self.clone(), Self::zero(cx))),
             // Constant folding turns `keccak(7, s) + 1` into an unrecorded constant.

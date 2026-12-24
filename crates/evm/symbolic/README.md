@@ -794,7 +794,16 @@ The model matches hevm's:
   1024), and reads past its end are zero. `--sig` limits it to ABI-encoded calls
   of one function, and `--calldata-lengths` to fixed lengths.
 - Storage starts arbitrary; `--empty-storage` starts it empty, as for a freshly
-  deployed contract.
+  deployed contract. `--storage-layout <PATH>` keeps it arbitrary but starts the
+  bits that no declared variable occupies at zero, given the layout both
+  contracts share as JSON from `forge inspect <CONTRACT> storageLayout --json`.
+  Compilers may keep or clear those bits when they write a slot, such as the
+  upper 96 bits of a slot that only holds an `address`, which otherwise differs.
+  A `bool` occupies one bit. The flag covers state variables, struct members,
+  fixed-size array elements at constant indices, mapping entries with value-type
+  keys, and dynamic array elements, at symbolic indices only if they fit in one
+  slot. Other slots, such as those that only assembly computes, stay fully
+  arbitrary.
 - The sender, the origin, the call value (unless `--value` fixes it), the
   block number, timestamp, prevrandao, gas limit, base fee, chain ID and
   coinbase, the gas price, and the balances, code sizes and code hashes of
