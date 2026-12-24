@@ -9,13 +9,13 @@ use crate::{
     },
     mutation::{MutationRunConfig, run_mutation_testing},
     result::{
-        SYMBOLIC_COUNTEREXAMPLE_ARTIFACT_SCHEMA, SuiteResult, SymbolicCounterexampleArtifact,
-        SymbolicReplayStatus, TestKind, TestKindReport, TestOutcome, TestResult, TestStatus,
+        SuiteResult, SymbolicCounterexampleArtifact, SymbolicReplayStatus, TestKind,
+        TestKindReport, TestOutcome, TestResult, TestStatus,
     },
     runner::{effective_test_function_kind, inline_config_for},
     symbolic_regression::{
         SymbolicRegression, SymbolicRegressionConfig, attach_symbolic_regressions_to_suites,
-        collect_symbolic_artifacts_from_suites, emit_symbolic_regressions,
+        check_artifact_schema, collect_symbolic_artifacts_from_suites, emit_symbolic_regressions,
     },
     traces::{
         CallTraceDecoder, CallTraceDecoderBuilder, InternalTraceMode, TraceKind,
@@ -1543,23 +1543,7 @@ impl TestArgs {
         let value = fs::read_json_file::<serde_json::Value>(path).wrap_err_with(|| {
             format!("failed to read symbolic counterexample artifact {display}")
         })?;
-        let schema_version =
-            value.get("schema_version").and_then(serde_json::Value::as_u64).ok_or_else(|| {
-                eyre::eyre!(
-                    "symbolic counterexample artifact {display} is missing numeric schema_version"
-                )
-            })?;
-        if schema_version != 1 {
-            bail!(
-                "unsupported symbolic counterexample artifact schema version {schema_version} in {display}"
-            );
-        }
-        let schema = value.get("schema").and_then(serde_json::Value::as_str).ok_or_else(|| {
-            eyre::eyre!("symbolic counterexample artifact {display} is missing string schema")
-        })?;
-        if schema != SYMBOLIC_COUNTEREXAMPLE_ARTIFACT_SCHEMA {
-            bail!("unsupported symbolic counterexample artifact schema `{schema}` in {display}");
-        }
+        check_artifact_schema(&value, path)?;
         let artifact = serde_json::from_value::<SymbolicCounterexampleArtifact>(value)
             .wrap_err_with(|| {
                 format!("failed to parse symbolic counterexample artifact {display}")
