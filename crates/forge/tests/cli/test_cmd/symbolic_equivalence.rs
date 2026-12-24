@@ -439,6 +439,18 @@ fn equivalence_treats_block_values_as_symbolic(cmd: _) {
     for code_b in ["0x43600155", "0x42600155"] {
         equivalence(&mut cmd, "0x5f600155", code_b, &[]).assert_failure();
     }
+
+    // `return gaslimit() == 30000000 && blobbasefee() == 7` vs `return 0`: the replay runs with
+    // both values of the model, although its call may use more gas than that block gas limit.
+    let block = "0x456301c9c380144a600714165f5260205ff3";
+    let found = equivalence(&mut cmd, block, "0x5f5f5260205ff3", &["--json"])
+        .assert_failure()
+        .get_output()
+        .stdout_lossy();
+    let found: serde_json::Value = serde_json::from_str(found.trim()).unwrap();
+    assert_eq!(found["status"], "not_equivalent", "{found}");
+    assert_eq!(found["env"]["gas_limit"], "0x1c9c380", "{found}");
+    assert_eq!(found["env"]["blob_basefee"], "0x7", "{found}");
 }
 
 #[forgetest]
