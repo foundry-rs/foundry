@@ -84,7 +84,13 @@ contract CheatcodeEnvironmentControlFlow {
         }
     }
 
-    function afterOneIteration() public returns (uint256) {
+    function oneIterationAfterBranch(bool many, uint256 stop) public returns (uint256) {
+        if (many) {
+            for (uint256 i; i < 1024; ++i) { users.push(address(uint160(i + 1))); }
+        }
+        if (stop != 0) {
+            for (uint256 i; i < 32; ++i) { if (i == stop) return 0; }
+        }
         uint256 saved = block.number; //~WARN: `block.number` may be reused across `vm.roll`
         for (uint256 i; i < 1; ++i) { vm.roll(200); }
         return saved;
@@ -103,32 +109,16 @@ contract CheatcodeEnvironmentControlFlow {
         vm.warp(saved);
     }
 
-    function oppositeGuards(bool stop) public {
-        for (uint256 i; i < 3; ++i) { if (!stop) return; }
-        if (stop) return;
+    function unreachableAfterLoop(bool early, bool stop) public {
+        if (early) {
+            for (uint256 i; i < 3; ++i) { if (i == 2) return; }
+        } else {
+            for (uint256 i; i < 3; ++i) { if (!stop) return; }
+            if (stop) return;
+        }
         uint256 saved = block.timestamp;
         vm.warp(1000);
         vm.warp(saved);
-    }
-
-    function returnBeforeMutation() public {
-        for (uint256 i; i < 3; ++i) { if (i == 2) return; }
-        uint256 saved = block.timestamp;
-        vm.warp(1000);
-        vm.warp(saved);
-    }
-
-    function largeLoopOnOtherPath(bool many, uint256 stop) public returns (uint256) {
-        if (many) {
-            for (uint256 i; i < 1024; ++i) { users.push(address(uint160(i + 1))); }
-        }
-        if (stop != 0) {
-            for (uint256 i; i < 32; ++i) { if (i == stop) return 0; }
-        }
-        uint256 saved = block.number; //~WARN: `block.number` may be reused across `vm.roll`
-        vm.roll(200);
-        vm.roll(saved);
-        return saved;
     }
 
     function unknownBound(uint256 count) public {

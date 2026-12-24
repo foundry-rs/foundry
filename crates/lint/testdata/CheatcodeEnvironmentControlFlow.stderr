@@ -65,17 +65,6 @@ LL │         vm.warp(1000);
 warning[environment-read-across-mutation]: `block.number` may be reused across `vm.roll`
    ╭▸ ROOT/testdata/CheatcodeEnvironmentControlFlow.sol:LL:CC
    │
-LL │         uint256 saved = block.number;
-   │                         ━━━━━━━━━━━━
-LL │         vm.roll(200);
-   │         ──────────── `vm.roll` changes this environment here
-   │
-   ├ help: capture it with `vm.getBlockNumber()` instead
-   ╰ help: https://getfoundry.sh/forge/linting/environment-read-across-mutation
-
-warning[environment-read-across-mutation]: `block.number` may be reused across `vm.roll`
-   ╭▸ ROOT/testdata/CheatcodeEnvironmentControlFlow.sol:LL:CC
-   │
 LL │             vm.roll(block.number + 1);
    │             ────────━━━━━━━━━━━━───── `vm.roll` changes this environment here
    │

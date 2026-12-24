@@ -38,7 +38,7 @@ use solar::{
         ty::TyKind,
     },
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 declare_forge_lint!(
     ENVIRONMENT_READ_ACROSS_MUTATION,
@@ -50,7 +50,7 @@ declare_forge_lint!(
 const MAX_STEPS: usize = 16_384;
 const MAX_PATHS: usize = 32;
 const MAX_CALL_DEPTH: usize = 8;
-const DEFAULT_LOOP_ITERATIONS: usize = 2;
+const MAX_LOOP_ITERATIONS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Environment {
@@ -315,7 +315,7 @@ impl<'ast> ProjectLintPass<'ast> for CheatcodeEnvironment {
                 gcx,
                 contract: func.contract,
                 stack: vec![func.span],
-                reported: HashSet::new(),
+                reported: Default::default(),
                 discard_root_returns: func.modifiers.is_empty() && func.returns.is_empty(),
                 remaining: MAX_STEPS,
             };
@@ -334,7 +334,7 @@ struct Checker<'a, 'ast, 'gcx> {
     gcx: Gcx<'gcx>,
     contract: Option<hir::ContractId>,
     stack: Vec<Span>,
-    reported: HashSet<(Span, Span)>,
+    reported: std::collections::HashSet<(Span, Span)>,
     discard_root_returns: bool,
     remaining: usize,
 }
@@ -395,11 +395,9 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
         if !self.step() || state.flow == Flow::Halt {
             return Value::default();
         }
-        // Multiple iterations can carry the same source diagnostic with distinct origins.
         for read in &state.seen.reads {
             if read.environment == environment
-                && let Some(change) = read.changed
-                && self.reported.insert((read.span, change.span))
+                && read.changed.is_some_and(|change| self.reported.insert((read.span, change.span)))
             {
                 self.emit(*read);
             }
@@ -488,7 +486,6 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
         states
     }
 
-    /// Read a counted loop's bounds without repeating condition side effects.
     fn loop_distance(&self, cond: &Expr<'_>, state: &State) -> Option<usize> {
         let ExprKind::Binary(lhs, op, rhs) = &cond.peel_parens().kind else { return None };
         let value = |e| match self.gcx.resolved_variable(e).and_then(|id| state.locals.get(&id)) {
@@ -548,14 +545,11 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
                 let mut states = Vec::new();
                 if known != Some(false) {
                     let mut taken = state.clone();
-                    // Remember the local flag on each path until the next assignment.
                     let (flag, negated) = match &cond.peel_parens().kind {
                         ExprKind::Unary(op, inner) if op.kind == UnOpKind::Not => (*inner, true),
                         _ => (*cond, false),
                     };
-                    if known.is_none()
-                        && let Some(id) = lhs_local_var(self.gcx, flag)
-                    {
+                    if let (None, Some(id)) = (known, lhs_local_var(self.gcx, flag)) {
                         taken.locals.entry(id).or_default().scalar = Some(Scalar::Bool(!negated));
                         state.locals.entry(id).or_default().scalar = Some(Scalar::Bool(negated));
                     }
@@ -571,12 +565,11 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
             }
             StmtKind::Loop(body, source) => {
                 // HIR includes the loop condition and its break edge in the body.
-                let mut previous = None;
-                let start = self.remaining;
+                let (start, mut previous) = (self.remaining, None);
                 let mut active = vec![state];
                 let mut exits = Vec::new();
                 for round in 1.. {
-                    let paths = active.len();
+                    let previous_paths = active.len();
                     let iteration = self.block(body.stmts, active, continuation);
                     active = Vec::new();
                     for mut state in iteration {
@@ -593,19 +586,16 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
                                     active.push(state);
                                 }
                             }
-                            // A completed path only needs a slot if a caller, modifier or
-                            // return value still depends on it.
                             Flow::Halt => {}
                             Flow::Return if self.discard_root_returns && self.stack.len() == 1 => {}
-                            Flow::Return => exits.push(state),
+                            _ => exits.push(state),
                         }
                     }
                     active.truncate(MAX_PATHS);
                     exits.truncate(MAX_PATHS);
 
-                    // Extend only when paths agree on progress and stop multiplying.
-                    // Average the cost so a single expensive branch does not end the loop.
-                    let cost = (start - self.remaining).div_ceil(round);
+                    // Extend the default limit only if all paths approach the bound within budget.
+                    let average_cost = (start - self.remaining).div_ceil(round);
                     if let [state, rest @ ..] = active.as_slice()
                         && active.len() + exits.len() <= MAX_PATHS / 2
                         && !matches!(source, hir::LoopSource::DoWhile)
@@ -614,12 +604,12 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
                         && let Some(distance) = self.loop_distance(cond, state)
                         && rest.iter().all(|s| self.loop_distance(cond, s) == Some(distance))
                         && previous.replace(distance).is_some_and(|last| distance < last)
-                        && active.len() <= paths
-                        && distance.saturating_mul(cost) < self.remaining / 2
+                        && active.len() <= previous_paths
+                        && distance.saturating_mul(average_cost) < self.remaining / 2
                     {
                         continue;
                     }
-                    if round >= DEFAULT_LOOP_ITERATIONS || active.is_empty() {
+                    if round >= MAX_LOOP_ITERATIONS || active.is_empty() {
                         break;
                     }
                 }
