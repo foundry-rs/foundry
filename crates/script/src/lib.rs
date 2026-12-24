@@ -318,7 +318,8 @@ pub struct ScriptArgs {
     )]
     pub confirmations: u64,
 
-    /// Skips script confirmation prompts, including no-code targets and oversized contracts.
+    /// Skips script confirmation prompts, including no-code targets, oversized contracts and
+    /// transactions above the chain's transaction gas limit.
     #[arg(long)]
     pub non_interactive: bool,
 
@@ -1071,18 +1072,26 @@ impl ScriptArgs {
             }
         }
 
-        // Only prompt if we're broadcasting and we've not disabled interactivity.
-        if prompt_user && !self.non_interactive {
-            if !dialoguer::console::Term::stderr().is_term() {
-                eyre::bail!(
-                    "contract above the code size limit requires confirmation; pass --non-interactive to continue without confirmation"
-                );
-            }
-            if !Confirm::new().with_prompt("Do you wish to continue?").interact()? {
-                eyre::bail!("User canceled the script.");
-            }
+        if prompt_user {
+            self.confirm_broadcast("contract above the code size limit requires confirmation")?;
         }
 
+        Ok(())
+    }
+
+    /// Asks the user whether to broadcast despite `problem`, unless `--non-interactive` is set.
+    ///
+    /// Fails if the user declines, or without a terminal to ask on.
+    fn confirm_broadcast(&self, problem: &str) -> Result<()> {
+        if self.non_interactive {
+            return Ok(());
+        }
+        if !dialoguer::console::Term::stderr().is_term() {
+            eyre::bail!("{problem}; pass --non-interactive to continue without confirmation");
+        }
+        if !Confirm::new().with_prompt("Do you wish to continue?").interact()? {
+            eyre::bail!("User canceled the script.");
+        }
         Ok(())
     }
 
