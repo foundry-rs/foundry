@@ -92,10 +92,12 @@ Error: configurable account owners approve with their own keys; Tempo Accounts s
         .assert_success();
     assert!(is_provisioned(&mut cmd, &rpc, account, onchain_key.address()));
 
+    // The given key of the new owner can sign before T15, so this asks for no confirmation.
+    let second_owner = format!("private-key://{}", hex::encode_prefixed(second.to_bytes()));
     cmd.cast_fuse()
         .args(["wallet", "owners", "add", &account.to_string(), &second.address().to_string()])
         .args(["--threshold", "2", "--private-key", &first_key, "--rpc-url", &rpc])
-        .args(["--tempo.fee-token", &fee_token])
+        .args(["--tempo.fee-token", &fee_token, "--tempo.owner", &second_owner])
         .assert_success();
     let mut owners = [first.address(), second.address()];
     owners.sort();
@@ -118,7 +120,6 @@ Error: configurable account owners approve with their own keys; Tempo Accounts s
     // from the account's protocol nonce, 2 after its first two transactions: the lane's first
     // transaction takes 0 and its next 1. Expiring nonce mode overrides the lane: its nonce is the
     // discriminator, 0 by default, not the lane's counter, which is then 2.
-    let second_owner = format!("private-key://{}", hex::encode_prefixed(second.to_bytes()));
     let lanes = tempfile::tempdir().unwrap();
     let lanes_file = lanes.path().join("tempo.lanes.toml");
     std::fs::write(&lanes_file, "grants = 7\n").unwrap();
@@ -928,7 +929,7 @@ async fn tempo_t14_wallet_session_create_for_linked_configurable_account(prj: _,
     // Once the account needs another owner, the linked owner cannot root a session alone.
     cmd.cast_fuse().env("HOME", home);
     cmd.args(["wallet", "owners", "add", &account.to_string(), &other.to_string()])
-        .args(["--threshold", "2", "--rpc-url", &rpc, "--tempo.fee-token", &fee_token])
+        .args(["--threshold", "2", "--rpc-url", &rpc, "--tempo.fee-token", &fee_token, "--force"])
         .args(keystore)
         .assert_success();
     create(&mut cmd, account, &[]).failure().stderr_eq(format!(

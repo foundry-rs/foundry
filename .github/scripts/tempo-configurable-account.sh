@@ -210,7 +210,7 @@ echo -e "\n=== CA: ADD OWNER WITH THRESHOLD 2 ==="
 OWNER2_JSON="$(new_eoa)"
 OWNER2="$(jq -r '.address' <<<"$OWNER2_JSON")"
 OWNER2_PK="$(jq -r '.private_key' <<<"$OWNER2_JSON")"
-cast wallet owners add "$CA" "$OWNER2" --threshold 2 --private-key "$CA_KEY" --rpc-url "$ETH_RPC_URL" ${FEE_TOKEN_ARG[@]+"${FEE_TOKEN_ARG[@]}"}
+cast wallet owners add "$CA" "$OWNER2" --threshold 2 --force --private-key "$CA_KEY" --rpc-url "$ETH_RPC_URL" ${FEE_TOKEN_ARG[@]+"${FEE_TOKEN_ARG[@]}"}
 cast wallet owners "$CA" --rpc-url "$ETH_RPC_URL" --json | jq -e '(.data // .) | .threshold == 2 and (.owners | length) == 2' >/dev/null \
   || { echo "ERROR: expected a 2-of-2 configuration"; exit 1; }
 
