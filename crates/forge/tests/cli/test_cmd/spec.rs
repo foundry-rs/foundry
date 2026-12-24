@@ -2590,6 +2590,7 @@ async fn tempo_native_value_local_and_fork(prj: _, cmd: _) {
 contract Jar is TestBase {
     constructor() payable {}
     function restore(uint256 id) external payable { require(vm.revertToState(id)); }
+    function destroy(address payable to) external { selfdestruct(to); }
     function pay() external returns (bool, bytes memory) {
         return address(0xABCD).call{value: 1}("");
     }
@@ -2642,6 +2643,13 @@ contract NativeValueTest is TestBase {
         this.payAndRestore(jar, id);
         require(address(jar).balance == 0);
     }
+    function destroyFunded(address to) internal {
+        Jar jar = new Jar();
+        vm.deal(address(jar), 1);
+        jar.destroy(payable(to == address(0) ? address(jar) : to));
+    }
+    function test_selfdestruct() external { destroyFunded(address(0xABCD)); }
+    function test_selfdestruct_self() external { destroyFunded(address(0)); }
     function test_sibling() external { test_create(); test_rollback(); }
     function test_callcode() external {
         test_deal();
@@ -2699,6 +2707,8 @@ Warning: vm.deal set a native balance. Tempo has no native token, so payments fr
 [FAIL: EvmError: Revert (earlier operation with native value failed: [..])] test_handled()[..] ([GAS])
 [FAIL: EvmError: Revert] test_revert_after_expect()[..] ([GAS])
 [PASS] test_rollback()[..] ([GAS])
+[FAIL: nonzero native value is not allowed in this test] test_selfdestruct()[..] ([GAS])
+[PASS] test_selfdestruct_self()[..] ([GAS])
 [FAIL: nonzero native value is not allowed in this test] test_sibling()[..] ([GAS])
 [PASS] test_snapshot()[..] ([GAS])
 [FAIL: nonzero native value is not allowed in this test] test_tempo()[..] ([GAS])
@@ -2719,7 +2729,7 @@ Warning: vm.deal set a native balance. Tempo has no native token, so payments fr
         .assert_failure()
         .stdout_eq(str![[r#"
 ...
-[FAIL: --tempo.deny-native-value is not supported with symbolic execution] prove_payment()[..]
+[FAIL: deny_tempo_native_value (--tempo.deny-native-value) is not supported with symbolic execution] prove_payment()[..]
 ...
 "#]]);
 
@@ -2742,6 +2752,42 @@ Warning: vm.deal set a native balance. Tempo has no native token, so payments fr
         ])
         .assert_success()
         .stderr_eq(str![""]);
+}
+
+// Inline config cannot change the native value check, so it fails instead of having no effect.
+#[forgetest_init]
+fn tempo_native_value_rejects_inline_config(prj: _, cmd: _) {
+    prj.add_test(
+        "InlineNativeValue.t.sol",
+        r#"
+contract InlineFunctionTest {
+    /// forge-config: default.deny_tempo_native_value = true
+    function test_inline() external {}
+    function test_plain() external {}
+}
+
+/// forge-config: default.deny_tempo_native_value = true
+contract InlineSuiteTest {
+    function test_suite() external {}
+}
+"#,
+    );
+
+    cmd.args(["test", "-j1", "--network", "tempo"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/InlineNativeValue.t.sol:InlineFunctionTest
+[FAIL: deny_tempo_native_value cannot be changed in inline config; set it in foundry.toml or pass --tempo.deny-native-value] test_inline() ([GAS])
+[PASS] test_plain() ([GAS])
+Suite result: FAILED. 1 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test for test/InlineNativeValue.t.sol:InlineSuiteTest
+[FAIL: deny_tempo_native_value cannot be changed in inline config; set it in foundry.toml or pass --tempo.deny-native-value] setUp() ([GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    cmd.forge_fuse()
+        .args(["test", "--network", "tempo", "--tempo.deny-native-value"])
+        .assert_success();
 }
 
 // A fork switch inside a Tempo transaction keeps the fee token the transaction resolved, so it

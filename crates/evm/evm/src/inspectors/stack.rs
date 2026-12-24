@@ -1647,7 +1647,10 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             cheats.root_call_target = root_call_target;
         }
 
-        if let Err(err) = &executed
+        // Other errors, such as a nonce overflow, also reject transactions without value. Custom
+        // handlers report their payment rejections as external errors.
+        if let Err(err @ (HandlerError::InsufficientFunds { .. } | HandlerError::External(_))) =
+            &executed
             && let Some(cheats) = self.cheatcodes.as_deref_mut()
         {
             cheats.record_payment_failure(message, err);
@@ -2722,6 +2725,9 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
                 host,
             )
         });
+        if let Some(cheats) = self.cheatcodes.as_deref_mut() {
+            cheats.selfdestruct_hook(contract, target, value);
+        }
     }
 }
 

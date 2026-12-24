@@ -610,6 +610,40 @@ Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing te
 "#]]);
 }
 
+// An isolated call can also fail for reasons that have nothing to do with its value.
+#[forgetest_init]
+fn payment_hint_skips_unrelated_failures(prj: _, cmd: _) {
+    prj.add_test(
+        "PaymentHint.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PaymentHintTest is Test {
+    function testNonceOverflow() public {
+        vm.setNonceUnsafe(address(this), type(uint64).max);
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(ok);
+    }
+
+    function testUnfunded() public {
+        vm.deal(address(this), 0);
+        (bool ok,) = address(0xABCD).call{value: 1}("");
+        require(ok);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "--isolate"]).assert_failure().stdout_eq(str![[r#"
+...
+Ran 2 tests for test/PaymentHint.t.sol:PaymentHintTest
+[FAIL: EvmError: Revert] testNonceOverflow() ([GAS])
+[FAIL: EvmError: Revert (earlier operation with native value failed: insufficient funds)] testUnfunded() ([GAS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest]
 fn rerun_keeps_empty_path_selection(prj: _, cmd: _) {
     // Any fallback to compiling the whole project hits this syntax error.

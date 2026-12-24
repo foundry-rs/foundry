@@ -411,8 +411,8 @@ struct CompiledTestProject {
 /// Tempo options shared by `forge test` and `forge fuzz`.
 #[derive(Clone, Debug, Default, Parser)]
 pub(crate) struct TempoTestArgs {
-    /// Fail Tempo tests when a CALL, CALLCODE, CREATE or CREATE2 with nonzero native value
-    /// succeeds and is not rolled back.
+    /// Fail Tempo tests when a CALL, CALLCODE, CREATE, CREATE2 or SELFDESTRUCT with nonzero
+    /// native value succeeds and is not rolled back. Tests on other networks ignore it.
     #[arg(long = "tempo.deny-native-value", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     deny_native_value: Option<bool>,
 }
