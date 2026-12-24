@@ -3271,8 +3271,7 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
 "#]]);
 
     // Negative control: an earlier state-changing unknown call (`factory`) may deploy code at
-    // `target`, so requiring `call.world == unknown_world_0` prevents treating `target` as still
-    // codeless after the factory call.
+    // `target`, so `target` may no longer be codeless when it is called.
     equivalence(
         &mut cmd,
         &before,
@@ -3911,4 +3910,479 @@ contract ShiftPairOffByOne {
     let smear: serde_json::Value = serde_json::from_str(smear.trim()).unwrap();
     assert_eq!(smear["status"], "equivalent", "{smear}");
     assert_eq!(smear["stats"]["smt_queries"], 0, "{smear}");
+}
+
+#[forgetest]
+fn equivalence_lets_unknown_calls_change_accounts(prj: _, cmd: _) {
+    prj.add_source(
+        "UnknownCallChangesAccounts.sol",
+        r#"
+abstract contract Distinct {
+    modifier distinct(address target, address factory) {
+        require(uint160(target) > 0x1000 && uint160(factory) > 0x1000 && target != factory);
+        require(target != address(this) && factory != address(this));
+        require(target != msg.sender && factory != msg.sender);
+        // Two reads of an account that may be `vm` are not proven equal yet.
+        require(target != 0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+        _;
+    }
+}
+
+contract Child {
+    receive() external payable {}
+
+    function balance() external view returns (uint256) {
+        return address(this).balance;
+    }
+
+    function pay(address to) external {
+        (bool success,) = to.call{value: 1}("");
+        require(success);
+    }
+
+    function destroy(address payable beneficiary) external {
+        selfdestruct(beneficiary);
+    }
+}
+
+contract ReadsAfterCall is Distinct {
+    function size(address target, address factory) external distinct(target, factory) returns (uint256 r) {
+        require(target.code.length == 0);
+        assembly {
+            pop(call(gas(), factory, 0, 0, 0, 0, 0))
+            r := extcodesize(target)
+        }
+    }
+
+    function hash(address target, address factory) external distinct(target, factory) returns (bool r) {
+        assembly {
+            let before := extcodehash(target)
+            pop(call(gas(), factory, 0, 0, 0, 0, 0))
+            r := eq(before, extcodehash(target))
+        }
+    }
+
+    function precompileHash(address factory) external returns (bool r) {
+        assembly {
+            let before := extcodehash(1)
+            pop(call(gas(), factory, 0, 0, 0, 0, 0))
+            r := eq(before, extcodehash(1))
+        }
+    }
+
+    function balance(address target, address factory) external distinct(target, factory) returns (bool r) {
+        assembly {
+            let before := balance(target)
+            pop(call(gas(), factory, 0, 0, 0, 0, 0))
+            r := eq(before, balance(target))
+        }
+    }
+
+    function childBalance(address target, address factory) external distinct(target, factory) returns (uint256) {
+        Child child = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return child.balance();
+    }
+
+    function childDestroyed(address target, address factory) external distinct(target, factory) {
+        Child child = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        child.destroy(payable(address(0x2000)));
+    }
+
+    function childSpent(address target, address factory) external distinct(target, factory) returns (bool) {
+        Child child = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        uint256 before = address(child).balance;
+        child.destroy(payable(address(0x2000)));
+        return before == address(child).balance;
+    }
+
+    function childFundedAgain(address target, address factory) external distinct(target, factory) returns (uint256) {
+        Child child = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        child.destroy(payable(address(0x2000)));
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return address(child).balance;
+    }
+
+    function destroyedChildBalance(address target, address factory) external distinct(target, factory) returns (uint256) {
+        Child child = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        child.destroy(payable(address(0x2000)));
+        return address(child).balance;
+    }
+
+    function childRefunded(address target, address factory) external distinct(target, factory) returns (bool) {
+        Child child = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        uint256 before = address(child).balance;
+        require(before != 0);
+        child.pay(factory);
+        return before - 1 == address(child).balance;
+    }
+
+    function childPaidBack(address target, address factory) external distinct(target, factory) returns (bool) {
+        Child child = new Child();
+        Child other = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        uint256 before = address(child).balance;
+        require(before != 0);
+        child.pay(address(other));
+        other.pay(address(child));
+        return before == address(child).balance;
+    }
+
+    function childInherits(address target, address factory) external distinct(target, factory) returns (bool) {
+        Child child = new Child();
+        Child other = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        uint256 total;
+        unchecked { total = address(child).balance + address(other).balance; }
+        require(address(child).balance != 0);
+        child.pay(address(other));
+        other.destroy(payable(address(child)));
+        return total == address(child).balance;
+    }
+
+    function callerCodeStays(address factory) external returns (uint256 size, bool sameHash) {
+        require(msg.sender.code.length == 0);
+        assembly {
+            let before := extcodehash(caller())
+            pop(call(gas(), factory, 0, 0, 0, 0, 0))
+            size := extcodesize(caller())
+            sameHash := eq(before, extcodehash(caller()))
+        }
+    }
+
+    function senderCodeStays(address target, address factory) external returns (uint256) {
+        require(target == msg.sender || target == tx.origin);
+        require(target.code.length == 0);
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return target.code.length;
+    }
+
+    function paysPrecompile(address target) external payable returns (bool r) {
+        uint256 before = address(4).balance;
+        require(before < 1e30);
+        assembly { r := call(gas(), target, 1, 0, 0, 0, 0) }
+        return r && target == address(4) && address(4).balance == before + 1;
+    }
+
+    function hoistedCheck(address target, address factory) external distinct(target, factory) {
+        assembly {
+            if iszero(extcodesize(target)) { revert(0, 0) }
+            pop(call(gas(), factory, 0, 0, 0, 0, 0))
+        }
+    }
+
+    function presentCodeStays(address target, address factory) external distinct(target, factory) returns (bool r) {
+        require(target.code.length != 0);
+        assembly {
+            let sizeBefore := extcodesize(target)
+            let hashBefore := extcodehash(target)
+            pop(call(gas(), factory, 0, 0, 0, 0, 0))
+            r := and(eq(sizeBefore, extcodesize(target)), eq(hashBefore, extcodehash(target)))
+        }
+    }
+
+    function absentCodeWasAbsent(address target, address factory) external distinct(target, factory) returns (uint256 r) {
+        r = target.code.length;
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        require(target.code.length == 0);
+    }
+
+    function codelessCallees(address first, address second) external distinct(first, second) returns (uint256 r) {
+        require(first.code.length == 0 && second.code.length == 0);
+        assembly {
+            pop(call(gas(), first, 0, 0, 0, 0, 0))
+            pop(call(gas(), second, 0, 0, 0, 0, 0))
+            r := returndatasize()
+        }
+    }
+
+    function twoCalls(address first, address second) external distinct(first, second) {
+        assembly {
+            if iszero(extcodesize(first)) { revert(0, 0) }
+            if iszero(call(gas(), first, 0, 0, 0, 0, 0)) { revert(0, 0) }
+            if iszero(extcodesize(second)) { revert(0, 0) }
+            if iszero(call(gas(), second, 0, 0, 0, 0, 0)) { revert(0, 0) }
+        }
+    }
+
+    function sameCall(address target, address factory, uint256 x, uint256 y)
+        external
+        distinct(target, factory)
+        returns (uint256 size_, bytes32 hash_, uint256 balance_)
+    {
+        assembly {
+            mstore(0, not(and(x, y)))
+            pop(call(gas(), factory, 0, 0, 0x20, 0, 0))
+            size_ := extcodesize(target)
+            hash_ := extcodehash(target)
+            balance_ := balance(target)
+        }
+    }
+
+    function undoneDeploy(address target, address factory) external distinct(target, factory) returns (bool r) {
+        require(target.code.length == 0);
+        try this.callAndRevert(factory) {} catch {}
+        assembly { r := call(gas(), target, 0, 0, 0, 0, 0) }
+    }
+
+    function callAfterUndone(address target, address factory) external distinct(target, factory) returns (bool r) {
+        try this.callAndRevert(factory) {} catch {}
+        assembly { r := call(gas(), target, 0, 0, 0, 0, 0) }
+    }
+
+    function revertedCall(address target, address factory) external distinct(target, factory) returns (bool r) {
+        uint256 sizeBefore = target.code.length;
+        uint256 balanceBefore = target.balance;
+        try this.callAndRevert(factory) {} catch {}
+        return sizeBefore == target.code.length && balanceBefore == target.balance;
+    }
+
+    function callAndRevert(address factory) external {
+        assembly {
+            pop(call(gas(), factory, 0, 0, 0, 0, 0))
+            revert(0, 0)
+        }
+    }
+}
+
+contract AssumesUnchanged is Distinct {
+    function size(address target, address factory) external distinct(target, factory) returns (uint256) {
+        require(target.code.length == 0);
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return 0;
+    }
+
+    function hash(address target, address factory) external distinct(target, factory) returns (bool) {
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return true;
+    }
+
+    function precompileHash(address factory) external returns (bool) {
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return true;
+    }
+
+    function balance(address target, address factory) external distinct(target, factory) returns (bool) {
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return true;
+    }
+
+    function childBalance(address target, address factory) external distinct(target, factory) returns (uint256) {
+        new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return 0;
+    }
+
+    function childDestroyed(address target, address factory) external distinct(target, factory) {
+        Child child = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        child.destroy(payable(address(0x3000)));
+    }
+
+    function childSpent(address target, address factory) external distinct(target, factory) returns (bool) {
+        Child child = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        child.destroy(payable(address(0x2000)));
+        return true;
+    }
+
+    function childFundedAgain(address target, address factory) external distinct(target, factory) returns (uint256) {
+        Child child = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        child.destroy(payable(address(0x2000)));
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return 0;
+    }
+
+    function destroyedChildBalance(address target, address factory) external distinct(target, factory) returns (uint256) {
+        Child child = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        child.destroy(payable(address(0x2000)));
+        return 0;
+    }
+
+    function childRefunded(address target, address factory) external distinct(target, factory) returns (bool) {
+        Child child = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        require(address(child).balance != 0);
+        child.pay(factory);
+        return true;
+    }
+
+    function childPaidBack(address target, address factory) external distinct(target, factory) returns (bool) {
+        Child child = new Child();
+        Child other = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        require(address(child).balance != 0);
+        child.pay(address(other));
+        other.pay(address(child));
+        return true;
+    }
+
+    function childInherits(address target, address factory) external distinct(target, factory) returns (bool) {
+        Child child = new Child();
+        Child other = new Child();
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        require(address(child).balance != 0);
+        child.pay(address(other));
+        other.destroy(payable(address(child)));
+        return true;
+    }
+
+    function callerCodeStays(address factory) external returns (uint256, bool) {
+        require(msg.sender.code.length == 0);
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return (0, true);
+    }
+
+    function senderCodeStays(address target, address factory) external returns (uint256) {
+        require(target == msg.sender || target == tx.origin);
+        require(target.code.length == 0);
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return 0;
+    }
+
+    function paysPrecompile(address target) external payable returns (bool) {
+        require(address(4).balance < 1e30);
+        assembly { pop(call(gas(), target, 1, 0, 0, 0, 0)) }
+        return false;
+    }
+
+    function hoistedCheck(address target, address factory) external distinct(target, factory) {
+        assembly {
+            pop(call(gas(), factory, 0, 0, 0, 0, 0))
+            if iszero(extcodesize(target)) { revert(0, 0) }
+        }
+    }
+
+    function presentCodeStays(address target, address factory) external distinct(target, factory) returns (bool) {
+        require(target.code.length != 0);
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return true;
+    }
+
+    function absentCodeWasAbsent(address target, address factory) external distinct(target, factory) returns (uint256) {
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        require(target.code.length == 0);
+        return 0;
+    }
+
+    function codelessCallees(address first, address second) external view distinct(first, second) returns (uint256) {
+        require(first.code.length == 0 && second.code.length == 0);
+        return 0;
+    }
+
+    function twoCalls(address first, address second) external distinct(first, second) {
+        assembly {
+            if iszero(call(gas(), first, 0, 0, 0, 0, 0)) { revert(0, 0) }
+            if iszero(returndatasize()) { if iszero(extcodesize(first)) { revert(0, 0) } }
+            if iszero(call(gas(), second, 0, 0, 0, 0, 0)) { revert(0, 0) }
+            if iszero(returndatasize()) { if iszero(extcodesize(second)) { revert(0, 0) } }
+        }
+    }
+
+    function sameCall(address target, address factory, uint256 x, uint256 y)
+        external
+        distinct(target, factory)
+        returns (uint256 size_, bytes32 hash_, uint256 balance_)
+    {
+        assembly {
+            mstore(0, or(not(x), not(y)))
+            pop(call(gas(), factory, 0, 0, 0x20, 0, 0))
+            size_ := extcodesize(target)
+            hash_ := extcodehash(target)
+            balance_ := balance(target)
+        }
+    }
+
+    function undoneDeploy(address target, address factory) external distinct(target, factory) returns (bool r) {
+        require(target.code.length == 0);
+        try this.callAndKeep(factory) {} catch {}
+        assembly { r := call(gas(), target, 0, 0, 0, 0, 0) }
+    }
+
+    function callAndKeep(address factory) external {
+        uint256 before = address(this).balance;
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        require(address(this).balance == before);
+    }
+
+    function callAfterUndone(address target, address factory) external distinct(target, factory) returns (bool r) {
+        assembly { r := call(gas(), target, 0, 0, 0, 0, 0) }
+    }
+
+    function revertedCall(address target, address factory) external distinct(target, factory) returns (bool) {
+        try this.callAndRevert(factory) {} catch {}
+        return true;
+    }
+
+    function callAndRevert(address factory) external {
+        assembly {
+            pop(call(gas(), factory, 0, 0, 0, 0, 0))
+            revert(0, 0)
+        }
+    }
+}
+"#,
+    );
+    let [reads, assumes] = deployed_bytecodes(&mut cmd, ["ReadsAfterCall", "AssumesUnchanged"]);
+    let args = |sig| ["--sig", sig, "--promise-no-reent", "--value", "0", "--empty-storage"];
+
+    // `factory` may deploy code at `target`, and send ether to it or to a contract created here.
+    for sig in [
+        "size(address,address)",
+        "hash(address,address)",
+        "precompileHash(address)",
+        "balance(address,address)",
+        "childBalance(address,address)",
+        "childDestroyed(address,address)",
+        "childSpent(address,address)",
+        "childFundedAgain(address,address)",
+        "childRefunded(address,address)",
+        "hoistedCheck(address,address)",
+        "undoneDeploy(address,address)",
+    ] {
+        equivalence(&mut cmd, &reads, &assumes, &args(sig)).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers [..] calls into unknown code[..]
+
+"#]]);
+    }
+
+    // A symbolic target may be a known account, whose balance the call then changes.
+    equivalence(&mut cmd, &reads, &assumes, &args("paysPrecompile(address)"))
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+  args:   (0x0000000000000000000000000000000000000004)
+  sender [..], value 0, block [..], timestamp [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // Deployed code neither changes nor goes away within a transaction, and none appears at an
+    // account with a nonce, such as the sender. Self-destructing sends away the whole balance, a
+    // codeless callee deploys nothing, equal calls have equal effects, and a revert undoes them.
+    for sig in [
+        "presentCodeStays(address,address)",
+        "absentCodeWasAbsent(address,address)",
+        "callerCodeStays(address)",
+        "senderCodeStays(address,address)",
+        "destroyedChildBalance(address,address)",
+        "childPaidBack(address,address)",
+        "childInherits(address,address)",
+        "codelessCallees(address,address)",
+        "twoCalls(address,address)",
+        "sameCall(address,address,uint256,uint256)",
+        "revertedCall(address,address)",
+        "callAfterUndone(address,address)",
+    ] {
+        assert_equivalent(&mut cmd, &reads, &assumes, &args(sig));
+    }
 }
