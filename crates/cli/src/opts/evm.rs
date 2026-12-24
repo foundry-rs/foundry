@@ -42,7 +42,7 @@ use serde::Serialize;
 pub struct EvmArgs {
     /// Common RPC options (URL, timeout, rate limiting, etc.).
     #[command(flatten)]
-    #[serde(flatten)]
+    #[serde(skip)]
     pub rpc: RpcCommonOpts,
 
     /// Fetch state from a specific block number over a remote endpoint.
@@ -178,6 +178,7 @@ impl Provider for EvmArgs {
         let value = Value::serialize(self)?;
         let error = InvalidType(value.to_actual(), "map".into());
         let mut dict = value.into_dict().ok_or(error)?;
+        dict.extend(self.rpc.dict());
 
         if shell::verbosity() > 0 {
             // need to merge that manually otherwise `from_occurrences` does not work
@@ -210,15 +211,16 @@ impl Provider for EvmArgs {
             dict.insert("no_storage_caching".to_string(), self.no_storage_caching.into());
         }
 
-        // Merge serde-skipped fields from the common RPC options.
-        if self.rpc.no_rpc_rate_limit {
-            dict.insert("no_rpc_rate_limit".to_string(), true.into());
+        if self.fork_state_by_number {
+            dict.insert("fork_state_by_number".to_string(), true.into());
         }
-        if self.rpc.accept_invalid_certs {
-            dict.insert("eth_rpc_accept_invalid_certs".to_string(), true.into());
+
+        if self.no_fork_bal {
+            dict.insert("no_fork_bal".to_string(), true.into());
         }
-        if self.rpc.no_proxy {
-            dict.insert("eth_rpc_no_proxy".to_string(), true.into());
+
+        if self.fork_prefetch {
+            dict.insert("fork_prefetch".to_string(), true.into());
         }
 
         // Only insert network flags when explicitly set via CLI to avoid overriding
@@ -230,22 +232,7 @@ impl Provider for EvmArgs {
             dict.insert("celo".to_string(), true.into());
         }
 
-        let mut data = Map::from([(Config::selected_profile(), dict)]);
-        if self.fork_state_by_number {
-            data.entry(Profile::Global)
-                .or_default()
-                .insert("fork_state_by_number".to_string(), true.into());
-        }
-        if self.no_fork_bal {
-            // Environment values use the global profile, which overrides the selected profile.
-            data.entry(Profile::Global).or_default().insert("no_fork_bal".to_string(), true.into());
-        }
-        if self.fork_prefetch {
-            data.entry(Profile::Global)
-                .or_default()
-                .insert("fork_prefetch".to_string(), true.into());
-        }
-        Ok(data)
+        Ok(Map::from([(Config::selected_profile(), dict)]))
     }
 }
 
@@ -351,31 +338,29 @@ mod tests {
 
     #[test]
     fn fork_state_by_number_cli_preserves_config_unless_explicit() {
-        for profile in ["default", "ci"] {
-            for configured in [false, true] {
-                for environment in [None, Some(false), Some(true)] {
-                    for flag in [false, true] {
-                        let config =
-                            Config { fork_state_by_number: configured, ..Default::default() };
-                        let mut figment =
-                            Figment::from(Serialized::defaults(config).profile(profile))
-                                .select(profile);
-                        if let Some(environment) = environment {
-                            figment = figment
-                                .merge(Serialized::global("fork_state_by_number", environment));
-                        }
-                        let args = EvmArgs::parse_from(
-                            ["foundry-cli"]
-                                .into_iter()
-                                .chain(flag.then_some("--fork-state-by-number")),
-                        );
-                        let merged = Config::from_provider(figment.merge(args)).unwrap();
-                        assert_eq!(
-                            merged.fork_state_by_number,
-                            flag || environment.unwrap_or(configured),
-                            "profile={profile}, configured={configured}, environment={environment:?}, flag={flag}",
+        let profile = Config::selected_profile();
+        for configured in [false, true] {
+            for environment in [None, Some(false), Some(true)] {
+                for flag in [false, true] {
+                    let config = Config { fork_state_by_number: configured, ..Default::default() };
+                    let mut figment =
+                        Figment::from(Serialized::defaults(config).profile(profile.clone()))
+                            .select(profile.clone());
+                    if let Some(environment) = environment {
+                        figment = figment.merge(
+                            Serialized::default("fork_state_by_number", environment)
+                                .profile(profile.clone()),
                         );
                     }
+                    let args = EvmArgs::parse_from(
+                        ["foundry-cli"].into_iter().chain(flag.then_some("--fork-state-by-number")),
+                    );
+                    let merged = Config::from_provider(figment.merge(args)).unwrap();
+                    assert_eq!(
+                        merged.fork_state_by_number,
+                        flag || environment.unwrap_or(configured),
+                        "configured={configured}, environment={environment:?}, flag={flag}",
+                    );
                 }
             }
         }
@@ -383,27 +368,29 @@ mod tests {
 
     #[test]
     fn fork_bal_cli_preserves_config_unless_explicit() {
-        for profile in ["default", "ci"] {
-            for configured in [false, true] {
-                for environment in [None, Some(false), Some(true)] {
-                    for flag in [false, true] {
-                        let config = Config { no_fork_bal: configured, ..Default::default() };
-                        let mut figment =
-                            Figment::from(Serialized::defaults(config).profile(profile))
-                                .select(profile);
-                        if let Some(environment) = environment {
-                            figment = figment.merge(Serialized::global("no_fork_bal", environment));
-                        }
-                        let args = EvmArgs::parse_from(
-                            ["foundry-cli"].into_iter().chain(flag.then_some("--no-fork-bal")),
-                        );
-                        let merged = Config::from_provider(figment.merge(args)).unwrap();
-                        assert_eq!(
-                            merged.no_fork_bal,
-                            flag || environment.unwrap_or(configured),
-                            "profile={profile}, configured={configured}, environment={environment:?}, flag={flag}",
+        let profile = Config::selected_profile();
+        for configured in [false, true] {
+            for environment in [None, Some(false), Some(true)] {
+                for flag in [false, true] {
+                    let config = Config { no_fork_bal: configured, ..Default::default() };
+                    let mut figment =
+                        Figment::from(Serialized::defaults(config).profile(profile.clone()))
+                            .select(profile.clone());
+                    if let Some(environment) = environment {
+                        figment = figment.merge(
+                            Serialized::default("no_fork_bal", environment)
+                                .profile(profile.clone()),
                         );
                     }
+                    let args = EvmArgs::parse_from(
+                        ["foundry-cli"].into_iter().chain(flag.then_some("--no-fork-bal")),
+                    );
+                    let merged = Config::from_provider(figment.merge(args)).unwrap();
+                    assert_eq!(
+                        merged.no_fork_bal,
+                        flag || environment.unwrap_or(configured),
+                        "configured={configured}, environment={environment:?}, flag={flag}",
+                    );
                 }
             }
         }
@@ -411,22 +398,21 @@ mod tests {
 
     #[test]
     fn fork_prefetch_cli_preserves_config_unless_explicit() {
-        for profile in ["default", "ci"] {
-            for configured in [false, true] {
-                for flag in [false, true] {
-                    let config = Config { fork_prefetch: configured, ..Default::default() };
-                    let figment = Figment::from(Serialized::defaults(config).profile(profile))
-                        .select(profile);
-                    let args = EvmArgs::parse_from(
-                        ["foundry-cli"].into_iter().chain(flag.then_some("--fork-prefetch")),
-                    );
-                    let merged = Config::from_provider(figment.merge(args)).unwrap();
-                    assert_eq!(
-                        merged.fork_prefetch,
-                        flag || configured,
-                        "profile={profile}, configured={configured}, flag={flag}",
-                    );
-                }
+        let profile = Config::selected_profile();
+        for configured in [false, true] {
+            for flag in [false, true] {
+                let config = Config { fork_prefetch: configured, ..Default::default() };
+                let figment = Figment::from(Serialized::defaults(config).profile(profile.clone()))
+                    .select(profile.clone());
+                let args = EvmArgs::parse_from(
+                    ["foundry-cli"].into_iter().chain(flag.then_some("--fork-prefetch")),
+                );
+                let merged = Config::from_provider(figment.merge(args)).unwrap();
+                assert_eq!(
+                    merged.fork_prefetch,
+                    flag || configured,
+                    "configured={configured}, flag={flag}",
+                );
             }
         }
     }

@@ -1128,6 +1128,11 @@ impl Provider for ScriptArgs {
 
         if let Some(etherscan_api_key) =
             self.etherscan_api_key.as_ref().filter(|s| !s.trim().is_empty())
+            && Config::option_outranks_env(
+                "etherscan_api_key",
+                etherscan_api_key,
+                "ETHERSCAN_API_KEY",
+            )
         {
             dict.insert(
                 "etherscan_api_key".to_string(),
@@ -1135,7 +1140,9 @@ impl Provider for ScriptArgs {
             );
         }
 
-        if let Some(timeout) = self.timeout {
+        if let Some(timeout) = self.timeout
+            && Config::option_outranks_env("transaction_timeout", &timeout, "ETH_TIMEOUT")
+        {
             dict.insert("transaction_timeout".to_string(), timeout.into());
         }
 

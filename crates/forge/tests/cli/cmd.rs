@@ -1643,6 +1643,32 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 }
 
 #[forgetest]
+fn snapshot_fuzz_seed_overrides(prj: _, cmd: _) {
+    prj.add_test(
+        "Fuzz.t.sol",
+        r#"
+contract FuzzTest {
+    function testFuzz(uint256 rounds) public pure {
+        for (uint256 i; i < rounds % 1000; i++) {}
+    }
+}
+"#,
+    );
+    let mut snapshot = |seed_env: &str, args: &[&str]| {
+        cmd.forge_fuse().env("FOUNDRY_FUZZ_SEED", seed_env);
+        cmd.arg("snapshot").args(args).assert_success();
+        fs::read_to_string(prj.root().join(".gas-snapshot")).unwrap()
+    };
+    let default = snapshot("", &[]);
+    let seeds = ["1", "2"].map(|seed| snapshot("", &["--fuzz-seed", seed]));
+    assert_ne!(default, seeds[0]);
+    assert_ne!(seeds[0], seeds[1]);
+
+    assert_eq!(snapshot("1", &[]), seeds[0]);
+    assert_eq!(snapshot("1", &["--fuzz-seed", "2"]), seeds[1]);
+}
+
+#[forgetest]
 fn snapshot_list_preserves_baseline(prj: _, cmd: _) {
     prj.add_test("Listed.t.sol", "contract Listed { function testGas() public pure {} }");
     let path = prj.root().join(".gas-snapshot");

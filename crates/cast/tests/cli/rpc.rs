@@ -165,3 +165,21 @@ fn curl_rpc_with_jwt(cmd: _) {
     let secret = JwtSecret::from_hex(jwt_secret).unwrap();
     secret.validate(jwt).unwrap();
 }
+
+// `--rpc-url` wins over `FOUNDRY_ETH_RPC_URL`, which wins over `ETH_RPC_URL`.
+#[casttest]
+fn rpc_url_precedence(cmd: _) {
+    for (foundry_env, args, expected) in [
+        (None, &[][..], "http://127.0.0.1:1/"),
+        (Some("http://127.0.0.1:2"), &[], "http://127.0.0.1:2/"),
+        (Some("http://127.0.0.1:2"), &["--rpc-url", "http://127.0.0.1:3"], "http://127.0.0.1:3/"),
+    ] {
+        cmd.cast_fuse().args(["rpc", "eth_chainId", "--curl"]).args(args);
+        cmd.env("ETH_RPC_URL", "http://127.0.0.1:1");
+        if let Some(url) = foundry_env {
+            cmd.env("FOUNDRY_ETH_RPC_URL", url);
+        }
+        let output = cmd.assert_success().get_output().stdout_lossy();
+        assert_eq!(output.trim().rsplit_once(' ').unwrap().1.trim_matches('\''), expected);
+    }
+}

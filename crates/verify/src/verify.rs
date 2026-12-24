@@ -538,7 +538,9 @@ impl FigmentProvider for VerifyArgs {
             dict.insert("solc".to_string(), Value::serialize(solc)?);
         }
 
-        if let Some(api_key) = &self.verifier.verifier_api_key {
+        if let Some(api_key) = &self.verifier.verifier_api_key
+            && Config::option_outranks_env("etherscan_api_key", api_key, "VERIFIER_API_KEY")
+        {
             dict.insert("etherscan_api_key".into(), api_key.as_str().into());
         }
 
@@ -1065,12 +1067,7 @@ impl FigmentProvider for VerifyCheckArgs {
     }
 
     fn data(&self) -> Result<Map<Profile, Dict>, Error> {
-        let mut dict = self.etherscan.dict();
-        if let Some(api_key) = &self.etherscan.key {
-            dict.insert("etherscan_api_key".into(), api_key.as_str().into());
-        }
-
-        Ok(Map::from([(Config::selected_profile(), dict)]))
+        Ok(Map::from([(Config::selected_profile(), self.etherscan.dict())]))
     }
 }
 
