@@ -1,5 +1,5 @@
 use alloy_json_abi::JsonAbi;
-use alloy_primitives::{Address, U256, map::HashMap};
+use alloy_primitives::{Address, U256, init_keccak_cache, map::HashMap};
 use alloy_provider::{Network, Provider, RootProvider, network::AnyNetwork};
 use eyre::{ContextCompat, Result, WrapErr};
 use foundry_common::{provider::ProviderBuilder, shell, tempo::active_tempo_hardfork};
@@ -46,6 +46,11 @@ pub const STATIC_FUZZ_SEED: [u8; 32] = [
     0x01, 0x00, 0xfa, 0x69, 0xa5, 0xf1, 0x71, 0x0a, 0x95, 0xcd, 0xef, 0x94, 0x88, 0x9b, 0x02, 0x84,
     0x5d, 0x64, 0x0b, 0x19, 0xad, 0xf0, 0xe3, 0x57, 0xb8, 0xd4, 0xbe, 0x7d, 0x49, 0xee, 0x70, 0xe6,
 ];
+
+/// Number of entries of the process-wide keccak256 cache, which take 128 bytes each.
+///
+/// Test suites run slower with a larger cache, such as the default of 16 MiB.
+const KECCAK_CACHE_ENTRIES: usize = 1 << 14;
 
 /// Applies an optional percentage multiplier to a gas estimate for a transaction on `chain_id`.
 ///
@@ -265,6 +270,8 @@ pub fn now() -> Duration {
 
 /// Common setup for all CLI tools. Does not include [tracing subscriber](subscriber).
 pub fn common_setup() -> Result<Vec<String>> {
+    // This only has an effect before the first hash is computed.
+    let _ = init_keccak_cache(KECCAK_CACHE_ENTRIES);
     install_crypto_provider();
     crate::handler::install();
     let warnings = load_dotenv()?;
