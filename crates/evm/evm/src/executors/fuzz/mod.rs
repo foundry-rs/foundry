@@ -36,7 +36,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 mod frontier;
@@ -57,6 +57,10 @@ const SYNC_INTERVAL: u32 = 1000;
 /// Minimum number of runs per worker.
 /// This is mainly to reduce the overall number of rayon jobs.
 const MIN_RUNS_PER_WORKER: u32 = 64;
+
+/// How long a worker runs before it copies the code that it shares with other workers, whose
+/// frames write the same refcounts. A worker that ends earlier does not earn the copy back.
+const UNSHARE_CODE_AFTER: Duration = Duration::from_millis(50);
 
 /// A transaction and the run metadata needed to replay it.
 type ReplayCase = (BasicTxDetails, Option<FuzzRunMetadata>);
@@ -1030,6 +1034,8 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         let sync_threshold = SYNC_INTERVAL + sync_offset;
         let mut runs_since_sync = sync_threshold; // Always sync at the start.
         let mut last_metrics_report = Instant::now();
+        let started = Instant::now();
+        let mut shares_code = rayon::current_num_threads() > 1;
         // Continue while:
         // 1. Global state allows (not timed out, not at global limit, no failure ordered before the
         //    next run)
@@ -1037,6 +1043,11 @@ impl<FEN: FoundryEvmNetwork> FuzzedExecutor<FEN> {
         'stop: while shared_state.should_continue(worker_id, worker.runs)
             && worker.runs < worker_runs
         {
+            if shares_code && started.elapsed() >= UNSHARE_CODE_AFTER {
+                executor.backend_mut().unshare_code();
+                shares_code = false;
+            }
+
             // The number of runs that the worker completed before this one.
             let runs = worker.runs;
             // If counterexample recorded, replay it first, without incrementing runs.
