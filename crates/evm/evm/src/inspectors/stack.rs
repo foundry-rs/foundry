@@ -25,6 +25,7 @@ use foundry_common::{compile::Analysis, sh_warn};
 use foundry_config::FuzzCorpusConfig;
 use foundry_evm_core::{
     backend::{Backend, DatabaseError, transaction_error},
+    cancellation,
     constants::{CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER_CODEHASH},
     evm::{
         BlockEnvFor, DestructedAccount, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, ExecutedNested,
@@ -357,24 +358,6 @@ struct InnerRoot {
     observe: bool,
 }
 
-/// The opcodes at which execution cancellation is polled: every loop runs a jump, and every
-/// recursion runs a call or create.
-const CANCELLATION_POLL_OPCODES: OpcodeSet = {
-    let mut set = OpcodeSet::EMPTY;
-    set.insert(op::JUMP);
-    set.insert(op::JUMPI);
-    set.insert(op::CALL);
-    set.insert(op::CALLCODE);
-    set.insert(op::DELEGATECALL);
-    set.insert(op::STATICCALL);
-    set.insert(op::CREATE);
-    set.insert(op::CREATE2);
-    set
-};
-
-/// How many cancellation polls pass between reads of a campaign deadline.
-const DEADLINE_POLL_INTERVAL: u8 = 16;
-
 /// Bit of [`InspectorStackInner::stepped`]: a step inspector other than the cheatcodes stepped the
 /// running instruction and has a `step_end` hook.
 const STEPPED_STATIC: u8 = 1 << 0;
@@ -493,12 +476,10 @@ pub struct InspectorStackInner {
     /// Per-inspector random seed mixed into `--batch` CREATE2 salts, ensuring re-runs
     /// at identical on-chain state still produce distinct salts. Lazily initialized.
     pub batch_rewrite_process_salt: Option<u64>,
-    /// Shared cancellation state for interruptible EVM execution.
-    execution_cancellation: Option<EvmExecutionCancellation>,
-    /// Counts cancellation polls; the deadline is read once every [`DEADLINE_POLL_INTERVAL`].
-    cancellation_poll_counter: u8,
-    /// Whether this inspector halted the current execution due to cancellation.
-    execution_cancelled: bool,
+    /// The cancellation of the running execution, polled through [`cancellation`]. The outer
+    /// `Arc` keeps the clone of the stack for every call from writing the reference counts of the
+    /// flags inside, which other threads share.
+    pub(crate) execution_cancellation: Option<Arc<EvmExecutionCancellation>>,
     #[cfg(test)]
     early_exit_test_gate: Option<EarlyExitTestGate>,
     has_static_step_inspectors: bool,
@@ -514,11 +495,8 @@ pub struct InspectorStackInner {
     static_steps: OpcodeSet,
     /// The opcodes of [`Self::static_steps`] that an inspector with a `step_end` hook steps.
     static_end_steps: OpcodeSet,
-    /// The opcodes at which a step hook runs: every stepped opcode but the ones that only poll
-    /// the cancellation. Refreshed with [`Self::cheat_steps`].
-    hooked_steps: OpcodeSet,
-    /// The opcodes that the line coverage fast path in `step_hooks` leaves to the other hooks: all
-    /// of them unless line coverage is the only step inspector without a `step_end` hook.
+    /// The opcodes that the line coverage fast path in `step_inlined` leaves to the other hooks:
+    /// all of them unless line coverage is the only step inspector without a `step_end` hook.
     /// Refreshed with [`Self::cheat_steps`].
     line_coverage_slow_steps: OpcodeSet,
     /// Which hooks stepped the running instruction, as [`STEPPED_STATIC`] and [`STEPPED_CHEAT`].
@@ -751,13 +729,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
     /// Set the complete cancellation state checked during EVM execution.
     #[inline]
     pub(crate) fn set_execution_cancellation(&mut self, cancellation: EvmExecutionCancellation) {
-        self.execution_cancellation = Some(cancellation);
-    }
-
-    /// Returns whether this inspector halted execution due to cancellation.
-    #[inline]
-    pub(crate) const fn execution_cancelled(&self) -> bool {
-        self.inner.execution_cancelled
+        self.execution_cancellation = Some(Arc::new(cancellation));
     }
 
     #[cfg(test)]
@@ -1929,68 +1901,22 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 .recv_timeout(std::time::Duration::from_secs(1));
         }
 
-        // Other inspectors may step every opcode; only the poll opcodes count as polls.
-        if let Some(cancellation) = &self.inner.execution_cancellation
-            && CANCELLATION_POLL_OPCODES.contains(interp.opcode())
+        // Line coverage steps every opcode, so most of them reach only its hook. This mirrors what
+        // `step_hooks_slow` does for such an opcode. While a storage hook can run, the cheatcodes
+        // step every opcode, so none of them comes here.
+        let inner = &mut *self.inner;
+        if !inner.line_coverage_slow_steps.contains(interp.opcode())
+            && let Some(line_coverage) = inner.line_coverage.as_deref_mut()
         {
-            let poll_deadline = self.inner.cancellation_poll_counter == 0;
-            self.inner.cancellation_poll_counter =
-                (self.inner.cancellation_poll_counter + 1) % DEADLINE_POLL_INTERVAL;
-            if poll_deadline {
-                // Reading the clock makes a call, which the other polls must not pay a frame for.
-                return self.step_at_deadline_poll(interp);
-            }
-            if cancellation.should_stop(false) {
-                return self.cancel_execution(interp);
-            }
+            inner.stepped = 0;
+            return Inspector::<TypesFor<FEN>>::step(line_coverage, interp);
         }
-        self.step_hooks(interp);
-    }
-
-    /// Polls the cancellation and its deadline, then runs the step hooks.
-    #[cold]
-    #[inline(never)]
-    fn step_at_deadline_poll(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
-        if self.inner.execution_cancellation.as_ref().is_some_and(|c| c.should_stop(true)) {
-            return self.cancel_execution(interp);
-        }
-        self.step_hooks(interp);
-    }
-
-    /// Stops the frame because the execution was cancelled.
-    #[cold]
-    #[inline(never)]
-    const fn cancel_execution(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
-        self.inner.execution_cancelled = true;
-        interp.set_stop(InstrStop::Stop);
-    }
-
-    /// Runs the step hooks of the inspectors that step the instruction, if any does.
-    ///
-    /// The frame steps the union of every inspector's opcodes and the cancellation poll's, so the
-    /// instructions stepped only for the poll return from here without a call.
-    #[inline(always)]
-    fn step_hooks(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
-        let opcode = interp.opcode();
-        if self.inner.hooked_steps.contains(opcode) {
-            // Line coverage steps every opcode, so most of them reach only its hook. This mirrors
-            // what `step_hooks_slow` does for such an opcode. While a storage hook can run, the
-            // cheatcodes step every opcode, so none of them comes here.
-            let inner = &mut *self.inner;
-            if !inner.line_coverage_slow_steps.contains(opcode)
-                && let Some(line_coverage) = inner.line_coverage.as_deref_mut()
-            {
-                inner.stepped = 0;
-                return Inspector::<TypesFor<FEN>>::step(line_coverage, interp);
-            }
-            return self.step_hooks_slow(interp);
-        }
-        self.inner.stepped = 0;
+        self.step_hooks_slow(interp);
     }
 
     /// Runs the step hooks of the inspectors that step the instruction.
     ///
-    /// The line coverage fast path in [`Self::step_hooks`] mirrors this for the opcodes that only
+    /// The line coverage fast path in [`Self::step_inlined`] mirrors this for the opcodes that only
     /// line coverage steps, so work added here for those opcodes must be added there too.
     #[inline(never)]
     fn step_hooks_slow(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
@@ -2110,10 +2036,8 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         inner.cheat_records_branches = records_branches;
         let (static_steps, static_end_steps, line_coverage_only) = inner.static_steps::<FEN>();
         (inner.static_steps, inner.static_end_steps) = (static_steps, static_end_steps);
-        inner.hooked_steps = hook_steps.union(inner.static_steps);
         let mut slow_steps = hook_steps.union(inner.static_end_steps);
         if records_branches {
-            inner.hooked_steps.insert(op::JUMPI);
             slow_steps.insert(op::JUMPI);
         }
         inner.line_coverage_slow_steps =
@@ -2257,10 +2181,7 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         if inner.early_exit_test_gate.is_some() {
             return InspectorConfig::new();
         }
-        let mut steps = self.cheatcodes.as_deref().map_or(OpcodeSet::EMPTY, Cheatcodes::steps);
-        if inner.execution_cancellation.is_some() {
-            steps = steps.union(CANCELLATION_POLL_OPCODES);
-        }
+        let steps = self.cheatcodes.as_deref().map_or(OpcodeSet::EMPTY, Cheatcodes::steps);
         // evm2 reads the config after every call, so the common case without other stepping
         // inspectors skips the union below.
         if !inner.has_static_step_inspectors && !inner.has_static_step_end_inspectors {
@@ -2295,6 +2216,10 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
             [&mut inner.script_execution_inspector, &mut inner.printer],
             |inspector| Inspector::<TypesFor<FEN>>::initialize_interp(&mut **inspector, interp),
         );
+        // A recursion can run without a `JUMPDEST`, which would poll.
+        if depth > 0 && inner.execution_cancellation.is_some() && cancellation::poll() {
+            interp.set_stop(InstrStop::Stop);
+        }
     }
 
     fn step(&mut self, interp: &mut InterpreterFor<'_, '_, FEN>) {
@@ -2335,6 +2260,11 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         }
         if let Some(result) = self.env_handoff(interp, message) {
             return Some(result);
+        }
+        if self.inner.execution_cancellation.is_some() {
+            // A cheatcode or a precompile can run long, and a loop over calls to it runs only a few
+            // jumps for each.
+            cancellation::poll_soon();
         }
         if let Some(provenance) =
             self.cheatcodes.as_mut().and_then(|c| c.failure_provenance.as_mut())
@@ -3316,27 +3246,11 @@ mod tests {
         stack.collect_failure_provenance(false);
         assert_eq!(steps(&mut stack), OpcodeSet::EMPTY);
 
-        // Without other stepping inspectors, the fuzzer steps nothing and cancellation polls at
-        // jumps and calls.
+        // The fuzzer and the cancellation step nothing.
         let mut campaign = stack.clone();
         campaign.set_fuzzer(Fuzzer::default());
+        campaign.set_early_exit(EarlyExit::new(false));
         assert_eq!(steps(&mut campaign), OpcodeSet::EMPTY);
-        campaign.set_execution_cancellation(EvmExecutionCancellation::early_exit(EarlyExit::new(
-            false,
-        )));
-        assert_eq!(
-            steps(&mut campaign),
-            set(&[
-                op::JUMP,
-                op::JUMPI,
-                op::CALL,
-                op::CALLCODE,
-                op::DELEGATECALL,
-                op::STATICCALL,
-                op::CREATE,
-                op::CREATE2,
-            ])
-        );
 
         // Call traces only step for the revert diagnostic.
         stack.tracing_requirements(TraceRequirements::none().with_calls(true));
@@ -3373,28 +3287,11 @@ mod tests {
             ])
         );
 
-        // The fuzzer does not step, and cancellation polls at jumps and calls.
+        // Nor do they add to what other inspectors step.
         stack.tracing_requirements(TraceRequirements::none().with_calls(true));
         stack.set_fuzzer(Fuzzer::default());
+        stack.set_early_exit(EarlyExit::new(false));
         assert_eq!(steps(&mut stack), set(&[op::REVERT, op::EXTCODESIZE]));
-        stack.set_execution_cancellation(EvmExecutionCancellation::early_exit(EarlyExit::new(
-            false,
-        )));
-        assert_eq!(
-            steps(&mut stack),
-            set(&[
-                op::REVERT,
-                op::EXTCODESIZE,
-                op::JUMP,
-                op::JUMPI,
-                op::CALL,
-                op::CALLCODE,
-                op::DELEGATECALL,
-                op::STATICCALL,
-                op::CREATE,
-                op::CREATE2,
-            ])
-        );
 
         // Edge coverage steps jumps and `CODECOPY`, and the script inspector steps `ADDRESS`.
         let mut campaign = InspectorStack::<EthEvmNetwork>::new();
