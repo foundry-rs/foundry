@@ -451,11 +451,7 @@ where
         if !self.disable_pool_balance_checks {
             // Gas limit validation. Under EIP-2780 a transaction's intrinsic gas starts at a lower
             // base, which execution then checks in full.
-            let min_gas = if evm_env.cfg_env.spec >= SpecId::AMSTERDAM {
-                EIP2780_TX_BASE_COST
-            } else {
-                MIN_TRANSACTION_GAS as u64
-            };
+            let min_gas = Version::new(evm_env.cfg_env.spec).gas_params.get(GasId::TxBaseStipend);
             if tx.gas_limit() < min_gas {
                 debug!(target: "backend", "[{:?}] gas too low", tx.hash());
                 return Err(InvalidTransactionError::GasTooLow);
