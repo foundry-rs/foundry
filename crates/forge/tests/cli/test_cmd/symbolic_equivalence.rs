@@ -1195,7 +1195,7 @@ contract DirectExecutor {
     }
 
     function checkVmCodeHash(address target) external view returns (bytes32 hash) {
-        require(target == VM);
+        require(target == VM && target.code.length == 0);
         assembly {
             hash := extcodehash(target)
         }
@@ -1289,8 +1289,8 @@ contract DirectRelay {
         }
     }
 
-    function checkVmCodeHash(address target) external pure returns (bytes32) {
-        require(target == VM);
+    function checkVmCodeHash(address target) external view returns (bytes32) {
+        require(target == VM && target.code.length == 0);
         return 0xb0450508e5a2349057c3b4c9c84524d62be4bb17e565dbe2df34725a26872291;
     }
 
@@ -1434,15 +1434,16 @@ Explored [..]
     // without needing `--promise-no-reent`.
     assert_equivalent(&mut cmd, &executor, &relay, &["--sig", "staticVm(bytes)"]);
 
-    // `EXTCODEHASH` on `CHEATCODE_ADDRESS` is symbolic rather than `CHEATCODE_CONTRACT_HASH`, and
-    // replays concretely as zero on the empty account.
+    // `EXTCODEHASH` on `CHEATCODE_ADDRESS` is that of an account without code rather than
+    // `CHEATCODE_CONTRACT_HASH`, also in the concrete replay.
     equivalence(&mut cmd, &executor, &relay, &["--sig", "checkVmCodeHash(address)"])
         .assert_failure()
         .stdout_eq(str![[r#"
 Not equivalent: the contracts differ on calldata 0x[..]
   args:   (0x7109709ECfa91a80626fF3989D68f67F5b1DD12D)
   sender [..], value 0, block [..], timestamp [..]
-  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+...
+  code-a: returned 0x[..]
   code-b: returned 0xb0450508e5a2349057c3b4c9c84524d62be4bb17e565dbe2df34725a26872291
 Explored [..]
 
@@ -4384,5 +4385,224 @@ Explored [..]
         "callAfterUndone(address,address)",
     ] {
         assert_equivalent(&mut cmd, &reads, &assumes, &args(sig));
+    }
+}
+
+#[forgetest]
+fn equivalence_compares_effects_of_unknown_calls(prj: _, cmd: _) {
+    prj.add_source(
+        "UnknownCallEffects.sol",
+        r#"
+contract Store {
+    uint256 public value;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+}
+
+contract Burner {
+    constructor() payable {}
+
+    function run(address target, bool enabled, uint256 word) external {
+        if (enabled) {
+            assembly {
+                mstore(0, word)
+                pop(call(gas(), target, 0, 0, 0x20, 0, 0))
+            }
+        }
+        // Burns the ether that `target` may have sent, which would tell the call apart.
+        selfdestruct(payable(address(this)));
+    }
+
+    function pay(address payable to) external {
+        selfdestruct(to);
+    }
+}
+
+abstract contract Calls {
+    event Ping(uint256 value);
+
+    function ask(address target) internal view returns (uint256 answer) {
+        assembly {
+            mstore(0, 0)
+            pop(staticcall(gas(), target, 0, 0, 0, 0x20))
+            answer := mload(0)
+        }
+    }
+
+    function poke(address target, uint256 value) internal returns (bool success) {
+        assembly { success := call(gas(), target, value, 0, 0, 0, 0) }
+    }
+}
+
+contract EffectsA is Calls {
+    function dropped(address target) external {
+        new Burner().run(target, true, 0);
+    }
+
+    function otherInput(address target) external {
+        new Burner().run(target, true, 1);
+    }
+
+    function eventMoved(address target) external {
+        emit Ping(1);
+        poke(target, 0);
+    }
+
+    function transientStorage(address target) external returns (uint256 answer) {
+        assembly { tstore(0, 1) }
+        answer = ask(target);
+        assembly { tstore(0, 0) }
+    }
+
+    function childStorage(address target) external returns (uint256 answer) {
+        Store store = new Store();
+        store.set(1);
+        answer = ask(target);
+        store.set(2);
+    }
+
+    function childCreated() external returns (uint256 answer) {
+        new Store();
+        answer = ask(address(0x2000));
+    }
+
+    function childPayment() external returns (uint256 answer) {
+        Burner burner = new Burner{value: 1}();
+        burner.pay(payable(address(0x2000)));
+        answer = ask(address(0x2000));
+    }
+
+    function sameEffects(address target, uint256 x, uint256 y) external returns (uint256 answer) {
+        emit Ping(1);
+        new Burner().run(target, true, ~(x & y));
+        emit Ping(2);
+        answer = ask(target);
+    }
+
+    function codelessCallee(address target) external {
+        require(target.code.length == 0);
+        emit Ping(1);
+        poke(target, 0);
+    }
+
+    function failedCall(address target) external {
+        emit Ping(1);
+        require(!poke(target, 0));
+    }
+
+    function staticCall(address target) external returns (uint256 answer) {
+        emit Ping(1);
+        answer = ask(target);
+    }
+
+    function payments(address first, address second) external {
+        require(first.code.length == 0 && uint160(first) > 0x1000);
+        require(second.code.length == 0 && uint160(second) > 0x1000);
+        require(poke(first, 1));
+        require(poke(second, 1));
+    }
+}
+
+contract EffectsB is Calls {
+    function dropped(address target) external {
+        new Burner().run(target, false, 0);
+    }
+
+    function otherInput(address target) external {
+        new Burner().run(target, true, 2);
+    }
+
+    function eventMoved(address target) external {
+        poke(target, 0);
+        emit Ping(1);
+    }
+
+    function transientStorage(address target) external returns (uint256 answer) {
+        answer = ask(target);
+        assembly { tstore(0, 0) }
+    }
+
+    function childStorage(address target) external returns (uint256 answer) {
+        Store store = new Store();
+        answer = ask(target);
+        store.set(1);
+        store.set(2);
+    }
+
+    function childCreated() external returns (uint256 answer) {
+        answer = ask(address(0x2000));
+        new Store();
+    }
+
+    function childPayment() external returns (uint256 answer) {
+        Burner burner = new Burner{value: 1}();
+        answer = ask(address(0x2000));
+        burner.pay(payable(address(0x2000)));
+    }
+
+    function sameEffects(address target, uint256 x, uint256 y) external returns (uint256 answer) {
+        emit Ping(1);
+        new Burner().run(target, true, ~x | ~y);
+        emit Ping(2);
+        answer = ask(target);
+    }
+
+    function codelessCallee(address target) external {
+        require(target.code.length == 0);
+        poke(target, 0);
+        emit Ping(1);
+    }
+
+    function failedCall(address target) external {
+        require(!poke(target, 0));
+        emit Ping(1);
+    }
+
+    function staticCall(address target) external returns (uint256 answer) {
+        answer = ask(target);
+        emit Ping(1);
+    }
+
+    function payments(address first, address second) external {
+        require(first.code.length == 0 && uint160(first) > 0x1000);
+        require(second.code.length == 0 && uint160(second) > 0x1000);
+        require(poke(second, 1));
+        require(poke(first, 1));
+    }
+}
+"#,
+    );
+    let [code_a, code_b] = deployed_bytecodes(&mut cmd, ["EffectsA", "EffectsB"]);
+    let args = |sig| ["--sig", sig, "--promise-no-reent", "--value", "0", "--empty-storage"];
+
+    // Unknown code sees whether it is called, with which input, and the state of all accounts at
+    // that point, and may emit events and act on all of it.
+    for sig in [
+        "dropped(address)",
+        "otherInput(address)",
+        "eventMoved(address)",
+        "transientStorage(address)",
+        "childStorage(address)",
+        "childCreated()",
+        "childPayment()",
+    ] {
+        equivalence(&mut cmd, &code_a, &code_b, &args(sig)).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers [..] calls into unknown code[..]
+
+"#]]);
+    }
+
+    // Equal calls have equal effects. A call that fails, a static call, and one to an account
+    // without code have none but the payment, so their order doesn't matter.
+    for sig in [
+        "sameEffects(address,uint256,uint256)",
+        "codelessCallee(address)",
+        "failedCall(address)",
+        "staticCall(address)",
+        "payments(address,address)",
+    ] {
+        assert_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
     }
 }

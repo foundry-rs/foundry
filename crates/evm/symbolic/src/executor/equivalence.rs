@@ -23,7 +23,6 @@ struct EquivalenceEnv {
     chain_id: SymExpr,
     coinbase: SymExpr,
     gas_price: SymExpr,
-    world: SymExpr,
     constraints: Vec<SymBoolExpr>,
 }
 
@@ -103,7 +102,6 @@ impl EquivalenceEnv {
             chain_id,
             coinbase,
             gas_price,
-            world: SymExpr::var(cx, "unknown_world_0"),
             constraints,
         }
     }
@@ -447,11 +445,11 @@ impl SymbolicExecutor {
             &state_b.unknown_calls,
         )?);
         constraints.push(mismatch);
-        constraints.extend(self.codeless_unknown_call_axioms(
+        constraints.extend(self.unknown_call_effect_axioms(
             &input.executor,
             &constraints,
-            &state_a.unknown_calls,
-            &state_b.unknown_calls,
+            state_a,
+            state_b,
         )?);
         constraints.extend(self.unknown_account_axioms(&constraints, state_a, state_b));
         match self.is_sat_with_state(state_b, &constraints) {
@@ -512,7 +510,6 @@ impl SymbolicExecutor {
         root.block.blob_basefee = env.blob_basefee.clone();
         root.block.chain_id = env.chain_id.clone();
         root.block.coinbase_word = Some(env.coinbase.clone());
-        root.unknown_world = Some(env.world.clone());
         root.constraints.extend(env.constraints.iter().cloned());
         // Record every log so both sides' emitted events can be compared.
         root.recorded_logs = Some(Vec::new());
@@ -573,6 +570,11 @@ impl SymbolicExecutor {
             return Ok(SymBoolExpr::constant(&mut self.cx, true));
         }
         for (log_a, log_b) in logs_a.into_iter().zip(logs_b) {
+            // Unknown code may emit logs too, so calls into it before or after a log differ.
+            if let (Some(left), Some(right)) = (&log_a.unknown_world, &log_b.unknown_world) {
+                let same = SymBoolExpr::eq(&mut self.cx, left.clone(), right.clone());
+                diffs.push(same.not(&mut self.cx));
+            }
             let (topics_a, len_a, data_a, emitter_a) = log_a.into_parts();
             let (topics_b, len_b, data_b, emitter_b) = log_b.into_parts();
             if emitter_a != emitter_b || topics_a.len() != topics_b.len() {
@@ -585,39 +587,58 @@ impl SymbolicExecutor {
             diffs.push(bytes_mismatch(&mut self.cx, (&len_a, &data_a), (&len_b, &data_b)));
         }
 
-        // Both runs share one pre-state, so an account can only differ where one of them
-        // changed it.
-        for address in
-            union(state_a.world.storage_write_addresses(), state_b.world.storage_write_addresses())
-        {
-            let keys = union(
-                state_a.world.storage_write_keys(address),
-                state_b.world.storage_write_keys(address),
-            );
-            for key in keys {
-                let concrete = key.as_const();
-                let left =
-                    state_a.world.sload(&mut self.cx, executor, address, key.clone(), concrete)?;
-                let right = state_b.world.sload(&mut self.cx, executor, address, key, concrete)?;
-                diffs.push(SymBoolExpr::eq(&mut self.cx, left, right).not(&mut self.cx));
-            }
-        }
-        for account in union(state_a.world.balance_addresses(), state_b.world.balance_addresses()) {
-            let left = state_a.world.balance_word_for_address(&mut self.cx, executor, account)?;
-            let right = state_b.world.balance_word_for_address(&mut self.cx, executor, account)?;
-            diffs.push(SymBoolExpr::eq(&mut self.cx, left, right).not(&mut self.cx));
-        }
-        for account in union(state_a.world.nonce_addresses(), state_b.world.nonce_addresses()) {
-            if state_a.world.nonce(executor, account)? != state_b.world.nonce(executor, account)? {
+        diffs.push(self.world_mismatch(executor, &mut state_a.world, &mut state_b.world)?);
+        let left = state_a.world.unknown_world(&mut self.cx);
+        let right = state_b.world.unknown_world(&mut self.cx);
+        diffs.push(SymBoolExpr::eq(&mut self.cx, left, right).not(&mut self.cx));
+        Ok(SymBoolExpr::or(&mut self.cx, diffs))
+    }
+
+    /// Returns the condition under which two worlds differ in the storage, transient storage,
+    /// balance, nonce or code of an account that either one changed. They share one pre-state, so
+    /// no other account can differ.
+    fn world_mismatch(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        world_a: &mut SymbolicWorld,
+        world_b: &mut SymbolicWorld,
+    ) -> Result<SymBoolExpr, SymbolicError> {
+        let mut diffs = Vec::new();
+        for account in union(world_a.nonce_addresses(), world_b.nonce_addresses()) {
+            if world_a.nonce(executor, account)? != world_b.nonce(executor, account)? {
                 return Ok(SymBoolExpr::constant(&mut self.cx, true));
             }
         }
-        for account in union(
-            state_a.world.created_account_addresses(),
-            state_b.world.created_account_addresses(),
-        ) {
-            let code_a = state_a.world.extcode(&mut self.cx, executor, account)?;
-            let code_b = state_b.world.extcode(&mut self.cx, executor, account)?;
+        for address in union(world_a.storage_write_addresses(), world_b.storage_write_addresses()) {
+            let keys =
+                union(world_a.storage_write_keys(address), world_b.storage_write_keys(address));
+            for key in keys {
+                let concrete = key.as_const();
+                let left = world_a.sload(&mut self.cx, executor, address, key.clone(), concrete)?;
+                let right = world_b.sload(&mut self.cx, executor, address, key, concrete)?;
+                diffs.push(SymBoolExpr::eq(&mut self.cx, left, right).not(&mut self.cx));
+            }
+        }
+        for (address, key) in
+            union(world_a.transient_write_slots(), world_b.transient_write_slots())
+        {
+            let left = world_a.tload(&mut self.cx, address, key.clone());
+            let right = world_b.tload(&mut self.cx, address, key);
+            diffs.push(SymBoolExpr::eq(&mut self.cx, left, right).not(&mut self.cx));
+        }
+        for account in union(world_a.balance_addresses(), world_b.balance_addresses()) {
+            let left = world_a.balance_word_for_address(&mut self.cx, executor, account)?;
+            let right = world_b.balance_word_for_address(&mut self.cx, executor, account)?;
+            diffs.push(SymBoolExpr::eq(&mut self.cx, left, right).not(&mut self.cx));
+        }
+        for account in
+            union(world_a.created_account_addresses(), world_b.created_account_addresses())
+        {
+            let code_a = world_a.extcode(&mut self.cx, executor, account)?;
+            let code_b = world_b.extcode(&mut self.cx, executor, account)?;
+            if code_a == code_b {
+                continue;
+            }
             if code_a.len() != code_b.len() {
                 return Ok(SymBoolExpr::constant(&mut self.cx, true));
             }
@@ -667,10 +688,7 @@ impl SymbolicExecutor {
         };
         let opcode = if changes_state { opcode::CALL } else { opcode::STATICCALL };
         let max = mode.max_returndata;
-        let world = state
-            .unknown_world
-            .clone()
-            .unwrap_or_else(|| SymExpr::var(&mut self.cx, "unknown_world_0"));
+        let world = state.world.unknown_world(&mut self.cx);
         let caller_balance =
             state.world.balance_word_for_address(&mut self.cx, executor, caller)?;
         let spendable =
@@ -687,68 +705,55 @@ impl SymbolicExecutor {
             input_len: &input_len,
             input: &input,
             caller_world: &caller_world,
-            caller_balance: &caller_balance,
         };
         let ordinal = self.unknown_call_ordinal(executor, &state.unknown_calls, &pending_inputs)?;
         let matched_a =
             self.matching_side_a_unknown_call(executor, state, &pending_inputs, &ordinal)?;
 
         let cx = &mut self.cx;
-        let (success, output_len, output, raw_world_after, accounts_after, raw_ether_in) =
-            if let Some(prior) = matched_a {
-                debug_assert_eq!(prior.world_after.is_some(), changes_state);
-                debug_assert_eq!(prior.accounts_after.is_some(), changes_state);
-                debug_assert_eq!(prior.ether_in.is_some(), changes_state);
+        let (success, output_len, output, world_after, ether_in) = if let Some(prior) = matched_a {
+            debug_assert_eq!(prior.world_after.is_some(), changes_state);
+            debug_assert_eq!(prior.ether_in.is_some(), changes_state);
+            (prior.success, prior.output_len, prior.output, prior.world_after, prior.ether_in)
+        } else {
+            let success = state.fresh_word(cx, "unknown_call_success");
+            state.constraints.push(SymBoolExpr::cmp_word_const(
+                cx,
+                SymCmpOp::Ule,
+                &success,
+                U256::ONE,
+            ));
+            let output_len = state.fresh_word(cx, "unknown_call_output_len");
+            state.constraints.push(SymBoolExpr::cmp_word_const(
+                cx,
+                SymCmpOp::Ule,
+                &output_len,
+                U256::from(max),
+            ));
+            let words = (0..max.div_ceil(32))
+                .map(|_| {
+                    let word = state.fresh_word(cx, "unknown_call_output");
+                    SymBytes::word(cx, word)
+                })
+                .collect::<Vec<_>>();
+            let output = SymBytes::concat(cx, words).slice_concrete(cx, 0, max);
+            let output = SymBytes::sized(cx, output, output_len.clone(), max);
+            let (world_after, ether_in) = if changes_state {
                 (
-                    prior.success,
-                    prior.output_len,
-                    prior.output,
-                    prior.world_after,
-                    prior.accounts_after,
-                    prior.ether_in,
+                    Some(state.fresh_word(cx, "unknown_world")),
+                    Some(state.fresh_word(cx, "unknown_call_ether_in")),
                 )
             } else {
-                let success = state.fresh_word(cx, "unknown_call_success");
-                state.constraints.push(SymBoolExpr::cmp_word_const(
-                    cx,
-                    SymCmpOp::Ule,
-                    &success,
-                    U256::ONE,
-                ));
-                let output_len = state.fresh_word(cx, "unknown_call_output_len");
-                state.constraints.push(SymBoolExpr::cmp_word_const(
-                    cx,
-                    SymCmpOp::Ule,
-                    &output_len,
-                    U256::from(max),
-                ));
-                let words = (0..max.div_ceil(32))
-                    .map(|_| {
-                        let word = state.fresh_word(cx, "unknown_call_output");
-                        SymBytes::word(cx, word)
-                    })
-                    .collect::<Vec<_>>();
-                let output = SymBytes::concat(cx, words).slice_concrete(cx, 0, max);
-                let output = SymBytes::sized(cx, output, output_len.clone(), max);
-                let (world_after, accounts_after, ether_in) = if changes_state {
-                    (
-                        Some(state.fresh_word(cx, "unknown_world")),
-                        Some(state.fresh_word(cx, "unknown_accounts")),
-                        Some(state.fresh_word(cx, "unknown_call_ether_in")),
-                    )
-                } else {
-                    (None, None, None)
-                };
-                (success, output_len, output, world_after, accounts_after, ether_in)
+                (None, None)
             };
+            (success, output_len, output, world_after, ether_in)
+        };
 
-        let (world_after, ether_in) = if changes_state {
-            let world_after = raw_world_after.expect("state-changing call has world_after");
-            let ether_in = raw_ether_in.expect("state-changing call has ether_in");
+        if let (Some(world_after), Some(ether_in)) = (&world_after, &ether_in) {
             // The callee gets the value if the call succeeds, and may send the caller ether
             // without running the caller's code, such as by self-destructing.
             let moved = SymExpr::binop(cx, SymBinOp::Mul, value.clone(), success.clone());
-            let left = SymExpr::binop(cx, SymBinOp::Sub, caller_balance.clone(), moved.clone());
+            let left = SymExpr::binop(cx, SymBinOp::Sub, caller_balance, moved.clone());
             // `left` leaves out what earlier unknown calls changed, so it may be below zero.
             let spendable = SymExpr::binop(cx, SymBinOp::Sub, spendable, moved.clone());
             let max_value = SymExpr::constant(cx, U256::MAX);
@@ -767,32 +772,25 @@ impl SymbolicExecutor {
             }
             let balance = SymExpr::binop(cx, SymBinOp::Add, left, ether_in.clone());
             state.world.set_balance_word(caller, balance);
-            let accounts = accounts_after.clone().expect("state-changing call has accounts_after");
-            state.world.record_unknown_account_change(caller, accounts);
-            (Some(world_after), Some(ether_in))
-        } else {
-            (None, None)
-        };
+            state.world.record_unknown_account_change(caller, world_after.clone());
+        }
 
         state.unknown_calls.push(UnknownCall {
             opcode,
             caller,
-            world: world.clone(),
+            world,
             target,
             value,
             input_len,
             input,
             caller_world,
-            caller_balance,
             ordinal,
             success: success.clone(),
             output_len: output_len.clone(),
             output: output.clone(),
-            world_after: world_after.clone(),
-            accounts_after,
+            world_after,
             ether_in,
         });
-        state.unknown_world = Some(world_after.unwrap_or(world));
         state.return_data = SymReturnData { len_word: output_len, bytes: output };
         state.copy_call_output_offset(cx, out_offset, out_size)?;
         state.stack.push(success)?;
@@ -851,39 +849,54 @@ impl SymbolicExecutor {
         Ok(None)
     }
 
-    /// Returns constraints encoding that a call into an unknown account that is codeless at that
-    /// point and not a precompile succeeds with empty return data and no external side effects
-    /// beyond the value it transfers (leaving `unknown_world` unchanged when it transfers none).
+    /// Returns constraints encoding that a call into an unknown account changes nothing beyond the
+    /// value it transfers when it fails or when the account is codeless at that point. The latter
+    /// also succeeds with empty return data, except for precompiles, whose `EXTCODESIZE` is zero.
     ///
-    /// Excluding possible precompiles ensures symbolic targets that can name one (whose
-    /// `EXTCODESIZE` is zero) are not collapsed to empty-account calls.
-    ///
-    /// Only constrains calls whose target's `codesize_*` symbol appears in `constraints`, so
-    /// paths without `EXTCODESIZE` pay nothing.
-    fn codeless_unknown_call_axioms(
+    /// Only constrains calls that failed under `constraints`, or whose target's `codesize_*` symbol
+    /// appears in them, so other paths pay nothing.
+    fn unknown_call_effect_axioms(
         &mut self,
         executor: &ExecutorView<'_>,
         constraints: &[SymBoolExpr],
-        calls_a: &[UnknownCall],
-        calls_b: &[UnknownCall],
+        state_a: &PathState,
+        state_b: &PathState,
     ) -> Result<Vec<SymBoolExpr>, SymbolicError> {
-        if calls_a.is_empty() && calls_b.is_empty() {
+        if state_a.unknown_calls.is_empty() && state_b.unknown_calls.is_empty() {
             return Ok(Vec::new());
         }
         let mut path_vars = SymbolicVars::default();
         for constraint in constraints {
             constraint.collect_vars(&mut path_vars);
         }
-        if !path_vars.iter().any(|&sym| self.cx.symbol_name(sym).starts_with("codesize_")) {
-            return Ok(Vec::new());
-        }
+        let reads_codesize =
+            path_vars.iter().any(|&sym| self.cx.symbol_name(sym).starts_with("codesize_"));
 
-        let precompile_ranges = address_ranges(&possible_precompile_addresses(executor));
+        let precompile_ranges = address_ranges(possible_precompile_addresses(executor));
+        // Those of the hardfork change no state.
+        let stateful_precompile_ranges = address_ranges(executor.network_precompiles.clone());
         let mut axioms = Vec::new();
         let mut seen = HashSet::<(SymExpr, SymExpr)>::default();
-        for call in calls_a.iter().chain(calls_b) {
+        for call in state_a.unknown_calls.iter().chain(&state_b.unknown_calls) {
             let key = (call.success.clone(), call.output_len.clone());
             if seen.contains(&key) {
+                continue;
+            }
+            let mut unchanged = Vec::new();
+            if let (Some(world_after), Some(ether_in)) = (&call.world_after, &call.ether_in) {
+                unchanged.push(SymBoolExpr::eq(
+                    &mut self.cx,
+                    world_after.clone(),
+                    call.world.clone(),
+                ));
+                unchanged.push(SymBoolExpr::eq_word_const(&mut self.cx, ether_in, U256::ZERO));
+            }
+            let unchanged = SymBoolExpr::and(&mut self.cx, unchanged);
+            let failed = SymBoolExpr::eq_word_const(&mut self.cx, &call.success, U256::ZERO);
+            if state_b.constrained_bool(&mut self.cx, &failed) == Some(true) {
+                axioms.push(unchanged.clone());
+            }
+            if !reads_codesize {
                 continue;
             }
             let mut world = call.caller_world.clone();
@@ -901,56 +914,22 @@ impl SymbolicExecutor {
             }) {
                 continue;
             }
-            let no_code = SymBoolExpr::eq_word_const(&mut self.cx, &codesize, U256::ZERO);
-            let target = call.target.clone().address_operand(&mut self.cx);
-            let mut antecedent = Vec::with_capacity(1 + precompile_ranges.len());
-            antecedent.push(no_code);
-            for &(lo, hi) in &precompile_ranges {
-                if lo == hi {
-                    antecedent.push(
-                        SymBoolExpr::eq_word_const(&mut self.cx, &target, lo).not(&mut self.cx),
-                    );
-                } else {
-                    let below =
-                        SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Ult, &target, lo);
-                    let above =
-                        SymBoolExpr::cmp_word_const(&mut self.cx, SymCmpOp::Ugt, &target, hi);
-                    antecedent.push(SymBoolExpr::or(&mut self.cx, vec![below, above]));
-                }
-            }
-            let antecedent = SymBoolExpr::and(&mut self.cx, antecedent);
-            if antecedent.as_const() == Some(false) {
-                continue;
-            }
             seen.insert(key);
             axioms.extend(size_constraints);
-            let one = SymExpr::one(&mut self.cx);
-            let zero = SymExpr::zero(&mut self.cx);
-            let mut effects = vec![
-                SymBoolExpr::eq(&mut self.cx, call.success.clone(), one),
-                SymBoolExpr::eq(&mut self.cx, call.output_len.clone(), zero.clone()),
+            let no_code = SymBoolExpr::eq_word_const(&mut self.cx, &codesize, U256::ZERO);
+            let target = call.target.clone().address_operand(&mut self.cx);
+            let succeeds = vec![
+                SymBoolExpr::eq_word_const(&mut self.cx, &call.success, U256::ONE),
+                SymBoolExpr::eq_word_const(&mut self.cx, &call.output_len, U256::ZERO),
             ];
-            if let Some(ether_in) = &call.ether_in {
-                effects.push(SymBoolExpr::eq(&mut self.cx, ether_in.clone(), zero));
-            }
-            if let Some(accounts_after) = &call.accounts_after {
-                let accounts = world.unknown_accounts(&mut self.cx);
-                effects.push(SymBoolExpr::eq(&mut self.cx, accounts_after.clone(), accounts));
-            }
-            let not_antecedent = antecedent.clone().not(&mut self.cx);
-            let effects = SymBoolExpr::and(&mut self.cx, effects);
-            axioms.push(SymBoolExpr::or(&mut self.cx, vec![not_antecedent, effects]));
-
-            if let Some(world_after) = &call.world_after {
-                let zero_value = SymBoolExpr::eq_word_const(&mut self.cx, &call.value, U256::ZERO);
-                if zero_value.as_const() != Some(false) {
-                    let zero_value_ant =
-                        SymBoolExpr::and(&mut self.cx, vec![antecedent, zero_value]);
-                    let not_ant = zero_value_ant.not(&mut self.cx);
-                    let same_world =
-                        SymBoolExpr::eq(&mut self.cx, world_after.clone(), call.world.clone());
-                    axioms.push(SymBoolExpr::or(&mut self.cx, vec![not_ant, same_world]));
-                }
+            let succeeds = SymBoolExpr::and(&mut self.cx, succeeds);
+            for (ranges, effects) in
+                [(&precompile_ranges, succeeds), (&stateful_precompile_ranges, unchanged)]
+            {
+                let outside = outside_ranges(&mut self.cx, &target, ranges);
+                let applies = SymBoolExpr::and(&mut self.cx, vec![no_code.clone(), outside]);
+                let not_applies = applies.not(&mut self.cx);
+                axioms.push(SymBoolExpr::or(&mut self.cx, vec![not_applies, effects]));
             }
         }
         Ok(axioms)
@@ -965,8 +944,8 @@ impl SymbolicExecutor {
         state_b: &PathState,
     ) -> Vec<SymBoolExpr> {
         let mut pairs = Vec::new();
-        for a in state_a.unknown_calls.iter().filter_map(|call| call.accounts_after.as_ref()) {
-            for b in state_b.unknown_calls.iter().filter_map(|call| call.accounts_after.as_ref()) {
+        for a in state_a.unknown_calls.iter().filter_map(|call| call.world_after.as_ref()) {
+            for b in state_b.unknown_calls.iter().filter_map(|call| call.world_after.as_ref()) {
                 if a != b {
                     pairs.push((a, b));
                 }
@@ -1045,9 +1024,6 @@ impl SymbolicExecutor {
                 if let (Some(left), Some(right)) = (&a.world_after, &b.world_after) {
                     outputs.push(SymBoolExpr::eq(cx, left.clone(), right.clone()));
                 }
-                if let (Some(left), Some(right)) = (&a.accounts_after, &b.accounts_after) {
-                    outputs.push(SymBoolExpr::eq(cx, left.clone(), right.clone()));
-                }
                 if let (Some(left), Some(right)) = (&a.ether_in, &b.ether_in) {
                     outputs.push(SymBoolExpr::eq(cx, left.clone(), right.clone()));
                 }
@@ -1092,7 +1068,7 @@ impl SymbolicExecutor {
     }
 
     /// Returns the condition under which two calls into unknown code have the same inputs,
-    /// including the caller's storage and balance, which the callee may read.
+    /// including the state of the accounts that the programs changed, which the callee may read.
     fn unknown_inputs_equal_parts(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -1107,7 +1083,6 @@ impl SymbolicExecutor {
             (a.world, b.world),
             (a.target, b.target),
             (a.value, b.value),
-            (a.caller_balance, b.caller_balance),
             (a.input_len, b.input_len),
         ] {
             let eq = SymBoolExpr::eq(&mut self.cx, left.clone(), right.clone());
@@ -1123,20 +1098,10 @@ impl SymbolicExecutor {
             return Ok(same_bytes);
         }
         same.push(same_bytes);
-
         let mut world_a = a.caller_world.clone();
         let mut world_b = b.caller_world.clone();
-        for key in union(world_a.storage_write_keys(a.caller), world_b.storage_write_keys(b.caller))
-        {
-            let concrete = key.as_const();
-            let left = world_a.sload(&mut self.cx, executor, a.caller, key.clone(), concrete)?;
-            let right = world_b.sload(&mut self.cx, executor, b.caller, key, concrete)?;
-            let eq = SymBoolExpr::eq(&mut self.cx, left, right);
-            if eq.as_const() == Some(false) {
-                return Ok(eq);
-            }
-            same.push(eq);
-        }
+        let differs = self.world_mismatch(executor, &mut world_a, &mut world_b)?;
+        same.push(differs.not(&mut self.cx));
         Ok(SymBoolExpr::and(&mut self.cx, same))
     }
 
@@ -1327,7 +1292,6 @@ struct UnknownCallInputs<'a> {
     input_len: &'a SymExpr,
     input: &'a SymBytes,
     caller_world: &'a SymbolicWorld,
-    caller_balance: &'a SymExpr,
 }
 
 impl<'a> UnknownCallInputs<'a> {
@@ -1341,7 +1305,6 @@ impl<'a> UnknownCallInputs<'a> {
             input_len: &call.input_len,
             input: &call.input,
             caller_world: &call.caller_world,
-            caller_balance: &call.caller_balance,
         }
     }
 }
@@ -1351,7 +1314,6 @@ fn unknown_outputs_identical(a: &UnknownCall, b: &UnknownCall) -> bool {
         && a.output_len == b.output_len
         && a.output == b.output
         && a.world_after == b.world_after
-        && a.accounts_after == b.accounts_after
         && a.ether_in == b.ether_in
 }
 
@@ -1466,22 +1428,21 @@ fn words_equal(cx: &mut SymCx, a: &SymBytes, b: &SymBytes) -> SymBoolExpr {
     SymBoolExpr::and(cx, same)
 }
 
-/// Returns the addresses that may hold a precompile, in address order: those of the hardfork and
-/// the configured network, and `P256VERIFY`, which BSC has before Osaka, as the chain ID is
-/// symbolic.
+/// Returns the addresses that may hold a precompile: those of the hardfork and the configured
+/// network, and `P256VERIFY`, which BSC has before Osaka, as the chain ID is symbolic.
 fn possible_precompile_addresses(executor: &ExecutorView<'_>) -> Vec<Address> {
     let mut addresses = active_precompile_addresses(executor.spec_id);
     addresses.extend_from_slice(&executor.network_precompiles);
     addresses.push(P256VERIFY_ADDRESS);
-    addresses.sort_unstable();
-    addresses.dedup();
     addresses
 }
 
-/// Coalesces sorted, distinct addresses into inclusive `[lo, hi]` word ranges.
-fn address_ranges(addresses: &[Address]) -> Vec<(U256, U256)> {
+/// Coalesces addresses into inclusive `[lo, hi]` word ranges.
+fn address_ranges(mut addresses: Vec<Address>) -> Vec<(U256, U256)> {
+    addresses.sort_unstable();
+    addresses.dedup();
     let mut ranges = Vec::<(U256, U256)>::new();
-    for word in addresses.iter().copied().map(address_word) {
+    for word in addresses.into_iter().map(address_word) {
         if let Some((_, hi)) = ranges.last_mut()
             && *hi + U256::ONE == word
         {
@@ -1491,4 +1452,19 @@ fn address_ranges(addresses: &[Address]) -> Vec<(U256, U256)> {
         }
     }
     ranges
+}
+
+/// Returns the condition under which `word` is in none of the inclusive `ranges`.
+fn outside_ranges(cx: &mut SymCx, word: &SymExpr, ranges: &[(U256, U256)]) -> SymBoolExpr {
+    let mut outside = Vec::with_capacity(ranges.len());
+    for &(lo, hi) in ranges {
+        outside.push(if lo == hi {
+            SymBoolExpr::eq_word_const(cx, word, lo).not(cx)
+        } else {
+            let below = SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ult, word, lo);
+            let above = SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ugt, word, hi);
+            SymBoolExpr::or(cx, vec![below, above])
+        });
+    }
+    SymBoolExpr::and(cx, outside)
 }

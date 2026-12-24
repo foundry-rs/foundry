@@ -774,8 +774,6 @@ pub(crate) struct PathState {
     pub(crate) persistent_writes: Vec<PersistentWrite>,
     /// Calls to unknown code made on this path, in order, for equivalence checking.
     pub(crate) unknown_calls: Vec<UnknownCall>,
-    /// Abstract state of all unknown code, advanced by each state-changing call into it.
-    pub(crate) unknown_world: Option<SymExpr>,
     /// Whether this path executed `ORIGIN`, which concrete equivalence replay equates to the
     /// sender.
     pub(crate) reads_origin: bool,
@@ -867,7 +865,6 @@ impl PathState {
             pending_storage_hook_revert: false,
             persistent_writes: Vec::new(),
             unknown_calls: Vec::new(),
-            unknown_world: None,
             reads_origin: false,
         }
     }
@@ -1356,7 +1353,6 @@ impl PathState {
         self.persistent_writes = std::mem::take(&mut child.persistent_writes);
         // Results of unknown calls stay observed even when the frame that made them reverts.
         self.unknown_calls = std::mem::take(&mut child.unknown_calls);
-        self.unknown_world = child.unknown_world.take();
     }
 
     /// Takes the cheatcode state of `other`, which survives reverts and exceptional halts.
@@ -2563,25 +2559,22 @@ pub(crate) struct UnknownCall {
     pub(crate) opcode: u8,
     /// Account making the call.
     pub(crate) caller: Address,
-    /// Abstract state of unknown code when the call was made.
+    /// Abstract state of unknown accounts when the call was made.
     pub(crate) world: SymExpr,
     pub(crate) target: SymExpr,
     pub(crate) value: SymExpr,
     pub(crate) input_len: SymExpr,
     pub(crate) input: SymBytes,
-    /// The caller's world when the call was made, whose storage the callee may read.
+    /// The accounts the program changed before the call, which the callee may read.
     pub(crate) caller_world: SymbolicWorld,
-    pub(crate) caller_balance: SymExpr,
     /// Number of earlier unknown calls on the same path that had equal inputs.
     pub(crate) ordinal: SymExpr,
     pub(crate) success: SymExpr,
     pub(crate) output_len: SymExpr,
     pub(crate) output: SymBytes,
-    /// Abstract state of unknown code after a state-changing call.
+    /// Abstract state of unknown accounts after a state-changing call, without the value it
+    /// transfers, which the world models.
     pub(crate) world_after: Option<SymExpr>,
-    /// Abstract code, nonces and balances of unknown accounts after a state-changing call. Unlike
-    /// `world_after`, this leaves out the value the call transfers, which the world models.
-    pub(crate) accounts_after: Option<SymExpr>,
     /// Ether the callee sent back to the caller during a state-changing call.
     pub(crate) ether_in: Option<SymExpr>,
 }
@@ -2592,6 +2585,8 @@ pub(crate) struct SymbolicLog {
     data_len: SymExpr,
     data: SymBytes,
     emitter: Address,
+    /// Abstract state of unknown accounts when the log was emitted, for equivalence checking.
+    pub(crate) unknown_world: Option<SymExpr>,
 }
 
 impl SymbolicLog {
@@ -2601,7 +2596,7 @@ impl SymbolicLog {
         data: SymBytes,
         emitter: Address,
     ) -> Self {
-        Self { topics: topics.into(), data_len, data, emitter }
+        Self { topics: topics.into(), data_len, data, emitter, unknown_world: None }
     }
 
     pub(crate) fn into_parts(self) -> (Arc<[SymExpr]>, SymExpr, SymBytes, Address) {
@@ -3487,8 +3482,8 @@ pub(crate) struct SymbolicWorldState {
     /// Accounts whose symbolic `balance_{account:?}` was read, in first-seen order:
     /// `(address_word, account)` with `address_word` masked to 160 bits.
     symbolic_balance_reads: Vec<(SymExpr, Address)>,
-    /// State-changing calls into unknown code, in order: `(caller, accounts_after)`, where
-    /// `accounts_after` is [`UnknownCall::accounts_after`].
+    /// State-changing calls into unknown code, in order: `(caller, world_after)`, where
+    /// `world_after` is [`UnknownCall::world_after`].
     unknown_account_changes: Vec<(Address, SymExpr)>,
     /// Address words whose accounts have non-zero nonces during execution (such as `caller` and
     /// `tx.origin` from Spurious Dragon onward).
@@ -3791,6 +3786,18 @@ impl SymbolicWorld {
             }
         }
         addresses
+    }
+
+    /// Returns the account and key of every transient storage write, oldest first.
+    pub(crate) fn transient_write_slots(&self) -> Vec<(Address, SymExpr)> {
+        let mut slots = Vec::new();
+        for write in &self.transient_storage {
+            let slot = (write.address, write.key.clone());
+            if !slots.contains(&slot) {
+                slots.push(slot);
+            }
+        }
+        slots
     }
 
     /// Returns every account whose nonce this world changed.
@@ -5835,25 +5842,25 @@ impl SymbolicWorld {
         Arc::make_mut(&mut self.state).unknown_account_changes.push((caller, after));
     }
 
-    /// Returns the abstract code, nonces and balances of unknown accounts.
-    pub(crate) fn unknown_accounts(&self, cx: &mut SymCx) -> SymExpr {
+    /// Returns the abstract state of unknown accounts, advanced by each state-changing call into
+    /// unknown code. Transfers do not advance it, as the balances here track them.
+    pub(crate) fn unknown_world(&self, cx: &mut SymCx) -> SymExpr {
         match self.unknown_account_changes.last() {
-            Some((_, accounts)) => accounts.clone(),
-            None => SymExpr::var(cx, "unknown_accounts_0"),
+            Some((_, world)) => world.clone(),
+            None => SymExpr::var(cx, "unknown_world_0"),
         }
     }
 
     /// Returns the symbol for property `name` of `account` while unknown accounts are in the
-    /// state `accounts`.
+    /// state `world`.
     pub(crate) fn unknown_account_symbol(
         cx: &mut SymCx,
         name: &str,
         account: Address,
-        accounts: &SymExpr,
+        world: &SymExpr,
     ) -> SymExpr {
-        let accounts =
-            cx.symbol_name(accounts.kind().get_var().expect("account state is a symbol"));
-        let name = format!("{name}_{account:?}_{accounts}");
+        let world = cx.symbol_name(world.kind().get_var().expect("account state is a symbol"));
+        let name = format!("{name}_{account:?}_{world}");
         SymExpr::var(cx, &name)
     }
 
@@ -5876,7 +5883,7 @@ impl SymbolicWorld {
         }
         let mut word = initial;
         let mut fixed = fixed_by.map(|name| SymExpr::var(cx, &format!("{name}_{account:?}")));
-        let mut before = SymExpr::var(cx, "unknown_accounts_0");
+        let mut before = SymExpr::var(cx, "unknown_world_0");
         for (caller, after) in self.unknown_account_changes.clone() {
             // The call already models how it changes its caller.
             if caller != account {

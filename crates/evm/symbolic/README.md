@@ -775,7 +775,8 @@ On every pair of feasible paths it compares:
 
 - whether the call succeeded or reverted,
 - the return or revert data,
-- when both succeed, the emitted logs (emitter, topics and data, in order) and
+- when both succeed, the emitted logs (emitter, topics and data, in order), the
+  effects of their calls into unknown code, before each log and at the end, and
   the storage, balance, nonce and code of every account either code changed,
   after the transaction ends and deletes the accounts it self-destructed under
   the configured `evm_version` or `hardfork`.
@@ -812,19 +813,19 @@ The model matches hevm's:
 - Each code reads its own unconstrained `GAS`.
 - Calls into unknown code answer with fresh success flags and return data (at
   most `--max-returndata` bytes), as one fixed unknown function of the call's
-  inputs: the n-th call of either code with the same target, value, calldata,
-  caller storage and balance, and state of unknown code gets the same answer. A
-  `STATICCALL` is always abstracted. A state-changing `CALL` may re-enter, so
+  inputs: the n-th call of either code with the same target, value, calldata and
+  state of all accounts gets the same answer. A `STATICCALL` is always
+  abstracted. A state-changing `CALL` may re-enter, so
   it stops the check unless `--promise-no-reent` promises that it doesn't; the
   callee then gets the value if it succeeds and may send ether back. It may also
   deploy code and move ether elsewhere, so `EXTCODESIZE`, `EXTCODEHASH` and
   `BALANCE` of another account may change after the call, except that code
   present before it stays the same and that `msg.sender` and `tx.origin` get no
-  code, since their nonces are non-zero from Spurious Dragon on. When the target
-  is not one of those precompiles and its `EXTCODESIZE` is zero at the call, the
-  call succeeds with empty return data, sends no ether back and changes no other
-  account, leaving unknown external state unchanged if the call value is zero.
-  `DELEGATECALL` and `CALLCODE` into unknown code stop the check.
+  code, since their nonces are non-zero from Spurious Dragon on. A call that
+  fails changes nothing, and one to an account whose `EXTCODESIZE` is zero only
+  moves its value, unless the configured network has a precompile there. If the
+  account is none of those precompiles, the call also succeeds with empty return
+  data. `DELEGATECALL` and `CALLCODE` into unknown code stop the check.
 - Stack overflow and underflow, invalid jumps and undefined opcodes end the call
   as exceptional halts, and `PUSH` data past the end of code reads as zero.
 - `keccak256` of a region whose size may exceed the modeled bound is a symbol

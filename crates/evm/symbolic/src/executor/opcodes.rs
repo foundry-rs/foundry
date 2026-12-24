@@ -1507,12 +1507,10 @@ impl SymbolicExecutor {
                     self.ensure_gas_modeled(&topic)?;
                     log_topics.push(topic);
                 }
-                return self.handle_log(
-                    executor,
-                    state,
-                    worklist,
-                    SymbolicLog::new(log_topics, data_len, data, state.address),
-                );
+                let mut log = SymbolicLog::new(log_topics, data_len, data, state.address);
+                log.unknown_world =
+                    self.equivalence.is_some().then(|| state.world.unknown_world(&mut self.cx));
+                return self.handle_log(executor, state, worklist, log);
             }
             _ => return Err(SymbolicError::UnsupportedOpcode(op)),
         };
