@@ -139,14 +139,18 @@ impl figment::Provider for VerifyBytecodeArgs {
     ) -> Result<figment::value::Map<figment::Profile, figment::value::Dict>, figment::Error> {
         let mut dict = self.etherscan.dict();
 
-        if let Some(api_key) = &self.verifier.verifier_api_key {
+        if let Some(api_key) = &self.verifier.verifier_api_key
+            && Config::option_outranks_env("etherscan_api_key", api_key, "VERIFIER_API_KEY")
+        {
             dict.insert("etherscan_api_key".into(), api_key.as_str().into());
         }
 
         if let Some(block) = &self.block {
             dict.insert("block".into(), figment::value::Value::serialize(block)?);
         }
-        if let Some(rpc_url) = &self.rpc_url {
+        if let Some(rpc_url) = &self.rpc_url
+            && Config::option_outranks_env("eth_rpc_url", rpc_url, "ETH_RPC_URL")
+        {
             dict.insert("eth_rpc_url".into(), rpc_url.clone().into());
         }
 

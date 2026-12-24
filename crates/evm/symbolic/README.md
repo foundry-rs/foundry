@@ -404,12 +404,12 @@ properties of these terms go to the solver and can time out.
 
 A loop whose condition depends on a symbolic value forks once per feasible
 iteration count, and a few such loops in a row, such as the digit loops of a
-decimal conversion, can exceed `symbolic.max_paths`. When a stateless test
-exceeds the path limit after reaching a symbolic `JUMPI` that controls a pure
-loop, the test runs once more with the exits of such loops merged. A loop is
-pure when every instruction that can reach its `JUMPI` again only computes on
-the stack (arithmetic, comparisons, bitwise and shift operations, `DUP`,
-`SWAP`, `POP`, and constant environment reads) or jumps to a pushed
+decimal conversion, can exceed `symbolic.max_paths`. When a stateless test or
+equivalence check exceeds the path limit after reaching a symbolic `JUMPI` that
+controls a pure loop, it runs once more with the exits of such loops merged. A
+loop is pure when every instruction that can reach its `JUMPI` again only
+computes on the stack (arithmetic, comparisons, bitwise and shift operations,
+`DUP`, `SWAP`, `POP`, and constant environment reads) or jumps to a pushed
 destination.
 
 The second pass explores a pure loop as one region. It runs each branch under
@@ -431,15 +431,17 @@ its branches; that loop then forks as usual. The last bound keeps a region to
 seconds, since each check takes the whole path, which grows with every
 iteration.
 
-The second pass is skipped when `symbolic.loop` is set, during equivalence
-checks, and for invariant runs. Like the search that remains after the solver
-leaves a branch undecided, it is bounded by one more `symbolic.timeout`, or by
-what is left of that timeout when the first pass already started it. Its result
-replaces the first one only when it proves the test or finds a counterexample;
-otherwise, including when it times out, the path-limit result is reported. Both
-passes share `symbolic.max_solver_queries`, and the metrics count the paths and
-solver work of both. Counterexamples are replayed as usual. Properties over the
-merged values themselves can still be hard for the solver.
+The second pass is skipped when `symbolic.loop` is set and for invariant runs.
+In stateless tests, like the search that remains after the solver leaves a
+branch undecided, it is bounded by one more `symbolic.timeout`, or by what is
+left of that timeout when the first pass already started it; in equivalence
+checks, both passes share the configured timeout. Its result replaces the first
+one only when it proves the property or finds a counterexample candidate (which
+is replayed as usual, so an unreplayable equivalence candidate reports its
+replay failure); otherwise, including when it times out, the path-limit result
+is reported. Both passes share `symbolic.max_solver_queries`, and the metrics
+count the paths and solver work of both. Properties over the merged values
+themselves can still be hard for the solver.
 
 ## Writing Symbolic Tests
 

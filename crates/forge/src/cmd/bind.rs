@@ -12,9 +12,9 @@ use foundry_compilers::{
     Graph, Project, VYPER_EXTENSIONS,
     artifacts::{Contract, output_selection::OutputSelection},
     cache::CompilerCache,
-    compilers::{Compiler, CompilerOutput, CompilerSettings, CompilerVersion},
+    compilers::{Compiler, CompilerOutput, CompilerSettings, CompilerVersion, Language},
     error::SolcError,
-    multi::{MultiCompiler, MultiCompilerParser, MultiCompilerSettings},
+    multi::{MultiCompiler, MultiCompilerLanguage, MultiCompilerParser, MultiCompilerSettings},
 };
 use foundry_config::{Config, impl_figment_convert};
 use heck::ToSnakeCase;
@@ -202,17 +202,18 @@ impl BindArgs {
             return Ok(Filter::Select(self.select.clone()));
         }
 
-        if let Some(skip) = self.build.skip.as_ref().filter(|s| !s.is_empty()) {
-            return Ok(Filter::Skip(
-                skip.clone()
-                    .into_iter()
-                    .map(|s| Regex::new(s.file_pattern()))
-                    .collect::<Result<Vec<_>, _>>()?,
-            ));
+        // The build already filters paths. Keep legacy contract name regexes for other patterns.
+        let mut skip = Vec::new();
+        for filter in self.build.skip.iter().flatten() {
+            let pattern = filter.file_pattern();
+            let is_source = pattern
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| MultiCompilerLanguage::FILE_EXTENSIONS.contains(&ext));
+            if !pattern.contains('/') && !is_source {
+                skip.push(Regex::new(pattern)?);
+            }
         }
-
-        // Exclude defaults
-        Ok(Filter::skip_default())
+        Ok(if skip.is_empty() { Filter::skip_default() } else { Filter::Skip(skip) })
     }
 
     /// Selects cached artifacts and enriches enums only from a fresh, complete source graph.

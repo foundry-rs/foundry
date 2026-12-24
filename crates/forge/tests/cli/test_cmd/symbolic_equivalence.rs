@@ -4393,6 +4393,193 @@ Explored [..]
 }
 
 #[forgetest]
+fn equivalence_merges_pure_loop_exits(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Cancun);
+    prj.add_source(
+        "EquivalenceLoopMerge.sol",
+        r#"
+contract MultiLoopA {
+    function _digits(uint32 x) internal pure returns (uint256 n) {
+        unchecked {
+            n = 1;
+            while (x >= 10) {
+                x /= 10;
+                n += 1;
+            }
+        }
+    }
+
+    function sumDigits(uint32 a, uint32 b, uint32 c) external pure returns (uint256) {
+        unchecked {
+            return _digits(a) + _digits(b) + _digits(c);
+        }
+    }
+
+    function originInLoop(uint32 a, uint32 b, uint32 c) external view returns (uint256) {
+        require(msg.sender == address(0xB0B));
+        unchecked {
+            uint256 p = _digits(a);
+            uint256 q = _digits(b);
+            uint256 x = c;
+            uint256 n = 1;
+            uint256 tag;
+            while (x >= 10) {
+                x /= 10;
+                n += 1;
+                tag |= uint256(uint160(tx.origin));
+            }
+            return p + q + n + ((p >= 3 && q >= 3 && n >= 3) ? 1 : 0) + (tag == 1 ? 1 : 0);
+        }
+    }
+
+    function undecidedFallback(uint32 a, uint32 b, uint32 c) external pure returns (uint256) {
+        unchecked {
+            uint256 p = _digits(a);
+            uint256 q = _digits(b);
+            uint256 r = _digits(c);
+            uint256 x = c;
+            if (p >= 6 && q >= 6) {
+                while (x == 7) {
+                    x = 7;
+                }
+            }
+            return p + q + r;
+        }
+    }
+}
+
+contract MultiLoopB {
+    function _digits(uint32 x) internal pure returns (uint256 n) {
+        unchecked {
+            n = 1;
+            while (x > 9) {
+                x = x / 10;
+                n = n + 1;
+            }
+        }
+    }
+
+    function sumDigits(uint32 a, uint32 b, uint32 c) external pure returns (uint256) {
+        unchecked {
+            return _digits(c) + _digits(b) + _digits(a);
+        }
+    }
+
+    function originInLoop(uint32 a, uint32 b, uint32 c) external view returns (uint256) {
+        require(msg.sender == address(0xB0B));
+        unchecked {
+            return _digits(a) + _digits(b) + _digits(c);
+        }
+    }
+
+    function undecidedFallback(uint32 a, uint32 b, uint32 c) external pure returns (uint256) {
+        unchecked {
+            uint256 p = _digits(a);
+            uint256 q = _digits(b);
+            uint256 r = _digits(c);
+            uint256 x = c;
+            if (p >= 6 && q >= 6) {
+                while (x == 7) {
+                    x = 7;
+                }
+            }
+            return r + q + p;
+        }
+    }
+}
+
+contract MultiLoopDivergent {
+    function _digits(uint32 x) internal pure returns (uint256 n) {
+        unchecked {
+            n = 1;
+            while (x >= 10) {
+                x /= 10;
+                n += 1;
+            }
+        }
+    }
+
+    function sumDigits(uint32 a, uint32 b, uint32 c) external pure returns (uint256) {
+        unchecked {
+            uint256 da = _digits(a);
+            uint256 db = _digits(b);
+            uint256 dc = _digits(c);
+            uint256 bonus = (da >= 3 && db >= 3 && dc >= 3) ? 1 : 0;
+            return da + db + dc + bonus;
+        }
+    }
+}
+"#,
+    );
+
+    let [loop_a, loop_b, loop_div] =
+        deployed_bytecodes(&mut cmd, ["MultiLoopA", "MultiLoopB", "MultiLoopDivergent"]);
+
+    // Three sequential base-10 digit loops fork into 10^3 = 1,000 unmerged paths, exceeding
+    // `max_paths = 128`. Retrying with pure loop-exit merging collapses each loop and proves
+    // equivalence cleanly.
+    prj.update_config(|config| config.symbolic.max_paths = 128);
+    let eq = equivalence(
+        &mut cmd,
+        &loop_a,
+        &loop_b,
+        &["--sig", "sumDigits(uint32,uint32,uint32)", "--value", "0", "--json"],
+    )
+    .assert_success()
+    .get_output()
+    .stdout_lossy();
+    let eq: serde_json::Value = serde_json::from_str(eq.trim()).unwrap();
+    assert_eq!(eq["status"], "equivalent", "{eq}");
+
+    // Negative control: a divergence reachable only after all three merged loops must still yield
+    // a concrete counterexample.
+    let diff = equivalence(
+        &mut cmd,
+        &loop_a,
+        &loop_div,
+        &["--sig", "sumDigits(uint32,uint32,uint32)", "--value", "0", "--json"],
+    )
+    .assert_failure()
+    .get_output()
+    .stdout_lossy();
+    let diff: serde_json::Value = serde_json::from_str(diff.trim()).unwrap();
+    assert_eq!(diff["status"], "not_equivalent", "{diff}");
+
+    // Soundness: an `ORIGIN` read inside a merged pure loop must propagate `reads_origin` onto
+    // the joined state so materialization pins `origin == caller` (`0xB0B`) for replay instead of
+    // leaving `origin` unconstrained at zero.
+    let origin = equivalence(
+        &mut cmd,
+        &loop_a,
+        &loop_b,
+        &["--sig", "originInLoop(uint32,uint32,uint32)", "--value", "0", "--json"],
+    )
+    .assert_failure()
+    .get_output()
+    .stdout_lossy();
+    let origin: serde_json::Value = serde_json::from_str(origin.trim()).unwrap();
+    assert_eq!(origin["status"], "not_equivalent", "{origin}");
+    assert_eq!(origin["env"]["origin"], origin["env"]["caller"], "{origin}");
+
+    // Fallback: when pass 2 remains undecided (e.g. an infinite loop on `c == 7` behind the
+    // merged loops), the original path-limit incomplete result is preserved.
+    let fallback = equivalence(
+        &mut cmd,
+        &loop_a,
+        &loop_b,
+        &["--sig", "undecidedFallback(uint32,uint32,uint32)", "--value", "0"],
+    )
+    .assert_failure()
+    .get_output()
+    .stderr_lossy();
+    assert!(
+        fallback.contains("equivalence check incomplete")
+            && fallback.contains("symbolic path limit exceeded"),
+        "{fallback}"
+    );
+}
+
+#[forgetest]
 fn equivalence_compares_effects_of_unknown_calls(prj: _, cmd: _) {
     prj.add_source(
         "UnknownCallEffects.sol",

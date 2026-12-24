@@ -2484,6 +2484,92 @@ Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// An account that a test or `setUp` upgrades to a configurable account keeps its configuration
+// commitment.
+#[forgetest_init]
+fn test_tempo_configurable_account_upgrade(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.solc = Some(OTHER_SOLC_VERSION.into());
+    });
+    prj.add_test(
+        "TempoConfigurableAccount.t.sol",
+        r#"
+pragma solidity >=0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+
+interface IConfigurableAccount {
+    struct ConfigurableAccountOwner {
+        address owner;
+        uint8 weight;
+    }
+
+    function upgradeAccount(uint8 threshold, ConfigurableAccountOwner[] calldata owners)
+        external
+        returns (bytes32 commitment);
+    function getConfigCommitment(address account) external view returns (bytes32);
+}
+
+/// forge-config: default.hardfork = "tempo:T14"
+contract TempoConfigurableAccountTest is Test {
+    IConfigurableAccount constant ACCOUNTS =
+        IConfigurableAccount(0xAACC000000000000000000000000000000000000);
+
+    address alice = makeAddr("alice");
+    address bob = makeAddr("bob");
+    bytes32 aliceCommitment;
+
+    function setUp() public {
+        aliceCommitment = upgrade(alice);
+    }
+
+    function upgrade(address account) internal returns (bytes32) {
+        IConfigurableAccount.ConfigurableAccountOwner[] memory owners =
+            new IConfigurableAccount.ConfigurableAccountOwner[](1);
+        owners[0] = IConfigurableAccount.ConfigurableAccountOwner(address(0x1234), 1);
+        vm.prank(account, account);
+        return ACCOUNTS.upgradeAccount(1, owners);
+    }
+
+    function check(address account, bytes32 commitment) internal view {
+        assertNotEq(commitment, bytes32(0));
+        assertEq(ACCOUNTS.getConfigCommitment(account), commitment);
+        assertEq(account.code, hex"ef");
+    }
+
+    function test_upgrade_in_set_up() public view {
+        check(alice, aliceCommitment);
+    }
+
+    function test_upgrade_in_test() public {
+        assertEq(ACCOUNTS.getConfigCommitment(bob), bytes32(0));
+        check(bob, upgrade(bob));
+    }
+
+    function test_upgrade_reverts_to_snapshot() public {
+        uint256 snapshot = vm.snapshotState();
+        check(bob, upgrade(bob));
+        vm.revertToState(snapshot);
+        assertEq(ACCOUNTS.getConfigCommitment(bob), bytes32(0));
+        check(alice, aliceCommitment);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--network", "tempo", "--mc", "TempoConfigurableAccountTest"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/TempoConfigurableAccount.t.sol:TempoConfigurableAccountTest
+[PASS] test_upgrade_in_set_up() ([GAS])
+[PASS] test_upgrade_in_test() ([GAS])
+[PASS] test_upgrade_reverts_to_snapshot() ([GAS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // The local Tempo genesis has the zone contracts of the suite's hardfork, and the test contract
 // owns the ZoneFactory.
 #[forgetest_init]

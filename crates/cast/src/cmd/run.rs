@@ -1288,7 +1288,9 @@ impl figment::Provider for RunArgs {
     fn data(&self) -> Result<Map<Profile, Dict>, figment::Error> {
         let mut map = Map::new();
 
-        if let Some(api_key) = &self.etherscan.key {
+        if let Some(api_key) = &self.etherscan.key
+            && Config::option_outranks_env("etherscan_api_key", api_key, "ETHERSCAN_API_KEY")
+        {
             map.insert("etherscan_api_key".into(), api_key.as_str().into());
         }
 

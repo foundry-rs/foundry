@@ -23,6 +23,7 @@ library EnvironmentLibrary {
 
 contract CheatcodeEnvironmentControlFlow {
     FlowClock constant vm = FlowClock(address(uint160(uint256(keccak256("hevm cheat code")))));
+    address[] users;
 
     function externalLibraryFrame() public returns (uint256, uint256, uint256) {
         uint256 number = EnvironmentLibrary.externalNumber();
@@ -83,10 +84,57 @@ contract CheatcodeEnvironmentControlFlow {
         }
     }
 
-    function afterOneIteration() public returns (uint256) {
+    function oneIterationAfterBranch(bool many, uint256 stop) public returns (uint256) {
+        if (many) {
+            for (uint256 i; i < 1024; ++i) { users.push(address(uint160(i + 1))); }
+        }
+        if (stop != 0) {
+            for (uint256 i; i < 32; ++i) { if (i == stop) return 0; }
+        }
         uint256 saved = block.number; //~WARN: `block.number` may be reused across `vm.roll`
         for (uint256 i; i < 1; ++i) { vm.roll(200); }
         return saved;
+    }
+
+    function afterSetup(bool stop, uint256 stopAt, bool addExtra) public {
+        for (uint256 i; i < 3; ++i) { users.push(address(uint160(i + 1))); }
+        for (uint256 i; i < 32; ++i) {
+            if (stop) return;
+            if (i == stopAt) return;
+            users.push(address(uint160(block.timestamp)));
+            if (addExtra) users.push(address(uint160(i)));
+        }
+        uint256 saved = block.timestamp; //~WARN: `block.timestamp` may be reused across `vm.warp`
+        vm.warp(1000);
+        vm.warp(saved);
+    }
+
+    function unreachableAfterLoop(bool early, bool stop) public {
+        if (early) {
+            for (uint256 i; i < 3; ++i) { if (i == 2) return; }
+        } else {
+            for (uint256 i; i < 3; ++i) { if (!stop) return; }
+            if (stop) return;
+        }
+        uint256 saved = block.timestamp;
+        vm.warp(1000);
+        vm.warp(saved);
+    }
+
+    function isFirst(uint256 i) external pure returns (bool) { return i == 0; }
+
+    function tryReturnChangesAcrossIterations() public {
+        uint256 saved;
+        for (uint256 i; i < 2; ++i) {
+            try this.isFirst(i) returns (bool ok) {
+                if (ok) {
+                    saved = block.timestamp; //~WARN: `block.timestamp` may be reused across `vm.warp`
+                } else {
+                    vm.warp(1000);
+                    vm.warp(saved);
+                }
+            } catch {}
+        }
     }
 
     function unknownBound(uint256 count) public {
@@ -191,5 +239,17 @@ contract CheatcodeEnvironmentControlFlow {
         (uint256 saved, FlowClock receiver) = identicalOutcomes(choose);
         receiver.warp(200);
         return saved;
+    }
+
+    function stamp(bool flag) internal view returns (uint256 time, bool result) {
+        time = block.timestamp; //~WARN: `block.timestamp` may be reused across `vm.warp`
+        if (flag) {}
+        result = flag;
+    }
+
+    function tupleWithNarrowedFlag(bool flag) public {
+        (uint256 saved, ) = stamp(flag);
+        vm.warp(1000);
+        vm.warp(saved);
     }
 }

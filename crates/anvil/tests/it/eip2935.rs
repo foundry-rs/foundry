@@ -144,28 +144,94 @@ async fn ethereum_block_start_transitions_use_consensus_order() {
     assert_eq!(order.load(Ordering::SeqCst), 2);
 }
 
+#[cfg(feature = "optimism")]
 #[tokio::test(flavor = "multi_thread")]
-async fn non_ethereum_spec_ids_do_not_enable_ethereum_block_transitions() {
-    for (name, config) in [
-        ("tempo", NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::Genesis.into()))),
-        #[cfg(feature = "optimism")]
-        (
-            "optimism",
-            NodeConfig::test()
-                .with_networks(NetworkConfigs::with_optimism())
-                .with_hardfork(Some(OpHardfork::Isthmus.into())),
-        ),
-    ] {
-        let order = Arc::new(AtomicUsize::new(0));
-        let node_config =
-            config.with_precompile_factory(OrderedBlockStartPrecompiles(Arc::clone(&order)));
-        let (api, handle) = spawn(node_config).await;
+async fn optimism_spec_id_does_not_enable_ethereum_block_transitions() {
+    let order = Arc::new(AtomicUsize::new(0));
+    let node_config = NodeConfig::test()
+        .with_networks(NetworkConfigs::with_optimism())
+        .with_hardfork(Some(OpHardfork::Isthmus.into()))
+        .with_precompile_factory(OrderedBlockStartPrecompiles(Arc::clone(&order)));
+    let (api, handle) = spawn(node_config).await;
 
-        handle.http_provider().get_block_by_number(BlockNumberOrTag::Pending).await.unwrap();
-        simulate_empty_block(&api).await;
+    handle.http_provider().get_block_by_number(BlockNumberOrTag::Pending).await.unwrap();
+    simulate_empty_block(&api).await;
+    api.mine_one().await.unwrap();
+
+    assert_eq!(order.load(Ordering::SeqCst), 0);
+}
+
+/// Tempo blocks store their parent hash in the EIP-2935 history contract, and run none of
+/// Ethereum's other system calls. TIP-1119 sets this from T13; the excluded contracts have no code
+/// on Tempo chains, so earlier forks behave the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn tempo_blocks_run_only_the_history_system_call() {
+    let call =
+        |to: Address, input: Bytes| TransactionRequest::default().with_to(to).with_input(input);
+    let history =
+        |number: u64| call(HISTORY_STORAGE_ADDRESS, U256::from(number).to_be_bytes::<32>().into());
+    let excluded = [
+        BEACON_ROOTS_ADDRESS,
+        WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+        CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+    ];
+    // Sets slot zero when the system address calls it, and returns slot zero to anyone else.
+    let marker =
+        bytes!("3373fffffffffffffffffffffffffffffffffffffffe146022575f545f5260205ff35b60015f5500");
+    for hardfork in [TempoHardfork::Genesis, TempoHardfork::T13] {
+        let (api, handle) =
+            spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
+        let provider = http_provider(&handle.http_endpoint());
+        for address in excluded {
+            let code = provider.get_code_at(address).await.unwrap();
+            assert!(code.is_empty(), "{address} predeployed at {hardfork:?}");
+            api.anvil_set_code(address, marker.clone()).await.unwrap();
+        }
+        api.mine_one().await.unwrap();
         api.mine_one().await.unwrap();
 
-        assert_eq!(order.load(Ordering::SeqCst), 0, "{name}");
+        let parent = provider.get_block_by_number(1.into()).await.unwrap().unwrap();
+        let stored = provider.call(history(1).into()).await.unwrap();
+        assert_eq!(B256::from_slice(&stored), parent.header.hash, "{hardfork:?}");
+        for address in excluded {
+            let slot = provider.get_storage_at(address, U256::ZERO).await.unwrap();
+            assert_eq!(slot, U256::ZERO, "{address} at {hardfork:?}");
+        }
+
+        // A simulated block reads the hash its own history call stored, and the next one sees
+        // that neither block called the excluded contracts.
+        let latest = provider.get_block_by_number(2.into()).await.unwrap().unwrap();
+        let simulated = api
+            .simulate_v1(
+                SimulatePayload {
+                    block_state_calls: vec![
+                        SimBlock { calls: vec![history(2)], ..Default::default() },
+                        SimBlock {
+                            calls: excluded
+                                .into_iter()
+                                .map(|address| call(address, Bytes::new()))
+                                .collect(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            B256::from_slice(&simulated[0].calls[0].return_data),
+            latest.header.hash,
+            "{hardfork:?}"
+        );
+        for (address, result) in excluded.into_iter().zip(&simulated[1].calls) {
+            assert_eq!(
+                U256::from_be_slice(&result.return_data),
+                U256::ZERO,
+                "{address} at {hardfork:?}"
+            );
+        }
     }
 }
 

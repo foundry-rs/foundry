@@ -3374,8 +3374,14 @@ impl Provider for TestArgs {
             "invariant" => (!invariant.is_empty()).then_some(invariant),
             "symbolic" => Some(symbolic),
             "mutation" => (!mutation.is_empty()).then_some(mutation),
-            "etherscan_api_key" =>
-                self.etherscan_api_key.as_ref().filter(|s| !s.trim().is_empty()).cloned(),
+            "etherscan_api_key" => self
+                .etherscan_api_key
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .filter(|s| {
+                    Config::option_outranks_env("etherscan_api_key", *s, "ETHERSCAN_API_KEY")
+                })
+                .cloned(),
             "show_progress" => self.show_progress.then_some(true),
             "deny_tempo_native_value" => self.tempo.deny_native_value,
             "decode_external_storage" => self.decode_external_storage.then_some(true),
