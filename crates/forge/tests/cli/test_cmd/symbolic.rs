@@ -6416,7 +6416,7 @@ contract SymbolicSoundnessHardening is Test {
         SvmDynamic(SVM_ADDRESS).createInt(300, "too-wide");
     }
 
-    function checkPrankDelegatecallReportsUnsupported() public {
+    function checkPrankDelegatecall() public {
         vm.prank(address(0xB0B));
         (bool ok,) = address(target).delegatecall(abi.encodeWithSignature("noop()"));
         assertTrue(ok);
@@ -6433,9 +6433,9 @@ Ran 5 tests for test/SymbolicSoundnessHardening.t.sol:SymbolicSoundnessHardening
 [PASS] checkConstrainedStorageKeyUsesConcreteSlot(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic svm.create integer bits] checkCreateIntRejectsOversizedBits() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic svm.create integer bits] checkCreateUintRejectsOversizedBits() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic prank delegatecall] checkPrankDelegatecallReportsUnsupported() ([METRICS])
+[PASS] checkPrankDelegatecall() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic randomUint bits] checkRandomUintRejectsOversizedBits() ([METRICS])
-Suite result: FAILED. 1 passed; 4 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 2 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

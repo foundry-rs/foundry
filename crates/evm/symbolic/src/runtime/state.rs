@@ -2159,20 +2159,32 @@ impl PathState {
     /// or `None` if no prank does.
     ///
     /// Like Forge, only the nearest prank at or above the depth of the call counts, and only if
-    /// this frame's account set it. Below its own depth, a prank sets nothing but the origin.
-    pub(crate) fn next_call_prank_condition(&self, cx: &mut SymCx) -> Option<SymBoolExpr> {
+    /// the call's caller set it. A DELEGATECALL (`delegates`) keeps the caller of its frame. Below
+    /// its own depth, a prank sets nothing but the origin.
+    pub(crate) fn next_call_prank_condition(
+        &self,
+        cx: &mut SymCx,
+        delegates: bool,
+    ) -> Option<SymBoolExpr> {
         let depth = self.next_call_depth();
         let prank = self.pranks.nearest(depth)?;
         let changes_origin =
             prank.new_origin.as_ref().is_some_and(|origin| !prank.used || origin != self.origin());
+        let caller = if delegates { &self.caller_word } else { &self.address_word };
         (prank.depth == depth || changes_origin)
-            .then(|| SymBoolExpr::eq(cx, self.address_word.clone(), prank.prank_caller.clone()))
+            .then(|| SymBoolExpr::eq(cx, caller.clone(), prank.prank_caller.clone()))
     }
 
-    /// Returns the prank that changes the next call or CREATE of this frame. An account has one
-    /// address word, so a condition that is still open compares two different accounts.
-    pub(crate) fn next_call_prank(&self, cx: &mut SymCx) -> Option<&SymbolicPrank> {
-        let condition = self.next_call_prank_condition(cx)?;
+    /// Returns the prank that changes the next call or CREATE of this frame. Callers decide
+    /// [`Self::next_call_prank_condition`] first for a DELEGATECALL, whose caller can be any
+    /// pranked word. Otherwise the caller is an account with one address word, so a condition that
+    /// is still open compares two different accounts.
+    pub(crate) fn next_call_prank(
+        &self,
+        cx: &mut SymCx,
+        delegates: bool,
+    ) -> Option<&SymbolicPrank> {
+        let condition = self.next_call_prank_condition(cx, delegates)?;
         (self.constrained_bool(cx, &condition) == Some(true))
             .then(|| self.pranks.nearest(self.next_call_depth()))
             .flatten()
@@ -2183,8 +2195,9 @@ impl PathState {
     pub(crate) fn next_call_prank_words(
         &self,
         cx: &mut SymCx,
+        delegates: bool,
     ) -> (Option<SymExpr>, Option<SymExpr>) {
-        let Some(prank) = self.next_call_prank(cx) else { return (None, None) };
+        let Some(prank) = self.next_call_prank(cx, delegates) else { return (None, None) };
         let at_depth = prank.depth == self.next_call_depth();
         (at_depth.then(|| prank.new_caller.1.clone()), prank.new_origin.clone())
     }
@@ -2194,10 +2207,18 @@ impl PathState {
     /// as they are after a call without a callee. Callers resolve prank aliases via
     /// [`Self::resolve_prank_addresses`] first; this only refreshes a caller that path constraints
     /// fixed afterwards.
-    pub(crate) fn prank_next_call(&mut self, cx: &mut SymCx) -> (Address, SymExpr, SymbolicPranks) {
+    pub(crate) fn prank_next_call(
+        &mut self,
+        cx: &mut SymCx,
+        delegates: bool,
+    ) -> (Address, SymExpr, SymbolicPranks) {
         let depth = self.next_call_depth();
-        let (mut caller, mut caller_word) = (self.address, self.address_word.clone());
-        if let Some(prank) = self.next_call_prank(cx).cloned() {
+        let (mut caller, mut caller_word) = if delegates {
+            (self.caller, self.caller_word.clone())
+        } else {
+            (self.address, self.address_word.clone())
+        };
+        if let Some(prank) = self.next_call_prank(cx, delegates).cloned() {
             if prank.depth == depth {
                 (caller, caller_word) = prank.new_caller.clone();
                 caller = self.fixed_prank_address(cx, &caller_word).unwrap_or(caller);
@@ -2224,9 +2245,9 @@ impl PathState {
         cx: &mut SymCx,
     ) -> (Address, SymExpr, SymbolicPranks) {
         let mut create = self.clone();
-        (create.address, create.address_word, create.pranks) = self.prank_next_call(cx);
+        (create.address, create.address_word, create.pranks) = self.prank_next_call(cx, false);
         create.call_depth += 1;
-        let next_call = create.prank_next_call(cx);
+        let next_call = create.prank_next_call(cx, false);
         self.pranks = create.pranks;
         self.end_call_prank();
         next_call
@@ -2354,10 +2375,11 @@ impl PathState {
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
+        delegates: bool,
         writes_caller: bool,
         writes_origin: bool,
     ) {
-        let (caller, origin) = self.next_call_prank_words(cx);
+        let (caller, origin) = self.next_call_prank_words(cx, delegates);
         if let Some(word) = caller {
             let address = self.resolve_pranked_word(cx, executor, word, writes_caller);
             let depth = self.next_call_depth();

@@ -547,7 +547,13 @@ impl SymbolicExecutor {
         }
 
         // Like Forge, the CREATE applies and consumes a pending prank.
-        state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
+        state.resolve_prank_addresses(
+            &mut self.cx,
+            executor,
+            false,
+            true,
+            self.equivalence.is_some(),
+        );
         let (creator, creator_word, callee_pranks) = state.prank_deploy_code(&mut self.cx);
         if creator != state.address
             && state.constrained_word(&mut self.cx, &creator_word).map(word_to_address)
@@ -916,7 +922,8 @@ impl SymbolicExecutor {
                 if let Some(canonical_target) = &canonical_target {
                     words = self.guarded_words(state, canonical_target, words);
                 }
-                let (caller, origin) = state.next_call_prank_words(&mut self.cx);
+                let delegates = matches!(kind, CallKind::DelegateCall);
+                let (caller, origin) = state.next_call_prank_words(&mut self.cx, delegates);
                 let pranked = caller
                     .iter()
                     .chain(&origin)
@@ -1224,7 +1231,7 @@ impl SymbolicExecutor {
         state: &PathState,
         kind: CallKind,
     ) -> bool {
-        self.call_writes_pranked_origin(state, kind)
+        self.call_writes_pranked_origin(state)
             || (matches!(kind, CallKind::Call) && state.starts_isolated_transaction(executor))
             || (matches!(kind, CallKind::Call | CallKind::CallCode)
                 && state.stack.peek(2).is_ok_and(|value| {
@@ -1233,15 +1240,10 @@ impl SymbolicExecutor {
     }
 
     /// Returns whether a non-cheatcode call needs an aliased pranked origin account.
-    pub(super) const fn call_writes_pranked_origin(
-        &self,
-        state: &PathState,
-        kind: CallKind,
-    ) -> bool {
-        !matches!(kind, CallKind::DelegateCall)
-            && (self.equivalence.is_some()
-                || !state.expected_calls.is_empty()
-                || !state.function_mocks.is_empty())
+    pub(super) const fn call_writes_pranked_origin(&self, state: &PathState) -> bool {
+        self.equivalence.is_some()
+            || !state.expected_calls.is_empty()
+            || !state.function_mocks.is_empty()
     }
 
     /// Settles guarded prank words and forks the pranked creator before a CREATE or
@@ -1252,7 +1254,7 @@ impl SymbolicExecutor {
         state: &mut PathState,
         mut words: Vec<(SymExpr, Vec<Address>)>,
     ) -> Vec<(SymExpr, Vec<Address>)> {
-        let (caller, origin) = state.next_call_prank_words(&mut self.cx);
+        let (caller, origin) = state.next_call_prank_words(&mut self.cx, false);
         let pranked = caller.iter().chain(&origin).cloned().collect::<Vec<_>>();
         words = self.known_guarded_words(executor, state, &pranked, words, true);
         let written = caller.into_iter().chain(origin.filter(|_| self.equivalence.is_some()));

@@ -40,10 +40,16 @@ impl SymbolicExecutor {
             // The fork may have fixed a word.
             state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
-        if state.next_call_prank(&mut self.cx).is_some() {
+        if state.next_call_prank(&mut self.cx, false).is_some() {
             let prank_pre_state = state.clone();
             self.cx.start_recording_concrete_ite_split();
-            state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
+            state.resolve_prank_addresses(
+                &mut self.cx,
+                executor,
+                false,
+                true,
+                self.equivalence.is_some(),
+            );
             let recorded_alias_split = self.cx.finish_recording_address_alias_split();
             let recorded_split = self.cx.finish_recording_concrete_ite_split();
             if let Some((canonical, existing_words)) = recorded_alias_split {
@@ -136,8 +142,14 @@ impl SymbolicExecutor {
         // Like Forge, a prank sets the creator: the constructor's `msg.sender`, the account whose
         // nonce derives the address and increments, and the account that pays the value. The
         // CREATE consumes the pending prank, so a later prank can replace it.
-        state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
-        let (creator, creator_word, callee_pranks) = state.prank_next_call(&mut self.cx);
+        state.resolve_prank_addresses(
+            &mut self.cx,
+            executor,
+            false,
+            true,
+            self.equivalence.is_some(),
+        );
+        let (creator, creator_word, callee_pranks) = state.prank_next_call(&mut self.cx, false);
         // The nonce and balance of a symbolic pranked creator would ignore the accounts it can
         // alias.
         if creator != state.address
