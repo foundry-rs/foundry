@@ -2485,6 +2485,10 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
         if let Some(outcome) =
             handle_hyperevm_read_precompile::<FEN>(interp, message, self.backend.backend())
         {
+            // The endpoint answers from its latest state, and is asked again after a rejection.
+            if let Some(cheats) = self.cheatcodes.as_deref_mut() {
+                cheats.unrepeatable = true;
+            }
             return Some(outcome);
         }
 

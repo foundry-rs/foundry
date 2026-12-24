@@ -766,8 +766,9 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// Whether the current call may give another result, or has an effect that is lost, if it is
     /// not run again although nothing it loaded changed.
     ///
-    /// Set by most cheatcodes, by creating a contract, whose address depends on a nonce, and by
-    /// isolated calls whose loads are not all part of the current call's.
+    /// Set by most cheatcodes, by creating a contract, whose address depends on a nonce, by
+    /// isolated calls whose loads are not all part of the current call's, and by precompiles that
+    /// read state outside of accounts.
     pub unrepeatable: bool,
 
     /// Gas metering state.
@@ -1574,6 +1575,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
                 }
             };
             return Some(MessageResultExt { stop, gas, output, ..Default::default() });
+        }
+
+        // The precompile's answer depends on the senders of earlier transactions.
+        #[cfg(feature = "monad")]
+        if call.code_address == monad_evm2::reserve_balance::RESERVE_BALANCE_ADDRESS {
+            self.unrepeatable = true;
         }
 
         if target == HARDHAT_CONSOLE_ADDRESS {

@@ -10,29 +10,35 @@ use crate::{
     executors::{Executor, RawCallResult, same_execution_config},
     inspectors::LogCollector,
 };
-use alloy_primitives::map::HashMap;
+use alloy_primitives::{Bytes, map::HashMap};
 use evm2::evm::{AccountInfo, PendingState};
 use foundry_evm_core::{
     backend::LocalForkId,
-    evm::{BlockEnvFor, ChainFor, EvmEnvFor, FoundryEvmNetwork},
+    evm::{BlockEnvFor, EvmEnvFor, FoundryEvmNetwork},
 };
 use foundry_evm_fuzz::invariant::InvariantContract;
-use foundry_evm_networks::hyperevm;
 
 /// The invariants of a run that held when they were last checked.
 #[derive(Debug)]
 pub(super) struct PassedChecks<FEN: FoundryEvmNetwork> {
-    /// What the checks in `loaded` depended on besides their loads. `None` if checks cannot be
+    /// What the checks in `checks` depended on besides their loads. `None` if checks cannot be
     /// skipped.
     inputs: Option<Inputs<FEN>>,
-    /// Every account and storage slot the check of an invariant, by its index, loaded, with their
-    /// values before the check.
-    loaded: HashMap<usize, PendingState>,
+    /// The last check of each invariant, by its index.
+    checks: HashMap<usize, PassedCheck>,
+}
+
+/// A check that passed.
+#[derive(Debug)]
+struct PassedCheck {
+    /// Every account and storage slot the check loaded, with their values before the check.
+    loaded: PendingState,
+    output: Bytes,
 }
 
 impl<FEN: FoundryEvmNetwork> Default for PassedChecks<FEN> {
     fn default() -> Self {
-        Self { inputs: None, loaded: HashMap::default() }
+        Self { inputs: None, checks: HashMap::default() }
     }
 }
 
@@ -42,7 +48,7 @@ impl<FEN: FoundryEvmNetwork> PassedChecks<FEN> {
     pub(super) fn start(&mut self, executor: &Executor<FEN>) {
         let inputs = Inputs::new(executor);
         if !matches!((&self.inputs, &inputs), (Some(last), Some(next)) if last.matches(next)) {
-            self.loaded.clear();
+            self.checks.clear();
         }
         self.inputs = inputs;
     }
@@ -57,8 +63,8 @@ impl<FEN: FoundryEvmNetwork> PassedChecks<FEN> {
         contract: &InvariantContract<'_>,
         executor: &Executor<FEN>,
     ) -> bool {
-        let Some(loaded) = self.loaded.get(&invariant) else { return false };
-        if !executor.backend().has_original_values(loaded) {
+        let Some(last) = self.checks.get(&invariant) else { return false };
+        if !executor.backend().has_original_values(&last.loaded) {
             return false;
         }
         debug_assert!(
@@ -68,7 +74,11 @@ impl<FEN: FoundryEvmNetwork> PassedChecks<FEN> {
                 contract.invariant_calldata(invariant)
             )
             .is_ok_and(|(result, success)| {
-                result.execution_cancelled || success && same_loads(&result.state_changeset, loaded)
+                result.execution_cancelled
+                    || success
+                        && !result.unrepeatable
+                        && result.result == last.output
+                        && same_loads(&result.state_changeset, &last.loaded)
             }),
             "skipped a check of `{}` that does not repeat the last one",
             contract.invariant_fns[invariant].0.name
@@ -79,9 +89,10 @@ impl<FEN: FoundryEvmNetwork> PassedChecks<FEN> {
     /// Records the `result` of a check of `invariant` that passed.
     pub(super) fn record(&mut self, invariant: usize, result: RawCallResult<FEN>) {
         if self.inputs.is_some() && !result.unrepeatable {
-            self.loaded.insert(invariant, result.state_changeset);
+            let check = PassedCheck { loaded: result.state_changeset, output: result.result };
+            self.checks.insert(invariant, check);
         } else {
-            self.loaded.remove(&invariant);
+            self.checks.remove(&invariant);
         }
     }
 }
@@ -105,10 +116,6 @@ impl<FEN: FoundryEvmNetwork> Inputs<FEN> {
         let stack = executor.inspector();
         let cheatcodes = stack.cheatcodes.as_deref()?;
         let repeatable = cheatcodes.is_inert()
-            // Networks such as Monad keep state between transactions outside of accounts.
-            && size_of::<ChainFor<FEN>>() == 0
-            // Read precompiles return the latest state of the endpoint, whatever the fork block.
-            && !hyperevm::is_hyperevm_chain(env.version.chain_id)
             // Fails every later check.
             && !backend.has_state_snapshot_failure()
             // Also calls `failed()`, whose loads are not in the check's result.
@@ -137,7 +144,7 @@ impl<FEN: FoundryEvmNetwork> Inputs<FEN> {
 /// [`Backend::has_original_values`](foundry_evm_core::backend::Backend::has_original_values).
 fn same_loads(a: &PendingState, b: &PendingState) -> bool {
     let without_nonce =
-        |info: Option<&AccountInfo>| info.map(|info| (info.balance, info.code_hash));
+        |info: Option<&AccountInfo>| info.map(|info| AccountInfo { nonce: 0, ..info.clone() });
     a.account_changes().count() == b.account_changes().count()
         && a.account_changes().all(|a| {
             b.account_changes_for(&a.address).is_some_and(|b| {
@@ -153,7 +160,7 @@ mod tests {
     use super::*;
     use crate::executors::{ExecutorBuilder, test_executor};
     use alloy_json_abi::{Function, JsonAbi};
-    use alloy_primitives::{Address, B256, Bytes, U256, hex};
+    use alloy_primitives::{Address, B256, U256, hex};
     use alloy_sol_types::SolCall;
     use evm2::{EvmFeatures, bytecode::Bytecode};
     use foundry_cheatcodes::{CheatsConfig, Vm, Vm::AccessListItem};
@@ -162,6 +169,11 @@ mod tests {
         evm::{EthEvmNetwork, TempoEvmNetwork},
     };
     use std::sync::Arc;
+
+    #[cfg(feature = "monad")]
+    use alloy_primitives::address;
+    #[cfg(feature = "monad")]
+    use foundry_evm_core::evm::MonadEvmNetwork;
 
     /// The contract with the invariant.
     const TEST: Address = Address::repeat_byte(0x11);
@@ -214,7 +226,10 @@ mod tests {
     }
 
     /// Checks the invariant like a campaign does and returns whether the check was skipped.
-    fn check(passed: &mut PassedChecks<EthEvmNetwork>, executor: &Executor<EthEvmNetwork>) -> bool {
+    fn check<FEN: FoundryEvmNetwork>(
+        passed: &mut PassedChecks<FEN>,
+        executor: &Executor<FEN>,
+    ) -> bool {
         let invariant = Function::parse("invariant_ok()").unwrap();
         let abi = JsonAbi::new();
         let contract =
@@ -452,8 +467,6 @@ mod tests {
         for change in [
             (|executor| executor.set_legacy_assertions(true)) as fn(&mut Executor<EthEvmNetwork>),
             |executor| executor.backend_mut().set_state_snapshot_failure(true),
-            // HyperEVM.
-            |executor| executor.evm_env_mut().version.chain_id = 999,
             |executor| {
                 executor.inspector_mut().log_collector = Some(LogCollector::LiveLogs.into());
             },
@@ -464,7 +477,28 @@ mod tests {
             change(&mut executor);
             assert!(Inputs::new(&executor).is_none());
         }
+    }
 
-        assert!(Inputs::new(&new_executor::<TempoEvmNetwork>()).is_none());
+    #[test]
+    fn repeats_only_checks_that_read_no_network_state() {
+        fn repeats<FEN: FoundryEvmNetwork>(called: Address) -> bool {
+            // CALL(GAS, called, 0, 0, 0, 0, 0)
+            let code = [&hex!("5f5f5f5f5f73")[..], called.as_slice(), &hex!("5af100")].concat();
+            let mut executor = new_executor::<FEN>();
+            executor.set_code(TEST, Bytecode::new_raw(code.into())).unwrap();
+            executor.set_code(CALLED, Bytecode::new_raw(REVERT_AFTER_LOAD)).unwrap();
+            let mut passed = PassedChecks::default();
+            assert!(!check(&mut passed, &executor));
+            check(&mut passed, &executor)
+        }
+
+        assert!(repeats::<TempoEvmNetwork>(CALLED));
+        #[cfg(feature = "monad")]
+        {
+            assert!(repeats::<MonadEvmNetwork>(CALLED));
+            // The reserve balance precompile.
+            let precompile = address!("0x0000000000000000000000000000000000001001");
+            assert!(!repeats::<MonadEvmNetwork>(precompile));
+        }
     }
 }

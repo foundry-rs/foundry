@@ -145,7 +145,23 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
 impl GasMetering {
     /// See [`Cheatcodes::is_inert`].
     const fn is_inert(&self) -> bool {
-        // The other fields record gas for snapshots and the `last*Gas` cheatcodes.
-        !self.paused && !self.reset
+        let Self {
+            paused,
+            reset,
+            // Only used while paused.
+            paused_frames: _,
+            // Record gas for snapshots and the `last*Gas` cheatcodes.
+            active_gas_snapshot: _,
+            last_call_gas: _,
+            last_call_snapshot_gas_used: _,
+            last_frame_gas: _,
+            last_frame_snapshot_gas_used: _,
+            isolated_snapshot_gas_used: _,
+            pending_isolated_region_gas: _,
+            recording: _,
+            last_gas_used: _,
+            gas_records: _,
+        } = self;
+        !*paused && !*reset
     }
 }

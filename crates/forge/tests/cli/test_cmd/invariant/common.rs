@@ -5146,14 +5146,21 @@ contract CodeTest is ChangeTest {
 }
 
 contract IsolatedCallTest is ChangeTest {
-    uint256 public slot;
-    function load() external { require(slot == 0); }
+    uint256 slot;
     function change() internal override { slot = 1; }
-    // Only a reverted call within the isolated one loads the slot.
-    function tryLoad() external returns (bool ok) {
-        (ok,) = address(this).call(abi.encodeCall(this.load, ()));
+    function load() external view {
+        uint256 value = slot;
+        assembly {
+            mstore(0, value)
+            revert(0, 32)
+        }
     }
-    function invariant_isolatedCall() public { require(this.tryLoad(), "changed"); }
+    // Only a reverted call within the isolated one loads the slot, also while the invariant holds.
+    function tryLoad() external returns (uint256) {
+        (, bytes memory value) = address(this).call(abi.encodeCall(this.load, ()));
+        return abi.decode(value, (uint256));
+    }
+    function invariant_isolatedCall() public { require(this.tryLoad() == 0, "changed"); }
 }
 
 contract MockTest is ChangeTest {
