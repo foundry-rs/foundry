@@ -853,7 +853,7 @@ pub(super) fn resolve_type(
 ///   JSON, and if that fails, it's treated as a plain JSON string.
 /// * `key` - A path of dot-separated or bracket-quoted object keys.
 pub(super) fn upsert_json_value(data: &mut Value, value: &str, key: &str) -> Result<()> {
-    let parts = split_json_value_key(key)?;
+    let parts = split_value_key(key)?;
 
     // Separate the final key from the path.
     // Traverse the objects, creating intermediary ones if necessary.
@@ -885,15 +885,18 @@ pub(super) fn upsert_json_value(data: &mut Value, value: &str, key: &str) -> Res
     Ok(())
 }
 
+/// Splits the `valueKey` of a write cheatcode into the object keys leading to the value.
+///
 /// Parses only literal object keys; JSONPath selectors cannot create missing keys unambiguously.
-fn split_json_value_key(key: &str) -> Result<Vec<String>> {
+pub(super) fn split_value_key(key: &str) -> Result<Vec<String>> {
+    if matches!(key, "" | "$" | "." | "$.") {
+        return Err(fmt_err!("'valueKey' cannot be empty or just '$'"));
+    }
+
     let invalid = || {
-        fmt_err!(
-            "invalid JSON write path '{key}': expected dot-separated keys or quoted bracket keys"
-        )
+        fmt_err!("invalid write path '{key}': expected dot-separated keys or quoted bracket keys")
     };
-    let mut path =
-        if key == "$" || key.starts_with("$.") || key.starts_with("$[") { &key[1..] } else { key };
+    let mut path = if key.starts_with("$.") || key.starts_with("$[") { &key[1..] } else { key };
     let mut parts = Vec::new();
 
     while !path.is_empty() {
@@ -937,28 +940,6 @@ fn split_json_value_key(key: &str) -> Result<Vec<String>> {
             parts.push(segment.to_owned());
             path = &path[end..];
         }
-    }
-
-    if parts.is_empty() {
-        return Err(fmt_err!("'valueKey' cannot be empty or just '$'"));
-    }
-    Ok(parts)
-}
-
-/// Splits the `valueKey` of a write cheatcode into the object keys leading to the value.
-pub(super) fn split_value_key(key: &str) -> Result<Vec<String>> {
-    // Parse the path key into segments.
-    let canonical_key = canonicalize_json_path(key);
-    let parts = canonical_key
-        .strip_prefix("$.")
-        .unwrap_or(key)
-        .split('.')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-
-    if parts.is_empty() {
-        return Err(fmt_err!("'valueKey' cannot be empty or just '$'"));
     }
 
     Ok(parts)
