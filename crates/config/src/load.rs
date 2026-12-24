@@ -21,6 +21,7 @@ use foundry_compilers::{
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
+    str::FromStr,
 };
 
 #[cfg(not(test))]
@@ -297,41 +298,10 @@ impl Config {
 
         // merge environment variables
         if !providers.is_dependency() {
-            figment = figment
-                .merge(
-                    Env::prefixed("DAPP_")
-                        .ignore(Self::DAPP_ENV_IGNORED)
-                        .ignore_empty(true)
-                        .global()
-                        .legacy_labels(),
-                )
-                .merge(
-                    Env::prefixed("DAPP_TEST_")
-                        .ignore(Self::DAPP_TEST_ENV_IGNORED)
-                        .ignore_empty(true)
-                        .global()
-                        .legacy_labels(),
-                )
-                .merge(DappEnvCompatProvider)
-                .merge(EtherscanEnvProvider::default())
-                .merge(
-                    Env::prefixed("FOUNDRY_")
-                        .ignore(Self::FOUNDRY_ENV_IGNORED)
-                        .ignore_empty(true)
-                        // `FOUNDRY_CHAIN` is an alias, so `FOUNDRY_CHAIN_ID` takes precedence.
-                        .filter(|key| {
-                            // `FoundryEtherscanEnvProvider` routes this one by its value.
-                            key != "ETHERSCAN_API_KEY"
-                                && (key != "CHAIN"
-                                    || Env::var("FOUNDRY_CHAIN_ID")
-                                        .is_none_or(|value| value.is_empty()))
-                        })
-                        .map(|key| Self::foundry_env_key(key.as_str()).into())
-                        .global()
-                        .legacy_labels(),
-                )
-                .merge(FoundryEtherscanEnvProvider)
-                .select(profile.clone());
+            figment = Self::merge_prefixed_env(
+                figment.merge(DappEnvCompatProvider).merge(EtherscanEnvProvider::default()),
+                &profile,
+            );
         }
 
         // only resolve remappings if all providers are requested
@@ -383,6 +353,64 @@ impl Config {
         }
 
         Figment::from(self).merge(figment).select(profile)
+    }
+
+    /// Merges the `DAPP_` and `FOUNDRY_` environment variables into `figment` and selects
+    /// `profile`.
+    ///
+    /// They go into `profile` rather than figment's global profile, which would outrank the
+    /// command-line options merged later.
+    fn merge_prefixed_env(figment: Figment, profile: &Profile) -> Figment {
+        figment
+            .merge(
+                Env::prefixed("DAPP_")
+                    .ignore(Self::DAPP_ENV_IGNORED)
+                    .ignore_empty(true)
+                    .profile(profile.clone())
+                    .legacy_labels(),
+            )
+            .merge(
+                Env::prefixed("DAPP_TEST_")
+                    .ignore(Self::DAPP_TEST_ENV_IGNORED)
+                    .ignore_empty(true)
+                    .profile(profile.clone())
+                    .legacy_labels(),
+            )
+            .merge(
+                Env::prefixed("FOUNDRY_")
+                    .ignore(Self::FOUNDRY_ENV_IGNORED)
+                    .ignore_empty(true)
+                    // `FOUNDRY_CHAIN` is an alias, so `FOUNDRY_CHAIN_ID` takes precedence.
+                    .filter(|key| {
+                        // `FoundryEtherscanEnvProvider` routes this one by its value.
+                        key != "ETHERSCAN_API_KEY"
+                            && (key != "CHAIN"
+                                || Env::var("FOUNDRY_CHAIN_ID")
+                                    .is_none_or(|value| value.is_empty()))
+                    })
+                    .map(|key| Self::foundry_env_key(key.as_str()).into())
+                    .profile(profile.clone())
+                    .legacy_labels(),
+            )
+            .merge(FoundryEtherscanEnvProvider)
+            .select(profile.clone())
+    }
+
+    /// Returns whether the `value` of a command-line option outranks the `FOUNDRY_` environment
+    /// variable for the config `key` it sets.
+    ///
+    /// Options do, but clap doesn't tell them apart from `fallback`, the environment variable that
+    /// the option itself reads and that ranks below `FOUNDRY_` variables. A `value` equal to
+    /// `fallback` is therefore taken to come from it.
+    pub fn option_outranks_env<T: FromStr + PartialEq>(
+        key: &str,
+        value: &T,
+        fallback: &str,
+    ) -> bool {
+        let is_fallback = std::env::var(fallback)
+            .is_ok_and(|fallback| fallback.parse::<T>().is_ok_and(|fallback| fallback == *value));
+        !is_fallback
+            || !Self::merge_prefixed_env(Figment::new(), &Self::selected_profile()).contains(key)
     }
 
     /// Returns the default figment
