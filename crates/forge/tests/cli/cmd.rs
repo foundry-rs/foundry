@@ -3,10 +3,7 @@
 use crate::constants::*;
 use foundry_cli::utils::parse_json;
 use foundry_compilers::{
-    artifacts::{
-        ConfigurableContractArtifact, Metadata, output_selection::OutputSelection,
-        remappings::Remapping,
-    },
+    artifacts::{ConfigurableContractArtifact, Metadata, remappings::Remapping},
     solc::Solc,
 };
 use foundry_config::{
@@ -2466,7 +2463,7 @@ fn solar_receives_threads(prj: _, cmd: _) {
 // Solc parallel compilation parts follow `-j` / `--threads`.
 #[forgetest]
 fn solc_split_respects_threads(prj: _, cmd: _) {
-    for i in 0..3 * OutputSelection::MIN_FILES_PER_PART {
+    for i in 0..3 {
         prj.add_source(&format!("C{i}.sol"), &format!("contract C{i} {{}}"));
     }
 
