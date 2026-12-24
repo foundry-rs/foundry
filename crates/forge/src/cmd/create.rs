@@ -838,7 +838,9 @@ impl figment::Provider for CreateArgs {
 
     fn data(&self) -> Result<Map<Profile, Dict>, figment::Error> {
         let mut dict = Dict::default();
-        if let Some(timeout) = self.timeout {
+        if let Some(timeout) = self.timeout
+            && Config::option_outranks_env("transaction_timeout", &timeout, "ETH_TIMEOUT")
+        {
             dict.insert("transaction_timeout".to_string(), timeout.into());
         }
         Ok(Map::from([(Config::selected_profile(), dict)]))

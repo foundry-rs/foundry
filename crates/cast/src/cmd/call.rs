@@ -1014,7 +1014,9 @@ impl figment::Provider for CallArgs {
         if let Some(evm_version) = self.evm_version {
             map.insert("evm_version".into(), figment::value::Value::serialize(evm_version)?);
         }
-        if let Some(chain) = self.chain {
+        if let Some(chain) = self.chain
+            && Config::option_outranks_env("chain_id", &chain, "CHAIN")
+        {
             map.insert("chain_id".into(), chain.id().into());
         }
 

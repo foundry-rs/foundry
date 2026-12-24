@@ -1402,6 +1402,7 @@ impl SymbolicExecutor {
                         beneficiary,
                     )?;
                 }
+                state.link_account_constraints();
                 state.return_data = SymReturnData::empty(&mut self.cx);
                 return Ok(StepOutcome::Halt);
             }

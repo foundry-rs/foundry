@@ -226,7 +226,7 @@ impl<N: Network> Backend<N> {
             None,
             BlockExecutionKind::Complete,
         ) {
-            Self::install_system_contracts(&mut **db, transitions.hardfork)?;
+            Self::install_system_contracts(&mut **db, &transitions)?;
         }
         // apply the genesis.json alloc
         self.genesis.apply_genesis_json_alloc(&mut **db)?;
@@ -475,7 +475,7 @@ impl<N: Network> Backend<N> {
         db: &mut dyn Db,
         genesis: &GenesisConfig,
         funded_accounts: &HashMap<Address, U256>,
-        hardfork: FoundryHardfork,
+        transitions: Option<EthereumBlockTransitions>,
         chain_id: u64,
         is_tempo: bool,
         tempo_hardfork: Option<TempoHardfork>,
@@ -487,8 +487,8 @@ impl<N: Network> Backend<N> {
         }
         db.insert_block_hash(U256::from(genesis.number), genesis_hash);
 
-        if let FoundryHardfork::Ethereum(hardfork) = hardfork {
-            Self::install_system_contracts(db, hardfork)?;
+        if let Some(transitions) = &transitions {
+            Self::install_system_contracts(db, transitions)?;
         }
 
         genesis.apply_genesis_json_alloc(db)?;
@@ -523,16 +523,23 @@ impl<N: Network> Backend<N> {
         Ok(())
     }
 
-    /// Installs the Ethereum system contracts active at `hardfork`.
+    /// Installs the Ethereum system contracts that `transitions` activates.
     fn install_system_contracts(
         db: &mut dyn Db,
-        hardfork: EthereumHardfork,
+        transitions: &EthereumBlockTransitions,
     ) -> Result<(), DatabaseError> {
+        let hardfork = transitions.hardfork;
+        if hardfork >= EthereumHardfork::Prague {
+            db.set_code(eip2935::HISTORY_STORAGE_ADDRESS, eip2935::HISTORY_STORAGE_CODE.clone())?;
+        }
+        if transitions.history_only {
+            // Tempo's genesis deploys the history contract with nonce 1, as a CREATE would.
+            return db.set_nonce(eip2935::HISTORY_STORAGE_ADDRESS, 1);
+        }
         if hardfork >= EthereumHardfork::Cancun {
             db.set_code(eip4788::BEACON_ROOTS_ADDRESS, eip4788::BEACON_ROOTS_CODE.clone())?;
         }
         if hardfork >= EthereumHardfork::Prague {
-            db.set_code(eip2935::HISTORY_STORAGE_ADDRESS, eip2935::HISTORY_STORAGE_CODE.clone())?;
             db.set_code(
                 eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
                 eip7002::WITHDRAWAL_REQUEST_PREDEPLOY_CODE.clone(),
@@ -994,7 +1001,12 @@ impl<N: Network> Backend<N> {
             &mut *staged_db,
             &self.genesis,
             &staged_config.funded_accounts,
-            local_hardfork,
+            self.ethereum_block_transitions(
+                &staged_env,
+                local_hardfork,
+                None,
+                BlockExecutionKind::Complete,
+            ),
             local_chain_id,
             self.networks.is_tempo(),
             local_tempo_hardfork,

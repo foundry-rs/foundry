@@ -285,6 +285,25 @@ fn enum_variants_are_typed() {
 }
 
 #[forgetest]
+fn bind_skip_path_does_not_filter_contract_names(prj: _, cmd: _) {
+    prj.add_source("A.sol", "contract NFTDescriptor {} contract Token {} contract TokenTest {}");
+    prj.add_script("Deploy.s.sol", "contract Deploy {}");
+    let bindings = prj.artifacts().join("bindings/src");
+
+    cmd.args(["bind", "--skip", "script/**"]).assert_success();
+    assert!(bindings.join("nft_descriptor.rs").is_file());
+    assert!(bindings.join("token.rs").is_file());
+    assert!(!bindings.join("deploy.rs").exists());
+    assert!(!bindings.join("token_test.rs").exists());
+
+    cmd.forge_fuse()
+        .args(["bind", "--skip-build", "--overwrite", "--skip", "*.s.sol", "^Token$"])
+        .assert_success();
+    assert!(bindings.join("nft_descriptor.rs").is_file());
+    assert!(!bindings.join("token.rs").exists());
+}
+
+#[forgetest]
 fn bind_skip_build_does_not_require_compiler(prj: _, cmd: _) {
     prj.add_source(
         "EnumUser.sol",
