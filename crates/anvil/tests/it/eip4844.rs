@@ -1187,13 +1187,15 @@ async fn builds_sidecar_from_blobs() {
     assert_eq!(error.message, "blobs require commitments and proofs");
     assert_eq!(provider.get_block_number().await.unwrap(), 0);
 
-    // A blob fee cap alone still builds an EIP-1559 transaction.
+    // A blob fee cap with no blobs still builds an EIP-1559 transaction.
     let request = json!({
         "from": accounts[0],
         "to": accounts[1],
+        "blobs": [],
         "maxFeePerBlobGas": "0x2540be400",
     });
     let hash: B256 = provider.client().request("eth_sendTransaction", (request,)).await.unwrap();
-    let receipt = provider.get_transaction_receipt(hash).await.unwrap().unwrap();
+    let receipt =
+        PendingTransactionBuilder::new(provider.root().clone(), hash).get_receipt().await.unwrap();
     assert_eq!(receipt.inner.inner.r#type, 2);
 }

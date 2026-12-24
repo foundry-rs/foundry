@@ -5958,7 +5958,12 @@ impl EthApi<FoundryNetwork> {
         if request.sidecar.is_some() || request.blob_versioned_hashes.is_some() {
             return Ok(());
         }
-        let Some(blobs) = request.other.get("blobs").filter(|blobs| !blobs.is_null()) else {
+        // Empty blobs carry nothing, so like a missing field they keep the request's type.
+        let Some(blobs) = request
+            .other
+            .get("blobs")
+            .filter(|blobs| blobs.as_array().is_some_and(|blobs| !blobs.is_empty()))
+        else {
             return Ok(());
         };
         // alloy parses blobs with complete commitments and proofs into the sidecar, so these are
