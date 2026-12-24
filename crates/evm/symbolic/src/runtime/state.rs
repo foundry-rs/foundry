@@ -6191,7 +6191,7 @@ impl SymbolicWorld {
             let word = SymExpr::constant(cx, address_word(address));
             self.record_symbolic_balance_read(word, address);
         }
-        let balance = self.balance_word_for_address(cx, executor, address)?;
+        let balance = self.current_balance_word_for_address(cx, executor, address)?;
         let empty = SymBoolExpr::eq_word_const(cx, &balance, U256::ZERO);
         let zero = SymExpr::zero(cx);
         Ok(SymExpr::ite(cx, empty, zero, hash))

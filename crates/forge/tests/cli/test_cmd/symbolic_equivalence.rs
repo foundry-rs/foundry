@@ -3962,6 +3962,14 @@ contract ReadsAfterCall is Distinct {
         }
     }
 
+    function precompileHash(address factory) external returns (bool r) {
+        assembly {
+            let before := extcodehash(1)
+            pop(call(gas(), factory, 0, 0, 0, 0, 0))
+            r := eq(before, extcodehash(1))
+        }
+    }
+
     function balance(address target, address factory) external distinct(target, factory) returns (bool r) {
         assembly {
             let before := balance(target)
@@ -4136,6 +4144,11 @@ contract AssumesUnchanged is Distinct {
         return true;
     }
 
+    function precompileHash(address factory) external returns (bool) {
+        assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
+        return true;
+    }
+
     function balance(address target, address factory) external distinct(target, factory) returns (bool) {
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         return true;
@@ -4284,6 +4297,7 @@ contract AssumesUnchanged is Distinct {
     for sig in [
         "size(address,address)",
         "hash(address,address)",
+        "precompileHash(address)",
         "balance(address,address)",
         "childBalance(address,address)",
         "childDestroyed(address,address)",

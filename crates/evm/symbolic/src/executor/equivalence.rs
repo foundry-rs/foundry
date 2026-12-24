@@ -675,6 +675,7 @@ impl SymbolicExecutor {
             state.world.balance_word_for_address(&mut self.cx, executor, caller)?;
         let spendable =
             state.world.current_balance_word_for_address(&mut self.cx, executor, caller)?;
+        state.link_account_constraints();
         let caller_world = state.world.clone();
 
         let pending_inputs = UnknownCallInputs {
