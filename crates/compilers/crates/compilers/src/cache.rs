@@ -20,7 +20,7 @@ use foundry_compilers_core::{
     utils::{self, strip_prefix},
 };
 use semver::Version;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeSet, HashMap, HashSet, btree_map::BTreeMap, hash_map},
     fs, mem,
@@ -638,6 +638,7 @@ pub struct CacheEntry {
     /// fully resolved imports of the file
     ///
     /// all paths start relative from the project's root: `src/importedFile.sol`
+    #[serde(deserialize_with = "deserialize_paths")]
     pub imports: BTreeSet<PathBuf>,
     /// The solidity version pragma
     pub version_requirement: Option<String>,
@@ -2006,6 +2007,8 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
 struct ImportMatcher<'a, P: SourceParser> {
     edges: &'a GraphEdges<P>,
     paths: Vec<&'a Path>,
+    /// Position of each node's path in the order of the cached imports.
+    ranks: Vec<usize>,
     visited: Vec<bool>,
     pending: Vec<usize>,
     touched: Vec<usize>,
@@ -2015,10 +2018,17 @@ impl<'a, P: SourceParser> ImportMatcher<'a, P> {
     fn new(edges: &'a GraphEdges<P>, root: &Path) -> Self {
         let paths =
             edges.files().map(|id| strip_prefix(edges.node_path(id), root)).collect::<Vec<_>>();
+        let mut sorted = (0..paths.len()).collect::<Vec<_>>();
+        sorted.sort_unstable_by_key(|&id| paths[id]);
+        let mut ranks = vec![0; paths.len()];
+        for (rank, id) in sorted.into_iter().enumerate() {
+            ranks[id] = rank;
+        }
         Self {
             edges,
             visited: vec![false; paths.len()],
             paths,
+            ranks,
             pending: Vec::new(),
             touched: Vec::new(),
         }
@@ -2028,20 +2038,19 @@ impl<'a, P: SourceParser> ImportMatcher<'a, P> {
         for id in self.touched.drain(..) {
             self.visited[id] = false;
         }
-        self.pending.clear();
+        // Do not mark the starting node visited up front: a cycle includes the source in its own
+        // transitive imports.
         self.enqueue_imports(self.edges.node_id(file));
 
         while let Some(id) = self.pending.pop() {
-            if !expected.contains(self.paths[id]) {
-                return false;
-            }
             self.enqueue_imports(id);
         }
 
-        // Membership alone would miss dependencies that are no longer reachable. Do not mark the
-        // starting node visited up front: a cycle includes the source in its own transitive
-        // imports.
+        // With both sides in the same order, each path is compared once instead of being looked up
+        // in the set.
+        self.touched.sort_unstable_by_key(|&id| self.ranks[id]);
         self.touched.len() == expected.len()
+            && self.touched.iter().zip(expected).all(|(&id, path)| self.paths[id] == path)
     }
 
     fn enqueue_imports(&mut self, source: usize) {
@@ -2052,6 +2061,16 @@ impl<'a, P: SourceParser> ImportMatcher<'a, P> {
             }
         }
     }
+}
+
+/// Deserializes a set of paths that is listed in order, as the cache writes it.
+///
+/// Builds the set at once. Inserting the paths one by one compares each of them to several others,
+/// and the transitive imports of all sources can add up to tens of thousands of paths.
+fn deserialize_paths<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<PathBuf>, D::Error> {
+    Vec::deserialize(deserializer).map(BTreeSet::from_iter)
 }
 
 #[cfg(test)]
