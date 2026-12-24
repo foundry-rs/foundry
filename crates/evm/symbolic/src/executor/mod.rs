@@ -554,11 +554,21 @@ impl SymbolicExecutor {
                             StepOutcome::ExceptionalHalt => {
                                 // An exceptional halt returns no output.
                                 state.return_data = SymReturnData::empty(&mut self.cx);
-                                Self::failed_call_status(
-                                    sequence,
-                                    &state,
-                                    CallStatus::ExceptionalHalt,
-                                )
+                                // Like Forge, a sequence call that itself ends in `INVALID`, the
+                                // failed `assert` of Solidity before 0.8, fails an assertion,
+                                // unless an unmet expectation turns the halt into a revert. A
+                                // pending `vm.expectRevert` is left to replay, because Forge may
+                                // have dropped it when an earlier call of the sequence reverted.
+                                let status = if sequence
+                                    && op == Some(opcode::INVALID)
+                                    && (state.expected_revert.is_some()
+                                        || state.expectations_satisfied())
+                                {
+                                    CallStatus::Failure
+                                } else {
+                                    CallStatus::ExceptionalHalt
+                                };
+                                Self::failed_call_status(sequence, &state, status)
                             }
                             _ => CallStatus::Failure,
                         };
