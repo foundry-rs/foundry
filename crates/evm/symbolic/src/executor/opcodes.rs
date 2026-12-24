@@ -850,8 +850,7 @@ impl SymbolicExecutor {
                 }
             }
             opcode::CODESIZE => {
-                let value = SymExpr::constant(&mut self.cx, U256::from(code.len()));
-                state.stack.push(value)?;
+                state.stack.push(code.size_word())?;
             }
             opcode::CODECOPY => {
                 if let Some(outcome) =
@@ -864,7 +863,7 @@ impl SymbolicExecutor {
                 let size = state.stack.pop()?;
                 let max_limit = self.config.max_calldata_bytes as usize;
                 let code_len = code.len();
-                let code_size = |cx: &mut SymCx| SymExpr::constant(cx, U256::from(code_len));
+                let code_size = |_: &mut SymCx| code.size_word();
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size))
                         if size > max_limit

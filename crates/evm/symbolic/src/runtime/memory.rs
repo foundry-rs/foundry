@@ -934,6 +934,8 @@ pub(crate) struct SymCode {
     /// The first opcode position with a symbolic byte. That byte may be a `JUMPDEST` or a `PUSH`
     /// that hides later ones, so the jump table is unknown from this position on.
     symbolic_jumpdests_from: Option<usize>,
+    /// The code size, at most `bytes.len()`, which only initcode has symbolic.
+    size_word: SymExpr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -950,6 +952,7 @@ impl SymCode {
             jump_table: JumpTable::default(),
             legacy: true,
             symbolic_jumpdests_from: None,
+            size_word: SymExpr::zero(cx),
         }
     }
 
@@ -973,7 +976,13 @@ impl SymCode {
         };
         let analyzed = Bytecode::new_legacy(Bytes::from(analysis));
         let jump_table = analyzed.legacy_jump_table().cloned().unwrap_or_default();
-        Self { bytes, jump_table, legacy: false, symbolic_jumpdests_from }
+        let size_word = SymExpr::constant(cx, U256::from(bytes.len()));
+        Self { bytes, jump_table, legacy: false, symbolic_jumpdests_from, size_word }
+    }
+
+    /// Initcode of a size of at most `bytes.len()`, whose bytes past its end are zero.
+    pub(crate) fn with_size_word(cx: &mut SymCx, bytes: SymBytes, size_word: SymExpr) -> Self {
+        Self { size_word, ..Self::from_bytes(cx, bytes) }
     }
 
     pub(crate) fn concrete(cx: &mut SymCx, bytes: Vec<u8>) -> Self {
@@ -983,11 +992,23 @@ impl SymCode {
     pub(crate) fn from_bytecode(cx: &mut SymCx, bytecode: &Bytecode) -> Self {
         let bytes = SymBytes::concrete(cx, bytecode.original_byte_slice().to_vec());
         let jump_table = bytecode.legacy_jump_table().cloned().unwrap_or_default();
-        Self { bytes, jump_table, legacy: !bytecode.is_eip7702(), symbolic_jumpdests_from: None }
+        let size_word = SymExpr::constant(cx, U256::from(bytes.len()));
+        Self {
+            bytes,
+            jump_table,
+            legacy: !bytecode.is_eip7702(),
+            symbolic_jumpdests_from: None,
+            size_word,
+        }
     }
 
+    /// Returns the number of code bytes, which is the bound of a symbolic size.
     pub(crate) fn len(&self) -> usize {
         self.bytes.len()
+    }
+
+    pub(crate) fn size_word(&self) -> SymExpr {
+        self.size_word.clone()
     }
 
     pub(crate) fn is_empty(&self) -> bool {

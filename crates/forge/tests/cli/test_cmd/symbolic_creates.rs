@@ -862,6 +862,20 @@ contract SymbolicCreateInitcodeSize is Test {
         assert(created != address(0));
         assertEq(created.code.length, size == 13 ? 1 : 0);
     }
+
+    function checkCreateInitcodeCodesize(uint256 size, uint16 value) public {
+        vm.assume(size >= 8 && size <= 12);
+        vm.deal(address(this), value);
+        // `codecopy(0, codesize(), callvalue())`, `sstore(0, codesize())`.
+        bytes memory code = hex"34385f39385f550000000000";
+
+        address created;
+        assembly {
+            created := create(value, add(code, 0x20), size)
+        }
+
+        assertEq(uint256(vm.load(created, 0)), size);
+    }
 }
 "#,
     );
@@ -916,7 +930,7 @@ contract SymbolicCreate2SelfAddress {
 "#,
     );
 
-    let stdout = assert_symbolic(cmd.args(symbolic_test("^(checkCreateConstructorArg|checkCreateInitcodeOffset|checkCreateInitcodeSize|checkCreate2ConstructorArg|checkCreate2SelfAddress)\\(")))
+    let stdout = assert_symbolic(cmd.args(symbolic_test("^(checkCreateConstructorArg|checkCreateInitcodeOffset|checkCreateInitcodeSize|checkCreateInitcodeCodesize|checkCreate2ConstructorArg|checkCreate2SelfAddress)\\(")))
     .success()
     .stdout_eq(str![[r#"
 ...
@@ -928,9 +942,10 @@ Ran 1 test for test/SymbolicCreate2SelfAddress.t.sol:SymbolicCreate2SelfAddress
 [PASS] checkCreate2SelfAddress(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
-Ran 1 test for test/SymbolicCreateInitcodeSize.t.sol:SymbolicCreateInitcodeSize
+Ran 2 tests for test/SymbolicCreateInitcodeSize.t.sol:SymbolicCreateInitcodeSize
+[PASS] checkCreateInitcodeCodesize(uint256,uint16) ([METRICS])
 [PASS] checkCreateInitcodeSize(uint256) ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test for test/SymbolicCreateInitcodeOffset.t.sol:SymbolicCreateInitcodeOffset
 [PASS] checkCreateInitcodeOffset(uint16) ([METRICS])
