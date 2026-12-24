@@ -1082,7 +1082,8 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         Ok(())
     }
 
-    // Walks over all cache entries, detects dirty files and removes them from cache.
+    // Detects dirty files and removes them from the cache. Walks over all cache entries unless
+    // nothing in scope changed.
     fn remove_dirty_sources(&mut self) {
         fn populate_dirty_files<P: SourceParser>(
             file: &Path,
@@ -1100,6 +1101,13 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         }
 
         self.update_profiles();
+
+        // Compiling a dirty source replaces its entry, which hides the change from later builds,
+        // so its importers have to be removed now, even if they are not part of this compilation.
+        // Without dirty sources in scope, changes to other files stay visible in their entries.
+        if self.dirty_sources.is_empty() && self.is_scope_clean() {
+            return;
+        }
 
         // Iterate over existing cache entries.
         let files = self.cache.files.keys().cloned().collect::<HashSet<_>>();
@@ -1258,6 +1266,44 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             debug!("removing dirty file from cache: {}", file.display());
             self.cache.remove(file);
         }
+    }
+
+    /// Returns whether everything this compilation reads is the same as in the cache: its sources,
+    /// their imports and the sources whose native bytecode they use. Returns `false` if that is
+    /// not known.
+    fn is_scope_clean(&self) -> bool {
+        let Self { cache, edges, project, .. } = self;
+
+        let Some(entries) = edges
+            .files()
+            .map(|id| edges.node_path(id))
+            .map(|file| cache.entry(file).map(|entry| (file, entry)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let is_unchanged = |(file, entry): &(&Path, &CacheEntry)| {
+            Source::read(file).is_ok_and(|source| source.content_hash() == entry.content_hash)
+        };
+        let mut imports = ImportMatcher::new(edges, project.root());
+        if !entries.par_iter().all(is_unchanged)
+            || !entries.iter().all(|(file, entry)| imports.matches(file, &entry.imports))
+        {
+            return false;
+        }
+
+        // Sources can depend on the native bytecode of sources they do not import.
+        cache
+            .native_dependencies
+            .iter()
+            .filter(|(file, _)| edges.contains(file))
+            .flat_map(|(_, versions)| versions.values().flat_map(BTreeMap::values))
+            .all(|state| match state {
+                NativeDependencyState::Known(dependencies) => {
+                    dependencies.iter().all(|dependency| edges.contains(dependency))
+                }
+                NativeDependencyState::Conservative => false,
+            })
     }
 
     /// Updates the profiles in the cache, removing those which are dirty alongside their artifacts.
