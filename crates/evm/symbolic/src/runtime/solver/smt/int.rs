@@ -239,6 +239,12 @@ impl IntBounds {
         l_min >= r_max
     }
 
+    fn mul_no_overflow(&self, left: &SymExpr, right: &SymExpr) -> bool {
+        let (_, l_max) = self.interval(left);
+        let (_, r_max) = self.interval(right);
+        l_max.checked_mul(r_max).is_some()
+    }
+
     fn push_interval_children<'a>(expr: &'a SymExpr, stack: &mut Vec<(&'a SymExpr, bool)>) {
         match expr.kind() {
             SymExprKind::Not(inner) => stack.push((inner, false)),
@@ -568,9 +574,7 @@ impl IntWriter<'_> {
             SymTernOp::AddMod => format!("(mod (+ {a} {b}) {m})"),
             SymTernOp::MulMod => format!("(mod (* {a} {b}) {m})"),
             SymTernOp::MulDiv => {
-                let (_, l_max) = self.bounds.interval(left);
-                let (_, r_max) = self.bounds.interval(right);
-                if l_max.checked_mul(r_max).is_some() {
+                if self.bounds.mul_no_overflow(left, right) {
                     format!("(div (* {a} {b}) {m})")
                 } else {
                     format!("(mod (div (* {a} {b}) {m}) {WORD})")
@@ -637,9 +641,7 @@ impl IntWriter<'_> {
                 }
             }
             SymBinOp::Mul => {
-                let (_, l_max) = self.bounds.interval(left);
-                let (_, r_max) = self.bounds.interval(right);
-                if l_max.checked_mul(r_max).is_some() {
+                if self.bounds.mul_no_overflow(left, right) {
                     format!("(* {} {})", self.expr(left)?, self.expr(right)?)
                 } else {
                     format!("(mod (* {} {}) {WORD})", self.expr(left)?, self.expr(right)?)
@@ -663,9 +665,19 @@ impl IntWriter<'_> {
                     Ok(format!("(ite (= {b} 0) {} (div {a} {b}))", U256::MAX))
                 })?
             }
-            SymBinOp::URem => self.with_lets(&[left, right], |[a, b]| {
-                Ok(format!("(ite (= {b} 0) {a} (mod {a} {b}))"))
-            })?,
+            SymBinOp::URem => {
+                let mut dividend = self.expr(left)?;
+                // z3 5.1.0 often times out on the remainder of a bare product by a symbolic
+                // divisor, so a product that cannot wrap keeps its redundant `mod 2^256` here.
+                if let SymExprKind::BinOp(SymBinOp::Mul, a, b) = left.kind()
+                    && self.bounds.mul_no_overflow(a, b)
+                {
+                    dividend = format!("(mod {dividend} {WORD})");
+                }
+                self.with_terms([dividend, self.expr(right)?], |[a, b]| {
+                    Ok(format!("(ite (= {b} 0) {a} (mod {a} {b}))"))
+                })?
+            }
             SymBinOp::SDiv | SymBinOp::SRem => self.binop_signed_div_rem(op, left, right)?,
             SymBinOp::And | SymBinOp::Or | SymBinOp::Xor => self.binop_bitwise(op, left, right)?,
             SymBinOp::Shl | SymBinOp::Shr | SymBinOp::Sar => self.binop_shift(op, left, right)?,
