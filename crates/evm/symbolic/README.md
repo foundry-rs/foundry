@@ -698,6 +698,10 @@ A call to an account with an EIP-7702 delegation runs the code of the delegate
 with the address and storage of the account, as a nested call does. A delegate
 that the path does not fix makes the run incomplete.
 
+Mocks and `vm.expectCall` also apply to the call of a handler, a predicate, or
+`afterInvariant` itself, and to that of a stateless test. If a precompile runs
+for such a call, the run is incomplete.
+
 Within an invariant predicate or `afterInvariant`, including nested calls,
 `vm.assume` is supported only when the current path constraints imply its
 condition. If the assumption could reject a reachable state, symbolic execution

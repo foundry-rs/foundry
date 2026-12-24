@@ -721,6 +721,14 @@ contract MockCall {
     }
 }
 
+contract MockFailed {
+    bool public failed;
+    function checkMockFailed(uint256) public {
+        failed = true;
+        cheats.mockCall(address(this), abi.encodeCall(this.failed, ()), abi.encode(false));
+    }
+}
+
 contract ExpectCall {
     function ping() external pure {}
     function failed() public view returns (bool) { this.ping(); return true; }
@@ -822,6 +830,7 @@ contract LegacyInvariant is Test {
         "ReadState",
         "RestoredState",
         "RolledBlock",
+        "MockFailed",
     ] {
         let result = check(name);
         assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{name}: {result}");

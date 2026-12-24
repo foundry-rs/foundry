@@ -494,7 +494,7 @@ impl SymbolicExecutor {
             root.apply_executor_env(&mut self.cx, &input.executor)?;
             root.world.set_storage_layout(self.config.storage_layout);
             root.world.clear_transaction_scoped_state(&mut self.cx);
-            roots.push(root);
+            roots.extend(self.apply_root_call_hooks(&input.executor, root)?);
         }
         order_roots_by_corpus_seed_count(&mut roots, self.config.exploration_order);
         let mut worklist = roots.into_iter().collect::<VecDeque<_>>();
@@ -548,6 +548,8 @@ impl SymbolicExecutor {
                 worklist_size = worklist.len(),
                 "exploring symbolic path"
             );
+            let mocked_code = state.mocked_code.clone();
+            let code = mocked_code.as_ref().unwrap_or(&code);
 
             loop {
                 self.check_timeout()?;
@@ -567,12 +569,15 @@ impl SymbolicExecutor {
                         let _step_span = trace_span!("symbolic_step", pc = state.pc, op).entered();
                         self.step(
                             &input.executor,
-                            &code,
+                            code,
                             &mut state,
                             &mut worklist,
                             *completed_paths,
                             op,
                         )?
+                    }
+                    None if state.mock_reverts => {
+                        self.classify_revert(&input.executor, &mut state)?
                     }
                     None => StepOutcome::Halt,
                 };

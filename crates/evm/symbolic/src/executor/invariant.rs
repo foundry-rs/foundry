@@ -312,7 +312,7 @@ impl SymbolicExecutor {
         state.constraints.extend(constraints);
         Ok(SequenceCall {
             code,
-            worklist: VecDeque::from([state]),
+            worklist: self.apply_root_call_hooks(executor, state)?.into(),
             deferred_worklist: VecDeque::new(),
         })
     }

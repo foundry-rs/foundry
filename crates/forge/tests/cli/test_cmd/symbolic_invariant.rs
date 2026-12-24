@@ -2347,6 +2347,157 @@ contract SymbolicInvariantDelegatedTarget is Test {
     assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
 }
 
+// Mocks and `vm.expectCall` also apply to the call of a handler, a predicate, `afterInvariant` or a
+// stateless test itself.
+#[forgetest_init]
+fn symbolic_root_calls_apply_mocks(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicRootCallMocks.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MockedTarget {
+    uint256 public value;
+    uint256 public ticks;
+    bool public redirected;
+
+    function set(uint256 x) external {
+        value = x;
+    }
+
+    function tick() external returns (uint256) {
+        ticks++;
+        return 0;
+    }
+
+    function redirect() external virtual {}
+}
+
+contract MockedTargetImpl is MockedTarget {
+    function redirect() external override {
+        redirected = true;
+    }
+}
+
+contract SymbolicRootCallMocks is Test {
+    MockedTarget target = new MockedTarget();
+    uint256 reads;
+    uint256 read;
+
+    function setUp() public {
+        targetContract(address(target));
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = this.readTick.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+        targetSender(address(0x1234));
+
+        vm.mockCall(address(target), abi.encodeCall(MockedTarget.set, (5)), "");
+        vm.mockFunction(address(target), address(new MockedTargetImpl()), abi.encodeCall(MockedTarget.redirect, ()));
+        bytes[] memory ticks = new bytes[](2);
+        (ticks[0], ticks[1]) = (abi.encode(1), abi.encode(2));
+        vm.mockCalls(address(target), abi.encodeCall(MockedTarget.tick, ()), ticks);
+        vm.mockCallRevert(address(this), abi.encodeCall(this.invariant_reverted, ()), "");
+        bytes memory panic = abi.encodeWithSignature("Panic(uint256)", 1);
+        vm.mockCallRevert(address(this), abi.encodePacked(this.checkPanicked.selector), panic);
+        vm.expectCall(address(this), abi.encodeCall(this.invariant_counted, ()), 0);
+    }
+
+    function readTick() external {
+        reads++;
+        read = target.tick();
+    }
+
+    function invariant_mocked() public view {
+        assertNotEq(target.value(), 5);
+        assertEq(target.ticks(), 0);
+    }
+
+    function invariant_redirected() public view {
+        assertFalse(target.redirected());
+    }
+
+    function invariant_queued() public view {
+        assertTrue(reads != 1 || read == 1);
+    }
+
+    function invariant_reverted() public pure {}
+
+    function invariant_counted() public pure {}
+
+    function checkPanicked(uint256) public pure {}
+}
+
+contract SymbolicAfterInvariantMock is Test {
+    function setUp() public {
+        targetContract(address(new MockedTarget()));
+        targetSender(address(0x1234));
+        vm.mockCallRevert(address(this), abi.encodeCall(this.afterInvariant, ()), "");
+        // No call can match this expectation, so none needs its gas.
+        vm.expectCallMinGas(address(0x1234), 0, 1, "", 0);
+    }
+
+    function invariant_after() public pure {}
+
+    function afterInvariant() public pure {}
+}
+
+// The nested call exceeds the count, which reverts the handler and then the predicate.
+contract SymbolicExceededCount is Test {
+    MockedTarget target = new MockedTarget();
+
+    function setUp() public {
+        targetContract(address(this));
+        targetSender(address(0x1234));
+        vm.expectCall(address(target), abi.encodeCall(MockedTarget.tick, ()), 0);
+    }
+
+    function exceed() external {
+        target.tick();
+    }
+
+    function invariant_exceeded() public pure {}
+}
+
+// The mock runs a precompile, which rejects the input.
+contract SymbolicPrecompileMock is Test {
+    function setUp() public {
+        address target = address(new MockedTarget());
+        targetContract(target);
+        targetSender(address(0x1234));
+        vm.mockFunction(target, address(9), abi.encodeCall(MockedTarget.redirect, ()));
+    }
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_precompile() public pure {}
+}
+"#,
+    );
+
+    let output =
+        cmd.args(["test", "--symbolic", "--json"]).assert_failure().get_output().stdout.clone();
+    for (signature, status, replay) in [
+        ("invariant_redirected()", "fail_counterexample", "confirmed"),
+        ("invariant_mocked()", "pass", "not_required"),
+        ("invariant_queued()", "fail_counterexample", "confirmed"),
+        ("invariant_reverted()", "fail_counterexample", "confirmed"),
+        ("invariant_counted()", "fail_counterexample", "confirmed"),
+        ("invariant_after()", "fail_counterexample", "confirmed"),
+        ("invariant_exceeded()", "fail_counterexample", "confirmed"),
+        ("invariant_precompile()", "incomplete", "not_required"),
+        ("checkPanicked(uint256)", "fail_counterexample", "confirmed"),
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], status, "{signature}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], replay, "{signature}: {result}");
+    }
+}
+
 #[forgetest_init]
 fn symbolic_predicate_assumptions_report_incomplete(prj: _, cmd: _) {
     prj.update_config(|config| {

@@ -376,6 +376,8 @@ impl SymbolicExecutor {
         Ok((match_sat, mismatch_sat))
     }
 
+    /// Counts a call for the `vm.expectCall` expectations it matches. Returns whether the path goes
+    /// on: a test call that exceeds an exact count fails, while a sequence call reverts at its end.
     fn observe_expected_call(
         &mut self,
         state: &mut PathState,
@@ -402,7 +404,7 @@ impl SymbolicExecutor {
                 observed &= state.expected_calls[idx].observe();
             }
         }
-        Ok(observed)
+        Ok(observed || state.root_calldata.is_none())
     }
 
     fn take_call_mock(
@@ -491,6 +493,21 @@ impl SymbolicExecutor {
             }
         }
         Ok(None)
+    }
+
+    /// Returns the account whose code `vm.mockFunction` runs for a call to `to` with `calldata`.
+    fn function_mock(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        to: Address,
+        calldata: &SymBytes,
+    ) -> Result<Option<Address>, SymbolicError> {
+        if !self.function_mock_may_match(executor, state, to, calldata)? {
+            return Ok(None);
+        }
+        let callee = self.call_code_account(executor, state, to)?;
+        self.function_mock_target(state, callee, calldata)
     }
 
     /// Whether a function mock can match a call to `to` with `calldata` on this path, so its key,
@@ -1362,12 +1379,7 @@ impl SymbolicExecutor {
         let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         // `vm.mockFunction` swaps the code that runs, and the concrete inspector matches
         // `vm.expectCall` against that address, so resolve the redirect before observing.
-        let function_mock = if self.function_mock_may_match(executor, state, to, &call_input)? {
-            let callee = self.call_code_account(executor, state, to)?;
-            self.function_mock_target(state, callee, &call_input)?
-        } else {
-            None
-        };
+        let function_mock = self.function_mock(executor, state, to, &call_input)?;
         let code_address = function_mock.unwrap_or(to);
         if !state.expected_calls.is_empty() {
             let concrete_value = self.transfer_value(state, kind, &value);
@@ -2593,6 +2605,57 @@ impl SymbolicExecutor {
             }
         }
         Ok(conditions)
+    }
+
+    /// Applies the mocks and expectations that match the call which starts the frame of `state`.
+    /// Forge's inspector applies them to a call from outside the EVM as to a nested one. Returns a
+    /// path for each feasible combination of matches.
+    pub(super) fn apply_root_call_hooks(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: PathState,
+    ) -> Result<Vec<PathState>, SymbolicError> {
+        // Forge calls `failed()` with the cheatcode state from before the test.
+        if state.world.in_legacy_failed_call() {
+            return Ok(vec![state]);
+        }
+        let to = state.address;
+        let has_hooks = !state.expected_calls.is_empty()
+            || !state.call_mocks.is_empty()
+            || !state.function_mocks.is_empty();
+        if !has_hooks && !is_precompile_for_spec(to, executor.spec_id) {
+            return Ok(vec![state]);
+        }
+        let value = state.callvalue.clone();
+        let calldata = state.calldata.bytes().clone();
+        // Only the gas filter of a `vm.expectCall` that may match reads the gas, and rejects it.
+        let gas = SymExpr::gas_left(&mut self.cx, state.next_symbol);
+        let mut paths = self.split_symbolic_target_candidate(
+            executor,
+            state,
+            CallKind::Call,
+            to,
+            &value,
+            &gas,
+            &calldata,
+        )?;
+        for state in &mut paths {
+            let function_mock = self.function_mock(executor, state, to, &calldata)?;
+            let code_address = function_mock.unwrap_or(to);
+            let value = self.transfer_value(state, CallKind::Call, &value);
+            // A call that exceeds an exact count fails when it ends.
+            self.observe_expected_call(state, code_address, value, &gas, &calldata)?;
+            if let Some(mock) = self.take_call_mock(state, code_address, value, &calldata)? {
+                (state.return_data, state.mock_reverts) = mock.into_parts();
+                state.mocked_code = Some(SymCode::empty(&mut self.cx));
+            } else if is_precompile_for_spec(code_address, executor.spec_id) {
+                return Err(SymbolicError::Unsupported("symbolic root call to a precompile"));
+            } else if let Some(mock) = function_mock {
+                // Like the concrete inspector, a mock target's own delegation is not resolved.
+                state.mocked_code = Some(state.world.extcode(&mut self.cx, executor, mock)?);
+            }
+        }
+        Ok(paths)
     }
 
     pub(super) fn ensure_gas_modeled(&self, expr: &SymExpr) -> Result<(), SymbolicError> {

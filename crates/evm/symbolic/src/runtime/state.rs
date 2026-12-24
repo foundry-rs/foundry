@@ -2900,12 +2900,13 @@ impl ExpectedCall {
         gas: &SymExpr,
         calldata: &SymBytes,
     ) -> Result<Option<SymBoolExpr>, SymbolicError> {
-        if !self.value.is_none_or(|expected| value == Some(expected))
-            || !self.gas_matches(gas, value)?
-        {
+        if !self.value.is_none_or(|expected| value == Some(expected)) {
             return Ok(None);
         }
-        Ok(call_match_condition(cx, &self.callee, callee, &self.data, calldata))
+        // Only a call that may match needs its gas.
+        let condition = call_match_condition(cx, &self.callee, callee, &self.data, calldata)
+            .filter(|condition| condition.as_const() != Some(false));
+        Ok(if condition.is_some() && self.gas_matches(gas, value)? { condition } else { None })
     }
 
     fn gas_matches(&self, gas: &SymExpr, value: Option<U256>) -> Result<bool, SymbolicError> {
@@ -2920,12 +2921,10 @@ impl ExpectedCall {
             && self.min_gas.is_none_or(|expected| gas >= U256::from(expected)))
     }
 
+    /// Counts a matching call and returns whether an exact count still allows it.
     pub(crate) const fn observe(&mut self) -> bool {
-        if self.exact && self.observed >= self.expected {
-            return false;
-        }
         self.observed = self.observed.saturating_add(1);
-        true
+        !self.exact || self.observed <= self.expected
     }
 
     pub(crate) const fn is_satisfied(&self) -> bool {
@@ -3294,6 +3293,11 @@ pub(crate) struct CallFrame {
     pub(crate) stack: SymStack,
     pub(crate) memory: SymMemory,
     pub(crate) return_data: SymReturnData,
+    /// The code that a mock of a root call runs instead of that of the target, which is empty when
+    /// the mock answers the call itself.
+    pub(crate) mocked_code: Option<SymCode>,
+    /// Whether a mock reverts the root call with `return_data`.
+    pub(crate) mock_reverts: bool,
 }
 
 impl CallFrame {
@@ -3320,6 +3324,8 @@ impl CallFrame {
             stack: SymStack::default(),
             memory: SymMemory::default(),
             return_data: SymReturnData::empty(cx),
+            mocked_code: None,
+            mock_reverts: false,
         }
     }
 }

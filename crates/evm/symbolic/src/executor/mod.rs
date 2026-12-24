@@ -475,6 +475,8 @@ impl SymbolicExecutor {
             if sequence {
                 trace!(completed_paths, worklist_size = worklist.len(), "exploring symbolic path");
             }
+            let mocked_code = state.mocked_code.clone();
+            let code = mocked_code.as_ref().unwrap_or(code);
 
             loop {
                 self.check_timeout()?;
@@ -528,6 +530,7 @@ impl SymbolicExecutor {
                             op,
                         )?
                     }
+                    None if state.mock_reverts => self.classify_revert(executor, &mut state)?,
                     None => StepOutcome::Halt,
                 };
                 if !self.completed_path_is_feasible(&mut state, outcome)? {
