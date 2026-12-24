@@ -1682,7 +1682,7 @@ impl SymbolicExecutor {
         let mut child = state.child(frame);
         child.prank.inherited = inherited_prank;
         if isolated {
-            child.world.clear_transient_storage();
+            child.world.start_isolated_transaction();
             child.call_depth_base = child.call_depth;
         }
         if let Some((origin, origin_word)) = pranked_origin {
@@ -1734,7 +1734,7 @@ impl SymbolicExecutor {
                 JoinedCallOutcome::Success { mut parent, child, unmet_expected_revert } => {
                     parent.world = child.world;
                     if isolated {
-                        parent.world.restore_transient_storage(&original_world);
+                        parent.world.end_isolated_transaction(&original_world);
                     }
                     let unmet_expected_emit = unmet_expected_revert.is_none()
                         && parent.check_expected_emit_after_call(kind);
