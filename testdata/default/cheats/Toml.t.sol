@@ -473,6 +473,37 @@ contract WriteTomlTest is Test {
         vm.removeFile(path);
     }
 
+    function test_writeToml_quotedKeys() public {
+        string memory path = "fixtures/Toml/write_test_quoted_keys.toml";
+        vm.writeFile(path, '[c]\n"a.b" = 1\n');
+
+        vm.writeToml("2", path, ".c['a.b']");
+        vm.writeToml("3", path, ".new['child.key'].value");
+
+        string memory toml = vm.readFile(path);
+        assertEq(toml, '[c]\n"a.b" = 2\n\n[new."child.key"]\nvalue = 3\n');
+        assertEq(vm.parseTomlUint(toml, ".c['a.b']"), 2);
+        assertEq(vm.parseTomlUint(toml, ".new['child.key'].value"), 3);
+
+        vm.removeFile(path);
+    }
+
+    function test_writeToml_rejectsUnsupportedPaths() public {
+        string memory path = "fixtures/Toml/write_test_unsupported_paths.toml";
+        string memory toml = "[c]\nlist = [1, 2]\n";
+        vm.writeFile(path, toml);
+
+        vm._expectCheatcodeRevert();
+        vm.writeToml("9", path, ".c.list[0]");
+        assertEq(vm.readFile(path), toml);
+
+        vm._expectCheatcodeRevert();
+        vm.writeToml("9", path, "..list");
+        assertEq(vm.readFile(path), toml);
+
+        vm.removeFile(path);
+    }
+
     function test_writeToml_keepsFormatting() public {
         string memory path = "fixtures/Toml/write_formatted_test.toml";
         vm.copyFile("fixtures/Toml/write_formatted.toml", path);
