@@ -145,6 +145,11 @@ impl Source {
     #[instrument(name = "Source::read", skip_all, err)]
     pub fn read(file: &Path) -> Result<Self, SolcIoError> {
         trace!(file=%file.display());
+        Self::read_unlogged(file)
+    }
+
+    /// Like [`Self::read`], without logging an error.
+    fn read_unlogged(file: &Path) -> Result<Self, SolcIoError> {
         let content = fs::read_to_string(file).map_err(|err| SolcIoError::new(err, file))?;
         Ok(Self::normalized(content))
     }
@@ -210,6 +215,8 @@ impl Source {
 
     /// Parallelized version of `Self::read_all` that reads all files using a parallel iterator
     ///
+    /// If files cannot be read, this fails with any of the errors, without logging them.
+    ///
     /// NOTE: this is only expected to be faster than `Self::read_all` if the given iterator
     /// contains at least several paths or the files are rather large.
     #[cfg(feature = "rayon")]
@@ -224,7 +231,7 @@ impl Source {
             .into_iter()
             .par_bridge()
             .map(Into::into)
-            .map(|file| Self::read(&file).map(|source| (file, source)))
+            .map(|file| Self::read_unlogged(&file).map(|source| (file, source)))
             .collect::<Result<BTreeMap<_, _>, _>>()
             .map(Sources)
     }
