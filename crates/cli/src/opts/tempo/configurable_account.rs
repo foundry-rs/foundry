@@ -168,8 +168,9 @@ impl TempoOpts {
     }
 
     /// Detects a configurable account sender as [`Self::configurable_account_signer`] does, at
-    /// `block`, and returns the account, its configuration there and all its local owner keys,
-    /// which may not reach the threshold.
+    /// `block`, and returns the account, its configuration there and the local keys: `signers`,
+    /// the `--tempo.owner` keys, and its owner keys in the Tempo Accounts store. The first two may
+    /// include keys that are not owners, and the owners among them may not reach the threshold.
     ///
     /// With `--tempo.configurable-access-key`, the returned account is that access key, and
     /// `from` is the account it signs for, which must be given.
@@ -252,7 +253,6 @@ impl TempoOpts {
         let Some(config) = detected else { return Ok(None) };
 
         let chain_id = provider.get_chain_id().await?;
-        owners.retain(|owner| config.owner_weight(owner.address()).is_some());
         owners.extend(stored_owner_keys(chain_id, &config));
         Ok(Some((account, config, owners)))
     }

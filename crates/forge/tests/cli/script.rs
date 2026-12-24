@@ -11586,6 +11586,8 @@ contract CaOfflineScript is Script {
     let fee_token = foundry_common::tempo::ALPHA_USD_ADDRESS.to_string();
     let [local_owner, offline_owner, other_owner] = [&keys[0], &keys[1], &keys[2]]
         .map(|key| key.parse::<PrivateKeySigner>().unwrap().address());
+    let stranger_key = format!("0x{}", "64".repeat(32));
+    let stranger_owner = format!("private-key://{stranger_key}");
     let broadcast = [
         "--rpc-url",
         rpc.as_str(),
@@ -11600,9 +11602,12 @@ contract CaOfflineScript is Script {
         &config,
         "--private-key",
         &keys[0],
+        "--tempo.owner",
+        &stranger_owner,
     ];
 
-    // One local owner does not reach the threshold, so nothing is sent.
+    // One local owner does not reach the threshold, so nothing is sent, and the key that is not an
+    // owner approves nothing.
     cmd.forge_fuse().arg("script").arg(&script).args(broadcast);
     let stdout = cmd.assert_success().get_output().stdout_lossy();
     assert_eq!(provider.get_transaction_count(account).await.unwrap(), 0);
@@ -11690,7 +11695,7 @@ contract CaOfflineScript is Script {
 
     // A signature by a key that is not an owner approves nothing, but the owner's approval given
     // with it is kept.
-    let stranger = sign(&mut cmd, &digests[0], &format!("0x{}", "64".repeat(32)));
+    let stranger = sign(&mut cmd, &digests[0], &stranger_key);
     resume(&mut cmd, &[&approvals[0], &stranger]);
     cmd.assert_failure().stderr_eq(format!(
         "...\nError: --tempo.owner-signature 2 is not an owner's approval of any transaction \

@@ -575,10 +575,10 @@ async fn tempo_t14_wallet_owners_set(cmd: _) {
         .args(old_quorum).args(options).assert_failure().stderr_eq(
             "Error: invalid new configuration: configurable account owners cannot contain duplicates\n"
         );
-    // The proposed owners cannot approve their own installation.
+    // The proposed owners cannot approve their own installation. Their keys can sign before T15, so
+    // there is no warning.
     cmd.cast_fuse().args(set).args(owners).args(new_quorum).args(options).assert_failure()
         .stderr_eq(str![[r#"
-Warning: Tempo T15 is not active on this chain, and post-quantum owners cannot sign before it. If 0x585CD46bf4b174BD78B0AFf14d3F3f2fD410828c needs one to reach its threshold, neither its old nor its new owners can send from it until T15 is active.
 Error: [..] is a Tempo configurable account that needs owner weight 2, but the local owner keys [..] reach weight 1. Its owners are [..]. Pass additional signing keys with --tempo.owner, or collect the owners' approvals:
   cast mktx 0xAACC000000000000000000000000000000000000 [..] --from [..] --raw-unsigned --tempo.digest
 then `cast wallet sign --no-hash <DIGEST>` (adding `--p256` for a raw P-256 owner or `--key-type` for a post-quantum owner) on each owner's machine, `cast wallet assemble`, and `cast publish`

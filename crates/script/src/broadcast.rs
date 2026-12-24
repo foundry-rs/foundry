@@ -1037,7 +1037,7 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                     };
                     // Owners that are not local approve the account's transactions elsewhere.
                     match account {
-                        Some((provider, (account, config, keys))) => {
+                        Some((provider, (account, config, mut keys))) => {
                             if select_owners(&config, |owner| {
                                 keys.iter().any(|key| key.address() == *owner)
                             })
@@ -1050,6 +1050,8 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
                                 );
                             } else {
                                 let quorum = largest_quorum_spec(&provider, account, &config).await;
+                                // Each of these keys approves the saved transactions.
+                                keys.retain(|key| config.owner_weight(key.address()).is_some());
                                 offline_owners
                                     .insert(scope, OfflineOwners { account, config, quorum, keys });
                             }

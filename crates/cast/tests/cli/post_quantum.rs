@@ -325,6 +325,16 @@ async fn tempo_post_quantum_owner_warnings_end_at_t15(cmd: _) {
                 .stdin(stdin)
                 .assert()
         };
+        let question = format!("{}\nContinue anyway? [y/N] ", owner_warning(rotated));
+        if !active {
+            // The given key of the new owner does not help, as it cannot sign yet.
+            change(
+                &["add", rotated, &owner_address, "--threshold", "2", "--tempo.owner", &owner_arg],
+                "n\n",
+            )
+            .success()
+            .stderr_eq(format!("{question}Aborted.\n"));
+        }
         change(&["add", rotated, &owner_address], "").success().stderr_eq(sent);
 
         // Removing the old one is not, so it asks first. Declining keeps the old owner, or the last
@@ -333,7 +343,6 @@ async fn tempo_post_quantum_owner_warnings_end_at_t15(cmd: _) {
         if active {
             change(&remove, "").success().stderr_eq(sent);
         } else {
-            let question = format!("{}\nContinue anyway? [y/N] ", owner_warning(rotated));
             change(&["remove", rotated, rotated, "--quiet"], "").failure().stderr_eq(format!(
                 "Error: the owner change may lock {rotated} until T15 and requires confirmation; \
                  pass `--force` with `--quiet`\n"
