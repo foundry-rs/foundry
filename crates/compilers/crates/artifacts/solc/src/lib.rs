@@ -35,7 +35,7 @@ pub mod output_selection;
 pub mod serde_helpers;
 pub mod sourcemap;
 pub mod sources;
-use crate::output_selection::{ContractOutputSelection, OutputSelection};
+use crate::output_selection::{CompileCost, ContractOutputSelection, OutputSelection};
 use foundry_compilers_core::{
     error::SolcError,
     utils::{
@@ -207,20 +207,23 @@ impl SolcInput {
     }
 
     /// Splits the input into at most `max_parts` inputs that select outputs for disjoint sets of
-    /// files, so that separate compiler processes can produce them in parallel.
+    /// contracts, so that separate compiler processes can produce them in parallel. `costs`
+    /// estimates what each source file costs to compile and must list every source by its displayed
+    /// path.
     ///
     /// Each part keeps every source, so imports resolve and the compiler assigns the same source
     /// ids in every part. Merged, the parts produce the same contracts, errors and metadata as
-    /// the whole input. See [`OutputSelection::split`] for when the input stays whole.
-    pub fn split(&self, max_parts: usize) -> Option<Vec<Self>> {
-        if self.settings.stop_after.is_some() {
+    /// the whole input. See [`OutputSelection::split`] for when the input stays whole. So does an
+    /// input that runs the model checker, because every part would prove everything again.
+    pub fn split(
+        &self,
+        costs: impl IntoIterator<Item = (String, CompileCost)>,
+        max_parts: usize,
+    ) -> Option<Vec<Self>> {
+        if self.settings.stop_after.is_some() || self.settings.model_checker.is_some() {
             return None;
         }
-        let sources = self
-            .sources
-            .iter()
-            .map(|(path, source)| (path.display().to_string(), source.content.len()));
-        let selections = self.settings.output_selection.split(sources, max_parts)?;
+        let selections = self.settings.output_selection.split(costs, max_parts)?;
         Some(
             selections
                 .into_iter()
@@ -2707,5 +2710,17 @@ mod tests {
         ] {
             assert_eq!(solver.to_string().parse::<ModelCheckerSolver>(), Ok(solver));
         }
+    }
+
+    #[test]
+    fn split_keeps_model_checker_input_whole() {
+        let mut input = SolcInput::default();
+        input.settings.output_selection =
+            OutputSelection::common_output_selection(["abi".to_string()]);
+        let costs = ["A.sol", "B.sol"].map(|file| (file.to_string(), CompileCost::File(1)));
+        assert_eq!(input.split(costs.clone(), 2).unwrap().len(), 2);
+
+        input.settings.model_checker = Some(ModelCheckerSettings::default());
+        assert!(input.split(costs, 2).is_none());
     }
 }
