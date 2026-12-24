@@ -1346,13 +1346,6 @@ impl PathState {
         self.next_symbol = self.next_symbol.max(check.next_symbol);
         self.svm_returns = std::mem::take(&mut check.svm_returns);
         self.world.merge_check_metadata_from(&check.world);
-        self.take_storage_hooks(check);
-    }
-
-    fn take_storage_hooks(&mut self, other: &mut Self) {
-        self.storage_load_hooks = std::mem::take(&mut other.storage_load_hooks);
-        self.storage_store_hooks = std::mem::take(&mut other.storage_store_hooks);
-        self.mapping_storage_store_hooks = std::mem::take(&mut other.mapping_storage_store_hooks);
     }
 
     pub(crate) fn take_call_outcome_state(&mut self, child: &mut Self) {
@@ -1361,7 +1354,6 @@ impl PathState {
         self.next_symbol = child.next_symbol;
         self.svm_returns = std::mem::take(&mut child.svm_returns);
         self.inherit_branch_target_progress(child);
-        self.take_storage_hooks(child);
         self.mapping_hook_keccak_preimages =
             std::mem::take(&mut child.mapping_hook_keccak_preimages);
         self.recorded_logs = child.recorded_logs.take();
@@ -1391,6 +1383,9 @@ impl PathState {
         self.expected_creates = std::mem::take(&mut other.expected_creates);
         self.call_mocks = std::mem::take(&mut other.call_mocks);
         self.function_mocks = std::mem::take(&mut other.function_mocks);
+        self.storage_load_hooks = std::mem::take(&mut other.storage_load_hooks);
+        self.storage_store_hooks = std::mem::take(&mut other.storage_store_hooks);
+        self.mapping_storage_store_hooks = std::mem::take(&mut other.mapping_storage_store_hooks);
     }
 
     /// Drops logs recorded by a failed call that started with `len` logs in `generation`.

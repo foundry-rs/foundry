@@ -493,7 +493,8 @@ invariant targets, but explicit selector configuration can still target them.
 The callback runs as an ordinary call frame, so it consumes one of the 1024
 protocol call-depth slots; a storage access at the maximum legal call depth
 that would otherwise succeed can have its callback rejected as too deep, which
-propagates as a failure of the storage operation.
+propagates as a failure of the storage operation. Invariant functions and
+`afterInvariant` commit nothing, so hooks that they register end with them.
 
 Aggregate ghosts such as `ghost = ghost - oldValue + newValue` require an
 initialization model consistent with the ghost's starting value. Use
