@@ -367,7 +367,7 @@ const fn next_pc(pc: usize, opcode: u8) -> usize {
 ///
 /// Counts how often each basic block of a contract's bytecode ran. A block starts at the first
 /// instruction of the code, at a `JUMPDEST`, or after a `JUMPI`, and runs up to the instruction
-/// that [ends](ends_block) it or to the next `JUMPDEST`. [`Self::instruction_hits`] derives the
+/// that ends it or to the next `JUMPDEST`. [`Self::instruction_hits`] derives the
 /// hits of the instructions.
 #[derive(Clone, Debug)]
 pub struct HitMap {
