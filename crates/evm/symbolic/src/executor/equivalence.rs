@@ -165,7 +165,17 @@ impl SymbolicExecutor {
             ignore_out_of_gas: input.ignore_out_of_gas,
         });
         let mut completed_paths = 0;
-        let result = self.run_equivalence_inner(&input, &mut completed_paths);
+        let result = match self.run_equivalence_inner(&input, &mut completed_paths) {
+            Err(err)
+                if err.is_path_limit()
+                    && self.loop_merge.candidate_seen()
+                    && self.config.loop_bound.is_none()
+                    && self.check_timeout().is_ok() =>
+            {
+                self.retry_equivalence_with_merged_loop_exits(&input, err, &mut completed_paths)
+            }
+            result => result,
+        };
         self.equivalence_side_a_calls = None;
         let reads_gas = self.equivalence.take().is_some_and(|mode| mode.reads_gas);
         let stats = self.stats_with_paths(completed_paths);
@@ -192,6 +202,35 @@ impl SymbolicExecutor {
                 reason: err.to_string(),
                 stats,
             },
+        }
+    }
+
+    /// Reruns an equivalence check that exceeded the path limit with pure loop-exit merging
+    /// enabled. The first path-limit error stands unless the second pass proves equivalence or
+    /// finds a counterexample candidate.
+    fn retry_equivalence_with_merged_loop_exits(
+        &mut self,
+        input: &SymbolicEquivalenceInput<'_>,
+        first_err: SymbolicError,
+        completed_paths: &mut usize,
+    ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
+        debug!(completed_paths = *completed_paths, "retrying equivalence with merged loop exits");
+        self.deferred_incomplete = None;
+        if let Some(mode) = &mut self.equivalence {
+            mode.reads_gas = false;
+        }
+        self.loop_merge.set_enabled(true);
+        let mut merged_paths = 0;
+        let merged = self.run_equivalence_inner(input, &mut merged_paths);
+        self.loop_merge.set_enabled(false);
+        *completed_paths += merged_paths;
+        let decided = matches!(&merged, Ok(Some(_)))
+            || (matches!(&merged, Ok(None)) && self.deferred_incomplete.is_none());
+        if decided {
+            merged
+        } else {
+            debug!(merged_paths, "merged loop exits left equivalence check undecided");
+            Err(first_err)
         }
     }
 
