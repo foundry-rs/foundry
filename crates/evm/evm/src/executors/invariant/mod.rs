@@ -57,6 +57,7 @@ use foundry_evm_fuzz::{
 use foundry_evm_traces::{CallTraceArena, SparsedTraceArena};
 use indicatif::ProgressBar;
 use parking_lot::RwLock;
+use passed::PassedChecks;
 use proptest::{
     prelude::Rng,
     test_runner::{RngAlgorithm, TestRng, TestRunner},
@@ -79,6 +80,8 @@ pub use error::{
     handler_edge_fingerprint, handler_site_already_minimal,
 };
 mod campaign;
+
+mod passed;
 
 mod replay;
 pub use replay::{ReplayErrorResult, replay_error, replay_run};
@@ -656,6 +659,8 @@ struct InvariantTestRun<FEN: FoundryEvmNetwork> {
     optimization_value: Option<I256>,
     // For optimization mode: the length of the input prefix that produced the best value.
     optimization_prefix_len: usize,
+    // Checks that later ones of this run can repeat.
+    passed_checks: PassedChecks<FEN>,
 }
 
 /// Recorded call sequence used by corpus feedback and frontier recording.
@@ -708,6 +713,7 @@ impl<FEN: FoundryEvmNetwork> InvariantTestRun<FEN> {
             save_last_run_inputs: false,
             optimization_value: None,
             optimization_prefix_len: 0,
+            passed_checks: PassedChecks::default(),
         }
     }
 
@@ -2498,9 +2504,9 @@ pub(crate) fn call_after_invariant_function<FEN: FoundryEvmNetwork>(
     to: Address,
 ) -> Result<(RawCallResult<FEN>, bool), EvmError<FEN>> {
     let calldata = Bytes::from_static(&IInvariantTest::afterInvariantCall::SELECTOR);
-    let mut call_result =
+    let call_result =
         executor.call_raw_without_fuzz_instrumentation(CALLER, to, calldata, U256::ZERO)?;
-    let success = executor.is_raw_call_mut_success_handler_gate(to, &mut call_result);
+    let success = executor.is_raw_call_success_handler_gate(to, &call_result);
     Ok((call_result, success))
 }
 
@@ -2515,9 +2521,9 @@ pub(crate) fn call_invariant_function<FEN: FoundryEvmNetwork>(
     address: Address,
     calldata: Bytes,
 ) -> Result<(RawCallResult<FEN>, bool)> {
-    let mut call_result =
+    let call_result =
         executor.call_raw_without_fuzz_instrumentation(CALLER, address, calldata, U256::ZERO)?;
-    let success = executor.is_raw_call_mut_success_handler_gate(address, &mut call_result);
+    let success = executor.is_raw_call_success_handler_gate(address, &call_result);
     Ok((call_result, success))
 }
 

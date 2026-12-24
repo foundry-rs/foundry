@@ -76,6 +76,8 @@ use std::{
 mod env_overrides;
 pub use env_overrides::EnvOverrideState;
 
+mod repeat;
+
 pub mod analysis;
 pub use analysis::CheatcodeAnalysis;
 
@@ -761,6 +763,12 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     pub skip_host_effects: bool,
     /// Whether a cheatcode with effects outside the EVM was applied or skipped.
     pub had_host_effects: bool,
+    /// Whether the current call may give another result, or has an effect that is lost, if it is
+    /// not run again although nothing it loaded changed.
+    ///
+    /// Set by most cheatcodes, by creating a contract, whose address depends on a nonce, and by
+    /// isolated calls whose loads are not all part of the current call's.
+    pub unrepeatable: bool,
 
     /// Gas metering state.
     pub gas_metering: GasMetering,
@@ -815,6 +823,9 @@ pub struct Cheatcodes<FEN: FoundryEvmNetwork = EthEvmNetwork> {
 
     /// Per-fork opcode environment overrides and their state-snapshot copies.
     pub env_overrides: EnvOverrideState,
+
+    /// Whether `vm.setBlockhash` ever ran, after which a `BLOCKHASH` can change within a block.
+    pub block_hashes_set: bool,
 
     /// Per-state-snapshot copies of [`Self::fork_block_number_override`].
     pub fork_block_number_override_snapshots: HashMap<U256, Option<u64>>,
@@ -935,6 +946,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             failure_provenance: Default::default(),
             skip_host_effects: false,
             had_host_effects: false,
+            unrepeatable: false,
             gas_metering: Default::default(),
             gas_snapshots: Default::default(),
             pc: Default::default(),
@@ -956,6 +968,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             fixed_gas_limit: None,
             execution_evm_version: None,
             env_overrides: Default::default(),
+            block_hashes_set: false,
             fork_block_number_override_snapshots: Default::default(),
             in_isolation_context: false,
             isolation_env: None,
@@ -1328,10 +1341,13 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // ensure the caller is allowed to execute cheatcodes,
         // but only if the backend is in forking mode
         let db = backend.backend();
-        db.ensure_cheatcode_access_forking_mode(&caller)?;
-        if interp.message().depth < message.depth {
-            db.ensure_cheatcode_access_forking_mode(&interp.message().code_address)?;
+        let mut access = db.ensure_cheatcode_access_forking_mode(&caller);
+        if access.is_ok() && interp.message().depth < message.depth {
+            access = db.ensure_cheatcode_access_forking_mode(&interp.message().code_address);
         }
+        // The caller can gain access before the call is run again.
+        self.unrepeatable |= access.is_err();
+        access?;
 
         let result = apply_dispatch(
             &decoded,
@@ -1362,6 +1378,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         gas: &mut GasTracker,
     ) -> Result {
         let caller = message.caller;
+        self.unrepeatable = true;
 
         // ensure the caller is allowed to execute cheatcodes,
         // but only if the backend is in forking mode
@@ -2922,6 +2939,7 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         let curr_depth = usize::from(input.depth);
         let creator = self.take_create_creator(interp, input);
         let is_root = curr_depth == self.root_depth;
+        self.unrepeatable = true;
         self.native_value_revert = None;
         self.start_created_accounts_frame(is_root, CreatedAccountsFrameKind::Create, curr_depth);
         self.unexpected_native_value |=
@@ -4147,6 +4165,7 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     if let spec::Status::Deprecated(replacement) = cheat.status {
         ccx.state.deprecated.insert(cheatcode_signature(cheat), replacement);
     }
+    ccx.state.unrepeatable |= !repeat::is_repeatable(calls, cheat);
 
     // Monomorphized dispatch: calls apply_full directly, no trait objects.
     macro_rules! dispatch {

@@ -1645,6 +1645,14 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             cheats.in_isolation_context = false;
             cheats.isolation_env = None;
             cheats.root_call_target = root_call_target;
+            // The running transaction only loads what is still warm of the nested one, so not the
+            // slots that only reverted calls accessed.
+            cheats.unrepeatable |= executed.as_ref().map_or(true, |executed| {
+                executed
+                    .pending_state
+                    .account_changes()
+                    .any(|account| account.storage.slots.values().any(|slot| !slot.is_warm))
+            });
         }
 
         // Other errors, such as a nonce overflow, also reject transactions without value. Custom
