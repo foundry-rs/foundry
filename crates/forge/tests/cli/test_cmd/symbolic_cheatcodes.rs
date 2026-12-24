@@ -4130,6 +4130,17 @@ contract SymbolicAddressAlias is Test {
         assert(uint256(vm.load(address(uint160(y % 8 + 0x2000)), 0)) != 5);
     }
 
+    // A balance or a nonce gives the account a code hash, whichever expression of its address
+    // wrote it.
+    function checkComputedAddressWriteChangesCodehash(uint256 x, uint256 y) public {
+        address a = address(uint160(x % 8 + 0x2000));
+        address b = address(uint160(y % 8 + 0x3000));
+        vm.assume(a.codehash == 0 && b.codehash == 0);
+        vm.deal(address(uint160((x + 8) % 8 + 0x2000)), 5);
+        vm.setNonce(address(uint160((y + 8) % 8 + 0x3000)), 5);
+        assert(a.codehash == 0 || b.codehash == 0);
+    }
+
     // An alias without state of its own must not shadow the real account it may denote.
     function checkPrankPreservesBalance(uint256 x) public {
         vm.deal(address(0x2000), 5);
@@ -4152,6 +4163,19 @@ contract SymbolicAddressAlias is Test {
         vm.stopPrank();
         vm.assume(a.code.length < 2);
         assert(address(uint160((x + 8) % 8 + 0x2000)).code.length != 1);
+    }
+
+    // Reading a free address does not turn the account that stands for it into one that another
+    // free address may name.
+    function checkReadsAddNoAccounts(address a, address b, address c) public {
+        vm.assume(a != b && a != c);
+        uint256 before = b.balance;
+        vm.assume(b.code.length == 0);
+        assembly {
+            extcodecopy(c, 0, 0, 1)
+        }
+        vm.deal(a, 5);
+        assert(b.balance == before && c.balance != 5);
     }
 }
 "#,
@@ -4489,16 +4513,18 @@ contract SymbolicPrankDelegateCall is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 8 tests for test/SymbolicAddressAlias.t.sol:SymbolicAddressAlias
+Ran 10 tests for test/SymbolicAddressAlias.t.sol:SymbolicAddressAlias
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkCodeReadPreservesCode(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkComputedAddressDealIsVisible(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkComputedAddressStoreIsVisible(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkComputedAddressWriteChangesCodehash(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealMayTargetKnownAccount(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkDealPreservesCode(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x5b3b1d1100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 args=[0x0000000000000000000000000000000000000000, 0x0000000000000000000000000000000000000000]] checkDealsMayTargetOneAccount(address,address) ([METRICS])
 [PASS] checkDistinctDealsAreIndependent(address,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[..]] checkPrankPreservesBalance(uint256) ([METRICS])
-Suite result: FAILED. 1 passed; 7 failed; 0 skipped; [ELAPSED]
+[PASS] checkReadsAddNoAccounts(address,address,address) ([METRICS])
+Suite result: FAILED. 2 passed; 8 failed; 0 skipped; [ELAPSED]
 
 Ran 16 tests for test/SymbolicPrankedAddress.t.sol:SymbolicPrankedAddress
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkDealtBalanceBeforeDeployment(address) ([METRICS])

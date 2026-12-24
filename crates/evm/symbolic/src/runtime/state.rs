@@ -3515,6 +3515,9 @@ pub(crate) struct SymbolicWorldState {
     /// clear, since a read made while the code was in place may still be held in a local.
     code_write_history: HashSet<Address>,
     existing_accounts: HashSet<Address>,
+    /// Accounts that stand for a symbolic address, also one that a query loaded without an alias.
+    /// No other symbolic address names such an account.
+    representative_accounts: HashSet<Address>,
     destroyed_accounts: HashSet<Address>,
     pending_selfdestructs: HashSet<Address>,
     arbitrary_storage_accounts: HashMap<Address, bool>,
@@ -4106,8 +4109,17 @@ impl SymbolicWorld {
         if let Some((_, address)) = self.alias_entry(&expr) {
             return address;
         }
-        let address = expr.representative_symbolic_address();
+        let address = self.representative_account(&expr);
         Arc::make_mut(&mut self.state).symbolic_address_aliases.insert(expr, address);
+        address
+    }
+
+    /// Returns the account that stands for the symbolic address word `expr` and records it as one.
+    fn representative_account(&mut self, expr: &SymExpr) -> Address {
+        let address = expr.representative_symbolic_address();
+        if !self.representative_accounts.contains(&address) {
+            Arc::make_mut(&mut self.state).representative_accounts.insert(address);
+        }
         address
     }
 
@@ -6194,7 +6206,7 @@ impl SymbolicWorld {
 
         let default_account = self
             .resolve_address(&address_expr)
-            .unwrap_or_else(|| address_expr.representative_symbolic_address());
+            .unwrap_or_else(|| self.representative_account(&address_expr));
         let mut result = if self.is_unknown_account(cx, executor, default_account)? {
             self.unknown_code_value(
                 cx,
@@ -6302,7 +6314,7 @@ impl SymbolicWorld {
     ) -> Result<SymExpr, SymbolicError> {
         let queried = address_expr.clone().address_operand(cx);
         let mut current_balance: Option<SymExpr> = None;
-        self.select_symbolic_code_account(
+        let mut hash = self.select_symbolic_code_account(
             cx,
             executor,
             address_expr,
@@ -6318,7 +6330,30 @@ impl SymbolicWorld {
                 };
                 world.unknown_codehash_raw(cx, executor, word, account, &balance)
             },
-        )
+        )?;
+        let queried = self.canonical_alias_word(&queried).address_operand(cx);
+        if self.symbolic_accounts || self.resolve_address(&queried).is_some() {
+            return Ok(hash);
+        }
+        // An account without code also exists where another address word gave it a balance or a
+        // nonce.
+        let own = queried.representative_symbolic_address();
+        for address in self.candidate_addresses(executor, |world, address| {
+            world.balances.contains_key(&address) || world.nonces.contains_key(&address)
+        }) {
+            if address == own
+                || self.written_code.contains(&address)
+                || self.symbolic_word_for_address(address).is_none()
+            {
+                continue;
+            }
+            let named = self.symbolic_address_condition(cx, &queried, address);
+            let missing = SymBoolExpr::eq_word_const(cx, &hash, U256::ZERO);
+            let condition = SymBoolExpr::and(cx, vec![named, missing]);
+            let existing = self.extcode_hash_for_address(cx, executor, address)?;
+            hash = SymExpr::ite(cx, condition, existing, hash);
+        }
+        Ok(hash)
     }
 
     pub(crate) fn extcode_bytes_word(
@@ -6338,7 +6373,7 @@ impl SymbolicWorld {
         }
 
         let expr = address_expr;
-        let representative = expr.representative_symbolic_address();
+        let representative = self.representative_account(&expr);
         if self.is_unknown_account(cx, executor, representative)? {
             return Err(SymbolicError::Unsupported("EXTCODECOPY of unknown code"));
         }
@@ -6417,7 +6452,7 @@ impl SymbolicWorld {
             return value_for(self, cx, address);
         }
 
-        let representative = address_expr.representative_symbolic_address();
+        let representative = self.representative_account(&address_expr);
         let mut result = value_for(self, cx, representative)?;
         for address in self.candidate_addresses(executor, has_state) {
             let condition = self.symbolic_address_condition(cx, &address_expr, address);
@@ -6508,7 +6543,8 @@ impl SymbolicWorld {
     /// addresses as ordinary accounts and ignores the backend's empty cheatcode account unless
     /// code was explicitly written to it. A representative account only carries the state written
     /// through its expression, so it is a candidate only where `has_state` holds; elsewhere the
-    /// expression may denote a real account whose state must show through.
+    /// expression may denote a real account whose state must show through. A query through a free
+    /// address loads its representative account without an alias.
     fn candidate_addresses(
         &self,
         executor: &ExecutorView<'_>,
@@ -6528,7 +6564,9 @@ impl SymbolicWorld {
                 .copied()
                 .chain((!self.symbolic_accounts).then_some(CHEATCODE_ADDRESS))
                 .filter(|address| {
-                    self.symbolic_word_for_address(*address).is_none() || has_state(self, *address)
+                    (!self.representative_accounts.contains(address)
+                        && self.symbolic_word_for_address(*address).is_none())
+                        || has_state(self, *address)
                 })
                 .collect::<Vec<_>>();
         addresses.sort_unstable();
