@@ -794,9 +794,6 @@ Compiler run successful!
 Ran 5 tests for test/StateDiffProxy.t.sol:StateDiffProxyTest
 [PASS] test_adminAndBeaconSlots() ([GAS])
 Logs:
-  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
-  - nonce diff: 0 → 1
-  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
   
@@ -806,6 +803,9 @@ Logs:
   - state diff:
   @ 0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50 (eip1967.proxy.beacon, address): 0x0000000000000000000000000000000000000000 → 0x00000000000000000000000000000000000bEaC0
   @ 0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103 (eip1967.proxy.admin, address): 0x0000000000000000000000000000000000000000 → 0x00000000000000000000000000000000000A11cE
+  
+  0xdac9037487c61494313C4e5133237D130bAd814d
+  - nonce diff: 0 → 1
   
 
 [PASS] test_createdProxy() ([GAS])
@@ -819,21 +819,21 @@ Logs:
       minted (uint256): 0 → 5
   @ 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc (eip1967.proxy.implementation, address): 0x0000000000000000000000000000000000000000 → 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f
   
-  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
-  contract: test/StateDiffProxy.t.sol:MintLib
-  - nonce diff: 0 → 1
-  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
+  
+  0xdac9037487c61494313C4e5133237D130bAd814d
+  contract: test/StateDiffProxy.t.sol:MintLib
+  - nonce diff: 0 → 1
   
 
 [PASS] test_disjointFacets() ([GAS])
 Logs:
-  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
-  - nonce diff: 0 → 1
-  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
+  
+  0xdac9037487c61494313C4e5133237D130bAd814d
+  - nonce diff: 0 → 1
   
   0xF62849F9A0B5Bf2913b396098F7c7019b51A820a
   contract: test/StateDiffProxy.t.sol:Router
@@ -850,20 +850,20 @@ Logs:
   @ 0x0000000000000000000000000000000000000000000000000000000000000000 (target, address): 0x0000000000000000000000000000000000000000 → 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f
   @ 0x0000000000000000000000000000000000000000000000000000000000000001 (value, uint256): 0 → 3
   
-  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
-  - nonce diff: 0 → 1
-  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
+  
+  0xdac9037487c61494313C4e5133237D130bAd814d
+  - nonce diff: 0 → 1
   
 
 [PASS] test_upgradedProxy() ([GAS])
 Logs:
-  0x41A291673191c9dAE3FB973DFe8Dd760aE4a1881
-  - nonce diff: 0 → 1
-  
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
+  
+  0xdac9037487c61494313C4e5133237D130bAd814d
+  - nonce diff: 0 → 1
   
   0xF62849F9A0B5Bf2913b396098F7c7019b51A820a
   contract: test/StateDiffProxy.t.sol:ERC1967Proxy
@@ -898,10 +898,6 @@ Compiler run successful!
 Ran 1 test for test/StateDiffProxy.t.sol:StateDiffProxyTest
 [PASS] test_createdProxy() ([GAS])
 Logs:
-  0x2e1240EA8e27065e6D1E90D85f94A80aA545799F
-  contract: test/StateDiffProxy.t.sol:MintLib
-  - nonce diff: 0 → 1
-  
   0x2e234DAe75C793f67A35089C9d99245E1C58470b
   contract: test/StateDiffProxy.t.sol:ERC1967Proxy
   - nonce diff: 0 → 1
@@ -913,6 +909,10 @@ Logs:
   
   0x4e59b44847b379578588920cA78FbF26c0B4956C
   - nonce diff: 1 → 0
+  
+  0xEcf409D3202F9C14Ad68524d737c4aa63bA94bB2
+  contract: test/StateDiffProxy.t.sol:MintLib
+  - nonce diff: 0 → 1
   
 
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
