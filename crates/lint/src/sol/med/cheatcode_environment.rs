@@ -23,7 +23,7 @@ use crate::{
         Severity, SolLint,
         analysis::{
             arg_for_param, cast_bits, dispatched_function, for_each_child, is_cheatcode_address,
-            is_exit_call, loop_update, project_source_indices,
+            is_exit_call, lhs_local_var, loop_update, project_source_indices,
         },
     },
 };
@@ -38,7 +38,7 @@ use solar::{
         ty::TyKind,
     },
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 declare_forge_lint!(
     ENVIRONMENT_READ_ACROSS_MUTATION,
@@ -315,6 +315,8 @@ impl<'ast> ProjectLintPass<'ast> for CheatcodeEnvironment {
                 gcx,
                 contract: func.contract,
                 stack: vec![func.span],
+                reported: HashSet::new(),
+                discard_root_returns: func.modifiers.is_empty() && func.returns.is_empty(),
                 remaining: MAX_STEPS,
             };
             let initial = State { return_parameters: func.returns.to_vec(), ..State::default() };
@@ -332,6 +334,8 @@ struct Checker<'a, 'ast, 'gcx> {
     gcx: Gcx<'gcx>,
     contract: Option<hir::ContractId>,
     stack: Vec<Span>,
+    reported: HashSet<(Span, Span)>,
+    discard_root_returns: bool,
     remaining: usize,
 }
 
@@ -391,8 +395,12 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
         if !self.step() || state.flow == Flow::Halt {
             return Value::default();
         }
+        // Multiple iterations can carry the same source diagnostic with distinct origins.
         for read in &state.seen.reads {
-            if read.environment == environment && read.changed.is_some() {
+            if read.environment == environment
+                && let Some(change) = read.changed
+                && self.reported.insert((read.span, change.span))
+            {
                 self.emit(*read);
             }
         }
@@ -480,17 +488,13 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
         states
     }
 
-    /// Measure progress without evaluating the loop condition or its side effects again.
+    /// Read a counted loop's bounds without repeating condition side effects.
     fn loop_distance(&self, cond: &Expr<'_>, state: &State) -> Option<usize> {
         let ExprKind::Binary(lhs, op, rhs) = &cond.peel_parens().kind else { return None };
-        let value = |expr: &Expr<'_>| {
-            if let Some(id) = self.gcx.resolved_variable(expr)
-                && let Some(local) = state.locals.get(&id)
-            {
-                let Scalar::Uint(n) = local.scalar? else { return None };
-                return Some(n);
-            }
-            self.gcx.const_eval().eval_int(expr).ok()?.as_u256()
+        let value = |e| match self.gcx.resolved_variable(e).and_then(|id| state.locals.get(&id)) {
+            Some(Value { scalar: Some(Scalar::Uint(n)), .. }) => Some(*n),
+            Some(_) => None,
+            None => self.gcx.const_eval().eval_int(e).ok()?.as_u256(),
         };
         let (lo, hi) = match op.kind {
             BinOpKind::Lt | BinOpKind::Le => (lhs, rhs),
@@ -543,7 +547,19 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
                 let known = self.expr(cond, &mut state).scalar.and_then(Scalar::as_bool);
                 let mut states = Vec::new();
                 if known != Some(false) {
-                    states.extend(self.stmt(then, state.clone(), continuation));
+                    let mut taken = state.clone();
+                    // Remember the local flag on each path until the next assignment.
+                    let (flag, negated) = match &cond.peel_parens().kind {
+                        ExprKind::Unary(op, inner) if op.kind == UnOpKind::Not => (*inner, true),
+                        _ => (*cond, false),
+                    };
+                    if known.is_none()
+                        && let Some(id) = lhs_local_var(self.gcx, flag)
+                    {
+                        taken.locals.entry(id).or_default().scalar = Some(Scalar::Bool(!negated));
+                        state.locals.entry(id).or_default().scalar = Some(Scalar::Bool(negated));
+                    }
+                    states.extend(self.stmt(then, taken, continuation));
                 }
                 if known != Some(true) {
                     states.extend(otherwise.map_or_else(
@@ -555,21 +571,12 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
             }
             StmtKind::Loop(body, source) => {
                 // HIR includes the loop condition and its break edge in the body.
-                let condition = match body.stmts {
-                    [Stmt { kind: StmtKind::If(cond, _, Some(otherwise)), .. }]
-                        if !matches!(source, hir::LoopSource::DoWhile)
-                            && matches!(otherwise.kind, StmtKind::Break) =>
-                    {
-                        Some(*cond)
-                    }
-                    _ => None,
-                };
-                let reads = state.seen.reads.len();
                 let mut previous = None;
+                let start = self.remaining;
                 let mut active = vec![state];
                 let mut exits = Vec::new();
                 for round in 1.. {
-                    let before = self.remaining;
+                    let paths = active.len();
                     let iteration = self.block(body.stmts, active, continuation);
                     active = Vec::new();
                     for mut state in iteration {
@@ -586,36 +593,43 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
                                     active.push(state);
                                 }
                             }
-                            _ => exits.push(state),
+                            // A completed path only needs a slot if a caller, modifier or
+                            // return value still depends on it.
+                            Flow::Halt => {}
+                            Flow::Return if self.discard_root_returns && self.stack.len() == 1 => {}
+                            Flow::Return => exits.push(state),
                         }
                     }
                     active.truncate(MAX_PATHS);
                     exits.truncate(MAX_PATHS);
-                    if active.is_empty() {
+
+                    // Extend only when paths agree on progress and stop multiplying.
+                    // Average the cost so a single expensive branch does not end the loop.
+                    let cost = (start - self.remaining).div_ceil(round);
+                    if let [state, rest @ ..] = active.as_slice()
+                        && active.len() + exits.len() <= MAX_PATHS / 2
+                        && !matches!(source, hir::LoopSource::DoWhile)
+                        && let [Stmt { kind: StmtKind::If(cond, _, Some(other)), .. }] = body.stmts
+                        && matches!(other.kind, StmtKind::Break)
+                        && let Some(distance) = self.loop_distance(cond, state)
+                        && rest.iter().all(|s| self.loop_distance(cond, s) == Some(distance))
+                        && previous.replace(distance).is_some_and(|last| distance < last)
+                        && active.len() <= paths
+                        && distance.saturating_mul(cost) < self.remaining / 2
+                    {
+                        continue;
+                    }
+                    if round >= DEFAULT_LOOP_ITERATIONS || active.is_empty() {
                         break;
                     }
-
-                    // Only extend a single path that advances without accumulating reads.
-                    let distance = match (active.as_slice(), condition) {
-                        ([s], Some(cond)) if exits.is_empty() && s.seen.reads.len() == reads => {
-                            self.loop_distance(cond, s)
-                        }
-                        _ => None,
-                    };
-                    if round >= DEFAULT_LOOP_ITERATIONS {
-                        let Some((n, last)) = distance.zip(previous) else { break };
-                        // Estimate the remaining cost and reserve steps for other paths.
-                        if n >= last
-                            || n.saturating_mul(before - self.remaining) >= self.remaining / 2
-                        {
-                            break;
-                        }
-                    }
-                    previous = distance;
                 }
                 // Check the final for/while condition without executing another body. A loop
                 // exhausted exactly at the iteration budget still reaches following statements.
-                if let Some(cond) = condition {
+                if !matches!(source, hir::LoopSource::DoWhile)
+                    && let [stmt] = body.stmts
+                    && let StmtKind::If(cond, _, Some(otherwise)) = &stmt.kind
+                    && matches!(otherwise.kind, StmtKind::Break)
+                {
                     for mut state in active {
                         let known = self.expr(cond, &mut state).scalar.and_then(Scalar::as_bool);
                         if known != Some(true) && state.flow == Flow::Next {

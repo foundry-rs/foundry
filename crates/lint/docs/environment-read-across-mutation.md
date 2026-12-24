@@ -102,5 +102,5 @@ uint256 saved = block.chainid;
 ## Limitations
 
 The absence of a warning does not guarantee that a raw capture is reliable, including in
-assembly, after complex loops, or when calling cheatcodes through low-level calls. Use getters
-or external helpers when a test needs to retain an environment value across a matching mutation.
+assembly, after complex loops, or with low-level cheatcode calls. Use getters or external helpers
+when a test needs to retain an environment value across a matching mutation.
