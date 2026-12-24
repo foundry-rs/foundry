@@ -2219,19 +2219,29 @@ impl SymbolicExecutor {
         // only because the stateless-prank fast path deferred concrete caller resolution; allow
         // them even when `symbolic_call_targets` is false so callbacks and refunds to a pranked
         // caller keep working (at the cost of candidate fan-out at the callback site rather than
-        // at the outer call).
+        // at the outer call). Any other target needs the option where the codeless call below is
+        // not exact: where an unknown account may answer it, and where the call sends value, which
+        // the balance of an account the run first reads later does not show.
         if !self.config.symbolic_call_targets
             && !pranked_target
             && self.equivalence.is_none()
             && outside_sat
+            && (sends_value || !executor.unknown_accounts_are_empty(&state.block.chain_id))
         {
             return Err(SymbolicError::Unsupported("symbolic CALL target"));
         }
 
+        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         let mut parents = VecDeque::new();
         if outside_sat {
             let mut branch = state.clone();
             branch.constraints = outside_constraints;
+
+            // The codeless call answers no mock and counts for no expected call.
+            let hooked = branch.call_hook_condition(&mut self.cx, &target, &call_input);
+            if self.constraints_with_condition(&branch, hooked)?.1 {
+                return Err(SymbolicError::Unsupported("mocked or expected symbolic CALL target"));
+            }
 
             if matches!(kind, CallKind::DelegateCall) && branch.prank.has_active() {
                 return Err(SymbolicError::Unsupported("symbolic prank delegatecall"));
@@ -2359,7 +2369,6 @@ impl SymbolicExecutor {
             }
         }
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         if let Some(cheatcode_condition) = cheatcode_condition {
             let mut cheatcode_branch = state.clone();
             cheatcode_branch.constraints.push(cheatcode_condition);

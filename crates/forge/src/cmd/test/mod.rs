@@ -1003,7 +1003,7 @@ pub struct TestArgs {
     #[arg(long, env = "FOUNDRY_SYMBOLIC_MAX_CALLDATA_BYTES", value_name = "N")]
     pub symbolic_max_calldata_bytes: Option<u32>,
 
-    /// Expand symbolic external call targets over known deployed contracts.
+    /// Always model a symbolic call to an unknown account as a call to an empty account.
     #[arg(long, env = "FOUNDRY_SYMBOLIC_CALL_TARGETS")]
     pub symbolic_call_targets: bool,
 

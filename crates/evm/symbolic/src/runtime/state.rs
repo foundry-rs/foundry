@@ -2429,6 +2429,31 @@ impl PathState {
             && self.expected_creates.is_empty()
     }
 
+    /// Returns the condition for an expected call or a mock to apply to a call to `target` with
+    /// `calldata`, whatever value and gas the call passes.
+    pub(crate) fn call_hook_condition(
+        &self,
+        cx: &mut SymCx,
+        target: &SymExpr,
+        calldata: &SymBytes,
+    ) -> SymBoolExpr {
+        let hooks = self
+            .expected_calls
+            .iter()
+            .map(|expected| (&expected.callee, &expected.data))
+            .chain(self.call_mocks.iter().map(|mock| (&mock.callee, &mock.data)))
+            .chain(self.function_mocks.iter().map(|mock| (&mock.callee, &mock.data)));
+        let conditions = hooks
+            .filter_map(|(callee, data)| {
+                let data_condition = calldata.prefix_condition(cx, data)?;
+                let callee = callee.clone().address_operand(cx);
+                let callee_condition = SymBoolExpr::eq(cx, callee, target.clone());
+                Some(SymBoolExpr::and(cx, vec![callee_condition, data_condition]))
+            })
+            .collect();
+        SymBoolExpr::or(cx, conditions)
+    }
+
     /// Sets a balance as `vm.deal` does, recording the write so it survives reverts.
     pub(crate) fn set_persistent_balance(
         &mut self,

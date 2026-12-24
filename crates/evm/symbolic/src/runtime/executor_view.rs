@@ -3,7 +3,7 @@ use alloy_primitives::map::B256HashMap;
 use evm2::evm::AccountInfo;
 use foundry_common::contracts::ContractsByArtifact;
 use foundry_evm::{
-    core::backend::Backend,
+    core::{backend::Backend, evm::FoundryEvmFactory},
     fuzz::strategies::LiteralsDictionary,
     inspectors::cheatcodes::{CheatcodesCore, Prank, RecordAccess, StorageHook},
 };
@@ -66,6 +66,8 @@ pub struct ExecutorView<'a> {
     pub(crate) spec_id: SpecId,
     /// Precompiles the configured network adds to those of `spec_id`.
     pub(crate) network_precompiles: Vec<Address>,
+    /// Whether the network and chain that execute calls have exactly the precompiles of `spec_id`.
+    pub(crate) canonical_precompiles: bool,
     pub(crate) chain_id: u64,
     pub(crate) memory_limit: u64,
     /// Gas limit of the calls and deployments the executor runs.
@@ -157,6 +159,18 @@ impl<'a> ExecutorView<'a> {
         let tx = executor.tx();
         let next_snapshot_id = backend.lifecycle().next_snapshot_id().saturating_to::<u64>();
 
+        let spec_id = executor.spec_id().into();
+        let network_precompiles =
+            backend.networks().precompiles(None).into_values().collect::<Vec<_>>();
+        // The provider knows the precompiles of the network's hardfork, but need not list those the
+        // network configures, such as Tempo's.
+        let factory = backend.lifecycle().factory();
+        let mut precompiles = factory.precompiles(evm_env, &factory.evm_ext(evm_env)).addresses();
+        precompiles.sort_unstable();
+        let canonical_precompiles = network_precompiles.is_empty()
+            && precompiles == active_precompile_addresses(spec_id)
+            && !chain_adds_precompiles(evm_env.chain_id());
+
         let account_addresses = backend
             .lifecycle()
             .active()
@@ -167,8 +181,9 @@ impl<'a> ExecutorView<'a> {
 
         Self {
             backend,
-            spec_id: executor.spec_id().into(),
-            network_precompiles: backend.networks().precompiles(None).into_values().collect(),
+            spec_id,
+            network_precompiles,
+            canonical_precompiles,
             chain_id: overrides
                 .and_then(|overrides| overrides.chain_id)
                 .unwrap_or(evm_env.chain_id()),
@@ -287,6 +302,17 @@ impl<'a> ExecutorView<'a> {
     /// pre-Spurious Dragon forks where the EVM imposed no code-size limit.
     pub(crate) fn max_symbolic_code_size(&self) -> Option<usize> {
         (self.spec_id >= SpecId::SPURIOUS_DRAGON).then(|| Version::new(self.spec_id).max_code_size)
+    }
+
+    /// Returns whether an account the run does not know, and that is no precompile of `spec_id`, is
+    /// empty in a concrete run. A fork may have code there, and the network or the chain a
+    /// precompile. `chain_id` is the path's chain ID, which `vm.chainId` changes for later calls.
+    pub(crate) fn unknown_accounts_are_empty(&self, chain_id: &SymExpr) -> bool {
+        self.active_fork_id.is_none()
+            && self.canonical_precompiles
+            && chain_id
+                .as_const()
+                .is_some_and(|chain_id| !chain_adds_precompiles(chain_id.saturating_to()))
     }
 
     /// Returns the inputs of the 32- and 64-byte Keccak hashes setup computed, by hash.

@@ -1,4 +1,7 @@
-use super::symbolic_helpers::{assert_symbolic, assert_symbolic_witness, symbolic_contract};
+use super::symbolic_helpers::{
+    assert_symbolic, assert_symbolic_witness, symbolic_contract, symbolic_test,
+};
+use anvil::{NodeConfig, spawn};
 use foundry_test_utils::{forgetest_init, snapbox::IntoData, str, util::OutputExt};
 
 /// Asserts that none of `reasons`, unsupported-feature messages, appear in `stdout`.
@@ -913,8 +916,8 @@ Ran 2 tests for test/SymbolicTargetFailureState.t.sol:SymbolicTargetFailureState
 Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test for test/SymbolicTargetDefaultOff.t.sol:SymbolicTargetDefaultOff
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkTarget(address) ([METRICS])
-Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkTarget(address) ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 6 tests for test/SymbolicSvmCreateCalldata.t.sol:SymbolicSvmCreateCalldata
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmCreateCalldataAddressNoBackdoor() ([METRICS])
@@ -2541,4 +2544,117 @@ Suite result: FAILED. 3 passed; 10 failed; 0 skipped; [ELAPSED]
 "#]]
         .unordered(),
     );
+}
+
+// Without a fork, a symbolic CALL target that is no account the run knows is an empty account,
+// unless the network or the chain has a precompile there. The run stays incomplete where the call
+// sends it value, which a balance read at a concrete address would miss, and where an expected call
+// or a mock may apply to it.
+#[forgetest_init]
+async fn symbolic_call_target_may_be_an_unknown_account(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnknownTarget.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Registry {
+    mapping(address => bool) public pinged;
+
+    function ping(address account) external returns (bool ok) {
+        (ok,) = account.call("");
+        pinged[account] = ok;
+    }
+}
+
+contract Answer {
+    fallback() external {
+        assembly {
+            return(0, 32)
+        }
+    }
+}
+
+contract SymbolicUnknownTarget is Test {
+    Registry registry = new Registry();
+    Answer answer = new Answer();
+
+    function checkRegistry(address target) public {
+        bool ok = registry.ping(target);
+        assert(registry.pinged(target) == ok);
+    }
+
+    // Some precompiles fail on empty input.
+    function checkCodelessTargetAccepts(address target) public {
+        vm.assume(target.code.length == 0 && target != CONSOLE);
+        assert(registry.ping(target));
+    }
+
+    function checkUnknownAccountAccepts(address target) public {
+        assumeUnknownAccount(target);
+        assert(registry.ping(target));
+    }
+
+    // `ArbSys.arbBlockNumber()` at 0x64.
+    function checkArbitrum(address target) public {
+        vm.chainId(42161);
+        vm.assume(target == address(0x64) || target == address(0xBEEF));
+        (, bytes memory ret) = target.call(hex"a3b1b31d");
+        assert(ret.length == 0);
+    }
+
+    // The target may be 0xBEEF.
+    function checkValue(address target) public {
+        assumeUnknownAccount(target);
+        (bool ok,) = target.call{value: 1}("");
+        assert(!ok || address(0xBEEF).balance == 0);
+    }
+
+    function checkExpectedCall(address target) public {
+        assumeUnknownAccount(target);
+        vm.expectCall(target, "", 0);
+        registry.ping(target);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkMockedFunction(address target) public {
+        assumeUnknownAccount(target);
+        vm.mockFunction(address(0xBEEF), address(answer), hex"01020304");
+        (, bytes memory ret) = target.call(hex"01020304");
+        assert(ret.length == 0);
+    }
+
+    function assumeUnknownAccount(address account) internal view {
+        vm.assume(uint160(account) > 0x1000 && account.code.length == 0 && account != CONSOLE);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("^SymbolicUnknownTarget$"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 7 tests for test/SymbolicUnknownTarget.t.sol:SymbolicUnknownTarget
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkArbitrum(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x0000000000000000000000000000000000000009]] checkCodelessTargetAccepts(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkExpectedCall(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkMockedFunction(address) ([METRICS])
+[PASS] checkRegistry(address) ([METRICS])
+[PASS] checkUnknownAccountAccepts(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkValue(address) ([METRICS])
+Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
+...
+"#]],
+    );
+
+    let (_api, handle) = spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+    for args in [&["--fork-url", &endpoint][..], &["--celo"]] {
+        assert_symbolic(cmd.forge_fuse().args(symbolic_test("checkRegistry")).args(args))
+            .failure()
+            .stdout_eq(str![[r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkRegistry(address) [..]([METRICS])
+...
+"#]]);
+    }
 }

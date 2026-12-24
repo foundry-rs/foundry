@@ -1,5 +1,7 @@
 use super::*;
 use evm2::interpreter::gas::CALL_STIPEND;
+use foundry_config::Chain;
+use foundry_evm::core::evm::bsc_p256;
 
 /// Order of the secp256k1 curve, the exclusive bound of a valid signature scalar.
 const SECP256K1_ORDER: U256 =
@@ -38,6 +40,12 @@ pub(crate) fn active_precompile_addresses(spec_id: SpecId) -> Vec<Address> {
 /// Returns whether `address` is a canonical precompile active under `spec_id`.
 pub(crate) fn is_precompile_for_spec(address: Address, spec_id: SpecId) -> bool {
     active_precompiles(spec_id).as_map().contains(&address)
+}
+
+/// Returns whether a chain itself, not its network, adds a precompile to those of the hardfork:
+/// ArbSys on Arbitrum, or `P256VERIFY` on BSC, which has it from a timestamp on.
+pub(crate) fn chain_adds_precompiles(chain_id: u64) -> bool {
+    Chain::from_id(chain_id).is_arbitrum() || bsc_p256(chain_id, 0).is_some()
 }
 
 /// Returns the most gas a `gasleft()` call gives a precompile in a transaction with `gas_limit`
