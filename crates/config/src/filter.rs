@@ -60,6 +60,19 @@ impl GlobMatcher {
         self.is_match(path) || path.strip_prefix(root).is_ok_and(|path| self.is_match(path))
     }
 
+    /// Returns the directory, relative to the project root, that contains all files this glob can
+    /// match with [`Self::is_match_with_root`].
+    ///
+    /// Returns `None` if the glob is absolute, starts with a wildcard or is a plain file name,
+    /// which matches in any directory.
+    pub fn base_dir(&self) -> Option<&Path> {
+        let glob = self.as_str().trim_start_matches("./");
+        let literal = &glob[..glob.find(['*', '?', '[', '{', '\\']).unwrap_or(glob.len())];
+        let (dir, _) = literal.rsplit_once('/')?;
+        let dir = Path::new(dir);
+        (!dir.as_os_str().is_empty() && dir.is_relative()).then_some(dir)
+    }
+
     /// Returns the `globset::Glob`.
     pub fn glob(&self) -> &globset::Glob {
         self.matcher.glob()
@@ -322,6 +335,27 @@ mod tests {
         assert!(matcher.is_match_with_root(Path::new("src/A.sol"), root));
         assert!(!matcher.is_match_with_root(Path::new("/home/user/project/test/A.sol"), root));
         assert!(!matcher.is_match_with_root(Path::new("/home/user/other/src/A.sol"), root));
+    }
+
+    #[test]
+    fn can_find_the_directory_of_a_glob() {
+        for (glob, dir) in [
+            ("src/A.sol", Some("src")),
+            ("./src/**", Some("src")),
+            ("src/hub/*.sol", Some("src/hub")),
+            ("src/hub*/A.sol", Some("src")),
+            ("src/{hub,spoke}/A.sol", Some("src")),
+            ("src/[!a]/A.sol", Some("src")),
+            ("A.sol", None),
+            ("./A.sol", None),
+            ("*/A.sol", None),
+            ("**/src/A.sol", None),
+            ("{src,lib}/A.sol", None),
+            ("/home/user/project/src/A.sol", None),
+        ] {
+            let matcher = glob.parse::<GlobMatcher>().unwrap();
+            assert_eq!(matcher.base_dir(), dir.map(Path::new), "{glob}");
+        }
     }
 
     #[test]
