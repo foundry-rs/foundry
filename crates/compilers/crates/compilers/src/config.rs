@@ -686,7 +686,9 @@ impl<L: Language> ProjectPathsConfig<L> {
 
     /// Returns the combined set of `Self::read_sources` + `Self::read_tests` + `Self::read_scripts`
     pub fn read_input_files(&self) -> Result<Sources> {
-        Ok(Source::read_all(self.input_files_iter())?)
+        // The parallel read fails with any of the errors, so read again to report the first one.
+        Ok(Source::par_read_all(self.input_files_iter())
+            .or_else(|_| Source::read_all(self.input_files_iter()))?)
     }
 }
 
@@ -1260,6 +1262,26 @@ mod tests {
             config.find_library_ancestor("/root/test/src/Greeter.sol".as_ref()).unwrap(),
             Path::new("/root/test/")
         );
+    }
+
+    #[test]
+    fn read_input_files_returns_the_first_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            ProjectPathsConfig::builder().root(dir.path()).build::<SolcLanguage>().unwrap();
+        config.create_all().unwrap();
+        for i in 0..64 {
+            // Not valid UTF-8.
+            fs::write(config.sources.join(format!("{i}.sol")), [0xff]).unwrap();
+        }
+        // The first file takes the longest to fail.
+        let mut content = vec![b' '; 1 << 22];
+        content.push(0xff);
+        fs::write(config.input_files_iter().next().unwrap(), content).unwrap();
+        let first = Source::read_all(config.input_files_iter()).unwrap_err().to_string();
+        for _ in 0..8 {
+            assert_eq!(config.read_input_files().unwrap_err().to_string(), first);
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ use foundry_compilers_core::{
     error::{Result, SolcError},
     utils::{self, strip_prefix},
 };
+use rayon::prelude::*;
 use semver::Version;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::{
@@ -508,8 +509,6 @@ impl<S: CompilerSettings> CompilerCache<S> {
         Artifact: DeserializeOwned + Send + Sync,
         F: Fn(&Path) -> bool,
     {
-        use rayon::prelude::*;
-
         let artifacts = self
             .files
             .iter()
@@ -533,8 +532,6 @@ impl<S: CompilerSettings> CompilerCache<S> {
     /// [RawBuildInfo]: crate::buildinfo::RawBuildInfo
     #[instrument(skip_all)]
     pub fn read_builds<L: Language>(&self, build_info_dir: &Path) -> Result<Builds<L>> {
-        use rayon::prelude::*;
-
         self.builds
             .par_iter()
             .map(|build_id| {
@@ -1170,12 +1167,13 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         }
 
         // Read all sources, marking entries as dirty on I/O errors.
-        for file in &files {
-            let Ok(source) = Source::read(file) else {
+        let read = files.par_iter().map(|file| (file, Source::read(file))).collect::<Vec<_>>();
+        for (file, source) in read {
+            if let Ok(source) = source {
+                sources.insert(file.clone(), source);
+            } else {
                 self.dirty_sources.insert(file.clone());
-                continue;
-            };
-            sources.insert(file.clone(), source);
+            }
         }
 
         // `self.edges` only contains graph data for in-scope sources, but we are operating on
