@@ -3621,6 +3621,79 @@ contract MockedFunction is SenderInvariant(new Target()) {
     }
 }
 
+// The fuzz campaign decides the status of an invariant whose symbolic run is incomplete. If it
+// passes, a warning says that the invariant is not proven.
+#[forgetest_init]
+fn symbolic_invariant_warns_when_not_proven(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantNotProven.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract KeyHandler is Test {
+    address public last;
+
+    function set(uint256 key) external {
+        last = vm.addr((key >> 8) | 1);
+    }
+}
+
+contract SymbolicInvariantNotProven is Test {
+    KeyHandler handler;
+
+    function setUp() public {
+        handler = new KeyHandler();
+        targetContract(address(handler));
+    }
+
+    function invariant_a() public view {
+        assertTrue(handler.last() != address(handler));
+    }
+
+    function invariant_b() public view {
+        assertTrue(handler.last() != address(this));
+    }
+
+    function invariant_broken() public view {
+        assertEq(handler.last(), address(0));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 0
+    function invariant_proven() public view {
+        assertTrue(handler.last() != address(this));
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicInvariantNotProven")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+[PASS] invariant_a() ([METRICS])
+...
+[PASS] invariant_b() ([METRICS])
+...
+ invariant_broken() ([METRICS])
+...
+[PASS] invariant_proven() ([METRICS])
+...
+"#]])
+        .stderr_eq(str![[r#"
+...
+Warning: invariant_a() is not proven: unsupported symbolic execution feature: symbolic vm.addr
+Warning: invariant_b() is not proven: unsupported symbolic execution feature: symbolic vm.addr
+Warning: Counterexample artifact: [..]/invariant_broken[..]
+Warning: Counterexample artifact: [..]/original__invariant_broken[..]
+
+"#]]);
+}
+
 /// Runs `args`, asserts whether Forge succeeds, and returns the JSON result of `signature`.
 #[track_caller]
 fn json_result<I, A>(cmd: &mut TestCommand, args: I, success: bool, signature: &str) -> Value

@@ -85,6 +85,9 @@ Forge reports symbolic test outcomes as:
 - `FAIL: incomplete symbolic execution (...)`: Forge could not complete the
   search or validate a counterexample for this run. Treat this outcome as "not
   established".
+- `PASS` with the warning `... is not proven: ...`: the symbolic run of an
+  invariant was incomplete, and the invariant fuzz campaign, which then decides
+  the status, found no failure. Treat this outcome as "not established" too.
 
 When `--json` is enabled, each symbolic test result includes a stable
 `symbolic` object in addition to the legacy test fields. The schema lives at
@@ -663,8 +666,10 @@ Supported ABI shapes include:
 
 ## Stateful Symbolic Invariants
 
-When `--symbolic` is enabled, `invariant*` and `statefulFuzz*` functions use a
-bounded symbolic call sequence instead of the normal invariant fuzzer.
+When `--symbolic` is enabled, `invariant*` and `statefulFuzz*` functions first run
+a bounded symbolic call sequence. A replayed counterexample fails the test.
+Otherwise the normal invariant fuzz campaign follows and decides the status, also
+when the symbolic run was incomplete.
 Each selected symbolic invariant runs in a separate campaign with its own inline
 configuration, result, and counterexample replay.
 
