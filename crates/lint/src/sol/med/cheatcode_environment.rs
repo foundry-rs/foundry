@@ -8,6 +8,7 @@
 //! has a separate EVM frame and its return data is already materialized.
 //! Helper returns with different read origins or cheatcode receivers are discarded to avoid
 //! combining components from mutually exclusive outcomes.
+//! Conditional expressions discard differing branch values, even when only scalars differ.
 //!
 //! This analysis runs before optimization and never changes executable code. Cheatcodes are
 //! recognized by their resolved signature and constant receiver address, including local aliases
