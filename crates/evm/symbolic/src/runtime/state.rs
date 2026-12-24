@@ -4512,6 +4512,12 @@ impl SymbolicWorld {
         })
     }
 
+    /// Returns the word of `address`: the symbolic one it stands for, or its own.
+    fn word_for_address(&self, cx: &mut SymCx, address: Address) -> SymExpr {
+        self.symbolic_word_for_address(address)
+            .unwrap_or_else(|| SymExpr::constant(cx, address_word(address)))
+    }
+
     /// Returns the condition under which `expr` denotes the account at `address`. A
     /// representative account stands for its symbolic address expression, not for its
     /// placeholder address, and for a guarded word only where that word names none of the
@@ -5436,9 +5442,7 @@ impl SymbolicWorld {
         address: Address,
     ) -> Result<SymExpr, SymbolicError> {
         let balance = self.balance_word_for_address(cx, executor, address)?;
-        let word = self
-            .symbolic_word_for_address(address)
-            .unwrap_or_else(|| SymExpr::constant(cx, address_word(address)));
+        let word = self.word_for_address(cx, address);
         self.add_unknown_balance_change(cx, executor, word, address, balance)
     }
 
@@ -5467,7 +5471,7 @@ impl SymbolicWorld {
         account: Address,
         balance: SymExpr,
     ) -> Result<SymExpr, SymbolicError> {
-        if self.unknown_account_changes.iter().all(|(caller, _)| *caller == account) {
+        if !self.may_have_unknown_balance_change(account) {
             return Ok(balance);
         }
         let change =
@@ -5476,6 +5480,29 @@ impl SymbolicWorld {
                 Ok(world.unknown_account_word(cx, "balance_change", account, zero, None))
             })?;
         Ok(SymExpr::binop(cx, SymBinOp::Add, balance, change))
+    }
+
+    /// Returns whether a call into unknown code may have changed the balance of `account`. Its
+    /// entry in `balances` leaves the change out, so it wraps below zero once the change is
+    /// spent.
+    fn may_have_unknown_balance_change(&self, account: Address) -> bool {
+        self.unknown_account_changes.iter().any(|(caller, _)| *caller != account)
+    }
+
+    /// Sets the balance of the self-destructing `address` to zero, including what calls into
+    /// unknown code changed it by.
+    fn clear_balance(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+    ) -> Result<(), SymbolicError> {
+        let word = self.word_for_address(cx, address);
+        let zero = SymExpr::zero(cx);
+        let change = self.add_unknown_balance_change(cx, executor, word, address, zero.clone())?;
+        let balance = SymExpr::binop(cx, SymBinOp::Sub, zero, change);
+        Arc::make_mut(&mut self.state).balances.insert(address, balance);
+        Ok(())
     }
 
     pub(crate) fn set_balance_word(&mut self, address: Address, value: SymExpr) {
@@ -5489,7 +5516,7 @@ impl SymbolicWorld {
     }
 
     /// Moves `value` from `from` to `to`, saturating the recipient's balance at `U256::MAX` when
-    /// `saturate` is set and wrapping it otherwise.
+    /// `saturate` is set and unknown code did not change it, and wrapping it otherwise.
     pub(crate) fn transfer(
         &mut self,
         cx: &mut SymCx,
@@ -5505,7 +5532,7 @@ impl SymbolicWorld {
         let from_balance = self.balance_word_for_address(cx, executor, from)?;
         let to_balance = self.balance_word_for_address(cx, executor, to)?;
         let from_balance = SymExpr::binop(cx, SymBinOp::Sub, from_balance, value.clone());
-        let to_balance = if saturate {
+        let to_balance = if saturate && !self.may_have_unknown_balance_change(to) {
             SymMemory::saturating_add_word(cx, to_balance, value)
         } else {
             SymExpr::binop(cx, SymBinOp::Add, to_balance, value)
@@ -5599,10 +5626,8 @@ impl SymbolicWorld {
         beneficiary: Address,
     ) -> Result<(), SymbolicError> {
         self.send_selfdestruct_balance(cx, executor, address, beneficiary)?;
-        let zero = SymExpr::zero(cx);
-        let state = Arc::make_mut(&mut self.state);
-        state.balances.insert(address, zero);
-        state.pending_selfdestructs.insert(address);
+        self.clear_balance(cx, executor, address)?;
+        Arc::make_mut(&mut self.state).pending_selfdestructs.insert(address);
         Ok(())
     }
 
@@ -5615,8 +5640,7 @@ impl SymbolicWorld {
         beneficiary: Address,
     ) -> Result<(), SymbolicError> {
         if self.send_selfdestruct_balance(cx, executor, address, beneficiary)? {
-            let zero = SymExpr::zero(cx);
-            Arc::make_mut(&mut self.state).balances.insert(address, zero);
+            self.clear_balance(cx, executor, address)?;
         }
         Ok(())
     }
@@ -5637,7 +5661,11 @@ impl SymbolicWorld {
         let beneficiary_balance = self.balance_word_for_address(cx, executor, beneficiary)?;
         // Symbolic balances are treated as possibly non-zero, matching transfer's
         // account-existence approximation.
-        let beneficiary_balance = SymMemory::saturating_add_word(cx, beneficiary_balance, balance);
+        let beneficiary_balance = if self.may_have_unknown_balance_change(beneficiary) {
+            SymExpr::binop(cx, SymBinOp::Add, beneficiary_balance, balance)
+        } else {
+            SymMemory::saturating_add_word(cx, beneficiary_balance, balance)
+        };
         self.set_balance_word(beneficiary, beneficiary_balance);
         Ok(true)
     }
@@ -5869,6 +5897,39 @@ impl SymbolicWorld {
         word
     }
 
+    /// Returns [`Self::unknown_account_word`] for a property of the code of `account`. Without code
+    /// it can only get some if its nonce is zero, as contract creation fails otherwise.
+    fn unknown_code_word(
+        &mut self,
+        cx: &mut SymCx,
+        name: &str,
+        word: &SymExpr,
+        account: Address,
+        initial: SymExpr,
+    ) -> SymExpr {
+        let has_nonce = self
+            .non_empty_nonce_words
+            .clone()
+            .into_iter()
+            .map(|active| {
+                let active = active.address_operand(cx);
+                SymBoolExpr::eq(cx, word.clone(), active)
+            })
+            .collect();
+        let has_nonce = SymBoolExpr::or(cx, has_nonce);
+        if has_nonce.as_const() == Some(true) {
+            return initial;
+        }
+        let current =
+            self.unknown_account_word(cx, name, account, initial.clone(), Some("codesize"));
+        if current != initial && has_nonce.as_const() != Some(false) {
+            let no_nonce = has_nonce.not(cx);
+            let same = SymBoolExpr::eq(cx, current.clone(), initial);
+            self.account_constraints.push(SymBoolExpr::or(cx, vec![no_nonce, same]));
+        }
+        current
+    }
+
     fn unknown_codesize_raw(
         &mut self,
         cx: &mut SymCx,
@@ -5877,7 +5938,7 @@ impl SymbolicWorld {
         account: Address,
     ) -> Result<SymExpr, SymbolicError> {
         let size = SymExpr::var(cx, &format!("codesize_{account:?}"));
-        let size = self.unknown_account_word(cx, "codesize", account, size, Some("codesize"));
+        let size = self.unknown_code_word(cx, "codesize", word, account, size);
         if let Some(max) = executor.max_symbolic_code_size() {
             self.account_constraints.push(SymBoolExpr::cmp_word_const(
                 cx,
@@ -5918,8 +5979,7 @@ impl SymbolicWorld {
         let size = self.unknown_codesize_raw(cx, executor, word, account)?;
         let empty_hash = keccak_word(cx, Vec::new());
         let non_empty_hash = SymExpr::var(cx, &format!("codehash_{account:?}"));
-        let non_empty_hash =
-            self.unknown_account_word(cx, "codehash", account, non_empty_hash, Some("codesize"));
+        let non_empty_hash = self.unknown_code_word(cx, "codehash", word, account, non_empty_hash);
         let non_zero = SymBoolExpr::eq_word_const(cx, &non_empty_hash, U256::ZERO).not(cx);
         let non_empty = SymBoolExpr::eq(cx, non_empty_hash.clone(), empty_hash.clone()).not(cx);
         self.account_constraints.push(non_zero);

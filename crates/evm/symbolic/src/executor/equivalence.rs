@@ -673,6 +673,8 @@ impl SymbolicExecutor {
             .unwrap_or_else(|| SymExpr::var(&mut self.cx, "unknown_world_0"));
         let caller_balance =
             state.world.balance_word_for_address(&mut self.cx, executor, caller)?;
+        let spendable =
+            state.world.current_balance_word_for_address(&mut self.cx, executor, caller)?;
         let caller_world = state.world.clone();
 
         let pending_inputs = UnknownCallInputs {
@@ -746,8 +748,10 @@ impl SymbolicExecutor {
             // without running the caller's code, such as by self-destructing.
             let moved = SymExpr::binop(cx, SymBinOp::Mul, value.clone(), success.clone());
             let left = SymExpr::binop(cx, SymBinOp::Sub, caller_balance.clone(), moved.clone());
+            // `left` leaves out what earlier unknown calls changed, so it may be below zero.
+            let spendable = SymExpr::binop(cx, SymBinOp::Sub, spendable, moved.clone());
             let max_value = SymExpr::constant(cx, U256::MAX);
-            let room = SymExpr::binop(cx, SymBinOp::Sub, max_value, left.clone());
+            let room = SymExpr::binop(cx, SymBinOp::Sub, max_value, spendable);
             let ether_fits = SymBoolExpr::cmp(cx, SymCmpOp::Ule, ether_in.clone(), room);
             if !state.constraints.contains(&ether_fits) {
                 state.constraints.push(ether_fits);
