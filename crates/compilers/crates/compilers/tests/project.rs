@@ -1215,10 +1215,30 @@ fn preprocessor_state_preserves_dependency_for_optimized_import() {
 
 #[test]
 fn conservative_dependency_recompiles_after_repeated_sparse_edits() {
-    #[derive(Debug)]
-    struct ConservativeConsumer;
+    assert_recompiles_after_sparse_edits(|_| NativeDependencyState::Conservative, &[2, 3]);
+}
 
-    impl Preprocessor<MultiCompiler> for ConservativeConsumer {
+#[test]
+fn known_dependency_recompiles_after_sparse_edit() {
+    assert_recompiles_after_sparse_edits(
+        |paths| {
+            NativeDependencyState::Known(BTreeSet::from([paths.sources.join("Dependency.sol")]))
+        },
+        &[2],
+    );
+}
+
+/// Edits a native dependency of a contract that does not import it, then compiles the contract.
+fn assert_recompiles_after_sparse_edits(
+    dependency: fn(&ProjectPathsConfig<MultiCompilerLanguage>) -> NativeDependencyState,
+    edits: &[usize],
+) {
+    #[derive(Debug)]
+    struct ReportDependency(
+        fn(&ProjectPathsConfig<MultiCompilerLanguage>) -> NativeDependencyState,
+    );
+
+    impl Preprocessor<MultiCompiler> for ReportDependency {
         fn preprocess(
             &self,
             _: &MultiCompiler,
@@ -1240,17 +1260,14 @@ fn conservative_dependency_recompiles_after_repeated_sparse_edits() {
         ) -> Result<()> {
             let MultiCompilerInput::Solc(input) = input else { return Ok(()) };
             if input.input.sources.contains_key(Path::new("test/Consumer.sol")) {
-                state.update(
-                    paths.root.join("test/Consumer.sol"),
-                    Some(NativeDependencyState::Conservative),
-                );
+                state.update(paths.root.join("test/Consumer.sol"), Some(self.0(paths)));
             }
             Ok(())
         }
     }
 
     let project = TempProject::<MultiCompiler>::dapptools().unwrap();
-    let dependency = project
+    let source = project
         .add_source("Dependency", "pragma solidity ^0.8.0; contract Dependency { uint value = 1; }")
         .unwrap();
     let consumer =
@@ -1258,14 +1275,14 @@ fn conservative_dependency_recompiles_after_repeated_sparse_edits() {
 
     ProjectCompiler::new(project.project())
         .unwrap()
-        .with_preprocessor(ConservativeConsumer)
+        .with_preprocessor(ReportDependency(dependency))
         .compile()
         .unwrap()
         .assert_success();
 
-    for value in [2, 3] {
+    for value in edits {
         fs::write(
-            &dependency,
+            &source,
             format!("pragma solidity ^0.8.0; contract Dependency {{ uint value = {value}; }}"),
         )
         .unwrap();
@@ -1274,7 +1291,7 @@ fn conservative_dependency_recompiles_after_repeated_sparse_edits() {
             Source::read_all([&consumer]).unwrap(),
         )
         .unwrap()
-        .with_preprocessor(ConservativeConsumer)
+        .with_preprocessor(ReportDependency(dependency))
         .compile()
         .unwrap();
         output.assert_success();
@@ -2780,6 +2797,47 @@ fn partial_compile_ignores_out_of_scope_artifacts() {
     assert!(compiled.is_unchanged());
     assert!(compiled.find(&a, "A").is_some());
     assert!(compiled.find(&b, "B").is_none());
+}
+
+// Compiling a source replaces its cache entry, so its importers have to be removed even if they are
+// not part of the compilation. Other changes have to remain visible to later compilations.
+#[test]
+fn partial_compile_does_not_hide_changes() {
+    let mut project = TempProject::<MultiCompiler>::dapptools().unwrap();
+    project.set_solc("0.8.30");
+    let write_base = |value: usize| {
+        let source = format!("pragma solidity ^0.8.0; contract Base {{ uint x = {value}; }}");
+        project.add_source("Base", source).unwrap()
+    };
+    let base = write_base(1);
+    project
+        .add_source(
+            "Derived",
+            "pragma solidity ^0.8.0; import './Base.sol'; contract Derived is Base {}",
+        )
+        .unwrap();
+    let other = project.add_source("Other", "pragma solidity ^0.8.0; contract Other {}").unwrap();
+    let compiled = |output: ProjectCompileOutput| {
+        output.assert_success();
+        output.compiled_artifacts().values().flat_map(BTreeMap::keys).cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(compiled(project.compile().unwrap()), ["Base", "Derived", "Other"]);
+
+    write_base(2);
+    assert!(compiled(project.project().compile_file(&other).unwrap()).is_empty());
+    assert_eq!(compiled(project.compile().unwrap()), ["Base", "Derived"]);
+
+    write_base(3);
+    assert_eq!(compiled(project.project().compile_file(&base).unwrap()), ["Base"]);
+    assert_eq!(compiled(project.compile().unwrap()), ["Derived"]);
+
+    // This removes the entry of the missing source, but not the entry of its importer.
+    fs::remove_file(&base).unwrap();
+    assert!(compiled(project.project().compile_file(&other).unwrap()).is_empty());
+    write_base(4);
+    assert_eq!(compiled(project.project().compile_file(&base).unwrap()), ["Base"]);
+    assert_eq!(compiled(project.compile().unwrap()), ["Derived"]);
+    assert!(compiled(project.compile().unwrap()).is_empty());
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
