@@ -2616,6 +2616,18 @@ pub(crate) fn symbolic_hash_word_with_len(
     SymExpr::hash_symbol(cx, name, algorithm, std::iter::once(len).chain(bytes).collect())
 }
 
+/// Returns the unknown value of `function` at `inputs`, which is the same for equal inputs. Values
+/// at different inputs may be equal, and any value may be zero.
+pub(crate) fn unknown_function_word(
+    cx: &mut SymCx,
+    function: &'static str,
+    inputs: Vec<SymExpr>,
+) -> SymExpr {
+    let bytes = inputs.into_iter().flat_map(|input| input.into_byte_exprs(cx)).collect::<Vec<_>>();
+    let len = SymExpr::constant(cx, U256::from(bytes.len()));
+    symbolic_hash_word_with_len(cx, function, bytes, len)
+}
+
 /// Returns the CREATE2 address of `initcode`. `size` is the symbolic size of an `initcode` padded
 /// up to its bound, or `None` when `initcode` holds exactly the bytes the address hashes.
 pub(crate) fn create2_address_word(

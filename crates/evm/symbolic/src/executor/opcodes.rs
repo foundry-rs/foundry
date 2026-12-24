@@ -1446,6 +1446,16 @@ impl SymbolicExecutor {
                 .clone();
                 state.stack.push(value)?;
             }
+            opcode::BLOBHASH if let Some(mode) = &mut self.equivalence => {
+                mode.reads_blob_hashes = true;
+                let index = state.stack.pop()?;
+                let hash = if mode.unknown_transaction {
+                    unknown_function_word(&mut self.cx, "blobhash", vec![index])
+                } else {
+                    SymExpr::zero(&mut self.cx)
+                };
+                state.stack.push(hash)?;
+            }
             opcode::BLOBHASH => {
                 let index = state.stack.pop()?;
                 let index = state.expect_constrained_word(

@@ -527,6 +527,39 @@ Explored [..]
 }
 
 #[forgetest]
+fn equivalence_treats_blob_hashes_as_unknown(prj: _, cmd: _) {
+    // Return `blobhash(0)`, `blobhash(1)`, and `blobhash(calldataload(0))`.
+    let first_hash = "0x5f495f5260205ff3";
+    let second_hash = "0x6001495f5260205ff3";
+    let hash_at_input = "0x5f35495f5260205ff3";
+    let zero = "0x60205ff3";
+    // The transaction may carry blobs, but replay has none.
+    for (code_a, code_b) in [(first_hash, zero), (hash_at_input, zero), (first_hash, second_hash)] {
+        equivalence(&mut cmd, code_a, code_b, &[]).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it depends on blob hashes
+
+"#]]);
+    }
+    // Both codes read the same hash, also at an index that is only equal on a path:
+    // `blobhash(calldataload(0) == calldataload(32) ? calldataload(32) : calldataload(0))`.
+    assert_equivalent(&mut cmd, first_hash, "0x5b5f495f5260205ff3", &[]);
+    let hash_at_equal_input = "0x602035805f3514600d57505f355b495f5260205ff3";
+    assert_equivalent(&mut cmd, hash_at_input, hash_at_equal_input, &[]);
+    // `blobhash(0) + (calldataload(0) == 5)` against `2 * blobhash(0)` differs without blobs too,
+    // which replay confirms.
+    let out = not_equivalent(
+        &mut cmd,
+        "0x5f356005145f49015f5260205ff3",
+        "0x5f495f49015f5260205ff3",
+        &["--calldata-lengths", "32"],
+    );
+    assert!(out.contains(&format!("calldata 0x{:064x}\n", 5)), "{out}");
+    // Before Cancun the opcode is undefined, like INVALID.
+    prj.update_config(|config| config.evm_version = EvmVersion::Shanghai);
+    assert_equivalent(&mut cmd, first_hash, "0xfe", &[]);
+}
+
+#[forgetest]
 fn equivalence_deletes_self_destructed_accounts(prj: _, cmd: _) {
     // Before Cancun, a self-destructed account is deleted with its storage at transaction end:
     // `sstore(0, 42)` followed by `selfdestruct(address())` against `sstore(0, 42)`, `stop`.

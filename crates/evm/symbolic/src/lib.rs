@@ -534,6 +534,9 @@ pub enum SymbolicEquivalenceResult {
         unknown_calls: usize,
         /// Whether a path read `GAS`, which the model chooses freely.
         reads_gas: bool,
+        /// Whether a path read a blob hash that the model chooses freely, while replay reads zero.
+        /// Such a counterexample is only returned when none exists with zero blob hashes.
+        reads_blob_hashes: bool,
         /// Whether a path read `ORIGIN`, which concrete replay equates to `env.caller`.
         reads_origin: bool,
         /// Whether the counterexample constrains `EXTCODEHASH` of unknown non-empty code to a
@@ -649,8 +652,20 @@ struct EquivalenceMode {
     max_returndata: usize,
     /// Whether a program read GAS, which counterexamples may then depend on.
     reads_gas: bool,
+    /// Whether a program read a blob hash.
+    reads_blob_hashes: bool,
+    /// Whether the transaction's blob hashes are unknown instead of zero, as replay reads them.
+    unknown_transaction: bool,
     /// Leave out inputs on which a program runs out of memory gas.
     ignore_out_of_gas: bool,
+}
+
+impl EquivalenceMode {
+    /// Forgets what the programs read, for another pass over their paths.
+    const fn reset_reads(&mut self) {
+        self.reads_gas = false;
+        self.reads_blob_hashes = false;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

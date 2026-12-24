@@ -138,10 +138,11 @@ impl SymbolicExecutor {
     /// Checks whether two runtime bytecodes behave identically for every modeled input.
     ///
     /// Both codes run at one account from the same symbolic pre-state on shared symbolic calldata
-    /// and a shared symbolic environment: sender, origin, call value, block values, gas price,
-    /// and the balances, code sizes and code hashes of accounts without known code. Each program
-    /// reads its own unconstrained `GAS`. Calls into unknown code are abstracted as one fixed
-    /// unknown function of their inputs, so equal calls of the two programs get equal answers.
+    /// and a shared symbolic environment: sender, origin, call value, block values, gas price, blob
+    /// hashes, and the balances, code sizes and code hashes of accounts without known code. Each
+    /// program reads its own unconstrained `GAS`. Calls into unknown code are abstracted as one
+    /// fixed unknown function of their inputs, so equal calls of the two programs get equal
+    /// answers.
     ///
     /// The programs are equivalent when every pair of feasible paths agrees on success and on
     /// return or revert data and, when both succeed, on the emitted logs and on the storage,
@@ -171,22 +172,31 @@ impl SymbolicExecutor {
             promise_no_reent: input.promise_no_reent,
             max_returndata: input.max_returndata,
             reads_gas: false,
+            reads_blob_hashes: false,
+            unknown_transaction: false,
             ignore_out_of_gas: input.ignore_out_of_gas,
         });
         let mut completed_paths = 0;
-        let result = match self.run_equivalence_inner(&input, &mut completed_paths) {
-            Err(err)
-                if err.is_path_limit()
-                    && self.loop_merge.candidate_seen()
-                    && self.config.loop_bound.is_none()
-                    && self.check_timeout().is_ok() =>
-            {
-                self.retry_equivalence_with_merged_loop_exits(&input, err, &mut completed_paths)
-            }
-            result => result,
-        };
+        let mut result = self.run_equivalence_pass(&input, &mut completed_paths);
+        // A replay has no blob hashes, so the first pass reads them as zero and finds the
+        // differences that a replay confirms. Only programs that agree then and read a blob hash
+        // need the second pass, in which the hashes are unknown.
+        if matches!(result, Ok(None))
+            && self.deferred_incomplete.is_none()
+            && let Some(mode) = &mut self.equivalence
+            && mode.reads_blob_hashes
+        {
+            mode.reset_reads();
+            mode.unknown_transaction = true;
+            let mut unknown_paths = 0;
+            result = self.run_equivalence_pass(&input, &mut unknown_paths);
+            completed_paths += unknown_paths;
+        }
         self.equivalence_side_a_calls = None;
-        let reads_gas = self.equivalence.take().is_some_and(|mode| mode.reads_gas);
+        let mode = self.equivalence.take();
+        let reads_gas = mode.is_some_and(|mode| mode.reads_gas);
+        let reads_blob_hashes =
+            mode.is_some_and(|mode| mode.unknown_transaction && mode.reads_blob_hashes);
         let stats = self.stats_with_paths(completed_paths);
         match result {
             Ok(Some(counterexample)) => SymbolicEquivalenceResult::Counterexample {
@@ -196,6 +206,7 @@ impl SymbolicExecutor {
                 env: Box::new(counterexample.env),
                 unknown_calls: counterexample.unknown_calls,
                 reads_gas,
+                reads_blob_hashes,
                 reads_origin: counterexample.reads_origin,
                 unknown_codehash: counterexample.unknown_codehash,
                 stats,
@@ -214,6 +225,26 @@ impl SymbolicExecutor {
         }
     }
 
+    /// Compares the programs on all of their paths, once more with merged loop exits when the paths
+    /// exceed the limit.
+    fn run_equivalence_pass(
+        &mut self,
+        input: &SymbolicEquivalenceInput<'_>,
+        completed_paths: &mut usize,
+    ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
+        match self.run_equivalence_inner(input, completed_paths) {
+            Err(err)
+                if err.is_path_limit()
+                    && self.loop_merge.candidate_seen()
+                    && self.config.loop_bound.is_none()
+                    && self.check_timeout().is_ok() =>
+            {
+                self.retry_equivalence_with_merged_loop_exits(input, err, completed_paths)
+            }
+            result => result,
+        }
+    }
+
     /// Reruns an equivalence check that exceeded the path limit with pure loop-exit merging
     /// enabled. The first path-limit error stands unless the second pass proves equivalence or
     /// finds a counterexample candidate.
@@ -226,7 +257,7 @@ impl SymbolicExecutor {
         debug!(completed_paths = *completed_paths, "retrying equivalence with merged loop exits");
         self.deferred_incomplete = None;
         if let Some(mode) = &mut self.equivalence {
-            mode.reads_gas = false;
+            mode.reset_reads();
         }
         self.loop_merge.set_enabled(true);
         let mut merged_paths = 0;
