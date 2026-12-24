@@ -1385,6 +1385,17 @@ impl PathState {
         }
     }
 
+    /// Records the revert of a cheatcode or console call to `callee`, which can be the reverter of
+    /// a pending `vm.expectRevert` or `vm.assumeNoRevert`, including one this frame set.
+    pub(crate) fn record_cheatcode_revert(&mut self, callee: Address) {
+        self.first_failed_callee.get_or_insert(callee);
+        self.first_reverted_callee.get_or_insert(callee);
+        self.reverter.get_or_insert(callee);
+        if let Some(assumption) = &mut self.assume_no_revert_next_call {
+            assumption.reverted_by.get_or_insert(callee);
+        }
+    }
+
     pub(crate) fn take_reverted_top_level_effects(&mut self, mut reverted: Self) {
         let recorded_logs_len = self.recorded_logs.as_ref().map_or(0, Vec::len);
         let recorded_logs_generation = self.recorded_logs_generation;

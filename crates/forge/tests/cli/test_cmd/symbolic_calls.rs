@@ -2294,7 +2294,7 @@ contract SymbolicCallKnownAccounts is Test {
     }
 
     function assumeEmptyAccount(address to) internal view {
-        vm.assume(to != address(this) && to != address(vm));
+        vm.assume(to != address(this) && to != address(vm) && to != CONSOLE);
         vm.assume(uint160(to) > 0x1000 && to.code.length == 0);
     }
 }
@@ -2342,7 +2342,8 @@ contract SymbolicCallManyKnownAccounts is Test {
 
     /// forge-config: default.symbolic.symbolic_call_targets = true
     function checkTargetAboveDealtAccounts(address to) public {
-        vm.assume(uint160(to) > 0x200000 && to != address(this) && to.code.length == 0);
+        vm.assume(uint160(to) > 0x200000 && to != address(this) && to != CONSOLE);
+        vm.assume(to.code.length == 0);
         (bool ok,) = to.call{value: 1}("");
         assert(ok);
     }
@@ -2383,4 +2384,123 @@ contract SymbolicCallManyKnownAccounts is Test {
 "#]]
             .unordered(),
         );
+}
+
+// A symbolic CALL or STATICCALL target may name Forge's console, which reverts a call it cannot
+// decode whatever code its address has, and is then the call's reverter. DELEGATECALL runs the
+// console's empty code.
+#[forgetest_init]
+fn symbolic_call_target_may_be_the_console(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicConsoleTarget.t.sol",
+        r#"
+import "forge-std/Test.sol";
+import {VmSafe} from "forge-std/Vm.sol";
+
+contract Caller {
+    function callBack() external returns (bool ok) {
+        (ok,) = msg.sender.call("");
+    }
+
+    function callThenRevert(address to) external {
+        (bool ok,) = to.call("");
+        assert(!ok);
+        revert("late");
+    }
+}
+
+contract SymbolicConsoleTarget is Test {
+    Caller caller;
+
+    function setUp() public {
+        caller = new Caller();
+    }
+
+    function checkPrankedSender(address sender) public {
+        assumeEmptyAccount(sender);
+        vm.prank(sender);
+        assert(caller.callBack());
+    }
+
+    /// forge-config: default.isolate = false
+    function checkLazyPrankedSender(address sender) public {
+        assumeEmptyAccount(sender);
+        vm.prank(sender);
+        assert(caller.callBack());
+    }
+
+    function checkOtherPrankedSender(address sender) public {
+        assumeEmptyAccount(sender);
+        assumeNotForgeAddress(sender);
+        vm.prank(sender);
+        assert(caller.callBack());
+    }
+
+    function checkEtchedTarget(address target) public {
+        assumeEmptyAccount(target);
+        vm.etch(target, hex"00");
+        (bool ok,) = target.call("");
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkStaticTarget(address target) public view {
+        assumeEmptyAccount(target);
+        (bool ok,) = target.staticcall("");
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkDelegateTarget(address target) public {
+        assumeEmptyAccount(target);
+        (bool ok,) = target.delegatecall("");
+        assert(ok);
+    }
+
+    // No hash is assumed to name the console.
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkHashTarget(bytes32 input) public {
+        address target = address(uint160(uint256(keccak256(abi.encode(input)))));
+        assumeEmptyAccount(target);
+        (bool ok,) = target.call("");
+        assert(ok);
+    }
+
+    // The filter names the caller, but the console reverted first.
+    function checkReverter() public {
+        vm.assumeNoRevert(
+            VmSafe.PotentialRevert({
+                reverter: address(caller),
+                partialMatch: false,
+                revertData: abi.encodeWithSignature("Error(string)", "late")
+            })
+        );
+        (, bytes memory err) = address(caller).call(abi.encodeCall(Caller.callThenRevert, (CONSOLE)));
+        assert(keccak256(err) == keccak256("FOUNDRY::ASSUME"));
+    }
+
+    function assumeEmptyAccount(address account) internal view {
+        vm.assume(uint160(account) > 0x1000 && account.code.length == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("^SymbolicConsoleTarget$"))).failure().stdout_eq(
+        str![[r#"
+...
+Ran 8 tests for test/SymbolicConsoleTarget.t.sol:SymbolicConsoleTarget
+[PASS] checkDelegateTarget(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkEtchedTarget(address) ([METRICS])
+[PASS] checkHashTarget(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkLazyPrankedSender(address) ([METRICS])
+[PASS] checkOtherPrankedSender(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkPrankedSender(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[]] checkReverter() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000636F6e736F6c652e6c6f67]] checkStaticTarget(address) ([METRICS])
+Suite result: FAILED. 3 passed; 5 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+        .unordered(),
+    );
 }

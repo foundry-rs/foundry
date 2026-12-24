@@ -4402,8 +4402,8 @@ contract SymbolicFreeAddressWrites is Test {
     }
 
     function checkStorageReadsBackAfterIsPersistent(address a) public {
-        // `vm.etch` reverts on a precompile.
-        vm.assume(uint160(a) > 0x100 && a != address(this) && a != address(vm));
+        // `vm.etch` reverts on a precompile, and the call on the console.
+        vm.assume(uint160(a) > 0x100 && a != address(this) && a != address(vm) && a != CONSOLE);
         // Stores 7 at slot 0.
         vm.etch(a, hex"6007600055");
         vm.isPersistent(a);
@@ -10134,7 +10134,7 @@ contract SymbolicLazyAddressAliasingPass is Test {
     function checkAssumedEqualCallTargetResolves(address a, address b) public {
         vm.assume(a == b);
         vm.assume(a != address(this) && a != address(sink) && a > address(0x200));
-        vm.assume(a.code.length == 0);
+        vm.assume(a.code.length == 0 && a != CONSOLE);
         vm.deal(a, 10);
         (bool ok,) = b.call{value: 3}("");
         assertTrue(ok);

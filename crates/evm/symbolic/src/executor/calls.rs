@@ -1346,7 +1346,7 @@ impl SymbolicExecutor {
             };
             state.return_data = match &error {
                 Some(error) => {
-                    state.first_failed_callee.get_or_insert(HARDHAT_CONSOLE_ADDRESS);
+                    state.record_cheatcode_revert(HARDHAT_CONSOLE_ADDRESS);
                     SymReturnData::from_concrete_bytes(
                         &mut self.cx,
                         error.abi_encode_revert().into(),
@@ -2067,6 +2067,9 @@ impl SymbolicExecutor {
             candidates.push(SYMBOLIC_VM_COMPAT_ADDRESS);
             if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
                 candidates.push(CHEATCODE_ADDRESS);
+            } else if target.address_keccak().is_none() {
+                // No hash is assumed to name Forge's console.
+                candidates.push(HARDHAT_CONSOLE_ADDRESS);
             }
             candidates.extend(active_precompiles(executor.spec_id).as_map().addresses());
         }
