@@ -140,17 +140,18 @@ impl<FEN: FoundryEvmNetwork> Inputs<FEN> {
     }
 }
 
-/// Returns whether two checks loaded and left the same values, apart from nonces. See
-/// [`Backend::has_original_values`](foundry_evm_core::backend::Backend::has_original_values).
+/// Returns whether two checks loaded the same values and left the same storage, apart from nonces.
+/// See [`Backend::has_original_values`](foundry_evm_core::backend::Backend::has_original_values).
+///
+/// The balances they left can differ: OP credits the caller an operator fee refund, which depends
+/// on L1 data that it reads without loading it.
 fn same_loads(a: &PendingState, b: &PendingState) -> bool {
     let without_nonce =
         |info: Option<&AccountInfo>| info.map(|info| AccountInfo { nonce: 0, ..info.clone() });
     a.account_changes().count() == b.account_changes().count()
         && a.account_changes().all(|a| {
             b.account_changes_for(&a.address).is_some_and(|b| {
-                without_nonce(a.original) == without_nonce(b.original)
-                    && without_nonce(a.current) == without_nonce(b.current)
-                    && a.storage == b.storage
+                without_nonce(a.original) == without_nonce(b.original) && a.storage == b.storage
             })
         })
 }
@@ -170,10 +171,12 @@ mod tests {
     };
     use std::sync::Arc;
 
-    #[cfg(feature = "monad")]
+    #[cfg(any(feature = "monad", feature = "optimism"))]
     use alloy_primitives::address;
     #[cfg(feature = "monad")]
     use foundry_evm_core::evm::MonadEvmNetwork;
+    #[cfg(feature = "optimism")]
+    use foundry_evm_core::evm::OpEvmNetwork;
 
     /// The contract with the invariant.
     const TEST: Address = Address::repeat_byte(0x11);
@@ -499,6 +502,22 @@ mod tests {
             // The reserve balance precompile.
             let precompile = address!("0x0000000000000000000000000000000000001001");
             assert!(!repeats::<MonadEvmNetwork>(precompile));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "optimism")]
+    fn ignores_balances_left_by_fees() {
+        // The predeploy with the operator fee scalar, which OP reads without loading it.
+        const L1_BLOCK: Address = address!("0x4200000000000000000000000000000000000015");
+
+        let mut executor = new_executor::<OpEvmNetwork>();
+        executor.set_code(TEST, Bytecode::new_raw(Bytes::from_static(&hex!("00")))).unwrap();
+        let mut passed = PassedChecks::default();
+        for (scalar, skipped) in [(1, false), (2, true)] {
+            let slot = U256::from(scalar) << 64;
+            executor.set_storage_slot(L1_BLOCK, U256::from(8), slot).unwrap();
+            assert_eq!(check(&mut passed, &executor), skipped);
         }
     }
 }
