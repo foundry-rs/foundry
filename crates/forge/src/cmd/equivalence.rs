@@ -6,7 +6,7 @@ use alloy_primitives::{
     map::{HashMap, HashSet},
 };
 use clap::{Parser, ValueHint};
-use evm2::{EvmFeatures, bytecode::Bytecode, interpreter::InstrStop};
+use evm2::{EvmFeatures, SpecId, bytecode::Bytecode, interpreter::InstrStop};
 use eyre::{Result, WrapErr, bail};
 use foundry_cli::utils::parse_uint;
 use foundry_common::{sh_println, shell};
@@ -384,6 +384,9 @@ impl EquivalenceArgs {
                 env.number,
                 env.timestamp
             )?;
+            if executor.spec_id() >= SpecId::AMSTERDAM {
+                sh_println!("  slot number {}", env.slot_num)?;
+            }
             for (account, code) in &env.code {
                 sh_println!("  pre-state code of {account}: {} bytes", code.len())?;
             }
@@ -508,6 +511,7 @@ fn prepare_replay(
     let block = &mut evm_env.block;
     block.number = env.number;
     block.timestamp = env.timestamp;
+    block.slot_num = env.slot_num;
     block.beneficiary = env.coinbase;
     block.difficulty = env.prevrandao;
     block.prevrandao = env.prevrandao;
@@ -629,6 +633,7 @@ fn env_json(env: &SymbolicEquivalenceEnv) -> serde_json::Value {
         "value": env.value,
         "timestamp": env.timestamp,
         "number": env.number,
+        "slot_num": env.slot_num,
         "prevrandao": env.prevrandao,
         "gas_limit": env.gas_limit,
         "basefee": env.basefee,

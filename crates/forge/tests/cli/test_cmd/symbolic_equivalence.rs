@@ -506,6 +506,27 @@ fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
 }
 
 #[forgetest]
+fn equivalence_treats_slot_number_as_symbolic(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Amsterdam);
+    // Returns `slotnum() == 5` against zero.
+    let slot_is_five = "0x4b6005145f5260205ff3";
+    equivalence(&mut cmd, slot_is_five, "0x60205ff3", &[]).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  slot number 5
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+    // Slot numbers fit in 64 bits: returns `slotnum() >> 64` against zero.
+    assert_equivalent(&mut cmd, "0x4b60401c5f5260205ff3", "0x60205ff3", &[]);
+    // Before Amsterdam the opcode is undefined, like INVALID.
+    prj.update_config(|config| config.evm_version = EvmVersion::Osaka);
+    assert_equivalent(&mut cmd, slot_is_five, "0xfe", &[]);
+}
+
+#[forgetest]
 fn equivalence_deletes_self_destructed_accounts(prj: _, cmd: _) {
     // Before Cancun, a self-destructed account is deleted with its storage at transaction end:
     // `sstore(0, 42)` followed by `selfdestruct(address())` against `sstore(0, 42)`, `stop`.

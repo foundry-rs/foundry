@@ -811,6 +811,7 @@ The model matches hevm's:
   Foundry's `assume`/`skip` magic bytes are compared as ordinary reverts. The
   contracts run at one fixed address, so an address read from calldata can be
   their own, where each sees its own code.
+- The slot number, which `SLOTNUM` reads from Amsterdam on, is symbolic too.
 - Each code reads its own unconstrained `GAS`.
 - Calls into unknown code answer with fresh success flags and return data (at
   most `--max-returndata` bytes), as one fixed unknown function of the call's

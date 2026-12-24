@@ -21,6 +21,7 @@ struct EquivalenceEnv {
     basefee: SymExpr,
     blob_basefee: SymExpr,
     chain_id: SymExpr,
+    slot_num: SymExpr,
     coinbase: SymExpr,
     gas_price: SymExpr,
     world: SymExpr,
@@ -89,6 +90,19 @@ impl EquivalenceEnv {
             &gas_price,
             U256::ONE << 128,
         ));
+        // Blocks have a slot number from Amsterdam on, which fits in 64 bits as well.
+        let slot_num = if input.executor.spec_id >= SpecId::AMSTERDAM {
+            let slot_num = SymExpr::var(cx, "env_slotnum");
+            constraints.push(SymBoolExpr::cmp_word_const(
+                cx,
+                SymCmpOp::Ult,
+                &slot_num,
+                U256::ONE << 64,
+            ));
+            slot_num
+        } else {
+            SymExpr::zero(cx)
+        };
         Self {
             address,
             caller,
@@ -101,6 +115,7 @@ impl EquivalenceEnv {
             basefee,
             blob_basefee: SymExpr::var(cx, "env_blobbasefee"),
             chain_id,
+            slot_num,
             coinbase,
             gas_price,
             world: SymExpr::var(cx, "unknown_world_0"),
@@ -550,6 +565,7 @@ impl SymbolicExecutor {
         root.block.basefee = env.basefee.clone();
         root.block.blob_basefee = env.blob_basefee.clone();
         root.block.chain_id = env.chain_id.clone();
+        root.block.slot_num = env.slot_num.clone();
         root.block.coinbase_word = Some(env.coinbase.clone());
         root.unknown_world = Some(env.world.clone());
         root.constraints.extend(env.constraints.iter().cloned());
@@ -1339,6 +1355,7 @@ impl SymbolicExecutor {
             basefee: word(&env.basefee)?,
             blob_basefee: word(&env.blob_basefee)?,
             chain_id: word(&env.chain_id)?,
+            slot_num: word(&env.slot_num)?,
             coinbase: address(&env.coinbase)?,
             gas_price: word(&env.gas_price)?,
             balances,

@@ -494,6 +494,8 @@ pub struct SymbolicEquivalenceEnv {
     pub blob_basefee: U256,
     /// Chain ID.
     pub chain_id: U256,
+    /// Beacon chain slot number, as `SLOTNUM` reads it.
+    pub slot_num: U256,
     /// Block beneficiary.
     pub coinbase: Address,
     /// Gas price.
