@@ -4573,3 +4573,369 @@ contract MultiLoopDivergent {
         "{fallback}"
     );
 }
+
+#[forgetest]
+fn equivalence_simplifies_shifted_field_masks_and_or_intervals(prj: _, cmd: _) {
+    prj.update_config(|config| config.optimizer = Some(false));
+    prj.add_source(
+        "ShiftedFieldMasks.sol",
+        r#"
+contract MaskedPack {
+    function packBoundedField(uint256 x) external pure returns (uint256 out) {
+        require(x < 65536 * 1000);
+        assembly {
+            let v := or(shl(16, 3), div(x, 1000))
+            out := and(shl(160, v), shl(160, 0xffffff))
+        }
+    }
+
+    function shiftedOnly(uint256 x) external pure returns (uint256 out) {
+        require(x < 65536 * 1000);
+        assembly {
+            out := and(shl(160, div(x, 1000)), shl(160, 0xffff))
+        }
+    }
+
+    function shiftedOr(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x <= 0xff && y <= 0xf00);
+        assembly {
+            out := and(shl(160, or(x, y)), shl(160, 0xfff))
+        }
+    }
+
+    function orBitLenBound(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x <= 0xff && y <= 0xff);
+        assembly {
+            out := and(shl(160, or(x, y)), shl(160, 0xff))
+        }
+    }
+
+    function orMinBound(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x >= 1 && x < 100 && y >= 2);
+        assembly {
+            out := iszero(or(x, y))
+        }
+    }
+
+    function orSumBound(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x <= 0x100 && y <= 1);
+        assembly {
+            out := gt(or(x, y), 0x101)
+        }
+    }
+
+    function topFieldMask(uint256 x) external pure returns (uint256 out) {
+        assembly {
+            out := and(shl(240, x), shl(240, 0xffff))
+        }
+    }
+
+    function packBoundaryOverflow(uint256 x) external pure returns (uint256 out) {
+        require(x <= 65536 * 1000);
+        assembly {
+            out := and(shl(160, div(x, 1000)), shl(160, 0xffff))
+        }
+    }
+
+    function shiftedOrOverflow(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x <= 0x100 && y <= 0xff);
+        assembly {
+            out := and(shl(160, or(x, y)), shl(160, 0xff))
+        }
+    }
+
+    function orSumOffByOne(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x <= 0x100 && y <= 1);
+        assembly {
+            out := gt(or(x, y), 0x100)
+        }
+    }
+
+    function highBitMaskMismatch(uint256 x) external pure returns (uint256 out) {
+        require(x <= 0xffff);
+        assembly {
+            out := and(shl(240, x), shl(240, 0xfff))
+        }
+    }
+}
+
+contract UnmaskedPack {
+    function packBoundedField(uint256 x) external pure returns (uint256 out) {
+        require(x < 65536 * 1000);
+        assembly {
+            let v := or(shl(16, 3), div(x, 1000))
+            out := shl(160, v)
+        }
+    }
+
+    function shiftedOnly(uint256 x) external pure returns (uint256 out) {
+        require(x < 65536 * 1000);
+        assembly {
+            out := shl(160, div(x, 1000))
+        }
+    }
+
+    function shiftedOr(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x <= 0xff && y <= 0xf00);
+        assembly {
+            out := shl(160, or(x, y))
+        }
+    }
+
+    function orBitLenBound(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x <= 0xff && y <= 0xff);
+        assembly {
+            out := shl(160, or(x, y))
+        }
+    }
+
+    function orMinBound(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x >= 1 && x < 100 && y >= 2);
+        out = 0;
+    }
+
+    function orSumBound(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x <= 0x100 && y <= 1);
+        out = 0;
+    }
+
+    function topFieldMask(uint256 x) external pure returns (uint256 out) {
+        assembly {
+            out := shl(240, x)
+        }
+    }
+
+    function packBoundaryOverflow(uint256 x) external pure returns (uint256 out) {
+        require(x <= 65536 * 1000);
+        assembly {
+            out := shl(160, div(x, 1000))
+        }
+    }
+
+    function shiftedOrOverflow(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x <= 0x100 && y <= 0xff);
+        assembly {
+            out := shl(160, or(x, y))
+        }
+    }
+
+    function orSumOffByOne(uint256 x, uint256 y) external pure returns (uint256 out) {
+        require(x <= 0x100 && y <= 1);
+        out = 0;
+    }
+
+    function highBitMaskMismatch(uint256 x) external pure returns (uint256 out) {
+        require(x <= 0xffff);
+        assembly {
+            out := shl(240, x)
+        }
+    }
+}
+"#,
+    );
+
+    let [masked, unmasked] = deployed_bytecodes(&mut cmd, ["MaskedPack", "UnmaskedPack"]);
+
+    // Shifted field masks, top-aligned masks, and bounded bitwise-OR intervals normalize without
+    // SMT queries.
+    for sig in [
+        "packBoundedField(uint256)",
+        "shiftedOnly(uint256)",
+        "shiftedOr(uint256,uint256)",
+        "orBitLenBound(uint256,uint256)",
+        "orMinBound(uint256,uint256)",
+        "orSumBound(uint256,uint256)",
+        "topFieldMask(uint256)",
+    ] {
+        let res =
+            equivalence(&mut cmd, &masked, &unmasked, &["--sig", sig, "--value", "0", "--json"])
+                .assert_success()
+                .get_output()
+                .stdout_lossy();
+        let res: serde_json::Value = serde_json::from_str(res.trim()).unwrap();
+        assert_eq!(res["status"], "equivalent", "{sig}: {res}");
+        assert_eq!(res["stats"]["smt_queries"], 0, "{sig}: {res}");
+    }
+
+    // Negative controls: off-by-one bounds and narrower shifted masks must still be refuted.
+    for sig in [
+        "packBoundaryOverflow(uint256)",
+        "shiftedOrOverflow(uint256,uint256)",
+        "orSumOffByOne(uint256,uint256)",
+        "highBitMaskMismatch(uint256)",
+    ] {
+        let diff =
+            equivalence(&mut cmd, &masked, &unmasked, &["--sig", sig, "--value", "0", "--json"])
+                .assert_failure()
+                .get_output()
+                .stdout_lossy();
+        let diff: serde_json::Value = serde_json::from_str(diff.trim()).unwrap();
+        assert_eq!(diff["status"], "not_equivalent", "{sig}: {diff}");
+    }
+
+    // Regression: walking a large `Or` dividend must not exhaust the interval budget before the
+    // divisor's interval is evaluated in `URem` or `UDiv`.
+    prj.update_config(|config| config.optimizer = Some(true));
+    prj.add_test(
+        "LargeOrIntervalBudget.t.sol",
+        r#"
+contract LargeOrIntervalBudgetTest {
+    function checkLargeOrMod(uint256 x, uint256 y, uint256 d) external pure {
+        require(x < 2 ** 100 && y < 2 ** 100 && d >= 5 && d < 2 ** 90);
+        uint256 q;
+        assembly {
+            let a := x
+            for { let i := 1 } lt(i, 120) { i := add(i, 1) } {
+                a := or(a, mul(add(x, i), add(y, i)))
+            }
+            q := mod(a, add(d, 7))
+        }
+        assert(q < 2 ** 90 + 6);
+    }
+
+    function checkLargeOrDiv(uint256 x, uint256 d) external pure {
+        require(x < 2 ** 100 && d >= 5 && d < 2 ** 90);
+        uint256 q;
+        assembly {
+            let a := x
+            for { let i := 1 } lt(i, 100) { i := add(i, 1) } {
+                a := or(a, add(x, mul(3, i)))
+            }
+            q := div(a, add(d, 7))
+        }
+        assert(q <= type(uint256).max / 12);
+    }
+
+    function checkMultipleOrTreesMod(uint256 x, uint256 y, uint256 d, uint256 e) external pure {
+        require(x < 2 ** 100 && y < 2 ** 100 && d >= 5 && d < 2 ** 80 && e >= 7 && e < 2 ** 80);
+        uint256 q;
+        assembly {
+            {
+                let a := x
+                for { let i := 1 } lt(i, 36) { i := add(i, 1) } { a := or(a, add(x, mul(3, i))) }
+                q := add(q, mod(a, 1000))
+            }
+            {
+                let a := x
+                for { let i := 1 } lt(i, 36) { i := add(i, 1) } { a := or(a, add(x, mul(5, i))) }
+                q := add(q, mod(a, 1000))
+            }
+            {
+                let a := x
+                for { let i := 1 } lt(i, 36) { i := add(i, 1) } { a := or(a, add(x, mul(7, i))) }
+                q := add(q, mod(a, 1000))
+            }
+            {
+                let a := x
+                for { let i := 1 } lt(i, 36) { i := add(i, 1) } { a := or(a, add(x, mul(9, i))) }
+                q := add(q, mod(a, 1000))
+            }
+            q := add(q, mod(y, add(d, 7)))
+        }
+        assert(q < 2 ** 80 + 6 + 4000);
+    }
+
+    function checkSharedNodeOrSubBudget(uint256 x, uint256 y, uint256 d, uint256 e) external pure {
+        require(
+            x < 2 ** 100 && y < 2 ** 100 && d >= 5 && d < 2 ** 80 && e >= 7 && e < 2 ** 80
+                && (d + 1) * (e + 2) < 2 ** 120
+        );
+        uint256 q;
+        assembly {
+            let s := mul(add(d, 1), add(e, 2))
+            let a := s
+            for { let i := 1 } lt(i, 29) { i := add(i, 1) } {
+                a := or(a, add(x, mul(3, i)))
+            }
+            q := add(mod(a, 1000), div(y, s))
+        }
+        assert(q <= 999 + uint256(2 ** 100) / 9);
+    }
+
+    function checkLargeDivisorURem(uint256 x, uint256 y, uint256 d) external pure {
+        require(x <= 100 && y < 2 ** 60 && d < 2 ** 60);
+        uint256 q;
+        assembly {
+            let c := d
+            for { let i := 1 } lt(i, 60) { i := add(i, 1) } {
+                c := add(c, mul(add(y, i), add(y, mul(5, i))))
+            }
+            q := mod(add(mul(x, 3), 7), c)
+        }
+        assert(q <= 307);
+    }
+
+    function checkMainBudgetCachePreserved(uint256 y, uint256 d) external pure {
+        require(y < 2 ** 60 && d < 2 ** 60);
+        uint256 c = d;
+        unchecked {
+            for (uint256 i = 1; i < 60; ++i) {
+                c += (y + i) * (y + 5 * i);
+            }
+        }
+        uint256 m = uint128(c);
+        uint256 q = m * m;
+        assert(q <= uint256(type(uint128).max) * type(uint128).max);
+    }
+
+    function checkLargeDivisorUDiv(uint256 x, uint256 y, uint256 d) external pure {
+        require(x <= 100 && y < 2 ** 60 && d < 2 ** 60);
+        uint256 q;
+        assembly {
+            let c := d
+            for { let i := 1 } lt(i, 60) { i := add(i, 1) } {
+                c := add(c, mul(add(y, i), add(y, mul(5, i))))
+            }
+            q := div(add(mul(x, 3), 7), add(and(c, 0xffff), 1))
+        }
+        assert(q <= 307);
+    }
+
+    function checkTopAlignedShlAdd(uint256 x, uint256 y) external pure {
+        require(y < 2 ** 200);
+        uint256 t = uint256(bytes32(bytes4(uint32(x))));
+        uint256 q = t + y;
+        assert(q >= y);
+    }
+
+    function checkNestedOrUremMulDag(uint256 x, uint256 y, uint256 d) external pure {
+        require(x < 2 ** 200 && y < 2 ** 200 && d >= 5 && d < 2 ** 200);
+        uint256 q;
+        assembly {
+            let a := x
+            let b := y
+            for { let i := 1 } lt(i, 48) { i := add(i, 1) } {
+                let c := or(mod(mul(a, b), b), mod(mul(b, a), a))
+                b := a
+                a := c
+            }
+            q := mod(a, add(d, 7))
+        }
+        assert(q < 2 ** 200 + 6);
+    }
+}
+"#,
+    );
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--symbolic", "--match-contract", "LargeOrIntervalBudgetTest", "--json"])
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    for sig in [
+        "checkLargeOrMod(uint256,uint256,uint256)",
+        "checkLargeOrDiv(uint256,uint256)",
+        "checkMultipleOrTreesMod(uint256,uint256,uint256,uint256)",
+        "checkSharedNodeOrSubBudget(uint256,uint256,uint256,uint256)",
+        "checkLargeDivisorURem(uint256,uint256,uint256)",
+        "checkMainBudgetCachePreserved(uint256,uint256)",
+        "checkLargeDivisorUDiv(uint256,uint256,uint256)",
+        "checkTopAlignedShlAdd(uint256,uint256)",
+        "checkNestedOrUremMulDag(uint256,uint256,uint256)",
+    ] {
+        let res = super::symbolic_helpers::json_test_result(&output, sig);
+        assert_eq!(res["status"], "Success", "{sig}: {res}");
+        assert_eq!(res["symbolic"]["solver"]["stats"]["smt_queries"], 0, "{sig}: {res}");
+    }
+}
