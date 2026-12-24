@@ -7,6 +7,7 @@ use foundry_evm::{
     fuzz::strategies::LiteralsDictionary,
     inspectors::cheatcodes::{CheatcodesCore, Prank, RecordAccess, StorageHook},
 };
+use std::collections::BTreeMap;
 
 /// Reads of a backend's accepted state, independent of its network.
 ///
@@ -104,7 +105,10 @@ pub struct ExecutorView<'a> {
     pub(crate) mapping_storage_store_hooks: Vec<((Address, U256), StorageHook)>,
     /// Cheatcode state that `setUp` left behind, which Forge keeps for the test.
     pub(crate) cheatcodes: Option<&'a CheatcodesCore>,
-    pub(crate) pranks: Vec<Prank>,
+    /// Pranks by the depth Forge keeps them at.
+    pub(crate) pranks: BTreeMap<usize, Prank>,
+    /// The `tx.origin` that a prank in `setUp` left.
+    pub(crate) origin_override: Option<Address>,
     /// Whether `setUp` left a broadcast active.
     pub(crate) broadcasting: bool,
     pub(crate) accesses: Option<&'a RecordAccess>,
@@ -242,7 +246,8 @@ impl<'a> ExecutorView<'a> {
                 .map(|(target, root, hook)| ((target, root.into()), hook))
                 .collect(),
             cheatcodes: cheats.map(|cheats| &cheats.core),
-            pranks: cheats.into_iter().flat_map(|cheats| cheats.pranks.values().copied()).collect(),
+            pranks: cheats.map(|cheats| cheats.pranks.clone()).unwrap_or_default(),
+            origin_override: cheats.and_then(|cheats| cheats.origin_override),
             broadcasting: cheats.is_some_and(|cheats| cheats.broadcast.is_some()),
             accesses: cheats.map(|cheats| &cheats.accesses),
             recording_accesses: cheats.is_some_and(|cheats| cheats.recording_accesses),

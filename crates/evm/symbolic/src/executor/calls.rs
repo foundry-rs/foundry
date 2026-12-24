@@ -24,7 +24,8 @@ impl SymbolicExecutor {
                     state.constrained_word(&mut self.cx, &target).map(word_to_address)
                 })
                 .is_some_and(|to| to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS);
-        let prank_writes = (!is_cheatcode_call && state.prank.has_active()).then(|| {
+        let pranked = !is_cheatcode_call && state.next_call_prank(&mut self.cx).is_some();
+        let prank_writes = pranked.then(|| {
             (
                 self.call_writes_pranked_caller(executor, state, kind),
                 self.call_writes_pranked_origin(state, kind),
@@ -1381,9 +1382,8 @@ impl SymbolicExecutor {
                 return Ok(StepOutcome::Failure);
             }
         }
-        let inherited_prank = state.callers();
-        let call_context = (!matches!(kind, CallKind::DelegateCall))
-            .then(|| state.prank_for_next_call(&mut self.cx));
+        let call_context =
+            (!matches!(kind, CallKind::DelegateCall)).then(|| state.prank_next_call(&mut self.cx));
         // An isolated CALL is its own transaction, so it bumps the caller's nonce even when the
         // call fails. Concrete Forge answers a mocked call before isolating it.
         let isolated =
@@ -1434,11 +1434,13 @@ impl SymbolicExecutor {
                 );
             }
         }
-        if matches!(kind, CallKind::DelegateCall) && state.prank.has_active() {
+        if matches!(kind, CallKind::DelegateCall)
+            && state.next_call_prank_condition(&mut self.cx).is_some()
+        {
             return Err(SymbolicError::Unsupported("symbolic prank delegatecall"));
         }
-        let (call_caller, call_caller_word, pranked_origin) =
-            call_context.unwrap_or_else(|| state.prank_for_next_call(&mut self.cx));
+        let (call_caller, call_caller_word, callee_pranks) =
+            call_context.unwrap_or_else(|| state.prank_next_call(&mut self.cx));
 
         // A call beyond the call depth limit fails before it transfers value or runs
         // any code, including a precompile.
@@ -1680,14 +1682,10 @@ impl SymbolicExecutor {
 
         let original_world = state.world.clone();
         let mut child = state.child(frame);
-        child.prank.inherited = inherited_prank;
+        child.pranks = callee_pranks;
         if isolated {
             child.world.clear_transient_storage();
             child.call_depth_base = child.call_depth;
-        }
-        if let Some((origin, origin_word)) = pranked_origin {
-            child.origin = origin;
-            child.origin_word = origin_word;
         }
         self.apply_call_value_transfer(executor, &mut child, kind, to, call_caller, value)?;
         let outcomes = self.execute_external_call(executor, child, &child_code, used_paths)?;
@@ -2059,8 +2057,9 @@ impl SymbolicExecutor {
         let mut candidates = state.world.symbolic_call_targets(&mut self.cx, executor)?;
         let sends_value = matches!(kind, CallKind::Call | CallKind::CallCode)
             && state.constrained_word(&mut self.cx, &value).is_none_or(|word| !word.is_zero());
-        let pranked_target =
-            state.world.is_pranked_address(&target) || state.prank.mentions_address(&target);
+        let (caller, origin) = state.next_call_prank_words(&mut self.cx);
+        let pranked_target = state.world.is_pranked_address(&target)
+            || caller.iter().chain(&origin).any(|word| target.symbolic_address_equivalent(word));
         // An equivalence check abstracts a target that is no known contract as one unknown
         // function of the call's inputs, which also covers precompiles and cheatcode addresses.
         if self.equivalence.is_none() {
@@ -2177,10 +2176,12 @@ impl SymbolicExecutor {
             let mut branch = state.clone();
             branch.constraints = outside_constraints;
 
-            if matches!(kind, CallKind::DelegateCall) && branch.prank.has_active() {
+            if matches!(kind, CallKind::DelegateCall)
+                && branch.next_call_prank_condition(&mut self.cx).is_some()
+            {
                 return Err(SymbolicError::Unsupported("symbolic prank delegatecall"));
             }
-            let (call_caller, _, _) = branch.prank_for_next_call(&mut self.cx);
+            let (call_caller, _, _) = branch.prank_next_call(&mut self.cx);
             if matches!(kind, CallKind::Call) && branch.starts_isolated_transaction(executor) {
                 branch.world.increment_nonce(executor, call_caller)?;
             }

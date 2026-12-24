@@ -208,7 +208,6 @@ impl SymbolicExecutor {
 
         let mut parents = VecDeque::with_capacity(outcomes.len());
         for mut outcome in outcomes {
-            reject_left_prank(executor, &outcome.state)?;
             let mut parent = state.clone();
             parent.constraints = std::mem::take(&mut outcome.state.constraints);
             parent.witness_preferences = std::mem::take(&mut outcome.state.witness_preferences);
@@ -223,6 +222,7 @@ impl SymbolicExecutor {
             parent.persistent_writes = std::mem::take(&mut outcome.state.persistent_writes);
             parent.storage_hook_active = false;
             parent.reverter = outcome.state.reverter;
+            parent.pranks = std::mem::take(&mut outcome.state.pranks);
 
             if outcome.status == CallStatus::Success {
                 parent.world = outcome.state.world;
@@ -1430,7 +1430,7 @@ impl SymbolicExecutor {
                     opcode::CALLER => &state.caller_word,
                     opcode::ORIGIN => {
                         state.reads_origin = true;
-                        &state.origin_word
+                        state.origin()
                     }
                     opcode::CALLVALUE => &state.callvalue,
                     opcode::CHAINID => &state.block.chain_id,

@@ -713,6 +713,20 @@ contract Prank {
     function checkPrank(uint256) public { cheats.startPrank(address(0xA11CE)); }
 }
 
+contract LeftOrigin {
+    function start() external { cheats.startPrank(address(0xB0B)); }
+    function report() external view { this.ping(); }
+    function ping() external pure {}
+    function failed() public view returns (bool) { return tx.origin == address(0xB0B); }
+    function checkLeftOrigin(uint256) public {
+        cheats.startPrank(address(this), address(0xB0B));
+        this.start();
+        cheats.stopPrank();
+        this.report();
+        assert(tx.origin == address(0xB0B));
+    }
+}
+
 contract MockCall {
     function flag() external pure returns (bool) { return true; }
     function failed() public view returns (bool) { return this.flag(); }
@@ -807,6 +821,7 @@ contract LegacyInvariant is Test {
         "ShortFailed",
         "RevertingFailed",
         "AssertingFailed",
+        "LeftOrigin",
     ] {
         let result = check(name);
         assert_eq!(result["symbolic"]["status"], "pass", "{name}: {result}");

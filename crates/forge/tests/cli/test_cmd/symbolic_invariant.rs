@@ -1881,6 +1881,131 @@ contract SymbolicConsumedPrankInvariant is Test {
         assert(!handler.violated());
     }
 }
+
+contract StoppedPranker {
+    Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function act() external {
+        VM.startPrank(address(0xB0B));
+        VM.stopPrank();
+    }
+}
+
+contract NestingHandler {
+    StoppedPranker nested = new StoppedPranker();
+    bool public violated;
+
+    function nest() external {
+        try nested.act() {}
+        catch {
+            violated = true;
+        }
+    }
+}
+
+contract SymbolicNestedPrankInvariant is Test {
+    NestingHandler handler;
+
+    function setUp() public {
+        handler = new NestingHandler();
+        targetContract(address(handler));
+        targetContract(address(new PrankingHandler()));
+    }
+
+    // Concretely the unused prank of another handler also blocks one in a nested call. No fuzz
+    // runs, so only the symbolic phase can find it.
+    /// forge-config: default.symbolic.invariant_depth = 2
+    /// forge-config: default.invariant.runs = 0
+    function invariant_otherHandlerPrankBlocksNestedPrank() public view {
+        assert(!handler.violated());
+    }
+}
+
+contract SymbolicPrankOriginInvariant is Test {
+    SenderReporter reporter;
+
+    function setUp() public {
+        reporter = new SenderReporter();
+        targetContract(address(new PrankingHandler()));
+        targetSender(address(0xB0B));
+    }
+
+    // Concretely every call at the depth of a prank restores the origin the prank was set under,
+    // here the sender of the handler. No fuzz runs, so only the symbolic phase can find it.
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 0
+    function invariant_prankRestoresHandlerOrigin() public view {
+        reporter.who();
+        assert(tx.origin == msg.sender);
+    }
+}
+
+contract OriginReadingHandler {
+    Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    SenderReporter reporter = new SenderReporter();
+    bool public violated;
+
+    function act() external {
+        if (tx.origin != msg.sender) violated = true;
+        VM.prank(address(0x777), address(0x888));
+        reporter.who();
+    }
+}
+
+contract SymbolicRestoredOriginInvariant is Test {
+    OriginReadingHandler handler;
+
+    function setUp() public {
+        handler = new OriginReadingHandler();
+        targetContract(address(handler));
+        targetSender(address(0xB0B));
+        targetSender(address(0xA11CE));
+    }
+
+    // The origin that a prank restores ends with its handler call, so a later one by another
+    // sender has its own.
+    /// forge-config: default.symbolic.invariant_depth = 2
+    /// forge-config: default.invariant.runs = 0
+    function invariant_restoredOriginEndsWithHandlerCall() public view {
+        assert(!handler.violated());
+    }
+}
+
+contract OriginHandler {
+    Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function act(address origin) external {
+        VM.startPrank(address(this), origin);
+        this.start();
+        VM.stopPrank();
+        this.report();
+    }
+
+    function start() external {
+        VM.startPrank(address(0xB0B));
+    }
+
+    function report() external view {
+        this.ping();
+    }
+
+    function ping() external pure {}
+}
+
+contract SymbolicLeftOriginInvariant is Test {
+    function setUp() public {
+        targetContract(address(new OriginHandler()));
+        targetSender(address(0xB0B));
+    }
+
+    // Concretely ping() restores the origin that start() set its prank under, which stays for the
+    // predicate. The symbolic phase does not model that for a symbolic origin.
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 0
+    function invariant_handlerLeavesNoOrigin() public view {
+        assert(tx.origin == msg.sender);
+    }
+}
 "#,
     );
 
@@ -2011,6 +2136,60 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 [SEED] (use `--fuzz-seed` to reproduce)
 
 "#]]);
+
+    assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("invariant_otherHandlerPrankBlocksNestedPrank")),
+    )
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Failing tests:
+Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicNestedPrankInvariant
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 2, shrunk: 2)
+		[SENDER] [SENDER] calldata=act() [ARGS]
+		[SENDER] [SENDER] calldata=nest() [ARGS]
+ invariant_otherHandlerPrankBlocksNestedPrank() ([METRICS])
+
+Encountered a total of 1 failing tests, 0 tests succeeded
+
+Tip: Run `forge test --rerun` to retry only the 1 failed test
+
+[SEED] (use `--fuzz-seed` to reproduce)
+
+"#]]);
+
+    assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("invariant_prankRestoresHandlerOrigin")),
+    )
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Failing tests:
+Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicPrankOriginInvariant
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=act() [ARGS]
+ invariant_prankRestoresHandlerOrigin() ([METRICS])
+
+Encountered a total of 1 failing tests, 0 tests succeeded
+
+Tip: Run `forge test --rerun` to retry only the 1 failed test
+
+[SEED] (use `--fuzz-seed` to reproduce)
+
+"#]]);
+
+    let result = invariant_result(&mut cmd, "invariant_restoredOriginEndsWithHandlerCall", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+
+    let result = invariant_result(&mut cmd, "invariant_handlerLeavesNoOrigin", true);
+    assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+    assert_eq!(
+        result["symbolic"]["incomplete"]["reason"],
+        "unsupported symbolic execution feature: symbolic tx.origin left by an earlier call",
+        "{result}"
+    );
 }
 
 #[forgetest_init]

@@ -297,14 +297,12 @@ impl SymbolicExecutor {
         state.expected_emits.clear();
         // Each sequence call runs with a fresh block hash overlay.
         state.block.block_hashes.clear();
-        state.origin = sender;
-        state.origin_word = SymExpr::constant(&mut self.cx, address_word(sender));
-        // Like Forge, a prank applies only to calls from the contract that set it.
-        let prank = std::mem::take(&mut state.prank);
-        if prank.has_active() {
-            state.root_pranks.insert(state.address, prank);
+        // Forge drops an origin that equals the one of the transaction that ran, so whether a
+        // symbolic one still replaces the origin of this call stays open.
+        if state.pranks.origin_override.as_ref().is_some_and(|origin| origin.as_const().is_none()) {
+            return Err(SymbolicError::Unsupported("symbolic tx.origin left by an earlier call"));
         }
-        state.prank = state.root_pranks.remove(&target).unwrap_or_default();
+        state.origin_word = SymExpr::constant(&mut self.cx, address_word(sender));
         let callvalue = SymExpr::zero(&mut self.cx);
         state.frame =
             CallFrame::new(&mut self.cx, target, target, sender, callvalue, false, calldata);
