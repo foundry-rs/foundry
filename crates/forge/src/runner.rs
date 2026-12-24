@@ -7178,6 +7178,20 @@ mod tests {
         )
     }
 
+    /// Returns inline config that applies `docs` to `function` of the test contract.
+    fn function_inline_config(function: &str, docs: &str) -> InlineConfig {
+        let mut inline_config = InlineConfig::new();
+        inline_config
+            .insert(&NatSpec {
+                contract: CONTRACT_NAME.to_string(),
+                function: Some(function.to_string()),
+                line: "1:1".to_string(),
+                docs: docs.to_string(),
+            })
+            .unwrap();
+        inline_config
+    }
+
     #[test]
     fn runnable_campaign_anchor_count_merges_boolean_suite_and_counts_optimizations() {
         let abi = JsonAbi::parse([
@@ -7206,15 +7220,8 @@ mod tests {
             "function invariantTwo() external",
         ])
         .unwrap();
-        let mut inline_config = InlineConfig::new();
-        inline_config
-            .insert(&NatSpec {
-                contract: CONTRACT_NAME.to_string(),
-                function: Some("invariantTwo".to_string()),
-                line: "1:1".to_string(),
-                docs: "forge-config: default.invariant.depth = 1".to_string(),
-            })
-            .unwrap();
+        let inline_config =
+            function_inline_config("invariantTwo", "forge-config: default.invariant.depth = 1");
 
         assert_eq!(anchor_count(&abi, &inline_config, &EmptyTestFilter::default()), 2);
     }
@@ -7233,15 +7240,10 @@ mod tests {
             .copied()
             .filter(|func| func.name != "invariantThree")
             .collect::<Vec<_>>();
-        let mut inline_config = InlineConfig::new();
-        inline_config
-            .insert(&NatSpec {
-                contract: CONTRACT_NAME.to_string(),
-                function: Some("invariantThree".to_string()),
-                line: "1:1".to_string(),
-                docs: "forge-config: default.invariant.fail-on-revert = true".to_string(),
-            })
-            .unwrap();
+        let inline_config = function_inline_config(
+            "invariantThree",
+            "forge-config: default.invariant.fail-on-revert = true",
+        );
         let config = Config::default();
         let selection = select_invariant_campaigns(
             &functions,
@@ -7273,16 +7275,10 @@ mod tests {
             "function invariantTwo() external",
         ])
         .unwrap();
-        let mut inline_config = InlineConfig::new();
-        inline_config
-            .insert(&NatSpec {
-                contract: CONTRACT_NAME.to_string(),
-                function: Some("invariantTwo".to_string()),
-                line: "1:1".to_string(),
-                docs: "forge-config: default.invariant.corpus_random_sequence_weight = 10"
-                    .to_string(),
-            })
-            .unwrap();
+        let inline_config = function_inline_config(
+            "invariantTwo",
+            "forge-config: default.invariant.corpus_random_sequence_weight = 10",
+        );
 
         assert_eq!(anchor_count(&abi, &inline_config, &EmptyTestFilter::default()), 2);
     }
@@ -7290,15 +7286,10 @@ mod tests {
     #[test]
     fn runnable_campaign_anchor_count_respects_network_pass() {
         let abi = JsonAbi::parse(["function invariantTempoOnly() external"]).unwrap();
-        let mut inline_config = InlineConfig::new();
-        inline_config
-            .insert(&NatSpec {
-                contract: CONTRACT_NAME.to_string(),
-                function: Some("invariantTempoOnly".to_string()),
-                line: "1:1".to_string(),
-                docs: r#"forge-config: default.networks.network = "tempo""#.to_string(),
-            })
-            .unwrap();
+        let inline_config = function_inline_config(
+            "invariantTempoOnly",
+            r#"forge-config: default.networks.network = "tempo""#,
+        );
         let config = Config::default();
         let override_networks = [NetworkVariant::Tempo];
 
