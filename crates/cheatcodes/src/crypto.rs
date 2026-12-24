@@ -39,7 +39,7 @@ use ed25519_consensus::{
     VerificationKey as Ed25519VerificationKey,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use tempo_primitives::transaction::{
     ConfigurableAccountConfig as TempoAccountConfig, ConfigurableAccountOwner as TempoAccountOwner,
     ConfigurableAccountSignature, KeychainSignature, MAX_CONFIGURABLE_ACCOUNT_SIGNATURES,
@@ -451,7 +451,7 @@ fn create_wallet(private_key: &U256, label: Option<&str>, state: &mut Cheatcodes
     })?;
 
     if let Some(label) = label {
-        state.labels.insert(addr, label.into());
+        Arc::make_mut(&mut state.labels).insert(addr, label.into());
     }
 
     Ok(Wallet { addr, publicKeyX: pub_key_x, publicKeyY: pub_key_y, privateKey: *private_key }
@@ -922,7 +922,7 @@ pub(super) fn with_private_key_signer<R>(
         && state.private_key_signers.len() < PRIVATE_KEY_SIGNER_CACHE_LIMIT
     {
         let wallet = parse_wallet(private_key)?;
-        state.private_key_signers.insert(*private_key, wallet);
+        Arc::make_mut(&mut state.private_key_signers).insert(*private_key, wallet);
     }
 
     if let Some(wallet) = state.private_key_signers.get(private_key) {

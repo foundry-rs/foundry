@@ -1424,7 +1424,7 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     /// The logs emitted during the call
     pub logs: Vec<Log>,
     /// The labels assigned to addresses during the call
-    pub labels: AddressHashMap<String>,
+    pub labels: Arc<AddressHashMap<String>>,
     /// The traces of the call
     pub traces: Option<SparsedTraceArena>,
     /// Runtime bytecodes for contracts seen in the trace, used by debug source mapping.
@@ -1523,7 +1523,7 @@ impl<FEN: FoundryEvmNetwork> Default for RawCallResult<FEN> {
             gas_refunded: 0,
             stipend: 0,
             logs: Vec::new(),
-            labels: HashMap::default(),
+            labels: Default::default(),
             traces: None,
             debug_bytecodes: HashMap::default(),
             line_coverage: None,
