@@ -213,8 +213,11 @@ impl SolcInput {
     ///
     /// Each part keeps every source, so imports resolve and the compiler assigns the same source
     /// ids in every part. Merged, the parts produce the same contracts, errors and metadata as
-    /// the whole input. See [`OutputSelection::split`] for when the input stays whole. So does an
-    /// input that runs the model checker, because every part would prove everything again.
+    /// the whole input, with one exception: with the optimizer, solc 0.5 to 0.8.7 can give a
+    /// contract that another one creates with `new` a different runtime source map.
+    ///
+    /// See [`OutputSelection::split`] for when the input stays whole. So does an input that runs
+    /// the model checker, because every part would prove everything again.
     pub fn split(
         &self,
         costs: impl IntoIterator<Item = (String, CompileCost)>,
