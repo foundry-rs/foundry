@@ -288,7 +288,8 @@ impl SymbolicExecutor {
     ) -> Result<SequenceCall, SymbolicError> {
         state.world.clear_transaction_scoped_state(&mut self.cx);
         state.mapping_hook_keccak_preimages.clear();
-        let code = state.world.extcode(&mut self.cx, executor, target)?;
+        let code_address = self.call_code_account(executor, &mut state, target)?;
+        let code = state.world.extcode(&mut self.cx, executor, code_address)?;
         state.call_depth = 0;
         state.call_depth_base = 0;
         state.assertion_failed = false;

@@ -2294,6 +2294,59 @@ Tip: Run `forge test --rerun` to retry only the 1 failed test
 "#]]);
 }
 
+// A handler call to an account with an EIP-7702 delegation runs the code of the delegate with the
+// address and storage of the account, as a nested call does.
+#[forgetest_init]
+fn symbolic_invariant_runs_delegated_target(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantDelegatedTarget.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract DelegatedCounter {
+    address immutable self = address(this);
+    uint256 public count;
+
+    function bump(uint256 key) external {
+        uint256 size;
+        assembly {
+            size := codesize()
+        }
+        bool delegated = address(this) != self && address(this).code.length == 23;
+        if (key == 7 && delegated && size == self.code.length) count++;
+    }
+}
+
+contract SymbolicInvariantDelegatedTarget is Test {
+    DelegatedCounter account = DelegatedCounter(address(0xB0B));
+
+    function setUp() public {
+        address delegate = address(new DelegatedCounter());
+        vm.etch(address(account), abi.encodePacked(hex"ef0100", delegate));
+        string[] memory artifacts = new string[](1);
+        artifacts[0] = "DelegatedCounter";
+        targetInterface(FuzzInterface({addr: address(account), artifacts: artifacts}));
+        targetContract(address(account));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_countZero() public view {
+        assertEq(account.count(), 0);
+    }
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_countZero", false);
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
 #[forgetest_init]
 fn symbolic_predicate_assumptions_report_incomplete(prj: _, cmd: _) {
     prj.update_config(|config| {

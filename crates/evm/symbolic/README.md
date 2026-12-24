@@ -694,6 +694,10 @@ reaches a contract with project code that the artifact filters target and
 `setUp` did not deploy makes the run
 incomplete instead of passing.
 
+A call to an account with an EIP-7702 delegation runs the code of the delegate
+with the address and storage of the account, as a nested call does. A delegate
+that the path does not fix makes the run incomplete.
+
 Within an invariant predicate or `afterInvariant`, including nested calls,
 `vm.assume` is supported only when the current path constraints imply its
 condition. If the assumption could reject a reachable state, symbolic execution

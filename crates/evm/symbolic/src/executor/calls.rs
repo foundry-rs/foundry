@@ -537,7 +537,7 @@ impl SymbolicExecutor {
     }
 
     /// Returns the code address of a call to `to`, whose code runs unless a mock redirects it.
-    fn call_code_account(
+    pub(super) fn call_code_account(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &mut PathState,
