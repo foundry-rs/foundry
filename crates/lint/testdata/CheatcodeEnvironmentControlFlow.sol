@@ -23,6 +23,7 @@ library EnvironmentLibrary {
 
 contract CheatcodeEnvironmentControlFlow {
     FlowClock constant vm = FlowClock(address(uint160(uint256(keccak256("hevm cheat code")))));
+    address[] users;
 
     function externalLibraryFrame() public returns (uint256, uint256, uint256) {
         uint256 number = EnvironmentLibrary.externalNumber();
@@ -87,6 +88,35 @@ contract CheatcodeEnvironmentControlFlow {
         uint256 saved = block.number; //~WARN: `block.number` may be reused across `vm.roll`
         for (uint256 i; i < 1; ++i) { vm.roll(200); }
         return saved;
+    }
+
+    function afterSetup() public {
+        for (uint256 i; i < 3; ++i) {
+            users.push(address(uint160(i + 1)));
+        }
+        uint256 saved = block.timestamp; //~WARN: `block.timestamp` may be reused across `vm.warp`
+        vm.warp(1000);
+        vm.warp(saved);
+    }
+
+    function returnBeforeMutation() public {
+        for (uint256 i; i < 3; ++i) {
+            if (i == 2) return;
+        }
+        uint256 saved = block.timestamp;
+        vm.warp(1000);
+        vm.warp(saved);
+    }
+
+    function largeLoopOnOtherPath(bool many) public {
+        if (many) {
+            for (uint256 i; i < 1024; ++i) {
+                users.push(address(uint160(i + 1)));
+            }
+        }
+        uint256 saved = block.number; //~WARN: `block.number` may be reused across `vm.roll`
+        vm.roll(200);
+        vm.roll(saved);
     }
 
     function unknownBound(uint256 count) public {

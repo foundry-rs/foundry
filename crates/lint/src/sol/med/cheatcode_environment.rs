@@ -50,7 +50,7 @@ declare_forge_lint!(
 const MAX_STEPS: usize = 16_384;
 const MAX_PATHS: usize = 32;
 const MAX_CALL_DEPTH: usize = 8;
-const MAX_LOOP_ITERATIONS: usize = 2;
+const DEFAULT_LOOP_ITERATIONS: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Environment {
@@ -480,6 +480,26 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
         states
     }
 
+    /// Measure progress without evaluating the loop condition or its side effects again.
+    fn loop_distance(&self, cond: &Expr<'_>, state: &State) -> Option<usize> {
+        let ExprKind::Binary(lhs, op, rhs) = &cond.peel_parens().kind else { return None };
+        let value = |expr: &Expr<'_>| {
+            if let Some(id) = self.gcx.resolved_variable(expr)
+                && let Some(local) = state.locals.get(&id)
+            {
+                let Scalar::Uint(n) = local.scalar? else { return None };
+                return Some(n);
+            }
+            self.gcx.const_eval().eval_int(expr).ok()?.as_u256()
+        };
+        let (lo, hi) = match op.kind {
+            BinOpKind::Lt | BinOpKind::Le => (lhs, rhs),
+            BinOpKind::Gt | BinOpKind::Ge => (rhs, lhs),
+            _ => return None,
+        };
+        value(hi)?.checked_sub(value(lo)?)?.try_into().ok()
+    }
+
     fn stmt(
         &mut self,
         stmt: &'gcx Stmt<'gcx>,
@@ -535,9 +555,21 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
             }
             StmtKind::Loop(body, source) => {
                 // HIR includes the loop condition and its break edge in the body.
+                let condition = match body.stmts {
+                    [Stmt { kind: StmtKind::If(cond, _, Some(otherwise)), .. }]
+                        if !matches!(source, hir::LoopSource::DoWhile)
+                            && matches!(otherwise.kind, StmtKind::Break) =>
+                    {
+                        Some(*cond)
+                    }
+                    _ => None,
+                };
+                let reads = state.seen.reads.len();
+                let mut previous = None;
                 let mut active = vec![state];
                 let mut exits = Vec::new();
-                for _ in 0..MAX_LOOP_ITERATIONS {
+                for round in 1.. {
+                    let before = self.remaining;
                     let iteration = self.block(body.stmts, active, continuation);
                     active = Vec::new();
                     for mut state in iteration {
@@ -559,14 +591,31 @@ impl<'gcx> Checker<'_, '_, 'gcx> {
                     }
                     active.truncate(MAX_PATHS);
                     exits.truncate(MAX_PATHS);
+                    if active.is_empty() {
+                        break;
+                    }
+
+                    // Only extend a single path that advances without accumulating reads.
+                    let distance = match (active.as_slice(), condition) {
+                        ([s], Some(cond)) if exits.is_empty() && s.seen.reads.len() == reads => {
+                            self.loop_distance(cond, s)
+                        }
+                        _ => None,
+                    };
+                    if round >= DEFAULT_LOOP_ITERATIONS {
+                        let Some((n, last)) = distance.zip(previous) else { break };
+                        // Estimate the remaining cost and reserve steps for other paths.
+                        if n >= last
+                            || n.saturating_mul(before - self.remaining) >= self.remaining / 2
+                        {
+                            break;
+                        }
+                    }
+                    previous = distance;
                 }
                 // Check the final for/while condition without executing another body. A loop
                 // exhausted exactly at the iteration budget still reaches following statements.
-                if !matches!(source, hir::LoopSource::DoWhile)
-                    && let [stmt] = body.stmts
-                    && let StmtKind::If(cond, _, Some(otherwise)) = &stmt.kind
-                    && matches!(otherwise.kind, StmtKind::Break)
-                {
+                if let Some(cond) = condition {
                     for mut state in active {
                         let known = self.expr(cond, &mut state).scalar.and_then(Scalar::as_bool);
                         if known != Some(true) && state.flow == Flow::Next {
