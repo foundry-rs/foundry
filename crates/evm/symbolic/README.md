@@ -654,6 +654,18 @@ without an SMT call.
 Branches are also not merged while a branch-target search has not yet reached
 its target.
 
+`symbolic.loop` bounds loops in which a path keeps forking. A path takes each
+backward jump at most that many times, counting only iterations in which it
+forked, such as at a `JUMPI` both of whose arms can run or at a call that may
+fail. A loop with a constant number of iterations therefore runs to its end,
+even when it decodes symbolic values or checks additions that cannot overflow,
+unless its body branches. Paths that would iterate further are dropped. Each of
+them makes the run incomplete unless another path that parted from it after the
+loop's first iteration completes its call without reverting. A path that then
+goes past the bound in iterations that do not count is not enough: a search that
+branches on every element of a longer fixed array is incomplete, although a path
+that found its element runs through the rest of the array.
+
 Supported ABI shapes include:
 
 - integers, booleans, addresses, fixed bytes, and dynamic bytes

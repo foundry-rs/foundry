@@ -756,16 +756,72 @@ impl SymbolicExecutor {
         }
     }
 
-    pub(super) fn take_loop_jump(
-        &self,
+    /// Runs `op` as [`Self::step`] does and applies `symbolic.loop` to the paths it leaves, which
+    /// are `state`, if it continues, and those it queued.
+    pub(super) fn bounded_step(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        code: &SymCode,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        used_paths: usize,
+        op: u8,
+    ) -> Result<StepOutcome, SymbolicError> {
+        let pc = state.pc;
+        let queued = worklist.len();
+        let outcome = self.step(executor, code, state, worklist, used_paths, op)?;
+        let Some(bound) = self.config.loop_bound else { return Ok(outcome) };
+
+        // A branch that can go only one way, such as an overflow check that never fails, unrolls
+        // no loop, so the queued paths are checked now instead of when they are explored.
+        let mut paths = Vec::new();
+        for mut path in worklist.split_off(queued) {
+            if path.take_deferred_feasibility_check() {
+                match self.branch_feasibility_with_state(&path) {
+                    Ok(BranchFeasibility::Sat) => {}
+                    Ok(BranchFeasibility::Unsat) => continue,
+                    Ok(BranchFeasibility::NeedsSolver) => path.defer_feasibility_check(),
+                    Err(SymbolicError::SolverUnknown) => {
+                        self.defer_solver_unknown();
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            paths.push(path);
+        }
+        let continues = matches!(outcome, StepOutcome::Continue);
+        // The path that a `vm.assume` rejects continues with its check still deferred, only to be
+        // dropped.
+        let forked =
+            paths.len() + usize::from(continues && !state.has_deferred_feasibility_check()) > 1;
+        let fork = forked.then(Arc::default);
+        for mut path in paths {
+            path.forks.extend(fork.clone());
+            if self.take_loop_jump(&mut path, code, pc, bound) {
+                worklist.push_back(path);
+            }
+        }
+        if continues {
+            state.forks.extend(fork);
+            if !self.take_loop_jump(state, code, pc, bound) {
+                return Ok(StepOutcome::AssumeRejected);
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Returns whether a path may go on after a step at `source_pc`, which it may not when it
+    /// jumped back more than `bound` times, and records the forks in the loop of a path that may
+    /// not.
+    fn take_loop_jump(
+        &mut self,
         state: &mut PathState,
         code: &SymCode,
         source_pc: usize,
-        dest: usize,
+        bound: u32,
     ) -> bool {
-        let Some(bound) = self.config.loop_bound else {
-            return true;
-        };
+        let dest = state.pc;
         if dest >= source_pc {
             return true;
         }
@@ -783,11 +839,27 @@ impl SymbolicExecutor {
                 return_pcs.push(pc);
             }
         }
-        let count = state.loop_jumps.entry((dest, return_pcs)).or_default();
-        if *count >= bound {
-            return false;
+        let forks = state.forks.len();
+        let jumps = state
+            .loop_jumps
+            .entry((dest, return_pcs))
+            .or_insert_with(|| LoopJumps { first_forks: forks, ..Default::default() });
+        // An iteration in which the path did not fork, as in a loop with a constant number of
+        // iterations, adds no paths to bound.
+        if jumps.forks != forks {
+            if jumps.count >= bound {
+                self.cut_loops.push(state.forks[jumps.first_forks..].to_vec());
+                return false;
+            }
+            jumps.count += 1;
+            jumps.forks = forks;
         }
-        *count += 1;
+        // A path that stopped forking runs the loop to its end, which shows nothing about the paths
+        // that parted from it in the loop.
+        jumps.total += 1;
+        if jumps.total > bound {
+            state.forks_past_bound = forks;
+        }
         true
     }
 
@@ -989,6 +1061,7 @@ impl SymbolicExecutor {
             let prev_deferred = self.deferred_incomplete;
             let prev_deadline = self.deadline;
             let prev_stateless_retry_safe = self.stateless_retry_safe;
+            let prev_cut_loops_len = self.cut_loops.len();
             let prev_worklist_len = worklist.len();
             let fallback_in_offset = in_offset.clone();
             let fallback_in_size = in_size.clone();
@@ -1296,6 +1369,7 @@ impl SymbolicExecutor {
                 this.deadline = prev_deadline;
                 this.solver.set_deadline(prev_deadline);
                 this.stateless_retry_safe = prev_stateless_retry_safe;
+                this.cut_loops.truncate(prev_cut_loops_len);
                 worklist.truncate(prev_worklist_len);
             };
             if let Some((canonical, existing_words)) = recorded_alias_split {

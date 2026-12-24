@@ -228,6 +228,10 @@ pub struct SymbolicConfig {
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///
+    /// Only iterations in which the path forks count, so a loop with a constant number of
+    /// iterations is not bounded unless its body branches on symbolic values. A loop that no path
+    /// leaves within the bound makes the result incomplete.
+    ///
     /// Each backward jump, counted per loop and calling context, is taken at most this many times
     /// on a path; paths that would iterate further are dropped. A `PASS` then covers only the
     /// explored iterations, and skipped iterations are not necessarily reported as incomplete.

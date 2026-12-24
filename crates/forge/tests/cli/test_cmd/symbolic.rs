@@ -1439,7 +1439,11 @@ fn symbolic_loop_bound_limits_symbolic_unrolling(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicLoopBound.t.sol",
         r#"
-contract SymbolicLoopBound {
+import "forge-std/Test.sol";
+
+contract SymbolicLoopBound is Test {
+    uint256 last;
+
     /// forge-config: default.symbolic.loop = 2
     function checkLoopBound(uint8 n) public pure {
         uint256 i;
@@ -1471,25 +1475,82 @@ contract SymbolicLoopBound {
     function checkLoopBoundLimitsRecursion(uint256 n) public pure {
         assert(down(n) == 0);
     }
+
+    // The loop always runs five times, and no decoded value or checked addition in it can fail. An
+    // assumption leaves one path.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundIgnoresConstantLoop(uint8[5] calldata values, uint256 x) public pure {
+        if (x == 0) return;
+        uint256 sum;
+        for (uint256 i; i < values.length; ++i) {
+            vm.assume(values[i] != 1);
+            sum += values[i];
+        }
+        assert(x != 5);
+    }
+
+    // Each iteration branches, so the bound drops every path that would reach the assertion.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsUnfinishedLoop(uint256 x) public pure {
+        if (x == 0) return;
+        for (uint256 i = 1; i < 4; ++i) {
+            require(x != i);
+        }
+        assert(x != 5);
+    }
+
+    function isBelow(uint256 i, uint256 n) external pure returns (bool) {
+        if (i < n) return true;
+        return false;
+    }
+
+    // The call ends on two paths, each with a constant result.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundCountsCalleeBranches(uint256 n) public view {
+        uint256 i;
+        while (this.isBelow(i, n)) {
+            ++i;
+        }
+        assert(i <= 2);
+    }
+
+    // Once `n <= i`, the loop runs to its end without branching. Neither that nor the completed
+    // calls make up for the dropped paths with a larger `n`.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsUnfinishedSearch(uint256 n) public {
+        for (uint256 i; i < 4; ++i) {
+            if (i < n && this.isBelow(i, n)) last = i;
+        }
+        assert(n != 5);
+    }
+
+    // Without a symbolic branch, only the depth limit stops a loop that never ends.
+    /// forge-config: default.symbolic.loop = 2
+    /// forge-config: default.symbolic.max_depth = 500
+    function checkLoopBoundLeavesEndlessLoopToDepthLimit(uint256 x) public pure {
+        if (x == 0) return;
+        while (true) {}
+    }
 }
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicLoopBound")))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicLoopBound")))
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
+Ran 8 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [PASS] checkLoopBound(uint8) ([METRICS])
+[PASS] checkLoopBoundCountsCalleeBranches(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresConstantLoop(uint8[5],uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInternalCalls(uint256,bool) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (500)] checkLoopBoundLeavesEndlessLoopToDepthLimit(uint256) ([METRICS])
 [PASS] checkLoopBoundLimitsRecursion(uint256) ([METRICS])
-Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedLoop(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedSearch(uint256) ([METRICS])
+Suite result: FAILED. 3 passed; 5 failed; 0 skipped; [ELAPSED]
 ...
-"#]])
-    .get_output()
-    .stdout_lossy();
-
-    assert!(!stdout.contains("symbolic depth limit exceeded"), "{stdout}");
+"#]]);
 }
 
 #[forgetest_init]

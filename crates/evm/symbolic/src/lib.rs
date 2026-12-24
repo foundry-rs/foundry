@@ -633,6 +633,8 @@ pub struct SymbolicExecutor {
     /// when a call's inputs and ordinal provably match.
     equivalence_side_a_calls: Option<Arc<[runtime::UnknownCall]>>,
     loop_merge: executor::LoopMerge,
+    /// For each path that `symbolic.loop` dropped, its forks since the loop's first iteration.
+    cut_loops: Vec<Vec<Arc<AtomicBool>>>,
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
     unwritten_storage_counterexample: Option<SymbolicRunResult>,

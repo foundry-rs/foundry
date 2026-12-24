@@ -1211,15 +1211,9 @@ impl SymbolicExecutor {
                         false_state.constraints.push(false_cond);
                         false_state.set_corpus_seed_models(false_seed_models);
 
-                        let true_pending =
-                            self.take_loop_jump(&mut true_state, code, state.pc, dest);
-                        false_state.defer_feasibility_check();
-                        trace!(true_pending, false_pending = true, "JUMPI symbolic branch");
-                        if !true_pending {
-                            worklist.push_back(false_state);
-                            return Ok(StepOutcome::Forked);
-                        }
                         true_state.defer_feasibility_check();
+                        false_state.defer_feasibility_check();
+                        trace!("JUMPI symbolic branch");
                         // Explore the arm more corpus seeds reach first.
                         let true_seed_count = true_state.corpus_seed_model_count();
                         let false_seed_count = false_state.corpus_seed_model_count();
@@ -1531,9 +1525,6 @@ impl SymbolicExecutor {
         let Some(dest) = self.resolve_jump_destination(state, code, dest, unsupported)? else {
             return Ok(Some(self.exceptional_halt(state)));
         };
-        if !self.take_loop_jump(state, code, state.pc, dest) {
-            return Ok(Some(StepOutcome::AssumeRejected));
-        }
         state.pc = dest;
         Ok(None)
     }
@@ -1583,7 +1574,6 @@ impl SymbolicExecutor {
             }
         }
 
-        let op_pc = state.pc;
         let mut valid_branches: Vec<PathState> = Vec::new();
         let mut invalid_feasible = None;
         for (target, group) in grouped {
@@ -1617,10 +1607,8 @@ impl SymbolicExecutor {
                     let mut branch = state.clone();
                     branch.constraints = constraints;
                     branch.set_corpus_seed_models(seed_models);
-                    if self.take_loop_jump(&mut branch, code, op_pc, target_pc) {
-                        branch.pc = target_pc;
-                        valid_branches.push(branch);
-                    }
+                    branch.pc = target_pc;
+                    valid_branches.push(branch);
                 }
                 None => {
                     invalid_feasible = Some((constraints, seed_models));

@@ -24,6 +24,7 @@ impl SymbolicExecutor {
             equivalence: None,
             equivalence_side_a_calls: None,
             loop_merge: LoopMerge::default(),
+            cut_loops: Vec::new(),
             unwritten_storage_counterexample: None,
         }
     }
@@ -43,6 +44,7 @@ impl SymbolicExecutor {
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
+        self.cut_loops.clear();
         self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
         self.deadline = if use_wall_clock_deadline { self.timeout_deadline() } else { None };
@@ -207,6 +209,20 @@ impl SymbolicExecutor {
 
     /// Returns any deferred incomplete reason.
     pub(super) fn deferred_incomplete(&self) -> Option<(SymbolicStopReason, String)> {
+        // Nothing behind a loop was checked within the bound unless a path that parted from the
+        // dropped one in the loop completed its call.
+        if self.deferred_incomplete.is_none()
+            && let Some(bound) = self.config.loop_bound
+            && self
+                .cut_loops
+                .iter()
+                .any(|forks| !forks.iter().any(|completed| completed.load(Ordering::Relaxed)))
+        {
+            return Some((
+                SymbolicStopReason::Stuck,
+                format!("symbolic loop bound exceeded ({bound})"),
+            ));
+        }
         Some(match self.deferred_incomplete? {
             DeferredIncomplete::Unsupported(reason) => (
                 SymbolicStopReason::Stuck,
@@ -349,6 +365,7 @@ impl SymbolicExecutor {
             }
 
             self.deferred_incomplete = None;
+            self.cut_loops.clear();
             self.nested_deferred_mode = mode;
             result = match self.run_inner(&input, None, &mut completed_paths) {
                 Ok(result) => result,
@@ -412,6 +429,7 @@ impl SymbolicExecutor {
                 break;
             }
             self.deferred_incomplete = None;
+            self.cut_loops.clear();
             self.nested_deferred_mode = mode;
             result = self.run_invariant_inner(&input);
         }
@@ -565,7 +583,7 @@ impl SymbolicExecutor {
                 let outcome = match op {
                     Some(op) => {
                         let _step_span = trace_span!("symbolic_step", pc = state.pc, op).entered();
-                        self.step(
+                        self.bounded_step(
                             &input.executor,
                             &code,
                             &mut state,
@@ -641,6 +659,7 @@ impl SymbolicExecutor {
                         break;
                     }
                     StepOutcome::Halt if state.expectations_satisfied() => {
+                        state.leave_loops();
                         let candidate = self.collect_branch_candidate(
                             branch_candidates.as_deref_mut(),
                             input.function,

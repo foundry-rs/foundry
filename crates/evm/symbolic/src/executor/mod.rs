@@ -519,7 +519,7 @@ impl SymbolicExecutor {
                     Some(op) => {
                         let _step_span = sequence
                             .then(|| trace_span!("symbolic_step", pc = state.pc, op).entered());
-                        self.step(
+                        self.bounded_step(
                             executor,
                             code,
                             &mut state,
@@ -601,6 +601,7 @@ impl SymbolicExecutor {
         sequence: bool,
         state: &mut PathState,
     ) -> Result<CallStatus, SymbolicError> {
+        state.leave_loops();
         if self.equivalence.is_some()
             || !sequence
             // Forge decodes any normal return from `failed()`, even after a caught assertion.

@@ -723,8 +723,14 @@ pub(crate) struct PathState {
     branch_target: Option<SymbolicBranchTarget>,
     branch_target_reached: bool,
     needs_feasibility_check: bool,
+    /// For each step of this path after which more than one path went on, whether one of them
+    /// completed its call, see [`Self::leave_loops`].
+    pub(crate) forks: Vec<Arc<AtomicBool>>,
+    /// Number of `forks` when this path entered its call or last jumped back more often than
+    /// `symbolic.loop`.
+    pub(crate) forks_past_bound: usize,
     /// Backward jumps taken per destination and return addresses on the stack.
-    pub(crate) loop_jumps: HashMap<(usize, Vec<usize>), u32>,
+    pub(crate) loop_jumps: HashMap<(usize, Vec<usize>), LoopJumps>,
     pub(crate) expected_revert: Option<ExpectedRevert>,
     /// Whether a calling frame has a pending `vm.expectRevert`, which Forge tracks globally, so
     /// this frame cannot set another. Storage hook callbacks start without it, as Forge sets the
@@ -838,6 +844,8 @@ impl PathState {
             branch_target: None,
             branch_target_reached: false,
             needs_feasibility_check: false,
+            forks: Vec::new(),
+            forks_past_bound: 0,
             loop_jumps: HashMap::default(),
             expected_revert: None,
             outer_expected_revert: false,
@@ -1044,6 +1052,7 @@ impl PathState {
         // semantics unless the callee sets its own prank.
         child.prank = SymbolicPrank::default();
         child.loop_jumps.clear();
+        child.forks_past_bound = self.forks.len();
         child.outer_expected_revert = self.outer_expected_revert || self.expected_revert.is_some();
         child.expected_revert = None;
         child.first_failed_callee = None;
@@ -1374,6 +1383,14 @@ impl PathState {
         self.expected_creates = std::mem::take(&mut other.expected_creates);
         self.call_mocks = std::mem::take(&mut other.call_mocks);
         self.function_mocks = std::mem::take(&mut other.function_mocks);
+    }
+
+    /// Records that this path completed its call, for the paths that parted from it since it last
+    /// ran a loop past `symbolic.loop`.
+    pub(crate) fn leave_loops(&self) {
+        for fork in &self.forks[self.forks_past_bound..] {
+            fork.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Drops logs recorded by a failed call that started with `len` logs in `generation`.
@@ -3322,6 +3339,18 @@ impl CallFrame {
             return_data: SymReturnData::empty(cx),
         }
     }
+}
+
+/// Backward jumps of a path to one destination.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LoopJumps {
+    pub(crate) total: u32,
+    /// Jumps that count against `symbolic.loop`.
+    pub(crate) count: u32,
+    /// Number of the path's `forks` at the last of them.
+    pub(crate) forks: usize,
+    /// Number of the path's `forks` at the first jump.
+    pub(crate) first_forks: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
