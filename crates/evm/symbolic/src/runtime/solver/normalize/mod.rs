@@ -553,7 +553,7 @@ fn normalize_cmp_for_solver(
                 return SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, value, U256::MAX / factor);
             }
         }
-        if nested_const_quotient_eq(&left, &right) || nested_const_quotient_eq(&right, &left) {
+        if nested_const_quotient_eq(&left, &right) {
             return SymBoolExpr::constant(cx, true);
         }
         for (quotient, expected) in [(&left, &right), (&right, &left)] {
@@ -2466,22 +2466,48 @@ fn low_mask_bits_for_operand(value: &SymExpr, mask: U256) -> Option<(&SymExpr, u
     None
 }
 
-/// Returns whether `nested` is `(x u/ a) u/ b` and `single` is `x u/ c` for nonzero constants with
-/// `a * b == c` and no wrapping, since `floor(floor(x / a) / b)` is `floor(x / (a * b))`.
-fn nested_const_quotient_eq(nested: &SymExpr, single: &SymExpr) -> bool {
-    if let Some((quotient, outer)) = nested.udiv_operands()
-        && let Some((dividend, inner)) = quotient.udiv_operands()
-        && let Some((single_dividend, divisor)) = single.udiv_operands()
-        && dividend == single_dividend
-        && let Some(inner) = inner.as_const()
-        && let Some(outer) = outer.as_const()
-        && !inner.is_zero()
-        && !outer.is_zero()
-    {
-        divisor.as_const().is_some_and(|divisor| inner.checked_mul(outer) == Some(divisor))
-    } else {
-        false
+/// Flattens a chain of constant unsigned divisions (`UDiv` by a nonzero constant) and constant
+/// right shifts (`Shr` by `< 256`) into `(base_dividend, combined_divisor)`.
+///
+/// Returns `None` if `expr` is not a constant unsigned quotient or shift, or if the product of
+/// divisors overflows `U256`.
+fn flatten_const_unsigned_quotient(expr: &SymExpr) -> Option<(&SymExpr, U256)> {
+    let mut current = expr;
+    let mut product = U256::ONE;
+    let mut steps = 0usize;
+    loop {
+        let (dividend, factor) = match current.kind() {
+            SymExprKind::BinOp(SymBinOp::UDiv, dividend, divisor) => {
+                let Some(divisor) = divisor.as_const().filter(|value| !value.is_zero()) else {
+                    break;
+                };
+                (dividend, divisor)
+            }
+            SymExprKind::BinOp(SymBinOp::Shr, dividend, shift) => {
+                let Some(shift) = shift
+                    .as_const()
+                    .and_then(|shift| usize::try_from(shift).ok())
+                    .filter(|&shift| shift < 256)
+                else {
+                    break;
+                };
+                (dividend, U256::ONE << shift)
+            }
+            _ => break,
+        };
+        product = product.checked_mul(factor)?;
+        current = dividend;
+        steps += 1;
     }
+    (steps > 0).then_some((current, product))
+}
+
+/// Returns whether `left` and `right` are equal chains of constant unsigned divisions and right
+/// shifts over the same dividend without divisor overflow, since
+/// `floor(floor(x / a) / b) == floor(x / (a * b))` for nonzero constants `a, b`.
+fn nested_const_quotient_eq(left: &SymExpr, right: &SymExpr) -> bool {
+    flatten_const_unsigned_quotient(left)
+        .is_some_and(|left| flatten_const_unsigned_quotient(right) == Some(left))
 }
 
 /// Normalizes one word expression into an equivalent, solver-friendlier form.
