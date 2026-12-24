@@ -12,7 +12,10 @@ use alloy_consensus::{
     proofs::{calculate_receipt_root, calculate_transaction_root},
     transaction::{SignableTransaction, SignerRecoverable, TxHashRef},
 };
-use alloy_eips::eip2718::{Decodable2718, Encodable2718};
+use alloy_eips::{
+    eip2718::{Decodable2718, Encodable2718},
+    eip2935::HISTORY_STORAGE_ADDRESS,
+};
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_network::{Network, ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{
@@ -9604,6 +9607,12 @@ async fn test_tempo_fork_drops_expired_tx_after_deferred_fork_error() {
     .await
     .unwrap();
 
+    // The block's history call reads its parent's slot upstream, so cache it before the failure.
+    let parent = provider.get_block_number().await.unwrap();
+    let read_history = TransactionRequest::default()
+        .with_to(HISTORY_STORAGE_ADDRESS)
+        .with_input(U256::from(parent).to_be_bytes::<32>());
+    provider.call(WithOtherFields::new(read_history)).await.unwrap();
     fail_storage.store(true, Ordering::SeqCst);
     api.evm_set_next_block_timestamp(valid_before).unwrap();
     api.mine_one().await.unwrap();
