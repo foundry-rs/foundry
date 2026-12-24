@@ -229,10 +229,11 @@ pub struct SymbolicConfig {
     /// Halmos-compatible bound on loop iterations per path.
     ///
     /// Each backward jump, counted per loop and calling context, is taken at most this many times
-    /// on a path; paths that would iterate further are dropped. A `PASS` then covers only the
-    /// explored iterations, and skipped iterations are not necessarily reported as incomplete.
-    /// When unset, loops are bounded only by `max_depth`. Setting it disables the merged-loop-exit
-    /// rerun described under `max_paths`.
+    /// on a path. The count starts over in each nested call and in each call of an invariant
+    /// sequence, including the invariant checks. Paths that would iterate further are dropped. A
+    /// `PASS` then covers only the explored iterations, and skipped iterations are not necessarily
+    /// reported as incomplete. When unset, loops are bounded only by `max_depth`. Setting it
+    /// disables the merged-loop-exit rerun described under `max_paths`.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_bound: Option<u32>,
     /// Halmos-compatible alias for `max_depth`, which it overrides when set.

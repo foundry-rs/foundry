@@ -1356,6 +1356,59 @@ Ran 1 test for test/SymbolicTransientStorageInvariant.t.sol:SymbolicTransientSto
 "#]]);
 }
 
+// Each call of a sequence, including every invariant check, has the whole `symbolic.loop` bound.
+#[forgetest_init]
+fn symbolic_invariant_loop_bound_applies_to_each_call(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+        config.symbolic.loop_bound = Some(3);
+    });
+
+    prj.add_test(
+        "SymbolicInvariantLoopBound.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract LoopTarget {
+    uint256[3] public values;
+
+    function incrementAll() external {
+        for (uint256 i; i < 3; ++i) ++values[i];
+    }
+}
+
+contract SymbolicInvariantLoopBound is Test {
+    LoopTarget target;
+
+    function setUp() public {
+        target = new LoopTarget();
+        targetContract(address(target));
+        targetSender(address(this));
+    }
+
+    function invariant_sumBelowSix() public view {
+        uint256 sum;
+        for (uint256 i; i < 3; ++i) sum += target.values(i);
+        assertLt(sum, 6);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_test("invariant_sumBelowSix"))).failure().stdout_eq(
+        str![[r#"
+...
+[FAIL: assertion failed: 6 >= 6]
+	[Sequence] (original: 2, shrunk: 2)
+		[SENDER] [SENDER] calldata=incrementAll() [ARGS]
+		[SENDER] [SENDER] calldata=incrementAll() [ARGS]
+ invariant_sumBelowSix() ([METRICS])
+...
+"#]],
+    );
+}
+
 // A target function that branches symbolically into a revert path and a
 // state-mutating path. With `fail_on_revert = false` and `invariant_depth = 2`,
 // the engine must continue exploring non-reverting symbolic branches even when
