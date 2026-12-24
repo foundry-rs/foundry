@@ -6699,6 +6699,19 @@ impl SymbolicBlock {
 
         Ok(result)
     }
+
+    /// Returns an unknown hash for `block_number`, the same for equal numbers, if it is one of the
+    /// 256 most recent complete blocks, and zero otherwise.
+    pub(crate) fn unknown_block_hash_word(&self, cx: &mut SymCx, block_number: SymExpr) -> SymExpr {
+        let complete =
+            SymBoolExpr::cmp(cx, SymCmpOp::Ult, block_number.clone(), self.number.clone());
+        let distance = SymExpr::binop(cx, SymBinOp::Sub, self.number.clone(), block_number.clone());
+        let recent = SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &distance, U256::from(256));
+        let readable = SymBoolExpr::and(cx, vec![complete, recent]);
+        let hash = unknown_function_word(cx, "blockhash", vec![block_number]);
+        let zero = SymExpr::zero(cx);
+        SymExpr::ite(cx, readable, hash, zero)
+    }
 }
 
 /// A cheatcode write that survives a revert of the frame that made it, see

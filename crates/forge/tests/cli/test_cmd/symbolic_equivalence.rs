@@ -746,6 +746,34 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
 }
 
 #[forgetest]
+fn equivalence_models_block_hashes(cmd: _) {
+    // Equal block numbers have one hash: `blockhash(number - 1)`, also written as
+    // `blockhash(~(~number + 1))`.
+    let parent = "0x60014303405f5260205ff3";
+    assert_equivalent(&mut cmd, parent, "0x431960010119405f5260205ff3", &[]);
+    // The hashes of two blocks may differ, which replay confirms: `blockhash(number - 1)` against
+    // `blockhash(number - 2)`, each multiplied by `number > 2` so that both blocks exist.
+    let parent_after_two = "0x600243116001430340025f5260205ff3";
+    not_equivalent(&mut cmd, parent_after_two, "0x600243116002430340025f5260205ff3", &[]);
+    // The current block and `number - 257` read zero, but `number - 256` does not.
+    for code_a in ["0x43405f5260205ff3", "0x6101014303405f5260205ff3"] {
+        assert_equivalent(&mut cmd, code_a, "0x60205ff3", &[]);
+    }
+    not_equivalent(&mut cmd, "0x6101004303405f5260205ff3", "0x60205ff3", &[]);
+    // `blockhash(n)` of an input `n` against `n < number && number - n <= 256 ? blockhash(n) : 0`.
+    let checked = "0x435f3510156018576101005f354303116018575f35405f525b60205ff3";
+    assert_equivalent(&mut cmd, "0x5f35405f5260205ff3", checked, &[]);
+    // The solver may pick any hash, such as in `blockhash(number - 1) == 5`, but replay has its
+    // own.
+    equivalence(&mut cmd, "0x60056001430340145f5260205ff3", "0x60205ff3", &[])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it depends on block hashes
+
+"#]]);
+}
+
+#[forgetest]
 fn equivalence_deletes_self_destructed_accounts(prj: _, cmd: _) {
     // Before Cancun, a self-destructed account is deleted with its storage at transaction end:
     // `sstore(0, 42)` followed by `selfdestruct(address())` against `sstore(0, 42)`, `stop`.

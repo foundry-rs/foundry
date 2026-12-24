@@ -813,6 +813,10 @@ The model matches hevm's:
   their own, where each sees its own code.
 - The slot number, which `SLOTNUM` reads from Amsterdam on, is symbolic too.
 - Each code reads its own unconstrained `GAS`.
+- `BLOCKHASH` reads an unknown hash for each of the 256 most recent complete
+  blocks, the same for both codes, and zero for other block numbers. A replay
+  has its own hashes, so a difference that needs certain ones makes the check
+  incomplete.
 - Unlike in hevm, the blob hashes and what earlier calls of the transaction left
   in transient storage are arbitrary, also with `--empty-storage`, but the same
   for both codes. Accounts that a code creates start with empty transient

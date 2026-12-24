@@ -187,6 +187,7 @@ impl EquivalenceArgs {
             env,
             unknown_calls,
             reads_gas,
+            reads_block_hashes,
             reads_blob_hashes,
             uses_transient_storage,
             reads_origin,
@@ -212,6 +213,7 @@ impl EquivalenceArgs {
                 env,
                 unknown_calls,
                 reads_gas,
+                reads_block_hashes,
                 reads_blob_hashes,
                 uses_transient_storage,
                 reads_origin,
@@ -224,6 +226,7 @@ impl EquivalenceArgs {
                 env,
                 unknown_calls,
                 reads_gas,
+                reads_block_hashes,
                 reads_blob_hashes,
                 uses_transient_storage,
                 reads_origin,
@@ -306,8 +309,8 @@ impl EquivalenceArgs {
                     && (!slots.is_empty() || !balances.is_empty() || !accounts_differ.is_empty()))
                 || logs_differ);
         // Only a model that replays concretely is a counterexample. One that answers calls into
-        // unknown code, reads `GAS`, blob hashes or transient storage, or picks a separate origin
-        // may not, so say why.
+        // unknown code, reads `GAS`, block or blob hashes or transient storage, or picks a separate
+        // origin may not, so say why.
         if !replayed {
             let mut reasons = Vec::new();
             if unknown_calls > 0 {
@@ -315,6 +318,9 @@ impl EquivalenceArgs {
             }
             if reads_gas {
                 reasons.push("depends on GAS".to_string());
+            }
+            if reads_block_hashes {
+                reasons.push("depends on block hashes".to_string());
             }
             if reads_blob_hashes {
                 reasons.push("depends on blob hashes".to_string());

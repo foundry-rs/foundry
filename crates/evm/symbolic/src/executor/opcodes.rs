@@ -726,6 +726,12 @@ impl SymbolicExecutor {
             opcode::BLOCKHASH if state.world.in_legacy_failed_call() => {
                 return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
             }
+            opcode::BLOCKHASH if let Some(mode) = &mut self.equivalence => {
+                mode.reads_block_hashes = true;
+                let number = state.stack.pop()?;
+                let hash = state.block.unknown_block_hash_word(&mut self.cx, number);
+                state.stack.push(hash)?;
+            }
             opcode::BLOCKHASH => {
                 let number = state.stack.pop()?;
                 let hash = state.block.block_hash_word(&mut self.cx, executor, number)?;

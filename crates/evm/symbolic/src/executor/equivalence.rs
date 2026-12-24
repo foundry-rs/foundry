@@ -172,6 +172,7 @@ impl SymbolicExecutor {
             promise_no_reent: input.promise_no_reent,
             max_returndata: input.max_returndata,
             reads_gas: false,
+            reads_block_hashes: false,
             reads_blob_hashes: false,
             uses_transient_storage: false,
             unknown_transaction: false,
@@ -196,6 +197,7 @@ impl SymbolicExecutor {
         self.equivalence_side_a_calls = None;
         let mode = self.equivalence.take();
         let reads_gas = mode.is_some_and(|mode| mode.reads_gas);
+        let reads_block_hashes = mode.is_some_and(|mode| mode.reads_block_hashes);
         let reads_blob_hashes =
             mode.is_some_and(|mode| mode.unknown_transaction && mode.reads_blob_hashes);
         let uses_transient_storage =
@@ -209,6 +211,7 @@ impl SymbolicExecutor {
                 env: Box::new(counterexample.env),
                 unknown_calls: counterexample.unknown_calls,
                 reads_gas,
+                reads_block_hashes,
                 reads_blob_hashes,
                 uses_transient_storage,
                 reads_origin: counterexample.reads_origin,
