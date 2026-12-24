@@ -710,7 +710,8 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
 // Precompiles follow the active spec: the KZG address is an empty account before Cancun, and from
 // Osaka the BLS12-381 and P256 precompiles are active, while account code and code hashes stay
-// observable at precompile addresses.
+// observable at precompile addresses. A constructor can set the active spec with
+// `vm.setEvmVersion`, also for a test function with inline configuration.
 #[forgetest_init]
 fn symbolic_precompiles_follow_active_spec(prj: _, cmd: _) {
     prj.add_test(
@@ -804,6 +805,8 @@ contract PrecompileAccounts is Test {
     prj.add_test(
         "SymbolicOsakaPrecompiles.t.sol",
         r#"
+import "forge-std/Test.sol";
+
 contract SymbolicOsakaPrecompiles {
     function checkBlsAndP256Precompiles(uint256) public {
         // BLS12-381 G1ADD rejects empty input instead of acting as an empty account.
@@ -818,11 +821,22 @@ contract SymbolicOsakaPrecompiles {
     }
 
     /// forge-config: default.symbolic.symbolic_call_targets = true
-    function checkSymbolicTargetIncludesBlsPrecompiles(address target) public {
+    function checkSymbolicTargetIncludesBlsPrecompiles(address target) public virtual {
         // Every address in this range is a precompile or an empty account.
         if (uint160(target) <= 0x0a || uint160(target) > 0x100) return;
         (bool ok,) = target.call("");
         assert(ok);
+    }
+}
+
+contract ConstructorSetsOsaka is SymbolicOsakaPrecompiles, Test {
+    constructor() {
+        vm.setEvmVersion("osaka");
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkSymbolicTargetIncludesBlsPrecompiles(address target) public override {
+        super.checkSymbolicTargetIncludesBlsPrecompiles(target);
     }
 }
 "#,
@@ -842,6 +856,23 @@ contract SymbolicOsakaPrecompiles {
 Ran 1 test for test/SymbolicPreCancunKzg.t.sol:SymbolicPreCancunKzg
 [PASS] checkAddress0aIsEmptyAccountBeforeCancun(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--evm-version",
+        "shanghai",
+        "--match-contract",
+        "ConstructorSetsOsaka",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicOsakaPrecompiles.t.sol:ConstructorSetsOsaka
+[PASS] checkBlsAndP256Precompiles(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicTargetIncludesBlsPrecompiles(address) ([METRICS])
 ...
 "#]]);
 
