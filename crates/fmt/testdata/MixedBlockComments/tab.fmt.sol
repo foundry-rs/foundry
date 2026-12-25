@@ -50,4 +50,17 @@ contract MixedBlockComments {
 			  */ y;
 		return r;
 	}
+
+	constructor( /* m1 */ /* m2 */ ) Base( /* m1 */ /* m2 */ ) {}
+
+	function emptyParens( /* m1 */ /* m2 */ ) external {
+		h( /* m1 */ /* m2 */ );
+		h( /* m1 */ /* m2 */ /* m3 */ );
+		emit E( /* m1 */ /* m2 */ );
+		revert Err( /* m1 */ /* m2 */ );
+		new D( /* m1 */ /* m2 */ );
+		assembly {
+			h( /* m1 */ /* m2 */ )
+		}
+	}
 }

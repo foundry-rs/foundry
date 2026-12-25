@@ -1,5 +1,5 @@
 use super::{CommentConfig, Separator, State};
-use crate::pp::{Printer, SIZE_INFINITY};
+use crate::pp::{Printer, SIZE_INFINITY, Token};
 use foundry_common::iter::IterDelimited;
 use foundry_config::fmt as config;
 use itertools::{Either, Itertools};
@@ -205,10 +205,14 @@ impl<'ast> State<'_, 'ast> {
             if let Some(cmnt) =
                 state.print_comments(pos_hi, CommentConfig::skip_ws().mixed_prev_space())
             {
-                if cmnt.is_mixed() {
-                    state.s.offset(-state.ind);
-                } else {
+                if !cmnt.is_mixed() {
                     state.break_offset_if_not_bol(0, -state.ind, false);
+                } else if matches!(state.last_token(), Some(Token::End)) {
+                    // A run of mixed comments ends without a break, so there is none to adjust.
+                    // Print the space that a single comment has before the closing parenthesis.
+                    state.nbsp();
+                } else {
+                    state.s.offset(-state.ind);
                 }
             }
             state.end();
