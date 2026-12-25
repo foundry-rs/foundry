@@ -14,3 +14,5 @@ using UsingExampleLibrary for /* c1 */ mapping(address owner => mapping(address 
 }
 
 using UsingExampleLibrary for mapping(address owner => mapping(address spender => uint256 allowance));
+
+using L for /* c1 */ mapping(address accountOwner => mapping(address approvedSpender => uint256 allowanceAmount));
