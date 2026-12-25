@@ -2,12 +2,14 @@ use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
 use alloy_json_abi::JsonAbi;
 use alloy_primitives::{Address, B256, U256, bytes, hex, keccak256};
 use anvil::{NodeConfig, spawn};
+use axum::{Json, routing::post};
 use foundry_config::fs_permissions::PathPermission;
 use foundry_evm::fuzz::BaseCounterExample;
 use foundry_test_utils::{TestCommand, forgetest_init, str};
+use parking_lot::Mutex;
 use regex::Regex;
-use serde_json::Value;
-use std::{collections::BTreeSet, path::Path};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 const DEFAULT_SENDER: &str = "0x0000000000000000000000000000000000000001";
 const DEFAULT_TEST_TARGET: &str = "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496";
@@ -6927,6 +6929,11 @@ contract MinimizeTest is Test {
     Fails intended = new Fails();
     Bounded bounded = new Bounded();
     Coded coded = new Coded();
+    address halting = address(0x12345);
+
+    function setUp() public {
+        vm.etch(halting, hex"fd");
+    }
 
     // Both assertions share the optimized `assertEq` wrapper and differ only by call site.
     function testFuzz_site(uint256 a, uint256 b) public pure {
@@ -6946,6 +6953,13 @@ contract MinimizeTest is Test {
         try cleanup.fail() {} catch {}
         if (x == 0) early.fail();
         intended.fail();
+    }
+
+    // `halting` halts at a `REVERT` on an empty stack.
+    function testFuzz_halt(uint256 x) public {
+        (bool ok,) = halting.call{gas: 10000}("");
+        assertFalse(ok);
+        assertLe(x, 1000);
     }
 
     // Custom error arguments are compared in full, so values they carry are not minimized.
@@ -6970,11 +6984,12 @@ contract MinimizeTest is Test {
         cmd.forge_fuse().args(["test", "-j1", "--mc", "MinimizeTest"]).assert_failure().stdout_eq(
             str![[r#"
 ...
-Ran 5 tests for test/Minimize.t.sol:MinimizeTest
+Ran 6 tests for test/Minimize.t.sol:MinimizeTest
 [FAIL: same; counterexample: calldata=[..] args=[1]] testFuzz_caught(uint256) (runs: 0, [AVG_GAS])
 [FAIL: Failed(1); counterexample: calldata=[..] args=[1000000000000000000000000000001 [1e30]]] testFuzz_code(uint256) (runs: 0, [AVG_GAS])
 [FAIL: assertion failed: 1001 != 7; counterexample: calldata=0x1e23fbd300000000000000000000000000000000000000000000000000000000000003e9 args=[1001]] testFuzz_ctor(uint256) (runs: 0, [AVG_GAS])
 [FAIL: TooBig(742886487892369547698386939959150855759913659 [7.428e44]); counterexample: calldata=[..] args=[742886487892369547698386939959150855759913659 [7.428e44]]] testFuzz_custom(uint256) (runs: 0, [AVG_GAS])
+[FAIL: assertion failed: 1001 > 1000; counterexample: calldata=[..] args=[1001]] testFuzz_halt(uint256) (runs: 0, [AVG_GAS])
 [FAIL: assertion failed: 5001 != 0; counterexample: calldata=0x11e5359500000000000000000000000000000000000000000000000000000000000003e90000000000000000000000000000000000000000000000000000000000001389 args=[1001, 5001]] testFuzz_site(uint256,uint256) (runs: 0, [AVG_GAS])
 ...
 "#]],
@@ -6999,6 +7014,10 @@ import {Test} from "forge-std/Test.sol";
 
 // Jumps to the calldata and reverts empty from either 3 or 7, at the same cost.
 address constant CHECK = address(0x12345);
+// Jumps to the calldata and branches from either 3 or 10, at the same cost, to a shared revert.
+address constant BRANCH = address(0x12346);
+// Halts at an invalid jump.
+address constant HALT = address(0x12347);
 
 contract Checker is Test {
     uint256 public marker;
@@ -7019,6 +7038,8 @@ contract UnidentifiedTest is Test {
 
     function setUp() public {
         vm.etch(CHECK, hex"5f35565b5f5ffd5b5f5ffd");
+        vm.etch(BRANCH, hex"5f35565b6001601157005b6001601157005b5f5ffd");
+        vm.etch(HALT, hex"5f56");
     }
 
     // Replays fail with the same data as the campaign, which only failed for nonzero inputs,
@@ -7041,7 +7062,16 @@ contract UnidentifiedTest is Test {
     // inputs, but from another revert. Only the campaign creates the marker, through a cheatcode
     // call that costs as much as the replay's environment read and that the replay never makes.
     function testFuzz_drift(uint256 x) public {
-        string memory marker = string.concat(vm.projectRoot(), "/drifted");
+        drift(x, "/drifted", CHECK, 4);
+    }
+
+    // As above, but both reach the same revert, from another branch.
+    function testFuzz_branch(uint256 x) public {
+        drift(x, "/branched", BRANCH, 7);
+    }
+
+    function drift(uint256 x, string memory file, address target, uint256 offset) internal {
+        string memory marker = string.concat(vm.projectRoot(), file);
         bool replay = vm.exists(marker);
         bytes4 write = bytes4(keccak256("writeFile(string,string)"));
         bytes4 read = bytes4(keccak256("envOr(string,string)"));
@@ -7058,10 +7088,16 @@ contract UnidentifiedTest is Test {
         uint256 dest;
         assembly {
             valid := or(replay, iszero(iszero(x)))
-            dest := add(3, mul(replay, 4))
+            dest := add(3, mul(replay, offset))
         }
         vm.assume(valid);
-        (bool ok,) = CHECK.call(abi.encode(dest));
+        (bool ok,) = target.call(abi.encode(dest));
+        require(ok);
+    }
+
+    // Replays cannot tell where the call halted.
+    function testFuzz_halt(uint256) public {
+        (bool ok,) = HALT.call{gas: 10000}("");
         require(ok);
     }
 
@@ -7103,12 +7139,109 @@ contract UnidentifiedTest is Test {
         "testFuzz_replay",
         "testFuzz_fail",
         "testFuzz_drift",
+        "testFuzz_branch",
+        "testFuzz_halt",
         "testFuzz_writes",
         "testFuzz_deadline",
     ] {
         let path = prj.root().join("cache/fuzz/failures/UnidentifiedTest").join(function);
         let failure = foundry_common::fs::read_json_file::<BaseCounterExample>(&path).unwrap();
         assert!(!U256::from_be_slice(&failure.calldata[4..]).is_zero(), "{function}");
+    }
+}
+
+// A replay can read remote state that the campaign failed to load, whether the test starts on the
+// fork or selects it.
+#[forgetest_init]
+async fn fuzz_minimization_keeps_counterexamples_of_failed_requests(prj: _, cmd: _) {
+    let (_api, anvil) = spawn(NodeConfig::test()).await;
+    let upstream = anvil.http_endpoint();
+    let requested = Arc::new(Mutex::new(BTreeSet::new()));
+    let app = post(move |Json(request): Json<Value>| {
+        let upstream = upstream.clone();
+        // The first request for each storage slot fails.
+        let fails = request["method"] == "eth_getStorageAt"
+            && requested.lock().insert(request["params"][1].to_string());
+        async move {
+            if fails {
+                return Json(json!({"jsonrpc": "2.0", "id": request["id"],
+                    "error": {"code": -32000, "message": "unavailable"}}));
+            }
+            let response = reqwest::Client::new().post(upstream).json(&request).send().await;
+            Json(response.unwrap().json::<Value>().await.unwrap())
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let _server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    prj.update_config(|config| {
+        config.fuzz.seed = Some(U256::ONE);
+        config.no_storage_caching = true;
+        config.optimizer = Some(true);
+    });
+    prj.add_test(
+        "FailedRequests.t.sol",
+        &r#"
+import {Test} from "forge-std/Test.sol";
+
+// Jumps to the calldata and reverts empty from either 3 or 7, at the same cost.
+address constant CHECK = address(0x12345);
+
+abstract contract RemoteTest is Test {
+    uint256 fork;
+
+    function setUp() public virtual {
+        vm.etch(CHECK, hex"5f35565b5f5ffd5b5f5ffd");
+        vm.makePersistent(CHECK);
+        fork = vm.createFork("<endpoint>");
+    }
+
+    // Both outcomes of the request cost the same, end in an empty revert and have the same reverter,
+    // which is the first frame that reverts.
+    function check(uint256 slot) internal {
+        (bool ok,) = CHECK.call(abi.encode(3));
+        // Storage is only requested for accounts that exist, such as Anvil's first one.
+        address account = 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266;
+        bytes memory data = abi.encodeCall(vm.load, (account, bytes32(slot)));
+        address cheats = address(vm);
+        uint256 dest;
+        assembly {
+            let loaded := call(gas(), cheats, 0, add(data, 32), mload(data), 0, 0)
+            dest := add(3, mul(loaded, 4))
+        }
+        (ok,) = CHECK.call(abi.encode(dest));
+        require(ok);
+    }
+}
+
+contract SelectsForkTest is RemoteTest {
+    function testFuzz_select(uint256) public {
+        vm.selectFork(fork);
+        check(1);
+    }
+}
+
+contract OnForkTest is RemoteTest {
+    function setUp() public override {
+        super.setUp();
+        vm.selectFork(fork);
+    }
+
+    function testFuzz_fork(uint256) public {
+        check(2);
+    }
+}
+"#
+        .replace("<endpoint>", &endpoint),
+    );
+
+    cmd.args(["test", "-j1", "--mc", "ForkTest", "-q"]).assert_failure();
+    // Both would be minimized to zero.
+    for failure in ["SelectsForkTest/testFuzz_select", "OnForkTest/testFuzz_fork"] {
+        let path = prj.root().join("cache/fuzz/failures").join(failure);
+        let failure = foundry_common::fs::read_json_file::<BaseCounterExample>(&path).unwrap();
+        assert!(!U256::from_be_slice(&failure.calldata[4..]).is_zero(), "{}", path.display());
     }
 }
 

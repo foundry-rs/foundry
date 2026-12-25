@@ -19,7 +19,8 @@ use evm2::{
 };
 use eyre::WrapErr;
 use foundry_cheatcodes::{
-    CheatcodeAnalysis, CheatcodesBackend, CheatcodesExecutor, Wallets, message_result,
+    CheatcodeAnalysis, CheatcodesBackend, CheatcodesExecutor, FailureProvenance, Wallets,
+    message_result,
 };
 use foundry_common::{compile::Analysis, sh_warn};
 use foundry_config::FuzzCorpusConfig;
@@ -911,12 +912,30 @@ impl<FEN: FoundryEvmNetwork> InspectorStack<FEN> {
     /// Set whether to record the failure provenance of each call, see
     /// [`RawCallResult::failure_provenance`](crate::executors::RawCallResult::failure_provenance).
     ///
-    /// Only steps `JUMPI`, `REVERT` and `INVALID` and hashes the site of each call, so it can stay
-    /// set during campaigns.
+    /// Steps every `JUMPI`, `REVERT` and `INVALID` and records the site of each call, which
+    /// [`Self::collect_campaign_failure_provenance`] avoids.
     #[inline]
     pub fn collect_failure_provenance(&mut self, yes: bool) {
         if let Some(cheatcodes) = &mut self.cheatcodes {
             cheatcodes.failure_provenance = yes.then(Default::default);
+        }
+    }
+
+    /// Like [`Self::collect_failure_provenance`], for a campaign without a fork that replays its
+    /// failures from the state and with the seed they had, see
+    /// [`FailureProvenance::for_replays_from_same_state`].
+    ///
+    /// Records and steps nothing unless a cheatcode can give a replay another result, so it can
+    /// stay set during the campaign.
+    #[inline]
+    pub fn collect_campaign_failure_provenance(&mut self) {
+        if let Some(cheatcodes) = &mut self.cheatcodes {
+            let provenance = if cheatcodes.core.draws_unseeded_values() {
+                FailureProvenance::default()
+            } else {
+                FailureProvenance::for_replays_from_same_state()
+            };
+            cheatcodes.failure_provenance = Some(provenance);
         }
     }
 
@@ -2029,7 +2048,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let cheats = self.cheatcodes.as_deref();
         let hook_steps = cheats.map_or(OpcodeSet::EMPTY, Cheatcodes::hook_steps);
         let records_branches = !hook_steps.contains(op::JUMPI)
-            && cheats.is_some_and(|cheats| cheats.failure_provenance.is_some());
+            && cheats.is_some_and(Cheatcodes::records_failure_sites);
         let inner = &mut *self.inner;
         inner.cheat_steps = hook_steps;
         inner.cheat_records_branches = records_branches;
@@ -2466,13 +2485,8 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
 
         self.do_call_end(interp, message, result);
 
-        if let Some(trace) = self.cheatcodes.as_mut().and_then(|c| c.failure_trace.as_mut()) {
-            trace.finish_frame::<FEN>(usize::from(message.depth), result);
-        }
-        if let Some(provenance) =
-            self.cheatcodes.as_mut().and_then(|c| c.failure_provenance.as_mut())
-        {
-            provenance.finish_frame::<FEN>(usize::from(message.depth), interp, result);
+        if let Some(cheatcodes) = &mut self.cheatcodes {
+            cheatcodes.finish_failure_frame(usize::from(message.depth), interp, result);
         }
         if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
             revert_diag.frame_end();
@@ -2625,13 +2639,8 @@ impl<FEN: FoundryEvmNetwork> Inspector<TypesFor<FEN>> for InspectorStackRefMut<'
 
         self.do_create_end(interp, message, result);
 
-        if let Some(trace) = self.cheatcodes.as_mut().and_then(|c| c.failure_trace.as_mut()) {
-            trace.finish_frame::<FEN>(usize::from(message.depth), result);
-        }
-        if let Some(provenance) =
-            self.cheatcodes.as_mut().and_then(|c| c.failure_provenance.as_mut())
-        {
-            provenance.finish_frame::<FEN>(usize::from(message.depth), interp, result);
+        if let Some(cheatcodes) = &mut self.cheatcodes {
+            cheatcodes.finish_failure_frame(usize::from(message.depth), interp, result);
         }
         if let Some(revert_diag) = self.inner.revert_diag.as_deref_mut() {
             revert_diag.frame_end();
@@ -3231,6 +3240,9 @@ mod tests {
         // branches that lead to them.
         stack.collect_failure_provenance(true);
         assert_eq!(steps(&mut stack), set(&[op::JUMPI, op::REVERT, op::INVALID]));
+        // In a fuzz campaign, nothing until a cheatcode can give a replay another result.
+        stack.collect_campaign_failure_provenance();
+        assert_eq!(steps(&mut stack), OpcodeSet::EMPTY);
         stack.collect_failure_provenance(false);
         assert_eq!(steps(&mut stack), OpcodeSet::EMPTY);
 

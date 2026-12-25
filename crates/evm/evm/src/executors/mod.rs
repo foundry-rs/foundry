@@ -1501,6 +1501,10 @@ pub struct RawCallResult<FEN: FoundryEvmNetwork = EthEvmNetwork> {
     ///
     /// `None` when not recorded, or when a frame halted, such as on an invalid jump, at an
     /// instruction that is not recorded.
+    ///
+    /// With [`InspectorStack::collect_campaign_failure_provenance`], sites are only recorded from
+    /// the first cheatcode that can give a replay another result. Such a halt before it can be
+    /// left to the replay, whose provenance is `None`.
     pub failure_provenance: Option<B256>,
     /// Whether the call may give another result, or has an effect that is lost, if it is not run
     /// again although nothing in `state_changeset` changed. See
@@ -2168,8 +2172,9 @@ mod tests {
         CheatsConfig,
         Vm::{
             assertEq_1Call, assertGt_0Call, assertLt_0Call, assertTrue_1Call,
-            broadcastRawTransactionCall, loadCall, mockCallRevert_1Call,
-            revertToStateAndDeleteCall, revertToStateCall, sleepCall, snapshotStateCall, storeCall,
+            broadcastRawTransactionCall, isIsolateModeCall, loadCall, mockCallRevert_1Call,
+            projectRootCall, randomUint_0Call, revertToStateAndDeleteCall, revertToStateCall,
+            sleepCall, snapshotStateCall, storeCall,
         },
     };
     use foundry_config::Config;
@@ -3629,7 +3634,8 @@ mod tests {
             sites,
             branch,
             checks,
-        ] = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b]
+            caller,
+        ] = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c]
             .map(Address::with_last_byte);
         // Jump to the calldata and revert empty at pc 6 from 3, or at pc 10 from 7.
         let code =
@@ -3717,13 +3723,78 @@ mod tests {
         executor.inspector_mut().collect_failure_identity(false);
         assert_eq!(raw_failures(&mut executor).map(Option::unwrap), anchors);
 
+        // A fuzz campaign only records sites once a cheatcode can give a replay from the same state
+        // another result. Each run calls a cheatcode, then its target, and reverts empty.
+        executor.inspector_mut().collect_campaign_failure_provenance();
+        for (cheatcode, seed, records_sites) in [
+            (isIsolateModeCall::SELECTOR, None, false),
+            (projectRootCall::SELECTOR, None, true),
+            (randomUint_0Call::SELECTOR, None, true),
+            (randomUint_0Call::SELECTOR, Some(U256::ONE), false),
+        ] {
+            let core = &mut executor.inspector_mut().cheatcodes.as_mut().unwrap().core;
+            Arc::make_mut(&mut core.config).seed = seed;
+            let failures = |executor: &mut Executor<EthEvmNetwork>| {
+                runs.clone().map(|(target, calldata)| {
+                    // A branch that only the replay steps: PUSH0, PUSH0, JUMPI.
+                    let mut code = vec![0x5f, 0x5f, 0x57];
+                    // PUSH4 cheatcode, PUSH0, MSTORE, CALL(GAS, CHEATCODE_ADDRESS, 0, 28, 4, 0, 0).
+                    code.push(0x63);
+                    code.extend_from_slice(&cheatcode);
+                    code.extend_from_slice(&[
+                        0x5f, 0x52, 0x5f, 0x5f, 0x60, 4, 0x60, 28, 0x5f, 0x73,
+                    ]);
+                    code.extend_from_slice(CHEATCODE_ADDRESS.as_slice());
+                    code.extend_from_slice(&[0x5a, 0xf1, 0x50]);
+                    code.extend_from_slice(&forwarder(target, 1)[..32]);
+                    code.extend_from_slice(&[0x5f, 0x5f, 0xfd]);
+                    executor.set_code(caller, Bytecode::new_raw(code.into())).unwrap();
+                    let result =
+                        executor.call_raw(CALLER, caller, calldata.into(), U256::ZERO).unwrap();
+                    result.raw_failure().unwrap()
+                })
+            };
+            let campaign = failures(&mut executor);
+            for [a, b] in campaign.as_chunks::<2>().0 {
+                assert_eq!(a.provenance != b.provenance, records_sites);
+                assert_eq!(a.gas_used, b.gas_used);
+            }
+            // The replay steps every instruction, but records the same.
+            executor.inspector_mut().collect_failure_identity(true);
+            assert_eq!(failures(&mut executor), campaign);
+            executor.inspector_mut().collect_failure_identity(false);
+        }
+
         // A halt's instruction is not recorded, so replays of a call that halted cannot be
-        // checked.
-        executor.set_code(halt, Bytecode::new_raw(Bytes::from_static(&[0x5f, 0x56]))).unwrap();
+        // checked, unless it is an `INVALID` or a `REVERT` that halts, here on an empty stack. A
+        // campaign does not step them, so it leaves this to its replay, which running out of gas
+        // does not need.
         executor.set_code(forward, Bytecode::new_raw(forwarder(halt, 1))).unwrap();
-        let result = executor.call_raw(CALLER, forward, Bytes::new(), U256::ZERO).unwrap();
-        assert_eq!(result.exit_reason, Some(InstrStop::Revert));
-        assert_eq!(result.raw_failure(), None);
+        // Calls the callee without gas and reverts empty.
+        let mut out_of_gas = vec![0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73];
+        out_of_gas.extend_from_slice(callee.as_slice());
+        out_of_gas.extend_from_slice(&[0x5f, 0xf1, 0x5f, 0x5f, 0xfd]);
+        for (code, needs_replay, known) in [
+            (vec![0x5f, 0x56], true, false),
+            (out_of_gas, false, false),
+            (vec![0xfe], true, true),
+            (vec![0xfd], true, true),
+        ] {
+            executor.set_code(halt, Bytecode::new_raw(code.into())).unwrap();
+            let raw_failure = |executor: &mut Executor<EthEvmNetwork>| {
+                let result = executor.call_raw(CALLER, forward, Bytes::new(), U256::ZERO).unwrap();
+                assert_eq!(result.exit_reason, Some(InstrStop::Revert));
+                result.raw_failure()
+            };
+            executor.inspector_mut().collect_failure_provenance(true);
+            assert_eq!(raw_failure(&mut executor).is_some(), known);
+            executor.inspector_mut().collect_campaign_failure_provenance();
+            let campaign = raw_failure(&mut executor);
+            assert_eq!(campaign.is_some(), needs_replay);
+            executor.inspector_mut().collect_failure_identity(true);
+            assert_eq!(raw_failure(&mut executor), campaign.filter(|_| known));
+            executor.inspector_mut().collect_failure_identity(false);
+        }
 
         // Each pair differs only in where it failed.
         for [a, b] in anchors.as_chunks::<2>().0 {

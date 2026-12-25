@@ -1362,7 +1362,11 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             },
             executor,
         );
+        let draws_unseeded_values = self.core.draws_unseeded_values();
         if let Some(provenance) = &mut self.failure_provenance {
+            if draws_unseeded_values {
+                provenance.use_host();
+            }
             provenance.finish_assertion();
         }
         result
@@ -2137,14 +2141,21 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
     }
 
     /// Returns the opcodes the cheatcodes step: those of [`Self::hook_steps`], and `JUMPI` while
-    /// failure provenance is collected.
+    /// [`Self::records_failure_sites`].
     ///
     /// This is the only place that decides which instructions the cheatcodes step: the inspector
     /// asks the EVM for these opcodes, and skips the hooks for every other instruction.
     pub fn steps(&self) -> OpcodeSet {
         let steps = self.hook_steps();
         // Failure provenance records every branch, through [`Self::record_branch`].
-        if self.failure_provenance.is_some() { steps.union(opcodes([op::JUMPI])) } else { steps }
+        if self.records_failure_sites() { steps.union(opcodes([op::JUMPI])) } else { steps }
+    }
+
+    /// Returns whether the failure provenance records the next sites, which steps their
+    /// instructions. In a fuzz campaign, it only does so once a cheatcode can give a replay another
+    /// result.
+    pub fn records_failure_sites(&self) -> bool {
+        self.failure_provenance.as_ref().is_some_and(FailureProvenance::records_sites)
     }
 
     /// Returns the opcodes at which [`Self::step_hook`] and [`Self::step_end_hook`] must run. The
@@ -2202,18 +2213,37 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         {
             steps = steps.union(opcodes([op::INVALID, op::RETURNDATACOPY]));
         }
-        if self.failure_provenance.is_some() {
+        if self.records_failure_sites() {
             steps = steps.union(opcodes([op::REVERT, op::INVALID]));
         }
         steps
     }
 
     /// Records the `JUMPI` about to execute for the failure provenance, as [`Self::step_hook`]
-    /// does. Fuzz campaigns step every `JUMPI` only for this, so it skips the other hooks.
+    /// does. Most `JUMPI`s are only stepped for this, so it skips the other hooks.
     #[inline]
     pub fn record_branch(&mut self, interp: &InterpreterFor<'_, '_, FEN>) {
         if let Some(provenance) = &mut self.failure_provenance {
             provenance.record_jumpi(usize::from(interp.message().depth) + 1, interp.pc());
+        }
+    }
+
+    /// Records the outcome of the frame at `depth` for the failure identity and provenance once all
+    /// inspectors have finalized it, given the interpreter of its caller, or of the frame itself
+    /// for the first frame.
+    pub fn finish_failure_frame(
+        &mut self,
+        depth: usize,
+        interp: &InterpreterFor<'_, '_, FEN>,
+        result: &MessageResultFor<FEN>,
+    ) {
+        let mut stepped = false;
+        if let Some(trace) = &mut self.failure_trace {
+            stepped = !trace.paused;
+            trace.finish_frame::<FEN>(depth, result);
+        }
+        if let Some(provenance) = &mut self.failure_provenance {
+            provenance.finish_frame::<FEN>(depth, interp, result, stepped);
         }
     }
 
@@ -4136,6 +4166,12 @@ fn apply_dispatch<FEN: FoundryEvmNetwork>(
     }
     ccx.state.unrepeatable |= !repeat::is_repeatable(calls, cheat);
 
+    if let Some(provenance) = &mut ccx.state.failure_provenance
+        && uses_host(calls, cheat)
+    {
+        provenance.use_host();
+    }
+
     // Monomorphized dispatch: calls apply_full directly, no trait objects.
     macro_rules! dispatch {
         ($($variant:ident),*) => {
@@ -4222,6 +4258,74 @@ const fn has_host_effects(call: &Vm::VmCalls) -> bool {
             | Vm::VmCalls::writeToml_0(_)
             | Vm::VmCalls::writeToml_1(_)
     )
+}
+
+/// Returns whether `call` of `cheatcode` can give a call that runs again from the same state with
+/// the same seed another result: it reads files or environment variables, uses a fork or state that
+/// runs share, or [has effects outside the EVM](has_host_effects).
+fn uses_host(call: &Vm::VmCalls, cheatcode: &spec::Cheatcode<'_>) -> bool {
+    match call {
+        // Artifacts do not change while tests run, unlike other files.
+        Vm::VmCalls::deployCode_0(Vm::deployCode_0Call { artifactPath, .. })
+        | Vm::VmCalls::deployCode_1(Vm::deployCode_1Call { artifactPath, .. })
+        | Vm::VmCalls::deployCode_2(Vm::deployCode_2Call { artifactPath, .. })
+        | Vm::VmCalls::deployCode_3(Vm::deployCode_3Call { artifactPath, .. })
+        | Vm::VmCalls::deployCode_4(Vm::deployCode_4Call { artifactPath, .. })
+        | Vm::VmCalls::deployCode_5(Vm::deployCode_5Call { artifactPath, .. })
+        | Vm::VmCalls::deployCode_6(Vm::deployCode_6Call { artifactPath, .. })
+        | Vm::VmCalls::deployCode_7(Vm::deployCode_7Call { artifactPath, .. })
+        | Vm::VmCalls::getCode(Vm::getCodeCall { artifactPath })
+        | Vm::VmCalls::getDeployedCode(Vm::getDeployedCodeCall { artifactPath }) => {
+            artifactPath.ends_with(".json")
+        }
+        // Remote state can change or fail to load.
+        Vm::VmCalls::createFork_1(_)
+        | Vm::VmCalls::createFork_2(_)
+        | Vm::VmCalls::createSelectFork_1(_)
+        | Vm::VmCalls::createSelectFork_2(_)
+        | Vm::VmCalls::rollFork_0(_)
+        | Vm::VmCalls::rollFork_1(_)
+        | Vm::VmCalls::rollFork_2(_)
+        | Vm::VmCalls::rollFork_3(_)
+        | Vm::VmCalls::selectFork(_)
+        | Vm::VmCalls::transact_0(_)
+        | Vm::VmCalls::transact_1(_)
+        // Resolve environment variables in the endpoints of the config.
+        | Vm::VmCalls::getChain_0(_)
+        | Vm::VmCalls::getChain_1(_)
+        | Vm::VmCalls::rpcUrl(_)
+        | Vm::VmCalls::rpcUrlStructs(_)
+        | Vm::VmCalls::rpcUrls(_)
+        // Can download storage layouts.
+        | Vm::VmCalls::getStateDiff(_)
+        | Vm::VmCalls::getStateDiffJson(_)
+        // Read a file.
+        | Vm::VmCalls::eip712HashStruct_0(_)
+        | Vm::VmCalls::eip712HashStruct_1(_)
+        | Vm::VmCalls::eip712HashType_0(_)
+        | Vm::VmCalls::eip712HashType_1(_)
+        | Vm::VmCalls::loadAllocs(_)
+        // Look for a signer among the wallets, which `rememberKey` adds to.
+        | Vm::VmCalls::sign_2(_)
+        | Vm::VmCalls::sign_3(_)
+        | Vm::VmCalls::signCompact_2(_)
+        | Vm::VmCalls::signCompact_3(_)
+        | Vm::VmCalls::signTypedData_1(_)
+        | Vm::VmCalls::signTypedData_2(_) => true,
+        _ => {
+            has_host_effects(call)
+                || !matches!(
+                    cheatcode.group,
+                    spec::Group::Crypto
+                        | spec::Group::Evm
+                        | spec::Group::Json
+                        | spec::Group::String
+                        | spec::Group::Testing
+                        | spec::Group::Toml
+                        | spec::Group::Utilities
+                )
+        }
+    }
 }
 
 /// Returns the gas a frame used, as reported by `lastCallGas` and `lastFrameGas`.
