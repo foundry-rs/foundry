@@ -2671,6 +2671,18 @@ impl SymbolicExecutor {
                 }
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
+            blobhashesCall::SELECTOR | getBlobhashesCall::SELECTOR
+                if executor.spec_id < SpecId::CANCUN =>
+            {
+                let message = if selector == blobhashesCall::SELECTOR {
+                    "vm.blobhashes: `blobhashes` is not supported before the Cancun hard fork; \
+                     see EIP-4844: https://eips.ethereum.org/EIPS/eip-4844"
+                } else {
+                    "vm.getBlobhashes: `getBlobhashes` is not supported before the Cancun hard \
+                     fork; see EIP-4844: https://eips.ethereum.org/EIPS/eip-4844"
+                };
+                Ok(CheatcodeOutcome::Revert(error_string_return_data(&mut self.cx, message)))
+            }
             blobhashesCall::SELECTOR => {
                 let values =
                     decode_cheatcode_args(&mut self.cx, state, selector, in_offset, in_size)?;
@@ -2701,6 +2713,15 @@ impl SymbolicExecutor {
                     &mut self.cx,
                     "vm.difficulty: `difficulty` is not supported after the Paris hard fork, use \
                      `prevrandao` instead; see EIP-4399: https://eips.ethereum.org/EIPS/eip-4399",
+                )))
+            }
+            prevrandao_0Call::SELECTOR | prevrandao_1Call::SELECTOR
+                if executor.spec_id < SpecId::MERGE =>
+            {
+                Ok(CheatcodeOutcome::Revert(error_string_return_data(
+                    &mut self.cx,
+                    "vm.prevrandao: `prevrandao` is not supported before the Paris hard fork, use \
+                     `difficulty` instead; see EIP-4399: https://eips.ethereum.org/EIPS/eip-4399",
                 )))
             }
             coinbaseCall::SELECTOR => {

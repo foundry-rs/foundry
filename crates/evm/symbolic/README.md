@@ -1250,6 +1250,9 @@ be modeled safely. The supported surface includes:
 If a cheatcode is not modeled, the executor reports an incomplete symbolic run
 with a clear unsupported-feature reason.
 
+Most calls that Forge rejects, such as `prevrandao` before Paris or `blobhashes`
+before Cancun, revert with Forge's message, which a test can catch or expect.
+
 ## Troubleshooting
 
 ### `No tests found` for a `check*` or `prove*` function

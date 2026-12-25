@@ -3189,7 +3189,8 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]].unordered());
 }
 
-// Pre-Cancun, Forge rejects `blobBaseFee` before it checks the value's range.
+// Pre-Cancun, Forge rejects `blobBaseFee` before it checks the value's range, and it rejects the
+// blob hash cheatcodes. Pre-Paris, it rejects `prevrandao`. The concrete twins pin the messages.
 #[forgetest_init]
 fn symbolic_shanghai_selfdestruct_and_blob_base_fee(prj: _, cmd: _) {
     prj.add_test(
@@ -3256,6 +3257,60 @@ contract SymbolicPreCancunBlobBaseFee is Test {
             )
         );
     }
+
+    function setBlobhashes() external {
+        vm.blobhashes(new bytes32[](1));
+    }
+
+    function getBlobhashes() external view {
+        vm.getBlobhashes();
+    }
+
+    function checkPreCancunBlobhashes() public {
+        vm.expectRevert(
+            "vm.blobhashes: `blobhashes` is not supported before the Cancun hard fork; see EIP-4844: https://eips.ethereum.org/EIPS/eip-4844"
+        );
+        this.setBlobhashes();
+        vm.expectRevert(
+            "vm.getBlobhashes: `getBlobhashes` is not supported before the Cancun hard fork; see EIP-4844: https://eips.ethereum.org/EIPS/eip-4844"
+        );
+        this.getBlobhashes();
+    }
+
+    function testPreCancunBlobhashes() public {
+        checkPreCancunBlobhashes();
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicPreParisPrevrandao.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicPreParisPrevrandao is Test {
+    bytes constant REASON =
+        "vm.prevrandao: `prevrandao` is not supported before the Paris hard fork, use `difficulty` instead; see EIP-4399: https://eips.ethereum.org/EIPS/eip-4399";
+
+    function setPrevrandao(bytes32 value) external {
+        vm.prevrandao(value);
+    }
+
+    function setPrevrandao(uint256 value) external {
+        vm.prevrandao(value);
+    }
+
+    function checkPreParisPrevrandao(uint256 value) public {
+        vm.expectRevert(REASON);
+        this.setPrevrandao(bytes32(value));
+        vm.expectRevert(REASON);
+        this.setPrevrandao(value);
+    }
+
+    function testPreParisPrevrandao() public {
+        checkPreParisPrevrandao(1);
+    }
 }
 "#,
     );
@@ -3266,7 +3321,7 @@ contract SymbolicPreCancunBlobBaseFee is Test {
         "--evm-version",
         "shanghai",
         "--match-test",
-        "^(checkSelfdestruct|checkPreCancunBlobBaseFee)\\(",
+        "^(checkSelfdestruct|checkPreCancunBlobBaseFee|(check|test)PreCancunBlobhashes)\\(",
     ]))
     .success()
     .stdout_eq(
@@ -3276,13 +3331,33 @@ Ran 1 test for test/SymbolicSelfdestruct.t.sol:SymbolicSelfdestruct
 [PASS] checkSelfdestruct(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
-Ran 1 test for test/SymbolicPreCancunBlobBaseFee.t.sol:SymbolicPreCancunBlobBaseFee
+Ran 3 tests for test/SymbolicPreCancunBlobBaseFee.t.sol:SymbolicPreCancunBlobBaseFee
 [PASS] checkPreCancunBlobBaseFee() ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkPreCancunBlobhashes() ([METRICS])
+[PASS] testPreCancunBlobhashes() ([GAS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]
         .unordered(),
     );
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--evm-version",
+        "london",
+        "--match-test",
+        "^(check|test)PreParisPrevrandao\\(",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicPreParisPrevrandao.t.sol:SymbolicPreParisPrevrandao
+[PASS] checkPreParisPrevrandao(uint256) ([METRICS])
+[PASS] testPreParisPrevrandao() ([GAS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }
 
 // SELFDESTRUCT under Cancun keeps existing accounts and deletes same-transaction ones at the
