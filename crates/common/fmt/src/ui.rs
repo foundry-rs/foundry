@@ -1157,8 +1157,10 @@ where
             Some(alloy_network::TransactionResponse::block_number(transaction).pretty())
         }
         "from" => Some(alloy_network::TransactionResponse::from(transaction).pretty()),
-        "gas" => Some(TxTrait::gas_limit(transaction).pretty()),
-        "gasPrice" | "gas_price" => Some(rpc_gas_price(transaction).pretty()),
+        "gas" | "gasLimit" | "gas_limit" => Some(TxTrait::gas_limit(transaction).pretty()),
+        "gasPrice" | "gas_price" | "effectiveGasPrice" | "effective_gas_price" => {
+            Some(rpc_gas_price(transaction).pretty())
+        }
         "hash" => Some(alloy_network::TransactionResponse::tx_hash(transaction).pretty()),
         "input" => Some(TxTrait::input(transaction).pretty()),
         "nonce" => Some(TxTrait::nonce(transaction).to_string()),
@@ -1844,9 +1846,14 @@ yParity              0"
             get_pretty_tx_attr::<Ethereum>(&txs[0], "from")
         );
         assert_eq!(Some("90000".to_string()), get_pretty_tx_attr::<Ethereum>(&txs[0], "gas"));
+        assert_eq!(Some("90000".to_string()), get_pretty_tx_attr::<Ethereum>(&txs[0], "gasLimit"));
         assert_eq!(
             Some("20000000000".to_string()),
             get_pretty_tx_attr::<Ethereum>(&txs[0], "gasPrice")
+        );
+        assert_eq!(
+            Some("20000000000".to_string()),
+            get_pretty_tx_attr::<Ethereum>(&txs[0], "effectiveGasPrice")
         );
         assert_eq!(
             Some("0xc3c5f700243de37ae986082fd2af88d2a7c2752a0c0f7b9d6ac47c729d45e067".to_string()),

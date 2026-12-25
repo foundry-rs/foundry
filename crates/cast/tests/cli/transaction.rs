@@ -81,6 +81,65 @@ fn tx_field_v(cmd: _) {
 "#]]);
 }
 
+// Tests that a field prints the value of its row in the table.
+#[casttest]
+async fn tx_field_matches_table_row(cmd: _) {
+    let (_api, handle) = anvil::spawn(NodeConfig::test()).await;
+    let endpoint = handle.http_endpoint();
+
+    let output = cmd
+        .args([
+            "send",
+            "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "--value",
+            "1",
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "--rpc-url",
+            &endpoint,
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let receipt: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let hash = receipt["transactionHash"].as_str().unwrap();
+
+    let table = cmd
+        .cast_fuse()
+        .args(["tx", hash, "--rpc-url", &endpoint])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    for row in table.lines().filter(|row| !row.is_empty()) {
+        let (label, value) = row.split_once(' ').unwrap();
+        cmd.cast_fuse()
+            .args(["tx", hash, label, "--rpc-url", &endpoint])
+            .assert_success()
+            .stdout_eq(format!("{}\n", value.trim_start()));
+    }
+
+    for (field, expected) in [("type", "2\n"), ("chainId", "31337\n"), ("gasLimit", "21000\n")] {
+        cmd.cast_fuse()
+            .args(["tx", hash, field, "--rpc-url", &endpoint])
+            .assert_success()
+            .stdout_eq(expected);
+    }
+
+    // `--json` keeps the RPC encoding.
+    cmd.cast_fuse()
+        .args(["tx", hash, "type", "--rpc-url", &endpoint, "--json"])
+        .assert_json_stdout(str![[r#"
+{
+  "schema_version": 1,
+  "success": true,
+  "data": "0x2",
+  "errors": [],
+  "warnings": []
+}
+"#]]);
+}
+
 // <https://github.com/foundry-rs/foundry/issues/10740>
 #[cfg(feature = "optimism")]
 #[casttest]

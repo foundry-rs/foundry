@@ -44,7 +44,7 @@ use foundry_common::{
         encode_function_args_packed, encode_function_args_raw, get_error, get_event, get_func,
     },
     fmt::{
-        UIfmt, UIfmtSignatureExt, add_configurable_account_details, format_uint_exp,
+        EthValue, UIfmt, UIfmtSignatureExt, add_configurable_account_details, format_uint_exp,
         get_pretty_block_attr, get_pretty_tx_attr,
     },
     fs,
@@ -1556,7 +1556,18 @@ where
             add_configurable_account_details(&mut tx_json);
             let value =
                 tx_json.get(&field).ok_or_else(|| eyre::eyre!("invalid tx field: {field}"))?;
+            // The table prints these quantities in decimal. `--json` keeps the RPC encoding.
+            let is_quantity = matches!(
+                field.as_str(),
+                "chainId"
+                    | "maxFeePerBlobGas"
+                    | "maxFeePerGas"
+                    | "maxPriorityFeePerGas"
+                    | "type"
+                    | "yParity"
+            );
             match value {
+                value if is_quantity && !shell::is_json() => EthValue::from(value.clone()).pretty(),
                 serde_json::Value::String(value) => value.clone(),
                 value => value.to_string(),
             }
