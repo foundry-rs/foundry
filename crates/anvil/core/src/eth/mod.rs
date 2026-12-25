@@ -88,6 +88,9 @@ pub enum EthRequest {
     #[serde(rename = "net_listening", with = "empty_params")]
     NetListening(()),
 
+    #[serde(rename = "net_peerCount", with = "empty_params")]
+    NetPeerCount(()),
+
     /// Returns the number of hashes per second with which the node is mining.
     #[serde(rename = "eth_hashrate", with = "empty_params")]
     EthHashrate(()),
@@ -1124,6 +1127,14 @@ mod tests {
         let s = r#"{"method": "net_listening", "params":[]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         let _req = serde_json::from_value::<EthRequest>(value).unwrap();
+    }
+
+    #[test]
+    fn test_net_peer_count() {
+        let s = r#"{"method": "net_peerCount", "params":[]}"#;
+        let value: serde_json::Value = serde_json::from_str(s).unwrap();
+        let req = serde_json::from_value::<EthRequest>(value).unwrap();
+        assert!(matches!(req, EthRequest::NetPeerCount(())));
     }
 
     #[test]

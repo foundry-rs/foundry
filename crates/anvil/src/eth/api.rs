@@ -553,6 +553,9 @@ impl<N: Network> EthApi<N> {
             )
             .into());
         }
+        // Mining replaces the base fee when it publishes a block. Under this lock no block is
+        // being mined, so the value applies to the next block.
+        let _mining = self.backend.lock_mining().await;
         self.backend.set_base_fee(basefee.saturating_to());
         // A lower base fee may make waiting transactions mineable.
         self.miner.retry_ready_transactions(Duration::ZERO);
@@ -1137,6 +1140,14 @@ impl<N: Network> EthApi<N> {
     pub fn net_listening(&self) -> Result<bool> {
         rpc_info!("net_listening");
         Ok(self.net_listening)
+    }
+
+    /// Returns the number of peers connected to the node, which is always zero.
+    ///
+    /// Handler for ETH RPC call: `net_peerCount`
+    pub fn net_peer_count(&self) -> Result<U64> {
+        rpc_info!("net_peerCount");
+        Ok(U64::ZERO)
     }
 
     /// Returns the current gas price
@@ -2383,6 +2394,7 @@ impl EthApi<FoundryNetwork> {
             EthRequest::EthChainId(_) => self.eth_chain_id().to_rpc_result(),
             EthRequest::EthNetworkId(_) => self.network_id().to_rpc_result(),
             EthRequest::NetListening(_) => self.net_listening().to_rpc_result(),
+            EthRequest::NetPeerCount(_) => self.net_peer_count().to_rpc_result(),
             EthRequest::EthHashrate(()) => self.hashrate().to_rpc_result(),
             EthRequest::EthGasPrice(_) => self.eth_gas_price().to_rpc_result(),
             EthRequest::EthBaseFee(_) => self.base_fee().to_rpc_result(),

@@ -34,6 +34,8 @@ mod compiler;
 mod cost;
 pub use compiler::{SOLC_EXTENSIONS, Solc};
 
+pub(crate) use compiler::write_standard_json;
+
 #[cfg(feature = "svm-solc")]
 mod solar_release;
 #[cfg(feature = "svm-solc")]
@@ -162,11 +164,7 @@ impl Compiler for SolcCompiler {
                     .collect()
             }
 
-            Self::Specific(solc) => vec![CompilerVersion::Installed(Version::new(
-                solc.version.major,
-                solc.version.minor,
-                solc.version.patch,
-            ))],
+            Self::Specific(solc) => vec![CompilerVersion::Installed(solc.version_short())],
 
             #[cfg(feature = "svm-solc")]
             Self::AutoDetect => {

@@ -15,8 +15,8 @@ use forge_verify::{RetryArgs, VerifierArgs, VerifyArgs, parse_etherscan_license_
 use foundry_cli::{
     opts::{BuildOpts, EthereumOpts, EtherscanOpts, TransactionOpts},
     utils::{
-        LoadConfig, ResolvedLane, apply_gas_estimate_multiplier, find_contract_artifacts,
-        gas_cap_hardfork, maybe_print_resolved_lane, parse_constructor_args,
+        LoadConfig, ResolvedLane, apply_gas_estimate_multiplier, estimate_gas_and_cap_hardfork,
+        find_contract_artifacts, maybe_print_resolved_lane, parse_constructor_args,
         read_constructor_args_file, resolve_lane,
     },
 };
@@ -26,8 +26,8 @@ use foundry_common::{
     retry::Retry,
     shell,
     tempo::{
-        TempoAccountSigner, estimate_sponsored_gas, explain_fee_allowance_error, is_lane_nonce_key,
-        lane_nonce, maybe_print_fee_token, resolve_and_set_fee_token,
+        TempoAccountSigner, explain_fee_allowance_error, is_lane_nonce_key, lane_nonce,
+        maybe_print_fee_token, resolve_and_set_fee_token,
     },
 };
 use foundry_compilers::{
@@ -631,34 +631,26 @@ impl CreateArgs {
         }
 
         if self.tx.gas_limit.is_none() {
-            let request = deployer.tx.clone();
-            let cap_hardfork = |resolved| {
-                gas_cap_hardfork(
-                    provider.as_ref(),
-                    Some(chain.id()),
-                    self.gas_estimate_multiplier,
-                    resolved,
-                )
-            };
-            let (estimated, hardfork) = if self.tx.tempo.is_sponsored() {
-                let sponsor = self.tx.tempo.sponsor.filter(|_| resolve_unknown_fee_token_symbol);
-                // The sponsored estimate reads the hardfork, which the cap reuses.
-                let (estimated, resolved) =
-                    estimate_sponsored_gas(&provider, request, sponsor, None).await?;
-                (estimated, cap_hardfork(resolved).await)
-            } else {
-                let estimate = async { provider.estimate_gas(request.clone()).await };
-                // The hardfork only caps a successful estimate, so a failed one returns without
-                // it.
-                match tokio::try_join!(estimate, async { Ok(cap_hardfork(None).await) }) {
-                    Ok(estimated) => estimated,
-                    Err(err) => {
-                        let explanation =
-                            explain_fee_allowance_error(provider.as_ref(), &request, &err).await;
-                        let Some(explanation) = explanation else { return Err(err.into()) };
-                        return Err(eyre::Report::new(err)
-                            .wrap_err(format!("Failed to estimate gas: {explanation}")));
-                    }
+            let sponsored = self.tx.tempo.is_sponsored();
+            let sponsor = self.tx.tempo.sponsor.filter(|_| resolve_unknown_fee_token_symbol);
+            let (estimated, hardfork) = match estimate_gas_and_cap_hardfork(
+                provider.as_ref(),
+                deployer.tx.clone(),
+                Some(chain.id()),
+                self.gas_estimate_multiplier,
+                sponsored,
+                sponsor,
+            )
+            .await
+            {
+                Ok(estimated) => estimated,
+                Err(err) if sponsored => return Err(err.into()),
+                Err(err) => {
+                    let explanation =
+                        explain_fee_allowance_error(provider.as_ref(), &deployer.tx, &err).await;
+                    let Some(explanation) = explanation else { return Err(err.into()) };
+                    return Err(eyre::Report::new(err)
+                        .wrap_err(format!("Failed to estimate gas: {explanation}")));
                 }
             };
             deployer.tx.set_gas_limit(apply_gas_estimate_multiplier(
