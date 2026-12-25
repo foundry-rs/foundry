@@ -2371,10 +2371,17 @@ impl SymbolicExecutor {
                 let Ok(nonce) = u64::try_from(nonce) else {
                     return Err(SymbolicError::Unsupported("symbolic vm.setNonce nonce"));
                 };
-                if selector == setNonceCall::SELECTOR
-                    && nonce < state.world.nonce(executor, target)?
-                {
-                    return Ok(CheatcodeOutcome::Failure);
+                if selector == setNonceCall::SELECTOR {
+                    let current = state.world.nonce(executor, target)?;
+                    if nonce < current {
+                        return Ok(CheatcodeOutcome::Revert(error_string_return_data(
+                            &mut self.cx,
+                            &format!(
+                                "vm.setNonce: new nonce ({nonce}) must be strictly equal to or \
+                                 higher than the account's current nonce ({current})"
+                            ),
+                        )));
+                    }
                 }
                 state.set_persistent_nonce(executor, target, nonce)?;
                 Ok(CheatcodeOutcome::Continue(Vec::new()))

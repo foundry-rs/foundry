@@ -40,5 +40,4 @@ pub(crate) enum CheatcodeOutcome {
     /// A call that returns one of several values: each choice continues on its own path with its
     /// constraints. The list is never empty.
     Choices(Vec<(Vec<SymBoolExpr>, SymReturnData)>),
-    Failure,
 }

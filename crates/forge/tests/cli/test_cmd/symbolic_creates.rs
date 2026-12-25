@@ -325,6 +325,25 @@ contract SymbolicNonceCheatcodes is Test {
         assertEq(vm.getNonce(account), 2);
     }
 
+    function setNonce(address account, uint64 nonce) external {
+        vm.setNonce(account, nonce);
+    }
+
+    // The concrete twin pins the message.
+    function checkSetNonceDecrementReverts() public {
+        address account = address(0xcafe);
+        vm.setNonce(account, 4);
+        vm.expectRevert(
+            "vm.setNonce: new nonce (3) must be strictly equal to or higher than the account's current nonce (4)"
+        );
+        this.setNonce(account, 3);
+        assertEq(vm.getNonce(account), 4);
+    }
+
+    function testSetNonceDecrementReverts() public {
+        checkSetNonceDecrementReverts();
+    }
+
     function checkResetNonceCheatcode(uint256) public {
         address account = address(0xbeef);
         vm.setNonce(account, 3);
@@ -383,11 +402,13 @@ Ran 1 test for test/SymbolicCreateRuntimeLen.t.sol:SymbolicCreateRuntimeLen
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic RETURN size] checkCreateSymbolicRuntimeLen(uint256) ([METRICS])
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 
-Ran 3 tests for test/SymbolicNonceCheatcodes.t.sol:SymbolicNonceCheatcodes
+Ran 5 tests for test/SymbolicNonceCheatcodes.t.sol:SymbolicNonceCheatcodes
 [PASS] checkConstructorCreateBumpsNonce(uint256) ([METRICS])
 [PASS] checkResetNonceCheatcode(uint256) ([METRICS])
 [PASS] checkSetNonceCheatcodes(uint256) ([METRICS])
-Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkSetNonceDecrementReverts() ([METRICS])
+[PASS] testSetNonceDecrementReverts() ([GAS])
+Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 1 test for test/SymbolicSetNonceRejectsDecrement.t.sol:SymbolicSetNonceRejectsDecrement
 [FAIL: vm.setNonce: new nonce (3) must be strictly equal to or higher than the account's current nonce (4); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetNonceRejectsDecrement(uint256) ([METRICS])
