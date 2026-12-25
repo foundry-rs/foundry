@@ -1467,13 +1467,71 @@ contract SymbolicLoopBound is Test {
 
     function down(uint256 n) internal pure returns (uint256) {
         if (n == 0) return 0;
-        return down(n - 1);
+        return down(n - 1) + 1;
     }
 
     // A recursive call pushes the same return address again, so the bound still applies.
     /// forge-config: default.symbolic.loop = 2
     function checkLoopBoundLimitsRecursion(uint256 n) public pure {
-        assert(down(n) == 0);
+        assert(down(n) <= 2);
+    }
+
+    // Both arms of the branch go on at the same place.
+    function climb(uint256 i, uint256 n) internal pure returns (uint256 sum) {
+        if (i != 0 && n > i) sum = 1;
+        if (i < 3) sum += climb(i + 1, n);
+    }
+
+    // The path does not fork before the first recursive call, so only the other two count.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundCountsOnlyRecursiveCalls(uint256 n) public pure {
+        assert(climb(0, n) != 3);
+    }
+
+    // The condition calls a function for the checked multiplication once more than the loop
+    // iterates.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundIgnoresCallInCondition(uint256 n) public pure {
+        if (n == 7) return;
+        uint256 i = 1;
+        while (i * i <= n) {
+            ++i;
+        }
+        assert(i != 3);
+    }
+
+    // For `n = 5` and `m = 3`, the inner loop iterates twice in the first iteration of the outer
+    // one and not at all in the second.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundIgnoresCallInNestedCondition(uint256 n, uint256 m) public pure {
+        if (n == 7) return;
+        uint256 i = 1;
+        uint256 pairs;
+        for (; i * i < n; ++i) {
+            for (uint256 j = i; i * j < m; ++j) {
+                ++pairs;
+            }
+        }
+        assert(i != 3 || pairs != 2);
+    }
+
+    // The path forks only in the second iteration.
+    function isLess(uint256 i, uint256 n) internal pure returns (bool) {
+        for (uint256 j; j < 2; ++j) {
+            if (j == 1 && i >= n) return false;
+        }
+        return true;
+    }
+
+    // The first iteration in the called function does not count, although the path forked before.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundIgnoresIterationWithoutFork(uint256 n) public pure {
+        if (n == 7) return;
+        uint256 i;
+        while (isLess(i, n)) {
+            ++i;
+        }
+        assert(i != 2);
     }
 
     // The loop always runs five times, and no decoded value or checked addition in it can fail. An
@@ -1535,22 +1593,30 @@ contract SymbolicLoopBound is Test {
 "#,
     );
 
-    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicLoopBound")))
-    .failure()
-    .stdout_eq(str![[r#"
+    // Unlike legacy code, IR code also jumps back to where the arms of a branch meet.
+    for via_ir in [false, true] {
+        prj.update_config(|config| config.via_ir = via_ir);
+        assert_symbolic_witness(cmd.forge_fuse().args(symbolic_contract("SymbolicLoopBound")))
+            .failure()
+            .stdout_eq(str![[r#"
 ...
-Ran 8 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
+Ran 12 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [PASS] checkLoopBound(uint8) ([METRICS])
 [PASS] checkLoopBoundCountsCalleeBranches(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundCountsOnlyRecursiveCalls(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresCallInCondition(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresCallInNestedCondition(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresConstantLoop(uint8[5],uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInternalCalls(uint256,bool) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresIterationWithoutFork(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (500)] checkLoopBoundLeavesEndlessLoopToDepthLimit(uint256) ([METRICS])
 [PASS] checkLoopBoundLimitsRecursion(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedLoop(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedSearch(uint256) ([METRICS])
-Suite result: FAILED. 3 passed; 5 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 9 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
+    }
 }
 
 #[forgetest_init]

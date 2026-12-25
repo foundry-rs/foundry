@@ -232,9 +232,9 @@ pub struct SymbolicConfig {
     /// iterations is not bounded unless its body branches on symbolic values. A loop that no path
     /// leaves within the bound makes the result incomplete.
     ///
-    /// Each backward jump, counted per loop and calling context, is taken at most this many times
-    /// on a path; paths that would iterate further are dropped. A `PASS` then covers only the
-    /// explored iterations, and skipped iterations are not necessarily reported as incomplete.
+    /// Each loop and each recursion, counted per calling context, is repeated at most this many
+    /// times on a path; paths that would iterate further are dropped. A `PASS` then covers only
+    /// the explored iterations, and skipped iterations are not necessarily reported as incomplete.
     /// When unset, loops are bounded only by `max_depth`. Setting it disables the merged-loop-exit
     /// rerun described under `max_paths`.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]

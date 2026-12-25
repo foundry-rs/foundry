@@ -726,11 +726,15 @@ pub(crate) struct PathState {
     /// For each step of this path after which more than one path went on, whether one of them
     /// completed its call, see [`Self::leave_loops`].
     pub(crate) forks: Vec<Arc<AtomicBool>>,
-    /// Number of `forks` when this path entered its call or last jumped back more often than
+    /// Number of `forks` when this path entered its call or last repeated a loop more often than
     /// `symbolic.loop`.
     pub(crate) forks_past_bound: usize,
-    /// Backward jumps taken per destination and return addresses on the stack.
-    pub(crate) loop_jumps: HashMap<(usize, Vec<usize>), LoopJumps>,
+    /// Number of `forks` when this path first passed each jump destination in the current
+    /// iterations of its loops, in the order it passed them. A key is the destination and then the
+    /// return addresses on the stack.
+    pub(crate) passed: IndexMap<Vec<usize>, usize>,
+    /// Jumps that repeated a loop, with the same keys as `passed`.
+    pub(crate) loop_jumps: HashMap<Vec<usize>, LoopJumps>,
     pub(crate) expected_revert: Option<ExpectedRevert>,
     /// Whether a calling frame has a pending `vm.expectRevert`, which Forge tracks globally, so
     /// this frame cannot set another. Storage hook callbacks start without it, as Forge sets the
@@ -846,6 +850,7 @@ impl PathState {
             needs_feasibility_check: false,
             forks: Vec::new(),
             forks_past_bound: 0,
+            passed: IndexMap::default(),
             loop_jumps: HashMap::default(),
             expected_revert: None,
             outer_expected_revert: false,
@@ -1051,6 +1056,7 @@ impl PathState {
         // A prank changes the call being entered; calls made by the callee use normal EVM caller
         // semantics unless the callee sets its own prank.
         child.prank = SymbolicPrank::default();
+        child.passed.clear();
         child.loop_jumps.clear();
         child.forks_past_bound = self.forks.len();
         child.outer_expected_revert = self.outer_expected_revert || self.expected_revert.is_some();
@@ -3341,7 +3347,7 @@ impl CallFrame {
     }
 }
 
-/// Backward jumps of a path to one destination.
+/// Jumps of a path that repeated one loop.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LoopJumps {
     pub(crate) total: u32,

@@ -812,8 +812,8 @@ impl SymbolicExecutor {
     }
 
     /// Returns whether a path may go on after a step at `source_pc`, which it may not when it
-    /// jumped back more than `bound` times, and records the forks in the loop of a path that may
-    /// not.
+    /// repeated a loop more than `bound` times, and records the forks in the loop of a path that
+    /// may not.
     fn take_loop_jump(
         &mut self,
         state: &mut PathState,
@@ -822,31 +822,53 @@ impl SymbolicExecutor {
         bound: u32,
     ) -> bool {
         let dest = state.pc;
-        if dest >= source_pc {
+        if !code.is_valid_jumpdest(dest).is_ok_and(|valid| valid) {
             return true;
         }
-        // Key the back-edge by the return addresses on the stack, so an internal function called
+        // Key the destination by the return addresses on the stack, so an internal function called
         // from different sites does not count as one loop. Each address counts once, so the return
         // address a recursive call pushes again keeps the key and recursion stays bounded.
-        let mut return_pcs = Vec::new();
+        let mut key = vec![dest];
         for pc in state
             .stack
             .iter()
             .filter_map(|word| word.as_const().and_then(|word| usize::try_from(word).ok()))
             .filter(|pc| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
         {
-            if !return_pcs.contains(&pc) {
-                return_pcs.push(pc);
+            if !key[1..].contains(&pc) {
+                key.push(pc);
             }
         }
         let forks = state.forks.len();
+        if dest >= source_pc {
+            // A path that passes a place again on its way forward is still in the same iteration.
+            state.passed.entry(key).or_insert(forks);
+            return true;
+        }
+        // A jump back repeats a loop if the path passed its destination in the current iterations
+        // of the loops around it. A call, which leaves the address after it on the stack, is
+        // recursive if one of its callers, whose keys are prefixes of this one, passed the
+        // destination. Other jumps back reach code that only lies earlier, such as a function, its
+        // caller, or the place where the arms of a branch meet. A loop condition makes them once
+        // more than the loop body, so counting them would drop a path that leaves the loop after
+        // `bound` iterations.
+        let shortest = if key[1..].contains(&(source_pc + 1)) { 1 } else { key.len() };
+        let last_forks =
+            (shortest..=key.len()).rev().find_map(|len| state.passed.get(&key[..len]).copied());
+        // The next iteration passes the places after the destination again.
+        if let Some(index) = state.passed.get_index_of(&key) {
+            state.passed.truncate(index);
+        }
+        state.passed.insert(key.clone(), forks);
+        let Some(last_forks) = last_forks else { return true };
+
         let jumps = state
             .loop_jumps
-            .entry((dest, return_pcs))
+            .entry(key)
             .or_insert_with(|| LoopJumps { first_forks: forks, ..Default::default() });
         // An iteration in which the path did not fork, as in a loop with a constant number of
         // iterations, adds no paths to bound.
-        if jumps.forks != forks {
+        if jumps.forks != forks && last_forks != forks {
             if jumps.count >= bound {
                 self.cut_loops.push(state.forks[jumps.first_forks..].to_vec());
                 return false;

@@ -1927,7 +1927,7 @@
       "env": [
         "FOUNDRY_SYMBOLIC_LOOP"
       ],
-      "description": "Halmos-compatible bound on loop iterations per path.\n\nOnly iterations in which the path forks count, so a loop with a constant number of\niterations is not bounded unless its body branches on symbolic values. A loop that no path\nleaves within the bound makes the result incomplete.\n\nEach backward jump, counted per loop and calling context, is taken at most this many times\non a path; paths that would iterate further are dropped. A `PASS` then covers only the\nexplored iterations, and skipped iterations are not necessarily reported as incomplete.\nWhen unset, loops are bounded only by `max_depth`. Setting it disables the merged-loop-exit\nrerun described under `max_paths`."
+      "description": "Halmos-compatible bound on loop iterations per path.\n\nOnly iterations in which the path forks count, so a loop with a constant number of\niterations is not bounded unless its body branches on symbolic values. A loop that no path\nleaves within the bound makes the result incomplete.\n\nEach loop and each recursion, counted per calling context, is repeated at most this many\ntimes on a path; paths that would iterate further are dropped. A `PASS` then covers only\nthe explored iterations, and skipped iterations are not necessarily reported as incomplete.\nWhen unset, loops are bounded only by `max_depth`. Setting it disables the merged-loop-exit\nrerun described under `max_paths`."
     },
     {
       "key": "symbolic.depth",

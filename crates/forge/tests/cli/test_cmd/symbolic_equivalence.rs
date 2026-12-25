@@ -563,7 +563,7 @@ Error: forge equivalence only supports Ethereum hardforks, not `tempo:T3`
 fn equivalence_past_end_calldatacopy_zero_fills_clean_and_dirty_memory(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.via_ir = false;
-        config.symbolic.loop_bound = Some(2);
+        config.symbolic.loop_bound = Some(1);
     });
     prj.add_source(
         "Paginator.sol",
