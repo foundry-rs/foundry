@@ -447,7 +447,8 @@ fn format_doc_block_comment(line: &str, tab_width: Option<usize>) -> String {
         return (" *").to_string();
     }
 
-    if let Some((_, rest_of_line)) = line.split_once('*') {
+    // Only a `*` that starts the line is a decorator. A `*` after text belongs to the text.
+    if let Some(rest_of_line) = line.trim_start().strip_prefix('*') {
         if rest_of_line.is_empty() {
             (" *").to_string()
         } else if let Some(tab_width) = tab_width {
@@ -527,4 +528,25 @@ fn line_begin_pos(sf: &SourceFile, pos: BytePos) -> BytePos {
     let line_index = sf.lookup_line(pos).unwrap();
     let line_start_pos = sf.lines()[line_index];
     sf.absolute_position(line_start_pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doc_block_line_keeps_text_before_star() {
+        for (line, expected) in [
+            ("", " *"),
+            (" *", " *"),
+            (" * text", " * text"),
+            ("* a * b", " * a * b"),
+            ("text", " * text"),
+            ("a * b", " * a * b"),
+            ("Reward Claim Methods *", " * Reward Claim Methods *"),
+        ] {
+            assert_eq!(format_doc_block_comment(line, None), expected);
+        }
+        assert_eq!(format_doc_block_comment("a * b", Some(4)), " *\ta * b");
+    }
 }
