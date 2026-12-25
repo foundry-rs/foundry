@@ -2798,7 +2798,7 @@ fn create2_hash_address_word(
 
 /// Builds `keccak256(rlp([deployer, nonce]))` cut to an address, recording the preimage of a
 /// concrete one for comparisons.
-fn create_hash_address_word(cx: &mut SymCx, deployer: &SymExpr, nonce: u64) -> SymExpr {
+pub(crate) fn create_hash_address_word(cx: &mut SymCx, deployer: &SymExpr, nonce: u64) -> SymExpr {
     // RLP writes a number as its bytes behind their count, but a single byte below 0x80 as is.
     let mut nonce = U256::from(nonce).to_be_bytes_trimmed_vec();
     if !matches!(nonce[..], [0..=0x7f]) {

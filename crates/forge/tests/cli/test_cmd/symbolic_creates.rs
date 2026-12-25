@@ -1375,6 +1375,29 @@ contract RememberedKeysSetUpCreate2 is SetUpCreator {
     }
 }
 
+contract Deployer {
+    function create() external returns (address) {
+        return address(new Tiny());
+    }
+}
+
+contract SetUpDeployer {
+    Deployer deployer;
+
+    function setUp() public {
+        deployer = new Deployer();
+    }
+
+    function checkOtherDeployer(bytes32 salt) public {
+        Deployer other = new Deployer{salt: salt}();
+        assert(address(other) != address(deployer));
+        address created = other.create();
+        assert(created != address(deployer));
+        assert(created != address(this));
+        assert(created != deployer.create());
+    }
+}
+
 contract SetUpDeployCollision is Test {
     function deploy(bytes32 salt, uint256 x) internal returns (address created) {
         bytes memory code = abi.encodePacked(type(Child).creationCode, abi.encode(x));
@@ -1443,6 +1466,16 @@ contract BeforeTestSetupDeploy {
 ...
 "#]
     ]);
+
+    // A contract that setUp created with CREATE compares by its creator and nonce.
+    cmd.forge_fuse();
+    assert_symbolic_witness(cmd.args(symbolic_contract("SetUpDeployer"))).success().stdout_eq(
+        str![[r#"
+...
+[PASS] checkOtherDeployer(bytes32) ([METRICS])
+...
+"#]],
+    );
 
     // A CREATE2 that may land on an account `setUp` created with CREATE2 collides with it, through
     // the salt or constructor arguments.

@@ -147,11 +147,7 @@ impl SymCx {
 
     /// Records the preimage of a concrete address the engine derived, `hash` cut to its low 160
     /// bits.
-    pub(in crate::runtime::expr) fn record_derived_address_preimage(
-        &mut self,
-        hash: U256,
-        bytes: Arc<[SymExpr]>,
-    ) {
+    pub(crate) fn record_derived_address_preimage(&mut self, hash: U256, bytes: Arc<[SymExpr]>) {
         self.concrete_keccak_preimages.entry(hash).or_insert(bytes);
         self.derived_addresses.insert(hash & ((U256::ONE << 160) - U256::ONE), hash);
     }
