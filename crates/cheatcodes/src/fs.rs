@@ -1101,7 +1101,7 @@ impl Cheatcode for getBroadcastCall {
             contractName,
             *chainId,
             &state.config.broadcast,
-            vec![map_broadcast_tx_type(*txType)],
+            vec![map_broadcast_tx_type(*txType)?],
         )?;
 
         Ok(latest_broadcast.abi_encode())
@@ -1113,7 +1113,7 @@ impl Cheatcode for getBroadcasts_0Call {
         let Self { contractName, chainId, txType } = self;
 
         let reader = BroadcastReader::new(contractName.clone(), *chainId, &state.config.broadcast)?
-            .with_tx_type(map_broadcast_tx_type(*txType));
+            .with_tx_type(map_broadcast_tx_type(*txType)?);
 
         let broadcasts = reader.read::<AnyNetwork>()?;
 
@@ -1223,13 +1223,13 @@ impl Cheatcode for getDeploymentByLabel_1Call {
     }
 }
 
-fn map_broadcast_tx_type(tx_type: BroadcastTxType) -> CallKind {
-    match tx_type {
+fn map_broadcast_tx_type(tx_type: BroadcastTxType) -> Result<CallKind> {
+    Ok(match tx_type {
         BroadcastTxType::Call => CallKind::Call,
         BroadcastTxType::Create => CallKind::Create,
         BroadcastTxType::Create2 => CallKind::Create2,
-        _ => unreachable!("invalid tx type"),
-    }
+        _ => bail!("invalid tx type"),
+    })
 }
 
 fn parse_broadcast_results<N: Network>(
@@ -1807,5 +1807,17 @@ mod tests {
         assert!(latest.success);
 
         stdfs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn get_broadcast_rejects_invalid_tx_type() {
+        let mut cheats = cheats();
+        let call = getBroadcastCall {
+            contractName: "Counter".to_owned(),
+            chainId: 1,
+            txType: BroadcastTxType::__Invalid,
+        };
+        let err = call.apply_context(&mut cheats).unwrap_err();
+        assert_eq!(err.to_string(), "invalid tx type");
     }
 }
