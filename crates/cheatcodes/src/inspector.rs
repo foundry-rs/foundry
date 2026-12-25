@@ -4100,7 +4100,7 @@ const fn cheatcode_of<T: spec::CheatcodeDef>(_: &T) -> &'static spec::Cheatcode<
 /// Applies `calls` if its result depends on nothing but its arguments, and returns `None` for any
 /// other cheatcode.
 ///
-/// The list is explicit because [`Cheatcode::apply_context_free`] may still access host state.
+/// The list is explicit because cheatcodes that need no context may still access host state.
 pub fn apply_pure_cheatcode(calls: &Vm::VmCalls) -> Option<Result> {
     macro_rules! apply {
         ($($variant:ident),* $(,)?) => {
