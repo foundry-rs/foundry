@@ -2917,6 +2917,30 @@ Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 // that is not valid unicode is not replaced by the default.
 #[cfg(unix)]
 #[forgetest_init]
+fn symbolic_names_unsupported_cheatcode(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnsupportedCheatcode.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicUnsupportedCheatcode is Test {
+    function checkCopyStorage(address to) public {
+        vm.copyStorage(address(this), to);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicUnsupportedCheatcode")).assert_failure().stdout_eq(str![[
+        r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode vm.copyStorage] checkCopyStorage(address) ([..])
+...
+"#
+    ]]);
+}
+
+#[forgetest_init]
 fn symbolic_vm_env_or_rejects_non_unicode(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicEnvNonUnicode.t.sol",

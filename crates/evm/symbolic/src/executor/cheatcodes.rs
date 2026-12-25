@@ -12,6 +12,7 @@ use foundry_evm::{
     executors::ITest,
     inspectors::cheatcodes::{StorageHook, current_execution_context},
 };
+use std::sync::LazyLock;
 
 use super::{
     CallKind,
@@ -3509,7 +3510,7 @@ impl SymbolicExecutor {
                     bytes,
                 )))
             }
-            _ => Err(SymbolicError::Unsupported("symbolic Foundry cheatcode")),
+            _ => Err(SymbolicError::Unsupported(unsupported_cheatcode_reason(selector))),
         }
     }
 
@@ -3876,4 +3877,18 @@ fn approx_eq_condition(
     let left_zero = SymBoolExpr::eq(cx, left, zero);
     let both_zero = SymBoolExpr::and(cx, vec![right_zero, left_zero]);
     SymBoolExpr::or(cx, vec![both_zero, defined])
+}
+
+/// Returns the reason why a run is incomplete at a cheatcode that the engine does not support.
+fn unsupported_cheatcode_reason(selector: [u8; 4]) -> &'static str {
+    static REASONS: LazyLock<HashMap<[u8; 4], String>> = LazyLock::new(|| {
+        VmCalls::SELECTORS
+            .iter()
+            .filter_map(|&selector| {
+                let name = VmCalls::name_by_selector(selector)?;
+                Some((selector, format!("cheatcode vm.{name}")))
+            })
+            .collect()
+    });
+    REASONS.get(&selector).map_or("unknown Foundry cheatcode", String::as_str)
 }
