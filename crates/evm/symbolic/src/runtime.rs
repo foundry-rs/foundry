@@ -137,12 +137,12 @@ pub enum SymbolicError {
     /// ABI encoding failed while constructing a concrete counterexample call.
     #[error(transparent)]
     Abi(#[from] alloy_dyn_abi::Error),
-    /// The paths of a call frame exceeded the path-width budget.
-    #[error("unsupported symbolic execution feature: symbolic path limit exceeded")]
-    CallPathLimit,
-    /// The completed paths of a run reached the path-width budget.
+    /// The paths of a run or of one of its call frames exceeded the path-width budget.
     #[error("symbolic path limit exceeded ({0})")]
     PathLimit(usize),
+    /// A path exceeded the opcode budget.
+    #[error("symbolic depth limit exceeded ({0})")]
+    DepthLimit(usize),
     /// The solver model failed path constraints that rely on the symbolic Keccak heuristic.
     #[error("solver model does not satisfy path constraints involving symbolic Keccak heuristic")]
     InvalidKeccakModel,
@@ -155,8 +155,8 @@ impl SymbolicError {
             | Self::CalldataVariantLimit(_)
             | Self::UnsupportedOpcode(_)
             | Self::SolverQueryLimit(_)
-            | Self::CallPathLimit
             | Self::PathLimit(_)
+            | Self::DepthLimit(_)
             | Self::InvalidKeccakModel => SymbolicStopReason::Stuck,
             Self::SolverUnknown | Self::Timeout(_) => SymbolicStopReason::Timeout,
             Self::Solver(_)
@@ -174,7 +174,7 @@ impl SymbolicError {
 
     /// Whether the error reports an exhausted path-width budget.
     pub(super) const fn is_path_limit(&self) -> bool {
-        matches!(self, Self::CallPathLimit | Self::PathLimit(_))
+        matches!(self, Self::PathLimit(_))
     }
 }
 

@@ -359,6 +359,9 @@ pub struct SymbolicInvariantRunInput<'a> {
     pub excluded_senders: Vec<Address>,
     /// Maximum number of sequence calls to execute.
     pub depth: usize,
+    /// Minimum number of calls after which a run can end. The checks at the end of a run apply to
+    /// every sequence of at least this many calls, and always to those of `depth` calls.
+    pub min_depth: usize,
     /// Concrete invariant check interval. `0` means only check at sequence end.
     pub check_interval: u32,
     /// Whether ordinary target-call reverts should be reported as failures.

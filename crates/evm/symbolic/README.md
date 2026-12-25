@@ -686,6 +686,14 @@ contract CounterInvariant is Test {
 }
 ```
 
+The checks at the end of a run are `afterInvariant` and, unless
+`invariant.check_interval` is 1, the invariant itself. They apply to sequences of
+`symbolic.invariant_depth` calls. With `invariant.depth_mode = "random"`, where a
+run can end earlier, they also apply to shorter sequences of at least
+`invariant.min_depth` calls. In the default `"fixed"` mode, shorter sequences do
+not get these checks, even when `invariant.depth` is below
+`symbolic.invariant_depth`.
+
 Forge reuses its invariant target discovery for target contracts, selectors, and
 senders. The symbolic executor chooses a bounded sequence from that discovered
 set, generates symbolic arguments with the same ABI model used for stateless
@@ -702,6 +710,12 @@ condition. If the assumption could reject a reachable state, symbolic execution
 reports incomplete instead of restricting the property to the accepted states.
 Assumptions in target handler calls continue to discard inputs normally, while a
 `vm.skip(true)` there reverts the call, as in Forge's invariant campaign.
+
+A run is incomplete instead of passing when assumptions or `symbolic.loop` drop
+every path of all handler calls, or every path of a check on a reached state.
+With an `afterInvariant` hook or a `check_interval` other than 1, it is also
+incomplete when no sequence is long enough to get the checks at the end of a
+run. Reverted handler calls count as completed.
 
 Some invariant harnesses deploy dependency contracts in `setUp`, then rely on
 those dependencies having satisfiable environment state during the campaign. For
@@ -1217,7 +1231,7 @@ Known incomplete, bounded, or approximate surfaces include:
 | Approximate/no-op cheatcodes | Some recognized Foundry helpers are accepted but not semantically checked under symbolic execution, including non-observable gas metering helpers, access-list/warm/cool helpers, `allowCheatcodes`, `sleep`, and breakpoints. Observable EVM-version helpers, gas snapshot/read helpers, and safe-memory expectation helpers report incomplete instead of fabricating results or silently accepting assertions. |
 | Fork mutation during symbolic execution | Fork-backed setup is allowed before symbolic execution. Creating forks, selecting a different fork, or rolling/mutating fork blocks during symbolic execution is restricted and reports incomplete unless it stays on the already active fork in the supported form. |
 | Filesystem, JSON/TOML, and prompt-shaped inputs | Environment reads and `ffi` are supported for concrete values and commands, with `ffi` gated by Forge's existing `--ffi` setting. Missing or unparsable env values, disabled or failing FFI, non-UTF8 stdout, artifact lookup failures, filesystem access, JSON/TOML parsing or serialization, and interactive prompt cheatcodes report incomplete. |
-| Resource and scope bounds | `max_paths` / width, execution depth, calldata variant budget, solver query budget, and solver timeout can stop a run as incomplete. Dynamic ABI length settings, `invariant_depth`, and `symbolic.loop` define the explored input/sequence/loop scope; a `PASS` is only within those configured bounds, and skipped larger shapes, deeper sequences, or more loop iterations are not necessarily reported as incomplete. |
+| Resource and scope bounds | `max_paths` / width, execution depth, calldata variant budget, solver query budget, and solver timeout can stop a run as incomplete. Dynamic ABI length settings, `invariant_depth`, and `symbolic.loop` define the explored input/sequence/loop scope; a `PASS` is only within those configured bounds, and skipped larger shapes, deeper sequences, or more loop iterations are not necessarily reported as incomplete. `symbolic.loop` applies to each nested call and to each call of an invariant sequence on its own. |
 
 Exact failure messages are preserved in the test output, for example
 `unsupported symbolic execution feature: GAS/gasleft() not modeled`.

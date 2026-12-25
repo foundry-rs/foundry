@@ -229,10 +229,11 @@ pub struct SymbolicConfig {
     /// Halmos-compatible bound on loop iterations per path.
     ///
     /// Each backward jump, counted per loop and calling context, is taken at most this many times
-    /// on a path; paths that would iterate further are dropped. A `PASS` then covers only the
-    /// explored iterations, and skipped iterations are not necessarily reported as incomplete.
-    /// When unset, loops are bounded only by `max_depth`. Setting it disables the merged-loop-exit
-    /// rerun described under `max_paths`.
+    /// on a path. The count starts over in each nested call and in each call of an invariant
+    /// sequence, including the invariant checks. Paths that would iterate further are dropped. A
+    /// `PASS` then covers only the explored iterations, and skipped iterations are not necessarily
+    /// reported as incomplete. When unset, loops are bounded only by `max_depth`. Setting it
+    /// disables the merged-loop-exit rerun described under `max_paths`.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_bound: Option<u32>,
     /// Halmos-compatible alias for `max_depth`, which it overrides when set.
@@ -247,7 +248,7 @@ pub struct SymbolicConfig {
     pub max_depth: u32,
     /// Maximum number of symbolic paths to explore per test.
     ///
-    /// It also caps how many calldata shapes dynamic length sets expand into. Reaching it makes
+    /// It also caps how many calldata shapes dynamic length sets expand into. Exceeding it makes
     /// the result incomplete, except that a stateless test or `forge equivalence` check that
     /// reached a symbolic branch of a stack-only loop is rerun once with the paths that leave such
     /// loops through their exit merged into one path per loop entry; the rerun's result is

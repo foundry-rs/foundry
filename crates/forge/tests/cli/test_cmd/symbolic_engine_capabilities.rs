@@ -1386,13 +1386,13 @@ contract SymbolicLoopPaths {
 ...
 Ran 10 tests for test/SymbolicLoopExits.t.sol:SymbolicLoopExits
 [PASS] checkBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkBoundedLoopBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (64)] checkBoundedLoopBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBuggyBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
 [PASS] checkChunksAtMostThree(uint64,uint64,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkChunksNeverThree(uint64,uint64,uint256) ([METRICS])
 [PASS] checkCoefficientFits(uint256,uint64,uint64) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (64)] checkCountDown(uint16,uint16) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic path limit exceeded] checkCountedBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic path limit exceeded (64)] checkCountedBalancesUnchanged(uint256,uint64,uint64,address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPackedWordUnreachable(uint256,uint64,uint64) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkScaleNeverFour(uint256,uint64,uint64) ([METRICS])
 Suite result: FAILED. 3 passed; 7 failed; 0 skipped; [ELAPSED]

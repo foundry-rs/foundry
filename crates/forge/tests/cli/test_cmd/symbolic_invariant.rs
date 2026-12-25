@@ -1,9 +1,10 @@
 use super::symbolic_helpers::{
-    assert_symbolic, assert_symbolic_engine, assert_symbolic_engine_witness,
-    assert_symbolic_witness, json_test_result, read_artifact_ref, symbolic_contract,
-    symbolic_contract_json, symbolic_test, symbolic_test_json,
+    assert_symbolic_engine, assert_symbolic_engine_witness, assert_symbolic_witness,
+    json_test_result, read_artifact_ref, symbolic_contract, symbolic_contract_json, symbolic_test,
+    symbolic_test_json,
 };
 use alloy_primitives::address;
+use foundry_config::InvariantDepthMode;
 use foundry_test_utils::{TestCommand, forgetest_init, str, util::OutputExt};
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -1036,6 +1037,86 @@ contract SymbolicAfterInvariantTerminal is Test {
     assert_eq!(result["symbolic"]["status"], "pass");
 }
 
+// Runs of random length can end before `symbolic.invariant_depth` calls, so the checks at the end
+// of a run also apply to shorter sequences.
+#[forgetest_init]
+fn symbolic_invariant_checks_shorter_runs_of_random_length(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.invariant.depth_mode = InvariantDepthMode::Random;
+        config.symbolic.invariant_depth = 3;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantRunLength.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract RunLengthTarget {
+    uint256 public calls;
+    uint256 public last;
+
+    function step(uint256 value) external {
+        ++calls;
+        last = value;
+    }
+}
+
+abstract contract RunLengthBase is Test {
+    RunLengthTarget target;
+
+    function setUp() public {
+        target = new RunLengthTarget();
+        targetContract(address(target));
+        targetSender(address(this));
+    }
+
+    // Fails only after a single call.
+    function checkLast() internal view {
+        if (target.last() == 7) assertGt(target.calls(), 1);
+    }
+}
+
+contract AfterInvariantRunLength is RunLengthBase {
+    /// forge-config: default.invariant.min_depth = 0
+    function invariant_fromOneCall() public pure {}
+
+    /// forge-config: default.invariant.min_depth = 2
+    function invariant_fromTwoCalls() public pure {}
+
+    function afterInvariant() public view {
+        // No run ends before its first call, even with a `min_depth` of 0.
+        assertGt(target.calls(), 0);
+        checkLast();
+    }
+}
+
+contract FinalCheckRunLength is RunLengthBase {
+    // With a `min_depth` above `depth`, every run makes `depth` calls.
+    /// forge-config: default.invariant.check_interval = 0
+    /// forge-config: default.invariant.depth = 1
+    /// forge-config: default.invariant.min_depth = 2
+    function invariant_onlyAtEnd() public view {
+        checkLast();
+    }
+}
+"#,
+    );
+
+    let output =
+        cmd.args(symbolic_contract_json("RunLength")).assert_failure().get_output().stdout.clone();
+    for name in ["invariant_fromOneCall()", "invariant_onlyAtEnd()"] {
+        let result = json_test_result(&output, name);
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{name}: {result}");
+        let sequence = &result["invariant_failures"][0]["counterexample"]["Sequence"];
+        assert_eq!(sequence[0], 1, "{name}: {result}");
+    }
+    let result = json_test_result(&output, "invariant_fromTwoCalls()");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    // The two paths of `afterInvariant` after two calls do not split the sequence of three calls.
+    assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 11, "{result}");
+}
+
 #[forgetest_init]
 fn symbolic_invariant_checks_preserve_storage_hook_registration(prj: _, cmd: _) {
     prj.update_config(|config| config.invariant.runs = 0);
@@ -1302,6 +1383,82 @@ contract SymbolicInvariantIncompleteRunsFuzz is Test {
     assert_eq!(result["kind"]["Invariant"]["calls"], 2);
 }
 
+// A limit stops a run only when more work remains, and the result then reports the limit and the
+// paths completed so far.
+#[forgetest_init]
+fn symbolic_invariant_limits_report_completed_paths(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantLimits.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract LimitTarget {
+    uint256 public count;
+
+    function increment() external {
+        ++count;
+    }
+}
+
+contract EndlessTarget {
+    function spin() external {
+        while (true) {}
+    }
+}
+
+// The runs need three paths: the check after `setUp`, the handler call, and the check after it.
+contract PathLimits is Test {
+    LimitTarget target;
+
+    function setUp() public {
+        target = new LimitTarget();
+        targetContract(address(target));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.symbolic.max_paths = 3
+    function invariant_enoughPaths() public view {
+        assertLt(target.count(), 2);
+    }
+
+    /// forge-config: default.symbolic.max_paths = 2
+    function invariant_tooFewPaths() public view {
+        assertLt(target.count(), 2);
+    }
+}
+
+contract DepthLimits is Test {
+    function setUp() public {
+        targetContract(address(new EndlessTarget()));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.symbolic.max_depth = 1000
+    function invariant_endlessHandler() public pure {}
+}
+"#,
+    );
+
+    let output =
+        cmd.args(symbolic_contract_json("Limits")).assert_success().get_output().stdout.clone();
+    let result = json_test_result(&output, "invariant_enoughPaths()");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 3, "{result}");
+    for (name, reason, paths) in [
+        ("invariant_tooFewPaths()", "symbolic path limit exceeded (2)", 2),
+        ("invariant_endlessHandler()", "symbolic depth limit exceeded (1000)", 1),
+    ] {
+        let result = json_test_result(&output, name);
+        assert_eq!(result["symbolic"]["incomplete"]["reason"], reason, "{name}: {result}");
+        assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], paths, "{name}: {result}");
+    }
+}
+
 // EIP-1153 transient storage is per-transaction scratch space. The symbolic
 // invariant runner must clear `state.world.transient_storage` at the boundary
 // of every top-level sequence step. The target below has two entry points:
@@ -1311,6 +1468,8 @@ contract SymbolicInvariantIncompleteRunsFuzz is Test {
 // `poke(sentinel)` calls preceded it.
 #[forgetest_init]
 fn symbolic_transient_storage_clears_between_sequence_steps(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 0);
+
     prj.add_test(
         "SymbolicTransientStorageInvariant.t.sol",
         r#"
@@ -1336,6 +1495,7 @@ contract SymbolicTransientStorageInvariant is Test {
     function setUp() public {
         target = new TransientTarget();
         targetContract(address(target));
+        targetSender(address(this));
     }
 
     /// forge-config: default.symbolic.invariant_depth = 2
@@ -1346,14 +1506,61 @@ contract SymbolicTransientStorageInvariant is Test {
 "#,
     );
 
-    assert_symbolic(cmd.args(symbolic_test("invariant_transientClearsBetweenSteps")))
-        .success()
-        .stdout_eq(str![[r#"
+    let result = invariant_result(&mut cmd, "invariant_transientClearsBetweenSteps", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+}
+
+// Each call of a sequence, including every invariant check, has the whole `symbolic.loop` bound.
+#[forgetest_init]
+fn symbolic_invariant_loop_bound_applies_to_each_call(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+        config.symbolic.loop_bound = Some(3);
+    });
+
+    prj.add_test(
+        "SymbolicInvariantLoopBound.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract LoopTarget {
+    uint256[3] public values;
+
+    function incrementAll() external {
+        for (uint256 i; i < 3; ++i) ++values[i];
+    }
+}
+
+contract SymbolicInvariantLoopBound is Test {
+    LoopTarget target;
+
+    function setUp() public {
+        target = new LoopTarget();
+        targetContract(address(target));
+        targetSender(address(this));
+    }
+
+    function invariant_sumBelowSix() public view {
+        uint256 sum;
+        for (uint256 i; i < 3; ++i) sum += target.values(i);
+        assertLt(sum, 6);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_test("invariant_sumBelowSix"))).failure().stdout_eq(
+        str![[r#"
 ...
-Ran 1 test for test/SymbolicTransientStorageInvariant.t.sol:SymbolicTransientStorageInvariant
-[PASS] invariant_transientClearsBetweenSteps() ([METRICS])
+[FAIL: assertion failed: 6 >= 6]
+	[Sequence] (original: 2, shrunk: 2)
+		[SENDER] [SENDER] calldata=incrementAll() [ARGS]
+		[SENDER] [SENDER] calldata=incrementAll() [ARGS]
+ invariant_sumBelowSix() ([METRICS])
 ...
-"#]]);
+"#]],
+    );
 }
 
 // A target function that branches symbolically into a revert path and a
@@ -1465,6 +1672,172 @@ contract SymbolicTerminalRevertInvariant is Test {
     let result = invariant_result(&mut cmd, "invariant_neverBroken", false);
     assert_eq!(result["status"], "Failure");
     assert_eq!(result["symbolic"]["status"], "fail_counterexample");
+}
+
+// Handler calls and checks whose paths are all dropped, here by `symbolic.loop`, prove nothing, and
+// neither do end-of-sequence checks when no sequence gets that far. A handler that can run only
+// once, or that always reverts, still allows a pass.
+#[forgetest_init]
+fn symbolic_invariant_without_completed_paths_is_incomplete(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantCoverage.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract CoverageHandler is Test {
+    uint256[] public values;
+    uint256 iterations;
+    bool initialized;
+
+    function pushOne() external {
+        values.push(1);
+    }
+
+    function pushThree() external {
+        for (uint256 i; i < 3; ++i) values.push(1);
+    }
+
+    function initialize() external {
+        vm.assume(!initialized);
+        initialized = true;
+    }
+
+    function toggleIterations() external {
+        iterations = iterations == 0 ? 3 : 0;
+    }
+
+    function alwaysReverts() external pure {
+        revert();
+    }
+
+    function iterate() external view returns (uint256 total) {
+        for (uint256 i; i < iterations; ++i) total += i;
+    }
+
+    function sum() external view returns (uint256 total) {
+        for (uint256 i; i < values.length; ++i) total += values[i];
+    }
+}
+
+abstract contract CoverageBase is Test {
+    CoverageHandler handler = new CoverageHandler();
+
+    function target(bytes4 selector) internal {
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+}
+
+contract HandlerLoopCoverage is CoverageBase {
+    function setUp() public {
+        target(handler.pushThree.selector);
+    }
+
+    /// forge-config: default.symbolic.loop = 2
+    function invariant_handlerLoop() public pure {}
+}
+
+contract CheckLoopCoverage is CoverageBase {
+    function setUp() public {
+        handler.pushOne();
+        handler.pushOne();
+        target(handler.pushOne.selector);
+    }
+
+    // The state after `setUp` already exceeds the bound.
+    /// forge-config: default.symbolic.invariant_depth = 0
+    /// forge-config: default.symbolic.loop = 1
+    function invariant_initialCheckLoop() public view {
+        handler.sum();
+    }
+
+    // Only the state after two calls exceeds the bound.
+    /// forge-config: default.symbolic.loop = 3
+    function invariant_laterCheckLoop() public view {
+        handler.sum();
+    }
+}
+
+contract OneShotCoverage is CoverageBase {
+    function setUp() public {
+        target(handler.initialize.selector);
+    }
+
+    function invariant_oneShot() public pure {}
+
+    /// forge-config: default.invariant.check_interval = 0
+    function invariant_oneShotFinalCheck() public pure {}
+}
+
+contract AfterInvariantCoverage is CoverageBase {
+    function setUp() public {
+        target(handler.initialize.selector);
+    }
+
+    function invariant_oneShotAfterInvariant() public pure {}
+
+    // A run can end after one call.
+    /// forge-config: default.invariant.depth_mode = "random"
+    function invariant_oneShotRandomDepth() public pure {}
+
+    function afterInvariant() public pure {}
+}
+
+contract ShorterRunCoverage is CoverageBase {
+    function setUp() public {
+        target(handler.toggleIterations.selector);
+    }
+
+    // Only the hook after one call exceeds the bound.
+    /// forge-config: default.symbolic.loop = 2
+    /// forge-config: default.invariant.depth_mode = "random"
+    function invariant_shorterRunLoop() public pure {}
+
+    function afterInvariant() public view {
+        handler.iterate();
+    }
+}
+
+contract RevertCoverage is CoverageBase {
+    function setUp() public {
+        target(handler.alwaysReverts.selector);
+    }
+
+    /// forge-config: default.invariant.check_interval = 0
+    function invariant_allRevert() public pure {}
+}
+"#,
+    );
+
+    let output =
+        cmd.args(symbolic_contract_json("Coverage")).assert_success().get_output().stdout.clone();
+    for name in [
+        "invariant_handlerLoop()",
+        "invariant_initialCheckLoop()",
+        "invariant_laterCheckLoop()",
+        "invariant_oneShotFinalCheck()",
+        "invariant_oneShotAfterInvariant()",
+        "invariant_shorterRunLoop()",
+    ] {
+        let result = json_test_result(&output, name);
+        assert_eq!(result["symbolic"]["status"], "incomplete", "{name}: {result}");
+        assert_eq!(
+            result["symbolic"]["incomplete"]["reason"], "no successful symbolic paths",
+            "{name}: {result}"
+        );
+    }
+    for name in ["invariant_oneShot()", "invariant_oneShotRandomDepth()", "invariant_allRevert()"] {
+        let result = json_test_result(&output, name);
+        assert_eq!(result["symbolic"]["status"], "pass", "{name}: {result}");
+    }
 }
 
 // Foundry cheatcode effects are not journaled with EVM state. A top-level revert
@@ -3273,6 +3646,8 @@ contract SymbolicInvariantDeferredArithmeticBug is SymbolicInvariantDeferredBase
     );
     assert_eq!(result["symbolic"]["status"], "pass", "{}", result["symbolic"]["incomplete"]);
     assert!(result["symbolic"]["solver"]["stats"]["smt_queries"].as_u64().unwrap() > 0);
+    // The retry does not count the paths that the first pass completed.
+    assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 5, "{result}");
 
     // The branch the first pass deferred hides the bug.
     let result = json_result(
