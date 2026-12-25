@@ -131,18 +131,22 @@ impl Source {
         Self { content: Arc::new(content.into()), kind: SourceCompilationKind::Complete }
     }
 
+    /// Creates a new instance from read file content, normalizing line endings to ensure
+    /// deterministic metadata.
+    fn normalized(content: String) -> Self {
+        if content.contains('\r') {
+            Self::new(content.replace("\r\n", "\n"))
+        } else {
+            Self::new(content)
+        }
+    }
+
     /// Reads the file's content
     #[instrument(name = "Source::read", skip_all, err)]
     pub fn read(file: &Path) -> Result<Self, SolcIoError> {
         trace!(file=%file.display());
-        let mut content = fs::read_to_string(file).map_err(|err| SolcIoError::new(err, file))?;
-
-        // Normalize line endings to ensure deterministic metadata.
-        if content.contains('\r') {
-            content = content.replace("\r\n", "\n");
-        }
-
-        Ok(Self::new(content))
+        let content = fs::read_to_string(file).map_err(|err| SolcIoError::new(err, file))?;
+        Ok(Self::normalized(content))
     }
 
     /// [`read`](Self::read) + mapping error to [`SolcError`].
@@ -243,15 +247,9 @@ impl Source {
     /// async version of `Self::read`
     #[instrument(name = "Source::async_read", skip_all, err)]
     pub async fn async_read(file: &Path) -> Result<Self, SolcIoError> {
-        let mut content =
+        let content =
             tokio::fs::read_to_string(file).await.map_err(|err| SolcIoError::new(err, file))?;
-
-        // Normalize line endings to ensure deterministic metadata.
-        if content.contains('\r') {
-            content = content.replace("\r\n", "\n");
-        }
-
-        Ok(Self::new(content))
+        Ok(Self::normalized(content))
     }
 
     /// Finds all source files under the given dir path and reads them all
