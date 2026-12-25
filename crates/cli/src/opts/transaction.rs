@@ -5,7 +5,7 @@ use crate::utils::{parse_ether_value, parse_json, parse_uint};
 use alloy_eips::{eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy_network::{Network, TransactionBuilder};
 use alloy_primitives::{Address, U64, U256, hex};
-use alloy_rlp::Decodable;
+use alloy_rlp::decode_exact;
 use clap::Parser;
 use foundry_common::FoundryTransactionBuilder;
 
@@ -25,7 +25,7 @@ impl FromStr for CliAuthorizationList {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Ok(addr) = Address::from_str(s) {
             Ok(Self::Address(addr))
-        } else if let Ok(auth) = SignedAuthorization::decode(&mut hex::decode(s)?.as_ref()) {
+        } else if let Ok(auth) = decode_exact::<SignedAuthorization>(hex::decode(s)?) {
             auth.signature()
                 .map_err(|err| eyre::eyre!("Invalid authorization signature: {err}"))?;
             Ok(Self::Signed(auth))

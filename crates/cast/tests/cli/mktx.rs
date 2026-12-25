@@ -106,6 +106,38 @@ fn mktx_eip7702_auth_no_disclosure(cmd: _) {
     .stderr_eq(str![""]);
 }
 
+// Bytes after the signed authorization must not be ignored.
+#[casttest]
+fn mktx_eip7702_auth_rejects_trailing_bytes(cmd: _) {
+    cmd.args([
+        "mktx",
+        "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "--auth",
+        &format!("{PRESIGNED_EIP7702_AUTH}deadbeef"),
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        "--chain",
+        "31337",
+        "--nonce",
+        "0",
+        "--gas-limit",
+        "100000",
+        "--gas-price",
+        "10000000000",
+        "--priority-gas-price",
+        "1000000000",
+        "--rpc-url",
+        "http://127.0.0.1:1",
+    ])
+    .assert_failure()
+    .stderr_eq(str![[r#"
+error: invalid value '0xf85c827a6994f39fd6e51aad88f6f4ce6ab8827279cfffb922668001a03e1a66234e71242afcc7bc46c8950c3b2997b102db257774865f1232d2e7bf48a045e252dad189b27b2306792047745eba86bff0dd18aca813dbf3fba8c4e94576deadbeef' for '--auth <AUTH>': Failed to decode authorization
+
+For more information, try '--help'.
+
+"#]]);
+}
+
 #[casttest]
 fn mktx_eip7702_create_requires_recipient(cmd: _) {
     cmd.args([
