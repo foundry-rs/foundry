@@ -111,7 +111,8 @@ async fn tx_field_matches_table_row(cmd: _) {
         .assert_success()
         .get_output()
         .stdout_lossy();
-    for row in table.lines().filter(|row| !row.is_empty()) {
+    // The `type` field is the exception. It keeps the RPC encoding on every network.
+    for row in table.lines().filter(|row| !row.is_empty() && !row.starts_with("type ")) {
         let (label, value) = row.split_once(' ').unwrap();
         cmd.cast_fuse()
             .args(["tx", hash, label, "--rpc-url", &endpoint])
@@ -119,7 +120,7 @@ async fn tx_field_matches_table_row(cmd: _) {
             .stdout_eq(format!("{}\n", value.trim_start()));
     }
 
-    for (field, expected) in [("type", "2\n"), ("chainId", "31337\n"), ("gasLimit", "21000\n")] {
+    for (field, expected) in [("type", "0x2\n"), ("chainId", "31337\n"), ("gasLimit", "21000\n")] {
         cmd.cast_fuse()
             .args(["tx", hash, field, "--rpc-url", &endpoint])
             .assert_success()
@@ -138,6 +139,44 @@ async fn tx_field_matches_table_row(cmd: _) {
   "warnings": []
 }
 "#]]);
+
+    // The default network does not know the type of a Tempo transaction, so its row prints the
+    // type in hex. Anvil reports no price paid for it, so `effectiveGasPrice` is empty.
+    let (_api, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let endpoint = handle.http_endpoint();
+    let output = cmd
+        .cast_fuse()
+        .args([
+            "send",
+            "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "--tempo.nonce-key",
+            "42",
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "--rpc-url",
+            &endpoint,
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let receipt: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let hash = receipt["transactionHash"].as_str().unwrap();
+
+    let table = cmd
+        .cast_fuse()
+        .args(["tx", hash, "--rpc-url", &endpoint])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    for (field, expected) in [("type", "0x76"), ("effectiveGasPrice", "")] {
+        let row = table.lines().find_map(|row| row.strip_prefix(field)).unwrap();
+        assert_eq!(row.trim(), expected);
+        cmd.cast_fuse()
+            .args(["tx", hash, field, "--rpc-url", &endpoint])
+            .assert_success()
+            .stdout_eq(format!("{expected}\n"));
+    }
 }
 
 // <https://github.com/foundry-rs/foundry/issues/10740>

@@ -1556,24 +1556,17 @@ where
             add_configurable_account_details(&mut tx_json);
             let value =
                 tx_json.get(&field).ok_or_else(|| eyre::eyre!("invalid tx field: {field}"))?;
-            // The table prints these quantities in decimal. `--json` keeps the RPC encoding.
+            // The table prints these quantities in decimal. `--json` keeps the RPC encoding, and
+            // so does `type` on every network: it is an EIP-2718 identifier, not a quantity.
             let is_quantity = matches!(
                 field.as_str(),
                 "chainId"
                     | "maxFeePerBlobGas"
                     | "maxFeePerGas"
                     | "maxPriorityFeePerGas"
-                    | "type"
                     | "yParity"
             );
-            // The table prints the type of a transaction that the network does not know in hex,
-            // so the type comes from its table row.
-            let table_type =
-                (field == "type" && !shell::is_json()).then(|| tx.pretty()).and_then(|table| {
-                    Some(table.lines().find_map(|l| l.strip_prefix("type "))?.trim().to_string())
-                });
             match value {
-                _ if let Some(ty) = table_type => ty,
                 value if is_quantity && !shell::is_json() => EthValue::from(value.clone()).pretty(),
                 serde_json::Value::String(value) => value.clone(),
                 value => value.to_string(),
@@ -1944,8 +1937,6 @@ fn rpc_revert_data(error: &TransportError) -> Option<Option<Bytes>> {
 mod tests {
     use super::*;
     use alloy_json_rpc::ErrorPayload;
-    use alloy_network::{AnyNetwork, AnyRpcTransaction};
-    use alloy_provider::RootProvider;
     use alloy_transport::TransportErrorKind;
 
     #[test]
@@ -2082,35 +2073,5 @@ mod tests {
         assert!(format_lane_classification(&encoded, TempoHardfork::T15, context).is_ok());
         encoded.push(0xff);
         assert!(format_lane_classification(&encoded, TempoHardfork::T15, context).is_err());
-    }
-
-    #[test]
-    fn tx_type_field_matches_table_row_of_unknown_type() {
-        // An OP deposit is unknown to `AnyNetwork`, and its table row prints the type in hex.
-        let tx = serde_json::from_value::<AnyRpcTransaction>(serde_json::json!({
-            "blockHash": B256::with_last_byte(1),
-            "blockNumber": "0x1",
-            "from": "0xdeaddeaddeaddeaddeaddeaddeaddeaddead0001",
-            "gas": "0xf4240",
-            "gasPrice": "0x0",
-            "hash": B256::with_last_byte(2),
-            "input": "0x",
-            "mint": "0x0",
-            "nonce": "0x0",
-            "sourceHash": B256::with_last_byte(3),
-            "to": "0x4200000000000000000000000000000000000015",
-            "transactionIndex": "0x0",
-            "type": "0x7e",
-            "value": "0x0",
-        }))
-        .unwrap();
-        let provider =
-            RootProvider::<AnyNetwork>::new_http("http://localhost:8545".parse().unwrap());
-
-        let table = format_transaction(&provider, tx.clone(), None, false).unwrap();
-        let row = table.lines().find_map(|row| row.strip_prefix("type ")).unwrap();
-        assert_eq!(row.trim_start(), "0x7e");
-        let field = format_transaction(&provider, tx, Some("type".to_string()), false).unwrap();
-        assert_eq!(field, "0x7e");
     }
 }
