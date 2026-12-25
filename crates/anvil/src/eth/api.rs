@@ -553,6 +553,9 @@ impl<N: Network> EthApi<N> {
             )
             .into());
         }
+        // Mining replaces the base fee when it publishes a block. Under this lock no block is
+        // being mined, so the value applies to the next block.
+        let _mining = self.backend.lock_mining().await;
         self.backend.set_base_fee(basefee.saturating_to());
         // A lower base fee may make waiting transactions mineable.
         self.miner.retry_ready_transactions(Duration::ZERO);
