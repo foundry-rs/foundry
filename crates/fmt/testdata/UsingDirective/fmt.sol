@@ -67,3 +67,5 @@ using {
     swapExactTokens,
     quoteExact
 } for /* note */ mapping(address => uint256);
+using {add, sub} for /* a */ /* b
+                             c */ mapping(address => uint256);

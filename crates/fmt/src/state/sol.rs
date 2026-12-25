@@ -325,11 +325,10 @@ impl<'ast> State<'_, 'ast> {
                 // than one line also gets a never-break before it. Without it, the line breaks
                 // of the comment count for a library list and split it. A comment on one line
                 // stays in that measure, so a list that does not fit with it still breaks.
-                let multi_line = self
-                    .peek_comment_before(ty.span.lo())
-                    .map(|cmnt| cmnt.is_doc || cmnt.lines.len() > 1);
-                if let Some(multi_line) = multi_line {
-                    if multi_line {
+                if self.peek_comment_before(ty.span.lo()).is_some() {
+                    if self.has_comment_before_with(ty.span.lo(), |cmnt| {
+                        cmnt.is_doc || cmnt.lines.len() > 1
+                    }) {
                         self.neverbreak();
                     }
                     self.print_comments(
