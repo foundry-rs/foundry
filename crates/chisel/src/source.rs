@@ -602,20 +602,7 @@ impl<FEN: FoundryEvmNetwork> Clone for SessionSource<FEN> {
 }
 
 impl<FEN: FoundryEvmNetwork> SessionSource<FEN> {
-    /// Creates a new source given a solidity compiler version
-    ///
-    /// # Panics
-    ///
-    /// If no Solc binary is set, cannot be found or the `--version` command fails
-    ///
-    /// ### Takes
-    ///
-    /// - An instance of [Solc]
-    /// - An instance of [SessionSourceConfig]
-    ///
-    /// ### Returns
-    ///
-    /// A new instance of [SessionSource]
+    /// Creates a new source with the given configuration.
     pub fn new(mut config: SessionSourceConfig<FEN>) -> Result<Self> {
         config.detect_solc();
         Ok(Self {
