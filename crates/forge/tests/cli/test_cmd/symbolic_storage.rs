@@ -4146,6 +4146,41 @@ Suite result: FAILED. 0 passed; 8 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// The slots `setUp` read are known, including those of its own contract that it read as zero after
+// an isolated call.
+#[forgetest_init]
+fn symbolic_knows_zero_slots_read_after_isolated_calls(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicZeroSlots.t.sol",
+        r#"
+contract Target {}
+
+contract SymbolicZeroSlots {
+    mapping(uint256 => uint256) seen;
+
+    function setUp() public {
+        new Target();
+        for (uint256 i; i < 4; i++) {
+            require(seen[i] == 0);
+        }
+    }
+
+    function checkSmallKeys(uint256 key) public view {
+        assert(key >= 4 || seen[key] == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicZeroSlots"))).success().stdout_eq(str![[
+        r#"
+...
+[PASS] checkSmallKeys(uint256) ([METRICS])
+...
+"#
+    ]]);
+}
+
 // The zero preference for unloaded storage only applies to counterexamples, so it does not spend
 // the query budget that corpus seeding needs.
 #[forgetest_init]

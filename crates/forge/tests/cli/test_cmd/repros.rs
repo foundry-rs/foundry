@@ -278,6 +278,135 @@ contract SuccessfulDeployment {}
 "#]]);
 }
 
+// The state a snapshot restores in a campaign's call has to reach the calls after it, whether the
+// snapshot was taken in `setUp` or in an isolated call.
+#[forgetest_init]
+fn restored_snapshots_outlive_invariant_calls(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.isolate = true;
+        config.invariant.runs = 2;
+        config.invariant.depth = 2;
+    });
+    prj.add_test(
+        "RestoredSnapshot.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SnapshotHandler is Test {
+    uint256 public value;
+
+    function set(uint256 newValue) external {
+        value = newValue;
+    }
+
+    function restoreEarlier() external {
+        value = 3;
+        assertTrue(vm.revertToState(0));
+    }
+
+    function restoreInCall() external {
+        value = 4;
+        this.writeAndRestore();
+    }
+
+    function writeAndRestore() external {
+        uint256 snapshotId = vm.snapshotState();
+        value = 5;
+        assertTrue(vm.revertToState(snapshotId));
+    }
+}
+
+abstract contract RestoredSnapshotTest is Test {
+    SnapshotHandler handler = new SnapshotHandler();
+
+    function target(bytes4 selector) internal {
+        handler.set(1);
+        assertEq(vm.snapshotState(), 0);
+        handler.set(2);
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = selector;
+        targetSelector(FuzzSelector(address(handler), selectors));
+    }
+
+    function invariant_restored() public pure {}
+}
+
+contract RestoredEarlierTest is RestoredSnapshotTest {
+    function setUp() public {
+        target(SnapshotHandler.restoreEarlier.selector);
+    }
+
+    function afterInvariant() public view {
+        assertEq(handler.value(), 1);
+    }
+}
+
+contract RestoredInCallTest is RestoredSnapshotTest {
+    function setUp() public {
+        target(SnapshotHandler.restoreInCall.selector);
+    }
+
+    function afterInvariant() public view {
+        assertEq(handler.value(), 4);
+    }
+}
+"#,
+    );
+
+    cmd.args(["test", "-j1"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 1 test for test/RestoredSnapshot.t.sol:RestoredEarlierTest
+[PASS] invariant_restored() (runs: 2, calls: 4, reverts: 0)
+...
+Ran 1 test for test/RestoredSnapshot.t.sol:RestoredInCallTest
+[PASS] invariant_restored() (runs: 2, calls: 4, reverts: 0)
+...
+"#]]);
+}
+
+// An isolated call deletes an empty account that it touches, together with its storage, which later
+// isolated calls must not find again.
+#[forgetest_init]
+fn isolated_calls_find_no_wiped_storage(prj: _, cmd: _) {
+    prj.update_config(|config| config.isolate = true);
+    prj.add_test(
+        "WipedStorage.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract WipedStorageTest is Test {
+    address constant TARGET = address(0x1234);
+    // Returns the value of the first slot.
+    bytes constant CODE = hex"60005460005260206000f3";
+
+    function setUp() public {
+        vm.etch(TARGET, CODE);
+        vm.store(TARGET, bytes32(0), bytes32(uint256(5)));
+    }
+
+    function test_wiped_storage() public {
+        vm.etch(TARGET, "");
+        read();
+        vm.etch(TARGET, CODE);
+        assertEq(read(), abi.encode(0));
+        assertEq(read(), abi.encode(0));
+    }
+
+    function read() internal returns (bytes memory data) {
+        (, data) = TARGET.call("");
+    }
+}
+"#,
+    );
+
+    cmd.args(["test"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 1 test for test/WipedStorage.t.sol:WipedStorageTest
+[PASS] test_wiped_storage() ([GAS])
+...
+"#]]);
+}
+
 // https://github.com/foundry-rs/foundry/issues/3189
 #[forgetest_init]
 fn issue_3189(prj: _, cmd: _) {

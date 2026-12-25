@@ -13,12 +13,13 @@ use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall;
 use evm2::{
-    EvmFeatures, SpecId,
+    EvmFeatures, Inspector, SpecId,
     bytecode::Bytecode,
-    evm::{AccountInfo, DbResult, DynDatabase, InMemoryDB, State},
+    evm::{AccountInfo, Cache, DbResult, DynDatabase, InMemoryDB, State},
+    interpreter::{Interpreter, Message, MessageResult},
 };
 use foundry_common::tempo::configurable_account::abi_owners;
-use std::num::NonZeroU64;
+use std::{array, num::NonZeroU64, sync::Arc};
 use tempo_alloy::primitives::{TempoTransaction, TempoTxEnvelope, transaction::Call};
 use tempo_contracts::precompiles::{CONFIGURABLE_ACCOUNT_ADDRESS, IConfigurableAccount};
 use tempo_primitives::{
@@ -239,6 +240,368 @@ fn lifecycle() {
         base_evm2::BaseEvmFactory::default(),
         base_evm2::BaseSpecId::new(base_evm2::BaseUpgrade::Beryl),
     );
+}
+
+/// A lifecycle over `db` and the transaction and environment of an isolated call in it.
+fn isolation_setup(
+    db: InMemoryDB,
+) -> (ExecutionLifecycle<EthEvmFactory>, Recovered<TxFor<EthEvmNetwork>>, EvmEnvFor<EthEvmNetwork>)
+{
+    let factory = EthEvmFactory::default();
+    let env = EvmEnv::new(SpecId::PRAGUE, factory.version(SpecId::PRAGUE, 1), Default::default());
+    let request = store_request::<EthEvmNetwork>(Address::ZERO, STORE_ADDRESS, 0, 0, 1);
+    let tx = TypesFor::<EthEvmNetwork>::tx_from_request(request).unwrap();
+    (ExecutionLifecycle::new(factory, db, env), tx, env)
+}
+
+/// An isolated call reads the running state in place and finds what a nested transaction finds in
+/// its copy.
+#[test]
+fn isolated_calls_read_the_running_state_in_place() {
+    let [committed_code, new_code] = [bytes!("6001600055"), bytes!("6002600055")];
+    let caller = Address::with_last_byte(0xCA);
+    let accounts: [_; 15] = array::from_fn(|i| Address::with_last_byte(i as u8 + 1));
+    let [
+        loaded,
+        changed,
+        created,
+        reverted,
+        resumed,
+        wiped,
+        unloaded,
+        new,
+        funded,
+        known,
+        revived,
+        erased,
+        deleted,
+        gone,
+        _unknown,
+    ] = accounts;
+    let existing = &accounts[..7];
+    let keys = [0u64, 1, 2, 3].map(U256::from);
+    let mut db = db_with(&[(caller, ETHER)], 0);
+    for address in existing {
+        db.insert_account_info(address, AccountInfo::default().with_balance(U256::ONE));
+    }
+    // The remote of a fork can hold storage of an account that it holds as empty.
+    for address in &accounts[..14] {
+        db.insert_account_storage(address, &keys[3], &U256::from(40));
+    }
+    let (mut lifecycle, tx, env) = isolation_setup(db);
+
+    // Accept two slots of each account, so that executions read them through a shared view.
+    let mut evm = lifecycle.create_evm();
+    for address in existing {
+        for (key, value) in [(keys[0], 10), (keys[1], 20)] {
+            evm.state_mut().storage_slot(address, key).unwrap().set(U256::from(value));
+        }
+    }
+    assert!(!evm.state_mut().account(&known).unwrap().exists());
+    evm.state_mut().commit_transaction();
+    lifecycle.park(evm);
+    let delete = |cache: &mut Cache, address| {
+        cache.accounts.insert(address, None);
+        cache.storage.entry(address).or_default().wiped = true;
+    };
+    delete(lifecycle.accepted_mut(), erased);
+
+    // An earlier transaction of the same EVM left what it changed in the overlay.
+    let mut evm = lifecycle.create_evm();
+    delete(&mut evm.state_mut().overlay_db_mut().cache, deleted);
+    let code = Bytecode::new_raw(committed_code.clone());
+    evm.state_mut().account(&unloaded).unwrap().set_code_slow(code);
+    evm.state_mut().commit_transaction();
+    evm.state_mut().clear_transaction_state();
+
+    let features = evm.version().features;
+    let create = |state: &mut State<'_>, address| {
+        assert!(state.create_account(&caller, address, &U256::ZERO, features).unwrap().is_ok());
+    };
+    let state = evm.state_mut();
+    state.storage_slot(&loaded, keys[0]).unwrap();
+    state.storage_slot(&loaded, keys[1]).unwrap().set(U256::from(21));
+    state.storage_slot(&loaded, keys[1]).unwrap().set(U256::from(20));
+    state.storage_slot(&changed, keys[0]).unwrap().set(U256::from(11));
+    state.storage_slot(&changed, keys[1]).unwrap().set(U256::ZERO);
+    let mut account = state.account(&changed).unwrap();
+    account.set_balance(U256::from(2));
+    account.set_nonce(3);
+    account.set_code_slow(Bytecode::new_raw(new_code.clone()));
+    drop(account);
+    // A creation discards the storage the account held before.
+    create(state, &created);
+    state.storage_slot(&created, keys[0]).unwrap();
+    state.storage_slot(&created, keys[2]).unwrap().set(U256::from(32));
+    // Reverting a creation restores that storage, but the slots it loaded stay loaded as zero.
+    let checkpoint = state.checkpoint();
+    create(state, &reverted);
+    state.storage_slot(&reverted, keys[0]).unwrap();
+    state.rollback(checkpoint, features);
+    // An account a fork switch resumed as created keeps its storage.
+    state.storage_slot(&resumed, keys[0]).unwrap();
+    state.account(&resumed).unwrap().mark_created();
+    // A nested transaction that deleted an account wiped its storage.
+    state.storage_slot(&wiped, keys[0]).unwrap();
+    state.storage(&wiped).unwrap().wipe();
+    state.storage_slot(&wiped, keys[0]).unwrap().set(U256::from(10));
+    state.storage_slot(&wiped, keys[1]).unwrap();
+    state.storage_slot(&wiped, keys[2]).unwrap().set(U256::from(32));
+    create(state, &new);
+    state.storage_slot(&new, keys[0]).unwrap().set(U256::from(12));
+    // The running transaction finds no storage of accounts that did not exist when it loaded them.
+    for address in [funded, known, revived, erased, deleted] {
+        state.account(&address).unwrap().set_balance(U256::ONE);
+    }
+    assert!(state.storage_slot(&known, keys[3]).unwrap().current().is_zero());
+    state.storage(&revived).unwrap().wipe();
+    assert!(!state.account(&gone).unwrap().exists());
+    let hash = B256::with_last_byte(1);
+    state.overlay_db_mut().insert_block_hash(&U256::ONE, &hash);
+
+    let read = |evm: &mut Evm<'_, _>| {
+        let db = evm.overlay_db_mut();
+        assert_eq!(db.get_block_hash(&U256::ONE).unwrap(), hash);
+        accounts.map(|address| {
+            // Read the storage first, since the overlay finds none of an account that it knows to
+            // be absent.
+            let storage = keys.map(|key| db.get_storage(&address, &key).unwrap().to::<u64>());
+            let info = db.get_account(&address).unwrap();
+            let code = info
+                .as_ref()
+                .map(|info| db.get_code_by_hash(&info.code_hash).unwrap().original_bytes());
+            (info, code, storage)
+        })
+    };
+    let running = evm.state().overlay_db().cache.clone();
+    let journal = evm.state().journal().len();
+    let mut isolated = lifecycle.isolated_evm(&mut evm, &tx, env);
+    assert!(RunningView::of(isolated.database()).is_some());
+    let expected = read(&mut isolated);
+    assert_eq!(
+        expected.each_ref().map(|(.., storage)| *storage),
+        [
+            [10, 20, 0, 40],
+            [11, 0, 0, 40],
+            [0, 0, 32, 0],
+            [10, 20, 0, 40],
+            [10, 20, 0, 40],
+            [10, 0, 32, 0],
+            [10, 20, 0, 40],
+            [12, 0, 0, 0],
+            [0, 0, 0, 40],
+            [0, 0, 0, 40],
+            [0; 4],
+            [0; 4],
+            [0; 4],
+            [0; 4],
+            [0; 4],
+        ],
+    );
+    assert_eq!([&expected[1].1, &expected[6].1], [&Some(new_code), &Some(committed_code)]);
+    drop(isolated);
+
+    // The running transaction does not cache what the isolated call read.
+    let cache = &evm.state().overlay_db().cache;
+    assert_eq!((&cache.accounts, &cache.storage), (&running.accounts, &running.storage));
+    assert_eq!(evm.state().journal().len(), journal);
+
+    // An isolated call that keeps the state it reads copies it, as nested transactions do.
+    let mut isolated = lifecycle.isolated_evm(&mut evm, &tx, env);
+    lifecycle.snapshot(&mut isolated);
+    assert!(RunningView::of(isolated.database()).is_none());
+    assert_eq!(read(&mut isolated), expected);
+    drop(isolated);
+    assert_eq!(read(&mut lifecycle.nested_evm(&mut evm, &tx, Some(env), None)), expected);
+}
+
+/// An isolated call runs on a copy of a running state that it cannot read in place.
+#[test]
+fn isolated_calls_copy_the_running_state_if_needed() {
+    let absent = Address::with_last_byte(1);
+    let (mut lifecycle, tx, env) = isolation_setup(db_with(&[], 0));
+    lifecycle.accepted_mut();
+    let isolates_in_place = |lifecycle: &ExecutionLifecycle<_>, evm: &mut Evm<'_, _>, env| {
+        let read = |mut evm: Evm<'_, _>| {
+            let in_place = RunningView::of(evm.database()).is_some();
+            let state = evm.state_mut();
+            let untracked = state.storage_slot_untracked(&absent, &U256::ZERO).unwrap();
+            (in_place, untracked, state.storage_slot(&absent, U256::ZERO).unwrap().current())
+        };
+        let (in_place, untracked, tracked) = read(lifecycle.isolated_evm(evm, &tx, env));
+        let copied = read(lifecycle.nested_evm(evm, &tx, Some(env), None));
+        assert_eq!((false, untracked, tracked), copied);
+        in_place
+    };
+
+    // An isolated call with another empty-account policy, or inside another one.
+    let mut evm = lifecycle.create_evm();
+    assert!(isolates_in_place(&lifecycle, &mut evm, env));
+    let mut frontier = env;
+    frontier.set_feature(EvmFeatures::EIP161, false);
+    assert!(!isolates_in_place(&lifecycle, &mut evm, frontier));
+    let mut isolated = lifecycle.isolated_evm(&mut evm, &tx, env);
+    assert!(!isolates_in_place(&lifecycle, &mut isolated, env));
+    drop(isolated);
+
+    // An isolated call whose frames run with another empty-account policy.
+    let mut isolated = lifecycle.isolated_evm(&mut evm, &tx, env);
+    // SAFETY: The frame's EVM does not outlive the isolated call's.
+    let frame = unsafe { lifecycle.begin_frame_evm(&mut isolated, frontier) };
+    assert!(RunningView::of(frame.database()).is_none());
+    drop(frame);
+    drop(isolated);
+
+    // Storage of an account that does not exist, written by the running transaction, by an earlier
+    // one on the same EVM, and accepted.
+    evm.state_mut().storage_slot(&absent, U256::ZERO).unwrap().set(U256::from(5));
+    assert!(!isolates_in_place(&lifecycle, &mut evm, env));
+    evm.state_mut().commit_transaction();
+    evm.state_mut().clear_transaction_state();
+    assert!(!isolates_in_place(&lifecycle, &mut evm, env));
+    lifecycle.park(evm);
+    assert!(!isolates_in_place(&lifecycle, &mut lifecycle.create_evm(), env));
+}
+
+/// Snapshots share the accepted state that the running transaction reads. Restoring one accepts
+/// what it holds, even in an execution whose own writes are discarded.
+#[test]
+fn snapshots_share_the_accepted_state() {
+    let (mut lifecycle, ..) = isolation_setup(db_with(&[], 1));
+    let phase = ExecutionPhase::InFlight;
+    let keep = RevertStateSnapshotAction::RevertKeep;
+    let shared = |evm: &Evm<'_, _>| AcceptedView::cache_of(evm.database()).map(Arc::as_ptr);
+    let store = |evm: &mut Evm<'_, _>, address, value: u64| {
+        evm.state_mut().storage_slot(&address, U256::ZERO).unwrap().set(U256::from(value));
+    };
+    let accepted = |lifecycle: &ExecutionLifecycle<_>| {
+        lifecycle.accepted_db().get_storage(&STORE_ADDRESS, &U256::ZERO).unwrap().to::<u64>()
+    };
+
+    lifecycle.accepted_mut();
+    let mut evm = lifecycle.create_evm();
+    let state = shared(&evm);
+    assert!(state.is_some());
+    store(&mut evm, STORE_ADDRESS, 2);
+    let snapshot = lifecycle.snapshot(&mut evm);
+    store(&mut evm, STORE_ADDRESS, 3);
+    lifecycle.revert(&mut evm, snapshot, keep, phase).unwrap();
+    assert_eq!((slot(&mut evm), shared(&evm)), (U256::from(2), state));
+    store(&mut evm, STORE_ADDRESS, 4);
+    evm.state_mut().commit_transaction();
+    lifecycle.park(evm);
+    assert_eq!(accepted(&lifecycle), 4);
+
+    // A failing frame reinstates the state that a restoration replaced over the accepted state
+    // it read, not over the snapshot's.
+    let mut evm = lifecycle.create_evm();
+    let state = shared(&evm);
+    let features = evm.version().features;
+    let mut restores = SnapshotRestores::default();
+    restores.frame_start(0, evm.state().checkpoint());
+    store(&mut evm, STORE_ADDRESS, 5);
+    let replaced = lifecycle.revert(&mut evm, snapshot, keep, phase).unwrap();
+    assert_eq!(slot(&mut evm), U256::from(2));
+    restores.capture(replaced, &[], 0);
+    let backing = || lifecycle.active().db.clone_backing();
+    restores.frame_end(evm.state_mut(), backing, &mut Vec::new(), 0, true, features);
+    lifecycle.sync_database_policy(&mut evm);
+    assert_eq!((slot(&mut evm), shared(&evm)), (U256::from(4), state));
+    lifecycle.park_detached(evm);
+    assert_eq!(accepted(&lifecycle), 4);
+
+    // The writes of the earlier transaction that took the snapshot are accepted, unlike those of
+    // the running one.
+    let mut evm = lifecycle.create_evm();
+    lifecycle.revert(&mut evm, snapshot, keep, phase).unwrap();
+    store(&mut evm, STORE_ADDRESS, 6);
+    lifecycle.park_detached(evm);
+    assert_eq!(accepted(&lifecycle), 2);
+
+    // A view reports an account that does not exist but has accepted storage as an empty one.
+    let mut evm = lifecycle.create_evm();
+    store(&mut evm, Address::with_last_byte(1), 1);
+    evm.state_mut().commit_transaction();
+    lifecycle.park(evm);
+    let mut evm = lifecycle.create_evm();
+    lifecycle.snapshot(&mut evm);
+    assert_eq!(shared(&evm), None);
+}
+
+/// An execution that is not committed leaves the accepted state shared with its other holders,
+/// unless a cheatcode set a block hash, which outlives it.
+#[test]
+fn set_block_hashes_outlive_uncommitted_executions() {
+    let (mut lifecycle, ..) = isolation_setup(db_with(&[], 1));
+    let shared = |evm: &Evm<'_, _>| Arc::clone(AcceptedView::cache_of(evm.database()).unwrap());
+    let hash = B256::with_last_byte(1);
+
+    lifecycle.accepted_mut();
+    for set in [false, true] {
+        let mut evm = lifecycle.create_evm();
+        let accepted = shared(&evm);
+        evm.state_mut().storage_slot(&STORE_ADDRESS, U256::ZERO).unwrap().set(U256::from(2));
+        assert_ne!(evm.overlay_db_mut().get_block_hash(&U256::ONE).unwrap(), hash);
+        if set {
+            set_block_hash(evm.state_mut(), U256::ONE, hash);
+        }
+        assert_eq!(evm.overlay_db_mut().get_block_hash(&U256::ONE).unwrap() == hash, set);
+        lifecycle.park_detached(evm);
+
+        assert_eq!(Arc::ptr_eq(&shared(&lifecycle.create_evm()), &accepted), !set);
+        let mut db = lifecycle.accepted_db();
+        assert_eq!(db.get_storage(&STORE_ADDRESS, &U256::ZERO).unwrap(), U256::ONE);
+        assert_eq!(db.get_block_hash(&U256::ONE).unwrap() == hash, set);
+    }
+}
+
+/// A transaction on an inactive context that restores a snapshot, which shares the accepted state
+/// it was taken on, keeps the context's whole accepted state.
+#[test]
+fn inactive_transactions_keep_the_accepted_state_of_restored_snapshots() {
+    type Types = TypesFor<EthEvmNetwork>;
+
+    /// Restores a snapshot at the start of a transaction.
+    struct Restore {
+        lifecycle: ExecutionLifecycle<EthEvmFactory>,
+        snapshot: U256,
+    }
+
+    impl Inspector<Types> for Restore {
+        fn call(
+            &mut self,
+            interp: &mut Interpreter<'_, '_, Types>,
+            _: &mut Message<Types>,
+        ) -> Option<MessageResult<Types>> {
+            let keep = RevertStateSnapshotAction::RevertKeep;
+            let phase = ExecutionPhase::InFlight;
+            self.lifecycle.revert(interp.host(), self.snapshot, keep, phase).unwrap();
+            None
+        }
+    }
+
+    let (mut lifecycle, tx, env) = isolation_setup(db_with(&[], 1));
+    let mut evm = lifecycle.create_evm();
+    evm.state_mut().storage_slot(&STORE_ADDRESS, U256::ONE).unwrap().set(U256::from(2));
+    evm.state_mut().commit_transaction();
+    lifecycle.park(evm);
+    let mut evm = lifecycle.create_evm();
+    let snapshot = lifecycle.snapshot(&mut evm);
+    assert!(AcceptedView::of(evm.database()).is_some());
+    let info = ForkInfo::new(ForkId::new("memory", Some(1)), "memory", Some(1));
+    let fork = lifecycle.create_fork(info, db_with(&[], 1), env);
+    lifecycle.select_fork(&mut evm, Some(fork), ExecutionPhase::Boundary).unwrap();
+
+    let mut restore = Restore { lifecycle: lifecycle.clone(), snapshot };
+    restore.lifecycle.activate_detached(None);
+    let prepared = lifecycle.prepare_on_inactive(&mut evm, None, tx, None, None).unwrap();
+    let executed = prepared.execute(&mut evm, Some(&mut restore), false).unwrap();
+    assert!(lifecycle.store_executed(executed).status);
+
+    lifecycle.select_fork(&mut evm, None, ExecutionPhase::Boundary).unwrap();
+    let slots = [U256::ZERO, U256::ONE]
+        .map(|key| evm.state_mut().storage_slot_untracked(&STORE_ADDRESS, &key).unwrap());
+    assert_eq!(slots, [U256::ZERO, U256::from(2)]);
 }
 
 #[test]
