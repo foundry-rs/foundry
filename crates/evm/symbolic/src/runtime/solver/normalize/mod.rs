@@ -22,12 +22,15 @@ pub(super) use mul_div::{shift_power, shifted_operands};
 pub(super) struct NormalizationCache {
     normalized: HashMap<SymBoolExpr, SymBoolExpr>,
     requires_independent_context: HashMap<SymBoolExpr, bool>,
+    /// Independent groups of conjuncts, simplified. The queries of a path differ in few groups.
+    groups: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
 }
 
 impl NormalizationCache {
     pub(super) fn clear(&mut self) {
         self.normalized.clear();
         self.requires_independent_context.clear();
+        self.groups.clear();
     }
 
     /// Returns the memoized context-dependence classification of one conjunct.
@@ -68,9 +71,7 @@ pub(super) fn normalize_constraints_for_solver_cached(
         }),
         constraints.len(),
     );
-    normalize_contextually(cx, normalized, &changed_conjuncts, |constraint| {
-        cache.requires_independent_context(constraint)
-    })
+    normalize_contextually(cx, normalized, &changed_conjuncts, cache)
 }
 
 /// Applies context-dependent rewrites to an already context-free-normalized conjunction.
@@ -78,7 +79,7 @@ fn normalize_contextually(
     cx: &mut SymCx,
     normalized: Vec<SymBoolExpr>,
     changed_conjuncts: &HashSet<SymBoolExpr>,
-    mut requires_independent_context: impl FnMut(&SymBoolExpr) -> bool,
+    cache: &mut NormalizationCache,
 ) -> Vec<SymBoolExpr> {
     if matches!(normalized.as_slice(), [expr] if expr.as_const() == Some(false)) {
         return normalized;
@@ -91,7 +92,7 @@ fn normalize_contextually(
     // iterates its input on every propagation round, and classification walks the whole DAG.
     let retained = normalized
         .iter()
-        .filter(|constraint| !requires_independent_context(constraint))
+        .filter(|constraint| !cache.requires_independent_context(constraint))
         .collect::<Vec<_>>();
     let context = ConstraintContext::from_constraints_with_lower_bounds(
         retained.iter().copied(),
@@ -106,7 +107,7 @@ fn normalize_contextually(
         }),
         normalized_len,
     );
-    normalize_bounded_comparisons(cx, &normalized)
+    normalize_bounded_comparisons(cx, &normalized, cache)
 }
 
 /// Simplifies predicates using only the other, still-retained conjuncts.
@@ -114,10 +115,22 @@ fn normalize_contextually(
 /// Each conjunct gets a context of all the others, so the work grows quadratically with their
 /// number. A fact applies only to an expression that contains its operands, so conjuncts that share
 /// no symbol cannot simplify each other, and each group of conjuncts that do is simplified alone.
-fn normalize_bounded_comparisons(cx: &mut SymCx, constraints: &[SymBoolExpr]) -> Vec<SymBoolExpr> {
+fn normalize_bounded_comparisons(
+    cx: &mut SymCx,
+    constraints: &[SymBoolExpr],
+    cache: &mut NormalizationCache,
+) -> Vec<SymBoolExpr> {
     let mut normalized = Vec::with_capacity(constraints.len());
     for group in independent_constraint_groups(constraints, &CongruencePlan::default()) {
-        let group = normalize_bounded_group(cx, group);
+        let group = if let Some(simplified) = cache.groups.get(&group) {
+            simplified.clone()
+        } else {
+            let simplified = normalize_bounded_group(cx, group.clone());
+            if cache.groups.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+                cache.groups.insert(group, simplified.clone());
+            }
+            simplified
+        };
         if matches!(group.as_slice(), [expr] if expr.as_const() == Some(false)) {
             return group;
         }
