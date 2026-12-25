@@ -2388,7 +2388,7 @@ fn signed_non_negative_lower_bound(constraint: &SymBoolExpr) -> Option<(&SymExpr
 }
 
 /// Returns the smaller and larger side of a literal `a < b`, `a <= b`, or `!(b < a)` fact, and
-/// whether it is strict. Other comparison forms, such as `b > a`, are not matched.
+/// whether it is strict. Other forms, such as the strict `!(b <= a)`, are not matched.
 fn literal_order(fact: &SymBoolExpr) -> Option<(&SymExpr, &SymExpr, bool)> {
     match fact.kind() {
         SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => Some((left, right, true)),

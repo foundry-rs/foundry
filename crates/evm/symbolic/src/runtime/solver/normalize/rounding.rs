@@ -570,10 +570,7 @@ impl ConstraintContext {
         large: &SymExpr,
         walk: &mut IntervalWalk,
     ) -> bool {
-        self.facts.iter().any(|fact| {
-            let Some((scaled_small, scaled_large, _)) = literal_order(fact) else {
-                return false;
-            };
+        self.facts.iter().filter_map(literal_order).any(|(scaled_small, scaled_large, _)| {
             let (Some(k), Some(l)) = (
                 scaled_small.other_operand(SymBinOp::Mul, small),
                 scaled_large.other_operand(SymBinOp::Mul, large),
