@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use solar::{
-    ast::{ContractKind, FunctionKind, StateMutability},
+    ast::{ContractKind, FunctionKind},
     interface::{Ident, diagnostics::Applicability},
     sema::{
         Gcx,
@@ -136,7 +136,7 @@ fn snippet<'gcx>(
         param_list.push(ident.to_string());
         param_decls.push(ctx.span_to_snippet(var.span)?);
     }
-    let (args, param_decls) = (param_list.join(", "), param_decls.join(", "));
+    let (param_list, param_decls) = (param_list.join(", "), param_decls.join(", "));
     let body_indent = " ".repeat(
         ctx.get_span_indentation(before.first().or(after.first()).map_or(func.span, |s| s.span)),
     );
@@ -147,45 +147,61 @@ fn snippet<'gcx>(
 
     // A side that needs wrapping becomes a helper call plus the helper definition; the other side
     // is preserved verbatim so the rewrite never drops statements.
-    let side = |stmts: &'gcx [Stmt<'gcx>], wrap: bool, suffix: &str| {
+    let side = |stmts: &'gcx [Stmt<'gcx>], wrap: bool, suffix: &str| -> Option<(Vec<_>, String)> {
         if !wrap {
             let lines = stmts
                 .iter()
                 .map(|s| Some(format!("{body_indent}{}", ctx.span_to_snippet(s.span)?)))
-                .collect::<Option<Vec<_>>>()?;
+                .collect::<Option<_>>()?;
             return Some((lines, String::new()));
         }
 
-        // Virtual modifiers and their overrides could introduce the same helper twice.
-        // Check file scope as well as inherited items, including private base functions.
         let stem = Ident::from_str(&format!("{name}{suffix}"));
-        let helper = format!("_{stem}");
-        let ident = Ident::from_str(&helper);
+        let helper = Ident::from_str(&format!("_{stem}"));
+        // Include inherited items and competing edits like `guard` and `guardBefore`.
         let conflicts = |item: hir::Item<'_, '_>| {
-            // Both `guard` and `guardBefore` could generate `_guardBefore` in the same batch.
-            item.name() == Some(ident)
+            item.name() == Some(helper)
                 || (!suffix.is_empty()
-                    && matches!(item, hir::Item::Function(f) if f.kind.is_modifier() && f.name == Some(stem)))
+                    && item.name() == Some(stem)
+                    && matches!(item, hir::Item::Function(f) if f.kind.is_modifier()))
         };
         if func.virtual_
-            || param_list.contains(&helper)
-            || hir
-                .contracts_enumerated()
-                .filter(|(_, c)| c.linearized_bases.contains(&contract))
-                .any(|(id, c)| {
-                    gcx.source_path_resolutions(&[ident], c.source, None).is_some()
-                        || hir.contract_items(id).any(conflicts)
-                })
+            || func.parameters.iter().any(|&id| hir.variable(id).name == Some(helper))
+            || hir.contracts_enumerated().any(|(id, c)| {
+                c.linearized_bases.contains(&contract)
+                    && (gcx.source_path_resolutions(&[helper], c.source, None).is_some()
+                        || hir.contract_items(id).any(conflicts))
+            })
         {
             return None;
         }
-        let mutability = helper_mutability(gcx, stmts)?;
+
+        // An event changes state even when its arguments are pure.
+        let mut mode = hir::StateMutability::Pure;
+        visit_stmts(hir, stmts, |s| {
+            mode = match s.kind {
+                StmtKind::AssemblyBlock(..) | StmtKind::Switch(_) | StmtKind::Err(_) => {
+                    return ControlFlow::Break(());
+                }
+                StmtKind::Emit(_) => hir::StateMutability::NonPayable,
+                _ => stmt_expr(hir, s).map_or(mode, |e| mode.max(gcx.expr_state_mutability(e))),
+            };
+            ControlFlow::Continue(())
+        })
+        .continue_value()?;
+        let mutability = match mode {
+            hir::StateMutability::Pure => " pure",
+            hir::StateMutability::View => " view",
+            hir::StateMutability::NonPayable => "",
+            // A read of `msg.value` can mask writes in the same expression.
+            hir::StateMutability::Payable => return None,
+        };
         let body = stmts
             .iter()
             .map(|s| Some(format!("\n{body_indent}{}", ctx.span_to_snippet(s.span)?)))
             .collect::<Option<String>>()?;
         Some((
-            vec![format!("{body_indent}{helper}({args});")],
+            vec![format!("{body_indent}{helper}({param_list});")],
             format!(
                 "\n\n{mod_indent}function {helper}({param_decls}) internal{mutability} {{{body}\n{mod_indent}}}"
             ),
@@ -204,7 +220,6 @@ fn snippet<'gcx>(
         .chain(after_lines)
         .collect::<Vec<_>>()
         .join("\n");
-    // Keep the original modifier header, including unnamed parameters and overrides.
     let replacement = format!("{{\n{body}\n{mod_indent}}}{before_helper}{after_helper}");
     Some(
         Suggestion::fix(replacement, Applicability::MaybeIncorrect)
@@ -240,33 +255,5 @@ impl<'gcx, F: FnMut(&'gcx Expr<'gcx>) -> bool> hir::Visit<'gcx> for ExprFinder<'
             return ControlFlow::Break(());
         }
         self.walk_expr(expr)
-    }
-}
-
-/// Infer each side of the placeholder independently. An `emit` writes state even when
-/// evaluating its arguments has no side effects.
-fn helper_mutability<'gcx>(gcx: Gcx<'gcx>, stmts: &'gcx [Stmt<'gcx>]) -> Option<&'static str> {
-    let mut mode = StateMutability::Pure;
-    visit_stmts(&gcx.hir, stmts, |stmt| {
-        match stmt.kind {
-            StmtKind::AssemblyBlock(..) | StmtKind::Switch(_) | StmtKind::Err(_) => {
-                return ControlFlow::Break(());
-            }
-            StmtKind::Emit(_) => mode = StateMutability::NonPayable,
-            _ => {
-                if let Some(expr) = stmt_expr(&gcx.hir, stmt) {
-                    mode = mode.max(gcx.expr_state_mutability(expr));
-                }
-            }
-        }
-        ControlFlow::Continue(())
-    })
-    .continue_value()?;
-    match mode {
-        StateMutability::Pure => Some(" pure"),
-        StateMutability::View => Some(" view"),
-        StateMutability::NonPayable => Some(""),
-        // A read of `msg.value` can mask writes in the same expression.
-        StateMutability::Payable => None,
     }
 }

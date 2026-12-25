@@ -8,6 +8,9 @@
 Reports modifier logic that can be extracted around a single top-level `_` placeholder,
 including `require` and `assert` checks. A single ordinary function or library call on
 either side is left inline. A side containing inline assembly is not extracted.
+The lint preserves the modifier declaration and infers `pure`, `view`, or neither for each
+helper independently. It skips the edit for virtual modifiers, detected name conflicts,
+or uncertain state mutability.
 
 ## Why is this bad?
 
@@ -16,13 +19,8 @@ internal helper can reduce that duplication, but the optimizer may inline the he
 Treat extraction as a code-size optimization candidate and measure the compiled output with the
 project's compiler settings while preserving modifier behavior.
 
-The suggested edit keeps the modifier declaration and infers each helper's state mutability
-separately. A `pure` caller needs a `pure` helper. A `view` caller can use a `view` or `pure` helper.
-A helper that writes state or emits an event cannot be `view` or `pure`.
-
-The lint gives guidance without a replacement for virtual modifiers, detected name conflicts,
-or uncertain mutability. Check for conflicts in derived contracts outside the lint run and
-review how the helper handles reference parameters.
+Suggested helper names can collide with existing declarations, and extraction can affect
+virtual dispatch or reference aliasing. Review the replacement rather than applying it automatically.
 
 ## Example
 

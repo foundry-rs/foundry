@@ -2070,54 +2070,39 @@ fn lint_json_output_no_ansi_escape_codes(prj: _, cmd: _) {
 
 #[forgetest]
 fn unwrapped_modifier_suggestions_compile(prj: _, cmd: _) {
-    let path = prj.add_source(
-        "Guards",
-        r#"
+    let guards = r"
         contract Base {
-            modifier nonempty(uint256, bytes calldata data) virtual { require(data.length > 0); _; }
-            modifier onlyOwner() { require(msg.sender == owner); _; }
             address owner;
+            modifier onlyOwner() { require(msg.sender == owner); _; }
+            modifier nonempty(uint, bytes calldata data) virtual { require(data.length > 0); _; }
         }
-
         contract Guards is Base {
-            modifier nonempty(uint256, bytes calldata data) override { require(data.length != 0); _; }
-            function first(bytes calldata data) external pure nonempty(0, data) returns (bytes1) {
-                return data[0];
-            }
+            modifier nonempty(uint, bytes calldata data) override { require(data.length != 0); _; }
+            function check(bytes calldata data) external pure nonempty(0, data) {}
             function read() external view onlyOwner {}
-
             function _guard() internal {}
             modifier guard() { require(block.number > 0); _; }
-
             modifier audit() { require(block.number > 0); _; require(block.timestamp > 0); }
             modifier auditBefore() { require(msg.sender != address(0)); _; }
         }
-        "#,
-    );
+    ";
+    let path = prj.add_source("Guards", guards);
     let output =
         cmd.args(["lint", "--json", "--only-lint", "unwrapped-modifier-logic"]).assert_success();
-    let diagnostics = serde_json::Deserializer::from_slice(&output.get_output().stdout)
+    let mut diagnostics = 0;
+    let mut edits = serde_json::Deserializer::from_slice(&output.get_output().stdout)
         .into_iter::<JsonDiagnostic<'_>>()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert_eq!(diagnostics.len(), 6);
-
-    // The virtual modifier, existing `_guard` and competing `_auditBefore` need manual review.
-    let mut edits = diagnostics
-        .iter()
-        .flat_map(|d| &d.children)
-        .flat_map(|child| &child.spans)
-        .filter_map(|span| {
-            Some((span.byte_start, span.byte_end, span.suggested_replacement.as_deref()?))
-        })
+        .inspect(|_| diagnostics += 1)
+        .flat_map(|d| d.unwrap().children)
+        .flat_map(|c| c.spans)
+        .filter_map(|s| Some((s.byte_start, s.byte_end, s.suggested_replacement?)))
         .collect::<Vec<_>>();
-    assert_eq!(edits.len(), 3);
-
-    // Apply the actual edits from the end of the file so earlier byte offsets stay valid.
-    let mut source = fs::read_to_string(&path).unwrap();
+    // The virtual modifier and collisions with _guard and _auditBefore get no edit.
+    assert_eq!((diagnostics, edits.len()), (6, 3));
     edits.sort_unstable_by_key(|edit| edit.0);
-    for (start, end, replacement) in edits.into_iter().rev() {
-        source.replace_range(start as usize..end as usize, replacement);
+    let mut source = fs::read_to_string(&path).unwrap();
+    for (start, end, text) in edits.into_iter().rev() {
+        source.replace_range(start as usize..end as usize, &text);
     }
     fs::write(path, source).unwrap();
     cmd.forge_fuse().args(["build", "--no-lint"]).assert_success();
