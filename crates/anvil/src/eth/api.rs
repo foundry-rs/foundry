@@ -1139,6 +1139,14 @@ impl<N: Network> EthApi<N> {
         Ok(self.net_listening)
     }
 
+    /// Returns the number of peers connected to the node, which is always zero.
+    ///
+    /// Handler for ETH RPC call: `net_peerCount`
+    pub fn net_peer_count(&self) -> Result<U64> {
+        rpc_info!("net_peerCount");
+        Ok(U64::ZERO)
+    }
+
     /// Returns the current gas price
     fn eth_gas_price(&self) -> Result<U256> {
         rpc_info!("eth_gasPrice");
@@ -2383,6 +2391,7 @@ impl EthApi<FoundryNetwork> {
             EthRequest::EthChainId(_) => self.eth_chain_id().to_rpc_result(),
             EthRequest::EthNetworkId(_) => self.network_id().to_rpc_result(),
             EthRequest::NetListening(_) => self.net_listening().to_rpc_result(),
+            EthRequest::NetPeerCount(_) => self.net_peer_count().to_rpc_result(),
             EthRequest::EthHashrate(()) => self.hashrate().to_rpc_result(),
             EthRequest::EthGasPrice(_) => self.eth_gas_price().to_rpc_result(),
             EthRequest::EthBaseFee(_) => self.base_fee().to_rpc_result(),

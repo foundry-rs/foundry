@@ -160,6 +160,9 @@ async fn can_get_node_info() {
     let network_id = api.network_id().unwrap().unwrap();
     assert_eq!(network_id, CHAIN_ID.to_string());
     assert_eq!(provider.get_net_version().await.unwrap(), CHAIN_ID);
+
+    let peer_count = provider.raw_request::<_, String>("net_peerCount".into(), ()).await.unwrap();
+    assert_eq!(peer_count, "0x0");
 }
 
 /// Sends `value` from the first to the second dev account with a signing provider, waits for the
