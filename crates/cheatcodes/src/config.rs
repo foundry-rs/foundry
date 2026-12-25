@@ -146,21 +146,12 @@ impl CheatsConfig {
         canonicalize(&path).unwrap_or_else(|_| canonicalize_existing_ancestor(&path))
     }
 
-    /// Returns true if the given path is allowed, if any path `allowed_paths` is an ancestor of the
-    /// path
+    /// Returns an error if no access is granted to access `path`, that is if no allowed path is an
+    /// ancestor of it.
     ///
     /// We only allow paths that are inside  allowed paths. To prevent path traversal
     /// ("../../etc/passwd") we canonicalize/normalize the path first. We always join with the
     /// configured root directory.
-    pub fn is_path_allowed(&self, path: impl AsRef<Path>, kind: FsAccessKind) -> bool {
-        self.is_normalized_path_allowed(&self.normalized_path(path), kind)
-    }
-
-    fn is_normalized_path_allowed(&self, path: &Path, kind: FsAccessKind) -> bool {
-        self.fs_permissions.is_path_allowed(path, kind)
-    }
-
-    /// Returns an error if no access is granted to access `path`, See also [Self::is_path_allowed]
     ///
     /// Returns the normalized version of `path`, see [`CheatsConfig::normalized_path`]
     pub fn ensure_path_allowed(
@@ -171,7 +162,7 @@ impl CheatsConfig {
         let path = path.as_ref();
         let normalized = self.normalized_path(path);
         ensure!(
-            self.is_normalized_path_allowed(&normalized, kind),
+            self.fs_permissions.is_path_allowed(&normalized, kind),
             "the path {} is not allowed to be accessed for {kind} operations",
             normalized.strip_prefix(&self.root).unwrap_or(path).display()
         );
@@ -235,28 +226,24 @@ impl CheatsConfig {
         } else if let Some(builtin_url) = foundry_config::builtin_rpc_url(url_or_alias) {
             let url = RpcEndpointUrl::Url(builtin_url.to_string());
             Ok(RpcEndpoint::new(url).resolve())
+        } else if url_or_alias.starts_with("http") ||
+            url_or_alias.starts_with("ws") ||
+            // check for existing ipc file
+            Path::new(url_or_alias).exists()
+        {
+            // It's a URL or a path to an existing file to an ipc socket.
+            let url = RpcEndpointUrl::Env(url_or_alias.to_string());
+            Ok(RpcEndpoint::new(url).resolve())
         } else {
-            // check if it's a URL or a path to an existing file to an ipc socket
-            if url_or_alias.starts_with("http") ||
-                url_or_alias.starts_with("ws") ||
-                // check for existing ipc file
-                Path::new(url_or_alias).exists()
-            {
-                let url = RpcEndpointUrl::Env(url_or_alias.to_string());
-                Ok(RpcEndpoint::new(url).resolve())
-            } else {
-                Err(fmt_err!("invalid rpc url: {url_or_alias}"))
-            }
+            Err(fmt_err!("invalid rpc url: {url_or_alias}"))
         }
     }
     /// Returns all the RPC urls and their alias.
     pub fn rpc_urls(&self) -> Result<Vec<Rpc>> {
-        let mut urls = Vec::with_capacity(self.rpc_endpoints.len());
-        for alias in self.rpc_endpoints.keys() {
-            let url = self.rpc_endpoint(alias)?.url()?;
-            urls.push(Rpc { key: alias.clone(), url });
-        }
-        Ok(urls)
+        self.rpc_endpoints
+            .keys()
+            .map(|alias| Ok(Rpc { key: alias.clone(), url: self.rpc_endpoint(alias)?.url()? }))
+            .collect()
     }
 }
 
