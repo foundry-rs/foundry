@@ -837,7 +837,9 @@ self-destructs, and code that spends more gas to do the same thing is
 equivalent. Running out of memory gas is modeled, so a code that runs out of
 gas where the other doesn't is not equivalent; `--ignore-out-of-gas` leaves
 those inputs out, which compares the codes modulo gas as hevm and the Solidity
-optimizer do.
+optimizer do. The check admits more memory than the gas of the replay below can
+pay for, so with the flag a counterexample that runs out of gas there reports
+incomplete.
 
 A counterexample is replayed through the concrete executor with the model's
 environment and pre-state—including zero-filled placeholder bytecode (or a
