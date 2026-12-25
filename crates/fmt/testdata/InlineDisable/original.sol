@@ -644,7 +644,7 @@ contract DisabledLineKeepsIndent {
     }
 }
 
-contract CommentBeforeEmptyBody {
+contract LeadInForDisabledLineAfterBlankLine {
     function f() internal returns (uint256) // note
     {}
 }
