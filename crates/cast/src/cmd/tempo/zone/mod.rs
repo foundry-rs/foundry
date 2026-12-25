@@ -208,6 +208,7 @@ impl DepositArgs {
             .connect_provider(provider);
         let to = self.transfer.to.unwrap_or(sender);
         let refund_recipient = self.refund_recipient.unwrap_or(sender);
+        let portal = ZonePortal::new(self.portal, &provider);
         let deposit = if self.symmetric {
             require_hardfork(
                 &provider,
@@ -215,7 +216,6 @@ impl DepositArgs {
                 "symmetric zone deposits require the Tempo T15 hardfork",
             )
             .await?;
-            let portal = ZonePortal::new(self.portal, &provider);
             let zone_id = portal.zoneId().call().await?;
             let zone_chain_id = l1::zone_chain_id(provider.get_chain_id().await?, zone_id)?;
             let url = portal.rpcUrl().call().await?;
@@ -237,7 +237,6 @@ impl DepositArgs {
                 .from(sender)
                 .into_transaction_request()
         } else {
-            let portal = ZonePortal::new(self.portal, &provider);
             let block = provider.get_block_number().await?;
             let key = portal
                 .encryptionKeyAtBlock(block)
@@ -470,7 +469,8 @@ fn print_receipt(receipt: &(impl ReceiptResponse + serde::Serialize)) -> Result<
 mod tests {
     use super::*;
     use crate::cmd::tempo::{TempoArgs, TempoSubcommand};
-    use alloy_sol_types::SolCall;
+    use alloy_primitives::b256;
+    use alloy_sol_types::{SolCall, SolEvent};
 
     #[test]
     fn zone_commands_accept_cast_keystore_wallets() {
@@ -542,6 +542,10 @@ mod tests {
     fn zone_abi_selectors() {
         assert_eq!(ZonePortal::depositCall::SELECTOR, [0x03, 0xdd, 0x6f, 0x34]);
         assert_eq!(ZonePortal::encryptionKeyAtBlockCall::SELECTOR, [0x39, 0xdc, 0x01, 0x5d]);
+        assert_eq!(
+            ZonePortal::WithdrawalProcessed::SIGNATURE_HASH,
+            b256!("0x65042ea6dad60c26f055e80ec401b3437c854ed586a0704d305bb4e9ea4518cf")
+        );
         assert_eq!(IZoneOutbox::requestWithdrawal_0Call::SELECTOR, [0xb3, 0xb2, 0x00, 0xaa]);
         assert_eq!(IZoneOutbox::requestWithdrawal_1Call::SELECTOR, [0xaf, 0x89, 0xd0, 0x17]);
         assert_eq!(IZoneOutbox::calculateWithdrawalFeeCall::SELECTOR, [0x7b, 0x9c, 0x9a, 0xa4]);
