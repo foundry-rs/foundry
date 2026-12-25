@@ -4,7 +4,7 @@
 //! snapshots and cheatcode policy live in [`ForkRegistry`](super::ForkRegistry) and
 //! [`ExecutionLifecycle`](super::ExecutionLifecycle), not here.
 
-use crate::fork::prefetch;
+use crate::{eip2935::HISTORY_SERVE_WINDOW, fork::prefetch};
 use alloy_network::Network;
 use alloy_primitives::{Address, B256, Bytes, U256, map::B256Map};
 use evm2::{
@@ -20,6 +20,7 @@ use foundry_fork_db::{ForkBlockEnv, SharedBackend};
 use parking_lot::RwLock;
 use std::{
     any::TypeId,
+    cell::RefCell,
     mem,
     sync::{
         Arc, OnceLock,
@@ -71,6 +72,8 @@ pub trait FoundryDatabase: DynDatabase {
 
 impl FoundryDatabase for EmptyDB {}
 
+impl FoundryDatabase for LocalDb {}
+
 impl FoundryDatabase for InMemoryDB {}
 
 /// A shareable backing database: every fork and every nested transaction reads through its own
@@ -121,6 +124,51 @@ impl FoundryDatabase for Box<dyn BackingDb> {
 
     fn unshare_code(&mut self) {
         (**self).unshare_code();
+    }
+}
+
+/// How many block hashes of local chains a thread remembers, which includes all that one `vm.roll`
+/// stores in the EIP-2935 history contract.
+const LOCAL_BLOCK_HASHES: usize = HISTORY_SERVE_WINDOW.next_power_of_two();
+
+thread_local! {
+    /// Blocks of local chains and their hashes, at the index of the block number modulo
+    /// [`LOCAL_BLOCK_HASHES`]. Empty until the first one.
+    static LOCAL_BLOCKS: RefCell<Vec<(U256, B256)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The backing database of a local chain, which starts without any state.
+///
+/// It is an [`EmptyDB`], which derives the hash of each block from its number, but remembers these
+/// hashes, because `vm.roll` reads them for all blocks that it skips.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalDb(EmptyDB);
+
+impl DynDatabase for LocalDb {
+    fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
+        self.0.get_account(address)
+    }
+
+    fn get_code_by_hash(&mut self, code_hash: &B256) -> DbResult<Bytecode> {
+        self.0.get_code_by_hash(code_hash)
+    }
+
+    fn get_storage(&mut self, address: &Address, key: &U256) -> DbResult<U256> {
+        self.0.get_storage(address, key)
+    }
+
+    fn get_block_hash(&mut self, number: &U256) -> DbResult<B256> {
+        LOCAL_BLOCKS.with_borrow_mut(|blocks| {
+            if blocks.is_empty() {
+                let genesis = (U256::ZERO, self.0.get_block_hash(&U256::ZERO)?);
+                blocks.resize(LOCAL_BLOCK_HASHES, genesis);
+            }
+            let block = &mut blocks[number.as_limbs()[0] as usize % LOCAL_BLOCK_HASHES];
+            if block.0 != *number {
+                *block = (*number, self.0.get_block_hash(number)?);
+            }
+            Ok(block.1)
+        })
     }
 }
 
