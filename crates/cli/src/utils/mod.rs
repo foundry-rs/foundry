@@ -94,8 +94,6 @@ fn apply_capped_gas_estimate_multiplier(
 /// report their hardfork, so this returns `None` for other chains. `resolved` is a hardfork the
 /// caller already read from the node, such as [`estimate_sponsored_gas`]'s, which is used
 /// without querying again.
-///
-/// [`estimate_sponsored_gas`]: foundry_common::tempo::estimate_sponsored_gas
 pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
     provider: &P,
     chain_id: Option<u64>,
@@ -120,8 +118,6 @@ pub async fn gas_cap_hardfork<N: Network, P: Provider<N>>(
 /// A transaction a Tempo fee payer signs afterwards, when `sponsored`, is estimated for the fee
 /// token `sponsor` pays with, when known, see [`estimate_sponsored_gas`]. Otherwise the estimate
 /// and the hardfork are read concurrently, and a failed estimate returns without the hardfork.
-///
-/// [`estimate_sponsored_gas`]: foundry_common::tempo::estimate_sponsored_gas
 pub async fn estimate_gas_and_cap_hardfork<N: Network, P: Provider<N>>(
     provider: &P,
     request: N::TransactionRequest,

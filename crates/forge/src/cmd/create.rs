@@ -631,12 +631,11 @@ impl CreateArgs {
         }
 
         if self.tx.gas_limit.is_none() {
-            let request = deployer.tx.clone();
             let sponsored = self.tx.tempo.is_sponsored();
             let sponsor = self.tx.tempo.sponsor.filter(|_| resolve_unknown_fee_token_symbol);
             let (estimated, hardfork) = match estimate_gas_and_cap_hardfork(
                 provider.as_ref(),
-                request.clone(),
+                deployer.tx.clone(),
                 Some(chain.id()),
                 self.gas_estimate_multiplier,
                 sponsored,
@@ -648,7 +647,7 @@ impl CreateArgs {
                 Err(err) if sponsored => return Err(err.into()),
                 Err(err) => {
                     let explanation =
-                        explain_fee_allowance_error(provider.as_ref(), &request, &err).await;
+                        explain_fee_allowance_error(provider.as_ref(), &deployer.tx, &err).await;
                     let Some(explanation) = explanation else { return Err(err.into()) };
                     return Err(eyre::Report::new(err)
                         .wrap_err(format!("Failed to estimate gas: {explanation}")));
