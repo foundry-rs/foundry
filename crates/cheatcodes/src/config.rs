@@ -200,8 +200,7 @@ impl CheatsConfig {
         for permission in &self.fs_permissions.permissions {
             ensure!(
                 permission.access == FsAccessPermission::ReadWrite
-                    || canonicalize(&permission.path).is_err()
-                    || !resolves_through(&permission.path, &link),
+                    || !resolves_through(&permission.path, &link, &mut Vec::new()),
                 "the symlink {} cannot be removed because the `fs_permissions` entry for {} depends on it",
                 link.strip_prefix(&self.root).unwrap_or(path).display(),
                 permission.path.strip_prefix(&self.root).unwrap_or(&permission.path).display()
@@ -350,17 +349,44 @@ fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
     path
 }
 
-/// Returns true if the symlink at `link` is followed when resolving the existing `path`.
-fn resolves_through(path: &Path, link: &Path) -> bool {
+/// Returns true if both locations name the same symlink, without following it.
+///
+/// The locations can differ in spelling on a case-insensitive filesystem.
+#[cfg(unix)]
+fn is_same_link(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |path: &Path| path.symlink_metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+    a == b || id(a).is_some_and(|a| id(b) == Some(a))
+}
+
+/// Returns true if both locations name the same symlink, without following it.
+///
+/// The locations can differ in spelling on a case-insensitive filesystem.
+#[cfg(not(unix))]
+fn is_same_link(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+/// Returns true if the symlink at `link` is followed when resolving `path`, which may not exist
+/// yet.
+///
+/// `seen` holds the symlinks that were already followed, so that a loop ends.
+fn resolves_through(path: &Path, link: &Path, seen: &mut Vec<PathBuf>) -> bool {
     path.ancestors().any(|ancestor| {
         let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name()) else {
             return false;
         };
         let Ok(parent) = canonicalize(parent) else { return false };
         let location = parent.join(name);
-        location == link
-            || std::fs::read_link(&location)
-                .is_ok_and(|target| resolves_through(&parent.join(target), link))
+        if is_same_link(&location, link) {
+            return true;
+        }
+        let Ok(target) = std::fs::read_link(&location) else { return false };
+        if seen.contains(&location) {
+            return false;
+        }
+        seen.push(location);
+        resolves_through(&parent.join(target), link, seen)
     })
 }
 
@@ -443,6 +469,8 @@ mod tests {
         std::fs::create_dir(sub.join("private")).unwrap();
         symlink("link", allowed.join("chained")).unwrap();
         symlink("dir", allowed.join("unrelated")).unwrap();
+        // Links are compared by identity, not by name.
+        std::fs::hard_link(allowed.join("link"), allowed.join("same-link")).unwrap();
         for (access, removable) in [
             (FsAccessPermission::None, false),
             (FsAccessPermission::Read, false),
@@ -456,10 +484,38 @@ mod tests {
                     PathPermission::new("allowed/chained/sub/private", access),
                 ]),
             );
-            for path in ["allowed/chained", "allowed/link"] {
+            for path in ["allowed/chained", "allowed/link", "allowed/same-link"] {
                 assert_eq!(config.ensure_removal_allowed(path).is_ok(), removable, "{path}");
             }
+            // The spelling of the link does not matter on a case-insensitive filesystem.
+            if allowed.join("LINK").is_symlink() {
+                for path in ["allowed/Chained", "allowed/LINK"] {
+                    assert_eq!(config.ensure_removal_allowed(path).is_ok(), removable, "{path}");
+                }
+            }
             assert!(config.ensure_removal_allowed("allowed/unrelated").is_ok());
+        }
+
+        // This also holds if the path of the permission does not exist yet or the link is dangling.
+        // A loop of links is not followed forever.
+        symlink("loop-b", allowed.join("loop-a")).unwrap();
+        symlink("loop-a", allowed.join("loop-b")).unwrap();
+        let config = self::config(
+            &root,
+            FsPermissions::new(vec![
+                PathPermission::read_write("allowed"),
+                PathPermission::none("allowed/link/later/private"),
+                PathPermission::none("allowed/dangling/private"),
+                PathPermission::none("allowed/loop-a/private"),
+            ]),
+        );
+        for (path, removable) in [
+            ("allowed/link", false),
+            ("allowed/dangling", false),
+            ("allowed/chained", true),
+            ("allowed/unrelated", true),
+        ] {
+            assert_eq!(config.ensure_removal_allowed(path).is_ok(), removable, "{path}");
         }
 
         // A link named `foundry.toml` is protected even if its target is not.
