@@ -1006,6 +1006,10 @@ impl SymbolicExecutor {
             }
         }
 
+        // When every state is checked alike, a sequence with a reverted call that changed nothing
+        // finds only what the sequence without it finds.
+        let skips_reverted_calls = input.check_interval == 1 && input.after_invariant.is_none();
+        let mut completed_call = false;
         let mut reaches_new_target = false;
         let mut frontier = vec![initial];
         for depth in 0..input.depth {
@@ -1118,6 +1122,13 @@ impl SymbolicExecutor {
                                         let mut reverted_state = sequence.state.clone();
                                         reverted_state
                                             .take_reverted_top_level_effects(outcome.state);
+                                        if skips_reverted_calls
+                                            && !reverted_state
+                                                .reverted_call_changed_state(&sequence.state)
+                                        {
+                                            completed_call = true;
+                                            continue;
+                                        }
                                         reverted_state
                                     }
                                     CallStatus::Success => outcome.state,
@@ -1165,7 +1176,7 @@ impl SymbolicExecutor {
                 // Without a completed call, only the state after `setUp` was checked. Without a
                 // sequence that is long enough to be a run, `afterInvariant` never ran, nor did the
                 // final check of a predicate that is not checked after every call.
-                unchecked |= depth == 0
+                unchecked |= (depth == 0 && !completed_call)
                     || (depth < input.min_depth
                         && (input.after_invariant.is_some() || input.check_interval != 1));
                 break;

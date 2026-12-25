@@ -717,6 +717,11 @@ With an `afterInvariant` hook or a `check_interval` other than 1, it is also
 incomplete when no sequence is long enough to get the checks at the end of a
 run. Reverted handler calls count as completed.
 
+With a `check_interval` of 1 and no `afterInvariant` hook, a handler call that
+reverts without leaving a cheatcode effect behind, such as a mock, a prank, or a
+new timestamp, ends its sequence: every state that can follow it also follows the
+same sequence without this call.
+
 Some invariant harnesses deploy dependency contracts in `setUp`, then rely on
 those dependencies having satisfiable environment state during the campaign. For
 example, a lending invariant may call an ERC20 mock for balances and allowances,

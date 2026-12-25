@@ -1459,6 +1459,66 @@ contract DepthLimits is Test {
     }
 }
 
+// A sequence that continues after a reverted call finds only what the same sequence without the
+// call finds, so failed `require` guards do not use up the path limit.
+#[forgetest_init]
+fn symbolic_invariant_drops_reverted_calls_without_effects(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 3;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantReverts.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract GuardedVault {
+    uint256 public assets = 100;
+    uint256 public shares = 100;
+    uint256 public locked = 1;
+
+    function deposit(uint256 amount) external {
+        require(amount > 0, "zero");
+        require(amount <= 1e18, "too much");
+        assets += amount;
+        shares += amount;
+    }
+
+    function withdraw(uint256 amount) external {
+        require(amount > 0, "zero");
+        require(amount <= shares, "shares");
+        assets -= amount;
+        shares -= amount;
+    }
+
+    function lock(uint256 value) external {
+        require(value != locked, "same");
+        locked = value;
+    }
+}
+
+contract GuardedVaultInvariant is Test {
+    GuardedVault vault;
+
+    function setUp() public {
+        vault = new GuardedVault();
+        targetContract(address(vault));
+        targetSender(address(this));
+    }
+
+    function invariant_backed() public view {
+        assertEq(vault.assets(), vault.shares());
+    }
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_backed", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 144, "{result}");
+}
+
 // EIP-1153 transient storage is per-transaction scratch space. The symbolic
 // invariant runner must clear `state.world.transient_storage` at the boundary
 // of every top-level sequence step. The target below has two entry points:
