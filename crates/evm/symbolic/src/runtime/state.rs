@@ -3535,11 +3535,18 @@ pub(crate) struct StorageWrite {
     /// Condition under which the write lands, for a write through a free symbolic address that
     /// may denote this account.
     guard: Option<SymBoolExpr>,
+    /// The [`SymbolicWorld::transaction`] that made the write.
+    transaction: u64,
 }
 
 impl StorageWrite {
-    pub(crate) const fn new(address: Address, key: SymExpr, value: SymExpr) -> Self {
-        Self { address, key, value, guard: None }
+    pub(crate) const fn new(
+        address: Address,
+        key: SymExpr,
+        value: SymExpr,
+        transaction: u64,
+    ) -> Self {
+        Self { address, key, value, guard: None, transaction }
     }
 
     /// Returns `base` with the `writes` to `key` of any of `accounts` applied in order.
@@ -3654,6 +3661,9 @@ pub(crate) struct SymbolicWorldState {
     /// reverts. Storage with `overwrite` draws again only where none is cached, and a read of a
     /// copy only saves its draw in the source where none is.
     cached_slots: Vec<StorageMark>,
+    /// Slots that were read or written, with the last [`SymbolicWorld::transaction`] that did.
+    /// Like in Forge's journal, they stay loaded when a call of that transaction reverts.
+    loaded_slots: Vec<(Address, SymExpr, u64)>,
     /// Counts the journal states that reverts, transactions, and resets of arbitrary storage
     /// start, so reads of untracked journal values in different states use different symbols.
     journal_generation: u64,
@@ -3731,6 +3741,8 @@ struct SymbolicReplayStorageSlot {
 #[derive(Clone, Debug)]
 struct SymbolicSnapshot {
     state: Arc<SymbolicWorldState>,
+    /// The transaction that took the snapshot, or `None` once another top-level one started.
+    transaction: Option<u64>,
     block: SymbolicBlock,
     gas_price: SymExpr,
 }
@@ -3738,6 +3750,13 @@ struct SymbolicSnapshot {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SymbolicWorld {
     state: Arc<SymbolicWorldState>,
+    /// Number of the running transaction, above that of every storage write, draw, and load made
+    /// before it started. Those of a call that ran as its own transaction then belong to its
+    /// caller's.
+    transaction: u64,
+    /// The transaction to return to after a call that runs as its own one. A snapshot that the
+    /// call restores replaces the state of its caller's transaction too.
+    caller_transaction: Option<u64>,
     snapshots: HashMap<U256, SymbolicSnapshot>,
     next_snapshot_id: u64,
     /// Snapshots the backend held when the run started, whose state the world cannot restore.
@@ -3957,20 +3976,23 @@ impl SymbolicWorld {
             return Ok(SymExpr::ite(cx, unchanged, zero, after));
         }
         self.record_state_read(address);
+        let read_key = concrete_key.map_or_else(|| key.clone(), |key| SymExpr::constant(cx, key));
+        self.record_loaded_slot(address, &read_key);
         if let Some(value) =
             self.arbitrary_storage_read(cx, executor, address, &key, concrete_key, cheatcode)?
         {
             return Ok(value);
         }
         let base = self.storage_base(cx, executor, address, &key, concrete_key)?;
-        let read_key = concrete_key.map(|key| SymExpr::constant(cx, key)).unwrap_or(key);
         let accounts = self.storage_accounts(cx, address);
         Ok(StorageWrite::select_from(cx, &self.storage, &accounts, read_key, base))
     }
 
     pub(crate) fn sstore(&mut self, address: Address, key: SymExpr, value: SymExpr) {
         self.legacy_failed_unmodeled |= self.in_legacy_failed_call();
-        Arc::make_mut(&mut self.state).storage.push(StorageWrite::new(address, key, value));
+        self.record_loaded_slot(address, &key);
+        let write = StorageWrite::new(address, key, value, self.transaction);
+        Arc::make_mut(&mut self.state).storage.push(write);
     }
 
     /// Stores `value` at `key` of `address` only where `guard` holds.
@@ -3982,7 +4004,9 @@ impl SymbolicWorld {
         guard: SymBoolExpr,
     ) {
         self.legacy_failed_unmodeled |= self.in_legacy_failed_call();
-        let write = StorageWrite { address, key, value, guard: Some(guard) };
+        self.record_loaded_slot(address, &key);
+        let guard = Some(guard);
+        let write = StorageWrite { address, key, value, guard, transaction: self.transaction };
         Arc::make_mut(&mut self.state).storage.push(write);
     }
 
@@ -4107,9 +4131,8 @@ impl SymbolicWorld {
     }
 
     pub(crate) fn tstore(&mut self, address: Address, key: SymExpr, value: SymExpr) {
-        Arc::make_mut(&mut self.state)
-            .transient_storage
-            .push(StorageWrite::new(address, key, value));
+        let write = StorageWrite::new(address, key, value, self.transaction);
+        Arc::make_mut(&mut self.state).transient_storage.push(write);
     }
 
     /// Clears transaction-scoped state at a top-level call boundary.
@@ -4117,30 +4140,84 @@ impl SymbolicWorld {
         self.start_journal_generation();
         let state = Arc::make_mut(&mut self.state);
         state.apply_pending_selfdestructs(cx);
-        state.transient_storage.clear();
-        state.current_transaction_created_accounts.clear();
+        self.start_top_level_transaction();
+        for snapshot in self.snapshots.values_mut() {
+            snapshot.transaction = None;
+        }
     }
 
-    /// Clears transient storage for a call that runs as its own transaction.
-    pub(crate) fn clear_transient_storage(&mut self) {
+    /// Starts a transaction that continues none of the state of the one before it.
+    fn start_top_level_transaction(&mut self) {
+        let state = Arc::make_mut(&mut self.state);
+        state.transient_storage.clear();
+        state.current_transaction_created_accounts.clear();
+        state.pending_selfdestructs.clear();
+        state.loaded_slots.clear();
+        self.start_transaction();
+    }
+
+    /// Starts the transaction of a call that runs as its own one, with empty transient storage.
+    pub(crate) fn start_isolated_transaction(&mut self) {
         self.start_journal_generation();
+        self.caller_transaction = Some(self.transaction);
+        self.start_transaction();
         if !self.transient_storage.is_empty() {
             Arc::make_mut(&mut self.state).transient_storage.clear();
         }
     }
 
-    /// Restores `outer`'s transient storage after a call that ran as its own transaction.
-    pub(crate) fn restore_transient_storage(&mut self, outer: &Self) {
+    /// Returns to `outer`'s transaction, with its transient storage, after a call that ran as its
+    /// own one.
+    pub(crate) fn end_isolated_transaction(&mut self, outer: &Self) {
         self.start_journal_generation();
+        self.transaction = self.caller_transaction.take().unwrap_or(self.transaction);
         if !self.transient_storage.is_empty() || !outer.transient_storage.is_empty() {
             Arc::make_mut(&mut self.state).transient_storage = outer.transient_storage.clone();
         }
     }
 
-    pub(crate) fn mark_current_transaction_created(&mut self, address: Address) {
+    /// Starts a transaction, for which every storage write so far is committed state.
+    fn start_transaction(&mut self) {
+        let writes = self.storage.iter().chain(&self.drawn_slots).map(|write| write.transaction);
+        let loads = self.loaded_slots.iter().map(|(.., transaction)| *transaction);
+        self.transaction = writes.chain(loads).fold(self.transaction, u64::max) + 1;
+    }
+
+    /// Records that the running transaction creates `address`. Like in Forge, the contract does
+    /// not see storage that the account got before this transaction, such as from `vm.store`.
+    pub(crate) fn mark_current_transaction_created(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+    ) -> Result<(), SymbolicError> {
+        let transaction = self.transaction;
+        let values = self.loaded_slot_values(cx, executor, address)?;
+        let committed =
+            |write: &StorageWrite| write.address == address && write.transaction < transaction;
         let state = Arc::make_mut(&mut self.state);
         state.created_accounts.insert(address);
-        state.current_transaction_created_accounts.insert(address);
+        if !state.current_transaction_created_accounts.insert(address)
+            && state.storage.iter().any(committed)
+        {
+            // Forge gives the caller's transaction, which created the account before, its slots
+            // back after the call.
+            return Err(SymbolicError::Unsupported(
+                "symbolic isolated call that creates a contract again at an address with storage",
+            ));
+        }
+        state.storage.retain(|write| !committed(write));
+        // Forge keeps the slots that this transaction loaded, if only until its call ends.
+        // Arbitrary storage that an earlier transaction drew reads zero from now on in that
+        // transaction, but its drawn value again in others.
+        if self.drawn_slots.iter().any(committed)
+            || self.loaded_slot_values(cx, executor, address)? != values
+        {
+            return Err(SymbolicError::Unsupported(
+                "symbolic contract creation at an address whose storage was loaded before",
+            ));
+        }
+        Ok(())
     }
 
     /// Returns whether `address` was created in the current top-level symbolic transaction.
@@ -4491,12 +4568,16 @@ impl SymbolicWorld {
         address: Address,
     ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
         // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too.
+        // So are ones with storage that this transaction loaded, which a contract created there
+        // keeps.
+        let loaded = self.loaded_slots.iter().filter(|(.., by)| *by >= self.transaction);
         let mut candidates = self
             .created_accounts
             .iter()
             .chain(&self.written_code)
             .chain(self.nonces.keys())
             .chain(self.balances.keys())
+            .chain(loaded.map(|(address, ..)| address))
             .copied()
             .collect::<Vec<_>>();
         // Only a symbolic address may equal a concrete address setup created.
@@ -4518,7 +4599,14 @@ impl SymbolicWorld {
                 .balances
                 .get(&account)
                 .is_some_and(|balance| balance.as_const() != Some(U256::ZERO));
-            if account == address || !(funded || self.has_code_or_nonce(cx, executor, account)?) {
+            if account == address
+                || !(funded
+                    || self.has_code_or_nonce(cx, executor, account)?
+                    || self
+                        .loaded_slot_values(cx, executor, account)?
+                        .iter()
+                        .any(|value| value.as_const() != Some(U256::ZERO)))
+            {
                 continue;
             }
             let word = self.symbolic_word_for_address(account);
@@ -4668,6 +4756,11 @@ impl SymbolicWorld {
                 state.symbolic_key_base_reads.entry((to, key)).or_insert(value);
             }
         }
+        for (address, ..) in &mut state.loaded_slots {
+            if *address == representative {
+                *address = to;
+            }
+        }
         for marks in
             [&mut state.explicit_slots, &mut state.untracked_slots, &mut state.cached_slots]
         {
@@ -4771,6 +4864,7 @@ impl SymbolicWorld {
         self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
         let snapshot = SymbolicSnapshot {
             state: Arc::clone(&self.state),
+            transaction: Some(self.transaction),
             block: block.clone(),
             gas_price: gas_price.clone(),
         };
@@ -4782,8 +4876,15 @@ impl SymbolicWorld {
     pub(crate) fn restore_snapshot(&mut self, id: U256) -> Option<(SymbolicBlock, SymExpr)> {
         let snapshot = self.snapshots.get(&id)?;
         let observed = self.observed_accounts();
+        let transaction = snapshot.transaction;
         let current = std::mem::replace(&mut self.state, Arc::clone(&snapshot.state));
         let restored = (snapshot.block.clone(), snapshot.gas_price.clone());
+        self.caller_transaction = None;
+        match transaction {
+            Some(transaction) => self.transaction = transaction,
+            // Forge accepts the changes of a transaction that has ended since.
+            None => self.start_top_level_transaction(),
+        }
         // Reverting state does not undo what the run observed.
         self.keep_concrete_slot_symbols_from(&current);
         for (word, account) in &current.symbolic_code_accounts {
@@ -4905,6 +5006,7 @@ impl SymbolicWorld {
         if let Some(slot) = slot
             && account_overwrite != Some(true)
             && !self.arbitrary_storage_all
+            && !self.created_accounts.contains(&address)
         {
             let concrete = executor.backend.storage(address, slot)?;
             if !concrete.is_zero() {
@@ -5152,8 +5254,12 @@ impl SymbolicWorld {
         draws: SymBoolExpr,
     ) {
         let Some(guard) = self.record_guard(cx, draws) else { return };
-        let save = StorageWrite { address, key, value, guard };
-        if !self.drawn_slots.contains(&save) {
+        // The journal may hold the draw since an earlier transaction.
+        let saved = self.drawn_slots.iter().any(|draw| {
+            draw.address == address && draw.key == key && draw.value == value && draw.guard == guard
+        });
+        if !saved {
+            let save = StorageWrite { address, key, value, guard, transaction: self.transaction };
             Arc::make_mut(&mut self.state).drawn_slots.push(save);
         }
     }
@@ -5321,6 +5427,46 @@ impl SymbolicWorld {
         }
     }
 
+    /// Records that the running transaction loaded `slot` of `address`, unless it created that
+    /// account, which then holds no older storage.
+    fn record_loaded_slot(&mut self, address: Address, slot: &SymExpr) {
+        if self.current_transaction_created_accounts.contains(&address) {
+            return;
+        }
+        let transaction = self.transaction;
+        let loaded = self
+            .loaded_slots
+            .iter()
+            .position(|(account, key, _)| *account == address && key == slot);
+        match loaded {
+            Some(index) if self.loaded_slots[index].2 >= transaction => {}
+            Some(index) => Arc::make_mut(&mut self.state).loaded_slots[index].2 = transaction,
+            None => {
+                let loaded = (address, slot.clone(), transaction);
+                Arc::make_mut(&mut self.state).loaded_slots.push(loaded);
+            }
+        }
+    }
+
+    /// Returns the current values of the slots of `address` that the running transaction loaded.
+    fn loaded_slot_values(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+    ) -> Result<Vec<SymExpr>, SymbolicError> {
+        let slots = self
+            .loaded_slots
+            .iter()
+            .filter(|(account, _, by)| *account == address && *by >= self.transaction)
+            .map(|(_, slot, _)| slot.clone())
+            .collect::<Vec<_>>();
+        slots
+            .into_iter()
+            .map(|slot| self.read_storage(cx, executor, address, slot, None, true))
+            .collect()
+    }
+
     /// Marks `slot` of `address` as one whose reads may return a journal value that the world
     /// does not track, such as a slot `vm.warmSlot` warmed.
     pub(crate) fn mark_untracked_slot(&mut self, address: Address, slot: SymExpr) {
@@ -5476,6 +5622,12 @@ impl SymbolicWorld {
         for (symbol, reads) in &other.replay_symbolic_storage_keys {
             for (address, key) in reads {
                 self.record_replay_symbolic_storage_key(*symbol, *address, key);
+            }
+        }
+        // What a reverted call loaded as its own transaction does not count for this one.
+        for (address, slot, transaction) in &other.loaded_slots {
+            if *transaction == self.transaction {
+                self.record_loaded_slot(*address, slot);
             }
         }
         self.keep_concrete_slot_symbols_from(&other.state);

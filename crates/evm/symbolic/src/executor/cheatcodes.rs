@@ -616,13 +616,13 @@ impl SymbolicExecutor {
         child.call_depth_base = child.call_depth;
         child.world = failure_world.clone();
         if isolated {
-            child.world.clear_transient_storage();
+            child.world.start_isolated_transaction();
         }
         if let Some((origin, origin_word)) = pranked_origin {
             child.origin = origin;
             child.origin_word = origin_word;
         }
-        child.world.mark_current_transaction_created(created);
+        child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.world.set_nonce(created, 1);
         child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
 
@@ -767,7 +767,7 @@ impl SymbolicExecutor {
                     }
                     parent.world = child.world;
                     if isolated {
-                        parent.world.restore_transient_storage(&failure_world);
+                        parent.world.end_isolated_transaction(&failure_world);
                     }
                     // Like a native CREATE, under an unmet `vm.expectRevert` the code stays
                     // deployed, but `expectCreate` does not count it and the cheatcode call
