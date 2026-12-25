@@ -160,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_signed_authorization_rejects_invalid_parity() {
+    fn parse_signed_authorization_rejects_invalid_input() {
         let auth = |y_parity| {
             let auth = Authorization { chain_id: U256::from(1), address: Address::ZERO, nonce: 0 };
             hex::encode(alloy_rlp::encode(SignedAuthorization::new_unchecked(
