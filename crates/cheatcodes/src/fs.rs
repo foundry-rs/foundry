@@ -1092,7 +1092,7 @@ impl Cheatcode for getBroadcastCall {
             contractName,
             *chainId,
             &state.config.broadcast,
-            vec![map_broadcast_tx_type(*txType)],
+            vec![map_broadcast_tx_type(*txType)?],
         )?;
 
         Ok(latest_broadcast.abi_encode())
@@ -1104,7 +1104,7 @@ impl Cheatcode for getBroadcasts_0Call {
         let Self { contractName, chainId, txType } = self;
 
         let reader = BroadcastReader::new(contractName.clone(), *chainId, &state.config.broadcast)?
-            .with_tx_type(map_broadcast_tx_type(*txType));
+            .with_tx_type(map_broadcast_tx_type(*txType)?);
 
         Ok(broadcast_summaries(&reader)?.abi_encode())
     }
@@ -1168,31 +1168,33 @@ impl Cheatcode for getDeploymentByLabel_1Call {
     }
 }
 
-fn map_broadcast_tx_type(tx_type: BroadcastTxType) -> CallKind {
-    match tx_type {
+fn map_broadcast_tx_type(tx_type: BroadcastTxType) -> Result<CallKind> {
+    Ok(match tx_type {
         BroadcastTxType::Call => CallKind::Call,
         BroadcastTxType::Create => CallKind::Create,
         BroadcastTxType::Create2 => CallKind::Create2,
-        _ => unreachable!("invalid tx type"),
-    }
+        _ => bail!("invalid tx type"),
+    })
 }
 
 fn parse_broadcast_results<N: Network>(
     results: Vec<(TransactionWithMetadata<N>, N::ReceiptResponse)>,
-) -> Vec<BroadcastTxSummary> {
+) -> Result<Vec<BroadcastTxSummary>> {
     results
         .into_iter()
-        .map(|(tx, receipt)| BroadcastTxSummary {
-            txHash: receipt.transaction_hash(),
-            blockNumber: receipt.block_number().unwrap_or_default(),
-            txType: match tx.call_kind {
-                CallKind::Call => BroadcastTxType::Call,
-                CallKind::Create => BroadcastTxType::Create,
-                CallKind::Create2 => BroadcastTxType::Create2,
-                _ => unreachable!("invalid tx type"),
-            },
-            contractAddress: tx.contract_address.unwrap_or_default(),
-            success: receipt.status(),
+        .map(|(tx, receipt)| {
+            Ok(BroadcastTxSummary {
+                txHash: receipt.transaction_hash(),
+                blockNumber: receipt.block_number().unwrap_or_default(),
+                txType: match tx.call_kind {
+                    CallKind::Call => BroadcastTxType::Call,
+                    CallKind::Create => BroadcastTxType::Create,
+                    CallKind::Create2 => BroadcastTxType::Create2,
+                    kind => bail!("unsupported broadcast transaction type {kind}"),
+                },
+                contractAddress: tx.contract_address.unwrap_or_default(),
+                success: receipt.status(),
+            })
         })
         .collect()
 }
@@ -1202,8 +1204,9 @@ fn broadcast_summaries(reader: &BroadcastReader) -> Result<Vec<BroadcastTxSummar
     Ok(reader
         .read::<AnyNetwork>()?
         .into_iter()
-        .flat_map(|broadcast| parse_broadcast_results(reader.into_tx_receipts(broadcast)))
-        .collect())
+        .map(|broadcast| parse_broadcast_results(reader.into_tx_receipts(broadcast)))
+        .collect::<Result<Vec<_>>>()?
+        .concat())
 }
 
 /// Returns the address of the latest deployment of `contract_name` on `chain_id`.
@@ -1229,7 +1232,7 @@ where
     }
 
     let broadcast = reader.read_latest::<N>()?;
-    parse_broadcast_results(reader.into_tx_receipts(broadcast))
+    parse_broadcast_results(reader.into_tx_receipts(broadcast))?
         .into_iter()
         .next()
         .ok_or_else(|| fmt_err!("no deployment found for {contract_name} on chain {chain_id}"))
@@ -1240,6 +1243,7 @@ mod tests {
     use super::*;
     use crate::CheatsConfig;
     use alloy_primitives::{Bloom, address, b256};
+    use alloy_sol_types::SolCall;
     use foundry_common::ContractsByArtifact;
     use foundry_compilers::{
         ArtifactId,
@@ -1677,10 +1681,8 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn test_latest_broadcast_reads_tempo_sequences() {
-        let root = unique_temp_dir("tempo-broadcast");
-        let broadcast_path = root.join("broadcast");
+    /// Writes a `Counter` broadcast on chain 31337 with one transaction of `transaction_type`.
+    fn write_counter_broadcast(broadcast_path: &Path, transaction_type: &str) {
         let sequence_dir = broadcast_path.join("Counter.s.sol").join("31337");
         stdfs::create_dir_all(&sequence_dir).unwrap();
 
@@ -1693,7 +1695,7 @@ mod tests {
         let sequence = serde_json::json!({
             "transactions": [{
                 "hash": tx_hash,
-                "transactionType": "CREATE",
+                "transactionType": transaction_type,
                 "contractName": "Counter",
                 "contractAddress": contract_address,
                 "function": serde_json::Value::Null,
@@ -1744,6 +1746,13 @@ mod tests {
         });
 
         fs::write_json_file(&sequence_dir.join("run-1.json"), &sequence).unwrap();
+    }
+
+    #[test]
+    fn test_latest_broadcast_reads_tempo_sequences() {
+        let root = unique_temp_dir("tempo-broadcast");
+        let broadcast_path = root.join("broadcast");
+        write_counter_broadcast(&broadcast_path, "CREATE");
 
         let latest = latest_broadcast::<AnyNetwork>(
             &"Counter".to_owned(),
@@ -1761,6 +1770,35 @@ mod tests {
         assert!(matches!(latest.txType, BroadcastTxType::Create));
         assert_eq!(latest.contractAddress, address!("20c0000000000000000000000000000000000000"));
         assert!(latest.success);
+
+        stdfs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn test_broadcast_cheatcodes_reject_invalid_tx_type() {
+        let root = unique_temp_dir("invalid-tx-type");
+        let broadcast_path = root.join("broadcast");
+        write_counter_broadcast(&broadcast_path, "STATICCALL");
+        let mut cheats = CheatcodesCore::new(Arc::new(CheatsConfig {
+            broadcast: broadcast_path,
+            ..Default::default()
+        }));
+
+        // Cheatcode calldata is decoded without validation, so an out-of-range enum value
+        // reaches the cheatcode as `__Invalid`.
+        let params = ("Counter".to_owned(), 31337u64, U256::from(7)).abi_encode_params();
+        let get_broadcast = getBroadcastCall::abi_decode_raw(&params).unwrap();
+        assert!(matches!(get_broadcast.txType, BroadcastTxType::__Invalid));
+        let err = get_broadcast.apply_context(&mut cheats).unwrap_err();
+        assert_eq!(err.to_string(), "invalid tx type");
+        let get_broadcasts = getBroadcasts_0Call::abi_decode_raw(&params).unwrap();
+        let err = get_broadcasts.apply_context(&mut cheats).unwrap_err();
+        assert_eq!(err.to_string(), "invalid tx type");
+
+        // Without a type filter, a recorded call kind without a `BroadcastTxType` is an error.
+        let all = getBroadcasts_1Call { contractName: "Counter".to_owned(), chainId: 31337 };
+        let err = all.apply_context(&mut cheats).unwrap_err();
+        assert_eq!(err.to_string(), "unsupported broadcast transaction type STATICCALL");
 
         stdfs::remove_dir_all(root).unwrap();
     }
