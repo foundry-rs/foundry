@@ -769,6 +769,8 @@ pub(crate) struct PathState {
     pub(crate) mapping_storage_store_hooks: HashMap<(Address, U256), StorageHook>,
     pub(crate) mapping_hook_keccak_preimages: HashMap<(Address, SymExpr), Arc<[SymExpr]>>,
     pub(crate) storage_hook_active: bool,
+    /// Whether the storage hook callback of the opcode at `pc` failed, which reverts this frame
+    /// with the callback's data in `return_data`.
     pub(crate) pending_storage_hook_revert: bool,
     /// Cheatcode writes that survive a revert of the frame that made them, as in Forge.
     pub(crate) persistent_writes: Vec<PersistentWrite>,
@@ -1065,6 +1067,7 @@ impl PathState {
 
     pub(crate) fn storage_hook_child(&self, frame: CallFrame) -> Self {
         let mut child = self.child(frame);
+        child.frame.is_storage_hook = true;
         child.storage_hook_active = true;
         child.outer_expected_revert = false;
         child.recorded_logs = None;
@@ -1076,6 +1079,20 @@ impl PathState {
         child.function_mocks.clear();
         child.set_branch_target(None);
         child
+    }
+
+    /// Puts back the cheatcode state of `state`, the frame a storage hook callback interrupted,
+    /// that [`Self::storage_hook_child`] set aside. Like Forge, this drops what the callback did
+    /// to it.
+    pub(crate) fn restore_storage_hook_state(&mut self, state: &Self) {
+        self.recorded_logs = state.recorded_logs.clone();
+        self.recorded_logs_generation = state.recorded_logs_generation;
+        self.access_record = state.access_record.clone();
+        self.expected_emits = state.expected_emits.clone();
+        self.expected_calls = state.expected_calls.clone();
+        self.expected_creates = state.expected_creates.clone();
+        self.call_mocks = state.call_mocks.clone();
+        self.function_mocks = state.function_mocks.clone();
     }
 
     /// Loads a 32-byte word from memory, peeling top-level byte `Ite` guards already decided by
@@ -3294,6 +3311,8 @@ pub(crate) struct CallFrame {
     pub(crate) callvalue: SymExpr,
     pub(crate) is_static: bool,
     pub(crate) is_constructor: bool,
+    /// Whether this is the frame of a storage hook callback itself, not of a call that it makes.
+    pub(crate) is_storage_hook: bool,
     pub(crate) calldata: SymCalldata,
     pub(crate) stack: SymStack,
     pub(crate) memory: SymMemory,
@@ -3320,6 +3339,7 @@ impl CallFrame {
             callvalue,
             is_static,
             is_constructor: false,
+            is_storage_hook: false,
             calldata,
             stack: SymStack::default(),
             memory: SymMemory::default(),

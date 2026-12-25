@@ -6170,6 +6170,7 @@ contract Deployed {
 contract SymbolicFuzzCorpusReverts is Test {
     Reverter reverter;
     Counter counter;
+    uint256 number;
 
     function setUp() public {
         reverter = new Reverter();
@@ -6185,6 +6186,13 @@ contract SymbolicFuzzCorpusReverts is Test {
             assembly {
                 invalid()
             }
+        }
+    }
+
+    function onStoreCheatcodeError(address, bytes32, bytes32, bytes32 newValue) external {
+        if (uint256(newValue) == 9) {
+            try reverter.f(9) {} catch {}
+            vm.setNonce(address(this), 0);
         }
     }
 
@@ -6247,11 +6255,24 @@ contract SymbolicFuzzCorpusReverts is Test {
         counter.set(a);
     }
 
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_ownStorageHookRevert(uint256 a) public {
+        vm.registerSstoreHook(address(this), this.onStore.selector);
+        number = a;
+    }
+
     // Forge names the reverting frame, not a halting callback, so the revert is ignored.
     /// forge-config: default.fuzz.fail_on_revert = false
     function testFuzz_storageHookHalt(uint256 a) public {
         vm.registerSstoreHook(address(counter), this.onStoreHalt.selector);
         counter.set(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_storageHookCheatcodeError(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStoreCheatcodeError.selector);
+        counter.set(a);
+        assertTrue(a != 42);
     }
 
     // The hooked contract, not the callback, is the `vm.assumeNoRevert` reverter.
@@ -6293,7 +6314,11 @@ contract SymbolicFuzzCorpusReverts is Test {
     assert_eq!(status("testFuzz_expectRevertDeployCode(uint256)"), "fail_counterexample");
     assert_eq!(status("testFuzz_storageHookRevert(uint256)"), "fail_counterexample");
     assert_eq!(raw_args("testFuzz_storageHookRevert(uint256)"), "42");
+    assert_eq!(status("testFuzz_ownStorageHookRevert(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_ownStorageHookRevert(uint256)"), "42");
     assert_eq!(status("testFuzz_storageHookHalt(uint256)"), "pass");
+    assert_eq!(status("testFuzz_storageHookCheatcodeError(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_storageHookCheatcodeError(uint256)"), "42");
     assert_eq!(status("testFuzz_storageHookAssumedRevert(uint256)"), "pass");
 }
 

@@ -471,11 +471,6 @@ impl SymbolicExecutor {
             if budget.used_paths(outcomes.len()) >= path_limit {
                 return Err(SymbolicError::CallPathLimit);
             }
-            if std::mem::take(&mut state.pending_storage_hook_revert) {
-                budget.record_completion(outcomes.len(), path_limit)?;
-                outcomes.push(CallOutcome { status: CallStatus::Revert, state });
-                continue;
-            }
             let completed_paths = budget.used_paths(outcomes.len());
             let _path_span = sequence.then(|| {
                 trace_span!("symbolic_path", completed_paths, worklist_size = worklist.len())

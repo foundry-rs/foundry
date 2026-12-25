@@ -8371,7 +8371,9 @@ contract StorageHooksTest is Test {
         onlyStorageHook
     {
         emit CallbackObserved(uint256(newValue));
-        ghostValue = 42;
+        // The expectation ends with the callback, so exceeding its count fails nothing.
+        vm.expectCall(address(returner), "", 0);
+        ghostValue = returner.answer();
     }
 
     function onMappingStore(address, bytes32, bytes32 oldValue, bytes32 newValue)
@@ -8782,6 +8784,149 @@ contract StorageHooksTest is Test {
         (bool ok,) = FINAL_OPCODE_TARGET.call(abi.encode(newValue));
         assertEq(ok, newValue != 7);
     }
+
+    /// forge-config: default.symbolic.max_depth = 1000000
+    function checkSymbolicStorageHookConsumesCallDepth(uint256) public {
+        StorageHookDepthTarget baseline = new StorageHookDepthTarget();
+        StorageHookDepthTarget hooked = new StorageHookDepthTarget();
+        hookVm.registerSloadHook(address(hooked), this.noopLoadHook.selector);
+
+        uint256 depth = vm.isIsolateMode() ? 1024 : 1023;
+        assertTrue(baseline.recurse(depth));
+        assertFalse(hooked.recurse(depth));
+    }
+}
+
+contract StorageHookReverter {
+    function fail() external pure {
+        revert("actual");
+    }
+}
+
+// A failing callback reverts the frame that made the access with its revert data.
+contract FailingStorageHooksTest is Test {
+    uint256 slot;
+    mapping(uint256 => uint256) values;
+    StorageHookTarget target;
+    StorageHookProxy proxy;
+    StorageHookReverter reverter;
+
+    function setUp() public {
+        target = new StorageHookTarget();
+        proxy = new StorageHookProxy(address(new StorageHookImplementation()));
+        reverter = new StorageHookReverter();
+    }
+
+    function onStoreAssert(address, bytes32, bytes32, bytes32 newValue) external pure {
+        assert(uint256(newValue) != 5);
+    }
+
+    function onLoadAssert(address, bytes32, bytes32 value) external pure {
+        vm.assertTrue(uint256(value) != 5);
+    }
+
+    function onMappingStoreAssert(
+        address,
+        bytes32,
+        bytes32,
+        bytes32[] calldata keys,
+        bytes32,
+        bytes32 newValue
+    ) external pure {
+        assert(uint256(keys[0]) != 7 || uint256(newValue) != 5);
+    }
+
+    function onStoreExpectRevert(address, bytes32, bytes32, bytes32 newValue) external {
+        if (uint256(newValue) == 5) {
+            vm.expectRevert("expected");
+            reverter.fail();
+        }
+    }
+
+    function onStoreAssumeNoRevert(address, bytes32, bytes32, bytes32 newValue) external {
+        vm.assumeNoRevert();
+        assert(uint256(newValue) != 5);
+    }
+
+    function onStoreChangeEnvironment(address, bytes32, bytes32, bytes32 newValue) external {
+        vm.snapshotState();
+        vm.warp(1234);
+        vm.txGasPrice(4321);
+        vm.label(address(0xABCD), "labelled");
+        require(uint256(newValue) != 5, "callback revert");
+    }
+
+    function checkRootStore(uint256 newValue) public {
+        vm.registerSstoreHook(address(this), this.onStoreAssert.selector);
+        slot = newValue;
+    }
+
+    function checkRootLoad(uint256 value) public {
+        slot = value;
+        vm.registerSloadHook(address(this), this.onLoadAssert.selector);
+        assertEq(slot, value);
+    }
+
+    function checkRootMappingStore(uint256 key, uint256 newValue) public {
+        bytes32 root;
+        assembly {
+            root := values.slot
+        }
+        vm.registerMappingSstoreHook(address(this), root, this.onMappingStoreAssert.selector);
+        values[key] = newValue;
+    }
+
+    function checkCallbackExpectRevertMismatch(uint256 newValue) public {
+        vm.registerSstoreHook(address(proxy), this.onStoreExpectRevert.selector);
+        proxy.store(newValue);
+    }
+
+    // The access reverts with the error of the mismatch, not with empty data.
+    function checkCallbackErrorData(uint256 newValue) public {
+        vm.registerSstoreHook(address(target), this.onStoreExpectRevert.selector);
+        if (newValue == 5) {
+            vm.expectRevert(bytes(""));
+        }
+        target.store(newValue);
+    }
+
+    // The callback's own assumption ends with it and does not discard the run.
+    function checkCallbackAssumeNoRevert(uint256 newValue) public {
+        vm.registerSstoreHook(address(target), this.onStoreAssumeNoRevert.selector);
+        target.store(newValue);
+    }
+
+    function checkCheatcodeStateSurvivesCallbackRevert(uint256 newValue) public {
+        vm.registerSstoreHook(address(target), this.onStoreChangeEnvironment.selector);
+        try target.store(newValue) {}
+        catch {
+            bool survives = block.timestamp == 1234 && tx.gasprice == 4321
+                && keccak256(bytes(vm.getLabel(address(0xABCD)))) == keccak256("labelled")
+                && vm.revertToState(0);
+            assertFalse(survives);
+        }
+    }
+
+    function checkPendingExpectRevert(uint256 newValue) public {
+        vm.registerSstoreHook(address(this), this.onStoreChangeEnvironment.selector);
+        if (newValue == 5) {
+            vm.expectRevert("callback revert");
+        }
+        slot = newValue;
+    }
+
+    function assumeThenStore(uint256 newValue) external {
+        vm.assumeNoRevert();
+        slot = newValue;
+    }
+
+    function checkPendingAssumeNoRevert(uint256 newValue) public {
+        vm.registerSstoreHook(address(this), this.onStoreAssert.selector);
+        try this.assumeThenStore(newValue) {}
+        catch (bytes memory data) {
+            assertNotEq(data, bytes("FOUNDRY::ASSUME"));
+        }
+    }
 }
 "#,
     );
@@ -8882,7 +9027,7 @@ contract StorageHooksTest is Test {
     .success()
     .stdout_eq(str![[r#"
 ...
-Ran 16 tests for test/StorageHooks.t.sol:StorageHooksTest
+Ran 17 tests for test/StorageHooks.t.sol:StorageHooksTest
 [PASS] checkSymbolicAliasedMappingWrites(address,address,uint256,uint256) ([METRICS])
 [PASS] checkSymbolicCallbackCanWriteUnderStaticcall(uint256) ([METRICS])
 [PASS] checkSymbolicCallbackInspectorStateIsIsolated(uint256) ([METRICS])
@@ -8899,7 +9044,26 @@ Ran 16 tests for test/StorageHooks.t.sol:StorageHooksTest
 [PASS] checkSymbolicMultipleWritesAndNestedCall(uint256,uint256) ([METRICS])
 [PASS] checkSymbolicPreexistingMappingWrites(uint256,uint256) ([METRICS])
 [PASS] checkSymbolicRollback(uint256) ([METRICS])
-Suite result: ok. 16 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkSymbolicStorageHookConsumesCallDepth(uint256) ([METRICS])
+Suite result: ok. 17 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("^FailingStorageHooksTest$")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 9 tests for test/StorageHooks.t.sol:FailingStorageHooksTest
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCallbackAssumeNoRevert(uint256) ([METRICS])
+[FAIL: Error != expected error: Error != expected error: actual != expected != EvmError: Revert; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCallbackErrorData(uint256) ([METRICS])
+[FAIL: Error != expected error: actual != expected; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCallbackExpectRevertMismatch(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkCheatcodeStateSurvivesCallbackRevert(uint256) ([METRICS])
+[FAIL: assertion failed: 0x464f554e4452593a3a415353554d45 == 0x464f554e4452593a3a415353554d45; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkPendingAssumeNoRevert(uint256) ([METRICS])
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkPendingExpectRevert(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkRootLoad(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[7, 5]] checkRootMappingStore(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x[..] args=[5]] checkRootStore(uint256) ([METRICS])
+Suite result: FAILED. 0 passed; 9 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

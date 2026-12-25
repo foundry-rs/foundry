@@ -384,7 +384,8 @@ impl SymbolicExecutor {
         gas: &SymExpr,
         calldata: &SymBytes,
     ) -> Result<bool, SymbolicError> {
-        if state.expected_calls.is_empty() {
+        // Forge drops the expectations of a storage hook callback with it, without checking them.
+        if state.expected_calls.is_empty() || state.storage_hook_active {
             return Ok(true);
         }
         // Like Forge, the call counts for every expectation it matches.

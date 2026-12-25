@@ -526,21 +526,6 @@ impl SymbolicExecutor {
                 );
                 return Err(SymbolicError::PathLimit(path_limit));
             }
-            if std::mem::take(&mut state.pending_storage_hook_revert) {
-                // A fuzz test fails on a revert, which this path does not attribute to a reverter.
-                if input.fuzz_fail_on_revert.is_some() {
-                    self.defer_incomplete("symbolic fuzz test revert in a storage hook");
-                }
-                self.collect_branch_candidate(
-                    branch_candidates.as_deref_mut(),
-                    input.function,
-                    &state,
-                )?;
-                *completed_paths += 1;
-                reverted_paths += 1;
-                pending_skips.clear();
-                continue;
-            }
             let _path_span = trace_span!(
                 "symbolic_path",
                 completed_paths = *completed_paths,
