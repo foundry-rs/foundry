@@ -1434,6 +1434,43 @@ contract SymbolicJsonPass {
     assert_eq!(symbolic["assumptions"][0]["kind"], "bounded_exploration");
 }
 
+// The value nests 200000 operations, more than the stack of the main thread can release.
+#[forgetest_init]
+fn symbolic_json_and_junit_report_deep_expressions(prj: _, cmd: _) {
+    prj.update_config(|config| config.symbolic.max_depth = 10_000_000);
+    prj.add_test(
+        "SymbolicDeepExpression.t.sol",
+        r#"
+contract SymbolicDeepExpression {
+    function checkNested(uint256 x) public pure {
+        assembly {
+            for { let i := 100000 } i { i := sub(i, 1) } { x := sub(i, not(x)) }
+        }
+    }
+}
+"#,
+    );
+
+    let output = forge_stdout(&mut cmd, symbolic_test_json("checkNested"), true);
+    let result = json_test_result(&output, "checkNested(uint256)");
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+
+    cmd.forge_fuse().args(["test", "--symbolic", "--junit", "--match-test", "checkNested"]);
+    assert_symbolic(&mut cmd).success().stdout_eq(str![[r#"
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="Test run" tests="1" skipped="0" failures="0" errors="0" timestamp="[..]" time="[..]">
+    <testsuite name="test/SymbolicDeepExpression.t.sol:SymbolicDeepExpression" tests="1" skipped="0" errors="0" failures="0" time="[..]">
+        <testcase name="checkNested(uint256)" time="[..]">
+            <system-out>[PASS] checkNested(uint256) ([METRICS])</system-out>
+        </testcase>
+        <system-out>Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]</system-out>
+    </testsuite>
+</testsuites>
+
+
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_loop_bound_limits_symbolic_unrolling(prj: _, cmd: _) {
     prj.add_test(
