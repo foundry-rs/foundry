@@ -1625,7 +1625,10 @@ fn style_doc_comment(style: DocCommentStyle, mut cmnt: Comment) -> Comment {
                     continue;
                 }
 
-                // Convert ' * {content}' to '/// {content}'
+                // Convert ' * {content}' to '/// {content}'. Solidity ends a line comment at any
+                // Unicode line terminator, so print the ones inside the content as spaces.
+                let line =
+                    line.replace(['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'], " ");
                 let trimmed = line.trim_start();
                 if let Some(content) = trimmed.strip_prefix('*') {
                     new_lines.push(format!("///{content}"));
