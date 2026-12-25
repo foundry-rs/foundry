@@ -1271,7 +1271,7 @@ mod tests {
     async fn test_dump_sources_with_bundled_forge_std() {
         for dir in ["forge-std", "lib/forge-std"] {
             let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().to_path_buf();
+            let root = canonicalize_path(temp.path()).unwrap();
             let mut meta = contract_metadata("Counter", false, None).items.remove(0);
             meta.source_code = SourceCodeMetadata::Sources(HashMap::from([
                 ("src/Counter.sol".to_string(), "contract Counter {}".into()),
@@ -1299,13 +1299,12 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             if dir == "forge-std" {
-                let [remapping] = &forge_std(remappings)[..] else { unreachable!() };
-                assert!(remapping.ends_with("lib/forge-std/"));
+                assert_eq!(forge_std(remappings), ["forge-std=lib/forge-std/"]);
             }
 
             // A remapping from the compiler settings replaces the one of the moved directory.
             let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().to_path_buf();
+            let root = canonicalize_path(temp.path()).unwrap();
             let SourceCodeMetadata::Sources(files) = meta.source_code else { unreachable!() };
             meta.source_code = SourceCodeMetadata::Metadata {
                 language: None,
@@ -1319,21 +1318,22 @@ mod tests {
                 .await
                 .unwrap();
             let remappings = dump_sources(&meta, &root, sources).unwrap();
-            let [remapping] = &forge_std(remappings)[..] else { unreachable!() };
-            assert!(remapping.ends_with("lib/forge-std/src/"));
+            assert_eq!(forge_std(remappings), ["forge-std/=lib/forge-std/src/"]);
 
             // With the original structure the settings paths are not rewritten, so the remapping
             // of the moved directory stays.
             if dir == "forge-std" {
                 let temp = tempfile::tempdir().unwrap();
-                let root = temp.path().to_path_buf();
+                let root = canonicalize_path(temp.path()).unwrap();
                 let sources = CloneSources::new(&meta, true).unwrap();
                 CloneArgs::init_an_empty_project(&root, DependencyInstallOpts::default(), true)
                     .await
                     .unwrap();
-                let remappings = forge_std(dump_sources(&meta, &root, sources).unwrap());
-                assert_eq!(remappings.len(), 2);
-                assert!(remappings[0].ends_with("src/forge-std/"));
+                let remappings = dump_sources(&meta, &root, sources).unwrap();
+                assert_eq!(
+                    forge_std(remappings),
+                    ["forge-std=src/forge-std/", "forge-std/=forge-std/src/"]
+                );
             }
         }
     }
