@@ -77,13 +77,14 @@ pub(super) fn normalize_constraints_for_solver_cached(
 /// Applies context-dependent rewrites to an already context-free-normalized conjunction.
 fn normalize_contextually(
     cx: &mut SymCx,
-    normalized: Vec<SymBoolExpr>,
+    mut normalized: Vec<SymBoolExpr>,
     changed_conjuncts: &HashSet<SymBoolExpr>,
     cache: &mut NormalizationCache,
 ) -> Vec<SymBoolExpr> {
     if matches!(normalized.as_slice(), [expr] if expr.as_const() == Some(false)) {
         return normalized;
     }
+    drop_looser_bounds(&mut normalized);
 
     // Context-dependent rewrites must not contribute facts to the context that proves them. Mark
     // candidates by syntax rather than by whether the full context happens to prove a rewrite:
@@ -108,6 +109,30 @@ fn normalize_contextually(
         normalized_len,
     );
     normalize_bounded_comparisons(cx, &normalized, cache)
+}
+
+/// Drops each comparison of a word with a constant that a tighter one implies, such as `3 < x` next
+/// to `7 < x`. Each round of a loop up to `x` leaves such a comparison on the path, and the passes
+/// that follow compare each conjunct with all others.
+fn drop_looser_bounds(constraints: &mut Vec<SymBoolExpr>) {
+    // The word, whether the constant is below it, and whether the comparison is strict.
+    let constant_bound = |constraint: &SymBoolExpr| {
+        let (small, large, strict) = literal_order(constraint)?;
+        match (small.as_const(), large.as_const()) {
+            (Some(bound), None) => Some(((large.clone(), true, strict), bound)),
+            (None, Some(bound)) => Some(((small.clone(), false, strict), bound)),
+            _ => None,
+        }
+    };
+    let mut tightest = HashMap::<_, U256>::default();
+    for (key, bound) in constraints.iter().filter_map(constant_bound) {
+        let is_lower = key.1;
+        let tightest = tightest.entry(key).or_insert(bound);
+        *tightest = if is_lower { bound.max(*tightest) } else { bound.min(*tightest) };
+    }
+    constraints.retain(|constraint| {
+        constant_bound(constraint).is_none_or(|(key, bound)| tightest[&key] == bound)
+    });
 }
 
 /// Simplifies predicates using only the other, still-retained conjuncts.
