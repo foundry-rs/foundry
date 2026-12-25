@@ -81,11 +81,11 @@ use foundry_evm::{
 };
 use foundry_evm_networks::NetworkVariant;
 use foundry_evm_symbolic::{
-    ExecutorView, SYMBOLIC_VM_COMPAT_ADDRESS, SymbolicBranchTarget, SymbolicConcreteInput,
-    SymbolicExecutor, SymbolicInvariantCandidateInput, SymbolicInvariantCounterexampleKind,
-    SymbolicInvariantRunInput, SymbolicInvariantRunResult, SymbolicInvariantStep,
-    SymbolicInvariantTarget, SymbolicRunInput, SymbolicRunResult, SymbolicStats,
-    SymbolicStopReason, SymbolicStorageAssignment, is_symbolic_failure_revert,
+    ExecutorView, SNAPSHOT_STORAGE_SELECTOR, SYMBOLIC_VM_COMPAT_ADDRESS, SymbolicBranchTarget,
+    SymbolicConcreteInput, SymbolicExecutor, SymbolicInvariantCandidateInput,
+    SymbolicInvariantCounterexampleKind, SymbolicInvariantRunInput, SymbolicInvariantRunResult,
+    SymbolicInvariantStep, SymbolicInvariantTarget, SymbolicRunInput, SymbolicRunResult,
+    SymbolicStats, SymbolicStopReason, SymbolicStorageAssignment, is_symbolic_failure_revert,
     symbolic_vm_selectors,
 };
 use itertools::Itertools;
@@ -1561,8 +1561,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         executor.inspector_mut().collect_failure_identity(true);
         let raw = execute_tx(&mut executor, &call.to_basic_tx_details())
             .map_err(|err| err.to_string())?;
-        if symbolic_replay_exhausted(&raw) {
-            return Err("candidate replay ran out of recorded values".to_string());
+        if symbolic_replay_diverged(&raw) {
+            return Err("candidate replay diverged from the recorded values".to_string());
         }
         if replay_ran_out_of_gas(&raw)
             && !memory_halt_pc.is_some_and(|pc| {
@@ -2908,9 +2908,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             BaseCounterExample::from_fuzz_call(calldata, args, raw.traces.clone());
         // Concrete replay rejected the input as an assumption, as fuzzing does.
         let rejected_by_assume = raw.result.as_ref() == MAGIC_ASSUME;
-        // A replay that runs out of recorded values left the solver path, so its failure proves
-        // nothing.
-        let returns_exhausted = symbolic_replay_exhausted(&raw);
+        // A replay that diverges from the recorded values left the solver path, so its failure
+        // proves nothing.
+        let replay_diverged = symbolic_replay_diverged(&raw);
         // Concrete execution charges gas for a memory access before it checks `memory_limit`, so
         // a model that halts on that access may replay as out of gas, but only at that access.
         let out_of_gas = replay_ran_out_of_gas(&raw)
@@ -2931,7 +2931,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         let pruned_revert =
             !fuzz_test && test_frame_failure && replay_reverted_without_symbolic_failure(&raw);
         if rejected_by_assume
-            || returns_exhausted
+            || replay_diverged
             || out_of_gas
             || pruned_revert
             || (fuzz_test
@@ -2953,8 +2953,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             self.result.extend(raw);
             let reason = if rejected_by_assume {
                 "symbolic counterexample did not replay: rejected by `vm.assume`"
-            } else if returns_exhausted {
-                "symbolic counterexample did not replay: ran out of recorded values"
+            } else if replay_diverged {
+                "symbolic counterexample did not replay: diverged from the recorded values"
             } else if out_of_gas {
                 "symbolic counterexample did not replay: ran out of gas"
             } else if pruned_revert {
@@ -3184,9 +3184,11 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                         return Err(err.to_string());
                     }
                 };
-                if symbolic_replay_exhausted(&raw) {
+                if symbolic_replay_diverged(&raw) {
                     self.result.counterexample = Some(counterexample());
-                    return Err("symbolic artifact replay ran out of recorded values".to_string());
+                    return Err(
+                        "symbolic artifact replay diverged from the recorded values".to_string()
+                    );
                 }
                 if executor.is_raw_call_success(
                     self.address,
@@ -5967,6 +5969,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             cheats.core.symbolic_replay = Some(SymbolicReplay::new(
                 SYMBOLIC_VM_COMPAT_ADDRESS,
                 symbolic_vm_selectors(),
+                SNAPSHOT_STORAGE_SELECTOR,
                 svm_returns,
                 random_returns,
             ));
@@ -6298,12 +6301,12 @@ fn symbolic_invariant_counterexample_calls(
 }
 
 /// Returns whether a symbolic replay made an `svm.*` or `vm.random*` call that the counterexample
-/// has no value for.
-fn symbolic_replay_exhausted<FEN: FoundryEvmNetwork>(raw: &RawCallResult<FEN>) -> bool {
+/// has no fitting value for.
+fn symbolic_replay_diverged<FEN: FoundryEvmNetwork>(raw: &RawCallResult<FEN>) -> bool {
     raw.cheatcodes
         .as_ref()
         .and_then(|cheats| cheats.core.symbolic_replay.as_ref())
-        .is_none_or(|replay| replay.exhausted)
+        .is_none_or(|replay| replay.diverged)
 }
 
 /// Returns whether a replay ran out of gas without failing an assertion first. The symbolic engine

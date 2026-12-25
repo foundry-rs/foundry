@@ -168,6 +168,9 @@ pub fn symbolic_vm_selectors() -> impl Iterator<Item = [u8; 4]> {
         .filter(|selector| SymbolicVmCheatcode::from_selector(*selector).is_some())
 }
 
+/// The selector of the `svm.snapshotStorage` helper.
+pub const SNAPSHOT_STORAGE_SELECTOR: [u8; 4] = SymbolicVm::snapshotStorageCall::SELECTOR;
+
 /// Returns whether concrete revert data from a `check*` or `prove*` test call is a failure that
 /// symbolic execution reports instead of pruning: an assertion failure or a `CheatcodeError`, such
 /// as an unmet `vm.expectRevert`.

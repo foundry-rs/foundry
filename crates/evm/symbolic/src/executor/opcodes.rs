@@ -232,6 +232,7 @@ impl SymbolicExecutor {
                 if outcome.status == CallStatus::Revert {
                     parent.reverter.get_or_insert(hook.callback_target);
                 }
+                parent.world.take_snapshots_from(&mut outcome.state.world);
                 parent.world.merge_replay_metadata_from(&outcome.state.world);
                 let start = state.persistent_writes.len();
                 parent.replay_persistent_writes(&mut self.cx, executor, start)?;

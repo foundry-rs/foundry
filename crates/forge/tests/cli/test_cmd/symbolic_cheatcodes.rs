@@ -6205,8 +6205,8 @@ Ran 6 tests for test/SymbolicSvmCreators.t.sol:SymbolicSvmCreators
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmReplayClearedMocks(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmReplayFindsValues() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmReplayKeepsRevertedCalls() ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of recorded values] checkSvmReplayRejectsDivergentHelperCall(bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of recorded values] checkSvmReplayRejectsDivergentSnapshot(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: diverged from the recorded values] checkSvmReplayRejectsDivergentHelperCall(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: diverged from the recorded values] checkSvmReplayRejectsDivergentSnapshot(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkSvmReplayRejectsHashCandidate() ([METRICS])
 Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
@@ -6376,7 +6376,7 @@ Ran 8 tests for test/SymbolicRandomReplay.t.sol:SymbolicRandomReplay
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankOverHelper() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomAndHelper() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomInRevertedCall() ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of recorded values] checkRandomOutOfRange(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: diverged from the recorded values] checkRandomOutOfRange(bytes32) ([METRICS])
 [PASS] checkRandomRangeHolds() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomTypes() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomWords() ([METRICS])
@@ -6425,6 +6425,241 @@ Warning: Skipping regression test for checkRandomAndHelper(): a Solidity test ca
 [FAIL: panic: assertion failed (0x01); counterexample: 		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 calldata=[..] args=[]] checkRandomAndHelper() ([GAS])
 ...
 "#]]);
+}
+
+// Two ids of `svm.snapshotStorage` are equal exactly when the storage of the account is.
+#[forgetest_init]
+fn symbolic_storage_snapshot_ids(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicStorageSnapshots.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function createUint256(string calldata name) external returns (uint256);
+    function enableSymbolicStorage(address target) external;
+    function snapshotStorage(address target) external returns (uint256);
+}
+
+contract Vault {
+    uint256 public total;
+    mapping(address => uint256) public balances;
+
+    function poke() external {}
+
+    function set(uint256 value) external {
+        total = value;
+    }
+
+    function setThenRevert(uint256 value) external {
+        total = value;
+        revert();
+    }
+
+    function setBalance(address user, uint256 value) external {
+        balances[user] = value;
+    }
+
+    function addBalance(address user, uint256 value) external {
+        unchecked {
+            balances[user] += value;
+        }
+    }
+}
+
+contract SymbolicStorageSnapshots is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    Vault vault;
+    Vault arbitrary;
+    Vault overwritten;
+
+    function setUp() public {
+        vault = new Vault();
+        arbitrary = new Vault();
+        vm.setArbitraryStorage(address(arbitrary));
+        overwritten = new Vault();
+        overwritten.set(4);
+        vm.setArbitraryStorage(address(overwritten), true);
+    }
+
+    function id() internal returns (uint256) {
+        return svm.snapshotStorage(address(vault));
+    }
+
+    function idInCall() external returns (uint256) {
+        return id();
+    }
+
+    function revertWithId(address, bytes32, bytes32, bytes32) external {
+        uint256 idInHook = id();
+        assembly {
+            mstore(0, idInHook)
+            revert(0, 32)
+        }
+    }
+
+    function checkUnchangedStorageKeepsId(uint256 value) public {
+        uint256 before = id();
+        vault.poke();
+        assert(id() == before);
+        try vault.setThenRevert(value) {} catch {}
+        assert(id() == before);
+    }
+
+    function checkRestoredStorageKeepsId() public {
+        uint256 first = id();
+        vault.set(5);
+        uint256 second = id();
+        assert(second != first);
+        vault.set(0);
+        assert(id() == first);
+        vault.set(5);
+        assert(id() == second);
+    }
+
+    function checkIdFollowsValue(address user, uint256 value) public {
+        uint256 before = id();
+        vault.addBalance(user, value);
+        assert((id() == before) == (value == 0));
+    }
+
+    function checkOtherAccountHasOwnIds(uint256 value) public {
+        uint256 before = svm.snapshotStorage(address(this));
+        vault.set(value);
+        assert(svm.snapshotStorage(address(this)) == before);
+        assert(id() != before);
+    }
+
+    function checkPokeChangesStorage() public {
+        uint256 before = id();
+        vault.poke();
+        assert(id() != before);
+    }
+
+    function checkSetKeepsStorage(uint256 value) public {
+        uint256 before = id();
+        vault.set(value);
+        assert(id() == before);
+    }
+
+    function checkSetKeepsStorageInCall(uint256 value) public {
+        uint256 before = this.idInCall();
+        vault.set(value);
+        assert(this.idInCall() == before);
+    }
+
+    function checkIdOfFailedHook() public {
+        vm.registerSstoreHook(address(arbitrary), this.revertWithId.selector);
+        try arbitrary.set(1) {
+            vm.assume(false);
+        } catch (bytes memory data) {
+            vault.set(4);
+            assert(id() == abi.decode(data, (uint256)));
+        }
+    }
+
+    // The ids of two accounts differ, so only the created values can be equal.
+    function checkOnlyCreatedValuesAreEqual(bool create) public {
+        uint256 first = create ? svm.createUint256("first") : id();
+        uint256 second = create ? svm.createUint256("second") : svm.snapshotStorage(address(this));
+        assert(first != second);
+    }
+
+    function checkStoreToSnapshotAccount(address target) public {
+        // `vm.store` rejects precompiles.
+        vm.assume(uint160(target) > 0xfff);
+        uint256 before = svm.snapshotStorage(address(0xBEEF));
+        vm.store(target, 0, bytes32(uint256(7)));
+        assert(svm.snapshotStorage(address(0xBEEF)) == before);
+    }
+
+    function checkStoreToCreatedAccount(bytes32 salt, address target) public {
+        vm.assume(uint160(target) > 0xfff);
+        Vault created = new Vault{salt: salt}();
+        uint256 before = svm.snapshotStorage(address(created));
+        vm.store(target, 0, bytes32(uint256(7)));
+        assert(svm.snapshotStorage(address(created)) == before);
+    }
+
+    // Only a balance that Forge does not hold would keep the id.
+    function checkUnwrittenBalance(address user) public {
+        uint256 before = id();
+        vault.setBalance(user, 5);
+        assert(id() != before);
+    }
+
+    function checkReadOfArbitraryStorage() public {
+        uint256 before = svm.snapshotStorage(address(arbitrary));
+        uint256 total = arbitrary.total();
+        assert(svm.snapshotStorage(address(arbitrary)) == before);
+        assert(total != 5);
+    }
+
+    function checkArbitraryStorage() public {
+        svm.enableSymbolicStorage(address(vault));
+        uint256 before = id();
+        vault.set(5);
+        assert(id() != before);
+    }
+
+    function checkReadOverwritesStorage() public {
+        uint256 before = svm.snapshotStorage(address(overwritten));
+        overwritten.total();
+        assert(svm.snapshotStorage(address(overwritten)) == before);
+    }
+
+    function checkSymbolicTarget(address target) public {
+        svm.snapshotStorage(target);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--mc", "SymbolicStorageSnapshots"]))
+        .failure()
+        .stdout_eq(
+            str![[r#"
+...
+Ran 16 tests for test/SymbolicStorageSnapshots.t.sol:SymbolicStorageSnapshots
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage after a change of arbitrary storage or a deployment] checkArbitraryStorage() ([METRICS])
+[PASS] checkIdFollowsValue(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkIdOfFailedHook() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOnlyCreatedValuesAreEqual(bool) ([METRICS])
+[PASS] checkOtherAccountHasOwnIds(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPokeChangesStorage() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkReadOfArbitraryStorage() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage after a change of arbitrary storage or a deployment] checkReadOverwritesStorage() ([METRICS])
+[PASS] checkRestoredStorageKeepsId() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetKeepsStorage(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetKeepsStorageInCall(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage after a write through a symbolic address] checkStoreToCreatedAccount(bytes32,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStoreToSnapshotAccount(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage of a symbolic address] checkSymbolicTarget(address) ([METRICS])
+[PASS] checkUnchangedStorageKeepsId(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: diverged from the recorded values] checkUnwrittenBalance(address) ([METRICS])
+Suite result: FAILED. 4 passed; 12 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+            .unordered(),
+        );
+
+    // Replay checks the ids, so it does not confirm simpler arguments that keep the storage or
+    // compare the ids of two accounts.
+    let output = cmd
+        .forge_fuse()
+        .args(symbolic_test_json("check(Set|Only)"))
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    for (test, args) in [
+        ("checkSetKeepsStorage(uint256)", "1"),
+        ("checkSetKeepsStorageInCall(uint256)", "1"),
+        ("checkOnlyCreatedValuesAreEqual(bool)", "true"),
+    ] {
+        let symbolic = &json_test_result(&output, test)["symbolic"];
+        assert_eq!(symbolic["counterexample"]["args"], args, "{test}");
+    }
 }
 
 #[forgetest_init]

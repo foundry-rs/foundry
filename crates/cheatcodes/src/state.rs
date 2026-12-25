@@ -188,7 +188,7 @@ impl CheatcodesCore {
             .pop_front()
             .and_then(|data| T::abi_decode_validate(&data).ok())
             .filter(can_draw);
-        replay.exhausted |= value.is_none();
+        replay.diverged |= value.is_none();
         Some(
             value
                 .map(|value| value.abi_encode())
@@ -243,29 +243,37 @@ impl CheatcodesCore {
 pub struct SymbolicReplay {
     helper_address: Address,
     helper_selectors: Vec<[u8; 4]>,
-    pub(crate) helper_returns: VecDeque<Bytes>,
+    storage_snapshot_selector: [u8; 4],
+    helper_returns: VecDeque<Bytes>,
     random_returns: VecDeque<Bytes>,
-    /// Whether a call found no answer, so the replay left the path of the counterexample.
-    pub exhausted: bool,
+    /// The account, the returned id, and the changed slots of each storage snapshot.
+    storage_snapshots: Vec<(Address, Bytes, BTreeMap<U256, U256>)>,
+    /// Whether a call found no answer that fits, so the replay left the path of the
+    /// counterexample.
+    pub diverged: bool,
     /// Whether the last call was a helper call, which ends like a cheatcode call.
     pub(crate) answered_helper: bool,
 }
 
 impl SymbolicReplay {
     /// Returns a replay that answers the helpers with `helper_selectors` at `helper_address` with
-    /// `helper_returns` and `vm.random*` calls with `random_returns`, both in call order.
+    /// `helper_returns` and `vm.random*` calls with `random_returns`, both in call order. The
+    /// helper with `storage_snapshot_selector` takes an account and returns an id of its storage.
     pub fn new(
         helper_address: Address,
         helper_selectors: impl IntoIterator<Item = [u8; 4]>,
+        storage_snapshot_selector: [u8; 4],
         helper_returns: &[Bytes],
         random_returns: &[Bytes],
     ) -> Self {
         Self {
             helper_address,
             helper_selectors: helper_selectors.into_iter().collect(),
+            storage_snapshot_selector,
             helper_returns: helper_returns.iter().cloned().collect(),
             random_returns: random_returns.iter().cloned().collect(),
-            exhausted: false,
+            storage_snapshots: Vec::new(),
+            diverged: false,
             answered_helper: false,
         }
     }
@@ -276,6 +284,37 @@ impl SymbolicReplay {
             && input
                 .get(..4)
                 .is_some_and(|input| self.helper_selectors.iter().any(|selector| selector == input))
+    }
+
+    /// Returns the answer to a helper call with `input`, or `None` where the replay left the path
+    /// of the counterexample. `changed_storage` returns the slots of an account that differ from
+    /// their values before the replay.
+    pub(crate) fn answer_helper(
+        &mut self,
+        input: &[u8],
+        changed_storage: impl FnOnce(Address) -> Option<BTreeMap<U256, U256>>,
+    ) -> Option<Bytes> {
+        self.answered_helper = true;
+        let answer = self.helper_returns.pop_front().filter(|id| {
+            let Some(args) = input.strip_prefix(&self.storage_snapshot_selector) else {
+                return true;
+            };
+            // Two ids are equal exactly when they name the same storage of the same account.
+            let Some((account, storage)) = Address::abi_decode(args)
+                .ok()
+                .and_then(|account| Some((account, changed_storage(account)?)))
+            else {
+                return false;
+            };
+            let fits =
+                self.storage_snapshots.iter().all(|(earlier, earlier_id, earlier_storage)| {
+                    (earlier_id == id) == (*earlier == account && *earlier_storage == storage)
+                });
+            self.storage_snapshots.push((account, id.clone(), storage));
+            fits
+        });
+        self.diverged |= answer.is_none();
+        answer
     }
 }
 

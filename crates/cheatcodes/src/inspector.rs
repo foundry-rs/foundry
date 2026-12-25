@@ -1590,17 +1590,41 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         // pending prank or expectation to the next call.
         if let Some(replay) = &mut self.core.symbolic_replay
             && matches!(call.kind, MessageKind::Call | MessageKind::StaticCall)
-            && replay.is_helper_call(target, &call.input.to_bytes(interp.memory()))
         {
-            replay.answered_helper = true;
-            let (stop, output) = match replay.helper_returns.pop_front() {
-                Some(data) => (InstrStop::Return, data),
-                None => {
-                    replay.exhausted = true;
-                    (InstrStop::Revert, Error::encode("symbolic replay has no value for this call"))
-                }
-            };
-            return Some(MessageResultExt { stop, gas, output, ..Default::default() });
+            let input = call.input.to_bytes(interp.memory());
+            if replay.is_helper_call(target, &input) {
+                let state = interp.host().state_mut();
+                let db = backend.backend();
+                let arbitrary = self.core.arbitrary_storage.as_ref();
+                let answer = replay.answer_helper(&input, |account| {
+                    let mut slots = db.lifecycle().loaded_storage(state, &account);
+                    // An isolated call finds the writes of the transaction around it here.
+                    if let Some(outer) = state.overlay_db().cache.storage.get(&account) {
+                        slots.extend(outer.slots.keys());
+                    }
+                    let mut changed = BTreeMap::new();
+                    for slot in slots {
+                        // An arbitrary slot had its value before it was drawn.
+                        let before = match arbitrary.and_then(|it| it.cached_value(account, slot)) {
+                            Some(drawn) => drawn,
+                            None => db.storage(account, slot).ok()?,
+                        };
+                        let value = state.storage_slot_untracked(&account, &slot).ok()?;
+                        if value != before {
+                            changed.insert(slot, value);
+                        }
+                    }
+                    Some(changed)
+                });
+                let (stop, output) = match answer {
+                    Some(data) => (InstrStop::Return, data),
+                    None => (
+                        InstrStop::Revert,
+                        Error::encode("symbolic replay has no value for this call"),
+                    ),
+                };
+                return Some(MessageResultExt { stop, gas, output, ..Default::default() });
+            }
         }
 
         // A callee can take or restore a snapshot before returning. Failed frames restore the flag.
