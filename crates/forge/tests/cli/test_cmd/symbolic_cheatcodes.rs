@@ -10113,13 +10113,36 @@ contract SymbolicActor is Test {
             assert(keccak256(data) != keccak256(abi.encodeWithSignature("CheatcodeError(string)", message)));
         }
     }
+
+    function checkExpectedDeployer(address account) public {
+        Actor actor = etched(account);
+        vm.expectCreate(type(Child).runtimeCode, account);
+        actor.create();
+    }
+
+    function checkExpectedCreatedDeployer(bytes32 salt) public {
+        Actor actor = new Actor{salt: salt}();
+        vm.expectCreate2(type(Child).runtimeCode, address(actor));
+        actor.create2();
+    }
+
+    // Each creation meets the expectation at one of the two addresses.
+    function checkExpectedEitherDeployer(address deployer) public {
+        Actor first = new Actor();
+        Actor second = new Actor();
+        vm.assume((deployer == address(first)) != (deployer == address(second)));
+        vm.expectCreate(type(Child).runtimeCode, deployer);
+        first.create();
+        second.create();
+        assert(deployer != address(first));
+    }
 }
 "#,
     );
 
     assert_symbolic(cmd.args(symbolic_contract("^SymbolicActor$"))).failure().stdout_eq(str![[r#"
 ...
-Ran 17 tests for test/SymbolicActor.t.sol:SymbolicActor
+Ran 20 tests for test/SymbolicActor.t.sol:SymbolicActor
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: ambiguous symbolic vm.assumeNoRevert match] checkAssumedReverter(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xb8a9ccdc0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkAssumedReverterFixedLater(address) ([METRICS])
 [PASS] checkCreate(address) ([METRICS])
@@ -10127,7 +10150,10 @@ Ran 17 tests for test/SymbolicActor.t.sol:SymbolicActor
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x59c31a080000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkCreateKnown(address) ([METRICS])
 [PASS] checkCreatedEmitter(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode creator] checkDeployCodeKnown(address) ([METRICS])
+[PASS] checkExpectedCreatedDeployer(bytes32) ([METRICS])
 [PASS] checkExpectedCreatedReverter(bytes32) ([METRICS])
+[PASS] checkExpectedDeployer(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: ambiguous symbolic vm.expectCreate match] checkExpectedEitherDeployer(address) ([METRICS])
 [PASS] checkExpectedEmitter(address) ([METRICS])
 [PASS] checkExpectedReverter(address) ([METRICS])
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0x9dd115c90000000000000000000000000000000000000000000000000000000000000005 args=[0x0000000000000000000000000000000000000000000000000000000000000005]] checkForbiddenCreatedEmitter(bytes32) ([METRICS])
@@ -10137,7 +10163,7 @@ Ran 17 tests for test/SymbolicActor.t.sol:SymbolicActor
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getRecordedLogsJson emitter] checkRecordedEmitterJson(address) ([METRICS])
 [PASS] checkRecordedEmitterJsonFixedLater(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert mismatch data] checkReverterMessage(address) ([METRICS])
-Suite result: FAILED. 6 passed; 11 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 8 passed; 12 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

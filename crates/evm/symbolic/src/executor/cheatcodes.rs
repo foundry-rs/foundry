@@ -827,11 +827,12 @@ impl SymbolicExecutor {
         if state.expected_creates.is_empty() {
             return Ok(());
         }
+        let deployer = state.world.word_for_address(&mut self.cx, deployer);
         // An unrelated deployment may have symbolic immutable bytes in its runtime code.
         let conditions = state
             .expected_creates
             .iter()
-            .filter_map(|expected| expected.deployer_match_condition(&mut self.cx, deployer, kind))
+            .filter_map(|expected| expected.deployer_match_condition(&mut self.cx, &deployer, kind))
             .collect::<Vec<_>>();
         let condition = SymBoolExpr::or(&mut self.cx, conditions);
         let (_, match_sat) = self.constraints_with_condition(state, condition)?;
@@ -843,7 +844,7 @@ impl SymbolicExecutor {
         for idx in 0..state.expected_creates.len() {
             let Some(condition) = state.expected_creates[idx].match_condition(
                 &mut self.cx,
-                deployer,
+                &deployer,
                 kind,
                 &bytecode,
             ) else {
@@ -861,12 +862,14 @@ impl SymbolicExecutor {
                 return Ok(());
             }
 
-            if mismatch_sat {
+            if match_sat {
                 mismatch_constraints.get_or_insert(candidate_mismatch_constraints);
             }
         }
 
+        // Only the addresses that do not meet the expectation continue.
         if let Some(constraints) = mismatch_constraints {
+            self.defer_incomplete("ambiguous symbolic vm.expectCreate match");
             state.constraints = constraints;
         }
         Ok(())

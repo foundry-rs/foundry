@@ -2848,7 +2848,7 @@ impl ExpectedCreate {
     pub(crate) fn match_condition(
         &self,
         cx: &mut SymCx,
-        deployer: Address,
+        deployer: &SymExpr,
         kind: CreateKind,
         bytecode: &[u8],
     ) -> Option<SymBoolExpr> {
@@ -2861,10 +2861,10 @@ impl ExpectedCreate {
     pub(crate) fn deployer_match_condition(
         &self,
         cx: &mut SymCx,
-        deployer: Address,
+        deployer: &SymExpr,
         kind: CreateKind,
     ) -> Option<SymBoolExpr> {
-        (self.kind == kind).then(|| self.deployer.address_match_condition(cx, deployer))
+        (self.kind == kind).then(|| self.deployer.same_address_condition(cx, deployer))
     }
 }
 
