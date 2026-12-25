@@ -13,7 +13,7 @@ use foundry_common::{sh_println, shell};
 use foundry_config::{Config, FoundryHardfork, SymbolicStorageLayout};
 use foundry_evm::{
     backend::Backend,
-    constants::{CALLER, CHEATCODE_ADDRESS, TEST_CONTRACT_ADDRESS},
+    constants::{CHEATCODE_ADDRESS, TEST_CONTRACT_ADDRESS},
     core::evm::{EthEvmNetwork, EvmFactoryFor},
     executors::{Executor, ExecutorBuilder},
     opts::{EvmOpts, ExecutionSpecContext, resolve_execution_spec},
@@ -170,7 +170,6 @@ impl EquivalenceArgs {
             address: TEST_CONTRACT_ADDRESS,
             code_a: code_a.clone(),
             code_b: code_b.clone(),
-            sender: CALLER,
             value: self.value,
             function: function.as_ref(),
             calldata_lengths: self.calldata_lengths.clone(),
@@ -226,7 +225,7 @@ impl EquivalenceArgs {
             ),
         };
 
-        let accounts = AccountMap { address: env.address, caller: env.caller };
+        let accounts = AccountMap { address: env.address, sender: env.sender, caller: env.caller };
         prepare_replay(&mut executor, &env, &storage, &accounts, &calldata)?;
         let run_a = replay(&mut executor, &env, &code_a, &calldata)?;
         let run_b = replay(&mut executor, &env, &code_b, &calldata)?;
@@ -433,6 +432,7 @@ impl EquivalenceArgs {
 /// Maps the accounts that stand for the symbolic address and sender to the model's choices.
 struct AccountMap {
     address: Address,
+    sender: Address,
     caller: Address,
 }
 
@@ -440,7 +440,7 @@ impl AccountMap {
     fn map(&self, account: Address) -> Address {
         if account == TEST_CONTRACT_ADDRESS {
             self.address
-        } else if account == CALLER {
+        } else if account == self.sender {
             self.caller
         } else {
             account
