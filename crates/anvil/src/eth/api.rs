@@ -1677,7 +1677,10 @@ impl<N: Network> EthApi<N> {
         let block_id = block_id.unwrap_or_default();
         let block_request = self.trace_block_request(block_id).await?;
         let fees = FeeDetails::for_call(&request)?;
-        self.backend.trace_call(request, fees, trace_types, block_request, block_id).await
+        self.on_blocking_task(|this| async move {
+            this.backend.trace_call(request, fees, trace_types, block_request, block_id).await
+        })
+        .await
     }
 
     /// Returns traces for the transaction hash via parity's tracing endpoint
@@ -3917,29 +3920,35 @@ impl EthApi<FoundryNetwork> {
         }
 
         self.backend.prefetch_impersonated_configurable_accounts([request.from]).await;
-        self.backend
-            .with_database_at_and_context(Some(block_request), |state, block_env, monad_context| {
-                let mut cache_db = CacheDB::new(&*state);
-                if let Some(state_override) = state_override {
-                    apply_state_overrides(state_override, &mut cache_db)?;
-                }
+        self.on_blocking_task(|this| async move {
+            this.backend
+                .with_database_at_and_context(
+                    Some(block_request),
+                    |state, block_env, monad_context| {
+                        let mut cache_db = CacheDB::new(&*state);
+                        if let Some(state_override) = state_override {
+                            apply_state_overrides(state_override, &mut cache_db)?;
+                        }
 
-                let (exit, gas_used, access_list) =
-                    self.backend.build_access_list_with_state_and_context(
-                        &cache_db,
-                        typed_request,
-                        block_env,
-                        monad_context,
-                        deadline,
-                    )?;
+                        let (exit, gas_used, access_list) =
+                            this.backend.build_access_list_with_state_and_context(
+                                &cache_db,
+                                typed_request,
+                                block_env,
+                                monad_context,
+                                deadline,
+                            )?;
 
-                Ok(AccessListResult {
-                    access_list,
-                    gas_used: U256::from(gas_used),
-                    error: execution_error(exit),
-                })
-            })
-            .await
+                        Ok(AccessListResult {
+                            access_list,
+                            gas_used: U256::from(gas_used),
+                            error: execution_error(exit),
+                        })
+                    },
+                )
+                .await
+        })
+        .await
     }
 
     /// Estimate gas needed for execution of given contract.
@@ -4470,7 +4479,10 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("debug_traceCall");
         let block_request = self.block_request(block_number).await?;
         let fees = FeeDetails::for_call(&request)?;
-        self.backend.call_with_tracing(request, fees, Some(block_request), opts).await
+        self.on_blocking_task(|this| async move {
+            this.backend.call_with_tracing(request, fees, Some(block_request), opts).await
+        })
+        .await
     }
 
     /// Traces calls sequentially on top of the same block.
@@ -4484,7 +4496,10 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("trace_callMany");
         let block_request = self.trace_block_request(block_number.unwrap_or_default()).await?;
 
-        self.backend.trace_call_many(calls, Some(block_request)).await
+        self.on_blocking_task(|this| async move {
+            this.backend.trace_call_many(calls, Some(block_request)).await
+        })
+        .await
     }
 }
 

@@ -43,6 +43,7 @@ use anvil::{
 };
 use foundry_common::provider::RetryProviderWithSigner;
 use futures::join;
+use serde_json::json;
 use std::{
     sync::{Arc, Mutex, mpsc},
     time::Duration,
@@ -1505,38 +1506,56 @@ impl PrecompileFactory for GatePrecompile {
     }
 }
 
-// A long `eth_call` must not hold up requests on other connections while it runs.
+// A long call must not hold up requests on other connections while it runs.
 #[test]
 fn long_call_does_not_block_other_requests() {
-    let entered = Arc::new(Notify::new());
-    let (release, release_rx) = mpsc::channel::<()>();
-    let gate =
-        GatePrecompile { entered: Arc::clone(&entered), release: Arc::new(Mutex::new(release_rx)) };
-    // With a single worker, a call that runs on it stalls the node's I/O until it returns.
-    let node_rt =
-        tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let (_api, handle) = node_rt.block_on(spawn(NodeConfig::test().with_precompile_factory(gate)));
+    let call = TransactionRequest::default().with_to(GATE_PRECOMPILE);
+    let requests = [
+        ("eth_call", json!([call, "latest"])),
+        ("eth_createAccessList", json!([call, "latest"])),
+        ("debug_traceCall", json!([call, "latest"])),
+        ("trace_call", json!([call, ["trace"], "latest"])),
+        ("trace_callMany", json!([[[call, ["trace"]]], "latest"])),
+    ];
+    let rt = tokio::runtime::Runtime::new().unwrap();
 
-    let (chain_id, call) = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let provider = handle.http_provider();
-        let call = TransactionRequest::default().with_to(GATE_PRECOMPILE);
-        let call =
-            tokio::spawn(async move { provider.call(call.into()).block(BlockId::latest()).await });
+    for (method, params) in requests {
+        let entered = Arc::new(Notify::new());
+        let (release, release_rx) = mpsc::channel::<()>();
+        let gate = GatePrecompile {
+            entered: Arc::clone(&entered),
+            release: Arc::new(Mutex::new(release_rx)),
+        };
+        // With a single worker, a call that runs on it stalls the node's I/O until it returns.
+        let node_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, handle) =
+            node_rt.block_on(spawn(NodeConfig::test().with_precompile_factory(gate)));
 
-        tokio::time::timeout(Duration::from_secs(10), entered.notified())
-            .await
-            .expect("eth_call did not reach the EVM");
-        let chain_id =
-            tokio::time::timeout(Duration::from_secs(2), handle.http_provider().get_chain_id())
-                .await;
-        // Dropping the sender releases this and any later entry, also when the test panics.
-        drop(release);
-        (chain_id, tokio::time::timeout(Duration::from_secs(10), call).await)
-    });
+        let (chain_id, response) = rt.block_on(async {
+            let provider = handle.http_provider();
+            let response = tokio::spawn(async move {
+                provider.raw_request::<_, serde_json::Value>(method.into(), params).await
+            });
 
-    chain_id.expect("eth_chainId waited for the eth_call").unwrap();
-    assert_eq!(
-        call.expect("eth_call did not return after release").unwrap().unwrap(),
-        Bytes::new()
-    );
+            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{method} did not reach the EVM"));
+            let chain_id =
+                tokio::time::timeout(Duration::from_secs(2), handle.http_provider().get_chain_id())
+                    .await;
+            // Dropping the sender releases this and any later entry, also when the test panics.
+            drop(release);
+            (chain_id, tokio::time::timeout(Duration::from_secs(10), response).await)
+        });
+
+        chain_id.unwrap_or_else(|_| panic!("eth_chainId waited for the {method}")).unwrap();
+        response
+            .unwrap_or_else(|_| panic!("{method} did not return after release"))
+            .unwrap()
+            .unwrap();
+    }
 }
