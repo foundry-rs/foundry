@@ -1419,8 +1419,16 @@ impl SymbolicExecutor {
                 self.take_call_mock(state, code_address, concrete_value, &call_input)?
             {
                 let (return_data, reverts) = mock.into_parts();
+                // Unlike the EVM, Forge emits no log for the ether it moves in a mocked call.
                 if !reverts && let Some((call_caller, _, _)) = call_context {
-                    self.apply_call_value_transfer(executor, state, kind, to, call_caller, value)?;
+                    state.world.transfer(
+                        &mut self.cx,
+                        executor,
+                        call_caller,
+                        transfer_to,
+                        value,
+                        true,
+                    )?;
                 }
                 return self.finish_codeless_call(
                     executor,
@@ -1892,7 +1900,22 @@ impl SymbolicExecutor {
                 self.apply_call_value_transfer(executor, state, kind, to, call_caller, value)?;
                 (CallStatus::Success, return_data)
             }
-            None => (CallStatus::ExceptionalHalt, SymReturnData::empty(&mut self.cx)),
+            None => {
+                // Forge matches a pending `vm.expectEmit` with the log of the undone transfer.
+                if state.observes_transfer_logs(executor) {
+                    let mut undone = state.clone();
+                    self.apply_call_value_transfer(
+                        executor,
+                        &mut undone,
+                        kind,
+                        to,
+                        call_caller,
+                        value,
+                    )?;
+                    state.expected_emits = undone.expected_emits;
+                }
+                (CallStatus::ExceptionalHalt, SymReturnData::empty(&mut self.cx))
+            }
         };
         self.finish_codeless_call(
             executor,
@@ -1920,7 +1943,53 @@ impl SymbolicExecutor {
             CallKind::CallCode => state.address,
             CallKind::DelegateCall | CallKind::StaticCall => return Ok(()),
         };
-        state.world.transfer(&mut self.cx, executor, from, to, value, true)
+        state.world.transfer(&mut self.cx, executor, from, to, value.clone(), true)?;
+        self.log_transfer(executor, state, from, to, value)
+    }
+
+    /// Emits the log of an ether transfer (EIP-7708). A transfer of no ether or from an account to
+    /// itself emits none.
+    pub(super) fn log_transfer(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        from: Address,
+        to: Address,
+        value: SymExpr,
+    ) -> Result<(), SymbolicError> {
+        if from == to || !state.observes_transfer_logs(executor) {
+            return Ok(());
+        }
+        let from = state.world.word_for_address(&mut self.cx, from).address_operand(&mut self.cx);
+        let to = state.world.word_for_address(&mut self.cx, to).address_operand(&mut self.cx);
+        let mut unlogged = vec![SymBoolExpr::eq_word_const(&mut self.cx, &value, U256::ZERO)];
+        // A pranked sender may name a target that the run did not know when it forked the sender.
+        if state.world.is_pranked_address(&from) {
+            unlogged.push(SymBoolExpr::eq(&mut self.cx, from.clone(), to.clone()));
+        }
+        let unlogged = SymBoolExpr::or(&mut self.cx, unlogged);
+        match state.constrained_bool(&mut self.cx, &unlogged) {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            // An equivalence check decides this when it compares the logs.
+            None if self.equivalence.is_some() => {}
+            None if !self.constraints_with_condition(state, unlogged)?.1 => {}
+            None => {
+                return Err(SymbolicError::Unsupported(
+                    "log of an ether transfer that may be zero or to its sender",
+                ));
+            }
+        }
+        let log = SymbolicLog::transfer(&mut self.cx, from, to, value);
+        // The transfer is one part of a step, so no other path can go on from here.
+        let mut other_paths = VecDeque::new();
+        let outcome = self.handle_log(executor, state, &mut other_paths, log)?;
+        if !matches!(outcome, StepOutcome::Continue) || !other_paths.is_empty() {
+            return Err(SymbolicError::Unsupported(
+                "vm.expectEmit that may match the log of an ether transfer",
+            ));
+        }
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2265,13 +2334,13 @@ impl SymbolicExecutor {
                     &out_size,
                 )?;
                 if outcome.is_none() {
-                    branch.world.transfer(
-                        &mut self.cx,
+                    self.apply_call_value_transfer(
                         executor,
-                        call_caller,
+                        &mut branch,
+                        kind,
                         transfer_to,
+                        call_caller,
                         value.clone(),
-                        true,
                     )?;
                 }
             }

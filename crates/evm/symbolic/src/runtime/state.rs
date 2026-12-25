@@ -1,7 +1,8 @@
 use super::*;
 use alloy_sol_types::{Revert, SolError};
 use evm2::{
-    evm::AccountInfo,
+    constants::EIP7708_TRANSFER_TOPIC,
+    evm::{AccountInfo, SYSTEM_ADDRESS},
     interpreter::{InstrStop, gas::CALL_STIPEND},
 };
 use foundry_common::contracts::ContractsByArtifact;
@@ -2357,6 +2358,14 @@ impl PathState {
         }
     }
 
+    /// Returns whether an ether transfer emits a log (EIP-7708) that this path observes, as
+    /// recorded logs and a pending `vm.expectEmit` that it may fill or match do.
+    pub(crate) fn observes_transfer_logs(&self, executor: &ExecutorView<'_>) -> bool {
+        executor.spec_id >= SpecId::AMSTERDAM
+            && (self.recorded_logs.is_some()
+                || self.expected_emits.iter().any(ExpectedEmit::may_observe_transfer_log))
+    }
+
     pub(crate) fn record_sload(&mut self, address: Address, slot: SymExpr) {
         if let Some(record) = self.access_record.as_mut().filter(|record| !record.stopped) {
             record.read(address, slot);
@@ -2602,6 +2611,24 @@ impl SymbolicLog {
         emitter: Address,
     ) -> Self {
         Self { topics: topics.into(), data_len, data, emitter }
+    }
+
+    /// Returns the log of an ether transfer (EIP-7708).
+    pub(crate) fn transfer(cx: &mut SymCx, from: SymExpr, to: SymExpr, value: SymExpr) -> Self {
+        let topic = SymExpr::constant(cx, EIP7708_TRANSFER_TOPIC.into());
+        let topics = vec![topic, from.address_operand(cx), to.address_operand(cx)];
+        let data_len = SymExpr::constant(cx, U256::from(32));
+        Self::new(topics, data_len, SymBytes::word(cx, value), SYSTEM_ADDRESS)
+    }
+
+    /// Returns the condition under which this is the log of a transfer of no ether, which emits
+    /// none.
+    pub(crate) fn is_absent(&self, cx: &mut SymCx) -> SymBoolExpr {
+        if self.emitter != SYSTEM_ADDRESS {
+            return SymBoolExpr::constant(cx, false);
+        }
+        let value = self.data.word_at(cx, 0);
+        SymBoolExpr::eq_word_const(cx, &value, U256::ZERO)
     }
 
     pub(crate) fn into_parts(self) -> (Arc<[SymExpr]>, SymExpr, SymBytes, Address) {
@@ -3171,6 +3198,21 @@ impl ExpectedEmit {
         self.found
     }
 
+    /// Returns whether the log of an ether transfer (EIP-7708) may fill the template or match it.
+    /// A log that does neither changes nothing.
+    fn may_observe_transfer_log(&self) -> bool {
+        if self.found {
+            return false;
+        }
+        let Some(template) = &self.template else { return true };
+        let topic = template.topics.first().and_then(SymExpr::as_const);
+        let emitter = self.emitter.as_ref().and_then(SymExpr::as_const);
+        template.topics.len() == 3
+            && (!self.checks.topics[0]
+                || topic.is_none_or(|topic| B256::from(topic) == EIP7708_TRANSFER_TOPIC))
+            && emitter.is_none_or(|emitter| word_to_address(emitter) == SYSTEM_ADDRESS)
+    }
+
     pub(crate) fn match_condition(
         &self,
         cx: &mut SymCx,
@@ -3617,10 +3659,10 @@ pub(crate) struct SymbolicWorld {
 }
 
 impl SymbolicWorldState {
-    /// Deletes the accounts that self-destructed in the transaction that just ended.
-    fn apply_pending_selfdestructs(&mut self, cx: &mut SymCx) {
+    /// Deletes the accounts that self-destructed in the transaction that just ended. From
+    /// Amsterdam onward they keep the balance they still hold (EIP-8246).
+    fn apply_pending_selfdestructs(&mut self, cx: &mut SymCx, executor: &ExecutorView<'_>) {
         for address in std::mem::take(&mut self.pending_selfdestructs) {
-            self.balances.insert(address, SymExpr::zero(cx));
             self.nonces.insert(address, 0);
             self.code_cache.insert(address, SymCode::empty(cx));
             self.written_code.insert(address);
@@ -3628,8 +3670,11 @@ impl SymbolicWorldState {
             self.transient_storage.retain(|write| write.address != address);
             // A deleted account reads zero storage like a fresh one.
             self.created_accounts.insert(address);
-            self.existing_accounts.remove(&address);
-            self.destroyed_accounts.insert(address);
+            if executor.spec_id < SpecId::AMSTERDAM {
+                self.balances.insert(address, SymExpr::zero(cx));
+                self.existing_accounts.remove(&address);
+                self.destroyed_accounts.insert(address);
+            }
         }
     }
 }
@@ -3854,10 +3899,14 @@ impl SymbolicWorld {
     }
 
     /// Clears transaction-scoped state at a top-level call boundary.
-    pub(crate) fn clear_transaction_scoped_state(&mut self, cx: &mut SymCx) {
+    pub(crate) fn clear_transaction_scoped_state(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) {
         self.start_journal_generation();
         let state = Arc::make_mut(&mut self.state);
-        state.apply_pending_selfdestructs(cx);
+        state.apply_pending_selfdestructs(cx, executor);
         state.transient_storage.clear();
         state.current_transaction_created_accounts.clear();
     }
@@ -4513,7 +4562,7 @@ impl SymbolicWorld {
     }
 
     /// Returns the word of `address`: the symbolic one it stands for, or its own.
-    fn word_for_address(&self, cx: &mut SymCx, address: Address) -> SymExpr {
+    pub(crate) fn word_for_address(&self, cx: &mut SymCx, address: Address) -> SymExpr {
         self.symbolic_word_for_address(address)
             .unwrap_or_else(|| SymExpr::constant(cx, address_word(address)))
     }
@@ -5626,7 +5675,10 @@ impl SymbolicWorld {
         beneficiary: Address,
     ) -> Result<(), SymbolicError> {
         self.send_selfdestruct_balance(cx, executor, address, beneficiary)?;
-        self.clear_balance(cx, executor, address)?;
+        // A contract that is its own beneficiary burns its balance until Amsterdam (EIP-8246).
+        if beneficiary != address || executor.spec_id < SpecId::AMSTERDAM {
+            self.clear_balance(cx, executor, address)?;
+        }
         Arc::make_mut(&mut self.state).pending_selfdestructs.insert(address);
         Ok(())
     }

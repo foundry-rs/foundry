@@ -540,7 +540,7 @@ impl SymbolicExecutor {
         ) {
             state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
-        if self.split_concrete_ite_operands(state, worklist, op) {
+        if self.split_concrete_ite_operands(executor, state, worklist, op) {
             return Ok(StepOutcome::Forked);
         }
 
@@ -1385,6 +1385,15 @@ impl SymbolicExecutor {
                 } else {
                     return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
                 };
+                let address = state.address;
+                if beneficiary != address && state.observes_transfer_logs(executor) {
+                    let balance = state.balance(&mut self.cx, executor, address)?;
+                    if let Some(cond) = self.transfer_log_split(executor, state, &balance) {
+                        self.fork_current_step_on_condition(&beneficiary_pre_state, worklist, cond);
+                        return Ok(StepOutcome::Forked);
+                    }
+                    self.log_transfer(executor, state, address, beneficiary, balance)?;
+                }
                 if spec_id < SpecId::CANCUN
                     || state.world.was_created_in_current_transaction(state.address)
                 {
