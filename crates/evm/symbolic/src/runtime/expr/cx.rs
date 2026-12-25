@@ -37,6 +37,9 @@ pub(crate) struct SymCx {
     ///
     /// Bounded like `solver_normalized_words`.
     solver_zero_checks: HashMap<(SymExpr, bool), Option<SymBoolExpr>>,
+    /// When the current run times out. Solver queries then stop, the time left caps each one, and
+    /// the solver normalization leaves the rest of the constraints as they are.
+    deadline: Option<Instant>,
     /// Scoped recorder used during cheatcode dispatch to capture the first splittable `Ite`
     /// condition encountered by `PathState::constrained_word`.
     pending_concrete_ite_split: Option<Option<SymBoolExpr>>,
@@ -88,6 +91,7 @@ impl SymCx {
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
             solver_normalized_words: HashMap::default(),
             solver_zero_checks: HashMap::default(),
+            deadline: None,
             pending_concrete_ite_split: None,
             pending_address_alias_split: None,
         }
@@ -237,12 +241,16 @@ impl SymCx {
     /// Memoizes the solver normalization of `expr`.
     ///
     /// A full map is cleared rather than frozen: a miss on a nested `ite` chain re-traverses it
-    /// once per nesting level, so later words must stay cacheable.
+    /// once per nesting level, so later words must stay cacheable. Nothing is kept once the run
+    /// has timed out, because the normalization may be unfinished.
     pub(in crate::runtime) fn record_solver_normalized_word(
         &mut self,
         expr: SymExpr,
         normalized: SymExpr,
     ) {
+        if self.timed_out() {
+            return;
+        }
         if self.solver_normalized_words.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
             self.solver_normalized_words.clear();
         }
@@ -258,17 +266,36 @@ impl SymCx {
         self.solver_zero_checks.get(&(expr.clone(), nonzero)).cloned()
     }
 
-    /// Memoizes the distribution of a zero check over the arms of `expr`.
+    /// Memoizes the distribution of a zero check over the arms of `expr`, like
+    /// [`Self::record_solver_normalized_word`].
     pub(in crate::runtime) fn record_solver_zero_check(
         &mut self,
         expr: SymExpr,
         nonzero: bool,
         check: Option<SymBoolExpr>,
     ) {
+        if self.timed_out() {
+            return;
+        }
         if self.solver_zero_checks.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
             self.solver_zero_checks.clear();
         }
         self.solver_zero_checks.insert((expr, nonzero), check);
+    }
+
+    /// Sets when the current run times out, or `None` for no wall-clock limit.
+    pub(crate) const fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    /// Returns when the current run times out, or `None` for no wall-clock limit.
+    pub(crate) const fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Returns whether the current run has timed out.
+    pub(in crate::runtime) fn timed_out(&self) -> bool {
+        self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// Starts recording the first splittable `Ite` condition hit by `PathState::constrained_word`

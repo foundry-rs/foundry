@@ -56,7 +56,8 @@ pub(super) fn normalize_constraints_for_solver_cached(
                 normalized.clone()
             } else {
                 let normalized = normalize_bool_for_solver(cx, constraint.clone());
-                if cache.normalized.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+                if cache.normalized.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out()
+                {
                     cache.normalized.insert(constraint.clone(), normalized.clone());
                 }
                 normalized
@@ -119,7 +120,7 @@ fn normalize_bounded_comparisons(
     for _ in 0..MAX_CONTEXTUAL_PASSES {
         let previous = constraints.clone();
         let mut index = 0;
-        while index < constraints.len() {
+        while index < constraints.len() && !cx.timed_out() {
             let context = ConstraintContext::for_rewrite(cx, &constraints, index);
             constraints[index] = context.normalize_bool(cx, constraints[index].clone(), false);
             // Revisit each newly exposed conjunct with the retained supporting facts. Otherwise a
@@ -418,7 +419,12 @@ pub(super) fn sorted_bool_exprs_are_subset(
 }
 
 /// Normalizes one boolean expression into an equivalent, solver-friendlier form.
+///
+/// Every rewrite is optional, so once the run has timed out, the rest stays as it is.
 pub(crate) fn normalize_bool_for_solver(cx: &mut SymCx, expr: SymBoolExpr) -> SymBoolExpr {
+    if cx.timed_out() {
+        return expr;
+    }
     expr.fold(cx, &mut normalize_bool_node_for_solver)
 }
 
@@ -2538,6 +2544,9 @@ pub(crate) fn normalize_expr_for_solver(cx: &mut SymCx, expr: SymExpr) -> SymExp
     if let Some(normalized) = cx.solver_normalized_word(&expr) {
         return normalized;
     }
+    if cx.timed_out() {
+        return expr;
+    }
     let normalized = expr.fold(cx, &mut normalize_expr_node_for_solver);
     cx.record_solver_normalized_word(expr, normalized.clone());
     normalized
@@ -2843,6 +2852,9 @@ impl SymExpr {
         // Arms can share `ite`s, such as when each word is a choice between all earlier ones.
         if let Some(check) = cx.solver_zero_check(self, nonzero) {
             return check;
+        }
+        if cx.timed_out() {
+            return None;
         }
         let branch = |cx: &mut SymCx, expr: &Self| {
             expr.normalize_zero_check_for_solver(cx, nonzero).unwrap_or_else(|| {

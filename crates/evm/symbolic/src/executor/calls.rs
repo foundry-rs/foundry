@@ -1294,7 +1294,7 @@ impl SymbolicExecutor {
             let restore = |this: &mut Self, worklist: &mut VecDeque<PathState>| {
                 this.deferred_incomplete = prev_deferred;
                 this.deadline = prev_deadline;
-                this.solver.set_deadline(prev_deadline);
+                this.cx.set_deadline(prev_deadline);
                 this.stateless_retry_safe = prev_stateless_retry_safe;
                 worklist.truncate(prev_worklist_len);
             };
