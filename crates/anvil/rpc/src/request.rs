@@ -1,4 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
+};
 use std::fmt;
 
 /// A JSON-RPC request object, a method call
@@ -52,14 +55,46 @@ pub enum RpcCall {
 }
 
 /// Represents a JSON-RPC request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Request {
     /// single json rpc request [RpcCall]
     Single(RpcCall),
     /// batch of several requests
     Batch(Vec<RpcCall>),
+}
+
+// An object is a single call and an array is a batch. A batch is decoded entry by entry, so a
+// malformed entry becomes [`RpcCall::Invalid`] and the other entries still run.
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RequestVisitor;
+
+        impl<'de> Visitor<'de> for RequestVisitor {
+            type Value = Request;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON-RPC request object or a batch of request objects")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                RpcCall::deserialize(MapAccessDeserializer::new(map)).map(Request::Single)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut calls = Vec::new();
+                // Each entry is buffered first, so a JSON syntax error still fails the request.
+                while let Some(entry) = seq.next_element::<serde_json::Value>()? {
+                    let call =
+                        if entry.is_object() { RpcCall::deserialize(entry).ok() } else { None };
+                    calls.push(call.unwrap_or(RpcCall::Invalid { id: Id::Null }));
+                }
+                Ok(Request::Batch(calls))
+            }
+        }
+
+        deserializer.deserialize_any(RequestVisitor)
+    }
 }
 
 /// Request parameters
@@ -174,7 +209,39 @@ mod tests {
                     params: RequestParams::Array(vec![serde_json::Value::from(999)])
                 })
             ])
-        )
+        );
+
+        // A malformed entry is invalid on its own and does not reject the other entries. Its id
+        // is null unless the entry is an object with a valid id.
+        let s = r#"[{"jsonrpc": "2.0", "method": "eth_call", "id": 1}, 1, [2], {"jsonrpc": "2.0", "method": "eth_call", "id": 1.5}, {"jsonrpc": "2.0", "method": "eth_call", "id": 9223372036854775808}, {"foo": "bar", "id": "x"}]"#;
+        let obj: Request = serde_json::from_str(s).unwrap();
+        let invalid = RpcCall::Invalid { id: Id::Null };
+        assert_eq!(
+            obj,
+            Request::Batch(vec![
+                RpcCall::MethodCall(RpcMethodCall {
+                    jsonrpc: Version::V2,
+                    method: "eth_call".to_owned(),
+                    params: RequestParams::None,
+                    id: Id::Number(1)
+                }),
+                invalid.clone(),
+                invalid.clone(),
+                invalid.clone(),
+                invalid,
+                RpcCall::Invalid { id: Id::String("x".to_owned()) },
+            ])
+        );
+
+        // An array is never a single call.
+        let obj: Request = serde_json::from_str(r#"["2.0", "eth_call", [], 1]"#).unwrap();
+        assert_eq!(obj, Request::Batch(vec![RpcCall::Invalid { id: Id::Null }; 4]));
+        assert_eq!(serde_json::from_str::<Request>("[]").unwrap(), Request::Batch(vec![]));
+
+        // A value that is not an object or an array is not a request, and broken JSON inside a
+        // batch is still a syntax error.
+        assert!(serde_json::from_str::<Request>("1").unwrap_err().is_data());
+        assert!(serde_json::from_str::<Request>(r#"["\q,"a"]"#).unwrap_err().is_syntax());
     }
 
     #[test]
