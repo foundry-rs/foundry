@@ -1,4 +1,4 @@
-use super::{init::InitArgs, install::DependencyInstallOpts, remove::RemoveArgs};
+use super::{init::InitArgs, install::DependencyInstallOpts};
 use alloy_primitives::{Address, Bytes, ChainId, TxHash};
 use clap::{Parser, ValueEnum, ValueHint};
 use eyre::{Result, WrapErr};
@@ -9,6 +9,7 @@ use foundry_block_explorers::{
         ContractCreationData, ContractMetadata, Metadata, SourceCodeEntry, SourceCodeMetadata,
     },
     errors::EtherscanError,
+    source_tree::SourceTree,
 };
 use foundry_cli::{
     opts::EtherscanOpts,
@@ -186,14 +187,14 @@ impl CloneArgs {
         };
 
         // step 2. initialize an empty project
-        Self::init_an_empty_project(&root, install).await?;
+        let sources = CloneSources::new(&meta, keep_directory_structure)?;
+        Self::init_an_empty_project(&root, install, sources.includes_forge_std()).await?;
         // canonicalize the root path
         // note that at this point, the root directory must have been created
         let root = canonicalize_path(&root)?;
 
         // step 3. parse the metadata
-        Self::parse_metadata(&meta, chain, &root, no_remappings_txt, keep_directory_structure)
-            .await?;
+        Self::parse_metadata(&meta, chain, &root, no_remappings_txt, sources).await?;
 
         // step 4. collect the compilation metadata
         sh_status!("Collecting the creation information of {address} from {explorer_name}...")?;
@@ -270,10 +271,16 @@ impl CloneArgs {
     pub(crate) async fn init_an_empty_project(
         root: &Path,
         install: DependencyInstallOpts,
+        offline: bool,
     ) -> Result<()> {
         // Initialize the project with empty set to true to avoid creating example contracts
-        let init_args =
-            InitArgs { root: root.to_path_buf(), install, empty: true, ..Default::default() };
+        let init_args = InitArgs {
+            root: root.to_path_buf(),
+            install,
+            offline,
+            empty: true,
+            ..Default::default()
+        };
         init_args.run().await.map_err(|e| eyre::eyre!("Project init error: {:?}", e))?;
 
         Ok(())
@@ -335,10 +342,10 @@ impl CloneArgs {
         chain: Chain,
         root: &PathBuf,
         no_remappings_txt: bool,
-        keep_directory_structure: bool,
+        sources: CloneSources,
     ) -> Result<()> {
         // dump sources and update the remapping in configuration
-        let remappings = dump_sources(meta, root, keep_directory_structure)?;
+        let remappings = dump_sources(meta, root, sources)?;
         ensure_source_entrypoint(root)?;
         Config::update_at(root, |config, doc| {
             let profile = config.profile.as_str().as_str();
@@ -518,11 +525,58 @@ fn update_config_by_metadata(
     Ok(())
 }
 
+/// The validated source paths determine both dependency installation and file placement.
+pub(crate) struct CloneSources {
+    tree: SourceTree,
+    reorg: bool,
+}
+
+impl CloneSources {
+    fn new(meta: &Metadata, keep_structure: bool) -> Result<Self> {
+        let tree = meta.source_tree()?;
+        let reorg = !keep_structure
+            && tree.entries.iter().all(|entry| {
+                let mut path = entry.path.iter().skip(1);
+                let Some(name) = path.next() else { return false };
+                name.to_string_lossy().starts_with('@')
+                    || (path.next().is_some()
+                        && matches!(
+                            name.to_str(),
+                            Some(
+                                "src"
+                                    | "contracts"
+                                    | "lib"
+                                    | "node_modules"
+                                    | "hardhat"
+                                    | "forge-std"
+                            )
+                        ))
+            });
+        Ok(Self { tree, reorg })
+    }
+
+    fn includes_forge_std(&self) -> bool {
+        self.reorg
+            && self.tree.entries.iter().any(|entry| {
+                let mut path = entry.path.components();
+                path.next();
+                let relative = path.as_path();
+                ["forge-std", "lib/forge-std"].iter().any(|dir| {
+                    relative.strip_prefix(dir).is_ok_and(|rest| !rest.as_os_str().is_empty())
+                })
+            })
+    }
+}
+
 /// Dump the contract sources to the root directory.
 /// The sources are dumped to the `src` directory.
 /// IO errors may be returned.
 /// A list of remappings is returned
-fn dump_sources(meta: &Metadata, root: &PathBuf, no_reorg: bool) -> Result<Vec<RelativeRemapping>> {
+fn dump_sources(
+    meta: &Metadata,
+    root: &PathBuf,
+    sources: CloneSources,
+) -> Result<Vec<RelativeRemapping>> {
     // get config
     let path_config = ProjectPathsConfig::builder().build_with_root::<Solc>(root);
     // we will canonicalize the sources directory later
@@ -538,47 +592,10 @@ fn dump_sources(meta: &Metadata, root: &PathBuf, no_reorg: bool) -> Result<Vec<R
     // first we dump the sources to a temporary directory
     let tmp_dump_dir = root.join("raw_sources");
     let contract_dir = tmp_dump_dir.join(&meta.contract_name);
-    meta.source_tree()?.write_to(&tmp_dump_dir).wrap_err("failed to dump sources")?;
-
-    // check whether we need to re-organize directories in the original sources, since we do not
-    // want to put all the sources in the `src` directory if the original directory structure is
-    // well organized, e.g., a standard foundry project containing `src` and `lib`
-    //
-    // * if the user wants to keep the original directory structure, we should not re-organize.
-    // * if there is any other directory other than `src`, `contracts`, `lib`, `hardhat`,
-    //   `forge-std`,
-    // or not started with `@`, we should not re-organize.
-    let to_reorg = !no_reorg
-        && std::fs::read_dir(&contract_dir)?.all(|e| {
-            let Ok(e) = e else { return false };
-            let folder_name = e.file_name();
-            folder_name == "src"
-                || folder_name == "lib"
-                || folder_name == "node_modules"
-                || folder_name == "contracts"
-                || folder_name == "hardhat"
-                || folder_name == "forge-std"
-                || folder_name.to_string_lossy().starts_with('@')
-        });
-
-    // ensure `src` and `lib` directories exist
-    eyre::ensure!(Path::exists(&root.join(src_dir)), "`src` directory must exists");
-    eyre::ensure!(Path::exists(&root.join(lib_dir)), "`lib` directory must exists");
-
-    // The contract was compiled with its own copy of forge-std, so that copy replaces the one
-    // that `forge init` installed.
-    let installed_forge_std = lib_dir.join("forge-std");
-    if to_reorg
-        && installed_forge_std.exists()
-        && ["forge-std", "lib/forge-std"].iter().any(|dir| contract_dir.join(dir).exists())
-    {
-        // A leftover gitlink would restore the installed version on the next build.
-        if Git::new(root).has_submodule_mapping(Path::new("lib/forge-std"))? {
-            RemoveArgs::remove_installed(root, "forge-std".parse()?)?;
-        } else {
-            std::fs::remove_dir_all(installed_forge_std)?;
-        }
-    }
+    let CloneSources { tree, reorg: to_reorg } = sources;
+    tree.write_to(&tmp_dump_dir).wrap_err("failed to dump sources")?;
+    // Offline initialization skips the dependency install that normally creates lib.
+    std::fs::create_dir_all(lib_dir)?;
 
     // move source files
     for entry in std::fs::read_dir(contract_dir)? {
@@ -1101,11 +1118,9 @@ impl ExplorerClient for SourcifyClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DepIdentifier, Lockfile};
     use alloy_primitives::{address, hex};
     use foundry_compilers::CompilerContract;
     use foundry_test_utils::rpc::next_etherscan_api_key;
-    use std::process::Command;
 
     #[expect(clippy::disallowed_macros)]
     fn assert_successful_compilation(root: &PathBuf) -> ProjectCompileOutput {
@@ -1217,7 +1232,7 @@ mod tests {
             };
             let meta = contract_metadata(&contract_name, false, None).items.remove(0);
 
-            let err = dump_sources(&meta, &root, false).unwrap_err();
+            let err = CloneSources::new(&meta, false).err().unwrap();
 
             assert_eq!(
                 err.to_string(),
@@ -1237,90 +1252,36 @@ mod tests {
         std::fs::create_dir(root.join("lib")).unwrap();
         let meta = contract_metadata("Contract_2", false, None).items.remove(0);
 
-        dump_sources(&meta, &root, false).unwrap();
+        dump_sources(&meta, &root, CloneSources::new(&meta, false).unwrap()).unwrap();
 
         assert!(root.join("src/Contract.sol").exists());
         assert!(!root.join("raw_sources").exists());
     }
 
-    #[test]
-    fn test_dump_sources_replaces_forge_std_submodule() {
-        let upstream = tempfile::tempdir().unwrap();
-        let git = Git::new(upstream.path());
-        git.init().unwrap();
-        std::fs::write(upstream.path().join("Test.sol"), "contract Upstream {}").unwrap();
-        git.add(["Test.sol"]).unwrap();
-        git.commit("upstream").unwrap();
-
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let git = Git::new(&root);
-        git.init().unwrap();
-        std::fs::create_dir(root.join("src")).unwrap();
-        let output = Command::new("git")
-            .current_dir(&root)
-            .args(["-c", "protocol.file.allow=always", "submodule", "add", "--"])
-            .arg(upstream.path())
-            .arg("lib/forge-std")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-
-        let mut lockfile = Lockfile::new(&root).with_git(&git);
-        lockfile.sync(&root.join("lib")).unwrap();
-        let other = DepIdentifier::Rev { rev: "abc123".into(), r#override: false };
-        lockfile.insert("lib/other".into(), other.clone());
-        lockfile.write().unwrap();
-
-        let mut meta = contract_metadata("Counter", false, None).items.remove(0);
-        meta.source_code = SourceCodeMetadata::Sources(HashMap::from([
-            ("src/Counter.sol".to_string(), "contract Counter {}".into()),
-            ("lib/forge-std/Test.sol".to_string(), "contract Verified {}".into()),
-        ]));
-        dump_sources(&meta, &root, false).unwrap();
-        git.add(["--all"]).unwrap();
-        git.commit("clone").unwrap();
-        let path = Path::new("lib/forge-std");
-        assert!(!git.has_submodule_mapping(path).unwrap());
-        assert!(!git.has_submodule_config(path).unwrap());
-        assert!(!git.git_path(Path::new("modules")).unwrap().join(path).exists());
-        lockfile.read().unwrap();
-        assert_eq!(lockfile.get(path), None);
-        assert_eq!(lockfile.get(Path::new("lib/other")), Some(&other));
-        let output = Command::new("git")
-            .current_dir(&root)
-            .args(["show", "HEAD:lib/forge-std/Test.sol"])
-            .output()
-            .unwrap();
-        assert_eq!(output.stdout, b"contract Verified {}");
-    }
-
-    #[test]
-    fn test_dump_sources_replaces_installed_forge_std() {
-        for (forge_std, installed) in
-            [("forge-std", true), ("lib/forge-std", true), ("forge-std", false)]
-        {
+    #[tokio::test]
+    async fn test_dump_sources_with_bundled_forge_std() {
+        for dir in ["forge-std", "lib/forge-std"] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().to_path_buf();
-            std::fs::create_dir(root.join("src")).unwrap();
-            std::fs::create_dir(root.join("lib")).unwrap();
-            if installed {
-                std::fs::create_dir_all(root.join("lib/forge-std/src")).unwrap();
-                std::fs::write(root.join("lib/forge-std/src/Test.sol"), "contract Test {}")
-                    .unwrap();
-            }
             let mut meta = contract_metadata("Counter", false, None).items.remove(0);
             meta.source_code = SourceCodeMetadata::Sources(HashMap::from([
                 ("src/Counter.sol".to_string(), "contract Counter {}".into()),
-                (format!("{forge_std}/src/console.sol"), "library console {}".into()),
+                (format!("{dir}/src/console.sol"), "library console {}".into()),
             ]));
-
-            dump_sources(&meta, &root, false).unwrap();
-
-            assert!(root.join("src/Counter.sol").exists());
+            assert!(!CloneSources::new(&meta, true).unwrap().includes_forge_std());
+            let sources = CloneSources::new(&meta, false).unwrap();
+            assert!(sources.includes_forge_std());
+            CloneArgs::init_an_empty_project(
+                &root,
+                DependencyInstallOpts::default(),
+                sources.includes_forge_std(),
+            )
+            .await
+            .unwrap();
+            assert!(!root.join("lib/forge-std").exists());
+            dump_sources(&meta, &root, sources).unwrap();
             assert!(root.join("lib/forge-std/src/console.sol").exists());
-            assert!(!root.join("lib/forge-std/src/Test.sol").exists());
-            assert!(!root.join("raw_sources").exists());
+            assert!(!root.join(".gitmodules").exists());
         }
     }
 
@@ -1498,11 +1459,16 @@ mod tests {
         let client = mock_etherscan(address);
         let (_, meta) =
             CloneArgs::collect_metadata_from_client(address, &client, false).await.unwrap();
-        CloneArgs::init_an_empty_project(&project_root, DependencyInstallOpts::default())
-            .await
-            .unwrap();
+        let sources = CloneSources::new(&meta, false).unwrap();
+        CloneArgs::init_an_empty_project(
+            &project_root,
+            DependencyInstallOpts::default(),
+            sources.includes_forge_std(),
+        )
+        .await
+        .unwrap();
         project_root = canonicalize_path(&project_root).unwrap();
-        CloneArgs::parse_metadata(&meta, Chain::mainnet(), &project_root, false, false)
+        CloneArgs::parse_metadata(&meta, Chain::mainnet(), &project_root, false, sources)
             .await
             .unwrap();
         CloneArgs::collect_compilation_metadata(

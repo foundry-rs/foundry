@@ -29,11 +29,6 @@ pub struct RemoveArgs {
 impl_figment_convert_basic!(RemoveArgs);
 
 impl RemoveArgs {
-    /// Removes a dependency staged by project initialization.
-    pub(super) fn remove_installed(root: &Path, dependency: Dependency) -> Result<()> {
-        Self { dependencies: vec![dependency], root: Some(root.to_owned()), force: true }.run()
-    }
-
     pub fn run(self) -> Result<()> {
         let config = self.load_config()?;
         let (root, paths, _) = super::update::dependencies_paths(&self.dependencies, &config)?;
