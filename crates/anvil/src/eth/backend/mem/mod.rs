@@ -146,6 +146,7 @@ use evm2::{
     },
     interpreter::InstrStop,
     registry::HandlerError,
+    version::GasId,
 };
 use evm2_inspectors::{
     access_list::AccessListInspector,
@@ -618,9 +619,6 @@ type DepositParts = std::convert::Infallible;
 /// Pool transactions in block order.
 #[cfg(feature = "base")]
 type PoolTransactions = Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>;
-
-/// EIP-2780 base cost of a transaction.
-const EIP2780_TX_BASE_COST: u64 = 12_000;
 
 /// Returns whether `tx` is an OP-stack deposit.
 const fn is_deposit(tx: &FoundryTxEnvelope) -> bool {

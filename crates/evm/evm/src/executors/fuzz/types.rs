@@ -34,8 +34,6 @@ pub struct CaseOutcome {
 pub struct CounterExampleOutcome<FEN: FoundryEvmNetwork> {
     /// Minimal reproduction test case for failing test.
     pub counterexample: (BasicTxDetails, RawCallResult<FEN>),
-    /// Breakpoints char pc map.
-    pub breakpoints: Breakpoints,
 }
 
 /// Outcome of a single fuzz
