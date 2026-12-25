@@ -120,6 +120,7 @@ contract HelloWorld {
     /**
      * @notice The amount of shares
      *  that can be minted is X * exchangeRate / 1e18
+     * fee = a * b
      */
     function docBlockTextBeforeStar() external {}
 

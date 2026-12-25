@@ -529,24 +529,3 @@ fn line_begin_pos(sf: &SourceFile, pos: BytePos) -> BytePos {
     let line_start_pos = sf.lines()[line_index];
     sf.absolute_position(line_start_pos)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn doc_block_line_keeps_text_before_star() {
-        for (line, expected) in [
-            ("", " *"),
-            (" *", " *"),
-            (" * text", " * text"),
-            ("* a * b", " * a * b"),
-            ("text", " * text"),
-            ("a * b", " * a * b"),
-            ("Reward Claim Methods *", " * Reward Claim Methods *"),
-        ] {
-            assert_eq!(format_doc_block_comment(line, None), expected);
-        }
-        assert_eq!(format_doc_block_comment("a * b", Some(4)), " *\ta * b");
-    }
-}
