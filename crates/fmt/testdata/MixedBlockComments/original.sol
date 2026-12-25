@@ -36,6 +36,8 @@ more text. */ > 0) { return 1; }
     function emptyParens(/* m1 */ /* m2 */) external {
         h(/* m1 */ /* m2 */);
         h(/* m1 */ /* m2 */ /* m3 */);
+        h(/** */);
+        emit E(/** */);
         h(/* m1 */ /* m2
         more text. */);
         h(/* A long comment that takes most of a narrow line */ /* and one more that does not fit */);

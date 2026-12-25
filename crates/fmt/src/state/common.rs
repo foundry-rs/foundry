@@ -207,14 +207,19 @@ impl<'ast> State<'_, 'ast> {
             {
                 if !cmnt.is_mixed() {
                     state.break_offset_if_not_bol(0, -state.ind, false);
-                } else if matches!(state.last_token_still_buffered(), Some(Token::Break(_))) {
-                    // The break after a single mixed comment is always still buffered.
-                    state.s.offset(-state.ind);
-                } else if state.cursor.enabled {
-                    // A run of mixed comments ends without a break, so there is none to adjust.
-                    // Print the space that a single comment has before the closing parenthesis.
-                    // A disabled comment is copied verbatim and gets no space.
-                    state.nbsp();
+                } else {
+                    match state.last_token_still_buffered() {
+                        // The break after a single mixed comment is always still buffered.
+                        Some(Token::Break(_)) => state.s.offset(-state.ind),
+                        // An empty doc comment in the line style prints nothing, so the box
+                        // opened above is still the last token.
+                        Some(Token::Begin(_)) => {}
+                        // A run of mixed comments ends without a break, so there is none to
+                        // adjust. Print the space that a single comment has before the closing
+                        // parenthesis. A disabled comment is copied verbatim and gets no space.
+                        _ if state.cursor.enabled => state.nbsp(),
+                        _ => {}
+                    }
                 }
             }
             state.end();
