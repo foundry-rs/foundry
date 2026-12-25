@@ -84,8 +84,10 @@ impl<'de> Deserialize<'de> for Request {
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut calls = Vec::new();
-                // Each entry is buffered as raw JSON first, so a JSON syntax error still fails the
-                // request, and an entry decodes from text as a single call does.
+                // Each entry is buffered as raw JSON first, so a malformed JSON document still
+                // fails the request, and an entry decodes from text as a single call does. An error
+                // that the raw pass does not check, such as a lone surrogate escape in a string,
+                // makes only its entry invalid.
                 while let Some(entry) = seq.next_element::<Box<RawValue>>()? {
                     let entry = entry.get();
                     let call = entry.starts_with('{').then(|| serde_json::from_str(entry).ok());
