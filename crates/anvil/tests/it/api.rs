@@ -1510,12 +1510,23 @@ impl PrecompileFactory for GatePrecompile {
 #[test]
 fn long_call_does_not_block_other_requests() {
     let call = TransactionRequest::default().with_to(GATE_PRECOMPILE);
+    let mut tx = TxEip1559 {
+        chain_id: CHAIN_ID,
+        gas_limit: 21_000,
+        max_fee_per_gas: 20_000_000_000,
+        to: GATE_PRECOMPILE.into(),
+        ..Default::default()
+    };
+    let signature = NodeConfig::test().signer_accounts[0].sign_transaction_sync(&mut tx).unwrap();
+    let mut raw_tx = Vec::new();
+    tx.into_signed(signature).eip2718_encode(&mut raw_tx);
     let requests = [
         ("eth_call", json!([call, "latest"])),
         ("eth_createAccessList", json!([call, "latest"])),
         ("debug_traceCall", json!([call, "latest"])),
         ("trace_call", json!([call, ["trace"], "latest"])),
         ("trace_callMany", json!([[[call, ["trace"]]], "latest"])),
+        ("trace_rawTransaction", json!([Bytes::from(raw_tx), ["trace"], "latest"])),
     ];
     let rt = tokio::runtime::Runtime::new().unwrap();
 
@@ -1553,9 +1564,12 @@ fn long_call_does_not_block_other_requests() {
         });
 
         chain_id.unwrap_or_else(|_| panic!("eth_chainId waited for the {method}")).unwrap();
-        response
+        let response = response
             .unwrap_or_else(|_| panic!("{method} did not return after release"))
             .unwrap()
             .unwrap();
+        if method == "eth_call" {
+            assert_eq!(response, "0x");
+        }
     }
 }

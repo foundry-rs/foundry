@@ -1956,9 +1956,12 @@ impl EthApi<FoundryNetwork> {
         let pending_transaction = new_pending_transaction(transaction)?;
         let block_request = self.trace_block_request(block_number.unwrap_or_default()).await?;
 
-        self.backend
-            .trace_raw_transaction(pending_transaction, trace_types, Some(block_request))
-            .await
+        self.on_blocking_task(|this| async move {
+            this.backend
+                .trace_raw_transaction(pending_transaction, trace_types, Some(block_request))
+                .await
+        })
+        .await
     }
 
     /// Increases the balance of an account.
