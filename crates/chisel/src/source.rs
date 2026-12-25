@@ -359,8 +359,8 @@ impl<FEN: FoundryEvmNetwork> SessionSourceConfig<FEN> {
 
     /// Disables the `Vm` injection if the pinned solc version doesn't support it.
     ///
-    /// Without a pinned version, each compilation detects one that supports the REPL source, the
-    /// `Vm`, and everything they import.
+    /// Without a pinned version, each compilation detects the versions to use from the sources'
+    /// pragmas.
     pub fn detect_solc(&mut self) {
         if !self.no_vm
             && let Some(version) = self.foundry_config.solc_version()
@@ -369,8 +369,8 @@ impl<FEN: FoundryEvmNetwork> SessionSourceConfig<FEN> {
                 .forge_std_vm_path()
                 .and_then(|path| fs::read_to_string(path).ok())
                 .and_then(|source| vm_version_req(&source));
-            // Without forge-std, the built-in `Vm` is compiled with the REPL, so it must
-            // support the compiler too.
+            // Without forge-std, importing `forge-std/Vm.sol` compiles the built-in `Vm`, so it
+            // must support the pinned compiler too.
             let vm_req = forge_std_vm_req.or_else(|| {
                 (!self.foundry_config.get_all_remappings().any(|r| r.name.starts_with("forge-std")))
                     .then(|| vm_version_req(VM_SOURCE))
@@ -748,8 +748,10 @@ impl<FEN: FoundryEvmNetwork> SessionSource<FEN> {
         let src = self.to_repl_source();
         sources.insert(self.file_name.clone().into(), Source::new(src));
 
-        // Include Vm.sol if forge-std remapping is not available.
+        // Without a forge-std remapping, provide the built-in `Vm.sol` for imports of it. Only add
+        // it when imported, since an unused source can need its own compiler version.
         if !self.config.no_vm
+            && self.global_code.contains("forge-std/Vm.sol")
             && !self
                 .config
                 .foundry_config

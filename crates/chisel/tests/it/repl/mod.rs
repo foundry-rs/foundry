@@ -324,8 +324,12 @@ repl_test!(import, "", init = true, |repl| {
 repl_test!(import_selects_solc_version, |repl| {
     let source = repl.project().root().join("src/Counter.sol");
     fs::create_dir_all(source.parent().unwrap()).unwrap();
-    fs::write(source, include_str!("../../../../forge/assets/solidity/CounterTemplate.sol"))
-        .unwrap();
+    fs::write(
+        source,
+        "pragma solidity ^0.8.0;\ncontract Counter { uint256 public number; \
+         function increment() public { number++; } }",
+    )
+    .unwrap();
     repl.sendln("import {Counter} from \"src/Counter.sol\"");
     repl.sendln("Counter c = new Counter()");
     repl.sendln("c.increment();");
