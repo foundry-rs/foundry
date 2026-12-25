@@ -2666,6 +2666,23 @@ contract SymbolicHalmosLengths {
         assert(values.length == 3);
     }
 
+    /// @custom:halmos --loop 5
+    ///                --array-lengths 3
+    function checkContinuedLine(uint256[] memory values) public pure {
+        assert(values.length == 3);
+    }
+
+    /**
+     * @custom:halmos --loop 5
+     * Fixes the length.
+     *     --array-lengths 3
+     * @dev Runs do not use
+     * --array-lengths 2
+     */
+    function checkContinuedLineInBlock(uint256[] memory values) public pure {
+        assert(values.length == 3);
+    }
+
     /// @custom:halmos --array-lengths items=2,items[1]=3
     function checkNamedElement(bytes[] memory items) public pure {
         assert(items.length == 2 && items[1].length == 3);
@@ -2683,11 +2700,13 @@ contract SymbolicHalmosLengths {
         .success()
         .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
+Ran 5 tests for test/SymbolicHalmosLengths.t.sol:SymbolicHalmosLengths
 [PASS] checkArray(uint256[]) ([METRICS])
+[PASS] checkContinuedLine(uint256[]) ([METRICS])
+[PASS] checkContinuedLineInBlock(uint256[]) ([METRICS])
 [PASS] checkNamedElement(bytes[]) ([METRICS])
 [PASS] checkUnderscoreName(bytes[][],bytes[]) ([METRICS])
-Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
