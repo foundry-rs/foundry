@@ -2227,7 +2227,7 @@ impl<'ast> State<'_, 'ast> {
                 self.print_sep(Separator::Nbsp);
             }
         }
-        self.print_yul_block(block, block.span, false, 9);
+        self.print_yul_block(block, block.span, false, 9, None);
     }
 
     /// Prints a multiple-variable declaration with a single initializer expression,

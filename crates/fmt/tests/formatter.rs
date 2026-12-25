@@ -645,6 +645,23 @@ fn array_type_comment_before_bracket_is_idempotent() {
 }
 
 #[test]
+fn yul_for_comment_stays_after_the_body() {
+    let source = r#"contract C {
+    function f() internal pure {
+        assembly {
+            for {} byte(n, s) {
+                n := add(n, 1)
+            } {} // Scan for zero.
+            for {} lt(i, n) {} {} // Empty.
+            mstore(result, n)
+        }
+    }
+}
+"#;
+    assert_eq!(format(source, Path::new("test.sol"), Default::default()), source);
+}
+
+#[test]
 fn yul_assignment_comment_is_idempotent() {
     let source = r#"contract C {
     function f() external pure returns (uint256 x) {

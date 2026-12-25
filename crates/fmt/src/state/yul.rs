@@ -4,7 +4,10 @@ use super::{
     CommentConfig, State,
     common::{BlockFormat, ListFormat},
 };
-use solar::parse::ast::{self, Span, yul};
+use solar::parse::{
+    ast::{self, Span, yul},
+    interface::BytePos,
+};
 
 #[rustfmt::skip]
 macro_rules! get_span {
@@ -25,7 +28,7 @@ impl<'ast> State<'_, 'ast> {
         }
 
         match kind {
-            yul::StmtKind::Block(stmts) => self.print_yul_block(stmts, span, false, 0),
+            yul::StmtKind::Block(stmts) => self.print_yul_block(stmts, span, false, 0, None),
             yul::StmtKind::AssignSingle(path, expr) => {
                 self.print_path(path, false);
                 self.word(" :=");
@@ -62,22 +65,22 @@ impl<'ast> State<'_, 'ast> {
                 self.print_word("if "); // 3 chars
                 self.print_yul_expr(expr);
                 self.nbsp(); // 1 char
-                self.print_yul_block(stmts, span, false, 4 + self.estimate_size(expr.span));
+                self.print_yul_block(stmts, span, false, 4 + self.estimate_size(expr.span), None);
             }
             yul::StmtKind::For(yul::StmtFor { init, cond, step, body }) => {
                 self.ibox(0);
 
                 self.print_word("for "); // 4 chars
-                self.print_yul_block(init, init.span, false, 4);
+                self.print_yul_block(init, init.span, false, 4, Some(cond.span.lo()));
 
                 self.space();
                 self.print_yul_expr(cond);
 
                 self.space();
-                self.print_yul_block(step, step.span, false, 0);
+                self.print_yul_block(step, step.span, false, 0, Some(body.span.lo()));
 
                 self.space();
-                self.print_yul_block(body, body.span, false, 0);
+                self.print_yul_block(body, body.span, false, 0, None);
 
                 self.end();
             }
@@ -104,7 +107,7 @@ impl<'ast> State<'_, 'ast> {
                         );
                         self.print_word("default ");
                     }
-                    self.print_yul_block(body, *span, false, 0);
+                    self.print_yul_block(body, *span, false, 0, None);
 
                     self.print_trailing_comment(selector.span.hi(), None);
                 }
@@ -149,7 +152,7 @@ impl<'ast> State<'_, 'ast> {
                     );
                 }
                 self.end();
-                self.print_yul_block(body, span, skip_opening_brace, 0);
+                self.print_yul_block(body, span, skip_opening_brace, 0, None);
                 self.end();
             }
             yul::StmtKind::VarDecl(idents, expr) => {
@@ -208,6 +211,7 @@ impl<'ast> State<'_, 'ast> {
         span: Span,
         skip_opening_brace: bool,
         prefix_len: usize,
+        next_pos: Option<BytePos>,
     ) {
         if self.handle_span(span, false) {
             return;
@@ -287,7 +291,7 @@ impl<'ast> State<'_, 'ast> {
             );
         }
         self.print_word("}");
-        self.print_trailing_comment(span.hi(), None);
+        self.print_trailing_comment(span.hi(), next_pos);
     }
 
     /// Checks if a block statement `{ ... }` contains more than one line of actual code.
