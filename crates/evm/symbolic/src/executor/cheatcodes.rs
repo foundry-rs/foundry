@@ -670,10 +670,10 @@ impl SymbolicExecutor {
             // settles a `vm.expectRevert`, and the failed cheatcode call for an outer one.
             let failed_callee = match outcome.status {
                 CallStatus::Success => None,
-                CallStatus::Revert if rejected_runtime.is_none() => Some(created),
+                CallStatus::Revert if rejected_runtime.is_none() => Some(created_word.clone()),
                 _ if expects_revert => None,
                 CallStatus::Revert | CallStatus::ExceptionalHalt | CallStatus::Failure => {
-                    Some(CHEATCODE_ADDRESS)
+                    Some(SymExpr::constant(&mut self.cx, address_word(CHEATCODE_ADDRESS)))
                 }
             };
             // The status and data Forge matches against the expectation, when it can tell them.
@@ -690,7 +690,7 @@ impl SymbolicExecutor {
                 state,
                 &failure_world,
                 outcome,
-                failed_callee,
+                failed_callee.as_ref(),
                 None,
             );
             let joined = match joined? {
@@ -705,7 +705,8 @@ impl SymbolicExecutor {
                         return Err(SymbolicError::Unsupported(REASON));
                     }
                     let retdata = return_data.read_concrete(&mut self.cx, REASON)?.into();
-                    let reverter = expected.reverted_by(failed_callee, parent.first_failed_callee);
+                    let reverter = expected
+                        .reverted_by(failed_callee.as_ref(), parent.first_failed_callee.as_ref());
                     let no_contracts = None;
                     let known_contracts = executor
                         .cheatcodes
@@ -792,10 +793,11 @@ impl SymbolicExecutor {
                         // Like Forge, the failed cheatcode call is the reverter for
                         // `vm.assumeNoRevert` unless a call reverted earlier, also for an
                         // assumption this frame set.
-                        parent.first_reverted_callee.get_or_insert(CHEATCODE_ADDRESS);
+                        let vm = SymExpr::constant(&mut self.cx, address_word(CHEATCODE_ADDRESS));
+                        parent.first_reverted_callee.get_or_insert_with(|| vm.clone());
                         parent.reverter.get_or_insert(CHEATCODE_ADDRESS);
                         if let Some(assumption) = &mut parent.assume_no_revert_next_call {
-                            assumption.reverted_by.get_or_insert(CHEATCODE_ADDRESS);
+                            assumption.reverted_by.get_or_insert(vm);
                         }
                         parent.expected_revert.clone_from(&state.expected_revert);
                         // The constructor ran a frame deeper, so a revert of this frame can meet

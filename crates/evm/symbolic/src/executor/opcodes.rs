@@ -1737,7 +1737,7 @@ impl SymbolicExecutor {
             && self.assume_no_revert_matches(
                 state,
                 &assumption,
-                assumption.reverted_by.unwrap_or(state.address),
+                assumption.reverted_by.as_ref().unwrap_or(&state.address_word),
                 &state.return_data,
             )?
         {
@@ -1775,10 +1775,10 @@ impl SymbolicExecutor {
                 return Ok(StepOutcome::Failure);
             }
             // A revert of the test frame itself has the test contract as its reverter.
-            let reverter = expected.reverted_by(
-                Some(state.address),
-                state.first_failed_callee.or(Some(state.address)),
-            );
+            let callee = state.address_word.clone();
+            let first_failed_callee = state.first_failed_callee.clone();
+            let reverter =
+                expected.reverted_by(Some(&callee), first_failed_callee.as_ref().or(Some(&callee)));
             let return_data = state.return_data.clone();
             if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
                 return Ok(StepOutcome::Failure);

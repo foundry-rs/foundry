@@ -9913,14 +9913,15 @@ Suite result: FAILED. 10 passed; 12 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
-// An account at a symbolic address emits logs and creates contracts as that address, so an
-// expectation on a concrete address sees them where the two addresses are equal.
+// An account at a symbolic address emits logs, reverts, and creates contracts as that address, so
+// an expectation on a concrete address sees them where the two addresses are equal.
 #[forgetest_init]
 fn symbolic_accounts_act_as_their_symbolic_address(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicActor.t.sol",
         r#"
 import "forge-std/Test.sol";
+import {VmSafe} from "forge-std/Vm.sol";
 
 contract Child {}
 
@@ -9941,6 +9942,16 @@ contract Actor {
 
     function deployCode() external returns (address) {
         return Vm(address(uint160(uint256(keccak256("hevm cheat code"))))).deployCode("SymbolicActor.t.sol:Child");
+    }
+
+    function fail() external pure {
+        revert("failed");
+    }
+}
+
+contract Failing {
+    constructor(Actor actor) {
+        actor.fail();
     }
 }
 
@@ -10055,26 +10066,78 @@ contract SymbolicActor is Test {
     function checkDeployCodeKnown(address account) public {
         assert(etched(account).deployCode() != vm.computeCreateAddress(KNOWN, 0));
     }
+
+    function checkExpectedReverter(address account) public {
+        Actor actor = etched(account);
+        vm.expectRevert(account);
+        actor.fail();
+        vm.expectRevert(account);
+        new Failing(actor);
+    }
+
+    function checkExpectedCreatedReverter(bytes32 salt) public {
+        bytes32 codeHash = keccak256(abi.encodePacked(type(Failing).creationCode, uint256(0)));
+        vm.expectRevert(vm.computeCreate2Address(salt, codeHash, address(this)));
+        new Failing{salt: salt}(Actor(address(0)));
+    }
+
+    // A run that `vm.assumeNoRevert` rejects sees other revert data.
+    function checkAssumedReverter(address account) public {
+        Actor actor = etched(account);
+        vm.assumeNoRevert(VmSafe.PotentialRevert(KNOWN, false, "failed"));
+        (, bytes memory data) = address(actor).call(abi.encodeCall(Actor.fail, ()));
+        assert(keccak256(data) == keccak256(abi.encodeWithSignature("Error(string)", "failed")));
+    }
+
+    function checkAssumedReverterFixedLater(address account) public {
+        Actor other = new Actor();
+        Actor actor = etched(account);
+        vm.assumeNoRevert(VmSafe.PotentialRevert(KNOWN, false, "failed"));
+        try new Failing(actor) {} catch {}
+        vm.assume(account == KNOWN);
+        (, bytes memory data) = address(other).call(abi.encodeCall(Actor.fail, ()));
+        assert(keccak256(data) == keccak256(abi.encodeWithSignature("Error(string)", "failed")));
+    }
+
+    function deployFailing(Actor actor) external {
+        vm.expectRevert(KNOWN);
+        vm.deployCode("SymbolicActor.t.sol:Failing", abi.encode(actor));
+    }
+
+    function checkReverterMessage(address account) public {
+        Actor actor = etched(account);
+        try this.deployFailing(actor) {} catch (bytes memory data) {
+            string memory message = string.concat(
+                "Reverter != expected reverter: ", vm.toString(address(1 << 20)), " != ", vm.toString(KNOWN)
+            );
+            assert(keccak256(data) != keccak256(abi.encodeWithSignature("CheatcodeError(string)", message)));
+        }
+    }
 }
 "#,
     );
 
     assert_symbolic(cmd.args(symbolic_contract("^SymbolicActor$"))).failure().stdout_eq(str![[r#"
 ...
-Ran 12 tests for test/SymbolicActor.t.sol:SymbolicActor
+Ran 17 tests for test/SymbolicActor.t.sol:SymbolicActor
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: ambiguous symbolic vm.assumeNoRevert match] checkAssumedReverter(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xb8a9ccdc0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkAssumedReverterFixedLater(address) ([METRICS])
 [PASS] checkCreate(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: created address that may equal an account's address without a hashed preimage] checkCreate2Known(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x59c31a080000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkCreateKnown(address) ([METRICS])
 [PASS] checkCreatedEmitter(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode creator] checkDeployCodeKnown(address) ([METRICS])
+[PASS] checkExpectedCreatedReverter(bytes32) ([METRICS])
 [PASS] checkExpectedEmitter(address) ([METRICS])
+[PASS] checkExpectedReverter(address) ([METRICS])
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0x9dd115c90000000000000000000000000000000000000000000000000000000000000005 args=[0x0000000000000000000000000000000000000000000000000000000000000005]] checkForbiddenCreatedEmitter(bytes32) ([METRICS])
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0xd91f9d7e0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkForbiddenEmitter(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkForbiddenPredictedEmitter(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x51f616ae0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkRecordedEmitter(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getRecordedLogsJson emitter] checkRecordedEmitterJson(address) ([METRICS])
 [PASS] checkRecordedEmitterJsonFixedLater(address) ([METRICS])
-Suite result: FAILED. 4 passed; 8 failed; 0 skipped; [ELAPSED]
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert mismatch data] checkReverterMessage(address) ([METRICS])
+Suite result: FAILED. 6 passed; 11 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

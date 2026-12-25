@@ -730,12 +730,12 @@ pub(crate) struct PathState {
     /// this frame cannot set another. Storage hook callbacks start without it, as Forge sets the
     /// pending expectation aside while they run.
     pub(crate) outer_expected_revert: bool,
-    /// Account of the first call, or reverting CREATE, that failed in or below this frame since
+    /// Address of the first call, or reverting CREATE, that failed in or below this frame since
     /// it was entered or since its last `vm.expectRevert`, which Forge reports as the reverter.
-    pub(crate) first_failed_callee: Option<Address>,
-    /// Account of the first call that reverted in or below this frame since it was entered,
+    pub(crate) first_failed_callee: Option<SymExpr>,
+    /// Address of the first call that reverted in or below this frame since it was entered,
     /// which Forge reports as the `vm.assumeNoRevert` reverter.
-    pub(crate) first_reverted_callee: Option<Address>,
+    pub(crate) first_reverted_callee: Option<SymExpr>,
     /// Account of the first call that reverted anywhere in the run, also in a storage hook
     /// callback, which Forge's inspector stack reports as the reverter for
     /// `fuzz.fail_on_revert`.
@@ -2690,11 +2690,11 @@ impl ExpectedRevert {
     /// Returns the reverter that Forge reports for a failed call: the call itself, `callee`, for
     /// a revert expected more than once, otherwise the first call that failed since
     /// `vm.expectRevert`.
-    pub(crate) const fn reverted_by(
+    pub(crate) const fn reverted_by<'a>(
         &self,
-        callee: Option<Address>,
-        first_failed_callee: Option<Address>,
-    ) -> Option<Address> {
+        callee: Option<&'a SymExpr>,
+        first_failed_callee: Option<&'a SymExpr>,
+    ) -> Option<&'a SymExpr> {
         if self.count > 1 { callee } else { first_failed_callee }
     }
 
@@ -2706,7 +2706,7 @@ impl ExpectedRevert {
     pub(crate) fn match_condition(
         &self,
         cx: &mut SymCx,
-        reverter: Option<Address>,
+        reverter: Option<&SymExpr>,
         return_data: &SymReturnData,
     ) -> Option<SymBoolExpr> {
         let mut conditions = Vec::new();
@@ -2714,7 +2714,7 @@ impl ExpectedRevert {
         if let Some(expected_reverter) = &self.reverter
             && let Some(reverter) = reverter
         {
-            conditions.push(expected_reverter.address_match_condition(cx, reverter));
+            conditions.push(expected_reverter.same_address_condition(cx, reverter));
         }
         match &self.data {
             ExpectedRevertData::Any => {}
@@ -2764,10 +2764,10 @@ impl ExpectedRevert {
 
     /// Returns the error Forge reverts with when a frame ending with `status` and `retdata`, first
     /// failing in `reverted_by`, does not meet this expectation, `Some(None)` when it does, or
-    /// `None` when the expectation is symbolic.
+    /// `None` when the expectation, or the address it is compared with, is symbolic.
     pub(crate) fn mismatch_error(
         &self,
-        reverted_by: Option<Address>,
+        reverted_by: Option<&SymExpr>,
         status: InstrStop,
         retdata: &Bytes,
         known_contracts: &Option<ContractsByArtifact>,
@@ -2780,6 +2780,13 @@ impl ExpectedRevert {
         let reverter = match &self.reverter {
             Some(reverter) => Some(word_to_address(reverter.as_const()?)),
             None => None,
+        };
+        // Without an expected reverter, Forge does not read the actual one.
+        let reverted_by = match reverted_by {
+            Some(reverted_by) if reverter.is_some() => {
+                Some(word_to_address(reverted_by.as_const()?))
+            }
+            _ => None,
         };
         Some(expect_revert_mismatch(
             reason,
@@ -2811,7 +2818,7 @@ pub(crate) enum ExpectedRevertData {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AssumeNoRevert {
     pub(crate) filters: Option<Vec<ExpectedRevert>>,
-    pub(crate) reverted_by: Option<Address>,
+    pub(crate) reverted_by: Option<SymExpr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4515,7 +4522,7 @@ impl SymbolicWorld {
     }
 
     /// Returns the word of `address`: the symbolic one it stands for, or its own.
-    fn word_for_address(&self, cx: &mut SymCx, address: Address) -> SymExpr {
+    pub(crate) fn word_for_address(&self, cx: &mut SymCx, address: Address) -> SymExpr {
         self.symbolic_word_for_address(address)
             .unwrap_or_else(|| SymExpr::constant(cx, address_word(address)))
     }

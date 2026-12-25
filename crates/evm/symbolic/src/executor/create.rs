@@ -288,7 +288,8 @@ impl SymbolicExecutor {
         for mut outcome in outcomes {
             // Forge records a CREATE as the reverter only when it reverts, not when it halts, such
             // as on the runtime code checks below.
-            let failed_callee = matches!(outcome.status, CallStatus::Revert).then_some(created);
+            let failed_callee =
+                matches!(outcome.status, CallStatus::Revert).then(|| created_word.clone());
             let runtime = &outcome.state.frame.return_data;
             let spec_id = executor.spec_id;
             if matches!(outcome.status, CallStatus::Success)
@@ -311,7 +312,7 @@ impl SymbolicExecutor {
                 state,
                 &failure_world,
                 outcome,
-                failed_callee,
+                failed_callee.as_ref(),
                 None,
             )? {
                 JoinedCallOutcome::Failure(mut parent) => {

@@ -434,11 +434,12 @@ pub(crate) fn revert_cheatcode_call(
     out_size: &BoundedCopySize,
     return_data: SymReturnData,
 ) -> Result<(), SymbolicError> {
-    state.first_failed_callee.get_or_insert(CHEATCODE_ADDRESS);
-    state.first_reverted_callee.get_or_insert(CHEATCODE_ADDRESS);
+    let vm = SymExpr::constant(cx, address_word(CHEATCODE_ADDRESS));
+    state.first_failed_callee.get_or_insert_with(|| vm.clone());
+    state.first_reverted_callee.get_or_insert_with(|| vm.clone());
     state.reverter.get_or_insert(CHEATCODE_ADDRESS);
     if let Some(assumption) = &mut state.assume_no_revert_next_call {
-        assumption.reverted_by.get_or_insert(CHEATCODE_ADDRESS);
+        assumption.reverted_by.get_or_insert(vm);
     }
     state.return_data = return_data;
     state.copy_call_output_offset(cx, out_offset, out_size)?;
