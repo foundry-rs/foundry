@@ -549,11 +549,10 @@ impl SymbolicExecutor {
         let inherited_prank = state.callers();
         state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
         let (creator, creator_word, pranked_origin) = state.prank_for_next_call(&mut self.cx);
-        if creator != state.address
-            && state.constrained_word(&mut self.cx, &creator_word).map(word_to_address)
-                != Some(creator)
+        // The address below derives from a concrete creator.
+        if state.constrained_word(&mut self.cx, &creator_word).map(word_to_address) != Some(creator)
         {
-            return Err(SymbolicError::Unsupported("symbolic vm.deployCode prank"));
+            return Err(SymbolicError::Unsupported("symbolic vm.deployCode creator"));
         }
         let initcode = if let Some(args) = constructor_args.as_concrete_slice() {
             SymCode::concrete(&mut self.cx, [artifact.as_slice(), args].concat())

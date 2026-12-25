@@ -1501,7 +1501,7 @@ Ran 36 tests for test/SymbolicCreate2Preimage.t.sol:SymbolicCreate2Preimage
 [PASS] checkDistinctSalts(bytes32,bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkEtchedLiteral(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkEtchedTarget(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution [..]] checkFactoryChild(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFactoryChild(bytes32) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: [..]] checkFailedDeployHasCode(bytes32,bytes32) ([METRICS])
 [PASS] checkFailedDeployKeepsCode(bytes32,bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution [..]] checkFundedTarget(uint256) ([METRICS])

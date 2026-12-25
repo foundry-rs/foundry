@@ -183,10 +183,7 @@ impl SymbolicExecutor {
 
         // A create that fails before this point leaves no address behind.
         let (created_word, created) = match kind {
-            CreateKind::Create => {
-                let address = creator.create(nonce);
-                (SymExpr::constant(&mut self.cx, address_word(address)), address)
-            }
+            CreateKind::Create => create_address_word(&mut self.cx, state, creator, nonce),
             CreateKind::Create2 => create2_address_word(
                 &mut self.cx,
                 state,
@@ -217,6 +214,7 @@ impl SymbolicExecutor {
             executor,
             &created_word,
             created,
+            matches!(kind, CreateKind::Create).then_some(creator),
         )?;
         let mut failures = Vec::new();
         let mut collides = false;
@@ -226,10 +224,10 @@ impl SymbolicExecutor {
             let mut failure = state.clone();
             failure.constraints.push(collision);
             if self.is_sat_with_state(state, &failure.constraints)? {
-                // A CREATE2 succeeds at an account that holds only a balance and keeps it, which
+                // A creation succeeds at an account that holds only a balance and keeps it, which
                 // the created account does not model.
                 if !failure_world.has_code_or_nonce(&mut self.cx, executor, account)? {
-                    self.defer_incomplete("CREATE2 at an address that may already hold a balance");
+                    self.defer_incomplete("creation at an address that may already hold a balance");
                     continue;
                 }
                 collides = true;

@@ -1977,7 +1977,7 @@ impl PathState {
         Ok(())
     }
 
-    /// Makes the address word `word` of a CREATE2 that collided with the account at `account`
+    /// Makes the address word `word` of a creation that collided with the account at `account`
     /// name that account, as this path's constraints equate their addresses.
     pub(crate) fn alias_collided_address(
         &mut self,
@@ -1990,7 +1990,7 @@ impl PathState {
             // A concrete address names its own account, so the contract would have to move off
             // its placeholder, and reads of the concrete address may already have seen it empty.
             return Err(SymbolicError::Unsupported(
-                "CREATE2 at a concrete address colliding with a contract at a symbolic address",
+                "creation at a concrete address colliding with a contract at a symbolic address",
             ));
         }
         Ok(())
@@ -4037,8 +4037,9 @@ impl SymbolicWorld {
             })
     }
 
-    /// Allocates or looks up the representative account for a `CREATE2` address word, whose
-    /// collisions with existing accounts are handled separately via `hashed_address_collisions`.
+    /// Allocates or looks up the representative account for the address word of a contract about
+    /// to be created, whose collisions with existing accounts are handled separately via
+    /// `hashed_address_collisions`.
     pub(crate) fn create2_symbolic_address_slot(&mut self, expr: SymExpr) -> Address {
         self.insert_symbolic_address_slot(expr)
     }
@@ -4200,13 +4201,15 @@ impl SymbolicWorld {
     /// Returns each other account the run created or gave code, a nonce, or a balance, or a
     /// CREATE2 in setup created, other than `address`, with the condition under which the address
     /// word `expr`, the low 160 bits of a Keccak hash or a constant, names it: one at the low 160
-    /// bits of a hash, or one at a concrete address whose hash preimage the run recorded.
+    /// bits of a hash, or one at a concrete address whose hash preimage the run recorded. The
+    /// `creator` of a CREATE, whose own address `expr` hashes, is assumed to be at another one.
     pub(crate) fn hashed_address_collisions(
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
         expr: &SymExpr,
         address: Address,
+        creator: Option<Address>,
     ) -> Result<Vec<(SymBoolExpr, Address)>, SymbolicError> {
         // Accounts the test gave code, a nonce, or a balance, as with `vm.etch`, are taken too.
         let mut candidates = self
@@ -4228,7 +4231,7 @@ impl SymbolicWorld {
         // size, may name any address, so a collision with it can be neither ruled out nor built.
         let opaque = |word: &SymExpr| word.address_keccak().is_none() && word.as_const().is_none();
         const UNHASHED_COLLISION: SymbolicError = SymbolicError::Unsupported(
-            "CREATE2 address that may equal an account's address without a hashed preimage",
+            "created address that may equal an account's address without a hashed preimage",
         );
         let mut conditions = Vec::new();
         for account in candidates {
@@ -4236,7 +4239,10 @@ impl SymbolicWorld {
                 .balances
                 .get(&account)
                 .is_some_and(|balance| balance.as_const() != Some(U256::ZERO));
-            if account == address || !(funded || self.has_code_or_nonce(cx, executor, account)?) {
+            if account == address
+                || Some(account) == creator
+                || !(funded || self.has_code_or_nonce(cx, executor, account)?)
+            {
                 continue;
             }
             let word = self.symbolic_word_for_address(account);
@@ -4258,8 +4264,8 @@ impl SymbolicWorld {
                 None
             };
             if let Some(other) = other {
-                // A constant without a recorded preimage, such as a CREATE address, stays apart
-                // from a hashed address, as below.
+                // A constant of unknown origin, such as a CREATE address, stays apart from a
+                // hashed address, as below.
                 if other.is_some_and(|value| cx.concrete_keccak_with_address(value).is_none())
                     && !chosen()?
                 {

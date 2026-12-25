@@ -729,7 +729,7 @@ fn congruence_bytes_eq(
 }
 
 fn congruence_word_at(cx: &mut SymCx, bytes: &[SymExpr]) -> Option<SymExpr> {
-    SymExpr::word_of_bytes(cx, bytes)
+    SymExpr::word_of_bytes(cx, bytes, 32)
         .or_else(|| word_from_extracted_bytes(cx, bytes))
         .or_else(|| low_masked_word_from_extracted_bytes(cx, bytes))
 }

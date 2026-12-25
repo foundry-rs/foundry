@@ -9913,8 +9913,8 @@ Suite result: FAILED. 10 passed; 12 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
-// An account at a symbolic address emits logs as that address, so an expectation on a concrete
-// address sees them where the two addresses are equal.
+// An account at a symbolic address emits logs and creates contracts as that address, so an
+// expectation on a concrete address sees them where the two addresses are equal.
 #[forgetest_init]
 fn symbolic_accounts_act_as_their_symbolic_address(prj: _, cmd: _) {
     prj.add_test(
@@ -9922,11 +9922,25 @@ fn symbolic_accounts_act_as_their_symbolic_address(prj: _, cmd: _) {
         r#"
 import "forge-std/Test.sol";
 
+contract Child {}
+
 contract Actor {
     event Acted();
 
     function act() external {
         emit Acted();
+    }
+
+    function create() external returns (address) {
+        return address(new Child());
+    }
+
+    function create2() external returns (address) {
+        return address(new Child{salt: 0}());
+    }
+
+    function deployCode() external returns (address) {
+        return Vm(address(uint160(uint256(keccak256("hevm cheat code"))))).deployCode("SymbolicActor.t.sol:Child");
     }
 }
 
@@ -10019,14 +10033,40 @@ contract SymbolicActor is Test {
         emit Acted();
         actor.act();
     }
+
+    function checkCreate(address account) public {
+        Actor actor = etched(account);
+        assert(actor.create() == vm.computeCreateAddress(account, 0));
+        assert(actor.create() == address(uint160(uint256(keccak256(abi.encodePacked(hex"d694", account, hex"01"))))));
+        vm.setNonce(account, 0x80);
+        assert(actor.create() == address(uint160(uint256(keccak256(abi.encodePacked(hex"d794", account, hex"8180"))))));
+    }
+
+    function checkCreateKnown(address account) public {
+        assert(etched(account).create() != vm.computeCreateAddress(KNOWN, 0));
+    }
+
+    function checkCreate2Known(address account) public {
+        etched(account).create2();
+        address known = vm.computeCreate2Address(0, keccak256(type(Child).creationCode), KNOWN);
+        assert(known.code.length == 0);
+    }
+
+    function checkDeployCodeKnown(address account) public {
+        assert(etched(account).deployCode() != vm.computeCreateAddress(KNOWN, 0));
+    }
 }
 "#,
     );
 
     assert_symbolic(cmd.args(symbolic_contract("^SymbolicActor$"))).failure().stdout_eq(str![[r#"
 ...
-Ran 8 tests for test/SymbolicActor.t.sol:SymbolicActor
+Ran 12 tests for test/SymbolicActor.t.sol:SymbolicActor
+[PASS] checkCreate(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: created address that may equal an account's address without a hashed preimage] checkCreate2Known(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x59c31a080000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkCreateKnown(address) ([METRICS])
 [PASS] checkCreatedEmitter(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode creator] checkDeployCodeKnown(address) ([METRICS])
 [PASS] checkExpectedEmitter(address) ([METRICS])
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0x9dd115c90000000000000000000000000000000000000000000000000000000000000005 args=[0x0000000000000000000000000000000000000000000000000000000000000005]] checkForbiddenCreatedEmitter(bytes32) ([METRICS])
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0xd91f9d7e0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkForbiddenEmitter(address) ([METRICS])
@@ -10034,7 +10074,7 @@ Ran 8 tests for test/SymbolicActor.t.sol:SymbolicActor
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x51f616ae0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkRecordedEmitter(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getRecordedLogsJson emitter] checkRecordedEmitterJson(address) ([METRICS])
 [PASS] checkRecordedEmitterJsonFixedLater(address) ([METRICS])
-Suite result: FAILED. 3 passed; 5 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 4 passed; 8 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
