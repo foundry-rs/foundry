@@ -6680,8 +6680,8 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 // Like Forge, an unmet `vm.expectRevert` makes the next call revert with a cheatcode error that
 // the caller may catch, and a call that succeeded keeps its state changes.
 // Like Forge, a matched `vm.expectRevert` compares reasons by raw bytes or by the message of
-// `Error(string)`, matches `bytes4` exactly, and returns Forge's dummy call output and CREATE
-// address.
+// `Error(string)`, whatever follows it, matches `bytes4` exactly, and returns Forge's dummy call
+// output and CREATE address.
 // Like Forge, the reverter of a `vm.expectRevert` is the first call or reverting CREATE that failed
 // below it, even when that failure was caught, or the call itself when a count is expected. A
 // DELEGATECALL reverts as the caller, a halting CREATE leaves no reverter to check, and a halting
@@ -6843,6 +6843,12 @@ contract MatchToken {
     function failEmpty() external pure {
         revert("");
     }
+
+    function failWith(bytes memory data) external pure {
+        assembly {
+            revert(add(data, 32), mload(data))
+        }
+    }
 }
 
 contract MatchBadCtor {
@@ -6876,6 +6882,30 @@ contract SymbolicExpectRevertMatch is Test {
         MatchToken token = new MatchToken();
         vm.expectPartialRevert(MatchToken.Unauthorized.selector);
         token.deny();
+    }
+
+    function checkTrailingData(uint256 data) public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(bytes("boom"));
+        token.failWith(abi.encodePacked(abi.encodeWithSignature("Error(string)", "boom"), data));
+    }
+
+    function checkTrailingDataWrongReason(uint256 data) public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(bytes("boom"));
+        token.failWith(abi.encodePacked(abi.encodeWithSignature("Error(string)", "bang"), data));
+    }
+
+    function checkReasonAtOtherOffset() public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(bytes("boom"));
+        token.failWith(abi.encodePacked(bytes4(0x08c379a0), uint256(64), uint256(0), uint256(4), bytes32("boom")));
+    }
+
+    function checkUnpaddedReason(bytes4 reason) public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(abi.encodePacked(reason));
+        token.failWith(abi.encodePacked(bytes4(0x08c379a0), uint256(32), uint256(4), reason));
     }
 
     function checkMatchedCallOutput() public {
@@ -7433,14 +7463,18 @@ Ran 11 tests for test/SymbolicExpectRevertUnmet.t.sol:SymbolicExpectRevertUnmet
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrongReasonPayload() ([METRICS])
 Suite result: FAILED. 5 passed; 6 failed; 0 skipped; [ELAPSED]
 
-Ran 6 tests for test/SymbolicExpectRevertMatch.t.sol:SymbolicExpectRevertMatch
+Ran 10 tests for test/SymbolicExpectRevertMatch.t.sol:SymbolicExpectRevertMatch
 [PASS] checkEmptyReason() ([METRICS])
 [PASS] checkMatchedCallOutput() ([METRICS])
 [PASS] checkMatchedCreateAddress() ([METRICS])
 [PASS] checkPartialSelector() ([METRICS])
+[PASS] checkReasonAtOtherOffset() ([METRICS])
 [FAIL: Error != expected error: Unauthorized(0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496) != custom error 0x8e4a23d6; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSelectorWithArgs() ([METRICS])
 [PASS] checkStringReason(uint256) ([METRICS])
-Suite result: FAILED. 5 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkTrailingData(uint256) ([METRICS])
+[FAIL: Error != expected error: bang != boom; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTrailingDataWrongReason(uint256) ([METRICS])
+[PASS] checkUnpaddedReason(bytes4) ([METRICS])
+Suite result: FAILED. 8 passed; 2 failed; 0 skipped; [ELAPSED]
 
 Ran 17 tests for test/SymbolicExpectRevertReverter.t.sol:SymbolicExpectRevertReverter
 [PASS] checkCaughtInner() ([METRICS])
@@ -8042,6 +8076,10 @@ contract SymbolicAssumeNoRevertFilterTarget {
     function anyExpected(uint256 x) external pure {
         revert Expected(x);
     }
+
+    function message() external pure {
+        revert("message");
+    }
 }
 
 contract SymbolicAssumeNoRevertRevertingCreate {
@@ -8187,6 +8225,32 @@ contract SymbolicAssumeNoRevertFilters is Test {
         assertTrue(ok);
     }
 
+    // Like Forge, a partial match compares only the selector.
+    function checkAssumeNoRevertPartialDataCaughtFails(uint256 x) public {
+        symbolicVm.assume(x != 8);
+        symbolicVm.assumeNoRevert(SymbolicVm.PotentialRevert({
+            reverter: address(target),
+            partialMatch: true,
+            revertData: abi.encodeWithSelector(Expected.selector, uint256(8))
+        }));
+
+        (, bytes memory data) =
+            address(target).call(abi.encodeWithSelector(target.anyExpected.selector, x));
+        assertTrue(keccak256(data) != keccak256("FOUNDRY::ASSUME"));
+    }
+
+    // Like Forge, a partial match also accepts the whole message of a string reason.
+    function checkAssumeNoRevertPartialMessageCaughtFails(uint256) public {
+        symbolicVm.assumeNoRevert(SymbolicVm.PotentialRevert({
+            reverter: address(target),
+            partialMatch: true,
+            revertData: bytes("message")
+        }));
+
+        (, bytes memory data) = address(target).call(abi.encodeCall(target.message, ()));
+        assertTrue(keccak256(data) != keccak256("FOUNDRY::ASSUME"));
+    }
+
     // Like Forge, the filter names the first contract that reverted inside the call, not the callee.
     function filterNestedRevert(address reverter) internal {
         bytes memory reason = abi.encodeWithSelector(Expected.selector, uint256(7));
@@ -8269,18 +8333,20 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("^checkAssumeNoRevert(Caught|FilteredCaught|NestedReverterFilterCaught|WrongData|WrongReverter)Fails\\(")))
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("^checkAssumeNoRevert(Caught|FilteredCaught|NestedReverterFilterCaught|PartialDataCaught|PartialMessageCaught|WrongData|WrongReverter)Fails\\(")))
     .failure()
     .stdout_eq(
         str![[r#"
 ...
-Ran 5 tests for test/SymbolicAssumeNoRevertFilters.t.sol:SymbolicAssumeNoRevertFilters
+Ran 7 tests for test/SymbolicAssumeNoRevertFilters.t.sol:SymbolicAssumeNoRevertFilters
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertCaughtFails(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertFilteredCaughtFails(uint256) ([METRICS])
 [FAIL: assertion failed: 0x464f554e4452593a3a415353554d45 != 0x080982c60000000000000000000000000000000000000000000000000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertNestedReverterFilterCaughtFails(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertPartialDataCaughtFails(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertPartialMessageCaughtFails(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertWrongDataFails(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertWrongReverterFails(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 5 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]
         .unordered(),

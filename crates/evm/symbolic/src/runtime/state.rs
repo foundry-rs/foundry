@@ -2713,6 +2713,16 @@ impl ExpectedRevert {
         reverter: Option<Address>,
         return_data: &SymReturnData,
     ) -> Option<SymBoolExpr> {
+        // Concrete data goes through Forge's own check, which decodes any encoding of a string
+        // reason. Its result for empty data depends on how the call ended, so that data is
+        // compared below.
+        if return_data.len_word.as_const().is_some_and(|len| !len.is_zero())
+            && let Ok(data) = return_data.read_concrete(cx, "symbolic revert data")
+            && let Some(mismatch) =
+                self.mismatch_error(reverter, InstrStop::Revert, &data.into(), &None)
+        {
+            return mismatch.is_none().then(|| SymBoolExpr::constant(cx, true));
+        }
         let mut conditions = Vec::new();
         // Like Forge, skip the reverter check when no failing call or reverting CREATE was seen.
         if let Some(expected_reverter) = &self.reverter
@@ -2722,38 +2732,32 @@ impl ExpectedRevert {
         }
         match &self.data {
             ExpectedRevertData::Any => {}
-            ExpectedRevertData::Prefix(prefix) => {
-                if return_data.len() < prefix.len() {
-                    return None;
-                }
-                let prefix_len = SymExpr::constant(cx, U256::from(prefix.len()));
-                conditions.push(SymBoolExpr::cmp_word_expr(
-                    cx,
-                    SymCmpOp::Uge,
-                    &return_data.len_word,
-                    prefix_len,
-                ));
-                conditions.extend((0..prefix.len()).map(|offset| {
-                    let expected = prefix.byte(cx, offset);
-                    let actual = return_data.byte(cx, offset);
-                    SymBoolExpr::eq(cx, actual, expected)
-                }));
-            }
-            ExpectedRevertData::Exact(data) => {
+            ExpectedRevertData::Prefix(data) | ExpectedRevertData::Exact(data) => {
+                // Like Forge, a partial match compares only the first 4 bytes.
+                let raw = match &self.data {
+                    ExpectedRevertData::Prefix(data) if data.len() >= 4 => {
+                        (SymCmpOp::Uge, data.slice_concrete(cx, 0, 4))
+                    }
+                    _ => (SymCmpOp::Eq, data.clone()),
+                };
                 // Like Forge, also accept the expected bytes as the message of canonical
-                // `Error(string)` or `CheatcodeError(string)` revert data.
+                // `Error(string)` or `CheatcodeError(string)` revert data, whatever follows the
+                // message, even in place of its padding.
                 let message = SymbolicAbiValue::String { bytes: data.clone() };
-                let message = encode_sequence(cx, [&message]);
-                let mut candidates = vec![data.clone()];
+                let message =
+                    encode_sequence(cx, [&message]).slice_concrete(cx, 0, 64 + data.len());
+                let mut candidates = vec![raw];
                 for selector in [Revert::SELECTOR, Vm::CheatcodeError::SELECTOR] {
                     let selector = SymBytes::concrete(cx, selector.to_vec());
-                    candidates.push(SymBytes::concat(cx, [selector, message.clone()]));
+                    let candidate = SymBytes::concat(cx, [selector, message.clone()]);
+                    candidates.push((SymCmpOp::Uge, candidate));
                 }
                 let mut matches = Vec::new();
-                for candidate in candidates {
+                for (len_op, candidate) in candidates {
                     if let Some(bytes_match) = return_data.bytes.prefix_condition(cx, &candidate) {
                         let len = SymExpr::constant(cx, U256::from(candidate.len()));
-                        let len_match = SymBoolExpr::eq(cx, return_data.len_word.clone(), len);
+                        let len_match =
+                            SymBoolExpr::cmp_word_expr(cx, len_op, &return_data.len_word, len);
                         matches.push(SymBoolExpr::and(cx, vec![len_match, bytes_match]));
                     }
                 }
