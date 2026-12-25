@@ -53,14 +53,11 @@ pub mod json_string_opt {
         D: Deserializer<'de>,
         T: DeserializeOwned,
     {
-        if let Some(s) = Option::<String>::deserialize(deserializer)? {
-            if s.is_empty() {
-                return Ok(None);
-            }
-            let value = serde_json::Value::String(s);
-            serde_json::from_value(value).map_err(de::Error::custom).map(Some)
-        } else {
-            Ok(None)
+        match Option::<String>::deserialize(deserializer)? {
+            Some(s) if !s.is_empty() => serde_json::from_value(serde_json::Value::String(s))
+                .map_err(de::Error::custom)
+                .map(Some),
+            _ => Ok(None),
         }
     }
 }
@@ -91,10 +88,7 @@ pub mod empty_json_object_opt {
         T: DeserializeOwned,
     {
         let json = serde_json::Value::deserialize(deserializer)?;
-        if json.is_null() {
-            return Ok(None);
-        }
-        if json.as_object().map(|obj| obj.is_empty()).unwrap_or_default() {
+        if json.is_null() || json.as_object().is_some_and(|obj| obj.is_empty()) {
             return Ok(None);
         }
         serde_json::from_value(json).map_err(de::Error::custom).map(Some)
@@ -240,12 +234,6 @@ pub mod tuple_vec_map {
             marker: PhantomData<Vec<(K, V)>>,
         }
 
-        impl<K, V> TupleVecMapVisitor<K, V> {
-            pub const fn new() -> Self {
-                Self { marker: PhantomData }
-            }
-        }
-
         impl<'de, K, V> Visitor<'de> for TupleVecMapVisitor<K, V>
         where
             K: Deserialize<'de>,
@@ -278,7 +266,7 @@ pub mod tuple_vec_map {
             }
         }
 
-        deserializer.deserialize_map(TupleVecMapVisitor::new())
+        deserializer.deserialize_map(TupleVecMapVisitor { marker: PhantomData })
     }
 }
 

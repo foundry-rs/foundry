@@ -82,11 +82,8 @@ impl Cheatcode for sign_0Call {
 
 impl Cheatcode for signWithNonceUnsafeCall {
     fn apply_context_free(&self) -> Result {
-        let pk: U256 = self.privateKey;
-        let digest: B256 = self.digest;
-        let nonce: U256 = self.nonce;
-        let sig: alloy_primitives::Signature = sign_with_nonce(&pk, &digest, &nonce)?;
-        Ok(encode_full_sig(sig))
+        let Self { privateKey, digest, nonce } = self;
+        Ok(encode_full_sig(sign_with_nonce(privateKey, digest, nonce)?))
     }
 }
 
@@ -220,13 +217,7 @@ impl Cheatcode for rememberKeys_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { mnemonic, derivationPath, count } = self;
         let wallets = derive_wallets::<English>(mnemonic, derivationPath, *count)?;
-        let mut addresses = Vec::<Address>::with_capacity(wallets.len());
-        for wallet in wallets {
-            let addr = inject_wallet(state, wallet);
-            addresses.push(addr);
-        }
-
-        Ok(addresses.abi_encode())
+        Ok(inject_wallets(state, wallets))
     }
 }
 
@@ -234,13 +225,7 @@ impl Cheatcode for rememberKeys_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { mnemonic, derivationPath, language, count } = self;
         let wallets = derive_wallets_str(mnemonic, derivationPath, language, *count)?;
-        let mut addresses = Vec::<Address>::with_capacity(wallets.len());
-        for wallet in wallets {
-            let addr = inject_wallet(state, wallet);
-            addresses.push(addr);
-        }
-
-        Ok(addresses.abi_encode())
+        Ok(inject_wallets(state, wallets))
     }
 }
 
@@ -248,6 +233,11 @@ fn inject_wallet(state: &mut CheatcodesCore, wallet: PrivateKeySigner) -> Addres
     let address = wallet.address();
     state.wallets().add_local_signer(wallet);
     address
+}
+
+/// Adds `wallets` as signers, returning their ABI-encoded addresses.
+fn inject_wallets(state: &mut CheatcodesCore, wallets: Vec<PrivateKeySigner>) -> Vec<u8> {
+    wallets.into_iter().map(|wallet| inject_wallet(state, wallet)).collect::<Vec<_>>().abi_encode()
 }
 
 impl Cheatcode for sign_1Call {
@@ -333,12 +323,7 @@ impl Cheatcode for signP256Call {
 impl Cheatcode for publicKeyP256Call {
     fn apply_context_free(&self) -> Result {
         let Self { privateKey } = self;
-        let pub_key =
-            parse_private_key_p256(privateKey)?.verifying_key().as_affine().to_encoded_point(false);
-        let pub_key_x = U256::from_be_bytes((*pub_key.x().unwrap()).into());
-        let pub_key_y = U256::from_be_bytes((*pub_key.y().unwrap()).into());
-
-        Ok((pub_key_x, pub_key_y).abi_encode())
+        Ok(p256_public_key(&parse_private_key_p256(privateKey)?).abi_encode())
     }
 }
 
@@ -490,11 +475,7 @@ fn encode_compact_sig(sig: alloy_primitives::Signature) -> Vec<u8> {
 }
 
 fn sign(private_key: &U256, digest: &B256) -> Result<alloy_primitives::Signature> {
-    // The `ecrecover` precompile does not use EIP-155. No chain ID is needed.
-    let wallet = parse_wallet(private_key)?;
-    let sig = wallet.sign_hash_sync(digest)?;
-    debug_assert_eq!(sig.recover_address_from_prehash(digest)?, wallet.address());
-    Ok(sig)
+    sign_hash(&parse_wallet(private_key)?, digest)
 }
 
 fn sign_cached(
@@ -502,11 +483,14 @@ fn sign_cached(
     private_key: &U256,
     digest: &B256,
 ) -> Result<alloy_primitives::Signature> {
-    with_private_key_signer(state, private_key, |wallet| {
-        let sig = wallet.sign_hash_sync(digest)?;
-        debug_assert_eq!(sig.recover_address_from_prehash(digest)?, wallet.address());
-        Ok(sig)
-    })
+    with_private_key_signer(state, private_key, |wallet| sign_hash(wallet, digest))
+}
+
+fn sign_hash(wallet: &PrivateKeySigner, digest: &B256) -> Result<alloy_primitives::Signature> {
+    // The `ecrecover` precompile does not use EIP-155. No chain ID is needed.
+    let sig = wallet.sign_hash_sync(digest)?;
+    debug_assert_eq!(sig.recover_address_from_prehash(digest)?, wallet.address());
+    Ok(sig)
 }
 
 fn sign_keychain(
@@ -667,25 +651,9 @@ fn sign_with_nonce(
     digest: &B256,
     nonce: &U256,
 ) -> Result<alloy_primitives::Signature> {
-    let d_scalar: Scalar =
-        <Scalar as k256::elliptic_curve::PrimeField>::from_repr(private_key.to_be_bytes().into())
-            .into_option()
-            .ok_or_else(|| fmt_err!("invalid private key scalar"))?;
-    if bool::from(d_scalar.is_zero()) {
-        return Err(fmt_err!("private key cannot be 0"));
-    }
-
-    let k_scalar: Scalar =
-        <Scalar as k256::elliptic_curve::PrimeField>::from_repr(nonce.to_be_bytes().into())
-            .into_option()
-            .ok_or_else(|| fmt_err!("invalid nonce scalar"))?;
-    if bool::from(k_scalar.is_zero()) {
-        return Err(fmt_err!("nonce cannot be 0"));
-    }
-
-    let mut z = [0u8; 32];
-    z.copy_from_slice(digest.as_slice());
-    let z_fb: FieldBytes = FieldBytes::from(z);
+    let d_scalar = nonzero_scalar(private_key, "private key")?;
+    let k_scalar = nonzero_scalar(nonce, "nonce")?;
+    let z_fb = FieldBytes::from(digest.0);
 
     // Hazmat signing using the scalar `d` (SignPrimitive is implemented for `Scalar`)
     // Note: returns (Signature, Option<RecoveryId>)
@@ -843,32 +811,39 @@ fn parse_field_element(value: &U256, name: &str) -> Result<FieldElement> {
         .ok_or_else(|| fmt_err!("invalid secp256k1 {name}"))
 }
 
+/// Parses `value` as a nonzero secp256k1 scalar, naming it `name` in errors.
+fn nonzero_scalar(value: &U256, name: &str) -> Result<Scalar> {
+    let scalar: Scalar =
+        <Scalar as k256::elliptic_curve::PrimeField>::from_repr(value.to_be_bytes().into())
+            .into_option()
+            .ok_or_else(|| fmt_err!("invalid {name} scalar"))?;
+    ensure!(!bool::from(scalar.is_zero()), "{name} cannot be 0");
+    Ok(scalar)
+}
+
 fn reduce_ec_scalar(scalar: &U256) -> Scalar {
     <Scalar as Reduce<K256U256>>::reduce_bytes(&scalar.to_be_bytes().into())
 }
 
 fn encode_affine_point(point: ProjectivePoint) -> Result {
-    if bool::from(point.is_identity()) {
-        return Ok((U256::ZERO, U256::ZERO).abi_encode());
-    }
-
-    let encoded = point.to_affine().to_encoded_point(false);
-    let x = U256::from_be_slice(encoded.x().expect("non-identity point has x coordinate"));
-    let y = U256::from_be_slice(encoded.y().expect("non-identity point has y coordinate"));
-
-    Ok((x, y).abi_encode())
+    Ok(affine_coordinates(point).unwrap_or_default().abi_encode())
 }
 
 fn encode_projective_point(point: ProjectivePoint) -> Result {
-    if bool::from(point.is_identity()) {
-        return Ok((U256::ZERO, U256::ONE, U256::ZERO).abi_encode());
-    }
+    let (x, y, z) = affine_coordinates(point)
+        .map_or((U256::ZERO, U256::ONE, U256::ZERO), |(x, y)| (x, y, U256::ONE));
+    Ok((x, y, z).abi_encode())
+}
 
+/// Returns the affine coordinates of `point`, or `None` for the point at infinity.
+fn affine_coordinates(point: ProjectivePoint) -> Option<(U256, U256)> {
+    if bool::from(point.is_identity()) {
+        return None;
+    }
     let encoded = point.to_affine().to_encoded_point(false);
     let x = U256::from_be_slice(encoded.x().expect("non-identity point has x coordinate"));
     let y = U256::from_be_slice(encoded.y().expect("non-identity point has y coordinate"));
-
-    Ok((x, y, U256::ONE).abi_encode())
+    Some((x, y))
 }
 
 fn validate_private_key<C: ecdsa::PrimeCurve>(private_key: &U256) -> Result<()> {

@@ -116,6 +116,18 @@ contract HelloWorld {
     /// @param a /* unused */ The first value.
     function lineDocWithBlockEnd(uint256 a) external {}
 
+    /**
+     * Reward Claim Methods *
+     */
+    function oneLineDocBlock() external {}
+
+    /**
+     * @notice The amount of shares
+     *  that can be minted is X * exchangeRate / 1e18
+     * fee = a * b
+     */
+    function docBlockTextBeforeStar() external {}
+
     function inlineDocCommentInSignature(uint256 a)
         external
         /**

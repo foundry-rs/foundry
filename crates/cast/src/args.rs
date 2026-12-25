@@ -42,6 +42,7 @@ use foundry_common::{
     abi::{
         abi_decode_calldata, abi_decode_event_data, encode_function_args,
         encode_function_args_packed, encode_function_args_raw, get_error, get_event, get_func,
+        reconstruct_event_params,
     },
     fmt::{
         UIfmt, UIfmtSignatureExt, add_configurable_account_details, format_uint_exp,
@@ -505,17 +506,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 if topics.is_empty() {
                     abi_decode_event_data(&event, &data)?
                 } else {
-                    let decoded = event.decode_log_parts(topics, &data)?;
-                    let mut indexed = decoded.indexed.into_iter();
-                    let mut body = decoded.body.into_iter();
-                    event
-                        .inputs
-                        .iter()
-                        .map(|input| {
-                            if input.indexed { indexed.next() } else { body.next() }
-                                .expect("decoded event has a value for each input")
-                        })
-                        .collect()
+                    reconstruct_event_params(&event, &event.decode_log_parts(topics, &data)?)
                 }
             } else {
                 let data = strip_0x(&data);
