@@ -13,6 +13,7 @@ use foundry_compilers_core::{
     utils::{self, strip_prefix_owned},
 };
 use path_slash::PathBufExt;
+use rayon::prelude::*;
 use semver::Version;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -207,13 +208,13 @@ impl<T> Deref for Artifacts<T> {
     }
 }
 
-impl<T: Serialize> Artifacts<T> {
+impl<T: Serialize + Sync> Artifacts<T> {
     /// Writes all artifacts into the given `artifacts_root` folder
     pub fn write_all(&self) -> Result<()> {
-        for artifact in self.artifact_files() {
-            artifact.write()?;
-        }
-        Ok(())
+        // Large artifacts can be next to each other, so every artifact is a task of its own.
+        let artifacts = self.artifact_files().collect::<Vec<_>>();
+        let results = artifacts.into_par_iter().with_max_len(1).map(ArtifactFile::write);
+        results.find_first(Result::is_err).unwrap_or(Ok(()))
     }
 }
 
@@ -1184,6 +1185,33 @@ mod tests {
 
         assert_artifact::<CompactContractBytecode>();
         assert_artifact::<serde_json::Value>();
+    }
+
+    #[test]
+    fn write_all_returns_the_first_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut artifacts = Artifacts::<serde_json::Value>::default();
+        for i in 0..64 {
+            let source = PathBuf::from(format!("{i:02}.sol"));
+            let source_dir = dir.path().join(&source);
+            // A file blocks the directory of the later artifacts, so another thread fails while
+            // this one still writes the first half.
+            if i > 30 {
+                fs::write(&source_dir, "").unwrap();
+            }
+            let file = ArtifactFile {
+                artifact: Default::default(),
+                file: source_dir.join("C.json"),
+                version: Version::new(0, 8, 30),
+                build_id: String::new(),
+                profile: String::new(),
+            };
+            artifacts.as_mut().entry(source).or_default().insert("C".to_string(), vec![file]);
+        }
+        let first = artifacts.artifact_files().find_map(|file| file.write().err()).unwrap();
+        for _ in 0..8 {
+            assert_eq!(artifacts.write_all().unwrap_err().to_string(), first.to_string());
+        }
     }
 
     #[test]
