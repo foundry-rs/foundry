@@ -568,12 +568,14 @@ impl<'ast> State<'_, 'ast> {
     /// A mapping that breaks indents its body against the enclosing box, so it gets one here.
     /// Other types open their own box.
     fn print_item_ty(&mut self, ty: &'ast ast::Type<'ast>) {
-        let is_mapping = is_mapping_ty(ty);
-        if is_mapping {
+        // `print_ty` prints a comment before the type inside the box, which moves the break of the
+        // box on the next run. Such a type gets no box.
+        let boxed = is_mapping_ty(ty) && self.peek_comment_before(ty.span.lo()).is_none();
+        if boxed {
             self.s.ibox(self.ind);
         }
         self.print_ty(ty);
-        if is_mapping {
+        if boxed {
             self.end();
         }
     }

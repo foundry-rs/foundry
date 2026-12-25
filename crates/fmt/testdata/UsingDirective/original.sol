@@ -10,6 +10,7 @@ using {and as &, or as |, xor as ^, cpl as ~} for Bitmap global;
 using {eq as ==, ne as !=, lt as <, lte as <=, gt as >, gte as >=} for Bitmap global;
 using UsingExampleLibrary for mapping(address owner => mapping(address spender => uint256 allowance));
 using EnumerableMapUpgradeable for EnumerableMapUpgradeable.UintToAddressMap;
+using UsingExampleLibrary for /* c1 */ mapping(address owner => mapping(address spender => uint256 allowance));
 }
 
 using UsingExampleLibrary for mapping(address owner => mapping(address spender => uint256 allowance));
