@@ -2480,9 +2480,12 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(vec![exists]))
             }
             activeForkCall::SELECTOR => {
-                let id = executor.active_fork_id.ok_or(SymbolicError::Unsupported(
-                    "symbolic vm.activeFork requires an active forked executor",
-                ))?;
+                let Some(id) = executor.active_fork_id else {
+                    return Ok(CheatcodeOutcome::Revert(error_string_return_data(
+                        &mut self.cx,
+                        "vm.activeFork: no active fork",
+                    )));
+                };
                 let id = SymExpr::constant(&mut self.cx, id);
                 Ok(CheatcodeOutcome::Continue(vec![id]))
             }
@@ -2494,6 +2497,12 @@ impl SymbolicExecutor {
                 Err(SymbolicError::Unsupported(
                     "symbolic vm.selectFork can only select the already active fork",
                 ))
+            }
+            rollFork_0Call::SELECTOR if executor.active_fork_id.is_none() => {
+                Ok(CheatcodeOutcome::Revert(error_string_return_data(
+                    &mut self.cx,
+                    "vm.rollFork: No fork active",
+                )))
             }
             rollFork_0Call::SELECTOR | rollFork_2Call::SELECTOR => {
                 let with_id = selector == rollFork_2Call::SELECTOR;

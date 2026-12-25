@@ -2449,6 +2449,27 @@ contract SymbolicBlockEnvironment is Test {
         assertEq(got[1], hashes[1]);
     }
 
+    function activeFork() external view returns (uint256) {
+        return vm.activeFork();
+    }
+
+    function rollFork(uint256 blockNumber) external {
+        vm.rollFork(blockNumber);
+    }
+
+    // The concrete twin pins the messages.
+    function checkNoActiveFork() public {
+        assertFalse(isFork());
+        vm.expectRevert("vm.activeFork: no active fork");
+        this.activeFork();
+        vm.expectRevert("vm.rollFork: No fork active");
+        this.rollFork(block.number);
+    }
+
+    function testNoActiveFork() public {
+        checkNoActiveFork();
+    }
+
     // Concretely `revertToState` restores the block environment and gas price with the state.
     function checkSnapshotRestoresEnvironment(uint256) public {
         vm.chainId(5);
@@ -2674,10 +2695,12 @@ Ran 3 tests for test/SymbolicEtchEip7702.t.sol:SymbolicEtchEip7702
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.etch EIP-7702 code] checkEtchRejectsMalformedDelegation(bytes2) ([METRICS])
 Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 
-Ran 2 tests for test/SymbolicBlockEnvironment.t.sol:SymbolicBlockEnvironment
+Ran 4 tests for test/SymbolicBlockEnvironment.t.sol:SymbolicBlockEnvironment
 [PASS] checkBlockEnvironment(uint256) ([METRICS])
+[PASS] checkNoActiveFork() ([METRICS])
 [PASS] checkSnapshotRestoresEnvironment(uint256) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] testNoActiveFork() ([GAS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 9 tests for test/SymbolicEnvironmentArgumentChecks.t.sol:SymbolicEnvironmentArgumentChecks
 [FAIL: vm.blobBaseFee: blob base fee must be less than 2^128; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBlobBaseFeeRejectsLargeValue() ([METRICS])
