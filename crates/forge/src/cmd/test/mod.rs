@@ -83,7 +83,7 @@ use rand::Rng;
 use regex::Regex;
 use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     fmt::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Once, mpsc::channel},
@@ -2258,7 +2258,7 @@ impl TestArgs {
                     // A green baseline that ran zero non-skipped tests would report every
                     // compileable mutant as `Alive`, so hard-error instead of producing a
                     // misleading report.
-                    if outcome.successes().next().is_none() {
+                    if outcome.passed() == 0 {
                         bail!(
                             "Mutation testing requires at least one passing baseline test; the \
                              current filter/path selection matched zero non-skipped tests. Loosen \
@@ -3566,13 +3566,17 @@ fn merge_suite_results(
     other: BTreeMap<String, SuiteResult>,
 ) {
     for (suite_id, other_suite) in other {
-        if let Some(base_suite) = base.get_mut(&suite_id) {
-            base_suite.test_results.extend(other_suite.test_results);
-            base_suite.warnings.extend(other_suite.warnings);
-            base_suite.blocked_tests.extend(other_suite.blocked_tests);
-            base_suite.duration = base_suite.duration.max(other_suite.duration);
-        } else {
-            base.insert(suite_id, other_suite);
+        match base.entry(suite_id) {
+            Entry::Occupied(mut entry) => {
+                let base_suite = entry.get_mut();
+                base_suite.test_results.extend(other_suite.test_results);
+                base_suite.warnings.extend(other_suite.warnings);
+                base_suite.blocked_tests.extend(other_suite.blocked_tests);
+                base_suite.duration = base_suite.duration.max(other_suite.duration);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(other_suite);
+            }
         }
     }
 }
