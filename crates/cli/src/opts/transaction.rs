@@ -24,14 +24,12 @@ impl FromStr for CliAuthorizationList {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Ok(addr) = Address::from_str(s) {
-            Ok(Self::Address(addr))
-        } else if let Ok(auth) = decode_exact::<SignedAuthorization>(hex::decode(s)?) {
-            auth.signature()
-                .map_err(|err| eyre::eyre!("Invalid authorization signature: {err}"))?;
-            Ok(Self::Signed(auth))
-        } else {
-            eyre::bail!("Failed to decode authorization");
+            return Ok(Self::Address(addr));
         }
+        let auth = decode_exact::<SignedAuthorization>(hex::decode(s)?)
+            .map_err(|err| eyre::eyre!("Failed to decode authorization: {err}"))?;
+        auth.signature().map_err(|err| eyre::eyre!("Invalid authorization signature: {err}"))?;
+        Ok(Self::Signed(auth))
     }
 }
 
@@ -177,6 +175,11 @@ mod tests {
         assert_eq!(
             auth(27).parse::<CliAuthorizationList>().unwrap_err().to_string(),
             "Invalid authorization signature: invalid parity: 27"
+        );
+        // Bytes after the signed authorization must not be ignored.
+        assert_eq!(
+            format!("{}00", auth(1)).parse::<CliAuthorizationList>().unwrap_err().to_string(),
+            "Failed to decode authorization: unexpected length"
         );
     }
 }

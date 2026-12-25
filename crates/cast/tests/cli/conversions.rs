@@ -462,6 +462,10 @@ Error: invalid hex data: 120x34
 Error: odd number of digits: 123
 
 "#]]);
+    cmd.cast_fuse().args(["to-hexdata", "0x1"]).assert_failure().stderr_eq(str![[r#"
+Error: odd number of digits: 1
+
+"#]]);
 }
 
 #[casttest]
