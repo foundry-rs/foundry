@@ -1917,45 +1917,43 @@ fn lint_unwrapped_modifier_suggestion_compiles(prj: _, cmd: _) {
         "Guard",
         r#"
         function _checkAfter() pure returns (bool) { return true; }
-
-        abstract contract Base {
+        contract Base {
             function _checkBefore(bytes calldata, bytes memory) external pure {}
-            modifier check(bytes calldata data, bytes memory tag, uint256) virtual {
-                require(data.length > tag.length);
-                _;
-            }
+            modifier check(bytes calldata a, bytes memory b, uint) virtual { require(a.length > b.length); _; }
         }
-
         contract Guard is Base {
-            address owner = msg.sender;
-
-            modifier check(bytes calldata data, bytes memory tag, uint256) override {
-                require(data.length >= tag.length);
+            modifier check(bytes calldata a, bytes memory b, uint) override {
+                require(a.length >= b.length);
                 _;
-                require(msg.sender == owner && _checkAfter());
+                require(msg.sender != address(0) && _checkAfter());
             }
-
-            function read(bytes calldata data) external view check(data, "tag", 0) {}
+            function read(bytes calldata a) external view check(a, "tag", 0) {}
+            modifier paid() { require(msg.value != 0); _; }
+            modifier nestedAssembly(bool active) { if (active) { assembly { sstore(0, 1) } } _; }
         }
         "#,
     );
     let output =
         cmd.args(["lint", "--only-lint", "unwrapped-modifier-logic", "--json"]).assert_success();
-    let mut edits = serde_json::Deserializer::from_slice(&output.get_output().stdout)
-        .into_iter::<JsonDiagnostic<'_>>()
-        .flat_map(|d| d.unwrap().children)
-        .flat_map(|c| c.spans)
-        .filter(|s| s.suggested_replacement.is_some())
-        .collect::<Vec<_>>();
-    assert_eq!(edits.len(), 2);
-    // Apply both suggestions from the end so their byte offsets stay valid.
-    edits.sort_by_key(|s| s.byte_start);
     let mut source = fs::read_to_string(&path).unwrap();
-    for edit in edits.into_iter().rev() {
-        source.replace_range(
-            edit.byte_start as usize..edit.byte_end as usize,
-            edit.suggested_replacement.as_deref().unwrap(),
-        );
+    let mut diagnostics = serde_json::Deserializer::from_slice(&output.get_output().stdout)
+        .into_iter::<JsonDiagnostic<'_>>()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    diagnostics.sort_by_key(|d| d.spans[0].byte_start);
+    let expected = ["check", "check", "paid", "nestedAssembly"];
+    assert_eq!(diagnostics.len(), expected.len());
+    // Apply both edits backwards to preserve the original byte offsets.
+    for (d, name) in diagnostics.into_iter().zip(expected).rev() {
+        assert!(source[d.spans[0].byte_start as usize..].starts_with(&format!("modifier {name}(")));
+        let mut edits = d.children.into_iter().flat_map(|c| c.spans).filter_map(|s| {
+            Some((s.byte_start as usize..s.byte_end as usize, s.suggested_replacement?))
+        });
+        if name == "check" {
+            let (range, replacement) = edits.next().unwrap();
+            source.replace_range(range, &replacement);
+        }
+        assert!(edits.next().is_none());
     }
     fs::write(path, source).unwrap();
     cmd.forge_fuse().args(["build", "--no-lint"]).assert_success();
@@ -1979,7 +1977,7 @@ fn lint_json_output_no_ansi_escape_codes(prj: _, cmd: _) {
                 _;
             }
 
-            function doSomething() public view onlyOwner {}
+            function doSomething() public onlyOwner {}
         }
             "#,
     );

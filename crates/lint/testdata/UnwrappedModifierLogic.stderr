@@ -343,26 +343,3 @@ LL +         c.onlyOwner(sender);
 LL +     }
    ╰╴
 
-note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size
-   ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
-   │
-LL │ ┏     modifier paid() {
-LL │ ┃         require(msg.value != 0);
-LL │ ┃         _;
-LL │ ┃     }
-   │ ┗━━━━━┛
-   │
-   ╰ help: https://getfoundry.sh/forge/linting/unwrapped-modifier-logic
-
-note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size
-   ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
-   │
-LL │ ┏     modifier nestedAssembly(bool active) {
-LL │ ┃         if (active) {
-LL │ ┃             assembly { sstore(0, 1) }
-   ‡ ┃
-LL │ ┃     }
-   │ ┗━━━━━┛
-   │
-   ╰ help: https://getfoundry.sh/forge/linting/unwrapped-modifier-logic
-

@@ -46,11 +46,14 @@ impl<'gcx> LateLintPass<'gcx> for UnwrappedModifierLogic {
         };
         let (before, after) = (&body.stmts[..idx], &body.stmts[idx + 1..]);
         let Some(wrap) = wrapping_sides(gcx, func, before, after) else { return };
-        let span = func.span.to(func.body_span);
         if let Some(suggestion) = snippet(ctx, gcx, func, name.as_str(), before, after, wrap) {
-            ctx.emit_with_suggestion(&UNWRAPPED_MODIFIER_LOGIC, span, suggestion);
+            ctx.emit_with_suggestion(
+                &UNWRAPPED_MODIFIER_LOGIC,
+                func.span.to(func.body_span),
+                suggestion,
+            );
         } else {
-            ctx.emit(&UNWRAPPED_MODIFIER_LOGIC, span);
+            ctx.emit(&UNWRAPPED_MODIFIER_LOGIC, func.span.to(func.body_span));
         }
     }
 }
@@ -153,6 +156,13 @@ fn snippet<'gcx>(
         ctx.get_span_indentation(before.first().or(after.first()).map_or(func.span, |s| s.span)),
     );
     let mod_indent = " ".repeat(ctx.get_span_indentation(func.span));
+    let (before_suffix, after_suffix) = ("Before", "After");
+    let contract = func.contract?;
+    // Distinguish a virtual modifier from its overrides.
+    let owner = if func.virtual_ { hir.contract(contract).name.as_str() } else { "" };
+    // Check inherited and external declarations and parameters alongside file-scope names.
+    let params = func.parameters.iter().map(|&id| hir.item(id));
+    let names = hir.contract_items(contract).chain(params).filter_map(|item| item.name());
 
     // A side that needs wrapping becomes a helper call plus the helper definition; the other side
     // is preserved verbatim so the rewrite never drops statements.
@@ -165,17 +175,7 @@ fn snippet<'gcx>(
             return Some((lines, String::new()));
         }
         let mutability = helper_mutability(gcx, stmts)?;
-        let contract = func.contract?;
-        let mut helper = format!("_{name}{suffix}");
-        // A virtual modifier and its overrides can be extracted in the same project.
-        if func.virtual_ {
-            helper.push_str(hir.contract(contract).name.as_str());
-        }
-        // Include inherited and external declarations, modifier parameters and file-scope names.
-        let names = hir
-            .contract_items(contract)
-            .chain(func.parameters.iter().map(|&id| hir.item(id)))
-            .filter_map(|item| item.name());
+        let mut helper = format!("_{name}{suffix}{owner}");
         while names.clone().any(|ident| ident.as_str() == helper)
             || gcx.source_path_resolutions(&[Ident::from_str(&helper)], func.source, None).is_some()
         {
@@ -192,9 +192,8 @@ fn snippet<'gcx>(
             ),
         ))
     };
-    // Use a consistent suffix so two edits for e.g. `check` and `checkBefore` do not collide.
-    let (before_lines, before_helper) = side(before, wrap_before, "Before")?;
-    let (after_lines, after_helper) = side(after, wrap_after, "After")?;
+    let (before_lines, before_helper) = side(before, wrap_before, before_suffix)?;
+    let (after_lines, after_helper) = side(after, wrap_after, after_suffix)?;
     let body = before_lines
         .into_iter()
         .chain([format!("{body_indent}_;")])
@@ -216,8 +215,7 @@ fn helper_mutability<'gcx>(gcx: Gcx<'gcx>, stmts: &'gcx [Stmt<'gcx>]) -> Option<
     visit_stmts(&gcx.hir, stmts, |stmt| {
         if matches!(stmt.kind, StmtKind::AssemblyBlock(..)) {
             return ControlFlow::Break(());
-        }
-        if matches!(stmt.kind, StmtKind::Emit(_)) {
+        } else if matches!(stmt.kind, StmtKind::Emit(_)) {
             effect = StateMutability::NonPayable;
         } else if let Some(expr) = stmt_expr(&gcx.hir, stmt) {
             effect = effect.max(gcx.expr_state_mutability(expr));
@@ -229,8 +227,6 @@ fn helper_mutability<'gcx>(gcx: Gcx<'gcx>, stmts: &'gcx [Stmt<'gcx>]) -> Option<
         StateMutability::Pure => Some(" pure"),
         StateMutability::View => Some(" view"),
         StateMutability::NonPayable => Some(""),
-        // An expression using `msg.value` may also write state. Internal functions cannot be
-        // payable.
         StateMutability::Payable => None,
     }
 }

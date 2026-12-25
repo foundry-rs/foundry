@@ -261,17 +261,4 @@ contract UnwrappedModifierLogicTest {
         _;
         _payMeSubsidizedGasAfter(amount, amount);
     }
-
-    // Keep the diagnostic without guessing the extracted helper's mutability.
-    modifier paid() { //~NOTE: modifier logic can be wrapped to reduce code size
-        require(msg.value != 0);
-        _;
-    }
-
-    modifier nestedAssembly(bool active) { //~NOTE: modifier logic can be wrapped to reduce code size
-        if (active) {
-            assembly { sstore(0, 1) }
-        }
-        _;
-    }
 }
