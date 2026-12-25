@@ -712,15 +712,13 @@ impl CacheEntry {
     fn merge_artifacts<T: Serialize>(
         &mut self,
         artifacts: &BTreeMap<String, Vec<ArtifactFile<T>>>,
-        mut json: Option<&mut Vec<u8>>,
+        hash_content: bool,
     ) -> Result<()> {
         for (name, artifacts) in artifacts {
             for artifact in artifacts {
                 // Hash our own output, since the file could already have been overwritten.
-                let content_hash = if let Some(buf) = json.as_deref_mut() {
-                    buf.clear();
-                    serde_json::to_writer(&mut *buf, &artifact.artifact)?;
-                    Some(utils::unique_hash(buf))
+                let content_hash = if hash_content {
+                    Some(utils::unique_hash(serde_json::to_vec(&artifact.artifact)?))
                 } else {
                     None
                 };
@@ -897,8 +895,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     fn create_cache_entry(&mut self, file: PathBuf, source: &Source) {
         let imports = self
             .edges
-            .imports(&file)
-            .into_iter()
+            .imported_files(&file)
             .map(|import| strip_prefix(import, self.project.root()).into())
             .collect();
 
@@ -995,7 +992,7 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
         // Prepare optimization by collecting sources which are imported by files requiring complete
         // compilation.
         for source in &compile_complete {
-            for import in self.edges.imports(source) {
+            for import in self.edges.imported_files(source) {
                 if !compile_complete.contains(import) {
                     compile_optimized.insert(import);
                 }
@@ -1826,7 +1823,7 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// Returns all the _cached_ artifacts.
     #[instrument(name = "ArtifactsCache::consume", skip_all)]
     #[allow(clippy::type_complexity)]
-    pub fn consume<A: Serialize>(
+    pub fn consume<A: Serialize + Sync>(
         self,
         written_artifacts: &Artifacts<A>,
         written_output: &AggregatedCompilerOutput<C>,
@@ -1888,12 +1885,15 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
             !artifacts.is_empty()
         });
 
-        let mut json = write_to_disk.then(Vec::new);
-        for (file, artifacts) in written_artifacts {
-            if let Some(entry) = cache.entry_mut(file) {
-                entry.merge_artifacts(artifacts, json.as_mut())?;
-            }
-        }
+        let written_entries = cache
+            .files
+            .iter_mut()
+            .filter_map(|(file, entry)| Some((entry, written_artifacts.get(file)?)))
+            .collect::<Vec<_>>();
+        written_entries
+            .into_par_iter()
+            .with_max_len(1)
+            .try_for_each(|(entry, artifacts)| entry.merge_artifacts(artifacts, write_to_disk))?;
 
         // A recompiled file drops its reference to missing build info; a new coverage map sets it
         // again. Files outside this compilation keep theirs and rebuild when requested.

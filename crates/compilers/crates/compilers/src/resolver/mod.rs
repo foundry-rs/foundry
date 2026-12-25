@@ -212,11 +212,13 @@ impl<P: SourceParser> GraphEdges<P> {
 
     /// Returns all files imported by the given file
     pub fn imports(&self, file: &Path) -> HashSet<&Path> {
-        if let Some(start) = self.indices.get(file).copied() {
-            self.all_imported_nodes(start).map(move |idx| &*self.rev_indices[&idx]).collect()
-        } else {
-            HashSet::new()
-        }
+        self.imported_files(file).collect()
+    }
+
+    /// Returns an iterator that yields all files imported by the given file, each of them once.
+    pub(crate) fn imported_files(&self, file: &Path) -> impl Iterator<Item = &Path> {
+        let start = self.indices.get(file).copied();
+        start.into_iter().flat_map(|id| self.all_imported_nodes(id)).map(|id| self.node_path(id))
     }
 
     /// Returns all files that import the given file
