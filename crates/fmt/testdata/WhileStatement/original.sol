@@ -65,5 +65,9 @@ contract WhileStatement {
         while (cond)   {/* cmt */ doIt(); doIt(); }
         
         while (cond) while (cond)  {/* cmt */ doIt(); doIt(); }
+
+        while (someLongVariableName < 10 && someLongVariableName < limit) doIt();
+
+        while (someLongVariableName < 10 && someLongVariableName < budget) doIt();
     }
 }

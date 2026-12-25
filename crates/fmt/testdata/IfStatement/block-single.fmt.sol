@@ -267,4 +267,20 @@ contract IfStatement {
             revert();
         }
     }
+
+    function test_headerFillsLine() external {
+        if (someLongVariableName < 10 && someLongVariableName < 11 && isActive)
+        {
+            revert E();
+        }
+
+        if (someLongVariableName < 10 && someLongVariableName < 11 && isEnabled)
+        {
+            revert E();
+        }
+
+        if (
+            someLongVariableName < 10 && someLongVariableName < 11 && isVerified
+        ) revert E();
+    }
 }

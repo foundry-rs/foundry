@@ -2840,9 +2840,19 @@ impl<'ast> State<'_, 'ast> {
                 }
                 (header_len, Some(self.estimate_inline_stmt_size(then)))
             } else {
-                // Keep existing condition layout estimates outside `for` loops.
-                let header_len = 6 + self.estimate_size(cond);
-                (if header_len < self.space_left() { header_len } else { 2 }, None)
+                let (kw, body_len) = if matches!(stmt.kind, ast::StmtKind::While(..)) {
+                    // A braced body is wider in the source than its inlined form, so measure it
+                    // as printed, like the body of a `for` loop.
+                    ("while", Some(self.estimate_inline_stmt_size(then)))
+                } else {
+                    // Keep the existing source estimate of an `if` body.
+                    ("if", None)
+                };
+                // `kw (cond)`.
+                let header_len = kw.len() + 3 + self.estimate_size(cond);
+                // The body follows a header that fits, after a space. A wider header wraps and
+                // leaves the body beside `) `.
+                (if header_len <= self.space_left() { header_len + 1 } else { 2 }, body_len)
             };
         if !self.is_inline_stmt(then, then_margin, body_len)
             || els_opt.is_some_and(|els| !self.is_inline_stmt(els, 6, None))

@@ -1411,7 +1411,7 @@ fn existing_condition_layouts_are_preserved() {
     function f() external {
         for (uint256 i; i < logs.length; ++i) {
             Vm.Log memory entry = logs[i];
-            if (entry.emitter != address(hook) || entry.topics.length == 0 || entry.topics[0] != NATIVE_FEE_PAID_TOPIC) continue;
+            if (entry.emitter != address(hook) || entry.topics.length == 0 || entry.topics[0] != NATIVE_PAID) continue;
             ++count;
         }
     }
