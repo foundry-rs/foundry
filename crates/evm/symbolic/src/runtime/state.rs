@@ -2418,6 +2418,9 @@ impl PathState {
     }
 
     /// Returns whether `address` has code or a nonce, so no contract can be created there.
+    ///
+    /// Creating one clears the storage that earlier transactions wrote there, so the path must
+    /// also decide whether they wrote it through a symbolic address.
     pub(crate) fn has_code_or_nonce(
         &mut self,
         cx: &mut SymCx,
@@ -2426,6 +2429,16 @@ impl PathState {
     ) -> Result<bool, SymbolicError> {
         self.extcode(cx, executor, address)?;
         self.nonce(cx, executor, address)?;
+        let isolated = self.starts_isolated_transaction(executor);
+        let cleared = self
+            .world
+            .storage
+            .iter()
+            .chain(&self.world.drawn_slots)
+            .filter(|write| isolated || write.transaction < self.world.transaction)
+            .map(|write| write.address)
+            .collect();
+        self.decide_same_account(cx, address, cleared)?;
         self.world.has_code_or_nonce(cx, executor, address)
     }
 
@@ -2439,13 +2452,14 @@ impl PathState {
         mut accounts: Vec<Address>,
     ) -> Result<(), SymbolicError> {
         accounts.sort_unstable();
+        accounts.dedup();
         for account in accounts {
             let same = self.world.same_account(cx, address, account);
             if same.as_const().is_none() && self.constrained_bool(cx, &same) != Some(false) {
                 cx.start_recording_concrete_ite_split();
                 cx.record_concrete_ite_split(same);
                 return Err(SymbolicError::Unsupported(
-                    "symbolic address that may name an account with code or a nonce",
+                    "symbolic address that may name an account with code, a nonce, or storage",
                 ));
             }
         }
@@ -4537,14 +4551,15 @@ impl SymbolicWorld {
         }
     }
 
-    /// Returns whether the run wrote code or a nonce through a symbolic address that may still
-    /// name a concrete account.
-    pub(crate) fn has_free_code_or_nonce(&self) -> bool {
+    /// Returns whether the run wrote code, a nonce, or storage through a symbolic address that may
+    /// still name a concrete account.
+    pub(crate) fn has_free_code_nonce_or_storage(&self) -> bool {
         !self.symbolic_address_aliases.is_empty()
             && self
                 .written_code
                 .iter()
                 .chain(self.nonces.keys())
+                .chain(self.storage.iter().chain(&self.drawn_slots).map(|write| &write.address))
                 .any(|address| self.free_address_word(*address).is_some())
     }
 
@@ -6665,11 +6680,20 @@ impl SymbolicWorld {
         let code = self.extcode(cx, executor, address)?;
         let bytes = code.read_byte_exprs(cx, 0, code.len());
         let hash = keccak_word(cx, bytes);
-        if !code.is_empty() || self.nonce(executor, address)? != 0 {
+        if !code.is_empty() {
+            return Ok(hash);
+        }
+        // Another expression of the address may have given the account its nonce or balance.
+        let nonce = if self.symbolic_accounts {
+            SymExpr::constant(cx, U256::from(self.nonce(executor, address)?))
+        } else {
+            self.nonce_word(cx, executor, queried.clone())?
+        };
+        if nonce.as_const().is_some_and(|nonce| !nonce.is_zero()) {
             return Ok(hash);
         }
         // EIP-161: without code or a nonce, the account exists only while it has a balance.
-        let mut empty = Vec::new();
+        let mut empty = vec![SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO)];
         let balance = if self.symbolic_accounts {
             if !self.created_accounts.contains(&address) {
                 let word = SymExpr::constant(cx, address_word(address));
@@ -6677,9 +6701,6 @@ impl SymbolicWorld {
             }
             self.current_balance_word_for_address(cx, executor, address)?
         } else {
-            // Another expression of the address may have given the account either.
-            let nonce = self.nonce_word(cx, executor, queried.clone())?;
-            empty.push(SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO));
             self.balance_word(cx, executor, queried.clone())?
         };
         empty.push(SymBoolExpr::eq_word_const(cx, &balance, U256::ZERO));

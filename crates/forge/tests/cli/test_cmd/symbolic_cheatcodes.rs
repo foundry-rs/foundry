@@ -4933,6 +4933,13 @@ contract SymbolicForkAlias is Test {
         assert(vm.getNonce(FORKED) != 9 || FORKED.balance != 5);
     }
 
+    // An account without code, a nonce, or a balance does not exist.
+    function checkCodehashAfterZeroWrites(address who) public {
+        vm.deal(who, 0);
+        vm.setNonceUnsafe(who, 0);
+        assert(FORKED.codehash != 0);
+    }
+
     function writeThenFail(address who) external {
         vm.deal(who, 7);
         vm.setNonceUnsafe(who, 0);
@@ -5058,7 +5065,8 @@ contract SymbolicForkAlias is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 14 tests for test/SymbolicForkAlias.t.sol:SymbolicForkAlias
+Ran 15 tests for test/SymbolicForkAlias.t.sol:SymbolicForkAlias
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkCodehashAfterZeroWrites(address) (block: 0) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: balance set in a failed call that destroyed the account of a symbolic address] checkLowerWriteAfterUndoneSelfdestruct(address) (block: 0) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkPaymentByCodeAtAddress(address) (block: 0) ([METRICS])
 [FAIL: assertion failed: 101 != 100; counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkPaymentToForkedAccount(address) (block: 0) ([METRICS])
@@ -5073,7 +5081,7 @@ Ran 14 tests for test/SymbolicForkAlias.t.sol:SymbolicForkAlias
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkWritesAfterUse(address) (block: 0) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkWritesInFailedCall(address) (block: 0) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=[..] args=[0x000000000000000000000000000000000000bEEF]] checkZeroWritesInFailedCall(address) (block: 0) ([METRICS])
-Suite result: FAILED. 0 passed; 14 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 15 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

@@ -2747,6 +2747,22 @@ contract SymbolicCreateStorage is Test {
         assertStored(child, 0);
     }
 
+    // The address the test stores at may be the one of the contract.
+    function checkCreateAtSymbolicAddress(address stored, uint256 value) public {
+        assertStored(createAfterStore(stored, value), 0);
+    }
+
+    function checkCreateAtSymbolicAddressKeepsValue(address stored) public {
+        assertStored(createAfterStore(stored, 1), 1);
+    }
+
+    function createAfterStore(address stored, uint256 value) internal returns (address child) {
+        vm.assume(uint160(stored) > 0xffff);
+        store(stored, value);
+        child = address(new StoredChild());
+        vm.assume(stored == child);
+    }
+
     function checkDeployCode(uint256 value) public {
         address child = storeAtNext(address(this), value);
         vm.deployCode("SymbolicCreateStorage.t.sol:StoredChild");
@@ -2888,7 +2904,7 @@ contract SymbolicCreateStorage is Test {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 20 tests for test/SymbolicCreateStorage.t.sol:SymbolicCreateStorage
+Ran 22 tests for test/SymbolicCreateStorage.t.sol:SymbolicCreateStorage
 [PASS] checkArbitraryStorage(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic contract creation at an address whose storage was loaded before] checkArbitraryStorageAfterLoad() ([METRICS])
 [PASS] checkCreate(uint256) ([METRICS])
@@ -2898,18 +2914,20 @@ Ran 20 tests for test/SymbolicCreateStorage.t.sol:SymbolicCreateStorage
 [PASS] checkCreate2AfterRestoreInCall(uint256) ([METRICS])
 [PASS] checkCreate2AfterRevertedCall() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic isolated call that creates a contract again at an address with storage] checkCreate2Again(uint256) ([METRICS])
+[PASS] checkCreateAtSymbolicAddress(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCreateAtSymbolicAddressKeepsValue(address) ([METRICS])
 [PASS] checkDeployCode(uint256) ([METRICS])
 [PASS] checkFactoryCreate(uint256) ([METRICS])
 [PASS] checkFactoryCreate2(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic contract creation at an address whose storage was loaded before] checkFactoryCreate2AfterLoad(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic contract creation at an address whose storage was loaded before] checkFactoryCreate2AfterRevertedSstore(uint256) ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic contract creation at an address whose storage was loaded before] checkFactoryCreate2AfterRevertedStore(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: CREATE2 address that may equal an account's address without a hashed preimage] checkFactoryCreate2AfterRevertedStore(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFactoryCreate2KeepsValue(uint256) ([METRICS])
 [PASS] checkFactoryCreate2WithoutIsolation(uint256) ([METRICS])
 [PASS] checkFactoryRestoreAndCreate2(uint256) ([METRICS])
 [PASS] checkFactoryRetryCreate2(uint256) ([METRICS])
 [PASS] checkFactoryStoreAndCreate2(uint256) ([METRICS])
-Suite result: FAILED. 12 passed; 8 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 13 passed; 9 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

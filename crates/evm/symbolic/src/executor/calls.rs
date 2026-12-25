@@ -323,9 +323,10 @@ impl SymbolicExecutor {
         false
     }
 
-    /// Runs `step`, a call or create, which needs the code and nonces of some accounts. Where one
-    /// may be the account of a symbolic address that the run wrote code or a nonce through, and
-    /// the path does not decide it, the step runs again on one path for each case.
+    /// Runs `step`, a call or create, which needs the code and nonces of some accounts, and the
+    /// storage that a new contract clears. Where one may be the account of a symbolic address that
+    /// the run wrote such state through, and the path does not decide it, the step runs again on
+    /// one path for each case.
     pub(super) fn fork_on_undecided_account(
         &mut self,
         state: &mut PathState,
@@ -336,7 +337,7 @@ impl SymbolicExecutor {
             &mut VecDeque<PathState>,
         ) -> Result<StepOutcome, SymbolicError>,
     ) -> Result<StepOutcome, SymbolicError> {
-        if !state.world.has_free_code_or_nonce() {
+        if !state.world.has_free_code_nonce_or_storage() {
             return step(self, state, worklist);
         }
         let pre_state = state.clone();
