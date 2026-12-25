@@ -504,14 +504,11 @@ impl Settings {
             self.evm_version = evm_version.normalize_version_solc(version);
         }
 
-        match language {
-            SolcLanguage::Solidity => {}
-            SolcLanguage::Yul => {
-                if !self.remappings.is_empty() {
-                    warn!("omitting remappings supplied for the yul sources");
-                }
-                self.remappings = Vec::new();
+        if language == SolcLanguage::Yul {
+            if !self.remappings.is_empty() {
+                warn!("omitting remappings supplied for the yul sources");
             }
+            self.remappings = Vec::new();
         }
     }
 
@@ -528,9 +525,7 @@ impl Settings {
         mut self,
         settings: impl IntoIterator<Item = ContractOutputSelection>,
     ) -> Self {
-        for value in settings {
-            self.push_output_selection(value)
-        }
+        self.push_all(settings);
         self
     }
 
@@ -670,39 +665,12 @@ impl Settings {
 
         self.libraries.libs = std::mem::take(&mut self.libraries.libs)
             .into_iter()
-            .map(|(file, libs)| (file.strip_prefix(base).map(Into::into).unwrap_or(file), libs))
+            .map(|(file, libs)| (strip_prefix_owned(file, base), libs))
             .collect();
 
-        self.output_selection = OutputSelection(
-            std::mem::take(&mut self.output_selection.0)
-                .into_iter()
-                .map(|(file, selection)| {
-                    (
-                        Path::new(&file)
-                            .strip_prefix(base)
-                            .map(|p| p.display().to_string())
-                            .unwrap_or(file),
-                        selection,
-                    )
-                })
-                .collect(),
-        );
-
-        if let Some(mut model_checker) = self.model_checker.take() {
-            model_checker.contracts = model_checker
-                .contracts
-                .into_iter()
-                .map(|(path, contracts)| {
-                    (
-                        Path::new(&path)
-                            .strip_prefix(base)
-                            .map(|p| p.display().to_string())
-                            .unwrap_or(path),
-                        contracts,
-                    )
-                })
-                .collect();
-            self.model_checker = Some(model_checker);
+        strip_key_prefixes(&mut self.output_selection.0, base);
+        if let Some(model_checker) = &mut self.model_checker {
+            strip_key_prefixes(&mut model_checker.contracts, base);
         }
     }
 
@@ -711,6 +679,20 @@ impl Settings {
         self.strip_prefix(base);
         self
     }
+}
+
+/// Strips `base` from the file path keys of `map`.
+fn strip_key_prefixes<V>(map: &mut BTreeMap<String, V>, base: &Path) {
+    *map = std::mem::take(map)
+        .into_iter()
+        .map(|(file, value)| {
+            let file = Path::new(&file)
+                .strip_prefix(base)
+                .map(|p| p.display().to_string())
+                .unwrap_or(file);
+            (file, value)
+        })
+        .collect();
 }
 
 /// Solar-specific settings, in `settings.solar`.
@@ -809,11 +791,7 @@ impl Libraries {
     /// Strips the given prefix from all library file paths to make them relative to the given
     /// `base` argument
     pub fn with_stripped_file_prefixes(mut self, base: &Path) -> Self {
-        self.libs = self
-            .libs
-            .into_iter()
-            .map(|(f, l)| (f.strip_prefix(base).unwrap_or(&f).to_path_buf(), l))
-            .collect();
+        self.libs = self.libs.into_iter().map(|(f, l)| (strip_prefix_owned(f, base), l)).collect();
         self
     }
 
@@ -1205,13 +1183,12 @@ pub enum RevertStrings {
 
 impl fmt::Display for RevertStrings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let string = match self {
+        f.write_str(match self {
             Self::Default => "default",
             Self::Strip => "strip",
             Self::Debug => "debug",
             Self::VerboseDebug => "verboseDebug",
-        };
-        write!(f, "{string}")
+        })
     }
 }
 
@@ -1468,13 +1445,12 @@ pub enum ModelCheckerEngine {
 
 impl fmt::Display for ModelCheckerEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let string = match self {
+        f.write_str(match self {
             Self::Default => "none",
             Self::All => "all",
             Self::BMC => "bmc",
             Self::CHC => "chc",
-        };
-        write!(f, "{string}")
+        })
     }
 }
 
@@ -1508,7 +1484,7 @@ pub enum ModelCheckerTarget {
 
 impl fmt::Display for ModelCheckerTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let string = match self {
+        f.write_str(match self {
             Self::Assert => "assert",
             Self::Underflow => "underflow",
             Self::Overflow => "overflow",
@@ -1517,8 +1493,7 @@ impl fmt::Display for ModelCheckerTarget {
             Self::PopEmptyArray => "popEmptyArray",
             Self::OutOfBounds => "outOfBounds",
             Self::Balance => "balance",
-        };
-        write!(f, "{string}")
+        })
     }
 }
 
@@ -1550,11 +1525,10 @@ pub enum ModelCheckerInvariant {
 
 impl fmt::Display for ModelCheckerInvariant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let string = match self {
+        f.write_str(match self {
             Self::Contract => "contract",
             Self::Reentrancy => "reentrancy",
-        };
-        write!(f, "{string}")
+        })
     }
 }
 
@@ -1582,13 +1556,12 @@ pub enum ModelCheckerSolver {
 
 impl fmt::Display for ModelCheckerSolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let string = match self {
+        f.write_str(match self {
             Self::Cvc4 => "cvc4",
             Self::Eld => "eld",
             Self::Smtlib2 => "smtlib2",
             Self::Z3 => "z3",
-        };
-        write!(f, "{string}")
+        })
     }
 }
 
