@@ -296,43 +296,25 @@ impl SequenceGenerator {
         let mut tx = entry.transactions[0].clone();
         let no_hints = CmpHints::default();
         let hints = entry.comparisons.first().unwrap_or(&no_hints);
-        match self.arg_mutations.as_ref().map(|d| d.sample(runner.rng()) == 1) {
-            Some(true)
-                if !SequenceMutator::cmp_mutate(
-                    &mut tx,
-                    function,
-                    hints,
-                    runner,
-                    &self.fixtures,
-                )? && self.weights.mutation_weight_abi > 0
-                    && !function.inputs.is_empty() =>
-            {
-                SequenceMutator::abi_mutate(
-                    &mut tx,
-                    function,
-                    runner,
-                    &self.state,
-                    &self.fixtures,
-                    self.payable_weight,
-                )?
-            }
-            Some(true) => {}
-            Some(false) if self.weights.mutation_weight_abi > 0 && !function.inputs.is_empty() => {
-                SequenceMutator::abi_mutate(
-                    &mut tx,
-                    function,
-                    runner,
-                    &self.state,
-                    &self.fixtures,
-                    self.payable_weight,
-                )?
-            }
-            Some(false) if self.weights.mutation_weight_cmp > 0 => {
-                let _ =
-                    SequenceMutator::cmp_mutate(&mut tx, function, hints, runner, &self.fixtures)?;
-            }
-            None => return Ok((InitialSequence::Single(self.tx.next_tx(runner)?), None)),
-            _ => {}
+        let Some(arg_mutations) = &self.arg_mutations else {
+            return Ok((InitialSequence::Single(self.tx.next_tx(runner)?), None));
+        };
+        let abi = self.weights.mutation_weight_abi > 0 && !function.inputs.is_empty();
+        // A drawn ABI mutation falls back to a comparison mutation when it cannot run.
+        let cmp = arg_mutations.sample(runner.rng()) == 1
+            || (!abi && self.weights.mutation_weight_cmp > 0);
+        // A comparison mutation without a usable hint falls back to an ABI mutation.
+        let mutated =
+            cmp && SequenceMutator::cmp_mutate(&mut tx, function, hints, runner, &self.fixtures)?;
+        if !mutated && abi {
+            SequenceMutator::abi_mutate(
+                &mut tx,
+                function,
+                runner,
+                &self.state,
+                &self.fixtures,
+                self.payable_weight,
+            )?;
         }
         Ok((InitialSequence::Single(tx), Some(index)))
     }
@@ -400,25 +382,11 @@ impl SequenceGenerator {
                 let entry = if i == a { primary } else { secondary };
                 let mut seq = entry.transactions.to_vec();
                 let fallback = runner.rng().random_range(0..seq.len());
-                if matches!(kind, MutationType::Abi) {
-                    let tx = &mut seq[fallback];
-                    if let (_, Some(f)) = targets.targets().fuzzed_artifacts(tx)
-                        && !f.inputs.is_empty()
-                    {
-                        SequenceMutator::abi_mutate(
-                            tx,
-                            f,
-                            runner,
-                            &self.state,
-                            &self.fixtures,
-                            self.payable_weight,
-                        )?;
-                    }
-                } else {
+                let mut mutated = false;
+                if matches!(kind, MutationType::Cmp) {
                     let candidates =
                         entry.comparisons.iter().enumerate().filter(|(_, h)| !h.is_empty());
                     let count = candidates.clone().count();
-                    let mut mutated = false;
                     if count > 0 {
                         let start = runner.rng().random_range(0..count);
                         for (idx, h) in candidates.cycle().skip(start).take(count) {
@@ -432,20 +400,23 @@ impl SequenceGenerator {
                             }
                         }
                     }
-                    if !mutated && self.weights.mutation_weight_abi > 0 {
-                        let tx = &mut seq[fallback];
-                        if let (_, Some(f)) = targets.targets().fuzzed_artifacts(tx)
-                            && !f.inputs.is_empty()
-                        {
-                            SequenceMutator::abi_mutate(
-                                tx,
-                                f,
-                                runner,
-                                &self.state,
-                                &self.fixtures,
-                                self.payable_weight,
-                            )?
-                        }
+                }
+                // A comparison mutation without a usable hint falls back to an ABI mutation.
+                if !mutated
+                    && (matches!(kind, MutationType::Abi) || self.weights.mutation_weight_abi > 0)
+                {
+                    let tx = &mut seq[fallback];
+                    if let (_, Some(f)) = targets.targets().fuzzed_artifacts(tx)
+                        && !f.inputs.is_empty()
+                    {
+                        SequenceMutator::abi_mutate(
+                            tx,
+                            f,
+                            runner,
+                            &self.state,
+                            &self.fixtures,
+                            self.payable_weight,
+                        )?;
                     }
                 }
                 (seq, i)

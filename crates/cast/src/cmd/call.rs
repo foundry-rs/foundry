@@ -39,7 +39,7 @@ use foundry_common::{
 };
 use foundry_compilers::artifacts::EvmVersion;
 use foundry_config::{
-    Chain, Config, TracingConfig,
+    Chain, Config, FoundryHardfork, TracingConfig,
     figment::{
         self, Metadata, Profile,
         value::{Dict, Map},
@@ -133,12 +133,12 @@ pub struct CallArgs {
     /// This is a call-tree view: nested calls, value, gas, emitted logs and revert data. It does
     /// not provide the opcode / struct-log level detail of a local `--trace` / `--debug` run.
     ///
-    /// The local-execution-only trace flags (`--debug`, `--decode-internal`, `--evm-version`) do
-    /// not apply, since the trace comes from the node rather than a local run.
+    /// The local-execution-only trace flags (`--debug`, `--decode-internal`, `--evm-version`,
+    /// `--hardfork`) do not apply, since the trace comes from the node rather than a local run.
     #[arg(
         long = "debug-trace-call",
         default_value_t = false,
-        conflicts_with_all = ["trace", "debug", "decode_internal", "evm_version"]
+        conflicts_with_all = ["trace", "debug", "decode_internal", "evm_version", "hardfork"]
     )]
     debug_trace_call: bool,
 
@@ -154,6 +154,13 @@ pub struct CallArgs {
     /// Can only be used with `--trace`.
     #[arg(long, requires = "trace")]
     evm_version: Option<EvmVersion>,
+
+    /// The hardfork to execute the call with, instead of the one active at the block.
+    /// Can only be used with `--trace`.
+    ///
+    /// Network-specific hardforks must be namespaced, for example `tempo:T5`.
+    #[arg(long, value_name = "HARDFORK", requires = "trace", conflicts_with = "evm_version")]
+    hardfork: Option<FoundryHardfork>,
 
     /// The block height to query at.
     ///
@@ -285,6 +292,7 @@ impl CallArgs {
             return Ok(());
         };
         evm_opts.infer_network_from_fork().await?;
+        super::validate_hardfork_network(self.hardfork, evm_opts.networks)?;
         if self.chain.is_none()
             && let Some(chain_id) = evm_opts.env.chain_id
         {
@@ -1011,6 +1019,9 @@ impl figment::Provider for CallArgs {
     fn data(&self) -> Result<Map<Profile, Dict>, figment::Error> {
         let mut map = Map::new();
 
+        if let Some(hardfork) = self.hardfork {
+            map.insert("hardfork".into(), figment::value::Value::serialize(hardfork)?);
+        }
         if let Some(evm_version) = self.evm_version {
             map.insert("evm_version".into(), figment::value::Value::serialize(evm_version)?);
         }

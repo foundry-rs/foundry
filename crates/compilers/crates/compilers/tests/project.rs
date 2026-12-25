@@ -24,9 +24,12 @@ use foundry_compilers::{
 };
 use foundry_compilers_artifacts::{
     BytecodeHash, CompactContractBytecode, Contract, DevDoc, Error, ErrorDoc, EventDoc, EvmVersion,
-    FunctionDebugData, Libraries, MethodDoc, ModelCheckerEngine::CHC, ModelCheckerSettings,
-    Settings, Severity, SolarSettings, SolcInput, Source, SourceFile, Sources, UserDoc,
-    UserDocNotice, output_selection::OutputSelection, remappings::Remapping,
+    FunctionDebugData, Libraries, MethodDoc,
+    ModelCheckerEngine::CHC,
+    ModelCheckerSettings, Settings, Severity, SolarSettings, SolcInput, Source, SourceFile,
+    Sources, UserDoc, UserDocNotice,
+    output_selection::{CompileCost, OutputSelection},
+    remappings::Remapping,
 };
 use foundry_compilers_core::{
     error::{Result, SolcError},
@@ -8641,7 +8644,7 @@ fn assert_split_output_selection(pragma: &str) {
             ),
         )
         .unwrap();
-    for i in 0..2 * OutputSelection::MIN_FILES_PER_PART {
+    for i in 0..2 {
         project
             .add_source(
                 &format!("C{i}"),
@@ -8661,6 +8664,26 @@ fn assert_split_output_selection(pragma: &str) {
             .unwrap();
     }
 
+    // This file costs more than its share, so its contracts end up in different parts.
+    let derived = (0..4)
+        .map(|i| format!("contract D{i} is Base {{ function g() public pure returns (uint256) {{ return {i}; }} }}\n"))
+        .collect::<String>();
+    project
+        .add_source(
+            "Derived",
+            format!(
+                r"
+    // SPDX-License-Identifier: MIT
+    pragma solidity {pragma};
+    contract Base {{
+        uint256 public value;
+    }}
+    {derived}
+   "
+            ),
+        )
+        .unwrap();
+
     project.project_mut().set_solc_jobs(1);
     let whole = project.compile().unwrap();
     whole.assert_success();
@@ -8671,7 +8694,7 @@ fn assert_split_output_selection(pragma: &str) {
             .collect::<BTreeMap<_, _>>()
     };
     let whole_artifacts = artifacts(&whole);
-    assert_eq!(whole_artifacts.len(), 2 * OutputSelection::MIN_FILES_PER_PART + 1);
+    assert_eq!(whole_artifacts.len(), 8);
     assert!(whole.artifacts().all(|(_, artifact)| artifact.get_bytecode_bytes().is_some()));
     let whole_errors = whole.output().errors.clone();
     assert_eq!(whole_errors.len(), 1, "{whole_errors:?}");
@@ -8697,7 +8720,7 @@ fn can_compile_split_output_selection_with_unlisted_import() {
         "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\ncontract Dependency {}\n",
     )
     .unwrap();
-    let sources = (0..2 * OutputSelection::MIN_FILES_PER_PART)
+    let sources = (0..2)
         .map(|i| {
             let source = format!(
                 "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport \"Dependency.sol\";\ncontract C{i} is Dependency {{}}\n"
@@ -8723,7 +8746,7 @@ fn can_compile_split_output_selection_with_unlisted_import() {
 
     let whole = solc.compile(&input).unwrap();
     assert!(whole.errors.is_empty(), "{:?}", whole.errors);
-    assert_eq!(whole.contracts.len(), 2 * OutputSelection::MIN_FILES_PER_PART + 1);
+    assert_eq!(whole.contracts.len(), 3);
     let parts = solc.compile_with_jobs(&input, 2).unwrap();
     assert_eq!(parts.errors, whole.errors);
     assert_eq!(parts.sources, whole.sources);
@@ -8757,23 +8780,24 @@ fn can_compile_split_output_selection_with_unlisted_import() {
 // failed compile.
 #[test]
 fn can_compile_split_output_selection_with_import_cycle() {
-    // Padding makes these two the heaviest files, so the partition puts them in different parts.
+    // Padding makes these two the most expensive files, so the partition puts them in different
+    // parts.
     let padding = "/".repeat(4096);
     let mut sources = Sources::from([
         (
             PathBuf::from("A.sol"),
             Source::new(format!(
-                "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{B}} from \"./B.sol\";\ninterface A is B {{ function a() external; }}\n// {padding}\n"
+                "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{B}} from \"./B.sol\";\ncontract A is B {{\n// {padding}\n}}\n"
             )),
         ),
         (
             PathBuf::from("B.sol"),
             Source::new(format!(
-                "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{A}} from \"./A.sol\";\ninterface B {{ function b() external view returns (A); }}\n// {padding}/\n"
+                "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{A}} from \"./A.sol\";\ncontract B {{ function b() external pure returns (A a) {{}}\n// {padding}/\n}}\n"
             )),
         ),
     ]);
-    for i in 0..2 * OutputSelection::MIN_FILES_PER_PART {
+    for i in 0..2 {
         let source = format!(
             "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.10;\nimport {{B}} from \"./B.sol\";\ncontract C{i} {{ B public b; }}\n"
         );
@@ -8795,12 +8819,14 @@ fn can_compile_split_output_selection_with_import_cycle() {
 
     let whole = solc.compile(&input).unwrap();
     assert!(whole.errors.is_empty(), "{:?}", whole.errors);
-    assert_eq!(whole.contracts.len(), 2 * OutputSelection::MIN_FILES_PER_PART + 2);
+    assert_eq!(whole.contracts.len(), 4);
     // A part can enter the cycle out of order on its own, which requesting every file of the
     // whole input for a contract that cannot exist repairs, so the whole input is not compiled
     // again.
     let mut out_of_order = 0;
-    for mut part in input.input.split(2).unwrap() {
+    let costs = [("A.sol", 2), ("B.sol", 2), ("C0.sol", 1), ("C1.sol", 1)]
+        .map(|(file, cost)| (file.to_string(), CompileCost::File(cost)));
+    for mut part in input.input.split(costs, 2).unwrap() {
         let output = compiler.compile(&part).unwrap();
         if output.errors.iter().any(|error| error.error_code == Some(2449)) {
             out_of_order += 1;

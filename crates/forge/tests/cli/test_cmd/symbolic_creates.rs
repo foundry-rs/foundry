@@ -2275,6 +2275,33 @@ contract SymbolicDeployCodeArgs is Test {
         assert(address(this).balance == 100);
     }
 
+    // Like Forge, a deployment that succeeds under `vm.expectRevert` stays, and the cheatcode
+    // reverts with an error the caller can catch.
+    function checkExpectRevertCaughtDeploy() public {
+        vm.deal(address(this), 100);
+        uint64 nonce = vm.getNonce(address(this));
+        address predicted = vm.computeCreateAddress(address(this), nonce);
+        vm.expectRevert();
+        try vm.deployCode(BOX, abi.encode(uint256(7)), 100) returns (address) {
+            assert(false);
+        } catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "next call did not revert as expected")));
+        }
+        assert(vm.getNonce(address(this)) == nonce + 1 && address(this).balance == 0);
+        assert(Box(predicted).x() == 7 && Box(predicted).paid() == 100);
+    }
+
+    // So it does in internal expect-revert mode, where the CREATE still settles the expectation.
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkExpectRevertCaughtDeployInternal() public {
+        vm.expectRevert();
+        try vm.deployCode(BOX, abi.encode(uint256(7))) returns (address) {} catch (bytes memory err) {
+            assert(keccak256(err) == keccak256(abi.encodeWithSignature(
+                "CheatcodeError(string)", "next call did not revert as expected")));
+        }
+    }
+
     function alwaysRevert() external pure {
         revert();
     }
@@ -2384,7 +2411,9 @@ Ran 7 tests for test/SymbolicComputeCreateAddresses.t.sol:SymbolicComputeCreateA
 [PASS] checkSymbolicComputeCreateAddressDeployer(address,uint64) ([METRICS])
 Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
 
-Ran 10 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
+Ran 12 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
+[PASS] checkExpectRevertCaughtDeploy() ([METRICS])
+[PASS] checkExpectRevertCaughtDeployInternal() ([METRICS])
 [PASS] checkExpectRevertValue(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert on CREATE that fails before running] checkExpectRevertCreateValueAfterDeeperFrame() ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert on CREATE that fails before running] checkExpectRevertValueAfterDeeperFrame() ([METRICS])
@@ -2395,7 +2424,7 @@ Ran 10 tests for test/SymbolicDeployCodeArgs.t.sol:SymbolicDeployCodeArgs
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode CALL input size] checkTruncatedArgs(uint256) ([METRICS])
 [PASS] checkValue(uint256) ([METRICS])
 [PASS] checkValueNoArgs() ([METRICS])
-Suite result: FAILED. 5 passed; 5 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 7 passed; 5 failed; 0 skipped; [ELAPSED]
 
 Ran 4 tests for test/SymbolicDeployCodeCollision.t.sol:SymbolicDeployCodeCollision
 [PASS] checkCaughtCollision() ([METRICS])
