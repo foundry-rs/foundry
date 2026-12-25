@@ -44,7 +44,6 @@ impl SymbolicExecutor {
         } else {
             self.free_address_write_targets(executor, state, kind, prank_writes)?
         };
-        self.guard_free_address_words(state, &free_write_targets);
         let pre_call_state = (!state.function_mocks.is_empty()
             || !free_write_targets.is_empty()
             || !state.expected_calls.is_empty()
@@ -71,7 +70,7 @@ impl SymbolicExecutor {
         if let Some((writes_caller, writes_origin)) = prank_writes {
             let prank_pre_state = state.clone();
             self.cx.start_recording_concrete_ite_split();
-            state.resolve_prank_addresses(&mut self.cx, executor, writes_caller, writes_origin);
+            state.resolve_prank_addresses(&mut self.cx, writes_caller, writes_origin);
             if self.fork_on_recorded_split(Some(&prank_pre_state), worklist) {
                 return Ok(StepOutcome::Forked);
             }
@@ -324,6 +323,44 @@ impl SymbolicExecutor {
         false
     }
 
+    /// Runs `step`, a call or create, which needs the code and nonces of some accounts. Where one
+    /// may be the account of a symbolic address that the run wrote code or a nonce through, and
+    /// the path does not decide it, the step runs again on one path for each case.
+    pub(super) fn fork_on_undecided_account(
+        &mut self,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        step: impl FnOnce(
+            &mut Self,
+            &mut PathState,
+            &mut VecDeque<PathState>,
+        ) -> Result<StepOutcome, SymbolicError>,
+    ) -> Result<StepOutcome, SymbolicError> {
+        if !state.world.has_free_code_or_nonce() {
+            return step(self, state, worklist);
+        }
+        let pre_state = state.clone();
+        let prev_deferred = self.deferred_incomplete;
+        let prev_deadline = self.deadline;
+        let prev_stateless_retry_safe = self.stateless_retry_safe;
+        let prev_worklist_len = worklist.len();
+        self.cx.finish_recording_concrete_ite_split();
+        let result = step(self, state, worklist);
+        if matches!(result, Err(SymbolicError::Unsupported(_)))
+            && let Some(same) = self.cx.finish_recording_concrete_ite_split()
+        {
+            // The attempt leaves nothing behind.
+            self.deferred_incomplete = prev_deferred;
+            self.deadline = prev_deadline;
+            self.solver.set_deadline(prev_deadline);
+            self.stateless_retry_safe = prev_stateless_retry_safe;
+            worklist.truncate(prev_worklist_len);
+            self.fork_current_step_on_condition(&pre_state, worklist, same);
+            return Ok(StepOutcome::Forked);
+        }
+        result
+    }
+
     /// Branches the call on each condition in turn, as [`Self::branch_on_condition`] does,
     /// returning whether it forked.
     fn branch_on_conditions(
@@ -529,7 +566,7 @@ impl SymbolicExecutor {
     ) -> Result<SymExpr, SymbolicError> {
         if executor.eip7702_delegations
             && let Some(delegate) =
-                state.world.extcode(&mut self.cx, executor, to)?.eip7702_delegate(&mut self.cx)?
+                state.extcode(&mut self.cx, executor, to)?.eip7702_delegate(&mut self.cx)?
         {
             return Ok(delegate.right_aligned_word(&mut self.cx, 0, 20));
         }
@@ -1397,7 +1434,8 @@ impl SymbolicExecutor {
         if matches!(kind, CallKind::Call | CallKind::CallCode) {
             let call_caller = call_context.as_ref().expect("value calls have a call context").0;
             if isolated && !self.has_call_mock(state, code_address, &value, &call_input)? {
-                state.world.increment_nonce(executor, call_caller)?;
+                let nonce = state.nonce(&mut self.cx, executor, call_caller)?;
+                state.world.set_nonce(call_caller, nonce.saturating_add(1));
             }
             if let Some(outcome) = self.prepare_value_transfer(
                 executor,
@@ -1600,7 +1638,7 @@ impl SymbolicExecutor {
             );
         }
 
-        let child_code = state.world.extcode(&mut self.cx, executor, code_address)?;
+        let child_code = state.extcode(&mut self.cx, executor, code_address)?;
         if child_code.is_empty() {
             self.apply_call_value_transfer(executor, state, kind, to, call_caller, value)?;
             let return_data = SymReturnData::empty(&mut self.cx);
@@ -2182,7 +2220,8 @@ impl SymbolicExecutor {
             }
             let (call_caller, _, _) = branch.prank_for_next_call(&mut self.cx);
             if matches!(kind, CallKind::Call) && branch.starts_isolated_transaction(executor) {
-                branch.world.increment_nonce(executor, call_caller)?;
+                let nonce = branch.nonce(&mut self.cx, executor, call_caller)?;
+                branch.world.set_nonce(call_caller, nonce.saturating_add(1));
             }
             let mut outcome = None;
             if branch.at_call_depth_limit() {
@@ -2245,10 +2284,11 @@ impl SymbolicExecutor {
                         ));
                     }
                     self.cx.start_recording_concrete_ite_split();
-                    let to = branch.symbolic_address_slot(&mut self.cx, target);
+                    let to = branch.symbolic_address_slot(&mut self.cx, target.clone());
                     if self.fork_on_recorded_split(symbolic_call_pre_state, worklist) {
                         return Ok(StepOutcome::Forked);
                     }
+                    branch.world.record_distinct_accounts(&target, &candidates);
                     to
                 } else {
                     branch.address

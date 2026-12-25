@@ -17,11 +17,9 @@ impl SymbolicExecutor {
             return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
         }
 
-        // A free pranked creator first forks over the accounts the run knows now, while any
-        // guarded prank words settle first.
+        // A free pranked creator first forks over the accounts the run knows now.
         let pranked_words = self.create_prank_targets(executor, state, Vec::new());
         if !pranked_words.is_empty() {
-            self.guard_free_address_words(state, &pranked_words);
             let pre_create_state = state.clone();
             let create_pc = state.pc.saturating_sub(1);
             for (word, candidates) in &pranked_words {
@@ -43,7 +41,7 @@ impl SymbolicExecutor {
         if state.prank.has_active() {
             let prank_pre_state = state.clone();
             self.cx.start_recording_concrete_ite_split();
-            state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
+            state.resolve_prank_addresses(&mut self.cx, true, self.equivalence.is_some());
             let recorded_alias_split = self.cx.finish_recording_address_alias_split();
             let recorded_split = self.cx.finish_recording_concrete_ite_split();
             if let Some((canonical, existing_words)) = recorded_alias_split {
@@ -137,7 +135,7 @@ impl SymbolicExecutor {
         // nonce derives the address and increments, and the account that pays the value. The
         // CREATE consumes the pending prank, so a later prank can replace it.
         let inherited_prank = state.callers();
-        state.resolve_prank_addresses(&mut self.cx, executor, true, self.equivalence.is_some());
+        state.resolve_prank_addresses(&mut self.cx, true, self.equivalence.is_some());
         let (creator, creator_word, pranked_origin) = state.prank_for_next_call(&mut self.cx);
         // The nonce and balance of a symbolic pranked creator would ignore the accounts it can
         // alias.
@@ -170,7 +168,7 @@ impl SymbolicExecutor {
             size.read_from_memory(&mut self.cx, &state.memory, offset)
         };
         let initcode = SymCode::from_bytes(&mut self.cx, bytes);
-        let nonce = state.world.nonce(executor, creator)?;
+        let nonce = state.nonce(&mut self.cx, executor, creator)?;
         if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
             return Ok(StepOutcome::Continue);
         }
@@ -200,10 +198,16 @@ impl SymbolicExecutor {
             )?,
         };
 
+        // The collision check below compares a symbolic address with the accounts of the run.
+        let occupied = if created_word.as_const().is_some() {
+            state.has_code_or_nonce(&mut self.cx, executor, created)?
+        } else {
+            state.world.has_code_or_nonce(&mut self.cx, executor, created)?
+        };
         let mut failure_world = state.world.clone();
         failure_world.increment_nonce(executor, creator)?;
 
-        if failure_world.has_code_or_nonce(&mut self.cx, executor, created)? {
+        if occupied {
             state.world = failure_world;
             self.fail_create_before_frame(executor, state)?;
             return Ok(StepOutcome::Continue);
@@ -254,6 +258,7 @@ impl SymbolicExecutor {
         }
         worklist.extend(failures);
         state.constraints = success_constraints;
+        failure_world.record_created_address(&mut self.cx, executor, &created_word)?;
 
         let calldata = SymBytes::empty(&mut self.cx);
         let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);

@@ -389,7 +389,7 @@ impl SymbolicExecutor {
                         state_b.constraints.push(eq);
                     }
                 }
-                state_b.world.settle_symbolic_address(&word_b, addr_b, Some(addr_a));
+                state_b.world.settle_symbolic_address(&word_b, addr_b, addr_a);
                 if let Some(logs) = &mut state_b.recorded_logs {
                     for log in logs {
                         log.remap_emitter(addr_b, addr_a);
@@ -400,7 +400,7 @@ impl SymbolicExecutor {
                         call.caller = addr_a;
                     }
                     if call.caller_world.representative_holds_state(addr_b) {
-                        call.caller_world.settle_symbolic_address(&word_b, addr_b, Some(addr_a));
+                        call.caller_world.settle_symbolic_address(&word_b, addr_b, addr_a);
                     }
                 }
             }
@@ -529,8 +529,8 @@ impl SymbolicExecutor {
             root.constraints.push(fits);
             let sender = SymExpr::binop(cx, SymBinOp::Sub, sender, env.value.clone());
             let target = SymExpr::binop(cx, SymBinOp::Add, target, env.value.clone());
-            root.world.set_balance_word(input.sender, sender);
-            root.world.set_balance_word(input.address, target);
+            root.world.set_balance_word(cx, input.sender, sender);
+            root.world.set_balance_word(cx, input.address, target);
         }
         Ok(root)
     }
@@ -761,12 +761,12 @@ impl SymbolicExecutor {
                 if moved.as_const() != Some(U256::ZERO) {
                     let callee = state.world.balance_word(cx, executor, target.clone())?;
                     let callee = SymExpr::binop(cx, SymBinOp::Add, callee, moved);
-                    state.world.set_balance_word(to, callee);
+                    state.world.set_balance_word(cx, to, callee);
                 }
                 state.world.record_symbolic_code_account(target.clone(), to);
             }
             let balance = SymExpr::binop(cx, SymBinOp::Add, left, ether_in.clone());
-            state.world.set_balance_word(caller, balance);
+            state.world.set_balance_word(cx, caller, balance);
             let accounts = accounts_after.clone().expect("state-changing call has accounts_after");
             state.world.record_unknown_account_change(caller, accounts);
             (Some(world_after), Some(ether_in))

@@ -185,7 +185,7 @@ impl SymbolicExecutor {
         hook: StorageHook,
         calldata: SymCalldata,
     ) -> Result<StepOutcome, SymbolicError> {
-        let code = state.world.extcode(&mut self.cx, executor, hook.callback_target)?;
+        let code = state.extcode(&mut self.cx, executor, hook.callback_target)?;
         if code.is_empty() {
             return Ok(StepOutcome::Continue);
         }
@@ -1305,25 +1305,23 @@ impl SymbolicExecutor {
                     opcode::DELEGATECALL => CallKind::DelegateCall,
                     _ => CallKind::StaticCall,
                 };
-                return self.call(executor, state, worklist, used_paths, kind);
+                return self.fork_on_undecided_account(state, worklist, |this, state, worklist| {
+                    this.call(executor, state, worklist, used_paths, kind)
+                });
             }
             opcode::CREATE | opcode::CREATE2 => {
                 let kind =
                     if op == opcode::CREATE { CreateKind::Create } else { CreateKind::Create2 };
-                return self.create(executor, state, worklist, used_paths, kind);
+                return self.fork_on_undecided_account(state, worklist, |this, state, worklist| {
+                    this.create(executor, state, worklist, used_paths, kind)
+                });
             }
             opcode::SELFDESTRUCT => {
                 if state.is_static {
                     return Ok(self.exceptional_halt(state));
                 }
                 let beneficiary_peek = state.stack.peek(0)?.clone();
-                let mut free_targets = self.known_guarded_words(
-                    executor,
-                    state,
-                    std::slice::from_ref(&beneficiary_peek),
-                    Vec::new(),
-                    false,
-                );
+                let mut free_targets = self.known_aliased_words(executor, state, &beneficiary_peek);
                 free_targets = self.known_pranked_words(
                     executor,
                     state,
@@ -1331,7 +1329,6 @@ impl SymbolicExecutor {
                     free_targets,
                 );
                 if !free_targets.is_empty() {
-                    self.guard_free_address_words(state, &free_targets);
                     let pre_step_state = state.clone();
                     let step_pc = state.pc.saturating_sub(1);
                     for (write_target, candidates) in &free_targets {
@@ -1363,7 +1360,7 @@ impl SymbolicExecutor {
                     // above; also record and fork any alias or ITE split against existing
                     // symbolic address slots before resolving to its representative slot.
                     self.cx.start_recording_concrete_ite_split();
-                    let address = state.alias_pranked_address(&mut self.cx, executor, beneficiary);
+                    let address = state.alias_pranked_address(&mut self.cx, beneficiary);
                     let recorded_alias_split = self.cx.finish_recording_address_alias_split();
                     let recorded_split = self.cx.finish_recording_concrete_ite_split();
                     if let Some((canonical, existing_words)) = recorded_alias_split {
