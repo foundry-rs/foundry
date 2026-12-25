@@ -643,3 +643,12 @@ contract DisabledLineKeepsIndent {
         g(  ); // forgefmt: disable-line
     }
 }
+
+contract BlankLineBeforeDisabledLine {
+    function f() internal returns (uint256) // note
+    {}
+
+    uint256   x; // forgefmt: disable-line
+}
+
+contract DisabledLineAfterBlankLine {} // forgefmt: disable-line
