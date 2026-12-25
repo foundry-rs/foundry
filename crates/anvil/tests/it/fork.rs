@@ -3278,6 +3278,24 @@ fn funded_origin(
     config.with_funded_accounts([(address, balance)].into_iter().collect())
 }
 
+/// Spawns an origin on `chain_id` and then sets the balance of `address` to `balance`.
+///
+/// The genesis header commits to the genesis state, so origins that fund `address` at genesis
+/// have different genesis blocks. These origins share the genesis block and differ only in state.
+async fn spawn_origin_with_balance(
+    chain_id: u64,
+    genesis_timestamp: u64,
+    address: Address,
+    balance: U256,
+) -> (EthApi<FoundryNetwork>, NodeHandle) {
+    let config = NodeConfig::test()
+        .with_chain_id(Some(chain_id))
+        .with_genesis_timestamp(Some(genesis_timestamp));
+    let (api, handle) = spawn(config).await;
+    api.anvil_set_balance(address, balance).await.unwrap();
+    (api, handle)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fork_reset_reuses_cached_remote_state() {
     let address = Address::random();
@@ -3420,9 +3438,9 @@ async fn test_fork_reset_after_set_rpc_url_does_not_reuse_old_cache() {
 
     async {
         let (_first_origin_api, first_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, first_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, first_balance).await;
         let (_second_origin_api, second_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, second_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, second_balance).await;
         let (api, handle) = spawn(chain_fork(chain_id, first_origin_handle.http_endpoint())).await;
         let provider = handle.http_provider();
 
@@ -3446,10 +3464,11 @@ async fn test_fork_reads_uncached_state_from_set_rpc_url() {
     let (chain_id, cache_dir) = fresh_chain_cache(address);
 
     async {
-        let origin =
-            |balance: u64| funded_origin(chain_id, Some(timestamp), address, U256::from(balance));
-        let (_first_origin_api, first_origin_handle) = spawn(origin(1337)).await;
-        let (_second_origin_api, second_origin_handle) = spawn(origin(42)).await;
+        let origin = |balance: u64| {
+            spawn_origin_with_balance(chain_id, timestamp, address, U256::from(balance))
+        };
+        let (_first_origin_api, first_origin_handle) = origin(1337).await;
+        let (_second_origin_api, second_origin_handle) = origin(42).await;
         let (api, handle) = spawn(chain_fork(chain_id, first_origin_handle.http_endpoint())).await;
 
         let provider = handle.http_provider();
