@@ -56,3 +56,8 @@ using UsingExampleLibrary for /* c1 */ mapping(
 using UsingExampleLibrary for mapping(
     address owner => mapping(address spender => uint256 allowance)
 )[];
+using {add, sub} for /**
+                      * d
+                      */ mapping(address => uint256);
+using {add, sub} for /* a
+                     b */ mapping(address => uint256);
