@@ -1403,10 +1403,6 @@ impl SymbolicExecutor {
             return Ok(None);
         };
         let target = read_abi_word_arg(&mut self.cx, &state.memory, in_offset + 4, 0)?;
-        if target.as_const().is_some() {
-            return Ok(None);
-        }
-
         let addresses = record.addresses();
         if addresses.is_empty() {
             return Ok(None);
@@ -1415,7 +1411,8 @@ impl SymbolicExecutor {
         let mut branches = VecDeque::new();
         let mut matched_conditions = Vec::new();
         for address in addresses {
-            let condition = target.address_match_condition(&mut self.cx, address);
+            let account = state.world.word_for_address(&mut self.cx, address);
+            let condition = target.same_address_condition(&mut self.cx, &account);
             matched_conditions.push(condition.clone());
             if let Some(constraints) = self.constraints_for_condition(state, condition)? {
                 let mut branch = state.clone();
@@ -1455,17 +1452,14 @@ impl SymbolicExecutor {
             return Ok(accesses_return_data(&mut self.cx, None, Address::ZERO));
         };
 
-        if let Some(target) = target.as_const() {
-            return Ok(accesses_return_data(&mut self.cx, Some(&record), word_to_address(target)));
-        }
-
         let addresses = record.addresses();
         if addresses.is_empty() {
             return Ok(accesses_return_data(&mut self.cx, Some(&record), Address::ZERO));
         }
 
         for address in addresses {
-            let condition = target.address_match_condition(&mut self.cx, address);
+            let account = state.world.word_for_address(&mut self.cx, address);
+            let condition = target.same_address_condition(&mut self.cx, &account);
             let (match_constraints, match_sat) =
                 self.constraints_with_condition(state, condition.clone())?;
             let mismatch_condition = condition.not(&mut self.cx);

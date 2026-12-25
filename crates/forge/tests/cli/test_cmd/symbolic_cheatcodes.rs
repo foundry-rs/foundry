@@ -9913,8 +9913,9 @@ Suite result: FAILED. 10 passed; 12 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
-// An account at a symbolic address emits logs, reverts, and creates contracts as that address, so
-// an expectation on a concrete address sees them where the two addresses are equal.
+// An account at a symbolic address emits logs, reverts, creates contracts, and accesses storage as
+// that address, so an expectation or a query for a concrete address sees that where the two
+// addresses are equal.
 #[forgetest_init]
 fn symbolic_accounts_act_as_their_symbolic_address(prj: _, cmd: _) {
     prj.add_test(
@@ -9927,6 +9928,8 @@ contract Child {}
 
 contract Actor {
     event Acted();
+
+    uint256 public value;
 
     function act() external {
         emit Acted();
@@ -10136,13 +10139,34 @@ contract SymbolicActor is Test {
         second.create();
         assert(deployer != address(first));
     }
+
+    function checkAccesses(address account) public {
+        Actor actor = etched(account);
+        vm.record();
+        actor.value();
+        (bytes32[] memory reads,) = vm.accesses(account);
+        assert(reads.length == 1);
+        vm.assume(account == KNOWN);
+        (reads,) = vm.accesses(KNOWN);
+        assert(reads.length == 1);
+    }
+
+    function checkAccessesKnown(address account) public {
+        Actor actor = etched(account);
+        vm.record();
+        actor.value();
+        (bytes32[] memory reads,) = vm.accesses(KNOWN);
+        assert(reads.length == 0);
+    }
 }
 "#,
     );
 
     assert_symbolic(cmd.args(symbolic_contract("^SymbolicActor$"))).failure().stdout_eq(str![[r#"
 ...
-Ran 20 tests for test/SymbolicActor.t.sol:SymbolicActor
+Ran 22 tests for test/SymbolicActor.t.sol:SymbolicActor
+[PASS] checkAccesses(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x58f9aead0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkAccessesKnown(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: ambiguous symbolic vm.assumeNoRevert match] checkAssumedReverter(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xb8a9ccdc0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkAssumedReverterFixedLater(address) ([METRICS])
 [PASS] checkCreate(address) ([METRICS])
@@ -10163,7 +10187,7 @@ Ran 20 tests for test/SymbolicActor.t.sol:SymbolicActor
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getRecordedLogsJson emitter] checkRecordedEmitterJson(address) ([METRICS])
 [PASS] checkRecordedEmitterJsonFixedLater(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert mismatch data] checkReverterMessage(address) ([METRICS])
-Suite result: FAILED. 8 passed; 12 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 9 passed; 13 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

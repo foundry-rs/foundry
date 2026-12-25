@@ -1932,6 +1932,9 @@ impl PathState {
             {
                 self.persistent_accounts.insert(to);
             }
+            if let Some(record) = &mut self.access_record {
+                record.move_account(representative, account);
+            }
             // A failed frame replays these writes on a world that may not know the alias, so they
             // follow the state. A dropped write becomes a no-op in place, since frames replay from
             // their index into the list. A write before a snapshot restore is not in the state
@@ -2636,6 +2639,15 @@ impl AccessRecord {
     pub(crate) fn write(&mut self, address: Address, slot: SymExpr) {
         self.read(address, slot.clone());
         self.writes.entry(address).or_default().push(slot);
+    }
+
+    /// Moves the recorded accesses of `from` to `to`.
+    fn move_account(&mut self, from: Address, to: Address) {
+        for accesses in [&mut self.reads, &mut self.writes] {
+            if let Some(slots) = accesses.remove(&from) {
+                accesses.entry(to).or_default().extend(slots);
+            }
+        }
     }
 
     pub(crate) fn addresses(&self) -> Vec<Address> {
