@@ -459,15 +459,17 @@ where
 
             // Execution rejects a transaction whose gas limit does not cover its intrinsic gas,
             // including its EIP-7702 authorizations, or its EIP-7623 floor, so reject it here
-            // instead of dropping it after admission. Tempo and Monad, and deposit and EIP-8130
-            // transactions, follow their own gas rules.
+            // instead of dropping it after admission. Under EIP-8037 it also rejects a gas limit
+            // above the regular gas cap when the intrinsic or floor gas exceeds that cap. Tempo
+            // and Monad, and deposit and EIP-8130 transactions, follow their own gas rules.
             if !self.is_tempo()
                 && !self.is_monad()
                 && !is_deposit_tx
                 && !is_eip8130_tx
                 && !is_tempo_tx
             {
-                let version = Version::new(evm_env.cfg_env.spec);
+                let mut version = Version::new(evm_env.cfg_env.spec);
+                version.tx_gas_limit_cap = evm_env.cfg_env.tx_gas_limit_cap();
                 let (accounts, storage_keys) =
                     tx.access_list().map(access_list_counts).unwrap_or_default();
                 let (intrinsic_gas, floor_gas) = intrinsic_and_floor_gas(
@@ -486,6 +488,14 @@ where
                     );
                 validate_intrinsic_gas(tx.gas_limit(), intrinsic_gas, 0)
                     .and_then(|()| validate_floor_gas(tx.gas_limit(), floor_gas))
+                    .and_then(|()| {
+                        validate_execution_gas_limit_cap(
+                            &version,
+                            tx.gas_limit(),
+                            intrinsic_gas,
+                            floor_gas,
+                        )
+                    })
                     .map_err(|err| {
                         debug!(target: "backend", "[{:?}] {err}", tx.hash());
                         InvalidTransactionError::from(err)
