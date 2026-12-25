@@ -937,7 +937,7 @@ impl PathState {
         if let Some(accesses) = executor.accesses
             && (executor.recording_accesses || !accesses.reads.is_empty())
         {
-            let slots = |cx: &mut SymCx, slots: &HashMap<Address, Vec<U256>>| {
+            let slots = |cx: &mut SymCx, slots: &AddressMap<Vec<U256>>| {
                 slots
                     .iter()
                     .map(|(address, slots)| {
