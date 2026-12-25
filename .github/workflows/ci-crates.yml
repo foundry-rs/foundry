@@ -183,7 +183,7 @@ jobs:
         # Pushes to master retain cross-platform coverage.
         # Depot runners keep caches in Depot storage instead of the repository's 10 GB GitHub cache,
         # which one push of this matrix used to fill and evict before the next push could reuse it.
-        os: ${{ fromJSON('["depot-ubuntu-latest-4", "depot-macos-latest", "depot-windows-latest-4"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["depot-ubuntu-latest-4"]' || '["depot-ubuntu-latest-4", "depot-macos-latest", "depot-windows-latest-4"]') }}
         rust: ["stable", "1.100"]
         flags: ["", "--all-features"]
         exclude:
