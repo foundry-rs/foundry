@@ -565,6 +565,16 @@ fn dump_sources(meta: &Metadata, root: &PathBuf, no_reorg: bool) -> Result<Vec<R
     eyre::ensure!(Path::exists(&root.join(src_dir)), "`src` directory must exists");
     eyre::ensure!(Path::exists(&root.join(lib_dir)), "`lib` directory must exists");
 
+    // The contract was compiled with its own copy of forge-std, so that copy replaces the one
+    // that `forge init` installed.
+    let installed_forge_std = lib_dir.join("forge-std");
+    if to_reorg
+        && installed_forge_std.exists()
+        && ["forge-std", "lib/forge-std"].iter().any(|dir| contract_dir.join(dir).exists())
+    {
+        std::fs::remove_dir_all(installed_forge_std)?;
+    }
+
     // move source files
     for entry in std::fs::read_dir(contract_dir)? {
         let entry = entry?;
@@ -609,10 +619,6 @@ fn dump_sources(meta: &Metadata, root: &PathBuf, no_reorg: bool) -> Result<Vec<R
                 );
                 // move these other folders to lib
                 let dest = lib_dir.join(&folder_name);
-                if folder_name == "forge-std" {
-                    // let's use the provided forge-std directory
-                    std::fs::remove_dir_all(&dest)?;
-                }
                 eyre::ensure!(!Path::exists(&dest), "destination already exists: {:?}", dest);
                 std::fs::rename(entry.path(), &dest)?;
                 remappings.push(Remapping {
@@ -1228,6 +1234,35 @@ mod tests {
 
         assert!(root.join("src/Contract.sol").exists());
         assert!(!root.join("raw_sources").exists());
+    }
+
+    #[test]
+    fn test_dump_sources_replaces_installed_forge_std() {
+        for (forge_std, installed) in
+            [("forge-std", true), ("lib/forge-std", true), ("forge-std", false)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().to_path_buf();
+            std::fs::create_dir(root.join("src")).unwrap();
+            std::fs::create_dir(root.join("lib")).unwrap();
+            if installed {
+                std::fs::create_dir_all(root.join("lib/forge-std/src")).unwrap();
+                std::fs::write(root.join("lib/forge-std/src/Test.sol"), "contract Test {}")
+                    .unwrap();
+            }
+            let mut meta = contract_metadata("Counter", false, None).items.remove(0);
+            meta.source_code = SourceCodeMetadata::Sources(HashMap::from([
+                ("src/Counter.sol".to_string(), "contract Counter {}".into()),
+                (format!("{forge_std}/src/console.sol"), "library console {}".into()),
+            ]));
+
+            dump_sources(&meta, &root, false).unwrap();
+
+            assert!(root.join("src/Counter.sol").exists());
+            assert!(root.join("lib/forge-std/src/console.sol").exists());
+            assert!(!root.join("lib/forge-std/src/Test.sol").exists());
+            assert!(!root.join("raw_sources").exists());
+        }
     }
 
     #[tokio::test]
