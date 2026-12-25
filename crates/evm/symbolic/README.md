@@ -1028,6 +1028,9 @@ function check_continued(bytes memory a, bytes memory b) external {
 }
 ```
 
+Unlike an unsupported flag, an unknown `symbolic` key in a `forge-config:` annotation prints a
+warning.
+
 ## SVM Compatibility Helpers
 
 The executor recognizes a Halmos-style symbolic VM helper address:

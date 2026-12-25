@@ -2711,6 +2711,32 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+#[forgetest_init]
+fn symbolic_warns_about_unknown_inline_config_keys(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnknownKeys.t.sol",
+        r#"
+/// forge-config: default.symbolic.loops = 5
+contract SymbolicUnknownKeys {
+    /// Checks one length only.
+    /// forge-config: default.symbolic.array-length = [3]
+    /// forge-config: default.symbolic.max-paths = 100
+    function checkArray(uint256[] memory values) public pure {
+        assert(values.length <= 2);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicUnknownKeys")))
+        .success()
+        .stderr_eq(str![[r#"
+Warning: Found unknown `loops` config key in section `symbolic` defined in test/SymbolicUnknownKeys.t.sol:4:1.
+Warning: Found unknown `array_length` config key in section `symbolic` defined in test/SymbolicUnknownKeys.t.sol:7:5.
+...
+"#]]);
+}
+
 // Dynamic calldata shapes: nested structs and shorter variants with positional inner lengths.
 #[forgetest_init]
 fn symbolic_dynamic_input_shapes(prj: _, cmd: _) {
