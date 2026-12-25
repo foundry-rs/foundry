@@ -253,6 +253,13 @@ fn nested_tempo_keychain_refund_does_not_leak_storage_credit() {
 }
 
 #[test]
+fn isolated_tempo_keychain_refund_does_not_leak_storage_credit() {
+    let (lifecycle, mut evm, spend_tx) = keychain_lifecycle();
+    let mut isolated = lifecycle.isolated_evm(&mut evm, &spend_tx, tempo_env(TempoHardfork::T7));
+    assert_keychain_refund(&mut isolated, &spend_tx);
+}
+
+#[test]
 fn inactive_fork_tempo_keychain_refund_does_not_leak_storage_credit() {
     for cached in [false, true] {
         let (mut lifecycle, mut evm, spend_tx) = keychain_lifecycle();

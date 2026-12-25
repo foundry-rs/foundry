@@ -8,17 +8,21 @@ use crate::fork::prefetch;
 use alloy_network::Network;
 use alloy_primitives::{Address, B256, Bytes, U256, map::B256Map};
 use evm2::{
-    DatabaseError,
+    DatabaseError, EvmFeatures,
     bytecode::Bytecode,
-    evm::{AccountInfo, Cache, DbResult, DynDatabase, EmptyDB, InMemoryDB, NonStaticAny},
+    evm::{
+        AccountFlags, AccountInfo, Cache, DbResult, DynDatabase, EmptyDB, InMemoryDB, JournalEntry,
+        NonStaticAny, State,
+    },
     interpreter::Word,
 };
 use foundry_fork_db::{ForkBlockEnv, SharedBackend};
 use parking_lot::RwLock;
 use std::{
     any::TypeId,
+    mem,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -282,25 +286,55 @@ fn fatal(err: impl std::error::Error + Send + Sync + 'static) -> DatabaseError {
 /// A context's accepted state layered over its backing database, shared without copying.
 ///
 /// EVMs start over this view, so creating one does not copy the accepted state; their overlay
-/// only collects what they read and write. Operations that capture or replace the whole state
-/// first materialize the view into the overlay (see
-/// [`ExecutionLifecycle`](super::ExecutionLifecycle)).
+/// only collects what they read and write. Snapshots share the accepted state as well, while
+/// operations that write accepted accounts or storage into the overlay or need a copy of the whole
+/// accepted state first materialize the view into the overlay (see
+/// [`ExecutionLifecycle::materialize`](super::ExecutionLifecycle::materialize)).
 pub(super) struct AcceptedView {
-    pub(super) cache: Arc<Cache>,
-    pub(super) backing: Box<dyn BackingDb>,
+    cache: Arc<Cache>,
+    backing: Box<dyn BackingDb>,
+    /// See [`Self::has_absent_storage`].
+    absent_storage: OnceLock<bool>,
 }
 
 impl Clone for AcceptedView {
     fn clone(&self) -> Self {
-        Self { cache: Arc::clone(&self.cache), backing: self.backing.clone_backing() }
+        Self::new(Arc::clone(&self.cache), self.backing.clone_backing())
     }
 }
 
 impl AcceptedView {
-    /// Returns whether `db` is an accepted view.
-    pub(super) fn is(db: &dyn DynDatabase) -> bool {
+    /// Creates a view of the accepted state `cache` over `backing`.
+    pub(super) const fn new(cache: Arc<Cache>, backing: Box<dyn BackingDb>) -> Self {
+        Self { cache, backing, absent_storage: OnceLock::new() }
+    }
+
+    /// Returns the accepted state that `db` shares if it is an accepted view.
+    pub(super) fn cache_of<'a>(db: &'a (dyn DynDatabase + '_)) -> Option<&'a Arc<Cache>> {
+        Self::of(db).map(|view| &view.cache)
+    }
+
+    /// Returns `db` as an accepted view if it is one.
+    pub(super) fn of<'a>(db: &'a (dyn DynDatabase + '_)) -> Option<&'a Self> {
         let db: &dyn NonStaticAny = db;
-        db.type_id() == TypeId::of::<Self>()
+        // SAFETY: `db` is an accepted view, a type without lifetimes.
+        (db.type_id() == TypeId::of::<Self>()).then(|| unsafe { db.downcast_ref_unchecked() })
+    }
+
+    /// Returns whether the accepted state holds storage of an account that does not exist.
+    pub(super) fn has_absent_storage(&self) -> bool {
+        *self.absent_storage.get_or_init(|| has_absent_storage(&self.cache, None))
+    }
+
+    /// Sets the hash of block `number` in the accepted state that `db` reads if it is an accepted
+    /// view. This copies the state while others share it.
+    pub(super) fn set_block_hash(db: &mut (dyn DynDatabase + '_), number: U256, hash: B256) {
+        if Self::of(db).is_some() {
+            let db: &mut dyn NonStaticAny = db;
+            // SAFETY: `db` is an accepted view, a type without lifetimes.
+            let view = unsafe { db.downcast_mut_unchecked::<Self>() };
+            Arc::make_mut(&mut view.cache).block_hashes.insert(number, hash);
+        }
     }
 }
 
@@ -332,13 +366,8 @@ impl DynDatabase for AcceptedView {
     }
 
     fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
-        if let Some(storage) = self.cache.storage.get(address) {
-            if let Some(value) = storage.slots.get(key) {
-                return Ok(*value);
-            }
-            if storage.wiped {
-                return Ok(Word::ZERO);
-            }
+        if let Some(value) = cached_storage(&self.cache, address, key) {
+            return Ok(value);
         }
         if matches!(self.cache.accounts.get(address), Some(None)) {
             return Ok(Word::ZERO);
@@ -386,4 +415,246 @@ impl FoundryDatabase for AcceptedView {
     ) {
         self.backing.prefetch_call(caller, target, value, input, local, overrides);
     }
+}
+
+/// The state of a running transaction, read in place by the EVM of an isolated call.
+///
+/// An isolated call starts from the running transaction's state as if its changes were committed.
+/// This view answers each read like [`State::committed_copy`] would, without copying the running
+/// state, which is usually much larger than what the call reads. Operations that capture or
+/// replace the isolated call's state copy the running one first (see
+/// [`ExecutionLifecycle::materialize`](super::ExecutionLifecycle::materialize)).
+///
+/// Reads are not cached in the running state: an isolated call can change the remote they came
+/// from, such as with `vm.rpc`, which the running transaction then has to see.
+pub(super) struct RunningView<'a, 'db> {
+    state: &'a mut State<'db>,
+    /// Whether the running transaction applies EIP-161, see [`FoundryDatabase::set_eip161`].
+    eip161: bool,
+}
+
+impl<'a, 'db> RunningView<'a, 'db> {
+    /// Creates a view of `state`, for which [`Self::serves`] returned `true`. `eip161` tells
+    /// whether its transaction applies EIP-161.
+    pub(super) const fn new(state: &'a mut State<'db>, eip161: bool) -> Self {
+        Self { state, eip161 }
+    }
+
+    /// Returns whether a view can serve `state` to isolated calls, which otherwise need a copy.
+    ///
+    /// It cannot if `state` holds storage of an account that does not exist, such as from
+    /// `vm.store`: evm2 reads no storage of an account its database reports as absent, so only a
+    /// state that holds the storage itself finds it. Neither can it if `state` itself reads another
+    /// running state in place, which [`Self::materialized_cache`] would not copy.
+    pub(super) fn serves(state: &mut State<'_>) -> bool {
+        if RunningView::of(state.initial()).is_some() {
+            return false;
+        }
+        let accepted = AcceptedView::of(state.initial());
+        if accepted.is_some_and(AcceptedView::has_absent_storage) {
+            return false;
+        }
+        let accepted = accepted.map(|accepted| &*accepted.cache);
+        if has_absent_storage(&state.overlay_db().cache, accepted) {
+            return false;
+        }
+        let with_storage = state
+            .loaded_accounts()
+            .filter_map(|(address, mut slots)| slots.next().map(|_| *address))
+            .collect::<Vec<_>>();
+        with_storage
+            .iter()
+            .all(|address| state.account(address).is_ok_and(|account| account.exists()))
+    }
+
+    /// Returns `db` as a running view if it is one.
+    pub(super) fn of<'v>(db: &'v (dyn DynDatabase + '_)) -> Option<&'v RunningView<'v, 'v>> {
+        let db: &dyn NonStaticAny = db;
+        // SAFETY: `db` is a running view. Its lifetimes outlive `'v`, and a shared reference does
+        // not allow storing anything that lives shorter in it.
+        (db.type_id() == TypeId::of::<RunningView<'static, 'static>>())
+            .then(|| unsafe { db.downcast_ref_unchecked() })
+    }
+
+    /// Returns whether the running transaction applies EIP-161.
+    pub(super) const fn eip161(&self) -> bool {
+        self.eip161
+    }
+
+    /// Returns the slots of `address` that the running transaction loaded or holds in its overlay.
+    pub(super) fn storage_slots(&self, address: &Address) -> impl Iterator<Item = U256> {
+        self.state
+            .loaded_accounts()
+            .filter(move |(loaded, _)| *loaded == address)
+            .flat_map(|(_, slots)| slots.copied())
+            .chain(overlay_slots(self.state, address))
+    }
+
+    /// Copies the running transaction's whole accepted state, with its changes committed.
+    pub(super) fn materialized_cache(&self) -> Cache {
+        let committed = self.committed_cache();
+        let Some(accepted) = AcceptedView::cache_of(self.state.initial()) else {
+            return committed;
+        };
+        let mut cache = Cache::clone(accepted);
+        cache.merge(committed);
+        cache
+    }
+
+    /// Copies the running transaction's overlay, with its changes committed.
+    fn committed_cache(&self) -> Cache {
+        let mut committed = self.state.committed_copy(EmptyDB::default());
+        mem::take(&mut committed.overlay_db_mut().cache)
+    }
+
+    /// Returns whether the running transaction created the account at `address`, which it loaded,
+    /// and discarded the storage that the account held before.
+    ///
+    /// evm2 only shows this in the journal, so this adds an entry for the account and undoes it.
+    fn discards_storage(&mut self, address: &Address) -> DbResult<bool> {
+        let checkpoint = self.state.checkpoint();
+        let mut account = self.state.account(address)?;
+        if !account.is_created() {
+            return Ok(false);
+        }
+        account.mark_created();
+        drop(account);
+        let discards = matches!(
+            self.state.journal().last(),
+            Some(JournalEntry::AccountChange { previous_flags, .. })
+                if previous_flags.contains(AccountFlags::DISCARDS_STORAGE)
+        );
+        self.state.rollback(checkpoint, EvmFeatures::empty());
+        Ok(discards)
+    }
+
+    /// Reads a slot that the running transaction's database reports as zero.
+    ///
+    /// The database finds no storage of an account that it holds as absent. If the running
+    /// transaction has made such an account exist without creating it, such as with `vm.etch`,
+    /// committing the account uncovers the storage that the backing database holds for it. A
+    /// fork's remote can hold some, such as from `anvil_setStorageAt`.
+    fn uncovered_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
+        let absent = matches!(self.state.overlay_db().cache.accounts.get(address), Some(None));
+        if !absent
+            || self.state.account_info_untracked(address)?.is_none()
+            || self.state.storage(address)?.is_wiped()
+            || self.discards_storage(address)?
+        {
+            return Ok(Word::ZERO);
+        }
+        let overlay = self.state.overlay_db_mut();
+        if let Some(value) = cached_storage(&overlay.cache, address, key) {
+            return Ok(value);
+        }
+        let Some(accepted) = AcceptedView::of(&*overlay.db) else {
+            return overlay.db.get_storage(address, key);
+        };
+        match cached_storage(&accepted.cache, address, key) {
+            Some(value) => Ok(value),
+            None => accepted.backing.clone_backing().get_storage(address, key),
+        }
+    }
+
+    /// Runs `read`, which reads the slot at `key` of `address`, and drops what it cached.
+    fn uncached(
+        &mut self,
+        address: &Address,
+        key: &Word,
+        read: impl FnOnce(&mut State<'db>) -> DbResult<Word>,
+    ) -> DbResult<Word> {
+        let storage = &self.state.overlay_db().cache.storage;
+        let cached = storage.get(address).map(|storage| storage.slots.contains_key(key));
+        let value = read(self.state);
+        let storage = &mut self.state.overlay_db_mut().cache.storage;
+        match cached {
+            Some(true) => {}
+            Some(false) => {
+                if let Some(storage) = storage.get_mut(address) {
+                    storage.slots.remove(key);
+                }
+            }
+            None => {
+                storage.remove(address);
+            }
+        }
+        value
+    }
+}
+
+impl DynDatabase for RunningView<'_, '_> {
+    fn get_account(&mut self, address: &Address) -> DbResult<Option<AccountInfo>> {
+        let cached = self.state.overlay_db().cache.accounts.contains_key(address);
+        let account = self.state.account_info_untracked(address);
+        if !cached {
+            self.state.overlay_db_mut().cache.accounts.remove(address);
+        }
+        account
+    }
+
+    fn get_code_by_hash(&mut self, hash: &B256) -> DbResult<Bytecode> {
+        let overlay = self.state.overlay_db_mut();
+        match overlay.cache.contracts.get(hash) {
+            Some(code) => Ok(code.clone()),
+            None => overlay.db.get_code_by_hash(hash),
+        }
+    }
+
+    fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
+        let value = if let Some(current) = self.state.get_storage(address, key) {
+            // Committing writes the slots that changed, and those of a wiped account anew.
+            let storage = self.state.storage(address)?;
+            if storage.is_wiped() || storage.into_slot(*key)?.get().is_changed() {
+                return Ok(current);
+            }
+            // It leaves the accepted value of other slots in place, unless it drops the storage
+            // that the account held before the running transaction created it. The loaded value
+            // differs from the accepted one if the slot was first read during a creation of its
+            // account that was reverted since.
+            let accepted =
+                self.uncached(address, key, |state| state.read_committed_storage(address, key))?;
+            if !accepted.is_zero() && self.discards_storage(address)? {
+                return Ok(Word::ZERO);
+            }
+            accepted
+        } else {
+            self.uncached(address, key, |state| state.storage_slot_untracked(address, key))?
+        };
+        if value.is_zero() { self.uncovered_storage(address, key) } else { Ok(value) }
+    }
+
+    fn get_block_hash(&mut self, number: &Word) -> DbResult<B256> {
+        let overlay = self.state.overlay_db_mut();
+        match overlay.cache.block_hashes.get(number) {
+            Some(hash) => Ok(*hash),
+            None => overlay.db.get_block_hash(number),
+        }
+    }
+}
+
+/// Returns the slots of `address` that the overlay of `state` holds.
+pub(super) fn overlay_slots(state: &State<'_>, address: &Address) -> impl Iterator<Item = U256> {
+    let storage = state.overlay_db().cache.storage.get(address);
+    storage.into_iter().flat_map(|storage| storage.slots.keys().copied())
+}
+
+/// Returns the value that `cache` holds for a slot, which is zero for the other slots of a wiped
+/// account.
+fn cached_storage(cache: &Cache, address: &Address, key: &Word) -> Option<Word> {
+    let storage = cache.storage.get(address)?;
+    storage.slots.get(key).copied().or_else(|| storage.wiped.then_some(Word::ZERO))
+}
+
+/// Returns whether `cache`, layered over `below` if given, holds storage of an account that neither
+/// of them knows to exist.
+fn has_absent_storage(cache: &Cache, below: Option<&Cache>) -> bool {
+    let exists = |address: &Address| {
+        [Some(cache), below]
+            .into_iter()
+            .flatten()
+            .any(|cache| cache.accounts.get(address).is_some_and(Option::is_some))
+    };
+    cache.storage.iter().any(|(address, storage)| {
+        storage.slots.values().any(|value| !value.is_zero()) && !exists(address)
+    })
 }
