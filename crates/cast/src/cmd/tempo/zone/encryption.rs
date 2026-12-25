@@ -3,7 +3,6 @@
 //!
 //! ECIES source: <https://github.com/tempoxyz/zones/tree/a1c15e9f002a5efd150f56c5076fb35519288396/crates/precompiles/src/ecies.rs>
 
-use super::abi::DepositPayload;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_provider::{Provider, RootProvider};
@@ -16,7 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
 use tempo_alloy::TempoNetwork;
-use tempo_contracts::zones::ZonePortal::SymmetricPayload;
+use tempo_contracts::zones::{DepositPayload, ZonePortal::SymmetricPayload};
 
 /// Encrypt `[recipient(20) | memo(32) | padding(12)]` for the sequencer.
 pub(super) fn encrypt_deposit(
