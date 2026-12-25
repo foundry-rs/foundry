@@ -175,12 +175,9 @@ impl CheatcodesCore {
     /// Returns the value that a symbolic replay gives to a `vm.random*` call, or `None` outside of
     /// a replay. A value that the call could not draw belongs to another call, so it ends the
     /// replay like a missing one.
-    pub(crate) fn replayed_random<T: SolValue>(
-        &mut self,
-        can_draw: impl FnOnce(&T) -> bool,
-    ) -> Option<Result>
+    pub(crate) fn replayed_random<T>(&mut self, can_draw: impl FnOnce(&T) -> bool) -> Option<Result>
     where
-        T: From<<T::SolType as SolType>::RustType>,
+        T: SolValue + From<<T::SolType as SolType>::RustType>,
     {
         let replay = self.symbolic_replay.as_mut()?;
         let value = replay
