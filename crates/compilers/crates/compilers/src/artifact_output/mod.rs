@@ -783,6 +783,13 @@ pub trait ArtifactOutput {
         utils::read_json_file(path)
     }
 
+    /// Deserializes the parts of an artifact that a compilation of only ABIs produces.
+    ///
+    /// The default deserializes all of it.
+    fn parse_cached_abi(json: &str) -> serde_json::Result<Self::Artifact> {
+        serde_json::from_str(json)
+    }
+
     /// Read the cached artifacts that are located the paths the iterator yields
     ///
     /// See [`Self::read_cached_artifact()`]
