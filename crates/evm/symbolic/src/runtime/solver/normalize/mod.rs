@@ -2845,8 +2845,7 @@ impl SymExpr {
 
 impl ConstraintContext {
     fn word_bool_always_true(&self, cx: &mut SymCx, expr: &SymExpr) -> bool {
-        let mut terms = Vec::new();
-        expr.push_or_terms(&mut terms);
+        let terms = expr.or_terms();
         if terms.len() <= 1 {
             return false;
         }
