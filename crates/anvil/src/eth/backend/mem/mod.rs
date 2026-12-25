@@ -146,6 +146,7 @@ use evm2::{
     },
     interpreter::InstrStop,
     registry::HandlerError,
+    version::GasId,
 };
 use evm2_inspectors::{
     access_list::AccessListInspector,
@@ -189,7 +190,7 @@ use tempo_contracts::precompiles::IConfigurableAccount;
 use tempo_evm::{
     FeePaymentError, FeeTokenResolver, TempoFeeManager, TempoInvalidTransaction, TempoStateAccess,
 };
-use tempo_hardfork::TempoHardfork;
+use tempo_hardfork::{TempoHardfork, constants::moderato::MODERATO_CHAIN_ID};
 use tempo_precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, DEFAULT_FEE_TOKEN, NONCE_PRECOMPILE_ADDRESS,
     TIP_FEE_MANAGER_ADDRESS, ZONE_FACTORY_ADDRESS, ZONE_MESSENGER_ADDRESS,
@@ -618,9 +619,6 @@ type DepositParts = std::convert::Infallible;
 /// Pool transactions in block order.
 #[cfg(feature = "base")]
 type PoolTransactions = Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>;
-
-/// EIP-2780 base cost of a transaction.
-const EIP2780_TX_BASE_COST: u64 = 12_000;
 
 /// Returns whether `tx` is an OP-stack deposit.
 const fn is_deposit(tx: &FoundryTxEnvelope) -> bool {
@@ -1767,8 +1765,8 @@ impl<N: Network> Backend<N> {
         *self.hardfork.read()
     }
 
-    /// Returns canonical Ethereum transition configuration for an Ethereum network, and the
-    /// EIP-2935 history call alone for Tempo.
+    /// Returns canonical Ethereum transition configuration for an Ethereum network, and Tempo's
+    /// selection of it, which from T13 is the EIP-2935 history call alone.
     fn ethereum_block_transitions(
         &self,
         evm_env: &EvmEnv,
@@ -1779,25 +1777,33 @@ impl<N: Network> Backend<N> {
         if self.is_optimism() {
             return None;
         }
-        // Tempo inherits Osaka, and from T13 runs only the history call (TIP-1119). Earlier forks
-        // also called the beacon roots and request contracts and parsed deposit logs, but those
-        // contracts have no code on Tempo chains, so every fork runs only the history call.
-        let history_only = self.is_tempo();
+        // Tempo inherits Osaka. From T13 it runs only the history call (TIP-1119); earlier forks
+        // run the full Ethereum set, as upstream's executor does.
+        let tempo = self.is_tempo();
+        let history_only = tempo && TempoHardfork::from(hardfork).is_t13();
         let hardfork = match hardfork {
-            _ if history_only => EthereumHardfork::Osaka,
+            _ if tempo => EthereumHardfork::Osaka,
             FoundryHardfork::Ethereum(hardfork) => hardfork,
             _ => return None,
         };
+        let chain_id = self.protocol_chain_id_at(evm_env);
+        let deposit_contract_address = match self.ethereum_deposit_contract_address() {
+            // Tempo's chainspecs name the mainnet deposit contract on Moderato and zero elsewhere.
+            MAINNET_DEPOSIT_CONTRACT_ADDRESS if tempo && chain_id != MODERATO_CHAIN_ID => {
+                Address::ZERO
+            }
+            address => address,
+        };
         Some(EthereumBlockTransitions {
             hardfork,
-            deposit_contract_address: self.ethereum_deposit_contract_address(),
+            deposit_contract_address,
             parent_beacon_block_root,
             history_only,
+            history_predeploy_only: tempo,
             // Chains without a beacon chain never call the EIP-4788 contract, and their headers
             // carry no beacon root: Scroll's l2geth (which still applies EIP-2935), Arbitrum and
             // its Orbit chains, Polygon PoS, and Sonic.
             eip4788: !history_only && {
-                let chain_id = self.protocol_chain_id_at(evm_env);
                 !(arbitrum::is_arbitrum_chain(chain_id)
                     || matches!(
                         NamedChain::try_from(chain_id),

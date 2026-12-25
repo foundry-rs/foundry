@@ -61,11 +61,11 @@ use foundry_evm::{
     },
     executors::{Executor, ExecutorBuilder, TracingExecutor},
     hardforks::FoundryHardfork,
-    opts::EvmOpts,
+    opts::{EvmOpts, ForkEndpointIdentity},
     traces::{InternalTraceMode, SparsedTraceArena, TraceContext, TraceRequirements},
 };
 use foundry_evm_networks::{NetworkConfigs, NetworkVariant, arbitrum};
-use futures::{StreamExt, TryFutureExt};
+use futures::{StreamExt, TryFutureExt, TryStreamExt};
 use std::sync::Arc;
 
 #[cfg(feature = "base")]
@@ -137,11 +137,11 @@ pub struct RunArgs {
     /// nested calls, value, gas, emitted logs and revert data. It does not provide the
     /// opcode-level detail of a local run, so the local-execution-only flags (`--debug`,
     /// `--decode-internal`, `--trace-printer`, `--quick`, `--no-bal`, `--prestate-tracer`,
-    /// `--evm-version`) do not apply.
+    /// `--evm-version`, `--hardfork`) do not apply.
     #[arg(
         long,
         default_value_t = false,
-        conflicts_with_all = ["debug", "decode_internal", "trace_printer", "quick", "no_bal", "prestate_tracer", "evm_version"]
+        conflicts_with_all = ["debug", "decode_internal", "trace_printer", "quick", "no_bal", "prestate_tracer", "evm_version", "hardfork"]
     )]
     debug_trace_transaction: bool,
 
@@ -163,6 +163,12 @@ pub struct RunArgs {
     /// Overrides the version specified in the config.
     #[arg(long)]
     evm_version: Option<EvmVersion>,
+
+    /// The hardfork to replay the block with, instead of the one active at the block.
+    ///
+    /// Network-specific hardforks must be namespaced, for example `tempo:T5`.
+    #[arg(long, value_name = "HARDFORK", conflicts_with = "evm_version")]
+    hardfork: Option<FoundryHardfork>,
 
     /// Use current project artifacts for trace decoding.
     #[arg(long, visible_alias = "la")]
@@ -279,6 +285,7 @@ impl RunArgs {
 
         // Auto-detect network from fork chain ID when not explicitly configured.
         evm_opts.infer_network_from_fork().await?;
+        super::validate_hardfork_network(self.hardfork, evm_opts.networks)?;
 
         if self.debug_trace_transaction {
             return self.remote_trace(config, evm_opts).await;
@@ -430,25 +437,16 @@ impl RunArgs {
             transaction_block.as_ref().map(block_num_hash),
             "block fetched by hash",
         )?;
-        let Some(transaction_block) = transaction_block else {
-            unreachable!("ensure_remote_transaction_inclusion errors when the block is missing")
-        };
 
         let root_create_address = Transaction::to(&tx)
             .is_none()
             .then(|| receipt.contract_address().unwrap_or_else(|| tx.from().create(tx.nonce())));
-        let arena = SparsedTraceArena {
-            arena: call_frame_to_arena(&frame, root_create_address),
-            ignored: Default::default(),
-            diagnostics: Default::default(),
-            transient_storage: Default::default(),
-            debug_steps: None,
-        };
-        let result = TraceResult {
-            success: receipt.status(),
-            traces: Some(vec![(TraceKind::Execution, arena)]),
-            gas_used: receipt.gas_used(),
-        };
+        let result = call_frame_trace_result(
+            &frame,
+            root_create_address,
+            receipt.status(),
+            receipt.gas_used(),
+        );
 
         // Local-artifact labeling matches deployed runtime bytecode against the project
         // artifacts. There is no local executor on this path, so fetch the code over RPC for the
@@ -466,14 +464,6 @@ impl RunArgs {
             Default::default()
         };
 
-        // The remote node executed this trace, so its reported family is authoritative for
-        // decoding even when the caller selected a compatible local EVM implementation.
-        let chain = alloy_chains::Chain::from_id(endpoint_identity.source_chain_id);
-        let resolved_hardfork = resolve_remote_trace_hardfork(
-            config.hardfork,
-            &endpoint_identity,
-            Some(transaction_block.header().timestamp()),
-        );
         let final_endpoint_identity = evm_opts.fork_endpoint_identity().await?;
         ensure_remote_trace_context_unchanged(&endpoint_identity, &final_endpoint_identity)?;
 
@@ -497,11 +487,11 @@ impl RunArgs {
         handle_traces(
             result,
             &config,
-            {
-                let context =
-                    TraceContext::new(chain, endpoint_identity.network_profile, resolved_hardfork);
-                context.with_hardfork(context.decoding_hardfork(&config))
-            },
+            remote_trace_context(
+                &config,
+                &endpoint_identity,
+                transaction_block.map(|block| block.header().timestamp()),
+            ),
             &contracts_bytecode,
             &tracing,
             with_local_artifacts,
@@ -746,17 +736,7 @@ impl<FEN: FoundryEvmNetwork> PreparedRun<FEN> {
     /// Prepares the executor for the target transaction: enables tracing and, when the sender
     /// was forged, disables the balance check.
     fn prepare_target(&mut self) {
-        let requirements = TraceRequirements::none()
-            .with_calls(true)
-            .with_debug_recording(self.args.debug)
-            .with_decode_internal(if self.tracing.decode_internal {
-                InternalTraceMode::Full
-            } else {
-                InternalTraceMode::None
-            })
-            .with_state_changes(self.tracing.verbosity > 4)
-            .with_state_diff_all_steps(shell::is_json());
-        self.executor.set_trace_requirements(requirements);
+        self.executor.set_trace_requirements(trace_requirements(self.args.debug, &self.tracing));
         self.executor.set_trace_printer(self.args.trace_printer);
 
         let sender_is_forged = match &*self.tx.inner.inner {
@@ -884,7 +864,7 @@ impl<FEN: FoundryEvmNetwork> PreparedRun<FEN> {
     }
 
     async fn finish(self, result: TraceResult) -> Result<()> {
-        let contracts_bytecode = fetch_contracts_bytecode_from_trace(&self.executor, &result)?;
+        let contracts_bytecode = fetch_contracts_bytecode_from_trace(&self.executor, &result);
         let (success, gas_used) = (result.success, result.gas_used);
         handle_traces(
             result,
@@ -1038,14 +1018,11 @@ impl ReplayGasLimits {
             return Ok(Self::Unchanged);
         }
 
-        let mut requests = futures::stream::iter(tx_hashes)
+        let gas_used = futures::stream::iter(tx_hashes)
             .map(|tx_hash| fetch_nitro_l1_gas_used(provider, tx_hash))
-            .buffer_unordered(MAX_CONCURRENT_RPC_REQUESTS);
-        let mut gas_used = B256HashMap::default();
-        while let Some(result) = requests.next().await {
-            let (tx_hash, l1_gas_used) = result?;
-            gas_used.insert(tx_hash, l1_gas_used);
-        }
+            .buffer_unordered(MAX_CONCURRENT_RPC_REQUESTS)
+            .try_collect()
+            .await?;
         Ok(Self::Nitro(gas_used))
     }
 
@@ -1112,6 +1089,53 @@ where
     B::Header: HeaderResponse,
 {
     BlockNumHash::new(block.header().number(), block.header().hash())
+}
+
+/// Returns the trace requirements of a locally traced call or transaction.
+pub(super) fn trace_requirements(debug: bool, tracing: &TracingConfig) -> TraceRequirements {
+    TraceRequirements::none()
+        .with_calls(true)
+        .with_debug_recording(debug)
+        .with_decode_internal(if tracing.decode_internal {
+            InternalTraceMode::Full
+        } else {
+            InternalTraceMode::None
+        })
+        .with_state_changes(tracing.verbosity > 4)
+        .with_state_diff_all_steps(shell::is_json())
+}
+
+/// Returns the trace result of a `callTracer` frame the node executed.
+pub(super) fn call_frame_trace_result(
+    frame: &CallFrame,
+    root_create_address: Option<Address>,
+    success: bool,
+    gas_used: u64,
+) -> TraceResult {
+    let arena = SparsedTraceArena {
+        arena: call_frame_to_arena(frame, root_create_address),
+        ignored: Default::default(),
+        diagnostics: Default::default(),
+        transient_storage: Default::default(),
+        debug_steps: None,
+    };
+    TraceResult { success, traces: Some(vec![(TraceKind::Execution, arena)]), gas_used }
+}
+
+/// Returns the context to decode a trace the remote node executed at a block with
+/// `block_timestamp`. The node's reported family is authoritative for decoding even when the
+/// caller selected a compatible local EVM implementation.
+pub(super) fn remote_trace_context(
+    config: &Config,
+    endpoint: &ForkEndpointIdentity,
+    block_timestamp: Option<u64>,
+) -> TraceContext {
+    let context = TraceContext::new(
+        alloy_chains::Chain::from_id(endpoint.source_chain_id),
+        endpoint.network_profile,
+        resolve_remote_trace_hardfork(config.hardfork, endpoint, block_timestamp),
+    );
+    context.with_hardfork(context.decoding_hardfork(config))
 }
 
 /// Extracts the `callTracer` frame from a `debug_trace*` response.
@@ -1208,8 +1232,8 @@ const fn parent_beacon_block_root_for_network(
 pub fn fetch_contracts_bytecode_from_trace<FEN: FoundryEvmNetwork>(
     executor: &Executor<FEN>,
     result: &TraceResult,
-) -> Result<AddressHashMap<Bytes>> {
-    let contracts_bytecode = trace_addresses(result)
+) -> AddressHashMap<Bytes> {
+    trace_addresses(result)
         .filter_map(|addr| {
             // All relevant bytecodes should already be cached in the executor.
             let code = executor
@@ -1221,8 +1245,7 @@ pub fn fetch_contracts_bytecode_from_trace<FEN: FoundryEvmNetwork>(
                 .original_bytes();
             (!code.is_empty()).then_some((addr, code))
         })
-        .collect();
-    Ok(contracts_bytecode)
+        .collect()
 }
 
 /// Fetches bytecode for a mined transaction at its exact transaction index.
@@ -1296,6 +1319,10 @@ impl figment::Provider for RunArgs {
 
         if let Some(evm_version) = self.evm_version {
             map.insert("evm_version".into(), figment::value::Value::serialize(evm_version)?);
+        }
+
+        if let Some(hardfork) = self.hardfork {
+            map.insert("hardfork".into(), figment::value::Value::serialize(hardfork)?);
         }
 
         Ok(Map::from([(Config::selected_profile(), map)]))

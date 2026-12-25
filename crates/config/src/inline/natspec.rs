@@ -235,8 +235,15 @@ fn halmos_arg(token: &str) -> Option<(HalmosArg, Option<&str>)> {
 
 fn emit_halmos_arg(values: &mut Vec<String>, arg: HalmosArg, value: &str) -> Result<(), String> {
     match arg.parser {
-        HalmosArgParser::ArrayLengths => push_halmos_array_lengths(values, value),
-        HalmosArgParser::Lengths => push_halmos_lengths(values, arg.foundry_field, value, arg.flag),
+        HalmosArgParser::ArrayLengths => push_halmos_array_lengths(values, value)?,
+        HalmosArgParser::Lengths => {
+            let lengths = parse_halmos_lengths(value, arg.flag)?;
+            push_last_halmos_value(
+                values,
+                arg.foundry_field,
+                format_args!("[{}]", lengths.iter().format(", ")),
+            );
+        }
         HalmosArgParser::U32 | HalmosArgParser::Limit => {
             let mut value = value
                 .parse::<u32>()
@@ -246,20 +253,18 @@ fn emit_halmos_arg(values: &mut Vec<String>, arg: HalmosArg, value: &str) -> Res
                 value = u32::MAX;
             }
             push_last_halmos_value(values, arg.foundry_field, value);
-            Ok(())
         }
         HalmosArgParser::String => {
             push_last_halmos_value(values, arg.foundry_field, toml_string(value));
-            Ok(())
         }
         HalmosArgParser::Timeout => {
             let seconds = parse_halmos_timeout(value)
                 .ok_or_else(|| format!("invalid value `{value}` for {}", arg.flag))?;
             // Like Halmos, `0` means no timeout.
             push_last_halmos_value(values, arg.foundry_field, seconds);
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Sets a symbolic field like Halmos, where the last of repeated flags wins, also across flags
@@ -326,17 +331,6 @@ fn push_halmos_array_lengths(values: &mut Vec<String>, value: &str) -> Result<()
     Ok(())
 }
 
-fn push_halmos_lengths(
-    values: &mut Vec<String>,
-    field: &str,
-    value: &str,
-    flag: &str,
-) -> Result<(), String> {
-    let lengths = parse_halmos_lengths(value, flag)?;
-    push_last_halmos_value(values, field, format_args!("[{}]", lengths.iter().format(", ")));
-    Ok(())
-}
-
 fn toml_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -385,10 +379,6 @@ fn parse_halmos_array_lengths(value: &str) -> Result<HalmosArrayLengths, String>
 }
 
 fn parse_halmos_lengths(value: &str, flag: &str) -> Result<Vec<u32>, String> {
-    parse_halmos_length_set(value, flag)
-}
-
-fn parse_halmos_length_set(value: &str, flag: &str) -> Result<Vec<u32>, String> {
     let value = value.trim();
     let value = value.strip_prefix('{').and_then(|value| value.strip_suffix('}')).unwrap_or(value);
     let mut lengths = Vec::new();

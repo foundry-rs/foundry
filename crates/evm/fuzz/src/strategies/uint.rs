@@ -85,12 +85,6 @@ pub struct UintStrategy {
     bits: usize,
     /// A set of fixtures to be generated
     fixtures: Vec<DynSolValue>,
-    /// The weight for edge cases (+/- 3 around 0 and max possible value)
-    edge_weight: usize,
-    /// The weight for fixtures
-    fixtures_weight: usize,
-    /// The weight for purely random values
-    random_weight: usize,
 }
 
 impl UintStrategy {
@@ -99,13 +93,7 @@ impl UintStrategy {
     /// * `bits` - Size of uint in bits
     /// * `fixtures` - A set of fixed values to be generated (according to fixtures weight)
     pub fn new(bits: usize, fixtures: Option<&[DynSolValue]>) -> Self {
-        Self {
-            bits,
-            fixtures: Vec::from(fixtures.unwrap_or_default()),
-            edge_weight: 10usize,
-            fixtures_weight: 40usize,
-            random_weight: 50usize,
-        }
+        Self { bits, fixtures: Vec::from(fixtures.unwrap_or_default()) }
     }
 
     fn generate_edge_tree(&self, runner: &mut TestRunner) -> NewTree<Self> {
@@ -118,48 +106,20 @@ impl UintStrategy {
     }
 
     fn generate_fixtures_tree(&self, runner: &mut TestRunner) -> NewTree<Self> {
-        // generate random cases if there's no fixtures
-        if self.fixtures.is_empty() {
-            return self.generate_random_tree(runner);
+        let fixture = random_fixture(&self.fixtures, runner, DynSolType::Uint(self.bits), |f| {
+            f.as_uint().filter(|f| f.1 == self.bits)
+        });
+        match fixture {
+            Some((start, _)) => Ok(UintValueTree::new(start, false)),
+            None => self.generate_random_tree(runner),
         }
-
-        // Generate value tree from fixture.
-        let fixture = &self.fixtures[runner.rng().random_range(0..self.fixtures.len())];
-        if let Some(uint_fixture) = fixture.as_uint()
-            && uint_fixture.1 == self.bits
-        {
-            return Ok(UintValueTree::new(uint_fixture.0, false));
-        }
-
-        // If fixture is not a valid type, raise error and generate random value.
-        error!("{:?} is not a valid {} fixture", fixture, DynSolType::Uint(self.bits));
-        self.generate_random_tree(runner)
     }
 
     fn generate_random_tree(&self, runner: &mut TestRunner) -> NewTree<Self> {
         let rng = runner.rng();
-
         // generate random number of bits uniformly
         let bits = rng.random_range(0..=self.bits);
-
-        // init 2 128-bit randoms
-        let mut higher: u128 = rng.random_range(0..=u128::MAX);
-        let mut lower: u128 = rng.random_range(0..=u128::MAX);
-
-        // cut 2 randoms according to bits size
-        match bits {
-            x if x < 128 => {
-                lower &= (1u128 << x) - 1;
-                higher = 0;
-            }
-            x if (128..256).contains(&x) => higher &= (1u128 << (x - 128)) - 1,
-            _ => {}
-        };
-
-        // init U256 from 2 randoms
-        let start = (U256::from(higher) << 128) | U256::from(lower);
-
-        Ok(UintValueTree::new(start, false))
+        Ok(UintValueTree::new(random_bits(rng, bits), false))
     }
 
     fn type_max(&self) -> U256 {
@@ -171,15 +131,51 @@ impl Strategy for UintStrategy {
     type Tree = UintValueTree;
     type Value = U256;
     fn new_tree(&self, runner: &mut TestRunner) -> NewTree<Self> {
-        let total_weight = self.random_weight + self.fixtures_weight + self.edge_weight;
-        let bias = runner.rng().random_range(0..total_weight);
-        // randomly select one of 3 strategies
-        match bias {
-            x if x < self.edge_weight => self.generate_edge_tree(runner),
-            x if x < self.edge_weight + self.fixtures_weight => self.generate_fixtures_tree(runner),
+        // Edge cases weigh 10%, fixtures 40% and purely random values 50%.
+        match runner.rng().random_range(0..100usize) {
+            0..10 => self.generate_edge_tree(runner),
+            10..50 => self.generate_fixtures_tree(runner),
             _ => self.generate_random_tree(runner),
         }
     }
+}
+
+/// Returns a random fixture that `valid` accepts. Returns `None` without fixtures, and logs an
+/// error for a fixture that is not a valid `ty`.
+pub(super) fn random_fixture<T>(
+    fixtures: &[DynSolValue],
+    runner: &mut TestRunner,
+    ty: DynSolType,
+    valid: impl FnOnce(&DynSolValue) -> Option<T>,
+) -> Option<T> {
+    if fixtures.is_empty() {
+        return None;
+    }
+    let fixture = &fixtures[runner.rng().random_range(0..fixtures.len())];
+    let value = valid(fixture);
+    if value.is_none() {
+        error!("{:?} is not a valid {} fixture", fixture, ty);
+    }
+    value
+}
+
+/// Returns a random value of at most `bits` bits.
+pub(super) fn random_bits(rng: &mut impl Rng, bits: usize) -> U256 {
+    // init 2 128-bit randoms
+    let mut higher: u128 = rng.random_range(0..=u128::MAX);
+    let mut lower: u128 = rng.random_range(0..=u128::MAX);
+
+    // cut 2 randoms according to bits size
+    match bits {
+        x if x < 128 => {
+            lower &= (1u128 << x) - 1;
+            higher = 0;
+        }
+        x if (128..256).contains(&x) => higher &= (1u128 << (x - 128)) - 1,
+        _ => {}
+    };
+
+    (U256::from(higher) << 128) | U256::from(lower)
 }
 
 #[cfg(test)]
