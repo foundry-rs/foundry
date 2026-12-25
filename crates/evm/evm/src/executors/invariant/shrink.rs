@@ -190,6 +190,12 @@ fn candidate_executor<'a, FEN: FoundryEvmNetwork>(
     Cow::Owned(executor)
 }
 
+/// Returns whether replays that stop at `early_exit` and `deadline` may have been cancelled by now,
+/// so that their results can't be trusted. Without a `deadline` they always run to their end.
+pub fn candidates_cancelled(early_exit: &EarlyExit, deadline: Option<Instant>) -> bool {
+    deadline.is_some() && (early_exit.should_stop() || deadline_passed(deadline))
+}
+
 /// Shared key set for shrinkers that need to skip duplicate concrete replays.
 #[derive(Clone, Debug)]
 pub struct ShrinkCandidateKeys<K> {
@@ -564,9 +570,8 @@ where
         |shrinker, first_removed| {
             progress.update(calls, shrinker, accumulate_warp_roll);
             let decision = predicate(shrinker, first_removed);
-            // The deadline can cancel a candidate's execution, so a decision made after it is not
-            // trusted: the candidate is discarded and the last confirmed sequence stays.
-            if deadline_passed(deadline) {
+            // A cancelled candidate is discarded, and the last confirmed sequence stays.
+            if candidates_cancelled(early_exit, deadline) {
                 return None;
             }
             match decision {
@@ -612,8 +617,7 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
     // Special case test: the invariant is *unsatisfiable* - it took 0 calls to
     // break the invariant -- consider emitting a warning.
     let (_, success) = call_invariant_function(&candidates, target_address, calldata.clone())?;
-    // A deadline that passed during the check may have cancelled it.
-    if deadline_passed(deadline) {
+    if candidates_cancelled(early_exit, deadline) {
         return Ok(unshrunk());
     }
     if !success {
@@ -659,10 +663,10 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
             let result = replay.check(&sequence, first_removed).inspect_err(|_| {
                 last_result_matches_shrinker = false;
             })?;
-            // Bug still present iff the invariant predicate did not pass. A result after the
-            // deadline may come from a cancelled replay, and `run_shrink_loop` discards it.
+            // Bug still present iff the invariant predicate did not pass. `run_shrink_loop`
+            // discards the result of a cancelled replay.
             let bug_still_present = !result.success;
-            if bug_still_present && !deadline_passed(deadline) {
+            if bug_still_present && !candidates_cancelled(early_exit, deadline) {
                 last_result = Some(result);
                 last_result_matches_shrinker = true;
             }
@@ -673,7 +677,7 @@ pub(crate) fn shrink_sequence<FEN: FoundryEvmNetwork>(
     let shrunk = build_shrunk_sequence(calls, &shrinker, accumulate_warp_roll);
     let result = if last_result_matches_shrinker {
         last_result
-    } else if deadline_passed(deadline) {
+    } else if candidates_cancelled(early_exit, deadline) {
         None
     } else {
         match check_sequence(
@@ -1285,8 +1289,7 @@ pub(crate) fn shrink_sequence_value<FEN: FoundryEvmNetwork>(
         config.fail_on_revert,
         targets,
     );
-    // A deadline that passed during the check may have cancelled it.
-    if deadline_passed(deadline) {
+    if candidates_cancelled(early_exit, deadline) {
         return Ok((calls.to_vec(), target_value));
     }
     if empty_value? == Some(target_value) {
@@ -1325,8 +1328,8 @@ pub(crate) fn shrink_sequence_value<FEN: FoundryEvmNetwork>(
                 config.fail_on_revert,
                 targets,
             );
-            // A replay after the deadline may have been cancelled, so it is discarded.
-            if deadline_passed(deadline) {
+            // A cancelled replay is discarded.
+            if candidates_cancelled(early_exit, deadline) {
                 return None;
             }
             match value {
@@ -1470,15 +1473,16 @@ pub(crate) fn shrink_handler_sequence<FEN: FoundryEvmNetwork>(
         return Ok(calls.to_vec());
     }
     let shrunk = build_shrunk_sequence(calls, &shrinker, accumulate_warp_roll);
-    // Every removal the shrinker kept was confirmed before the deadline, so once it passed the
-    // shrunk sequence is kept without starting the verifying replay, which would not be cancelled
-    // before its first poll.
-    if deadline_passed(deadline) {
+    // The early exit cancels these replays even without a deadline. Every removal the shrinker
+    // kept was confirmed before, so the shrunk sequence is then kept without starting the
+    // verifying replay, which would not be cancelled before its first poll.
+    let cancelled = || early_exit.should_stop() || deadline_passed(deadline);
+    if cancelled() {
         return Ok(shrunk);
     }
 
-    // Verify shrunk repro; fall back to original on any failure, unless the deadline cancelled the
-    // verification.
+    // Verify shrunk repro; fall back to original on any failure, unless the verification was
+    // cancelled.
     sequence.clear();
     sequence.extend(shrinker.current());
     let verified = replay_handler_failure_sequence(
@@ -1489,7 +1493,7 @@ pub(crate) fn shrink_handler_sequence<FEN: FoundryEvmNetwork>(
         None,
     )
     .is_ok_and(same_failure);
-    if verified || deadline_passed(deadline) { Ok(shrunk) } else { Ok(calls.to_vec()) }
+    if verified || cancelled() { Ok(shrunk) } else { Ok(calls.to_vec()) }
 }
 
 /// Executes a call sequence and returns the optimization value (int256) from the invariant
@@ -1598,13 +1602,17 @@ fn handlers_succeeded<FEN: FoundryEvmNetwork>(
 mod tests {
     use super::*;
     use crate::executors::ExecutorBuilder;
+    use alloy_json_abi::JsonAbi;
     use alloy_primitives::hex;
     use alloy_sol_types::{Revert, SolError};
     use evm2::bytecode::Bytecode;
     use foundry_cheatcodes::{CheatsConfig, Vm};
     use foundry_evm_core::{constants::CHEATCODE_ADDRESS, evm::EthEvmNetwork};
     use foundry_evm_fuzz::CallDetails;
-    use std::sync::Arc;
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
 
     fn tx(warp: Option<u64>, roll: Option<u64>) -> BasicTxDetails {
         BasicTxDetails {
@@ -1848,7 +1856,88 @@ mod tests {
     }
 
     #[test]
-    fn handler_shrink_keeps_candidate_confirmed_before_deadline() {
+    fn shrink_discards_checks_cancelled_by_early_exit() {
+        let mut executor = crate::executors::test_executor(
+            ExecutorBuilder::<EthEvmNetwork>::default().gas_limit(1 << 24),
+            Default::default(),
+        );
+        // JUMPDEST; PUSH1 0; JUMP loops until the early exit.
+        let looping = Address::repeat_byte(0x11);
+        executor
+            .set_code(looping, Bytecode::new_raw(Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56])))
+            .unwrap();
+        // Empty calldata sets slot zero. Otherwise the call succeeds unless slot zero is set, in
+        // which case it calls `looping` and reverts.
+        let test_address = Address::repeat_byte(0x22);
+        let mut code = hex!("3660095760015f55005b5f54601057005b5f5f5f5f5f73").to_vec();
+        code.extend_from_slice(looping.as_slice());
+        code.extend_from_slice(&hex!("5af15f5ffd"));
+        executor.set_code(test_address, Bytecode::new_raw(code.into())).unwrap();
+        let mut call = tx(None, None);
+        call.call_details.target = test_address;
+        let calls = [call.clone(), call];
+
+        let invariant = Function::parse("invariant()").unwrap();
+        let abi = JsonAbi::new();
+        let invariant_contract =
+            InvariantContract::new(test_address, "test", vec![(&invariant, false)], 0, false, &abi);
+        let config = InvariantConfig::default();
+        let progress = ShrinkProgress::new(&config, None, "test", None, None, false);
+        // The early exit cancels the check without calls if slot zero is already set, and the check
+        // of the first candidate otherwise.
+        for (slot_zero, optimize) in [(1, false), (0, false), (1, true), (0, true)] {
+            executor.set_storage_slot(test_address, U256::ZERO, U256::from(slot_zero)).unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            executor.inspector_mut().set_early_exit_test_gate(entered_tx, release_rx, 0);
+            let early_exit = EarlyExit::new(false);
+            let interrupt = early_exit.clone();
+            let handle = std::thread::spawn(move || {
+                entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                interrupt.record_ctrl_c();
+                release_tx.send(()).unwrap();
+            });
+            let deadline = Some(Instant::now() + Duration::from_secs(60));
+            let shrunk = if optimize {
+                let (shrunk, value) = shrink_sequence_value(
+                    &config,
+                    &invariant_contract,
+                    &invariant,
+                    &calls,
+                    &executor,
+                    I256::ONE,
+                    &[],
+                    &progress,
+                    &early_exit,
+                    deadline,
+                )
+                .unwrap();
+                assert_eq!(value, I256::ONE);
+                shrunk
+            } else {
+                let shrunk = shrink_sequence(
+                    &config,
+                    &invariant_contract,
+                    &invariant,
+                    &calls,
+                    false,
+                    &executor,
+                    None,
+                    &progress,
+                    &early_exit,
+                    deadline,
+                )
+                .unwrap();
+                assert!(shrunk.result.is_none());
+                shrunk.calls
+            };
+            handle.join().unwrap();
+            assert_eq!(shrunk, calls);
+        }
+    }
+
+    #[test]
+    fn handler_shrink_keeps_candidate_confirmed_before_cancellation() {
         let mut executor = crate::executors::test_executor(
             ExecutorBuilder::<EthEvmNetwork>::default()
                 .inspectors(|stack| stack.cheatcodes(Arc::new(CheatsConfig::default())))
@@ -1871,7 +1960,7 @@ mod tests {
             call.call_details.calldata = calldata.into();
             call
         };
-        let sleep = std::time::Duration::from_millis(500);
+        let sleep = Duration::from_millis(500);
         let noop = call(vec![]);
         // A call to the cheatcode address itself runs `vm.sleep` before any cancellation poll.
         let mut pause =
@@ -1888,24 +1977,37 @@ mod tests {
             replay_handler_failure_sequence(executor.clone(), &calls, &all, false, None).unwrap();
         assert!(full.anchor_asserted);
 
-        // Dropping the first four calls replays one sleep and is confirmed before the deadline. A
-        // later candidate replays the sleep again and crosses the deadline.
+        // Dropping the first four calls replays one sleep and is confirmed. A later candidate
+        // replays the sleep again, during which the deadline passes or the early exit fires.
         let config = InvariantConfig::default();
         let progress = ShrinkProgress::new(&config, None, "test", None, None, false);
-        let start = Instant::now();
-        let shrunk = shrink_handler_sequence(
-            &config,
-            &calls,
-            full.anchor_fingerprint,
-            &executor,
-            &progress,
-            &EarlyExit::new(false),
-            Some(start + 2 * sleep),
-        )
-        .unwrap();
-        assert_eq!(shrunk, calls[4..]);
-        // A verifying replay after the deadline would sleep again.
-        assert!(start.elapsed() < 2 * sleep + sleep / 2);
+        for timed in [true, false] {
+            let early_exit = EarlyExit::new(false);
+            executor.inspector_mut().set_early_exit(early_exit.clone());
+            let start = Instant::now();
+            let deadline = timed.then(|| start + 2 * sleep);
+            let interrupt = early_exit.clone();
+            let handle = std::thread::spawn(move || {
+                if !timed {
+                    std::thread::sleep(sleep + sleep / 2);
+                    interrupt.record_ctrl_c();
+                }
+            });
+            let shrunk = shrink_handler_sequence(
+                &config,
+                &calls,
+                full.anchor_fingerprint,
+                &executor,
+                &progress,
+                &early_exit,
+                deadline,
+            )
+            .unwrap();
+            handle.join().unwrap();
+            assert_eq!(shrunk, calls[4..]);
+            // A verifying replay after the cancellation would sleep again.
+            assert!(start.elapsed() < 2 * sleep + sleep / 2);
+        }
     }
 
     #[test]

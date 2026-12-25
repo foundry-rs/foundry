@@ -57,10 +57,11 @@ use foundry_evm::{
         invariant::{
             CandidateReplay, CheckSequenceFailureSite, CheckSequenceOptions, CheckSequenceOutcome,
             HandlerAssertionFailure, InvariantExecutor, InvariantFuzzError, LiveInvariantSolution,
-            LiveInvariantSolver, ReplayErrorResult, apply_invariant_call_delay, check_sequence,
-            deadline_passed, did_fail_on_assert, execute_and_commit_tx, execute_tx,
-            execute_tx_and_register_created, handler_edge_fingerprint, replay_error,
-            replay_handler_failure_sequence, replay_run, reset_shrink_progress,
+            LiveInvariantSolver, ReplayErrorResult, apply_invariant_call_delay,
+            candidates_cancelled, check_sequence, deadline_passed, did_fail_on_assert,
+            execute_and_commit_tx, execute_tx, execute_tx_and_register_created,
+            handler_edge_fingerprint, replay_error, replay_handler_failure_sequence, replay_run,
+            reset_shrink_progress,
         },
         persist_corpus_seed, read_corpus_dir, replay_corpus_to_showmap,
         replay_sequence_for_minimization, should_ignore_revert,
@@ -1899,9 +1900,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             replay_sequence(&mut checked, candidate)
                 .filter(|actual| same_sequence_failure(actual, &expected))
         };
-        let deadline = replay.shrink_deadline;
-        // How many candidate replays preserved the failure before the deadline, and the reason of
-        // the last one.
+        let cancelled = || candidates_cancelled(&self.tcfg.early_exit, replay.shrink_deadline);
+        // How many candidate replays preserved the failure and were not cancelled, and the reason
+        // of the last one.
         let mut preserved = (0, None);
         let preserves = |candidate: &[SymbolicCounterexampleCall]| {
             if self.tcfg.early_exit.should_stop() {
@@ -1910,8 +1911,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             if let Some(progress) = progress {
                 progress.inc(1);
             }
-            let Some(outcome) = replay_candidate(candidate).filter(|_| !deadline_passed(deadline))
-            else {
+            let Some(outcome) = replay_candidate(candidate).filter(|_| !cancelled()) else {
                 return false;
             };
             preserved = (preserved.0 + 1, Some(outcome.reason));
@@ -1926,21 +1926,20 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
             preserves,
         )
         .expect("the sequence has calls");
-        // A replay that ends after the deadline may have been cancelled, so it cannot confirm the
-        // minimized form.
-        let confirmed = (!deadline_passed(deadline))
+        // A cancelled replay cannot confirm the minimized form.
+        let confirmed = (!cancelled())
             .then(|| replay_candidate(&minimization.minimized_calls))
             .flatten()
-            .filter(|_| !deadline_passed(deadline))
+            .filter(|_| !cancelled())
             .map(|outcome| outcome.reason);
-        // Every accepted candidate was confirmed before the deadline, so once it passed, a
-        // minimization that accepted one is kept with the reason of its last accepted replay,
-        // without the confirming replay, which the deadline would cancel. One that accepted none
-        // leaves the original sequence as the only artifact. The last preserving replay is the
-        // last accepted one unless the minimizer rejected a replay at the deadline.
+        // Every accepted candidate was confirmed before replays were cancelled, so a minimization
+        // that accepted one is then kept with the reason of its last accepted replay, without the
+        // confirming replay. One that accepted none leaves the original sequence as the only
+        // artifact. The last preserving replay is the last accepted one unless the minimizer
+        // rejected a replay at the deadline.
         let (preserved_count, last_reason) = preserved;
-        let last_accepted = last_reason
-            .filter(|_| deadline_passed(deadline) && preserved_count == minimization.accepted);
+        let last_accepted =
+            last_reason.filter(|_| cancelled() && preserved_count == minimization.accepted);
         let Some(reason) = confirmed.or(last_accepted) else {
             return SequenceMinimization::KeepOriginal;
         };
