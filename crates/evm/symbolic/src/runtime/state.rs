@@ -275,7 +275,7 @@ impl ConstraintFacts {
         match cond.kind() {
             SymBoolExprKind::Const(value) => Some(*value),
             SymBoolExprKind::Not(inner) => self.eval_known_bool(inner).map(|value| !value),
-            SymBoolExprKind::And(values) => {
+            SymBoolExprKind::And(values) => ensure_sufficient_stack(|| {
                 let mut all_true = true;
                 for value in values.iter() {
                     match self.eval_known_bool(value) {
@@ -285,7 +285,7 @@ impl ConstraintFacts {
                     }
                 }
                 all_true.then_some(true)
-            }
+            }),
             SymBoolExprKind::Cmp(SymCmpOp::Eq, left, right) => {
                 let lv = left.as_const().or_else(|| self.forced_exprs.get(left).copied());
                 let rv = right.as_const().or_else(|| self.forced_exprs.get(right).copied());
@@ -483,7 +483,7 @@ fn simplify_expr_cached(
         cache.words.insert(expr.clone(), constant.clone());
         return constant;
     }
-    let simplified = match expr.kind() {
+    let simplified = ensure_sufficient_stack(|| match expr.kind() {
         SymExprKind::Const(_) | SymExprKind::GasLeft(_) => expr.clone(),
         SymExprKind::Var(symbol) => {
             model.get(symbol).map_or_else(|| expr.clone(), |value| SymExpr::constant(cx, *value))
@@ -554,7 +554,7 @@ fn simplify_expr_cached(
                 SymExpr::ite(cx, condition, then_expr, else_expr)
             }
         }
-    };
+    });
     cache.words.insert(expr.clone(), simplified.clone());
     simplified
 }
@@ -576,18 +576,22 @@ fn prune_ite_under_eq_const(
     let SymExprKind::Ite(cond, inner_then, inner_else) = expr.kind() else {
         return expr.clone();
     };
+    let mut prune = |branch: &SymExpr| {
+        ensure_sufficient_stack(|| {
+            prune_ite_under_eq_const(cx, branch, assumed_lhs, assumed_const, facts)
+        })
+    };
     if let Some((inner_lhs, inner_const)) = eq_expr_const(cond) {
         let relation = facts.class_eq(assumed_lhs, inner_lhs);
         if inner_lhs == assumed_lhs || relation == Some(true) {
-            let chosen = if inner_const == assumed_const { inner_then } else { inner_else };
-            return prune_ite_under_eq_const(cx, chosen, assumed_lhs, assumed_const, facts);
+            return prune(if inner_const == assumed_const { inner_then } else { inner_else });
         }
         if inner_const == assumed_const && relation == Some(false) {
-            return prune_ite_under_eq_const(cx, inner_else, assumed_lhs, assumed_const, facts);
+            return prune(inner_else);
         }
     }
-    let pruned_then = prune_ite_under_eq_const(cx, inner_then, assumed_lhs, assumed_const, facts);
-    let pruned_else = prune_ite_under_eq_const(cx, inner_else, assumed_lhs, assumed_const, facts);
+    let pruned_then = prune(inner_then);
+    let pruned_else = prune(inner_else);
     if pruned_then == *inner_then && pruned_else == *inner_else {
         expr.clone()
     } else {
@@ -619,7 +623,9 @@ fn simplify_bool_cached(
         SymBoolExprKind::And(values) => 'and: {
             let mut simplified = Vec::with_capacity(values.len());
             for value in values.iter() {
-                let value = simplify_bool_cached(cx, value, model, facts, cache);
+                let value = ensure_sufficient_stack(|| {
+                    simplify_bool_cached(cx, value, model, facts, cache)
+                });
                 match value.as_const() {
                     Some(false) => break 'and SymBoolExpr::constant(cx, false),
                     Some(true) => {}

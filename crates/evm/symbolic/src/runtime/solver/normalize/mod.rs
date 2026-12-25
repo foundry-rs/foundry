@@ -730,7 +730,7 @@ impl ConstraintContext {
         match predicate.kind() {
             SymBoolExprKind::Const(value) => Some(*value),
             SymBoolExprKind::Not(inner) => self.decide_predicate(cx, inner).map(|value| !value),
-            SymBoolExprKind::And(terms) => {
+            SymBoolExprKind::And(terms) => ensure_sufficient_stack(|| {
                 let mut all_true = true;
                 for term in terms.iter() {
                     match self.decide_predicate(cx, term) {
@@ -740,7 +740,7 @@ impl ConstraintContext {
                     }
                 }
                 all_true.then_some(true)
-            }
+            }),
             SymBoolExprKind::Cmp(op, left, right) => {
                 if *op == SymCmpOp::Eq
                     && (self.strict_order_facts.contains(&(left.clone(), right.clone()))
@@ -1347,7 +1347,7 @@ impl ConstraintContext {
             }
             // Decides a conjunction such as unoptimized checked multiplication's
             // `x != 0 && x <= MAX / c`.
-            SymBoolExprKind::And(terms) => {
+            SymBoolExprKind::And(terms) => ensure_sufficient_stack(|| {
                 let mut value = Some(true);
                 for term in terms.iter() {
                     match self.bounded_bool_value(term) {
@@ -1357,7 +1357,7 @@ impl ConstraintContext {
                     }
                 }
                 value
-            }
+            }),
         }
     }
 
@@ -2713,12 +2713,13 @@ impl SymExpr {
         }
         let SymExprKind::Ite(condition, then_expr, else_expr) = self.kind() else { return None };
         let branch = |cx: &mut SymCx, expr: &Self| {
-            expr.normalize_zero_check_for_solver(cx, nonzero).unwrap_or_else(|| {
-                let expr = normalize_expr_for_solver(cx, expr.clone());
-                let zero = Self::zero(cx);
-                let zero_check = SymBoolExpr::eq(cx, expr, zero);
-                if nonzero { zero_check.not(cx) } else { zero_check }
-            })
+            ensure_sufficient_stack(|| expr.normalize_zero_check_for_solver(cx, nonzero))
+                .unwrap_or_else(|| {
+                    let expr = normalize_expr_for_solver(cx, expr.clone());
+                    let zero = Self::zero(cx);
+                    let zero_check = SymBoolExpr::eq(cx, expr, zero);
+                    if nonzero { zero_check.not(cx) } else { zero_check }
+                })
         };
         let then_check = branch(cx, then_expr);
         let else_check = branch(cx, else_expr);

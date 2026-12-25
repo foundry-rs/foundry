@@ -91,7 +91,7 @@ impl SmtCsePlan {
         if !self.expr_visits.entry(expr.clone()).or_default().first(bind) {
             return;
         }
-        match expr.kind() {
+        ensure_sufficient_stack(|| match expr.kind() {
             SymExprKind::Const(_)
             | SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
@@ -117,7 +117,7 @@ impl SmtCsePlan {
                 self.walk_expr(left, bind);
                 self.walk_expr(right, bind);
             }
-        }
+        });
         if bind
             && Self::expr_can_bind(expr)
             && let Some(visit) = self.expr_visits.get_mut(expr)
@@ -132,8 +132,8 @@ impl SmtCsePlan {
         if !self.bool_visits.entry(expr.clone()).or_default().first(bind) {
             return;
         }
-        match expr.kind() {
-            SymBoolExprKind::Const(_) => return,
+        ensure_sufficient_stack(|| match expr.kind() {
+            SymBoolExprKind::Const(_) => {}
             SymBoolExprKind::Not(value) => self.walk_bool(value, bind),
             SymBoolExprKind::And(values) => {
                 for value in values.iter() {
@@ -144,8 +144,9 @@ impl SmtCsePlan {
                 self.walk_expr(left, bind);
                 self.walk_expr(right, bind);
             }
-        }
+        });
         if bind
+            && expr.as_const().is_none()
             && let Some(visit) = self.bool_visits.get_mut(expr)
             && visit.count > 1
         {
@@ -200,7 +201,7 @@ impl SmtCseWriter<'_> {
             return;
         }
 
-        match expr.kind() {
+        ensure_sufficient_stack(|| match expr.kind() {
             SymExprKind::Const(value) => {
                 let _ = write!(out, "(_ bv{value} 256)");
             }
@@ -244,7 +245,7 @@ impl SmtCseWriter<'_> {
                 self.write_expr(out, right, skip_expr, skip_bool);
                 out.push(')');
             }
-        }
+        })
     }
 
     /// Writes a division whose operands fit `width` bits over that width.
@@ -320,7 +321,7 @@ impl SmtCseWriter<'_> {
             return;
         }
 
-        match expr.kind() {
+        ensure_sufficient_stack(|| match expr.kind() {
             SymBoolExprKind::Const(value) => out.push_str(if *value { "true" } else { "false" }),
             SymBoolExprKind::Not(value) => {
                 out.push_str("(not ");
@@ -342,7 +343,7 @@ impl SmtCseWriter<'_> {
                 self.write_expr(out, right, skip_expr, skip_bool);
                 out.push(')');
             }
-        }
+        })
     }
 }
 

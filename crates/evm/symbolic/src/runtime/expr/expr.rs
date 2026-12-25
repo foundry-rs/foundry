@@ -82,7 +82,8 @@ impl SymExpr {
                 {
                     return SymBoolExpr::eq(cx, self.clone(), write_key.clone());
                 }
-                let read_base = read_base.storage_base_eq(cx, &write_base);
+                let read_base =
+                    ensure_sufficient_stack(|| read_base.storage_base_eq(cx, &write_base));
                 let read_offset = SymBoolExpr::eq(cx, read_offset, write_offset);
                 let same_layout_slot = SymBoolExpr::and(cx, vec![read_base, read_offset]);
                 if large_offset.as_const() == Some(false) {
@@ -117,7 +118,7 @@ impl SymExpr {
         {
             let read = Self::from_bytes(cx, read[..32].iter().cloned());
             let write = Self::from_bytes(cx, write[..32].iter().cloned());
-            return read.storage_base_eq(cx, &write);
+            return ensure_sufficient_stack(|| read.storage_base_eq(cx, &write));
         }
         let (Some(read), Some(write)) =
             (self.storage_mapping_key(cx), other.storage_mapping_key(cx))
@@ -138,7 +139,7 @@ impl SymExpr {
         };
 
         let key_eq = storage_mapping_key_eq(cx, &read, &write);
-        let slot_eq = read.slot.storage_base_eq(cx, &write.slot);
+        let slot_eq = ensure_sufficient_stack(|| read.slot.storage_base_eq(cx, &write.slot));
         SymBoolExpr::and(cx, vec![key_eq, slot_eq])
     }
 
@@ -189,10 +190,12 @@ impl SymExpr {
         let slot = Self::from_bytes(cx, bytes[32..64].iter().cloned());
         match slot.kind() {
             SymExprKind::Const(_) if slot.keccak_preimage(cx, 64).is_some() => {
-                slot.storage_mapping_root_slot(cx)
+                ensure_sufficient_stack(|| slot.storage_mapping_root_slot(cx))
             }
             SymExprKind::Const(slot) => Some(*slot),
-            SymExprKind::Keccak { .. } => slot.storage_mapping_root_slot(cx),
+            SymExprKind::Keccak { .. } => {
+                ensure_sufficient_stack(|| slot.storage_mapping_root_slot(cx))
+            }
             _ => None,
         }
     }
@@ -221,7 +224,7 @@ impl SymExpr {
             }
             SymExprKind::BinOp(SymBinOp::Add, left, right) => {
                 [(left, right), (right, left)].into_iter().find_map(|(key, term)| {
-                    let (base, offset) = key.storage_layout_key(cx)?;
+                    let (base, offset) = ensure_sufficient_stack(|| key.storage_layout_key(cx))?;
                     (!term.contains_keccak())
                         .then(|| (base, Self::binop(cx, SymBinOp::Add, offset, term.clone())))
                 })
@@ -1240,8 +1243,11 @@ impl SymExpr {
             SymExprKind::Const(value) => Self::constant(cx, *value & mask),
             SymExprKind::BinOp(SymBinOp::Or, left, right) => {
                 // `(a | b) & mask => (a & mask) | (b & mask)`.
-                let left = Self::and_const_probing(cx, left.clone(), mask, probe_shr);
-                let right = Self::and_const_probing(cx, right.clone(), mask, probe_shr);
+                let (left, right) = ensure_sufficient_stack(|| {
+                    let left = Self::and_const_probing(cx, left.clone(), mask, probe_shr);
+                    let right = Self::and_const_probing(cx, right.clone(), mask, probe_shr);
+                    (left, right)
+                });
                 Self::binop(cx, SymBinOp::Or, left, right)
             }
             SymExprKind::BinOp(SymBinOp::Shl, _, shift)
@@ -1332,8 +1338,11 @@ impl SymExpr {
         if let SymExprKind::BinOp(SymBinOp::Or, left, right) = expr.kind() {
             // Distribute only when it collapses part of the OR; expanding broad
             // bit-smearing chains eagerly makes SMT CSE much larger.
-            let left = Self::shr_const(cx, left.clone(), U256::from(shift));
-            let right = Self::shr_const(cx, right.clone(), U256::from(shift));
+            let (left, right) = ensure_sufficient_stack(|| {
+                let left = Self::shr_const(cx, left.clone(), U256::from(shift));
+                let right = Self::shr_const(cx, right.clone(), U256::from(shift));
+                (left, right)
+            });
             if left.as_const().is_some_and(|value| value.is_zero()) {
                 return right;
             }
@@ -1378,10 +1387,10 @@ impl SymExpr {
 
     pub(in crate::runtime) fn push_or_terms<'a>(&'a self, terms: &mut Vec<&'a Self>) {
         match self.kind() {
-            SymExprKind::BinOp(SymBinOp::Or, left, right) => {
+            SymExprKind::BinOp(SymBinOp::Or, left, right) => ensure_sufficient_stack(|| {
                 left.push_or_terms(terms);
                 right.push_or_terms(terms);
-            }
+            }),
             _ => terms.push(self),
         }
     }
@@ -1644,7 +1653,7 @@ impl SymExpr {
             return false;
         }
 
-        match self.kind() {
+        ensure_sufficient_stack(|| match self.kind() {
             SymExprKind::Keccak { len, bytes, .. } => {
                 len.contains_ite_cached(visited, true)
                     || bytes.iter().any(|byte| byte.contains_ite_cached(visited, true))
@@ -1665,7 +1674,7 @@ impl SymExpr {
             | SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
             | SymExprKind::Ite(_, _, _) => unreachable!("leaf expression handled before descent"),
-        }
+        })
     }
 
     pub(in crate::runtime) fn udiv_operands(&self) -> Option<(&Self, &Self)> {
@@ -1726,7 +1735,7 @@ impl SymExpr {
             let right = right.known_bytes();
             std::array::from_fn(|index| Some(f(left[index]?, right[index]?)))
         };
-        let bytes = match self.kind() {
+        let bytes = ensure_sufficient_stack(|| match self.kind() {
             SymExprKind::Const(value) => value.to_be_bytes::<32>().map(Some),
             SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
@@ -1775,7 +1784,7 @@ impl SymExpr {
                 _ => [None; 32],
             },
             SymExprKind::TernOp(_, _, _, _) => [None; 32],
-        };
+        });
         let known = (0..32)
             .filter(|&index| bytes[index].is_some())
             .fold(0, |mask, index| mask | 1 << index);
@@ -2084,7 +2093,7 @@ impl SymExpr {
     pub(crate) fn byte_term(&self, cx: &mut SymCx, index: usize) -> Option<Self> {
         debug_assert!(index < 32);
 
-        match self.kind() {
+        ensure_sufficient_stack(|| match self.kind() {
             SymExprKind::Const(value) => {
                 Some(Self::constant(cx, U256::from(value.to_be_bytes::<32>()[index])))
             }
@@ -2138,7 +2147,7 @@ impl SymExpr {
                 _ => None,
             },
             SymExprKind::TernOp(_, _, _, _) => None,
-        }
+        })
     }
 
     fn binary_byte_term(
@@ -2166,30 +2175,36 @@ impl SymExpr {
 
     pub(crate) fn equality_forces_const(
         &self,
-        value: U256,
+        mut value: U256,
         expr: &Self,
         context: &[SymBoolExpr],
     ) -> Option<U256> {
-        if self == expr {
-            return Some(value);
-        }
+        let mut word = self;
         // `x - c == v`, `c - x == v`, and `x + c == v` pin `x`, as solc's `iszero(sub(x, c))`
         // form of `x == c` does.
-        if let SymExprKind::BinOp(op @ (SymBinOp::Sub | SymBinOp::Add), left, right) = self.kind() {
+        while word != expr
+            && let SymExprKind::BinOp(op @ (SymBinOp::Sub | SymBinOp::Add), left, right) =
+                word.kind()
+        {
             if let Some(constant) = right.as_const() {
-                let value = match op {
+                value = match op {
                     SymBinOp::Sub => value.wrapping_add(constant),
                     _ => value.wrapping_sub(constant),
                 };
-                return left.equality_forces_const(value, expr, context);
-            }
-            if *op == SymBinOp::Sub
+                word = left;
+            } else if *op == SymBinOp::Sub
                 && let Some(constant) = left.as_const()
             {
-                return right.equality_forces_const(constant.wrapping_sub(value), expr, context);
+                value = constant.wrapping_sub(value);
+                word = right;
+            } else {
+                break;
             }
         }
-        let mask = masked_expr_matches(self.kind(), expr)?;
+        if word == expr {
+            return Some(value);
+        }
+        let mask = masked_expr_matches(word.kind(), expr)?;
         ((value & !mask).is_zero() && context_forces_masked_expr(context, expr, mask))
             .then_some(value)
     }
@@ -2360,7 +2375,7 @@ impl SymExpr {
             return expr.clone();
         }
 
-        let expr = match self.kind() {
+        let expr = ensure_sufficient_stack(|| match self.kind() {
             SymExprKind::Const(_) | SymExprKind::Var(_) | SymExprKind::GasLeft(_) => self.clone(),
             SymExprKind::Keccak { name, len, bytes } => {
                 let len = len.fold_cached(cx, folder, folded);
@@ -2392,7 +2407,7 @@ impl SymExpr {
                 let else_expr = else_expr.fold_cached(cx, folder, folded);
                 Self::ite(cx, condition, then_expr, else_expr)
             }
-        };
+        });
         let expr = folder(cx, expr);
         folded.words.insert(self, expr.clone());
         expr
