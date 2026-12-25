@@ -144,6 +144,8 @@ fn snippet<'gcx>(
     let (before_suffix, after_suffix) =
         if wrap_before && wrap_after { ("Before", "After") } else { ("", "") };
     let contract = func.contract?;
+    // Only locals left in the modifier can shadow a generated call.
+    let retained = if wrap_before { &[] } else { shared.as_slice() };
 
     // A side that needs wrapping becomes a helper call plus the helper definition; the other side
     // is preserved verbatim so the rewrite never drops statements.
@@ -165,8 +167,9 @@ fn snippet<'gcx>(
                     && item.name() == Some(stem)
                     && matches!(item, hir::Item::Function(f) if f.kind.is_modifier()))
         };
+        let mut locals = func.parameters.iter().chain(retained);
         if func.virtual_
-            || func.parameters.iter().any(|&id| hir.variable(id).name == Some(helper))
+            || locals.any(|&id| hir.variable(id).name == Some(helper))
             || hir.contracts_enumerated().any(|(id, c)| {
                 c.linearized_bases.contains(&contract)
                     && (gcx.source_path_resolutions(&[helper], c.source, None).is_some()

@@ -2082,6 +2082,12 @@ fn unwrapped_modifier_suggestions_compile(prj: _, cmd: _) {
             function read() external view onlyOwner {}
             function _guard() internal {}
             modifier guard() { require(block.number > 0); _; }
+            modifier shadow() {
+                uint _shadow = 1;
+                assembly { pop(_shadow) }
+                _;
+                require(block.number > 0);
+            }
             modifier audit() { require(block.number > 0); _; require(block.timestamp > 0); }
             modifier auditBefore() { require(msg.sender != address(0)); _; }
         }
@@ -2097,8 +2103,8 @@ fn unwrapped_modifier_suggestions_compile(prj: _, cmd: _) {
         .flat_map(|c| c.spans)
         .filter_map(|s| Some((s.byte_start, s.byte_end, s.suggested_replacement?)))
         .collect::<Vec<_>>();
-    // The virtual modifier and collisions with _guard and _auditBefore get no edit.
-    assert_eq!((diagnostics, edits.len()), (6, 3));
+    // Skip the virtual modifier and conflicts with _guard, _shadow and _auditBefore.
+    assert_eq!((diagnostics, edits.len()), (7, 3));
     edits.sort_unstable_by_key(|edit| edit.0);
     let mut source = fs::read_to_string(&path).unwrap();
     for (start, end, text) in edits.into_iter().rev() {
