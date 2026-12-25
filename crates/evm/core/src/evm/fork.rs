@@ -157,7 +157,7 @@ impl<T: EvmTypesHost<EvmExt: SendableExt>> Parked<T> {
     pub fn accepted_db(&self) -> impl BackingDb + use<T> {
         let backing = self.db.clone_backing();
         backing.set_eip161(self.env.version.feature(EvmFeatures::EIP161));
-        AcceptedView { cache: self.cache.clone().unwrap_or_default(), backing }
+        AcceptedView::new(self.cache.clone().unwrap_or_default(), backing)
     }
 
     /// Makes the `loaded` accounts and slots visible in this context and carries the `created`

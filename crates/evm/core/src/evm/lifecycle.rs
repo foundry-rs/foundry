@@ -10,9 +10,15 @@
 //! [`ExecutionLifecycle::create_evm`] builds an EVM over the active context without copying its
 //! accepted state: the EVM reads it through a shared view and its overlay only collects what the
 //! execution reads and writes. [`ExecutionLifecycle::park`] accepts the EVM's state back into the
-//! active context, after a commit; dropping the EVM instead discards it, as for calls. Lifecycle
-//! operations that capture or replace the running state (fork switches, snapshots, nested
-//! transactions) first materialize the view into the EVM's overlay, once.
+//! active context, after a commit; dropping the EVM instead discards it, as for calls. Snapshots
+//! share the accepted state with the EVM, and a fork switch merges the EVM's overlay into it. The
+//! operations that write accepted accounts or storage while a transaction runs or need a copy of
+//! the whole accepted state, such as nested transactions, first materialize the view into the EVM's
+//! overlay.
+//!
+//! An isolated call is a nested transaction that runs in the middle of another one, usually to
+//! read a few slots. [`ExecutionLifecycle::isolated_evm`] therefore builds an EVM that reads the
+//! running transaction's state in place, until an operation captures or replaces it.
 //!
 //! # Execution phases
 //!
@@ -28,9 +34,9 @@
 //! enclosing call reverts.
 
 use super::{
-    AcceptedView, BackingDb, EvmEnv, ForkEntry, ForkInfo, ForkPosition, ForkRegistry,
-    FoundryDatabase, FoundryEvmExt, FoundryEvmFactory, FoundryExecutionHooks, LifecycleSnapshot,
-    Parked, StoredExt, evm_env,
+    AcceptedView, BackingDb, CapturedState, EvmEnv, ForkEntry, ForkInfo, ForkPosition,
+    ForkRegistry, FoundryDatabase, FoundryEvmExt, FoundryEvmFactory, FoundryExecutionHooks,
+    LifecycleSnapshot, Parked, RunningView, StoredExt, evm_env,
 };
 use crate::{
     backend::{RevertStateSnapshotAction, transaction_error},
@@ -49,7 +55,7 @@ use evm2::{
     evm::{
         AccountChanges, AccountExtension, AccountFlags, AccountHandle, AccountInfo, Cache, CacheDB,
         DbResult, DynDatabase, EmptyDB, JournalEntry, PendingState, PrewarmSet, State,
-        StateCheckpoint, StateSnapshot,
+        StateCheckpoint,
     },
 };
 use std::{iter, mem, sync::Arc};
@@ -159,7 +165,11 @@ impl<T: EvmTypes<Tx: Typed2718>> PreparedTx<T> {
         source.commit_pending(&pending_state);
         rebase_loaded_accounts(evm.state_mut(), executor.state_mut(), &persistent)?;
         executor.clear_inspector();
-        let cache = mem::take(&mut executor.state_mut().overlay_db_mut().cache);
+        // The transaction started from a copy of the accepted state, but one that restored a
+        // snapshot reads the accepted state the snapshot shares.
+        let accepted = AcceptedView::cache_of(executor.database()).cloned();
+        let local = mem::take(&mut executor.state_mut().overlay_db_mut().cache);
+        let cache = merge_accepted(accepted, local);
         Ok(ExecutedNested {
             result,
             context: Some((id, cache)),
@@ -175,7 +185,7 @@ impl<T: EvmTypes<Tx: Typed2718>> PreparedTx<T> {
 pub struct ExecutedNested<T: EvmTypesHost> {
     result: TxResult<T>,
     /// The inactive context the transaction was accepted on, with its new accepted state.
-    context: Option<(Option<U256>, Cache)>,
+    context: Option<(Option<U256>, Arc<Cache>)>,
     /// See [`PreparedTx::set_cursor`].
     cursor: Option<ForkCursor<T>>,
     /// Writes of an untracked merge, or the storage reloads of a tracked one, to replay when an
@@ -592,7 +602,7 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
             None => self.factory.create_evm(db, env),
             Some(cache) => {
                 let factory = self.factory.configure_for(&db, &env);
-                let view = AcceptedView { cache: Arc::clone(cache), backing: db };
+                let view = AcceptedView::new(Arc::clone(cache), db);
                 factory.new_evm_with_ext(view, env, context.ext.get())
             }
         }
@@ -619,29 +629,27 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
     ///
     /// An EVM that materialized its accepted state holds the context's whole accepted state, which
     /// replaces the context's. One that still reads it through a shared view only holds what its
-    /// executions read and, if `committed`, wrote, which is merged into the context's; without
-    /// committed writes it only caches reads, so it is dropped rather than copying the shared
-    /// accepted state.
+    /// executions read and, if `committed`, wrote, which is merged into the state it reads;
+    /// without committed writes it only caches reads, so it is dropped rather than copying the
+    /// shared accepted state.
     fn accept(&mut self, mut evm: Evm<'_, F::Types>, committed: bool) {
         self.begin_transaction(&mut evm);
         evm.state_mut().clear_transaction_state();
-        let is_view = AcceptedView::is(evm.database());
+        let accepted = AcceptedView::cache_of(evm.database()).cloned();
         let local = mem::take(&mut evm.state_mut().overlay_db_mut().cache);
         let env = evm_env(&evm);
         let mut ext = evm.ext().clone();
         // Permission to replay protocol history belongs to one transaction, not to the context.
         ext.set_protocol_replay(false);
-        // Release the EVM's handle on the accepted state before updating it in place.
+        // Release the EVM's and the context's handles on the accepted state before updating it in
+        // place.
         drop(evm);
         let context = self.active_mut();
-        match (is_view, &mut context.cache) {
-            (true, Some(accepted)) => {
-                if committed {
-                    Arc::make_mut(accepted).merge(local);
-                }
-            }
-            _ => context.cache = Some(Arc::new(local)),
-        }
+        context.cache = None;
+        context.cache = Some(match accepted {
+            Some(accepted) if !committed => accepted,
+            accepted => merge_accepted(accepted, local),
+        });
         context.ext = StoredExt::new(&ext);
         // Inactive contexts keep what they loaded and created until they finish a transaction
         // themselves, and the local context keeps seeding forks.
@@ -650,23 +658,45 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         self.store_env(env);
     }
 
-    /// Materializes the accepted state `evm` reads through a shared view into its own overlay.
+    /// Materializes the state `evm` reads through a shared view into its own overlay: the context's
+    /// accepted state, or the running transaction's state if it executes an
+    /// [isolated call](Self::isolated_evm).
     ///
-    /// Operations that capture or replace the running state call this first; it copies the
-    /// accepted state once per execution.
+    /// Operations that write accepted accounts or storage into the overlay of a running EVM call
+    /// this first, since `park_detached` only keeps an overlay that holds the whole accepted
+    /// state, and so do those that need all of it. It copies the whole state unless the overlay
+    /// holds it.
     pub fn materialize(&self, evm: &mut Evm<'_, F::Types>) {
-        if !AcceptedView::is(evm.database()) {
+        let db = evm.database();
+        let mut cache = if let Some(running) = RunningView::of(db) {
+            running.materialized_cache()
+        } else if let Some(accepted) = AcceptedView::cache_of(db) {
+            Cache::clone(accepted)
+        } else {
             return;
-        }
-        let context = self.active();
-        let mut cache = context.cache.as_deref().cloned().unwrap_or_default();
+        };
         // Replace only the overlay's cache and backing database: `Evm::set_database` would also
         // clear the overlay and the in-flight transaction state.
         let overlay = evm.state_mut().overlay_db_mut();
         cache.merge(mem::take(&mut overlay.cache));
         overlay.cache = cache;
-        overlay.db = Box::new(context.db.clone_backing());
+        overlay.db = Box::new(self.forks.active_db());
         self.sync_database_policy(evm);
+    }
+
+    /// Materializes the state of `evm` unless it can be captured or replaced as it is, sharing the
+    /// accepted state it reads.
+    ///
+    /// The state of an [isolated call](Self::isolated_evm) borrows the running transaction's. A
+    /// view that holds storage of an account that does not exist reports the account as an empty
+    /// one, while a materialized state reports it as absent, which a captured one must do as well.
+    fn detach(&self, evm: &mut Evm<'_, F::Types>) {
+        let db = evm.database();
+        if RunningView::of(db).is_some()
+            || AcceptedView::of(db).is_some_and(AcceptedView::has_absent_storage)
+        {
+            self.materialize(evm);
+        }
     }
 
     /// Gives the active context's accepted state its own copy of each contract's code, and every
@@ -954,7 +984,7 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
 
     /// Captures the running context and returns the snapshot ID.
     pub fn snapshot(&mut self, evm: &mut Evm<'_, F::Types>) -> U256 {
-        self.materialize(evm);
+        self.detach(evm);
         // A deferred spec or chain ID change, such as `vm.chainId`, is part of the environment.
         let env = self.pending_env.map_or_else(
             || evm_env(evm),
@@ -972,7 +1002,7 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         };
         // Restores keep the running logs, so the snapshot never needs its own copy.
         let logs = mem::take(evm.state_mut().logs_mut());
-        let state = evm.state().snapshot();
+        let state = CapturedState::new(evm.state());
         *evm.state_mut().logs_mut() = logs;
         self.snapshots.insert(LifecycleSnapshot {
             state,
@@ -990,21 +1020,21 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
     /// Logs emitted since the snapshot are kept. Only the context that was active at the snapshot
     /// gets its state back and becomes active again; other contexts, persistent
     /// accounts and forks created after the snapshot are left as they are.
-    /// The replaced state is materialized, so that a failing frame can reinstate it over a backing
-    /// database with [`SnapshotRestores`](super::SnapshotRestores).
+    /// A failing frame can reinstate the replaced state with
+    /// [`SnapshotRestores`](super::SnapshotRestores).
     pub fn revert(
         &mut self,
         evm: &mut Evm<'_, F::Types>,
         id: U256,
         action: RevertStateSnapshotAction,
         phase: ExecutionPhase,
-    ) -> Option<StateSnapshot> {
+    ) -> Option<CapturedState> {
         let snapshot = if action.is_keep() {
             self.snapshots.get(id).cloned()
         } else {
             self.snapshots.remove_at(id)
         }?;
-        self.materialize(evm);
+        self.detach(evm);
         let LifecycleSnapshot { state, mut context, fork, env, ext, transaction } = snapshot;
         // A snapshot an earlier transaction took holds that transaction in flight, which ended
         // since. Its changes are accepted, and the accounts it created are no longer created ones,
@@ -1017,12 +1047,13 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         let active = fork.as_ref().map(|(id, _)| *id);
         // A failing frame needs the replaced state with its logs. Move the live logs into
         // the restored state after capturing that rollback point.
-        let replaced = evm.state().snapshot();
-        let running = evm.state_mut();
-        let logs = mem::take(running.logs_mut());
+        let replaced = CapturedState::new(evm.state());
+        let logs = mem::take(evm.state_mut().logs_mut());
         if active != self.forks.active {
             // Other contexts are not part of the snapshot. The running context keeps what reached
             // its state before the running transaction and drops the transaction's changes.
+            self.materialize(evm);
+            let running = evm.state_mut();
             running.clear_transaction_state();
             let mut cache = mem::take(&mut running.overlay_db_mut().cache);
             // Values accepted at the switch into the context stay accepted, as before their
@@ -1048,6 +1079,10 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         }
         *state.logs_mut() = logs;
         *evm.state_mut() = state;
+        if earlier {
+            // Accept the earlier transaction's changes even if the running one's are discarded.
+            self.materialize(evm);
+        }
         evm.ext_mut().replace_while_executing(ext.into_inner());
         let factory = self.factory.configure_for(&db, &env);
         self.apply_env(&factory, evm, env, phase);
@@ -1090,6 +1125,35 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         executor
     }
 
+    /// Builds the EVM an isolated call of the running transaction executes on as `tx` with `env`,
+    /// continuing the running transaction's network extension state.
+    ///
+    /// Like the EVM [`Self::nested_evm`] builds, it starts from the running transaction's current
+    /// state. It reads that state in place instead of copying it, unless only a copy can serve it,
+    /// so `evm` stays borrowed until the returned EVM is dropped.
+    pub fn isolated_evm<'a>(
+        &self,
+        evm: &'a mut Evm<'_, F::Types>,
+        tx: &Recovered<<F::Types as EvmTypesHost>::Tx>,
+        env: EvmEnv<F::Types>,
+    ) -> Evm<'a, F::Types> {
+        // Starting a transaction resets state that extensions share, such as recorded storage
+        // accesses. Apart from that, the call continues the state of the running transaction.
+        evm.ext().clone().for_next_transaction(tx);
+        let mut ext = evm.ext().clone();
+        ext.set_preserve_transaction_state(true);
+        let eip161 = evm.version().feature(EvmFeatures::EIP161);
+        if env.version.feature(EvmFeatures::EIP161) != eip161
+            || !RunningView::serves(evm.state_mut())
+        {
+            return self.nested_evm(evm, tx, Some(env), Some(ext));
+        }
+        let factory = self.factory.configure_for(&self.active().db, &env);
+        let mut executor = factory.new_evm_with_ext(EmptyDB::default(), env, ext);
+        executor.overlay_db_mut().db = Box::new(RunningView::new(evm.state_mut(), eip161));
+        executor
+    }
+
     /// Moves the transaction `evm` is running onto a separate frame EVM executing with `env`,
     /// such as for `deployCode` or an in-flight spec change.
     ///
@@ -1100,7 +1164,8 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
     ///
     /// The running state of `evm` moves into the returned EVM, whose lifetime `'a` the caller
     /// chooses. Every database in that state must outlive `'a`: it must be one the lifecycle
-    /// installed, all of which are owned (`'static`), not a database borrowed by the caller.
+    /// installed, all of which are owned (`'static`) except in the EVM of an isolated call, which
+    /// `'a` must not outlive (see [`Self::isolated_evm`]).
     ///
     /// [`Host::execute_message`]: evm2::interpreter::Host::execute_message
     pub unsafe fn begin_frame_evm<'a>(
@@ -1128,7 +1193,9 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
     /// # Safety
     ///
     /// The running state of `frame` moves into `evm`. Every database in that state must outlive
-    /// `evm`: it must be one the lifecycle installed, as for [`Self::begin_frame_evm`].
+    /// `evm`: it must be one the lifecycle installed, as for [`Self::begin_frame_evm`]. An isolated
+    /// call's state must be [materialized](Self::materialize) to move into any EVM but the call's
+    /// own.
     pub unsafe fn end_frame_evm(&self, evm: &mut Evm<'_, F::Types>, mut frame: Evm<'_, F::Types>) {
         frame.clear_inspector();
         let state = mem::replace(frame.state_mut(), State::new(EmptyDB::default()));
@@ -1213,7 +1280,7 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         let ExecutedNested { result, context, .. } = executed;
         if let Some((id, cache)) = context {
             let context = self.forks.context_mut(id).expect("prepared context exists");
-            context.cache = Some(Arc::new(cache));
+            context.cache = Some(cache);
         }
         result
     }
@@ -1244,6 +1311,8 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
     /// context. A fork keeps its own chain ID. Returns what the running transaction carries into
     /// the next context.
     fn suspend(&mut self, evm: &mut Evm<'_, F::Types>) -> Suspended {
+        // The context keeps the whole state, which an isolated call only reads in place.
+        self.detach(evm);
         // Fold the running transaction's execution so far into its network state before the
         // state is replaced.
         F::Types::sync_transaction(evm);
@@ -1301,7 +1370,7 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         for (address, slots) in &warm {
             context.warm.entry(*address).or_default().extend(slots);
         }
-        let is_view = AcceptedView::is(evm.database());
+        let accepted = AcceptedView::cache_of(evm.database()).cloned();
         let backing = self.active().db.clone_backing();
         let state = evm.state_mut();
         state.commit_transaction();
@@ -1309,21 +1378,16 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         let prewarm = self.tx_prewarm.get_or_insert_with(|| state.prewarm_set().clone()).clone();
         // `resume` replaces the running state, so its committed overlay moves into the context's
         // accepted state and is shared with what the transaction carries over instead of being
-        // copied. Dropping the EVM's view first leaves the context the only owner of a shared
-        // accepted state, which is then updated in place.
+        // copied. Dropping the EVM's view and the context's handle first leaves no other owner of
+        // a shared accepted state, which is then updated in place.
         let overlay = state.overlay_db_mut();
         let local = mem::take(&mut overlay.cache);
         overlay.db = Box::new(backing);
         self.store_env(evm_env(evm));
         let ext = evm.ext().clone();
         let context = self.active_mut();
-        let cache = match (is_view, context.cache.take()) {
-            (true, Some(mut accepted)) => {
-                Arc::make_mut(&mut accepted).merge(local);
-                accepted
-            }
-            _ => Arc::new(local),
-        };
+        context.cache = None;
+        let cache = merge_accepted(accepted, local);
         context.cache = Some(Arc::clone(&cache));
         context.switched.clear();
         context.ext = StoredExt::new(&ext);
@@ -1563,18 +1627,23 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
     }
 
     /// Rebinds the running state's backing handle to its EVM's empty-account policy without
-    /// copying accepted state or changing another execution's policy.
+    /// changing another execution's policy. This only copies accepted state for an isolated call
+    /// whose policy differs from that of the running transaction it reads.
     pub fn sync_database_policy(&self, evm: &mut Evm<'_, F::Types>) {
+        let eip161 = evm.version().feature(EvmFeatures::EIP161);
+        if let Some(running) = RunningView::of(evm.database()) {
+            // The running transaction, whose state an isolated call reads, keeps its own policy.
+            if running.eip161() != eip161 {
+                self.materialize(evm);
+            }
+            return;
+        }
         let db = self.forks.active_db();
-        db.set_eip161(evm.version().feature(EvmFeatures::EIP161));
+        db.set_eip161(eip161);
         let overlay = evm.state_mut().overlay_db_mut();
-        overlay.db = if AcceptedView::is(&*overlay.db) {
-            Box::new(AcceptedView {
-                cache: Arc::clone(self.active().cache.as_ref().expect("accepted view has a cache")),
-                backing: db,
-            })
-        } else {
-            Box::new(db)
+        overlay.db = match AcceptedView::cache_of(&*overlay.db).cloned() {
+            Some(accepted) => Box::new(AcceptedView::new(accepted, db)),
+            None => Box::new(db),
         };
     }
 }
@@ -1607,8 +1676,10 @@ struct Suspended {
 /// # Safety
 ///
 /// An EVM's lifetime bounds its inspector, which is cleared, and its databases and precompiles.
-/// Those must outlive `'b`, the lifetime the caller chooses: they must be ones Foundry's
-/// factories and [`ExecutionLifecycle`] installed, all of which are owned (`'static`).
+/// Those must outlive `'b`, the lifetime the caller chooses. The ones Foundry's factories and
+/// [`ExecutionLifecycle`] install are owned (`'static`), except in the EVM of an isolated call,
+/// which borrows the running transaction's state until it is
+/// [materialized](ExecutionLifecycle::materialize).
 pub unsafe fn release_inspector<'b, T: EvmTypes>(mut evm: Evm<'_, T>) -> Evm<'b, T> {
     evm.clear_inspector();
     let evm = mem::ManuallyDrop::new(evm);
@@ -1888,6 +1959,18 @@ pub fn put_transient(state: &mut State<'_>, transient: Vec<(Address, U256, U256)
     }
 }
 
+/// Sets the hash of block `number` in the running `state`.
+///
+/// The hash is not a change of the running transaction, so an execution that is not committed
+/// keeps it: it goes into the accepted state as well. An
+/// [isolated call](ExecutionLifecycle::isolated_evm) loses it when it ends, unless it replaced the
+/// running state.
+pub fn set_block_hash(state: &mut State<'_>, number: U256, hash: B256) {
+    let overlay = state.overlay_db_mut();
+    overlay.insert_block_hash(&number, &hash);
+    AcceptedView::set_block_hash(&mut *overlay.db, number, hash);
+}
+
 /// Turns the accepted values of the slots of `originals` in the fresh `state` back into pending
 /// writes of the running transaction over their transaction-start values.
 ///
@@ -2165,4 +2248,13 @@ fn unshared_code(code: &Bytecode) -> Bytecode {
     };
     copy.seed_hash(code.hash_slow());
     copy
+}
+
+/// Merges `local`, the overlay of an execution, into the `accepted` state that the execution read
+/// through a shared view, in place unless something else holds it. Without a view, the overlay
+/// holds the whole accepted state.
+fn merge_accepted(accepted: Option<Arc<Cache>>, local: Cache) -> Arc<Cache> {
+    let Some(mut accepted) = accepted else { return Arc::new(local) };
+    Arc::make_mut(&mut accepted).merge(local);
+    accepted
 }

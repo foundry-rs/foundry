@@ -13,7 +13,7 @@ use evm2::{
     EvmFeatures, ExecutedTx, ExecutionError, Inspector, InspectorConfig, OpcodeSet,
     TxResultWithState,
     ethereum::intrinsic_and_floor_gas,
-    evm::{DbResult, PendingState, PrewarmSet, State},
+    evm::{DbResult, EmptyDB, PendingState, PrewarmSet, State},
     interpreter::{GasTracker, Host, InstrStop, MessageKind, op},
     registry::HandlerError,
 };
@@ -1496,27 +1496,32 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let epoch = self.cheatcodes.as_deref().map(|cheats| cheats.state_epoch);
         let fork_epoch = self.cheatcodes.as_deref().map(|cheats| cheats.fork_epoch);
         TypesFor::<FEN>::sync_transaction(evm);
-        let mut child = backend.backend().lifecycle().nested_evm(evm, &tx, Some(env), None);
-        // The nested transaction continues the running one's network extension state, such as
-        // Monad's reserve balance context and tracker.
-        *child.ext_mut() = evm.ext().clone();
-        child.ext_mut().set_preserve_transaction_state(true);
         // Accounts the running transaction holds created stay created in the nested one, so that
         // EIP-6780 SELFDESTRUCT still deletes them, and keep the storage it holds for them. A
         // revert past a fork switch can drop the mark the switch restored, so the accounts the
-        // switch resumed created stay created too. Only accounts the running transaction loaded
+        // switch resumed created stay created too. Accounts it holds cold, such as after `vm.cool`
+        // or a static call cooled them, stay cold. Only accounts the running transaction loaded
         // are checked, so checking loads no others.
         let resumed =
             backend.backend().lifecycle().resumed_created().copied().collect::<AddressSet>();
         let state = evm.state_mut();
         let loaded = state.loaded_accounts().map(|(address, _)| *address).collect::<Vec<_>>();
-        let held = loaded
-            .into_iter()
-            .filter(|address| {
-                resumed.contains(address)
-                    || state.account(address).is_ok_and(|account| account.is_created())
-            })
-            .collect::<AddressSet>();
+        let mut held = AddressSet::default();
+        let mut cold = AddressSet::default();
+        for address in loaded {
+            let (created, warm) = state
+                .account(&address)
+                .map_or((false, false), |account| (account.is_created(), account.is_warm()));
+            if created || resumed.contains(&address) {
+                held.insert(address);
+            }
+            if !warm {
+                cold.insert(address);
+            }
+        }
+        // The nested transaction continues the running one's network extension state, such as
+        // Monad's reserve balance context and tracker.
+        let mut child = backend.backend().lifecycle().isolated_evm(evm, &tx, env);
         for address in &held {
             match child.state_mut().account(address) {
                 Ok(mut account) => {
@@ -1574,14 +1579,13 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         // The accounts the call self-destructs keep their state until the running transaction ends,
         // unless the call replaces the running state, such as by switching forks.
         let outer_destructs = self.inner.executed_destructs.replace(AddressMap::default());
-        child.set_inspector(InspectorStackRefMut {
+        let mut inspector = InspectorStackRefMut {
             cheatcodes: self.cheatcodes.as_deref_mut(),
             inner: &mut *self.inner,
             backend: &mut *backend,
-        });
-        let executed = child.transact(&tx).map(|executed| executed.detach());
-        // SAFETY: The nested EVM runs over the lifecycle's owned databases.
-        let mut child = unsafe { release_inspector(child) };
+        };
+        let executed =
+            child.transact_with_inspector(&tx, &mut inspector).map(|executed| executed.detach());
         let destructed = mem::replace(&mut self.inner.executed_destructs, outer_destructs);
         self.inner.isolated_source_fork = previous_source_fork;
         if !persistent_warmth.is_empty() {
@@ -1637,6 +1641,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             // A failed fork read, such as an endpoint error, stops the running transaction as it
             // would without isolation, instead of becoming a revert the caller can handle.
             Err(HandlerError::Database(error)) if error.is_fatal() => {
+                drop(child);
                 let _ = interp.fail(error);
                 return not_executed(Bytes::new());
             }
@@ -1651,16 +1656,14 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let replaced = restored
             || fork_changed
             || epoch != self.cheatcodes.as_deref().map(|cheats| cheats.state_epoch);
-        // Accounts the running transaction holds cold, such as after `vm.cool` or a static call
-        // cooled them, stay cold. Accounts it no longer holds, such as after a snapshot revert,
-        // are imported warm.
-        let state = evm.state_mut();
-        let loaded = state.loaded_accounts().map(|(address, _)| *address).collect::<Vec<_>>();
-        let cold = loaded
-            .into_iter()
-            .filter(|address| !state.account(address).is_ok_and(|account| account.is_warm()))
-            .collect::<AddressSet>();
         let merged = if replaced {
+            // The running transaction adopts the nested one's state with its writes accepted. That
+            // state must not keep reading the one it replaces, so copy what it reads first.
+            backend.backend().lifecycle().materialize(&mut child);
+            child.overlay_db_mut().commit_pending(&executed.pending_state);
+            // SAFETY: The nested EVM runs over the lifecycle's owned databases, since its state is
+            // materialized.
+            let child = unsafe { release_inspector(child) };
             // Across another state replacement the running transaction keeps its warmth, and the
             // nested transaction's on success. A restored snapshot keeps the
             // running transaction's base warmth, a fork switch brings the nested transaction's
@@ -1678,11 +1681,8 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             } else {
                 Some(warm_set(evm.state_mut()))
             };
-            let warm =
-                result.status.then(|| nested_warmth(child.state_mut(), &executed.pending_state));
             // Isolated calls never change the running transaction's transient storage.
             let transient = take_transient(evm.state_mut());
-            child.overlay_db_mut().commit_pending(&executed.pending_state);
             // SAFETY: The nested EVM runs over the lifecycle's owned databases.
             unsafe { backend.backend().lifecycle().end_frame_evm(evm, child) };
             put_transient(evm.state_mut(), transient);
@@ -1727,7 +1727,8 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 }
             }
             // Unless the call switched forks, the running transaction's state stays in place: it
-            // keeps the warmth it had, except for accounts it holds cold.
+            // keeps the warmth it had, except for accounts it holds cold. Accounts it no longer
+            // holds, such as after a snapshot revert, are imported warm.
             let keeps_cold = restored || !fork_changed;
             if keeps_cold {
                 for address in &cold {
@@ -1735,10 +1736,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 }
             }
             let cold = if keeps_cold { cold } else { AddressSet::default() };
-            warm.is_none_or(|warm| {
-                warm_nested(evm.state_mut(), &executed.pending_state, warm, &cold).is_ok()
-            })
+            !result.status || warm_nested(evm.state_mut(), executed.pending_state, &cold).is_ok()
         } else {
+            let block = *child.block();
+            let ext = child.ext().clone();
+            drop(child);
             let merged = merge_pending_changes(
                 evm.state_mut(),
                 &executed.pending_state,
@@ -1746,14 +1748,11 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
                 |_| true,
                 None,
             )
-            .and_then(|()| {
-                let warm = nested_warmth(child.state_mut(), &executed.pending_state);
-                warm_nested(evm.state_mut(), &executed.pending_state, warm, &cold)
-            })
+            .and_then(|()| warm_nested(evm.state_mut(), executed.pending_state, &cold))
             .is_ok();
             // Keep cheatcode block changes and network extension state from the nested EVM.
-            evm.set_block(*child.block());
-            evm.ext_mut().replace_while_executing(child.ext().clone());
+            evm.set_block(block);
+            evm.ext_mut().replace_while_executing(ext);
             merged
         };
         // The running transaction continues from the nested one's derived state, rebased onto
@@ -2158,6 +2157,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
             let failed = !result.stop.is_success();
             let end = cheats.snapshot_restores.frame_end(
                 evm.state_mut(),
+                || self.backend.backend().lifecycle().active().db.clone_backing(),
                 &mut cheats.persistent_writes,
                 message.depth,
                 failed,
@@ -2700,6 +2700,7 @@ impl<FEN: FoundryEvmNetwork> InspectorStackRefMut<'_, FEN> {
         let arbitrary = self
             .cheatcodes
             .as_deref()
+            .filter(|cheats| cheats.core.arbitrary_storage.is_some())
             .map(|cheats| {
                 let loaded = state
                     .loaded_accounts()
@@ -2823,8 +2824,8 @@ impl InspectorStackInner {
         env: EvmEnvFor<FEN>,
         message: &mut MessageFor<FEN>,
     ) -> Result<MessageResultFor<FEN>, ExecutionError> {
-        // SAFETY: `evm` runs over the lifecycle's owned databases, and so does the frame EVM,
-        // which only lives for this call; its inspector is released before its state moves back.
+        // SAFETY: The frame EVM only lives for this call, which the databases `evm` runs over
+        // outlive. Its inspector is released before its state moves back.
         let mut frame = unsafe { backend.backend().lifecycle().begin_frame_evm(evm, env) };
         let create2_redirects =
             cheatcodes.as_deref().map_or(0, |cheats| cheats.pending_create2_redirects.len());
@@ -2960,43 +2961,30 @@ fn apply_mocked_function<FEN: FoundryEvmNetwork>(
     }
 }
 
-/// Returns the accounts still warm at the end of a nested transaction detached into `pending`,
-/// with their warm storage slots, which reattaching it to `child` exposes. Accesses a revert undid
-/// are cold; others stay warm, such as the accounts a `vm.executeTransaction` within it touched.
-fn nested_warmth(child: &mut State<'_>, pending: &PendingState) -> AddressMap<HashSet<U256>> {
-    child.set_pending_state(pending.clone());
-    let warm = warm_accounts(child);
-    child.clear_transaction_state();
-    warm
-}
-
-/// Warms in `state` the storage slots still warm in a nested transaction detached into `pending`,
-/// and the accounts and slots in `warm`, its [`nested_warmth`], as accesses across an isolated call
-/// boundary stay warm for the calling frame. Accounts in `cold` stay cold, but not their slots.
-fn warm_nested(
-    state: &mut State<'_>,
-    pending: &PendingState,
-    warm: AddressMap<HashSet<U256>>,
-    cold: &AddressSet,
-) -> DbResult<()> {
+/// Warms in `state` the accounts and storage slots still warm at the end of a nested transaction
+/// detached into `pending`, as accesses across an isolated call boundary stay warm for the calling
+/// frame. Accesses a revert undid are cold; others stay warm, such as the accounts a
+/// `vm.executeTransaction` within it touched. Accounts in `cold` stay cold, but not their slots.
+fn warm_nested(state: &mut State<'_>, pending: PendingState, cold: &AddressSet) -> DbResult<()> {
     // The running transaction holds every account the nested one loaded, cold unless warmed
     // below, so that a later failure leaves them cold.
     for change in pending.account_changes() {
         state.account(&change.address)?;
-        // Slots stay warm even when their account is not in `warm`, such as a target created
-        // earlier in the running transaction.
+        // Slots stay warm even when their account is not, such as a target created earlier in the
+        // running transaction.
         for (key, slot) in &change.storage.slots {
             if slot.is_warm {
                 state.storage_slot(&change.address, *key)?.warm();
             }
         }
     }
-    for (address, slots) in warm {
-        if !cold.contains(&address) {
+    // The detached accounts keep their warmth, which attaching them to a state exposes.
+    let mut nested = State::new(EmptyDB::default());
+    nested.set_pending_state(pending);
+    let loaded = nested.loaded_accounts().map(|(address, _)| *address).collect::<Vec<_>>();
+    for address in loaded {
+        if !cold.contains(&address) && nested.account(&address)?.is_warm() {
             state.account(&address)?.warm();
-        }
-        for key in slots {
-            state.storage_slot(&address, key)?.warm();
         }
     }
     Ok(())

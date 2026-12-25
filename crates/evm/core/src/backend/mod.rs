@@ -25,12 +25,12 @@
 use crate::{
     constants::{CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER},
     evm::{
-        BackingDb, BlockContext, ChainFor, EthEvmNetwork, EvmEnvFor, EvmFactoryFor, ExecutedNested,
-        ExecutionLifecycle, ExecutionPhase, ForkDb, ForkInfo, ForkPosition, FoundryDatabase,
-        FoundryEvmExt, FoundryEvmFactory, FoundryEvmFor, FoundryEvmNetwork, FoundryExecutionHooks,
-        FoundryTxConversion, PersistentWrite, PreparedTx, SpecFor, StoredExt,
-        TransactionRequestFor, TxFor, TxResultFor, TypesFor, block_txs, evm_env, full_transactions,
-        merge_untracked_nested_changes,
+        BackingDb, BlockContext, CapturedState, ChainFor, EthEvmNetwork, EvmEnvFor, EvmFactoryFor,
+        ExecutedNested, ExecutionLifecycle, ExecutionPhase, ForkDb, ForkInfo, ForkPosition,
+        FoundryDatabase, FoundryEvmExt, FoundryEvmFactory, FoundryEvmFor, FoundryEvmNetwork,
+        FoundryExecutionHooks, FoundryTxConversion, PersistentWrite, PreparedTx, SpecFor,
+        StoredExt, TransactionRequestFor, TxFor, TxResultFor, TypesFor, block_txs, evm_env,
+        full_transactions, merge_untracked_nested_changes, set_block_hash,
     },
     fork::{BlockEnv, CreateFork, Fork as RemoteFork, ForkId, ForkResult, MultiFork},
     opts::{EvmOpts, ExecutionSpecContext},
@@ -55,7 +55,6 @@ use evm2::{
     bytecode::Bytecode,
     evm::{
         AccountInfo, Cache, DbResult, DynDatabase, EmptyDB, InMemoryDB, PendingState, State,
-        StateSnapshot,
         bal::{Bal, BlockAccessIndex},
     },
 };
@@ -1195,7 +1194,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
 
     /// Sets the hash of block `number` in the running context.
     pub fn set_blockhash(&self, number: U256, hash: B256, evm: &mut FoundryEvmFor<'_, FEN>) {
-        evm.state_mut().overlay_db_mut().insert_block_hash(&number, &hash);
+        set_block_hash(evm.state_mut(), number, hash);
     }
 
     /// Refetches `field` of `address` from the active fork's remote, after an out-of-band RPC
@@ -1320,7 +1319,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         evm: &mut FoundryEvmFor<'_, FEN>,
         action: RevertStateSnapshotAction,
         phase: ExecutionPhase,
-    ) -> Option<StateSnapshot> {
+    ) -> Option<CapturedState> {
         trace!(?id, "revert snapshot");
         if !self.lifecycle.has_snapshot(id) {
             warn!(target: "backend", "No snapshot to revert for {}", id);
