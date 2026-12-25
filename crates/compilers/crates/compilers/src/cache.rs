@@ -460,7 +460,7 @@ impl<S: CompilerSettings> CompilerCache<S> {
         if artifact.content_hash.is_none() {
             return utils::read_json_file(&artifact.path);
         }
-        artifact.read_verified()?.ok_or_else(missing)
+        artifact.read_verified(|json| serde_json::from_str(json))?.ok_or_else(missing)
     }
 
     /// Reads cached artifacts whose content hashes match the files on disk.
@@ -482,14 +482,16 @@ impl<S: CompilerSettings> CompilerCache<S> {
     pub fn read_artifacts<Artifact: DeserializeOwned + Send + Sync>(
         &self,
     ) -> Result<Artifacts<Artifact>> {
-        self.read_artifacts_filtered(|_| true)
+        self.read_artifacts_filtered(|_| true, |json| serde_json::from_str(json))
     }
 
-    fn read_artifacts_filtered<Artifact, F>(&self, filter: F) -> Result<Artifacts<Artifact>>
-    where
-        Artifact: DeserializeOwned + Send + Sync,
-        F: Fn(&Path) -> bool,
-    {
+    /// Reads the cached artifacts of all source files that match `filter`, using `parse` to
+    /// deserialize them.
+    fn read_artifacts_filtered<Artifact: Send>(
+        &self,
+        filter: impl Fn(&Path) -> bool,
+        parse: impl Fn(&str) -> serde_json::Result<Artifact> + Sync,
+    ) -> Result<Artifacts<Artifact>> {
         let mut cached_artifacts = Vec::new();
         for (file, entry) in self.files.iter().filter(|(file, _)| filter(file)) {
             for (name, versions) in &entry.artifacts {
@@ -508,7 +510,7 @@ impl<S: CompilerSettings> CompilerCache<S> {
             .with_max_len(1)
             .map(|(file, name, version, profile, cached_artifact)| {
                 // One stale artifact must not evict unrelated files or profiles.
-                let Some(artifact) = cached_artifact.read_verified()? else {
+                let Some(artifact) = cached_artifact.read_verified(&parse)? else {
                     return Ok(None);
                 };
                 let artifact = ArtifactFile {
@@ -602,11 +604,17 @@ pub struct CachedArtifact {
 }
 
 impl CachedArtifact {
-    fn read_verified<T: DeserializeOwned>(&self) -> Result<Option<T>> {
+    /// Reads the artifact file with `parse`.
+    ///
+    /// Returns `None` if no hash is cached or the content of the file does not have it.
+    fn read_verified<T>(
+        &self,
+        parse: impl FnOnce(&str) -> serde_json::Result<T>,
+    ) -> Result<Option<T>> {
         let Some(hash) = &self.content_hash else { return Ok(None) };
         // Another build can share the output directory without updating this cache.
         utils::read_json_file_with(&self.path, |json| {
-            (utils::unique_hash(json) == *hash).then(|| serde_json::from_str(json)).transpose()
+            (utils::unique_hash(json) == *hash).then(|| parse(json)).transpose()
         })
     }
 }
@@ -1527,9 +1535,13 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
                 // if we failed to read the whole set of artifacts we use an empty set
                 // Only artifacts in the current source graph can be returned by this compilation.
                 // Avoid deserializing cached artifacts from unrelated partial compilations.
-                let artifacts = cache
-                    .read_artifacts_filtered::<T::Artifact, _>(|file| edges.contains(file))
-                    .unwrap_or_default();
+                let filter = |file: &Path| edges.contains(file);
+                let artifacts = if abi_only {
+                    cache.read_artifacts_filtered(filter, T::parse_cached_abi)
+                } else {
+                    cache.read_artifacts_filtered(filter, |json| serde_json::from_str(json))
+                }
+                .unwrap_or_default();
                 trace!("read {} artifacts from cache", artifacts.artifact_files().count());
                 artifacts
             } else {
