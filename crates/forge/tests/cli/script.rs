@@ -94,7 +94,8 @@ fn script_non_interactive_help_covers_confirmations(cmd: _) {
     cmd.args(["script", "--help"]).assert_success().stderr_eq(str![""]).stdout_eq(str![[r#"
 ...
       --non-interactive
-          Skips script confirmation prompts, including no-code targets and oversized contracts
+          Skips script confirmation prompts, including no-code targets, oversized contracts and
+          transactions above the chain's transaction gas limit
 ...
 "#]]);
 }
@@ -9823,6 +9824,134 @@ async fn tempo_script_caps_gas_margin_on_unscheduled_chain(prj: _, cmd: _) {
         .await
         .unwrap();
     assert_eq!(gas(&tx["gas"]), TEMPO_TX_GAS_LIMIT_CAP);
+}
+
+// A deployment above Tempo's transaction gas limit is reported before any transaction is sent,
+// instead of being rejected by the node after the deployments before it.
+#[forgetest_init]
+async fn tempo_script_reports_deployment_above_gas_cap(prj: _, cmd: _) {
+    prj.add_script(
+        "Deploy.s.sol",
+        r#"
+import {Script} from "forge-std/Script.sol";
+
+contract Small {}
+
+contract Big {
+    uint256[] values;
+
+    constructor() {
+        for (uint256 i = 1; i <= 130; i++) {
+            values.push(i);
+        }
+    }
+}
+
+contract Deploy is Script {
+    function run() external {
+        vm.startBroadcast();
+        new Small();
+        new Big();
+        new Small();
+    }
+}
+"#,
+    );
+    let (api, handle) = spawn(NodeConfig::test_tempo().with_gas_limit(Some(500_000_000))).await;
+    let sender = handle.dev_wallets().next().unwrap().address();
+    let rpc = handle.http_endpoint();
+    let args = [
+        "script",
+        "script/Deploy.s.sol:Deploy",
+        "--rpc-url",
+        &rpc,
+        "--private-key",
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    ];
+
+    cmd.args(args).assert_success().stderr_eq(str![[r#"
+Warning: `Big` is above the transaction gas limit of chain 31337 ([..] > 30000000).
+
+"#]]);
+
+    cmd.forge_fuse().args(args).arg("--broadcast").assert_failure().stderr_eq(str![[r#"
+Warning: `Big` is above the transaction gas limit of chain 31337 ([..] > 30000000).
+Error: transaction above the chain's transaction gas limit requires confirmation; pass --non-interactive to continue without confirmation
+
+"#]]);
+    assert_eq!(api.transaction_count(sender, None).await.unwrap(), U256::ZERO);
+}
+
+// Ethereum's transaction gas limit is only known on chains with a hardfork schedule. Anvil lifts
+// it, so `--non-interactive` still lets a script rehearse there.
+#[forgetest_init]
+async fn script_reports_call_above_gas_cap_on_scheduled_chain(prj: _, cmd: _) {
+    prj.add_script(
+        "Burn.s.sol",
+        r#"
+import {Script} from "forge-std/Script.sol";
+
+contract Burner {
+    uint256 burned;
+
+    function burn(uint256 amount) external {
+        uint256 start = gasleft();
+        burned += amount;
+        while (start - gasleft() < amount) {}
+    }
+}
+
+contract Burn is Script {
+    function run() external {
+        vm.startBroadcast();
+        Burner burner = new Burner();
+        burner.burn(17_000_000);
+    }
+}
+"#,
+    );
+    let (mainnet_api, mainnet) = spawn(NodeConfig::test().with_chain_id(Some(1u64))).await;
+    let (local_api, local) = spawn(NodeConfig::test()).await;
+    let sender = mainnet.dev_wallets().next().unwrap().address();
+    let args = |rpc: String| {
+        [
+            "script".to_string(),
+            "script/Burn.s.sol:Burn".to_string(),
+            "--rpc-url".to_string(),
+            rpc,
+            "--private-key".to_string(),
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".to_string(),
+            "--broadcast".to_string(),
+        ]
+    };
+
+    cmd.args(args(mainnet.http_endpoint())).assert_failure().stderr_eq(str![[r#"
+Warning: `Burner.burn(uint256)` is above the transaction gas limit of chain 1 ([..] > 16777216).
+Error: transaction above the chain's transaction gas limit requires confirmation; pass --non-interactive to continue without confirmation
+
+"#]]);
+    assert_eq!(mainnet_api.transaction_count(sender, None).await.unwrap(), U256::ZERO);
+
+    cmd.forge_fuse()
+        .args(args(mainnet.http_endpoint()))
+        .arg("--non-interactive")
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: `Burner.burn(uint256)` is above the transaction gas limit of chain 1 ([..] > 16777216).
+
+Deployed contracts (chain 1):
+  Burner  0x5FbDB2315678afecb367f032d93F642f64180aa3
+
+"#]]);
+    assert_eq!(mainnet_api.transaction_count(sender, None).await.unwrap(), U256::from(2));
+
+    cmd.forge_fuse().args(args(local.http_endpoint())).assert_success().stderr_eq(str![[r#"
+
+Deployed contracts (chain 31337):
+  Burner  0x5FbDB2315678afecb367f032d93F642f64180aa3
+
+"#]]);
+    assert_eq!(local_api.transaction_count(sender, None).await.unwrap(), U256::from(2));
 }
 
 // Regression test for https://github.com/foundry-rs/foundry/issues/15207: the broadcast simulation

@@ -391,7 +391,7 @@ impl<T> Spanned<T> {
     }
 }
 
-fn library_is_inlined(contract: &ast::ItemContract<'_>) -> bool {
+pub(crate) fn library_is_inlined(contract: &ast::ItemContract<'_>) -> bool {
     contract
         .body
         .iter()

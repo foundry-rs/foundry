@@ -1,7 +1,7 @@
 use super::{
     InvariantFailures, InvariantFuzzError, InvariantMetrics, InvariantTest, InvariantTestRun,
     LiveInvariantStats, call_after_invariant_function, call_invariant_function,
-    error::{InvariantRunCtx, record_handler_assertion_bug},
+    error::{InvariantRunCtx, invariant_test_error, record_handler_assertion_bug},
     failure_provenance,
     passed::PassedChecks,
     shrink::TerminalFailureSite,
@@ -20,7 +20,6 @@ use foundry_evm_fuzz::{
     invariant::{FuzzRunIdentifiedContracts, InvariantContract},
 };
 use foundry_evm_traces::CallTraceArena;
-use proptest::test_runner::TestError;
 use std::{borrow::Cow, collections::HashMap, time::Instant};
 
 /// The outcome of an invariant fuzz test
@@ -115,29 +114,6 @@ impl InvariantFuzzTestResult {
             shrink_deadline: None,
         }
     }
-}
-
-/// Given the executor state, asserts that no invariant has been broken. Otherwise, it fills the
-/// external `invariant_failures.failed_invariant` map and returns a generic error.
-/// Either returns the call result if successful, or nothing if there was an error.
-pub(crate) fn invariant_preflight_check<FEN: FoundryEvmNetwork>(
-    invariant_contract: &InvariantContract<'_>,
-    invariant_config: &InvariantConfig,
-    targeted_contracts: &FuzzRunIdentifiedContracts,
-    executor: &Executor<FEN>,
-    calldata: &[BasicTxDetails],
-    invariant_failures: &mut InvariantFailures,
-) -> Result<()> {
-    assert_invariants(
-        invariant_contract,
-        invariant_config,
-        targeted_contracts,
-        executor,
-        calldata,
-        invariant_failures,
-        &mut PassedChecks::default(),
-    )?;
-    Ok(())
 }
 
 /// Returns true if this call failed due to a Solidity assertion:
@@ -318,7 +294,7 @@ pub(crate) fn can_continue<'a, FEN: FoundryEvmNetwork>(
 
     // Classify assertion failures first, so a caught `vm.assert*` that leaves no revert or fail
     // slot is recorded as a handler assertion bug.
-    if !assertion_failure && !call_result.reverted && handlers_succeeded() {
+    let check_invariants = if !assertion_failure && !call_result.reverted && handlers_succeeded() {
         if let Some(traces) = call_result.traces {
             invariant_run.run_traces.push(traces);
         }
@@ -355,30 +331,17 @@ pub(crate) fn can_continue<'a, FEN: FoundryEvmNetwork>(
                     invariant_run.passed_checks.record(anchor, inv_result);
                 }
             }
-        } else {
-            // Check mode: assert invariants and fail if broken.
-            let (_, cancelled) = assert_invariants(
-                invariant_contract,
-                invariant_config,
-                &invariant_test.targeted_contracts,
-                &invariant_run.executor,
-                &invariant_run.inputs,
-                &mut invariant_test.test_data.failures,
-                &mut invariant_run.passed_checks,
-            )?;
-            if cancelled {
-                return Ok(ContinueOutcome { continues: true, cancelled: true });
-            }
         }
+        // Check mode: assert invariants and fail if broken.
+        !is_optimization
     } else {
-        let is_assert_failure = assertion_failure;
         let reverted = call_result.reverted;
 
         if reverted {
             invariant_test.test_data.failures.reverts += 1;
         }
 
-        if is_assert_failure {
+        if assertion_failure {
             // Handler-side assertion: deduped by `(reverter, selector)` site, shortest
             // sequence wins on collision.
             record_handler_assertion_bug(
@@ -426,7 +389,7 @@ pub(crate) fn can_continue<'a, FEN: FoundryEvmNetwork>(
             .failed_case(
                 first_invariant,
                 invariant_config.fail_on_revert,
-                is_assert_failure,
+                false,
                 call_result,
                 &[],
                 None,
@@ -436,20 +399,15 @@ pub(crate) fn can_continue<'a, FEN: FoundryEvmNetwork>(
                 let mut data = base.clone();
                 data.fail_on_revert = *fail_on_revert;
                 data.calldata = invariant.selector().into();
-                data.test_error = TestError::Fail(
-                    format!("{}, reason: {}", invariant.name, data.revert_reason).into(),
+                data.test_error = invariant_test_error(
+                    invariant,
+                    &data.revert_reason,
                     invariant_run.inputs.clone(),
                 );
-                // Handler asserts go to `broken_handlers` above; `BrokenInvariant` arm kept
-                // for non-handler-routed assertion paths.
-                invariant_test.test_data.failures.record_failure(
-                    invariant,
-                    if is_assert_failure {
-                        InvariantFuzzError::BrokenInvariant(data)
-                    } else {
-                        InvariantFuzzError::Revert(data)
-                    },
-                );
+                invariant_test
+                    .test_data
+                    .failures
+                    .record_failure(invariant, InvariantFuzzError::Revert(data));
             }
         }
 
@@ -464,23 +422,23 @@ pub(crate) fn can_continue<'a, FEN: FoundryEvmNetwork>(
         // delays: then its warp/roll stays. So with `check_interval = 1` and no delay, the check
         // after the last successful call still covers it. In every other case the state since
         // the last check is unchecked, so a revert on a check must not skip it.
-        if reverted
+        reverted
             && should_check
             && !is_optimization
             && (invariant_config.check_interval != 1 || invariant_config.has_delay())
-        {
-            let (_, cancelled) = assert_invariants(
-                invariant_contract,
-                invariant_config,
-                &invariant_test.targeted_contracts,
-                &invariant_run.executor,
-                &invariant_run.inputs,
-                &mut invariant_test.test_data.failures,
-                &mut invariant_run.passed_checks,
-            )?;
-            if cancelled {
-                return Ok(ContinueOutcome { continues: true, cancelled: true });
-            }
+    };
+    if check_invariants {
+        let (_, cancelled) = assert_invariants(
+            invariant_contract,
+            invariant_config,
+            &invariant_test.targeted_contracts,
+            &invariant_run.executor,
+            &invariant_run.inputs,
+            &mut invariant_test.test_data.failures,
+            &mut invariant_run.passed_checks,
+        )?;
+        if cancelled {
+            return Ok(ContinueOutcome { continues: true, cancelled: true });
         }
     }
 

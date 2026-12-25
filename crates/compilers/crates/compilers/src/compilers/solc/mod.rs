@@ -31,6 +31,7 @@ pub use foundry_compilers_artifacts::SolcLanguage;
 
 mod command;
 mod compiler;
+mod cost;
 pub use compiler::{SOLC_EXTENSIONS, Solc};
 
 #[cfg(feature = "svm-solc")]
@@ -89,10 +90,12 @@ impl Compiler for SolcCompiler {
         // Only solc is known to produce the same outputs for a split selection, and only svm
         // installs are known to be solc: other compilers, such as solx, report a solc version
         // and may already compile in parallel.
-        let parts = (jobs > 1 && input.compiler_name() == "Solc")
-            .then(|| input.input.split(jobs))
-            .flatten()
-            .filter(|_| solc.is_svm_installed());
+        let parts = (jobs > 1
+            && input.compiler_name() == "Solc"
+            && solc.is_svm_installed()
+            && !input.input.settings.output_selection.contains_ast())
+        .then(|| input.input.split(cost::compile_costs(&input.input), jobs))
+        .flatten();
         let solc_output = match parts {
             Some(mut parts) => {
                 trace!(parts = parts.len(), "compiling output selection in parts");
@@ -239,9 +242,8 @@ fn request_every_file(part: &mut SolcInput, input: &SolcInput) {
 /// Merges the outputs of the parts of one split input, see [`SolcInput::split`].
 ///
 /// Every part reports the same sources and the same analysis diagnostics again, so each source
-/// is kept once and repeated errors are dropped. Contracts come only from the part that selects
-/// outputs for their file, because old solc versions also report empty contracts for the other
-/// files.
+/// is kept once and repeated errors are dropped. Each contract comes only from the part that
+/// selects its outputs, because old solc versions also report empty contracts for the others.
 fn merge_parts(
     parts: &[SolcInput],
     outputs: Vec<foundry_compilers_artifacts::CompilerOutput>,
@@ -253,12 +255,14 @@ fn merge_parts(
         for (path, source) in output.sources {
             merged.sources.entry(path).or_insert(source);
         }
-        merged.contracts.extend(
-            output
-                .contracts
-                .into_iter()
-                .filter(|(path, _)| selects_outputs(part, &path.display().to_string())),
-        );
+        for (path, mut contracts) in output.contracts {
+            let file = path.display().to_string();
+            contracts
+                .retain(|name, _| part.settings.output_selection.selects_contract(&file, name));
+            if !contracts.is_empty() {
+                merged.contracts.entry(path).or_default().extend(contracts);
+            }
+        }
     }
     merged
 }

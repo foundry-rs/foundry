@@ -1,6 +1,6 @@
 use crate::{
     executors::{
-        DURATION_BETWEEN_METRICS_REPORT, EarlyExit, EvmError, EvmExecutionCancellation, Executor,
+        DURATION_BETWEEN_METRICS_REPORT, EarlyExit, EvmExecutionCancellation, Executor,
         RawCallResult,
         campaign::{
             CampaignCallKind, CampaignControl, CampaignEvent, CampaignSequenceOutcome,
@@ -63,7 +63,7 @@ use proptest::{
     test_runner::{RngAlgorithm, TestRng, TestRunner},
 };
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use result::{assert_after_invariant, can_continue, invariant_preflight_check};
+use result::{assert_after_invariant, assert_invariants, can_continue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use snapshot::StateSnapshots;
@@ -1688,36 +1688,28 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                 let broken = failure_metrics.unique_failures.len();
                 let handler_bugs = failure_metrics.broken_handlers;
                 let total_invariants = invariant_contract.invariant_fns.len();
-                if edge_coverage_enabled || best.is_some() || broken > 0 || handler_bugs > 0 {
-                    let mut msg = String::new();
-                    if let Some(best) = best {
-                        msg.push_str(&format!("best: {best}"));
-                    }
-                    if edge_coverage_enabled {
-                        if !msg.is_empty() {
-                            msg.push_str(", ");
-                        }
-                        msg.push_str(&format!("{}", corpus_manager.metrics));
-                        match corpus_manager.time_since_new_edge() {
-                            Some(elapsed) => msg.push_str(&format!(
-                                "\n        - time since new edge: {:.1}s",
-                                elapsed.as_secs_f64()
-                            )),
-                            None => msg.push_str("\n        - time since new edge: never"),
-                        }
-                    }
-                    if broken > 0 {
-                        if !msg.is_empty() {
-                            msg.push_str(", ");
-                        }
-                        msg.push_str(&format!("❌ {broken}/{total_invariants} broken"));
-                    }
-                    if handler_bugs > 0 {
-                        if !msg.is_empty() {
-                            msg.push_str(", ");
-                        }
-                        msg.push_str(&format!("⚠ {handler_bugs} handler bug(s)"));
-                    }
+                let mut parts = Vec::new();
+                if let Some(best) = best {
+                    parts.push(format!("best: {best}"));
+                }
+                if edge_coverage_enabled {
+                    let since_new_edge = corpus_manager.time_since_new_edge().map_or_else(
+                        || "never".to_string(),
+                        |elapsed| format!("{:.1}s", elapsed.as_secs_f64()),
+                    );
+                    parts.push(format!(
+                        "{}\n        - time since new edge: {since_new_edge}",
+                        corpus_manager.metrics
+                    ));
+                }
+                if broken > 0 {
+                    parts.push(format!("❌ {broken}/{total_invariants} broken"));
+                }
+                if handler_bugs > 0 {
+                    parts.push(format!("⚠ {handler_bugs} handler bug(s)"));
+                }
+                if !parts.is_empty() {
+                    let msg = parts.join(", ");
                     let msg =
                         if worker_count > 1 { format!("[w{}] {msg}", plan.worker_id) } else { msg };
                     progress.set_message(msg);
@@ -1908,7 +1900,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             failures.seed_handler_failure(addr, sel, err.clone());
         }
         let mut optimization_preflight_failures = InvariantFailures::new();
-        invariant_preflight_check(
+        assert_invariants(
             invariant_contract,
             config,
             &targeted_contracts,
@@ -1919,6 +1911,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             } else {
                 &mut failures
             },
+            &mut PassedChecks::default(),
         )?;
         executor.inspector_mut().set_execution_cancellation(cancellation);
         if let Some(fuzzer) = executor.inspector_mut().fuzzer.as_mut() {
@@ -2302,22 +2295,22 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         let selectors =
             self.executor.call_sol_default(address, &IInvariantTest::targetSelectorsCall {});
         for IInvariantTest::FuzzSelector { addr, selectors } in selectors {
-            if addr == address {
-                target_test_selectors = selectors.clone();
-            }
             self.add_address_with_functions(addr, &selectors, false, targeted_contracts)?;
+            if addr == address {
+                target_test_selectors = selectors;
+            }
         }
 
         // Collect contract functions excluded from fuzzing campaign.
         let excluded_selectors =
             self.executor.call_sol_default(address, &IInvariantTest::excludeSelectorsCall {});
         for IInvariantTest::FuzzSelector { addr, selectors } in excluded_selectors {
+            self.add_address_with_functions(addr, &selectors, true, targeted_contracts)?;
             if addr == address {
                 // If fuzz selector address is the test contract, then record selectors to be
                 // later excluded if needed.
-                excluded_test_selectors = selectors.clone();
+                excluded_test_selectors = selectors;
             }
-            self.add_address_with_functions(addr, &selectors, true, targeted_contracts)?;
         }
 
         if target_test_selectors.is_empty()
@@ -2492,30 +2485,21 @@ fn is_harvestable_view(function: &Function) -> bool {
         && !function.name.starts_with("exclude")
 }
 
-/// Calls the `afterInvariant()` function on a contract.
-/// Returns call result and if call succeeded.
-/// The state after the call is not persisted.
-///
-/// Uses the handler-gate success check so a stale committed `GLOBAL_FAIL_SLOT` from a
-/// previously-recorded handler bug doesn't false-positive this call (the slot is `1` from
-/// the prior bug, but `afterInvariant` itself didn't write it in this changeset).
+/// Calls the `afterInvariant()` function on a contract, see [`call_invariant_function`].
 pub(crate) fn call_after_invariant_function<FEN: FoundryEvmNetwork>(
     executor: &Executor<FEN>,
     to: Address,
-) -> Result<(RawCallResult<FEN>, bool), EvmError<FEN>> {
+) -> Result<(RawCallResult<FEN>, bool)> {
     let calldata = Bytes::from_static(&IInvariantTest::afterInvariantCall::SELECTOR);
-    let call_result =
-        executor.call_raw_without_fuzz_instrumentation(CALLER, to, calldata, U256::ZERO)?;
-    let success = executor.is_raw_call_success_handler_gate(to, &call_result);
-    Ok((call_result, success))
+    call_invariant_function(executor, to, calldata)
 }
 
 /// Calls the invariant function and returns call result and if succeeded.
+/// The state after the call is not persisted.
 ///
-/// Uses the handler-gate success check (same rationale as `call_after_invariant_function`):
-/// the predicate is broken iff this call's own changeset writes `GLOBAL_FAIL_SLOT` (via `t()` /
-/// `vm.assert*`) or the call reverts; a stale committed slot from a prior handler bug must not
-/// poison every later predicate evaluation in the run.
+/// Uses the handler-gate success check: the predicate is broken iff this call's own changeset
+/// writes `GLOBAL_FAIL_SLOT` (via `t()` / `vm.assert*`) or the call reverts; a stale committed
+/// slot from a prior handler bug must not poison every later predicate evaluation in the run.
 pub(crate) fn call_invariant_function<FEN: FoundryEvmNetwork>(
     executor: &Executor<FEN>,
     address: Address,
@@ -2576,14 +2560,11 @@ pub fn execute_tx_and_register_created<FEN: FoundryEvmNetwork>(
     created_contracts: &mut Vec<Address>,
 ) -> Result<()> {
     let call_result = execute_and_commit_tx(executor, tx)?;
-    targeted_contracts.collect_created_contracts(
-        call_result.state_changeset.account_changes(),
-        dynamic_target_ctx.project_contracts,
-        dynamic_target_ctx.setup_contracts,
-        dynamic_target_ctx.artifact_filters,
+    dynamic_target_ctx.collect_created(
+        targeted_contracts,
+        &call_result.state_changeset,
         created_contracts,
-    )?;
-    Ok(())
+    )
 }
 
 /// Executes and commits an invariant prefix call with campaign acceptance semantics.
