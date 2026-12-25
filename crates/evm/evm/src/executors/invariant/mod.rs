@@ -93,8 +93,8 @@ mod shrink;
 pub use shrink::{
     CandidateReplay, CheckSequenceFailureSite, CheckSequenceOptions, CheckSequenceOutcome,
     HandlerReplayOutcome, SequenceShrink, ShrinkCandidateKeys, ShrinkRun, ShrinkRunStats,
-    check_sequence, check_sequence_value, deadline_passed, replay_handler_failure_sequence,
-    reset_shrink_progress, shrink_sequence_by_removing,
+    candidates_cancelled, check_sequence, check_sequence_value, deadline_passed,
+    replay_handler_failure_sequence, reset_shrink_progress, shrink_sequence_by_removing,
 };
 
 mod snapshot;
