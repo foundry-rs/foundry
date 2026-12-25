@@ -86,13 +86,10 @@ impl LogsArgs {
 
         if !subscribe {
             let logs = match query_size {
-                Some(chunk_size) => format_logs(
-                    get_logs_chunked(&provider, &filter, chunk_size).await?,
-                    event.as_ref(),
-                )?,
-                None => format_logs(provider.get_logs(&filter).await?, event.as_ref())?,
+                Some(chunk_size) => get_logs_chunked(&provider, &filter, chunk_size).await?,
+                None => provider.get_logs(&filter).await?,
             };
-            sh_println!("{logs}")?;
+            sh_println!("{}", format_logs(logs, event.as_ref())?)?;
             return Ok(());
         }
 
@@ -236,12 +233,16 @@ impl LogQueryArgs {
         };
 
         let from_block =
-            convert_block_number(&provider, Some(from_block.unwrap_or_else(BlockId::earliest)))
-                .await?;
+            convert_block_number(&provider, from_block.unwrap_or_else(BlockId::earliest)).await?;
         let to_block =
-            convert_block_number(&provider, Some(to_block.unwrap_or_else(BlockId::latest))).await?;
-        let (filter, event) =
-            build_filter(from_block, to_block, addresses, sig_or_topic, topics_or_args)?;
+            convert_block_number(&provider, to_block.unwrap_or_else(BlockId::latest)).await?;
+        let (filter, event) = build_filter(
+            Some(from_block),
+            Some(to_block),
+            addresses,
+            sig_or_topic,
+            topics_or_args,
+        )?;
 
         Ok((filter, query_size, event))
     }
@@ -376,15 +377,13 @@ async fn get_logs_chunked_concurrent<P: Provider<N>, N: Network>(
         .step_by(chunk_size as usize)
         .map(|start| (start, start.saturating_add(chunk_size - 1).min(to)));
 
-    // `buffered` preserves input order, so results stay ordered by block. `try_collect` stops
+    // `buffered` preserves input order, so results stay ordered by block. `try_concat` stops
     // early and surfaces the error if any chunk ultimately fails.
-    let chunks: Vec<Vec<Log>> = futures::stream::iter(chunk_ranges)
+    futures::stream::iter(chunk_ranges)
         .map(|(start, end)| get_logs_bisecting(provider, filter, start, end))
         .buffered(MAX_CONCURRENT_RPC_REQUESTS)
-        .try_collect()
-        .await?;
-
-    Ok(chunks.into_iter().flatten().collect())
+        .try_concat()
+        .await
 }
 
 /// Resolves a [`BlockNumberOrTag`] to a concrete block number, querying the provider for tags.
@@ -464,18 +463,17 @@ pub(super) async fn get_logs_chunked<P: Provider<N>, N: Network>(
 
 async fn convert_block_number<P: Provider<N>, N: Network>(
     provider: &P,
-    block: Option<BlockId>,
-) -> Result<Option<BlockNumberOrTag>> {
+    block: BlockId,
+) -> Result<BlockNumberOrTag> {
     match block {
-        Some(BlockId::Number(number)) => Ok(Some(number)),
-        Some(BlockId::Hash(hash)) => {
+        BlockId::Number(number) => Ok(number),
+        BlockId::Hash(hash) => {
             let block = provider
                 .get_block_by_hash(hash.block_hash)
                 .await?
                 .ok_or_else(|| eyre::eyre!("block {} not found", hash.block_hash))?;
-            Ok(Some(block.header().number().into()))
+            Ok(block.header().number().into())
         }
-        None => Ok(None),
     }
 }
 

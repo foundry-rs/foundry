@@ -127,13 +127,6 @@ pub struct TxParams {
 }
 
 impl TxParams {
-    pub(crate) fn apply<N: Network>(&self, tx: &mut N::TransactionRequest, legacy: bool)
-    where
-        N::TransactionRequest: FoundryTransactionBuilder<N>,
-    {
-        self.clone().into_transaction_opts().apply::<N>(tx, legacy);
-    }
-
     /// Converts the shared compact transaction options into the full `cast send` options.
     pub(crate) fn into_transaction_opts(self) -> TransactionOpts {
         TransactionOpts {
