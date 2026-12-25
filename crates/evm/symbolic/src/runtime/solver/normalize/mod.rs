@@ -106,14 +106,29 @@ fn normalize_contextually(
         }),
         normalized_len,
     );
-    normalize_bounded_comparisons(cx, normalized)
+    normalize_bounded_comparisons(cx, &normalized)
 }
 
 /// Simplifies predicates using only the other, still-retained conjuncts.
-fn normalize_bounded_comparisons(
-    cx: &mut SymCx,
-    mut constraints: Vec<SymBoolExpr>,
-) -> Vec<SymBoolExpr> {
+///
+/// Each conjunct gets a context of all the others, so the work grows quadratically with their
+/// number. A fact applies only to an expression that contains its operands, so conjuncts that share
+/// no symbol cannot simplify each other, and each group of conjuncts that do is simplified alone.
+fn normalize_bounded_comparisons(cx: &mut SymCx, constraints: &[SymBoolExpr]) -> Vec<SymBoolExpr> {
+    let mut normalized = Vec::with_capacity(constraints.len());
+    for group in independent_constraint_groups(constraints, &CongruencePlan::default()) {
+        let group = normalize_bounded_group(cx, group);
+        if matches!(group.as_slice(), [expr] if expr.as_const() == Some(false)) {
+            return group;
+        }
+        normalized.extend(group);
+    }
+    // Restore the order of the whole conjunction, which cache keys rely on.
+    sort_dedup_bool_exprs(&mut normalized);
+    normalized
+}
+
+fn normalize_bounded_group(cx: &mut SymCx, mut constraints: Vec<SymBoolExpr>) -> Vec<SymBoolExpr> {
     // Later predicates can expose guards needed by earlier ones. Revisit the retained
     // conjunction, but bound the work; unfinished simplification is still sound SMT input.
     for _ in 0..MAX_CONTEXTUAL_PASSES {
