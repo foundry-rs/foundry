@@ -829,8 +829,8 @@ impl CallArgs {
             && provider
                 .get_code_at(contract_address)
                 .block_id(block.unwrap_or_default())
-                .await?
-                .is_empty()
+                .await
+                .is_ok_and(|code| code.is_empty())
         {
             sh_warn!("Contract code is empty")?;
         }

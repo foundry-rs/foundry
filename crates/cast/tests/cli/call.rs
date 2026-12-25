@@ -1004,7 +1004,7 @@ async fn cast_call_checks_code_at_call_block(cmd: _) {
     let endpoint = handle.http_endpoint();
     let target = "0x00000000000000000000000000000000000000c0";
 
-    // The target has code at block 1, but not at block 0. runtime: STOP
+    // The target has code at block 1, but not at block 0. Runtime: STOP.
     api.mine_one().await.unwrap();
     api.anvil_set_code(target.parse().unwrap(), bytes!("0x00")).await.unwrap();
 
