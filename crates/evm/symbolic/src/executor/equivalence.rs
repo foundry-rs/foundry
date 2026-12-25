@@ -289,10 +289,10 @@ impl SymbolicExecutor {
                     self.check_timeout()?;
                     let end_b = self.equivalence_end(&outcome_b);
                     let mut state_b = outcome_b.state;
-                    // A side settles the caller alias only once it reaches a CALL-family opcode
-                    // after fixing the caller, so both settle here under B's constraints, which
-                    // extend A's, to compare the same accounts. Only successful paths compare
-                    // accounts.
+                    // A side settles an address alias, such as the caller's once a CALL-family
+                    // opcode reached it, only on a later CALL-family opcode after fixing the
+                    // word, so both settle here under B's constraints, which extend A's, to
+                    // compare the same accounts. Only successful paths compare accounts.
                     let mut state_a = state_a.clone();
                     if end_a.success && end_b.success {
                         // Different success or return data needs no account comparison, and
@@ -516,7 +516,6 @@ impl SymbolicExecutor {
         root.world.clear_transaction_scoped_state(cx);
         root.world.install_code(input.address, code.clone());
         root.world.enable_symbolic_accounts();
-        root.world.alias_symbolic_address(env.caller.clone(), sender);
         root.world.set_origin_word(env.origin.clone());
         if input.executor.spec_id >= SpecId::SPURIOUS_DRAGON {
             root.world.set_non_empty_nonce_words(vec![env.caller.clone(), env.origin.clone()]);
@@ -543,11 +542,11 @@ impl SymbolicExecutor {
         root.balance(cx, &input.executor, input.address)?;
         // The sender pays the call value, which it must hold, to the programs' account.
         if env.value.as_const() != Some(U256::ZERO) {
-            let balance = root.balance(cx, &input.executor, sender)?;
+            let balance = root.balance_word(cx, &input.executor, env.caller.clone())?;
             let can_pay = SymBoolExpr::cmp(cx, SymCmpOp::Uge, balance, env.value.clone());
             root.constraints.push(can_pay);
-            let value = env.value.clone();
-            root.world.transfer(cx, &input.executor, sender, input.address, value, false)?;
+            root.world.change_balance(cx, &env.caller, SymBinOp::Sub, env.value.clone());
+            root.world.change_balance(cx, &env.address, SymBinOp::Add, env.value.clone());
         }
         Ok(root)
     }

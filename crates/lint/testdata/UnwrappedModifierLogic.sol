@@ -151,6 +151,8 @@ contract UnwrappedModifierLogicTest {
         _;
     }
 
+    function read() external view onlyOwner {}
+
     // Bad because `if/revert` is used.
     modifier onlyRole(bytes32 role) { //~NOTE: modifier logic can be wrapped to reduce code size
         if(!hasRole[msg.sender][role]) revert("Not authorized"); // _onlyRole(role);

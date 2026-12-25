@@ -1454,6 +1454,7 @@ impl Cheatcode for setBlockhashCall {
 
         let (evm, db) = ccx.evm_db_mut();
         db.set_blockhash(blockNumber, blockHash, evm);
+        ccx.state.block_hashes_set = true;
         let current_block = ccx.block_number();
         if ccx.spec().into() >= SpecId::PRAGUE
             && blockNumber < current_block

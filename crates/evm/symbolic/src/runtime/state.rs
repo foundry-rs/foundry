@@ -1897,8 +1897,8 @@ impl PathState {
                     }
                 }
             }
-            // The word names its own representative, a real account such as the default sender,
-            // so the state written on it is already where it belongs.
+            // The word names its own representative, a real account such as one a CREATE2
+            // collided with, so the state written on it is already where it belongs.
             if account == representative {
                 self.world.settle_symbolic_address(&word, representative, Some(representative));
                 continue;

@@ -405,6 +405,39 @@ contract Silent {
         "0x00",
         &["--calldata-lengths", "0", "--value", "0"],
     );
+
+    // The caller may differ from Foundry's default sender, whose account is not the caller's:
+    // A returns the default sender's balance, B the caller's.
+    let push_sender = "731804c8ab1f12e6bbf3894d4083f33e07309d1f38";
+    not_equivalent(
+        &mut cmd,
+        &format!("0x{push_sender}315f5260205ff3"),
+        "0x33315f5260205ff3",
+        &["--calldata-lengths", "0"],
+    );
+
+    // B reads the caller's balance only when the caller is the default sender, so both return
+    // the default sender's balance.
+    assert_equivalent(
+        &mut cmd,
+        &format!("0x{push_sender}315f5260205ff3"),
+        &format!("0x33{push_sender}14603357{push_sender}316036565b33315b5f5260205ff3"),
+        &["--calldata-lengths", "0", "--value", "0"],
+    );
+
+    // Both create a child that self-destructs 1 wei to `d`; A then returns the caller's balance
+    // change when the caller is `d`, B returns zero. A read through the caller must see the
+    // refund to `d` whether or not `d` is the default sender.
+    for d in [&push_sender[2..], "1111111111111111111111111111111111111111"] {
+        let prefix = format!("0x33317573{d}ff5f526016600a6001f050");
+        equivalence(
+            &mut cmd,
+            &format!("{prefix}33310373{d}3314025f5260205ff3"),
+            &format!("{prefix}505f5f5260205ff3"),
+            &["--calldata-lengths", "0", "--value", "1"],
+        )
+        .assert_failure();
+    }
 }
 
 // hevm's equivalence cases: STATICCALL(gas, 0x1234, 0, size, 0, 0) with the size pushed by `size`,
@@ -1070,9 +1103,8 @@ Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] 
     let ping = ["--sig", "ping(address,uint256)", "--value", "0"];
     assert_equivalent(&mut cmd, &symbolic_caller, &direct_caller, &ping);
 
-    // `input.sender` is only the internal representative slot for the symbolic `msg.sender`; a
-    // candidate branch `target == msg.sender` must record `env_caller`, not the concrete default
-    // sender address.
+    // The symbolic `msg.sender` is not the concrete default sender address; a candidate branch
+    // `target == msg.sender` must record `env_caller`.
     equivalence(&mut cmd, &hardcoded_default, &symbolic_caller, &ping).assert_failure().stderr_eq(
         str![[r#"
 Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 2 calls into unknown code, depends on GAS, needs tx.origin to differ from the sender
@@ -3722,7 +3754,7 @@ contract ShortReturnSoundnessTest {
     .stdout_lossy();
     let res: serde_json::Value = serde_json::from_str(res.trim()).unwrap();
     assert_eq!(res["status"], "equivalent", "{res}");
-    assert_eq!(res["stats"]["paths"], 18, "{res}");
+    assert_eq!(res["stats"]["paths"], 12, "{res}");
     assert_eq!(res["stats"]["smt_queries"], 0, "{res}");
 
     // Negative control: checking only `returndatasize() >= 31` leaves byte 31 of `mload(0x00)`
