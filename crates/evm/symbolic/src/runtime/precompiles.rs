@@ -2,7 +2,7 @@ use super::*;
 use evm2::interpreter::gas::CALL_STIPEND;
 
 /// Order of the secp256k1 curve, the exclusive bound of a valid signature scalar.
-const SECP256K1_ORDER: U256 =
+pub(crate) const SECP256K1_ORDER: U256 =
     U256::from_be_bytes(hex!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"));
 
 /// Address of `P256VERIFY`, which Osaka adds and BSC has before it.
@@ -110,6 +110,16 @@ pub(crate) fn execute_symbolic_precompile(
             if let Ok(input) = input.concrete_bytes(cx, "symbolic ecrecover input") {
                 return execute_precompile(cx, address, &input, spec_id, gas);
             }
+            let signer = match symbolic_signer(cx, &input)? {
+                Some((signed, signer)) => {
+                    let signer = SymExpr::constant(cx, address_word(signer));
+                    if signed.as_const() == Some(true) {
+                        return Ok(Some(SymReturnData::from_words(cx, vec![signer])));
+                    }
+                    Some((signed, signer))
+                }
+                None => None,
+            };
             let valid_v = ecrecover_signature_well_formed(cx, &input);
             if valid_v.as_const() == Some(false) {
                 return Ok(Some(SymReturnData::empty(cx)));
@@ -117,14 +127,18 @@ pub(crate) fn execute_symbolic_precompile(
 
             let input = input.materialize(cx);
             let input_len = SymExpr::constant(cx, U256::from(128));
-            let word = symbolic_hash_word_with_len(cx, "ecrecover", input, input_len);
+            let mut word = symbolic_hash_word_with_len(cx, "ecrecover", input, input_len);
             // Recovery may fail even with a valid v. Use an otherwise discarded byte of the
             // opaque word so this choice is independent of the low 160-bit recovered address.
             let recovered = byte_word(cx, U256::ZERO, word.clone()).nonzero_bool(cx);
             let recovered = SymBoolExpr::and(cx, vec![valid_v, recovered]);
             let full_len = SymExpr::constant(cx, U256::from(32));
             let empty_len = SymExpr::zero(cx);
-            let len = SymExpr::ite(cx, recovered, full_len, empty_len);
+            let mut len = SymExpr::ite(cx, recovered, full_len.clone(), empty_len);
+            if let Some((signed, signer)) = signer {
+                len = SymExpr::ite(cx, signed.clone(), full_len, len);
+                word = SymExpr::ite(cx, signed, signer, word);
+            }
             let bytes = address_bytes(cx, &word);
             let bytes = SymBytes::exprs(cx, bytes);
             Ok(Some(SymReturnData { len_word: len, bytes }))
