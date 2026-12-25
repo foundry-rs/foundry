@@ -10009,8 +10009,8 @@ Suite result: FAILED. 10 passed; 12 failed; 0 skipped; [ELAPSED]
 }
 
 // An account at a symbolic address emits logs, reverts, creates contracts, and accesses storage as
-// that address, so an expectation or a query for a concrete address sees that where the two
-// addresses are equal.
+// that address, so an expectation, a query, or a storage hook for a concrete address must not miss
+// that where the two addresses are equal.
 #[forgetest_init]
 fn symbolic_accounts_act_as_their_symbolic_address(prj: _, cmd: _) {
     prj.add_test(
@@ -10025,6 +10025,7 @@ contract Actor {
     event Acted();
 
     uint256 public value;
+    mapping(uint256 => uint256) values;
 
     function act() external {
         emit Acted();
@@ -10045,11 +10046,38 @@ contract Actor {
     function fail() external pure {
         revert("failed");
     }
+
+    function set() external {
+        values[0] = 1;
+    }
 }
 
 contract Failing {
     constructor(Actor actor) {
         actor.fail();
+    }
+}
+
+// The storage hooks that it registers call its fallback.
+contract Observer is TestBase {
+    uint256 public calls;
+    address public self;
+
+    fallback() external {
+        calls++;
+        self = address(this);
+    }
+
+    function observeLoads(address account) external {
+        vm.registerSloadHook(account, 0);
+    }
+
+    function observeStores(address account) external {
+        vm.registerSstoreHook(account, 0);
+    }
+
+    function observeValues(address account) external {
+        vm.registerMappingSstoreHook(account, bytes32(uint256(1)), 0);
     }
 }
 
@@ -10253,13 +10281,61 @@ contract SymbolicActor is Test {
         (bytes32[] memory reads,) = vm.accesses(KNOWN);
         assert(reads.length == 0);
     }
+
+    function checkLoadHookKnown(address account) public {
+        Observer observer = new Observer();
+        observer.observeLoads(KNOWN);
+        etched(account).value();
+        assert(observer.calls() == 0);
+    }
+
+    function checkStoreHookKnown(address account) public {
+        Observer observer = new Observer();
+        observer.observeStores(KNOWN);
+        etched(account).set();
+        assert(observer.calls() == 0);
+    }
+
+    function checkMappingStoreHookKnown(address account) public {
+        Observer observer = new Observer();
+        observer.observeValues(KNOWN);
+        etched(account).set();
+        assert(observer.calls() == 0);
+    }
+
+    // Neither a hook for stores nor one of another contract observes the load.
+    function checkUnobservedLoad(bytes32 salt) public {
+        Observer observer = new Observer();
+        observer.observeStores(predicted);
+        observer.observeLoads(address(new Actor()));
+        new Actor{salt: salt}().value();
+        assert(observer.calls() == 0);
+    }
+
+    function checkHookCallback(address account) public {
+        Actor actor = new Actor();
+        Actor other = new Actor();
+        etched(account);
+        vm.etch(account, type(Observer).runtimeCode);
+        Observer observer = Observer(account);
+        observer.observeLoads(address(actor));
+        observer.observeStores(address(actor));
+        observer.observeValues(address(other));
+        actor.value();
+        assert(observer.self() == account);
+        vm.assume(account == KNOWN);
+        actor.value();
+        actor.set();
+        other.set();
+        assert(observer.calls() == 4);
+    }
 }
 "#,
     );
 
     assert_symbolic(cmd.args(symbolic_contract("^SymbolicActor$"))).failure().stdout_eq(str![[r#"
 ...
-Ran 22 tests for test/SymbolicActor.t.sol:SymbolicActor
+Ran 27 tests for test/SymbolicActor.t.sol:SymbolicActor
 [PASS] checkAccesses(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x58f9aead0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkAccessesKnown(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: ambiguous symbolic vm.assumeNoRevert match] checkAssumedReverter(address) ([METRICS])
@@ -10278,11 +10354,16 @@ Ran 22 tests for test/SymbolicActor.t.sol:SymbolicActor
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0x9dd115c90000000000000000000000000000000000000000000000000000000000000005 args=[0x0000000000000000000000000000000000000000000000000000000000000005]] checkForbiddenCreatedEmitter(bytes32) ([METRICS])
 [FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0xd91f9d7e0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkForbiddenEmitter(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkForbiddenPredictedEmitter(bytes32) ([METRICS])
+[PASS] checkHookCallback(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: storage hook at a symbolic address] checkLoadHookKnown(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: storage hook at a symbolic address] checkMappingStoreHookKnown(address) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x51f616ae0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkRecordedEmitter(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getRecordedLogsJson emitter] checkRecordedEmitterJson(address) ([METRICS])
 [PASS] checkRecordedEmitterJsonFixedLater(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert mismatch data] checkReverterMessage(address) ([METRICS])
-Suite result: FAILED. 9 passed; 13 failed; 0 skipped; [ELAPSED]
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: storage hook at a symbolic address] checkStoreHookKnown(address) ([METRICS])
+[PASS] checkUnobservedLoad(bytes32) ([METRICS])
+Suite result: FAILED. 11 passed; 16 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

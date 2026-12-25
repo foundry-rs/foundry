@@ -1935,6 +1935,16 @@ impl PathState {
             if let Some(record) = &mut self.access_record {
                 record.move_account(representative, account);
             }
+            let hooks = self
+                .storage_load_hooks
+                .values_mut()
+                .chain(self.storage_store_hooks.values_mut())
+                .chain(self.mapping_storage_store_hooks.values_mut());
+            for hook in hooks {
+                if hook.callback_target == representative {
+                    hook.callback_target = account;
+                }
+            }
             // A failed frame replays these writes on a world that may not know the alias, so they
             // follow the state. A dropped write becomes a no-op in place, since frames replay from
             // their index into the list. A write before a snapshot restore is not in the state
