@@ -1791,25 +1791,13 @@ impl SymExpr {
     ) -> Option<(Self, Vec<(U256, U256)>)> {
         let (base, scaled) = match self.kind() {
             SymExprKind::BinOp(SymBinOp::Add, left, right) => {
-                if let Some(c) = right.as_const() {
-                    (c, left)
-                } else if let Some(c) = left.as_const() {
-                    (c, right)
-                } else {
-                    (U256::ZERO, self)
-                }
+                right.as_const().map_or((U256::ZERO, self), |c| (c, left))
             }
             _ => (U256::ZERO, self),
         };
         let (stride, index) = match scaled.kind() {
             SymExprKind::BinOp(SymBinOp::Mul, left, right) => {
-                if let Some(c) = right.as_const() {
-                    (c, left)
-                } else if let Some(c) = left.as_const() {
-                    (c, right)
-                } else {
-                    (U256::ONE, scaled)
-                }
+                right.as_const().map_or((U256::ONE, scaled), |c| (c, left))
             }
             SymExprKind::BinOp(SymBinOp::Shl, left, right) => {
                 if let Some(shift) = right.as_const().and_then(|s| usize::try_from(s).ok())

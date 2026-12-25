@@ -428,6 +428,39 @@ async fn rejects_malformed_eip4844_transaction() {
     assert!(err.to_string().contains("Failed to decode transaction"));
 }
 
+// The pool counts the maximum blob fee in full against the balance of the sender, also when the
+// cost does not fit in a `u128`.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejects_blob_tx_with_unaffordable_blob_fee() {
+    let (api, handle) = spawn(config(EthereumHardfork::Cancun)).await;
+    let wallets = handle.dev_wallets().collect::<Vec<_>>();
+    let from = wallets[0].address();
+    let to = wallets[1].address();
+    let provider = http_provider(&handle.http_endpoint());
+
+    // One blob at this cap costs exactly 2^128 wei. An explicit gas limit skips gas estimation,
+    // which has its own funds check.
+    let mut tx = blob_tx(&provider, from, to, build_sidecar(b"Hello World")).await;
+    tx.max_fee_per_blob_gas = Some(1 << 111);
+    tx.gas = Some(100_000);
+    let blob_cost = U256::from(1) << 128;
+
+    // A balance equal to the blob cost alone does not cover the execution gas.
+    for balance in [None, Some(blob_cost)] {
+        if let Some(balance) = balance {
+            api.anvil_set_balance(from, balance).await.unwrap();
+        }
+        let err = provider.send_transaction(tx.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("Insufficient funds for gas * price + value"), "{err}");
+        assert_eq!(provider.get_transaction_count(from).pending().await.unwrap(), 0);
+    }
+
+    api.anvil_set_balance(from, U256::MAX).await.unwrap();
+    let receipt = provider.send_transaction(tx).await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.blob_gas_used, Some(DATA_GAS_PER_BLOB));
+}
+
 // <https://github.com/foundry-rs/foundry/issues/9924>
 #[tokio::test]
 async fn can_bypass_sidecar_requirement() {

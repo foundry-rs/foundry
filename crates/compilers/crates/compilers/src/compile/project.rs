@@ -185,12 +185,7 @@ pub fn merge_native_dependency_contexts(
             for (profile, state) in profiles {
                 let current =
                     contexts.entry(file.clone()).or_default().entry(version.clone()).or_default();
-                match current.entry(profile) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(state);
-                    }
-                    Entry::Occupied(mut entry) => entry.get_mut().merge(state),
-                }
+                merge_state(current, profile, state);
             }
         }
     }
@@ -203,10 +198,7 @@ pub fn collapse_native_dependency_contexts(
     let mut dependencies = NativeDependencies::new();
     for (file, versions) in contexts {
         for state in versions.values().flat_map(BTreeMap::values) {
-            merge_native_dependencies(
-                &mut dependencies,
-                NativeDependencies::from([(file.clone(), state.clone())]),
-            );
+            merge_state(&mut dependencies, file.clone(), state.clone());
         }
     }
     dependencies
@@ -218,12 +210,21 @@ pub fn merge_native_dependencies(
     incoming: NativeDependencies,
 ) {
     for (file, incoming) in incoming {
-        match dependencies.entry(file) {
-            Entry::Vacant(entry) => {
-                entry.insert(incoming);
-            }
-            Entry::Occupied(mut entry) => entry.get_mut().merge(incoming),
+        merge_state(dependencies, file, incoming);
+    }
+}
+
+/// Inserts `state` for `key`, or merges it into the existing state.
+fn merge_state<K: Ord>(
+    states: &mut BTreeMap<K, NativeDependencyState>,
+    key: K,
+    state: NativeDependencyState,
+) {
+    match states.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(state);
         }
+        Entry::Occupied(mut entry) => entry.get_mut().merge(state),
     }
 }
 
@@ -264,20 +265,14 @@ impl PreprocessorState {
         if !self.active_replacements.contains(&file) {
             if let Some(state) = state {
                 let updates = self.updates.contexts.entry(context).or_default();
-                merge_native_dependencies(
-                    &mut updates.observations,
-                    NativeDependencies::from([(file, state)]),
-                );
+                merge_state(&mut updates.observations, file, state);
             }
             return first_update;
         }
         let updates = self.updates.contexts.entry(context).or_default();
         updates.processed.insert(file.clone());
         if let Some(state) = state {
-            merge_native_dependencies(
-                &mut updates.replacements,
-                NativeDependencies::from([(file, state)]),
-            );
+            merge_state(&mut updates.replacements, file, state);
         }
         first_update
     }
@@ -1315,29 +1310,16 @@ fn compiler_source_unit_path(path: &Path, root: &Path, contextual_roots: &[PathB
     PathBuf::from(path.to_slash_lossy().as_ref())
 }
 
-type CompilationResult<'a, I, E, C> = Result<Vec<(I, CompilerOutput<E, C>, &'a str, Vec<PathBuf>)>>;
+type CompiledJob<'a, I, E, C> = (I, CompilerOutput<E, C>, &'a str, Vec<PathBuf>);
+
+type CompilationResult<'a, I, E, C> = Result<Vec<CompiledJob<'a, I, E, C>>>;
 
 /// Compiles the input set sequentially and returns a [Vec] of outputs.
 fn compile_sequential<'a, C: Compiler>(
     compiler: &C,
     jobs: Vec<(C::Input, &'a str, Vec<PathBuf>)>,
 ) -> CompilationResult<'a, C::Input, C::CompilationError, C::CompilerContract> {
-    jobs.into_iter()
-        .map(|(input, profile, actually_dirty)| {
-            let start = Instant::now();
-            report::compiler_spawn(
-                &input.compiler_name(),
-                input.version(),
-                profile,
-                input.settings_summary().as_deref(),
-                actually_dirty.as_slice(),
-            );
-            let output = compiler.compile(&input)?;
-            report::compiler_success(&input.compiler_name(), input.version(), &start.elapsed());
-
-            Ok((input, output, profile, actually_dirty))
-        })
-        .collect()
+    jobs.into_iter().map(|job| compile_job(compiler, job, None)).collect()
 }
 
 /// compiles the input set using `num_jobs` threads
@@ -1356,29 +1338,35 @@ fn compile_parallel<'a, C: Compiler>(
 
     pool.install(move || {
         jobs.into_par_iter()
-            .map(move |(input, profile, actually_dirty)| {
+            .map(move |job| {
                 // set the reporter on this thread
                 let _guard = report::set_scoped(&scoped_report);
-
-                let start = Instant::now();
-                report::compiler_spawn(
-                    &input.compiler_name(),
-                    input.version(),
-                    profile,
-                    input.settings_summary().as_deref(),
-                    actually_dirty.as_slice(),
-                );
-                compiler.compile_with_jobs(&input, num_jobs).map(move |output| {
-                    report::compiler_success(
-                        &input.compiler_name(),
-                        input.version(),
-                        &start.elapsed(),
-                    );
-                    (input, output, profile, actually_dirty)
-                })
+                compile_job(compiler, job, Some(num_jobs))
             })
             .collect()
     })
+}
+
+/// Compiles one job, with `num_jobs` compiler threads if set, and reports its progress.
+fn compile_job<'a, C: Compiler>(
+    compiler: &C,
+    (input, profile, actually_dirty): (C::Input, &'a str, Vec<PathBuf>),
+    num_jobs: Option<usize>,
+) -> Result<CompiledJob<'a, C::Input, C::CompilationError, C::CompilerContract>> {
+    let start = Instant::now();
+    report::compiler_spawn(
+        &input.compiler_name(),
+        input.version(),
+        profile,
+        input.settings_summary().as_deref(),
+        actually_dirty.as_slice(),
+    );
+    let output = match num_jobs {
+        Some(num_jobs) => compiler.compile_with_jobs(&input, num_jobs)?,
+        None => compiler.compile(&input)?,
+    };
+    report::compiler_success(&input.compiler_name(), input.version(), &start.elapsed());
+    Ok((input, output, profile, actually_dirty))
 }
 
 #[cfg(test)]

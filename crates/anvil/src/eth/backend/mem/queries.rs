@@ -607,28 +607,39 @@ where
         block_hash: B256,
         all_logs: &mut Vec<Log>,
     ) {
+        let transactions = block
+            .body
+            .transactions
+            .iter()
+            .filter_map(|tx| storage.transactions.get(&tx.hash()))
+            .map(|tx| (&tx.info, &tx.receipt));
+        Self::append_block_logs(filter, block, block_hash, transactions, all_logs);
+    }
+
+    /// Appends all `Log`s of the `block` that match the `Filter`, given the transaction infos and
+    /// receipts of the block in order.
+    fn append_block_logs<'a>(
+        filter: &Filter,
+        block: &Block,
+        block_hash: B256,
+        transactions: impl Iterator<Item = (&'a TransactionInfo, &'a N::ReceiptEnvelope)>,
+        all_logs: &mut Vec<Log>,
+    ) {
         if !filter.matches_bloom(block.header.logs_bloom) {
             return;
         }
 
         let mut block_log_index = 0u32;
-        for tx in &block.body.transactions {
-            let Some(tx) = storage.transactions.get(&tx.hash()) else {
-                continue;
-            };
-
-            let logs = tx.receipt.logs();
-            let transaction_hash = tx.info.transaction_hash;
-
-            for log in logs {
+        for (info, receipt) in transactions {
+            for log in receipt.logs() {
                 if filter.matches(log) {
                     all_logs.push(Log {
                         inner: log.clone(),
                         block_hash: Some(block_hash),
                         block_number: Some(block.header.number()),
                         block_timestamp: Some(block.header.timestamp()),
-                        transaction_hash: Some(transaction_hash),
-                        transaction_index: Some(tx.info.transaction_index),
+                        transaction_hash: Some(info.transaction_hash),
+                        transaction_index: Some(info.transaction_index),
                         log_index: Some(block_log_index as u64),
                         removed: false,
                     });
@@ -758,22 +769,27 @@ where
         if let Some(hash) = filter.get_block_hash() {
             self.logs_for_block(filter, hash).await
         } else {
-            let to_block = self
-                .convert_block_number_at(filter.block_option.get_to_block().copied(), best)
-                .min(best);
-            let from_block =
-                self.convert_block_number_at(filter.block_option.get_from_block().copied(), best);
-            if from_block > best {
-                return Err(BlockchainError::BlockOutOfRange(best, from_block));
-            }
-            if from_block > to_block {
-                return Err(BlockchainError::RpcError(RpcError::invalid_params(
-                    "invalid block range params",
-                )));
-            }
-
-            self.logs_for_range(&filter, from_block, to_block).await
+            self.logs_until(&filter, best).await
         }
+    }
+
+    /// Returns the mined logs that match the range filter, with `best` as the head of the chain.
+    async fn logs_until(&self, filter: &Filter, best: u64) -> Result<Vec<Log>, BlockchainError> {
+        let to_block = self
+            .convert_block_number_at(filter.block_option.get_to_block().copied(), best)
+            .min(best);
+        let from_block =
+            self.convert_block_number_at(filter.block_option.get_from_block().copied(), best);
+        if from_block > best {
+            return Err(BlockchainError::BlockOutOfRange(best, from_block));
+        }
+        if from_block > to_block {
+            return Err(BlockchainError::RpcError(RpcError::invalid_params(
+                "invalid block range params",
+            )));
+        }
+
+        self.logs_for_range(filter, from_block, to_block).await
     }
 
     /// Returns all receipts of the block
@@ -1041,6 +1057,28 @@ where
         }
 
         Ok(pending_receipts)
+    }
+
+    /// Returns the logs according to a range filter that ends at the pending block.
+    ///
+    /// The mined part of the range ends at the parent of the pending block. A range that also
+    /// starts at `pending` only covers the pending block.
+    pub async fn logs_with_pending_block(
+        &self,
+        filter: Filter,
+        pool_transactions: Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>,
+    ) -> Result<Vec<Log>, BlockchainError> {
+        let BlockInfo { block, transactions, receipts } =
+            self.pending_block(pool_transactions).await?;
+        let mut logs = if filter.is_pending_block_filter() {
+            Vec::new()
+        } else {
+            self.logs_until(&filter, block.header.number() - 1).await?
+        };
+        let block_hash = block.header.hash_slow();
+        let transactions = transactions.iter().zip(&receipts);
+        Self::append_block_logs(&filter, &block, block_hash, transactions, &mut logs);
+        Ok(logs)
     }
 
     /// Returns the blocks receipts for the given number
