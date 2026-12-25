@@ -10,10 +10,9 @@ use foundry_compilers::{
     artifacts::{ConfigurableContractArtifact, Source, Sources},
     project::ProjectCompiler,
     resolver::parse::SolData,
-    solc::Solc,
 };
 use foundry_config::{
-    Config, EtherscanConfigs, FoundryHardfork, RpcEndpoints, SolcReq, cache::CachedEndpoints,
+    Config, EtherscanConfigs, FoundryHardfork, RpcEndpoints, cache::CachedEndpoints,
 };
 use foundry_evm::{
     backend::Backend,
@@ -358,24 +357,18 @@ impl<FEN: FoundryEvmNetwork> SessionSourceConfig<FEN> {
         }
     }
 
-    /// Detect the solc version to know if VM can be injected.
-    pub fn detect_solc(&mut self) -> Result<()> {
-        // The REPL imports forge-std's `Vm`, so prefer the newest compiler that supports it.
-        let forge_std_vm_req = if self.no_vm {
-            None
-        } else {
-            self.forge_std_vm_path()
-                .and_then(|path| fs::read_to_string(path).ok())
-                .and_then(|source| vm_version_req(&source))
-        };
-        if self.foundry_config.solc.is_none() {
-            let version =
-                Solc::ensure_installed(forge_std_vm_req.as_ref().unwrap_or(&VersionReq::STAR))?;
-            self.foundry_config.solc = Some(SolcReq::Version(version));
-        }
+    /// Disables the `Vm` injection if the pinned solc version doesn't support it.
+    ///
+    /// Without a pinned version, each compilation detects one that supports the REPL source, the
+    /// `Vm`, and everything they import.
+    pub fn detect_solc(&mut self) {
         if !self.no_vm
             && let Some(version) = self.foundry_config.solc_version()
         {
+            let forge_std_vm_req = self
+                .forge_std_vm_path()
+                .and_then(|path| fs::read_to_string(path).ok())
+                .and_then(|source| vm_version_req(&source));
             // Without forge-std, the built-in `Vm` is compiled with the REPL, so it must
             // support the compiler too.
             let vm_req = forge_std_vm_req.or_else(|| {
@@ -389,7 +382,6 @@ impl<FEN: FoundryEvmNetwork> SessionSourceConfig<FEN> {
                 self.no_vm = true;
             }
         }
-        Ok(())
     }
 
     /// Returns forge-std's `Vm.sol` when a `forge-std/` remapping provides it.
@@ -625,7 +617,7 @@ impl<FEN: FoundryEvmNetwork> SessionSource<FEN> {
     ///
     /// A new instance of [SessionSource]
     pub fn new(mut config: SessionSourceConfig<FEN>) -> Result<Self> {
-        config.detect_solc()?;
+        config.detect_solc();
         Ok(Self {
             file_name: "ReplContract.sol".to_string(),
             contract_name: "REPL".to_string(),
@@ -860,6 +852,7 @@ enum ParseTreeFragment {
 mod tests {
     use super::*;
     use foundry_compilers::artifacts::remappings::{RelativeRemapping, RelativeRemappingPathBuf};
+    use foundry_config::SolcReq;
     use foundry_evm::core::evm::EthEvmNetwork;
 
     #[test]
@@ -938,8 +931,7 @@ mod tests {
             },
             ..Default::default()
         };
-        // Pre-set solc so detect_solc() skips the ensure_installed I/O.
-        config.detect_solc().unwrap();
+        config.detect_solc();
 
         let source = SessionSource {
             file_name: "ReplContract.sol".to_string(),
@@ -973,7 +965,7 @@ mod tests {
                 },
                 ..Default::default()
             };
-            config.detect_solc().unwrap();
+            config.detect_solc();
             assert_eq!(config.no_vm, no_vm, "{version}");
         }
     }

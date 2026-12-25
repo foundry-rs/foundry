@@ -320,6 +320,19 @@ repl_test!(import, "", init = true, |repl| {
     repl.expect("Decimal: 1");
 });
 
+// Issue #19635: Without a pinned solc, imports choose the compiler version.
+repl_test!(import_selects_solc_version, |repl| {
+    let source = repl.project().root().join("src/Counter.sol");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(source, include_str!("../../../../forge/assets/solidity/CounterTemplate.sol"))
+        .unwrap();
+    repl.sendln("import {Counter} from \"src/Counter.sol\"");
+    repl.sendln("Counter c = new Counter()");
+    repl.sendln("c.increment();");
+    repl.sendln("c.number()");
+    repl.expect("Decimal: 1");
+});
+
 // Issue #4617: Test code after assembly return.
 repl_test!(assembly_return, |repl| {
     repl.sendln("uint x = 1;");
