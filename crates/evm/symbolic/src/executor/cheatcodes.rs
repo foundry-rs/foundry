@@ -766,12 +766,6 @@ impl SymbolicExecutor {
                     if isolated {
                         parent.world.restore_transient_storage(&failure_world);
                     }
-                    self.observe_expected_create(
-                        &mut parent,
-                        creator,
-                        CreateKind::Create,
-                        &child.frame.return_data,
-                    )?;
                     if !parent.world.is_destroyed(created) {
                         parent
                             .world
@@ -786,7 +780,12 @@ impl SymbolicExecutor {
                         out_size,
                         return_data,
                     )?;
-                    parents.push_back(parent);
+                    parents.extend(self.observe_expected_create(
+                        parent,
+                        creator,
+                        CreateKind::Create,
+                        &child.frame.return_data,
+                    )?);
                 }
                 JoinedCallOutcome::Revert { mut parent, child } => {
                     if rejected_runtime.is_some() {
@@ -816,15 +815,19 @@ impl SymbolicExecutor {
         Ok(self.resume_parent_paths(state, worklist, parents))
     }
 
+    /// Settles `vm.expectCreate` for a completed create and returns the paths it continues on: one
+    /// for each expectation the create may meet, and one where it meets none.
+    ///
+    /// Like Forge, the first expectation that matches takes the create.
     pub(super) fn observe_expected_create(
         &mut self,
-        state: &mut PathState,
+        mut state: PathState,
         deployer: Address,
         kind: CreateKind,
         runtime: &SymReturnData,
-    ) -> Result<(), SymbolicError> {
+    ) -> Result<Vec<PathState>, SymbolicError> {
         if state.expected_creates.is_empty() {
-            return Ok(());
+            return Ok(vec![state]);
         }
         // An unrelated deployment may have symbolic immutable bytes in its runtime code.
         let conditions = state
@@ -833,12 +836,12 @@ impl SymbolicExecutor {
             .filter_map(|expected| expected.deployer_match_condition(&mut self.cx, deployer, kind))
             .collect::<Vec<_>>();
         let condition = SymBoolExpr::or(&mut self.cx, conditions);
-        let (_, match_sat) = self.constraints_with_condition(state, condition)?;
+        let (_, match_sat) = self.constraints_with_condition(&state, condition)?;
         if !match_sat {
-            return Ok(());
+            return Ok(vec![state]);
         }
         let bytecode = runtime.read_concrete(&mut self.cx, "symbolic expected create bytecode")?;
-        let mut mismatch_constraints = None;
+        let mut paths = Vec::new();
         for idx in 0..state.expected_creates.len() {
             let Some(condition) = state.expected_creates[idx].match_condition(
                 &mut self.cx,
@@ -849,26 +852,25 @@ impl SymbolicExecutor {
                 continue;
             };
             let (match_constraints, match_sat) =
-                self.constraints_with_condition(state, condition.clone())?;
+                self.constraints_with_condition(&state, condition.clone())?;
             let mismatch_condition = condition.not(&mut self.cx);
-            let (candidate_mismatch_constraints, mismatch_sat) =
-                self.constraints_with_condition(state, mismatch_condition)?;
+            let (mismatch_constraints, mismatch_sat) =
+                self.constraints_with_condition(&state, mismatch_condition)?;
 
-            if match_sat && !mismatch_sat {
-                state.constraints = match_constraints;
-                state.expected_creates.swap_remove(idx);
-                return Ok(());
+            if match_sat {
+                let mut matched = state.clone();
+                matched.constraints = match_constraints;
+                matched.expected_creates.swap_remove(idx);
+                paths.push(matched);
             }
-
-            if mismatch_sat {
-                mismatch_constraints.get_or_insert(candidate_mismatch_constraints);
+            if !mismatch_sat {
+                return Ok(paths);
             }
+            state.constraints = mismatch_constraints;
         }
 
-        if let Some(constraints) = mismatch_constraints {
-            state.constraints = constraints;
-        }
-        Ok(())
+        paths.push(state);
+        Ok(paths)
     }
 
     /// Returns the address words the CALL on top of the stack must decide before it runs, each

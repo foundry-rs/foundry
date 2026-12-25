@@ -1780,6 +1780,42 @@ contract SymbolicExpectCreate is Test {
         new SymbolicExpectedCreateTarget();
     }
 
+    // An unpinned deployer may or may not match the create, and only the match reaches the bug.
+    function checkAmbiguousCreateExpectation(address deployer, bool stop) public {
+        if (stop) return;
+        vm.expectCreate(type(SymbolicExpectedCreateTarget).runtimeCode, deployer);
+        new SymbolicExpectedCreateTarget();
+        vm.assume(deployer == address(this));
+        assert(false);
+    }
+
+    function checkAmbiguousCreate2Expectation(address deployer, bool stop) public {
+        if (stop) return;
+        vm.expectCreate2(type(SymbolicExpectedCreateTarget).runtimeCode, deployer);
+        new SymbolicExpectedCreateTarget{salt: bytes32(uint256(99))}();
+        vm.assume(deployer == address(this));
+        assert(false);
+    }
+
+    function checkAmbiguousDeployCodeExpectation(address deployer, bool stop) public {
+        if (stop) return;
+        vm.expectCreate(type(SymbolicExpectedCreateTarget).runtimeCode, deployer);
+        vm.deployCode("SymbolicExpectCreate.t.sol:SymbolicExpectedCreateTarget");
+        vm.assume(deployer == address(this));
+        assert(false);
+    }
+
+    // Each create meets one of the two expectations, in either order.
+    function checkAmbiguousCreateExpectations(address first, address second) public {
+        address factory = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
+        vm.expectCreate(type(SymbolicExpectedCreateTarget).runtimeCode, first);
+        vm.expectCreate(type(SymbolicExpectedCreateTarget).runtimeCode, second);
+        new SymbolicExpectedCreateTarget();
+        new SymbolicExpectCreateFactory(true);
+        vm.assume(first == address(this) || first == factory);
+        vm.assume(second == (first == factory ? address(this) : factory));
+    }
+
     function checkMissingCreateExpectation(uint256) public {
         vm.expectCreate(type(SymbolicExpectedCreateTarget).runtimeCode, address(this));
     }
@@ -1850,7 +1886,11 @@ contract SymbolicImmutableCreateTarget {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 9 tests for test/SymbolicExpectCreate.t.sol:SymbolicExpectCreate
+Ran 13 tests for test/SymbolicExpectCreate.t.sol:SymbolicExpectCreate
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAmbiguousCreate2Expectation(address,bool) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAmbiguousCreateExpectation(address,bool) ([METRICS])
+[PASS] checkAmbiguousCreateExpectations(address,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAmbiguousDeployCodeExpectation(address,bool) ([METRICS])
 [PASS] checkConstructorCreateExpectation(uint256) ([METRICS])
 [PASS] checkCreate2Expectation(uint256) ([METRICS])
 [PASS] checkCreateExpectation(uint256) ([METRICS])
@@ -1860,7 +1900,7 @@ Ran 9 tests for test/SymbolicExpectCreate.t.sol:SymbolicExpectCreate
 [PASS] checkSymbolicCreateExpectation(address) ([METRICS])
 [PASS] checkUnrelatedConstructorCreateExpectation(uint256,address) ([METRICS])
 [FAIL: expected CREATE call by address 0x7fa9385be102ac3eac297483dd6233d62b3e1496 for bytecode 0x[..] but not found; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnrelatedConstructorMissingCreateExpectation(uint256) ([METRICS])
-Suite result: FAILED. 6 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 7 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

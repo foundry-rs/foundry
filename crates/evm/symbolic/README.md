@@ -1235,6 +1235,8 @@ be modeled safely. The supported surface includes:
 - forge-std and DSTest assertion/failure signals
 - `warp`, `roll`, `rollSlot`, `fee`, `chainId`, `difficulty`, `coinbase`, blockhash helpers
 - `deal`, `store`, `load`, `etch`, `getCode`, `getDeployedCode`
+- `expectCreate` and `expectCreate2`, exploring both outcomes when a symbolic
+  deployer may match
 - `deployCode` with optional constructor arguments and value
 - `prank`, `startPrank`, `stopPrank`
 - `addr`, `sign`, `deriveKey`, `rememberKey`, `rememberKeys`
