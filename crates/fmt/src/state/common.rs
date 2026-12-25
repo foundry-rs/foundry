@@ -205,21 +205,24 @@ impl<'ast> State<'_, 'ast> {
             if let Some(cmnt) =
                 state.print_comments(pos_hi, CommentConfig::skip_ws().mixed_prev_space())
             {
-                if !cmnt.is_mixed() {
-                    state.break_offset_if_not_bol(0, -state.ind, false);
-                } else {
+                if cmnt.is_mixed() {
                     match state.last_token_still_buffered() {
                         // The break after a single mixed comment is always still buffered.
                         Some(Token::Break(_)) => state.s.offset(-state.ind),
                         // An empty doc comment in the line style prints nothing, so the box
                         // opened above is still the last token.
                         Some(Token::Begin(_)) => {}
+                        // A run that ends with such an empty doc comment has the space of the
+                        // comment before it as the last token.
+                        Some(token) if token.is_space() => {}
                         // A run of mixed comments ends without a break, so there is none to
                         // adjust. Print the space that a single comment has before the closing
                         // parenthesis. A disabled comment is copied verbatim and gets no space.
                         _ if state.cursor.enabled => state.nbsp(),
                         _ => {}
                     }
+                } else {
+                    state.break_offset_if_not_bol(0, -state.ind, false);
                 }
             }
             state.end();

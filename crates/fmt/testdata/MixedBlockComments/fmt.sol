@@ -63,6 +63,10 @@ contract MixedBlockComments {
             /**
              */
         );
+        h( /* a */ /**
+                    */ );
+        h( /* a */ /**
+                    */ /* b */ );
         h( /* m1 */ /* m2
                     more text. */ );
         h( /* A long comment that takes most of a narrow line */ /* and one more that does not fit */ );
