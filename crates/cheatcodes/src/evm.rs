@@ -94,9 +94,9 @@ impl Serialize for StateDump<'_> {
 #[derive(Clone, Debug, Default)]
 pub struct RecordAccess {
     /// Storage slots reads.
-    pub reads: HashMap<Address, Vec<U256>>,
+    pub reads: AddressMap<Vec<U256>>,
     /// Storage slots writes.
-    pub writes: HashMap<Address, Vec<U256>>,
+    pub writes: AddressMap<Vec<U256>>,
 }
 
 impl RecordAccess {
