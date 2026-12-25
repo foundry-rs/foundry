@@ -2172,6 +2172,85 @@ Explored [..]
 }
 
 #[forgetest]
+fn equivalence_lets_creations_collide_with_existing_accounts(cmd: _) {
+    // Both codes run `create`, after which one returns whether it failed and the other `result`.
+    let failed = |create: &str, result: &str| {
+        [format!("0x{create}155f5260205ff3"), format!("0x{create}50{result}5f5260205ff3")]
+    };
+    let args = ["--value", "0", "--calldata-lengths", "0", "--promise-no-reent"];
+
+    // An earlier call may have deployed to the address of `create(0, 0, 0)`.
+    let create = "5f5f5ff0";
+    let [code_a, code_b] = failed(create, "5f");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  pre-state [..] of 0x7D8CB8F412B3ee9AC79558791333F41d2b1ccDAC: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // The same for `create2(0, 0, 0, 0)` and its address.
+    let create2 = "5f5f5f5ff5";
+    let address = "737a3d6f26c2a4bdd09dd9377a260f5a65f364bee8";
+    let [code_a, code_b] = failed(create2, "5f");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  pre-state [..] of 0x7A3d6f26C2A4BdD09dD9377A260f5a65f364Bee8: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // After `require(extcodehash(address) == keccak256(""))`, only a nonce can be there.
+    let [code_a, code_b] = failed(&format!("{address}3f5f5f20146020575f5ffd5b{create2}"), "5f");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  pre-state nonce of 0x7A3d6f26C2A4BdD09dD9377A260f5a65f364Bee8: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // The creation always fails if the address is the sender, which has a nonce, if a
+    // `staticcall` to it returned data, if it has code after `call(gas(), 0xdead, 0, 0, 0, 0, 0)`,
+    // and after the same creation.
+    for taken in [
+        format!("{address}3314601d575f5ffd5b"),
+        format!("5f5f5f5f{address}5afa503d6023575f5ffd5b"),
+        format!("5f5f5f5f5f61dead5af150{address}3b6027575f5ffd5b"),
+        format!("{create2}50"),
+    ] {
+        let [code_a, code_b] = failed(&format!("{taken}{create2}"), "6001");
+        assert_equivalent(&mut cmd, &code_a, &code_b, &args);
+    }
+
+    // A failed creation uses up the nonce, so after `require(extcodehash(next) == 0)`, the second
+    // of two always succeeds.
+    let next = "735615deb798bb3e4dfa0139dfa1b3d433cc23b72f";
+    let creates = format!("{next}3f15601d575f5ffd5b{create}50{create}");
+    let [code_a, code_b] = failed(&creates, "5f");
+    assert_equivalent(&mut cmd, &code_a, &code_b, &args);
+
+    // The code size at the address of `create2(0, 0, 0, calldataload(0))` is the same before and
+    // after it: the created contract has no code, and none is created where there is some.
+    let create2 = "5f355f5f5ff5";
+    let address = "305f5260ff600b535f356020525f5f206040526055600b20";
+    assert_equivalent(
+        &mut cmd,
+        &format!("0x{address}3b{create2}505f5260205ff3"),
+        &format!("0x{create2}50{address}3b5f5260205ff3"),
+        &["--value", "0", "--calldata-lengths", "32"],
+    );
+}
+
+#[forgetest]
 fn equivalence_masks_dirty_upper_bits_on_target_operands(prj: _, cmd: _) {
     prj.add_source(
         "Managed.sol",
@@ -3992,6 +4071,7 @@ contract ReadsAfterCall is Distinct {
 
     function childSpent(address target, address factory) external distinct(target, factory) returns (bool) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         uint256 before = address(child).balance;
         child.destroy(payable(address(0x2000)));
@@ -4186,6 +4266,7 @@ contract AssumesUnchanged is Distinct {
 
     function childSpent(address target, address factory) external distinct(target, factory) returns (bool) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         child.destroy(payable(address(0x2000)));
         return true;
