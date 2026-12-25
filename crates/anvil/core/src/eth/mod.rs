@@ -22,7 +22,7 @@ use alloy_rpc_types::{
     },
 };
 use alloy_rpc_types_mev::EthCallBundle;
-use alloy_serde::{WithOtherFields, json_rpc};
+use alloy_serde::{WithOtherFields, json_rpc, null_as_default};
 use foundry_common::serde_helpers::deserialize_u64_seq_opt;
 
 pub mod block;
@@ -390,7 +390,7 @@ pub enum EthRequest {
     EthFeeHistory(
         #[serde(deserialize_with = "json_rpc::deserialize")] U256,
         BlockNumber,
-        #[serde(default)] Vec<f64>,
+        #[serde(default, deserialize_with = "null_as_default")] Vec<f64>,
     ),
 
     #[serde(rename = "eth_syncing", with = "empty_params")]
@@ -425,14 +425,17 @@ pub enum EthRequest {
 
     /// geth's `debug_traceTransaction`  endpoint
     #[serde(rename = "debug_traceTransaction")]
-    DebugTraceTransaction(B256, #[serde(default)] GethDebugTracingOptions),
+    DebugTraceTransaction(
+        B256,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingOptions,
+    ),
 
     /// geth's `debug_traceCall`  endpoint
     #[serde(rename = "debug_traceCall")]
     DebugTraceCall(
         WithOtherFields<TransactionRequest>,
         #[serde(default)] Option<BlockId>,
-        #[serde(default)] GethDebugTracingCallOptions,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingCallOptions,
     ),
 
     /// reth's `debug_codeByHash` endpoint
@@ -461,15 +464,24 @@ pub enum EthRequest {
 
     /// geth's `debug_traceBlock` endpoint.
     #[serde(rename = "debug_traceBlock")]
-    DebugTraceBlock(Bytes, #[serde(default)] GethDebugTracingOptions),
+    DebugTraceBlock(
+        Bytes,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingOptions,
+    ),
 
     /// geth's `debug_traceBlockByHash` endpoint
     #[serde(rename = "debug_traceBlockByHash")]
-    DebugTraceBlockByHash(B256, #[serde(default)] GethDebugTracingOptions),
+    DebugTraceBlockByHash(
+        B256,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingOptions,
+    ),
 
     /// geth's `debug_traceBlockByNumber` endpoint
     #[serde(rename = "debug_traceBlockByNumber")]
-    DebugTraceBlockByNumber(BlockNumber, #[serde(default)] GethDebugTracingOptions),
+    DebugTraceBlockByNumber(
+        BlockNumber,
+        #[serde(default, deserialize_with = "null_as_default")] GethDebugTracingOptions,
+    ),
 
     /// Trace call endpoint for parity's `trace_call`.
     #[serde(rename = "trace_call")]
@@ -863,7 +875,10 @@ pub enum EthRequest {
     #[serde(rename = "ots_hasCode")]
     OtsHasCode(
         Address,
-        #[serde(deserialize_with = "lenient_block_number::lenient_block_number", default)]
+        #[serde(
+            deserialize_with = "lenient_block_number::lenient_block_number_or_default",
+            default
+        )]
         BlockNumber,
     ),
 
@@ -2109,6 +2124,15 @@ mod tests {
 true}]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         let _req = serde_json::from_value::<EthRequest>(value).unwrap();
+
+        let s = r#"{"method": "debug_traceTransaction", "params":
+["0x4a3b0fce2cb9707b0baa68640cf2fe858c8bb4121b2a8cb904ff369d38a560ff", null]}"#;
+        match serde_json::from_str::<EthRequest>(s).unwrap() {
+            EthRequest::DebugTraceTransaction(_, opts) => {
+                assert_eq!(opts, GethDebugTracingOptions::default())
+            }
+            req => panic!("unexpected request: {req:?}"),
+        }
     }
 
     #[test]
@@ -2198,6 +2222,14 @@ true}]}"#;
             EthRequest::DebugTraceCall(_, _, opts) => assert_eq!(opts.tx_index, Some(0)),
             _ => panic!("expected debug_traceCall"),
         }
+
+        let s = r#"{"method": "debug_traceCall", "params": [{"data":"0xcfae3217","from":"0xd84de507f3fada7df80908082d3239466db55a71","to":"0xcbe828fdc46e3b1c351ec90b1a5e7d9742c0398d"}, "latest", null]}"#;
+        match serde_json::from_str::<EthRequest>(s).unwrap() {
+            EthRequest::DebugTraceCall(_, Some(_), opts) => {
+                assert_eq!(opts, GethDebugTracingCallOptions::default())
+            }
+            req => panic!("unexpected request: {req:?}"),
+        }
     }
 
     #[test]
@@ -2264,6 +2296,49 @@ true}]}"#;
         let s = r#"{"method":"debug_traceBlock","params":["0xc0",{"tracer":"callTracer"}]}"#;
         let value: serde_json::Value = serde_json::from_str(s).unwrap();
         let _req = serde_json::from_value::<EthRequest>(value).unwrap();
+
+        let requests = [
+            r#"{"method":"debug_traceBlock","params":["0xc0",null]}"#,
+            r#"{"method":"debug_traceBlockByHash","params":["0x4a3b0fce2cb9707b0baa68640cf2fe858c8bb4121b2a8cb904ff369d38a560ff",null]}"#,
+            r#"{"method":"debug_traceBlockByNumber","params":["latest",null]}"#,
+        ];
+        for request in requests {
+            match serde_json::from_str::<EthRequest>(request).unwrap() {
+                EthRequest::DebugTraceBlock(_, opts)
+                | EthRequest::DebugTraceBlockByHash(_, opts)
+                | EthRequest::DebugTraceBlockByNumber(_, opts) => {
+                    assert_eq!(opts, GethDebugTracingOptions::default())
+                }
+                req => panic!("unexpected request: {req:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_serde_null_optional_params() {
+        for params in [r#"["0x1","latest"]"#, r#"["0x1","latest",null]"#] {
+            let s = format!(r#"{{"method":"eth_feeHistory","params":{params}}}"#);
+            match serde_json::from_str::<EthRequest>(&s).unwrap() {
+                EthRequest::EthFeeHistory(_, BlockNumber::Latest, percentiles) => {
+                    assert!(percentiles.is_empty())
+                }
+                req => panic!("unexpected request: {req:?}"),
+            }
+        }
+
+        let address = r#""0x295a70b2de5e3953354a6a8344e616ed314d7251""#;
+        for (block, expected) in [
+            ("", BlockNumber::Latest),
+            (",null", BlockNumber::Latest),
+            (",1", BlockNumber::Number(1)),
+            (r#","0x2""#, BlockNumber::Number(2)),
+        ] {
+            let s = format!(r#"{{"method":"ots_hasCode","params":[{address}{block}]}}"#);
+            match serde_json::from_str::<EthRequest>(&s).unwrap() {
+                EthRequest::OtsHasCode(_, block) => assert_eq!(block, expected),
+                req => panic!("unexpected request: {req:?}"),
+            }
+        }
     }
 
     #[test]
