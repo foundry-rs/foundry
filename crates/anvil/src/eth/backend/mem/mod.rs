@@ -138,7 +138,7 @@ use evm2::{
     AccountInfo, PrecompileError, Version,
     ethereum::{
         access_list_counts, eip7702::eip7702_authorization_gas, intrinsic_and_floor_gas,
-        validate_floor_gas, validate_intrinsic_gas,
+        validate_execution_gas_limit_cap, validate_floor_gas, validate_intrinsic_gas,
     },
     evm::{
         BalContext, BlockAccessIndex, BlockStateAccumulator, DynDatabase, PendingState,
@@ -2215,12 +2215,13 @@ impl<N: Network> Backend<N> {
     /// Returns the cap enforced on a transaction's gas limit, such as EIP-7825's or Tempo's, or
     /// `None` when it is lifted with `u64::MAX`.
     ///
-    /// Under EIP-8037 the cap only bounds regular gas, and gas above it becomes the state gas
-    /// reservoir, so the gas limit itself is not capped.
+    /// Under EIP-8037 the EIP-7825 cap only bounds regular gas, and gas above it becomes the state
+    /// gas reservoir, so the total cap bounds the gas limit instead.
     pub(crate) fn enforced_tx_gas_limit_cap(&self, evm_env: &EvmEnv) -> Option<u64> {
-        if evm_env.cfg_env.tx_gas_limit_cap == Some(u64::MAX)
-            || evm_env.cfg_env.spec >= SpecId::AMSTERDAM
-        {
+        if evm_env.cfg_env.spec >= SpecId::AMSTERDAM {
+            return Some(Version::new(evm_env.cfg_env.spec).tx_total_gas_cap);
+        }
+        if evm_env.cfg_env.tx_gas_limit_cap == Some(u64::MAX) {
             return None;
         }
         #[cfg(feature = "monad")]
