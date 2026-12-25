@@ -8,6 +8,8 @@
 Reports modifier logic that can be extracted around a single top-level `_` placeholder,
 including `require` and `assert` checks. A single ordinary function or library call on
 either side is left inline. A side containing inline assembly is not extracted.
+Suggested helpers preserve parameter data locations and use `pure` or `view` when possible.
+If the helper's mutability is uncertain, the lint reports the modifier without a replacement.
 
 ## Why is this bad?
 

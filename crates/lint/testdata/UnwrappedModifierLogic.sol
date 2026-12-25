@@ -89,7 +89,7 @@ contract UnwrappedModifierLogicTest {
 
     // Bad because there are multiple valid function calls before the placeholder
     modifier multipleBeforePlaceholder() { //~NOTE: modifier logic can be wrapped to reduce code size
-        checkPublic(msg.sender); // These should become _multipleBeforePlaceholder()
+        checkPublic(msg.sender); // These should become _multipleBeforePlaceholderBefore()
         checkPrivate(msg.sender);
         checkInternal(msg.sender);
         _;
@@ -98,7 +98,7 @@ contract UnwrappedModifierLogicTest {
     // Bad because there are multiple valid function calls after the placeholder
     modifier multipleAfterPlaceholder() { //~NOTE: modifier logic can be wrapped to reduce code size
         _;
-        checkPublic(msg.sender); // These should become _multipleAfterPlaceholder()
+        checkPublic(msg.sender); // These should become _multipleAfterPlaceholderAfter()
         checkPrivate(msg.sender);
         checkInternal(msg.sender);
     }
@@ -115,7 +115,7 @@ contract UnwrappedModifierLogicTest {
     // Bad because there are multiple valid function calls before the placeholder.
     // The single call after the placeholder must be preserved in the rewrite.
     modifier beforeWrappedAfterKept(address sender) { //~NOTE: modifier logic can be wrapped to reduce code size
-        checkPublic(sender); // These should become _beforeWrappedAfterKept(sender)
+        checkPublic(sender); // These should become _beforeWrappedAfterKeptBefore(sender)
         checkPrivate(sender);
         _;
         checkInternal(sender); // This should stay in the modifier
@@ -126,7 +126,7 @@ contract UnwrappedModifierLogicTest {
     modifier afterWrappedBeforeKept(address sender) { //~NOTE: modifier logic can be wrapped to reduce code size
         checkPublic(sender); // This should stay in the modifier
         _;
-        checkPrivate(sender); // These should become _afterWrappedBeforeKept(sender)
+        checkPrivate(sender); // These should become _afterWrappedBeforeKeptAfter(sender)
         checkInternal(sender);
     }
 
@@ -137,7 +137,7 @@ contract UnwrappedModifierLogicTest {
             mstore(0x00, 0)
         }
         _;
-        checkPublic(msg.sender); // These should become _keepAssemblyBefore()
+        checkPublic(msg.sender); // These should become _keepAssemblyBeforeAfter()
         checkPrivate(msg.sender);
     }
 
@@ -147,25 +147,25 @@ contract UnwrappedModifierLogicTest {
 
     // Bad because `require` built-in is used.
     modifier onlyOwner() { //~NOTE: modifier logic can be wrapped to reduce code size
-        require(isOwner[msg.sender], "Not owner"); // _onlyOwner();
+        require(isOwner[msg.sender], "Not owner"); // _onlyOwnerBefore();
         _;
     }
 
     // Bad because `if/revert` is used.
     modifier onlyRole(bytes32 role) { //~NOTE: modifier logic can be wrapped to reduce code size
-        if(!hasRole[msg.sender][role]) revert("Not authorized"); // _onlyRole(role);
+        if(!hasRole[msg.sender][role]) revert("Not authorized"); // _onlyRoleBefore(role);
         _;
     }
 
     // Bad because `assert` built-in is used.
     modifier onlyRoleOrOpenRole(bytes32 role) { //~NOTE: modifier logic can be wrapped to reduce code size
-        assert(hasRole[msg.sender][role] || hasRole[address(0)][role]); // _onlyRoleOrOpenRole(role);
+        assert(hasRole[msg.sender][role] || hasRole[address(0)][role]); // _onlyRoleOrOpenRoleBefore(role);
         _;
     }
 
     // Bad because `assert` built-in is used (ensures we can parse multiple params).
     modifier onlyRoleOrAdmin(bytes32 role, address admin) { //~NOTE: modifier logic can be wrapped to reduce code size
-        assert(hasRole[msg.sender][role] || msg.sender == admin); // _onlyRoleOrAdmin(role, admin);
+        assert(hasRole[msg.sender][role] || msg.sender == admin); // _onlyRoleOrAdminBefore(role, admin);
         _;
     }
 
@@ -260,5 +260,18 @@ contract UnwrappedModifierLogicTest {
         amount += 1;
         _;
         _payMeSubsidizedGasAfter(amount, amount);
+    }
+
+    // Keep the diagnostic without guessing the extracted helper's mutability.
+    modifier paid() { //~NOTE: modifier logic can be wrapped to reduce code size
+        require(msg.value != 0);
+        _;
+    }
+
+    modifier nestedAssembly(bool active) { //~NOTE: modifier logic can be wrapped to reduce code size
+        if (active) {
+            assembly { sstore(0, 1) }
+        }
+        _;
     }
 }

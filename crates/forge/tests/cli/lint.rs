@@ -7,6 +7,7 @@ use foundry_config::{
     lint::{ContractException, LintSpecificConfig},
 };
 use foundry_test_utils::TestProject;
+use solar::interface::diagnostics::JsonDiagnostic;
 use std::fs;
 
 mod geiger;
@@ -1910,6 +1911,56 @@ Compiler run successful!
 "#]]);
 }
 
+#[forgetest]
+fn lint_unwrapped_modifier_suggestion_compiles(prj: _, cmd: _) {
+    let path = prj.add_source(
+        "Guard",
+        r#"
+        function _checkAfter() pure returns (bool) { return true; }
+
+        abstract contract Base {
+            function _checkBefore(bytes calldata, bytes memory) external pure {}
+            modifier check(bytes calldata data, bytes memory tag, uint256) virtual {
+                require(data.length > tag.length);
+                _;
+            }
+        }
+
+        contract Guard is Base {
+            address owner = msg.sender;
+
+            modifier check(bytes calldata data, bytes memory tag, uint256) override {
+                require(data.length >= tag.length);
+                _;
+                require(msg.sender == owner && _checkAfter());
+            }
+
+            function read(bytes calldata data) external view check(data, "tag", 0) {}
+        }
+        "#,
+    );
+    let output =
+        cmd.args(["lint", "--only-lint", "unwrapped-modifier-logic", "--json"]).assert_success();
+    let mut edits = serde_json::Deserializer::from_slice(&output.get_output().stdout)
+        .into_iter::<JsonDiagnostic<'_>>()
+        .flat_map(|d| d.unwrap().children)
+        .flat_map(|c| c.spans)
+        .filter(|s| s.suggested_replacement.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(edits.len(), 2);
+    // Apply both suggestions from the end so their byte offsets stay valid.
+    edits.sort_by_key(|s| s.byte_start);
+    let mut source = fs::read_to_string(&path).unwrap();
+    for edit in edits.into_iter().rev() {
+        source.replace_range(
+            edit.byte_start as usize..edit.byte_end as usize,
+            edit.suggested_replacement.as_deref().unwrap(),
+        );
+    }
+    fs::write(path, source).unwrap();
+    cmd.forge_fuse().args(["build", "--no-lint"]).assert_success();
+}
+
 // <https://github.com/foundry-rs/foundry/issues/11460>
 #[forgetest]
 fn lint_json_output_no_ansi_escape_codes(prj: _, cmd: _) {
@@ -1928,7 +1979,7 @@ fn lint_json_output_no_ansi_escape_codes(prj: _, cmd: _) {
                 _;
             }
 
-            function doSomething() public onlyOwner {}
+            function doSomething() public view onlyOwner {}
         }
             "#,
     );
@@ -2051,8 +2102,8 @@ fn lint_json_output_no_ansi_escape_codes(prj: _, cmd: _) {
             }
           ],
           "label": null,
-          "suggested_replacement": "modifier onlyOwner() {\n                _onlyOwner();\n                _;\n            }\n\n            function _onlyOwner() internal {\n                require(isOwner[msg.sender], \"Not owner\");\n                require(msg.sender != address(0), \"Zero address\");\n            }",
-          "suggestion_applicability": "MachineApplicable",
+          "suggested_replacement": "modifier onlyOwner() {\n                _onlyOwnerBefore();\n                _;\n            }\n\n            function _onlyOwnerBefore() internal view {\n                require(isOwner[msg.sender], \"Not owner\");\n                require(msg.sender != address(0), \"Zero address\");\n            }",
+          "suggestion_applicability": "MaybeIncorrect",
           "expansion": null
         }
       ],
@@ -2060,7 +2111,7 @@ fn lint_json_output_no_ansi_escape_codes(prj: _, cmd: _) {
       "rendered": null
     }
   ],
-  "rendered": "note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size\n\nhelp: wrap modifier logic to reduce code size\n 9 +                 _onlyOwner();\n10 +                 _;\n11 +             }\n12 + \n13 +             function _onlyOwner() internal {\n14 +                 require(isOwner[msg.sender], \"Not owner\");\n15 +                 require(msg.sender != address(0), \"Zero address\");\n16 +             }\n   ╭▸ src/UnwrappedModifierTest.sol:8:13\n   │\n 8 │ ┏             modifier onlyOwner() {\n 9 │ ┃                 require(isOwner[msg.sender], \"Not owner\");\n10 │ ┃                 require(msg.sender != address(0), \"Zero address\");\n11 │ ┃                 _;\n12 │ ┃             }\n   │ ┗━━━━━━━━━━━━━┛\n   │\n   ╰ help: https://getfoundry.sh/forge/linting/unwrapped-modifier-logic\n   ╭╴\n 8 ±             modifier onlyOwner() {\n   ╰╴\n"
+  "rendered": "note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size\n\nhelp: wrap modifier logic to reduce code size\n 9 +                 _onlyOwnerBefore();\n10 +                 _;\n11 +             }\n12 + \n13 +             function _onlyOwnerBefore() internal view {\n14 +                 require(isOwner[msg.sender], \"Not owner\");\n15 +                 require(msg.sender != address(0), \"Zero address\");\n16 +             }\n   ╭▸ src/UnwrappedModifierTest.sol:8:13\n   │\n 8 │ ┏             modifier onlyOwner() {\n 9 │ ┃                 require(isOwner[msg.sender], \"Not owner\");\n10 │ ┃                 require(msg.sender != address(0), \"Zero address\");\n11 │ ┃                 _;\n12 │ ┃             }\n   │ ┗━━━━━━━━━━━━━┛\n   │\n   ╰ help: https://getfoundry.sh/forge/linting/unwrapped-modifier-logic\n   ╭╴\n 8 ±             modifier onlyOwner() {\n   ╰╴\n"
 }
 "#]],
         )

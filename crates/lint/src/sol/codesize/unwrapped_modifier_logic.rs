@@ -4,13 +4,14 @@ use crate::{
     sol::{
         Severity, SolLint,
         analysis::{
-            block_outcome, count_placeholders, for_each_lhs_var, referenced_item, write_target,
+            block_outcome, count_placeholders, for_each_lhs_var, referenced_item, stmt_expr,
+            visit_stmts, write_target,
         },
     },
 };
 use solar::{
-    ast::{ContractKind, FunctionKind},
-    interface::diagnostics::Applicability,
+    ast::{ContractKind, FunctionKind, StateMutability},
+    interface::{Ident, diagnostics::Applicability},
     sema::{
         Gcx,
         hir::{self, Expr, ExprKind, Function, ItemId, Stmt, StmtKind, Visit as _},
@@ -44,12 +45,12 @@ impl<'gcx> LateLintPass<'gcx> for UnwrappedModifierLogic {
             return;
         };
         let (before, after) = (&body.stmts[..idx], &body.stmts[idx + 1..]);
-        if let Some(suggestion) = snippet(ctx, gcx, func, name.as_str(), before, after) {
-            ctx.emit_with_suggestion(
-                &UNWRAPPED_MODIFIER_LOGIC,
-                func.span.to(func.body_span),
-                suggestion,
-            );
+        let Some(wrap) = wrapping_sides(gcx, func, before, after) else { return };
+        let span = func.span.to(func.body_span);
+        if let Some(suggestion) = snippet(ctx, gcx, func, name.as_str(), before, after, wrap) {
+            ctx.emit_with_suggestion(&UNWRAPPED_MODIFIER_LOGIC, span, suggestion);
+        } else {
+            ctx.emit(&UNWRAPPED_MODIFIER_LOGIC, span);
         }
     }
 }
@@ -84,14 +85,13 @@ fn requires_wrapping(gcx: Gcx<'_>, stmts: &[Stmt<'_>]) -> bool {
     other || calls > 1
 }
 
-fn snippet<'gcx>(
-    ctx: &LintContext,
+/// Decide which sides can be extracted independently of whether we can suggest an edit.
+fn wrapping_sides<'gcx>(
     gcx: Gcx<'gcx>,
     func: &'gcx Function<'gcx>,
-    name: &str,
     before: &'gcx [Stmt<'gcx>],
     after: &'gcx [Stmt<'gcx>],
-) -> Option<Suggestion> {
+) -> Option<(bool, bool)> {
     let hir = &gcx.hir;
     let (wrap_before, wrap_after) = (requires_wrapping(gcx, before), requires_wrapping(gcx, after));
     if !(wrap_before || wrap_after) {
@@ -127,26 +127,36 @@ fn snippet<'gcx>(
         return None;
     }
 
+    Some((wrap_before, wrap_after))
+}
+
+fn snippet<'gcx>(
+    ctx: &LintContext,
+    gcx: Gcx<'gcx>,
+    func: &'gcx Function<'gcx>,
+    name: &str,
+    before: &'gcx [Stmt<'gcx>],
+    after: &'gcx [Stmt<'gcx>],
+    (wrap_before, wrap_after): (bool, bool),
+) -> Option<Suggestion> {
+    let hir = &gcx.hir;
     let (mut param_list, mut param_decls) = (Vec::new(), Vec::new());
     for &var_id in func.parameters {
         let var = hir.variable(var_id);
         // Unnamed parameters cannot be forwarded to the helper.
         let Some(ident) = var.name else { continue };
-        let ty = ctx.span_to_snippet(var.ty.span).unwrap_or_else(|| "/* unknown type */".into());
         param_list.push(ident.to_string());
-        param_decls.push(format!("{ty} {ident}"));
+        param_decls.push(ctx.span_to_snippet(var.span)?);
     }
     let (param_list, param_decls) = (param_list.join(", "), param_decls.join(", "));
     let body_indent = " ".repeat(
         ctx.get_span_indentation(before.first().or(after.first()).map_or(func.span, |s| s.span)),
     );
     let mod_indent = " ".repeat(ctx.get_span_indentation(func.span));
-    let (before_suffix, after_suffix) =
-        if wrap_before && wrap_after { ("Before", "After") } else { ("", "") };
 
     // A side that needs wrapping becomes a helper call plus the helper definition; the other side
     // is preserved verbatim so the rewrite never drops statements.
-    let side = |stmts: &[Stmt<'_>], wrap: bool, suffix: &str| -> Option<(Vec<String>, String)> {
+    let side = |stmts: &'gcx [Stmt<'gcx>], wrap: bool, suffix: &str| {
         if !wrap {
             let lines = stmts
                 .iter()
@@ -154,32 +164,75 @@ fn snippet<'gcx>(
                 .collect::<Option<_>>()?;
             return Some((lines, String::new()));
         }
+        let mutability = helper_mutability(gcx, stmts)?;
+        let contract = func.contract?;
+        let mut helper = format!("_{name}{suffix}");
+        // A virtual modifier and its overrides can be extracted in the same project.
+        if func.virtual_ {
+            helper.push_str(hir.contract(contract).name.as_str());
+        }
+        // Include inherited and external declarations, modifier parameters and file-scope names.
+        let names = hir
+            .contract_items(contract)
+            .chain(func.parameters.iter().map(|&id| hir.item(id)))
+            .filter_map(|item| item.name());
+        while names.clone().any(|ident| ident.as_str() == helper)
+            || gcx.source_path_resolutions(&[Ident::from_str(&helper)], func.source, None).is_some()
+        {
+            helper.push('_');
+        }
         let body = stmts
             .iter()
             .map(|s| Some(format!("\n{body_indent}{}", ctx.span_to_snippet(s.span)?)))
             .collect::<Option<String>>()?;
         Some((
-            vec![format!("{body_indent}_{name}{suffix}({param_list});")],
+            vec![format!("{body_indent}{helper}({param_list});")],
             format!(
-                "\n\n{mod_indent}function _{name}{suffix}({param_decls}) internal {{{body}\n{mod_indent}}}"
+                "\n\n{mod_indent}function {helper}({param_decls}) internal{mutability} {{{body}\n{mod_indent}}}"
             ),
         ))
     };
-    let (before_lines, before_helper) = side(before, wrap_before, before_suffix)?;
-    let (after_lines, after_helper) = side(after, wrap_after, after_suffix)?;
+    // Use a consistent suffix so two edits for e.g. `check` and `checkBefore` do not collide.
+    let (before_lines, before_helper) = side(before, wrap_before, "Before")?;
+    let (after_lines, after_helper) = side(after, wrap_after, "After")?;
     let body = before_lines
         .into_iter()
         .chain([format!("{body_indent}_;")])
         .chain(after_lines)
         .collect::<Vec<_>>()
         .join("\n");
-    let replacement = format!(
-        "modifier {name}({param_decls}) {{\n{body}\n{mod_indent}}}{before_helper}{after_helper}"
-    );
+    // Keep unnamed parameters, virtual/override specifiers and any trailing line comment.
+    let header = ctx.span_to_snippet(func.span.until(func.body_span))?;
+    let replacement = format!("{header}{{\n{body}\n{mod_indent}}}{before_helper}{after_helper}");
     Some(
-        Suggestion::fix(replacement, Applicability::MachineApplicable)
+        Suggestion::fix(replacement, Applicability::MaybeIncorrect)
             .with_desc("wrap modifier logic to reduce code size"),
     )
+}
+
+/// Infer mutability per helper. Solar checks expressions, but `emit` itself writes state.
+fn helper_mutability<'gcx>(gcx: Gcx<'gcx>, stmts: &'gcx [Stmt<'gcx>]) -> Option<&'static str> {
+    let mut effect = StateMutability::Pure;
+    visit_stmts(&gcx.hir, stmts, |stmt| {
+        if matches!(stmt.kind, StmtKind::AssemblyBlock(..)) {
+            return ControlFlow::Break(());
+        }
+        if matches!(stmt.kind, StmtKind::Emit(_)) {
+            effect = StateMutability::NonPayable;
+        } else if let Some(expr) = stmt_expr(&gcx.hir, stmt) {
+            effect = effect.max(gcx.expr_state_mutability(expr));
+        }
+        ControlFlow::Continue(())
+    })
+    .continue_value()?;
+    match effect {
+        StateMutability::Pure => Some(" pure"),
+        StateMutability::View => Some(" view"),
+        StateMutability::NonPayable => Some(""),
+        // An expression using `msg.value` may also write state. Internal functions cannot be
+        // payable.
+        StateMutability::Payable => None,
+    }
 }
 
 /// Visits every expression under `stmts`, stopping as soon as `f` returns `true`.
