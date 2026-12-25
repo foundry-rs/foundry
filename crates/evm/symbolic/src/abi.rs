@@ -408,7 +408,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
     }
 
     pub(super) fn next_dynamic_length_options(
-        &self,
+        &mut self,
         state: &mut SymbolicAbiState,
         name: &str,
         path: &AbiInputPath,
@@ -418,9 +418,10 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
         let named_lengths = std::iter::once(name)
             .chain(path.halmos.as_deref())
             .chain(path.legacy.as_deref())
-            .find_map(|name| self.config.dynamic_lengths.get(name));
+            .find_map(|name| self.config.dynamic_lengths.get_key_value(name));
 
-        let lengths = if let Some(lengths) = named_lengths {
+        let lengths = if let Some((key, lengths)) = named_lengths {
+            self.cx.mark_used_length_key(key);
             lengths.clone()
         } else if let Some(lengths) = kind.default_lengths(self.config) {
             lengths.to_vec()

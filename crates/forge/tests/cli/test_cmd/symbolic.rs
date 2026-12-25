@@ -2692,6 +2692,96 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// A length key that sets no length, such as a misspelled name, leaves a proof about the default
+// length.
+#[forgetest_init]
+fn symbolic_warns_about_unused_length_keys(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.symbolic.dynamic_lengths.insert("shared".to_string(), vec![1]);
+    });
+    prj.add_test(
+        "SymbolicUnusedLengths.t.sol",
+        r#"
+interface Svm {
+    function createCalldata(string calldata name) external returns (bytes memory);
+}
+
+contract LengthTarget {
+    uint256 length;
+
+    function push(bytes calldata memo) external {
+        length = memo.length;
+        assert(length == 3);
+    }
+}
+
+contract SymbolicUnusedLengths {
+    LengthTarget target = new LengthTarget();
+
+    /// forge-config: default.symbolic.dynamic_lengths = { dta = [3] }
+    function checkMisspelled(bytes memory data) public pure {
+        assert(data.length == 2);
+    }
+
+    /// @custom:halmos --array-lengths items=1,items[1]=3,amount=4
+    function checkOutOfRange(bytes[] memory items, uint256 amount) public pure {
+        assert(items.length == 1 && amount == amount);
+    }
+
+    /// forge-config: default.symbolic.dynamic_lengths = { memo = [3] }
+    function checkCreatedCalldata() public {
+        bytes memory data = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9).createCalldata("LengthTarget");
+        (bool ok,) = address(target).call(data);
+        assert(ok || data.length < 4 || bytes4(data) != LengthTarget.push.selector);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "SymbolicUnusedInvariantLengths.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MemoHandler {
+    uint256 public length;
+
+    function set(bytes calldata memo) external {
+        length = memo.length;
+    }
+}
+
+contract SymbolicUnusedInvariantLengths is Test {
+    MemoHandler handler;
+
+    function setUp() public {
+        handler = new MemoHandler();
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.invariant.runs = 1
+    /// forge-config: default.invariant.depth = 1
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.symbolic.dynamic_lengths = { memo = [1], mmo = [3] }
+    function invariant_lengthIsBounded() public view {
+        assertTrue(handler.length() < 1000);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicUnused.*Lengths")).assert_success().stderr_eq(
+        str![[r#"
+Warning: `symbolic.dynamic_lengths` key `amount` of `checkOutOfRange(bytes[],uint256)` matches no dynamic input and has no effect
+Warning: `symbolic.dynamic_lengths` key `dta` of `checkMisspelled(bytes)` matches no dynamic input and has no effect
+Warning: `symbolic.dynamic_lengths` key `items[1]` of `checkOutOfRange(bytes[],uint256)` matches no dynamic input and has no effect
+Warning: `symbolic.dynamic_lengths` key `mmo` of `invariant_lengthIsBounded()` matches no dynamic input and has no effect
+
+"#]]
+        .unordered(),
+    );
+}
+
 // Dynamic calldata shapes: nested structs and shorter variants with positional inner lengths.
 #[forgetest_init]
 fn symbolic_dynamic_input_shapes(prj: _, cmd: _) {
