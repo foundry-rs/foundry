@@ -7584,6 +7584,101 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// Like Forge's ABI decoding, cheatcodes that compare an address take the low 160 bits of its word.
+#[forgetest_init]
+fn symbolic_vm_compared_addresses_ignore_higher_bits(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicAddressWord.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Child {}
+
+contract Target {
+    event Hit();
+
+    uint256 public value = 1;
+
+    function hit() external {
+        emit Hit();
+    }
+
+    function fail() external pure {
+        revert();
+    }
+
+    function create() external {
+        new Child();
+    }
+}
+
+contract SymbolicAddressWord is Test {
+    event Hit();
+
+    uint256 constant HIGH_BIT = 1 << 200;
+
+    Target target = new Target();
+    uint256 word = HIGH_BIT + uint160(address(target));
+    bytes data = abi.encodeWithSignature("value()");
+
+    function cheat(bytes memory input) internal returns (bytes memory output) {
+        bool ok;
+        (ok, output) = address(vm).call(input);
+        assertTrue(ok);
+    }
+
+    function checkExpectations() public {
+        cheat(abi.encodeWithSignature("expectCall(address,bytes)", word, data));
+        target.value();
+        cheat(abi.encodeWithSignature("expectEmit(address)", word));
+        emit Hit();
+        target.hit();
+        cheat(abi.encodeWithSignature("expectRevert(address)", word));
+        target.fail();
+        cheat(abi.encodeWithSignature("expectCreate(bytes,address)", type(Child).runtimeCode, word));
+        target.create();
+    }
+
+    function checkForbiddenCall() public {
+        cheat(abi.encodeWithSignature("expectCall(address,bytes,uint64)", word, data, 0));
+        target.value();
+    }
+
+    function checkMocks() public {
+        cheat(abi.encodeWithSignature("mockCall(address,bytes,bytes)", word, data, abi.encode(2)));
+        assertEq(target.value(), 2);
+        bytes[] memory values = new bytes[](1);
+        values[0] = abi.encode(3);
+        cheat(abi.encodeWithSignature("mockCalls(address,bytes,bytes[])", word, data, values));
+        assertEq(target.value(), 3);
+    }
+
+    function checkAccesses(address account) public {
+        vm.assume(account == address(target));
+        vm.record();
+        target.value();
+        bytes memory slots = cheat(abi.encodeWithSignature("accesses(address)", HIGH_BIT + uint160(account)));
+        (bytes32[] memory reads,) = abi.decode(slots, (bytes32[], bytes32[]));
+        assertEq(reads.length, 1);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("^SymbolicAddressWord$")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicAddressWord.t.sol:SymbolicAddressWord
+[PASS] checkAccesses(address) ([METRICS])
+[PASS] checkExpectations() ([METRICS])
+[FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x3fa4f245 to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkForbiddenCall() ([METRICS])
+[PASS] checkMocks() ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_vm_record_accesses_tracks_symbolic_slots(prj: _, cmd: _) {
     prj.add_test(

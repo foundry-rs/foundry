@@ -1866,7 +1866,7 @@ impl SymbolicExecutor {
             | expectCall_5Call::SELECTOR
             | expectCallMinGas_0Call::SELECTOR
             | expectCallMinGas_1Call::SELECTOR => {
-                let callee = read_word(&mut self.cx, 0)?;
+                let callee = read_word(&mut self.cx, 0)?.address_operand(&mut self.cx);
                 let mut value = None;
                 let mut gas = None;
                 let mut data = None;
@@ -1944,7 +1944,7 @@ impl SymbolicExecutor {
                 let message =
                     if revert { "symbolic vm.mockCallRevert" } else { "symbolic vm.mockCall" };
                 let params = vm_params(selector);
-                let callee = read_word(&mut self.cx, 0)?;
+                let callee = read_word(&mut self.cx, 0)?.address_operand(&mut self.cx);
                 let value = (params[1] == DynSolType::Uint(256))
                     .then(|| read_concrete_word(&mut self.cx, 1, message))
                     .transpose()?;
@@ -1974,7 +1974,7 @@ impl SymbolicExecutor {
                 } else {
                     (None, 1, 2)
                 };
-                let callee = read_word(&mut self.cx, 0)?;
+                let callee = read_word(&mut self.cx, 0)?.address_operand(&mut self.cx);
                 let data = read_symbolic_bytes(
                     &mut self.cx,
                     data_idx,
