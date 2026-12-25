@@ -148,12 +148,7 @@ pub(crate) fn print_payload<F>(payload: Value, human: F) -> Result<()>
 where
     F: FnOnce(&Value) -> Result<()>,
 {
-    if shell::is_json() {
-        print_json_success(payload)?;
-    } else {
-        human(&payload)?;
-    }
-    Ok(())
+    if shell::is_json() { print_json_success(payload) } else { human(&payload) }
 }
 
 pub(crate) fn print_expires(expires_at: Option<u64>) -> Result<()> {
@@ -206,9 +201,7 @@ pub(crate) async fn require_hardfork<P: Provider<TempoNetwork>>(
     hardfork: TempoHardfork,
     message: &str,
 ) -> Result<()> {
-    if !is_tempo_hardfork_active(provider, hardfork).await? {
-        eyre::bail!("{message}");
-    }
+    eyre::ensure!(is_tempo_hardfork_active(provider, hardfork).await?, "{message}");
     Ok(())
 }
 
@@ -464,6 +457,24 @@ pub(crate) fn ensure_no_account_signer(tempo: &TempoOpts, signer: &str) -> Resul
         "Tempo configurable accounts cannot be combined with {signer}"
     );
     eyre::ensure!(tempo.pq_key.is_none(), "--tempo.pq-key cannot be combined with {signer}");
+    Ok(())
+}
+
+/// Selects the `keyId` of an access-key transaction. One signed externally, such as by the node or
+/// not at all, keeps the account's first unscoped key, which it requires. Otherwise that key is
+/// only a default; without one, wallet preparation selects a key from the encoded calls.
+pub(crate) fn set_access_key_id(
+    tempo: &mut TempoOpts,
+    access_key: Option<&TempoAccountsWallet>,
+    externally_signed: bool,
+) -> Result<()> {
+    if let Some(access_key) = access_key {
+        if externally_signed {
+            tempo.key_id = Some(access_key.key_id()?);
+        } else if tempo.key_id.is_none() {
+            tempo.key_id = access_key.key_id().ok();
+        }
+    }
     Ok(())
 }
 

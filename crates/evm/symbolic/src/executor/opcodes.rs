@@ -785,7 +785,7 @@ impl SymbolicExecutor {
                                 max_size,
                             )?;
                             let dest = state.memory_offset(&mut self.cx, dest);
-                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes)?;
+                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes);
                         }
                     }
                 }
@@ -850,7 +850,7 @@ impl SymbolicExecutor {
                                 size,
                                 max_size,
                                 calldata,
-                            )?;
+                            );
                         }
                     },
                 }
@@ -904,7 +904,7 @@ impl SymbolicExecutor {
                         Some(max_size) => {
                             let bytes = code.read_bytes_offset(&mut self.cx, offset, max_size);
                             let dest = state.memory_offset(&mut self.cx, dest);
-                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes)?;
+                            state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes);
                         }
                     },
                 }
@@ -1283,7 +1283,7 @@ impl SymbolicExecutor {
                 let src = state.memory_offset(&mut self.cx, src);
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => {
-                        state.memory.copy_memory_to_offset(&mut self.cx, dest, src, size)?;
+                        state.memory.copy_memory_to_offset(&mut self.cx, dest, src, size);
                     }
                     Some(Err(_)) => return Ok(StepOutcome::Revert),
                     None => {
@@ -1296,7 +1296,7 @@ impl SymbolicExecutor {
                                 src,
                                 size,
                                 max_size,
-                            )?;
+                            );
                         }
                     }
                 }
@@ -1723,7 +1723,7 @@ impl SymbolicExecutor {
         let offset = state.memory_offset(&mut self.cx, offset);
         match state.constrained_usize_checked(&mut self.cx, &size) {
             Some(Ok(size)) => {
-                state.return_data = state.memory.return_data(&mut self.cx, offset, size)?;
+                state.return_data = state.memory.return_data(&mut self.cx, offset, size);
             }
             Some(Err(_)) => return Ok(StepOutcome::Revert),
             None => {
@@ -1731,7 +1731,7 @@ impl SymbolicExecutor {
                     if is_revert { "symbolic REVERT size" } else { "symbolic RETURN size" };
                 let max_size = self.calldata_size_bound(state, &size, reason)?;
                 state.return_data =
-                    state.memory.return_data_symbolic_size(&mut self.cx, offset, size, max_size)?;
+                    state.memory.return_data_symbolic_size(&mut self.cx, offset, size, max_size);
             }
         }
         if is_revert { self.classify_revert(executor, state) } else { Ok(StepOutcome::Halt) }

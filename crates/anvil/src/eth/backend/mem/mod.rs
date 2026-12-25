@@ -138,7 +138,7 @@ use evm2::{
     AccountInfo, PrecompileError, Version,
     ethereum::{
         access_list_counts, eip7702::eip7702_authorization_gas, intrinsic_and_floor_gas,
-        validate_floor_gas, validate_intrinsic_gas,
+        validate_execution_gas_limit_cap, validate_floor_gas, validate_intrinsic_gas,
     },
     evm::{
         BalContext, BlockAccessIndex, BlockStateAccumulator, DynDatabase, PendingState,
@@ -146,6 +146,7 @@ use evm2::{
     },
     interpreter::InstrStop,
     registry::HandlerError,
+    version::GasId,
 };
 use evm2_inspectors::{
     access_list::AccessListInspector,
@@ -175,7 +176,6 @@ use std::{
     collections::BTreeMap,
     fmt::{self, Debug},
     io::{Read, Write},
-    ops::Mul,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -189,7 +189,7 @@ use tempo_contracts::precompiles::IConfigurableAccount;
 use tempo_evm::{
     FeePaymentError, FeeTokenResolver, TempoFeeManager, TempoInvalidTransaction, TempoStateAccess,
 };
-use tempo_hardfork::TempoHardfork;
+use tempo_hardfork::{TempoHardfork, constants::moderato::MODERATO_CHAIN_ID};
 use tempo_precompiles::{
     CONFIGURABLE_ACCOUNT_ADDRESS, DEFAULT_FEE_TOKEN, NONCE_PRECOMPILE_ADDRESS,
     TIP_FEE_MANAGER_ADDRESS, ZONE_FACTORY_ADDRESS, ZONE_MESSENGER_ADDRESS,
@@ -618,9 +618,6 @@ type DepositParts = std::convert::Infallible;
 /// Pool transactions in block order.
 #[cfg(feature = "base")]
 type PoolTransactions = Vec<Arc<PoolTransaction<FoundryTxEnvelope>>>;
-
-/// EIP-2780 base cost of a transaction.
-const EIP2780_TX_BASE_COST: u64 = 12_000;
 
 /// Returns whether `tx` is an OP-stack deposit.
 const fn is_deposit(tx: &FoundryTxEnvelope) -> bool {
@@ -1526,11 +1523,15 @@ impl<N: Network> Backend<N> {
         &self.evm_env
     }
 
-    /// Impersonation can change while a mined or replayed block is executing.
+    /// Impersonation, the chain ID, the coinbase and the block gas limit can change while a mined
+    /// or replayed block is executing. The published environment keeps their live values.
     fn publish_block_env(&self, mut next: EvmEnv) {
         next.block_env.difficulty = U256::ZERO;
         let mut live = self.evm_env.write();
         next.cfg_env.disable_eip3607 = live.cfg_env.disable_eip3607;
+        next.cfg_env.chain_id = live.cfg_env.chain_id;
+        next.block_env.beneficiary = live.block_env.beneficiary;
+        next.block_env.gas_limit = live.block_env.gas_limit;
         *live = next;
     }
 
@@ -1767,8 +1768,8 @@ impl<N: Network> Backend<N> {
         *self.hardfork.read()
     }
 
-    /// Returns canonical Ethereum transition configuration for an Ethereum network, and the
-    /// EIP-2935 history call alone for Tempo.
+    /// Returns canonical Ethereum transition configuration for an Ethereum network, and Tempo's
+    /// selection of it, which from T13 is the EIP-2935 history call alone.
     fn ethereum_block_transitions(
         &self,
         evm_env: &EvmEnv,
@@ -1779,25 +1780,33 @@ impl<N: Network> Backend<N> {
         if self.is_optimism() {
             return None;
         }
-        // Tempo inherits Osaka, and from T13 runs only the history call (TIP-1119). Earlier forks
-        // also called the beacon roots and request contracts and parsed deposit logs, but those
-        // contracts have no code on Tempo chains, so every fork runs only the history call.
-        let history_only = self.is_tempo();
+        // Tempo inherits Osaka. From T13 it runs only the history call (TIP-1119); earlier forks
+        // run the full Ethereum set, as upstream's executor does.
+        let tempo = self.is_tempo();
+        let history_only = tempo && TempoHardfork::from(hardfork).is_t13();
         let hardfork = match hardfork {
-            _ if history_only => EthereumHardfork::Osaka,
+            _ if tempo => EthereumHardfork::Osaka,
             FoundryHardfork::Ethereum(hardfork) => hardfork,
             _ => return None,
         };
+        let chain_id = self.protocol_chain_id_at(evm_env);
+        let deposit_contract_address = match self.ethereum_deposit_contract_address() {
+            // Tempo's chainspecs name the mainnet deposit contract on Moderato and zero elsewhere.
+            MAINNET_DEPOSIT_CONTRACT_ADDRESS if tempo && chain_id != MODERATO_CHAIN_ID => {
+                Address::ZERO
+            }
+            address => address,
+        };
         Some(EthereumBlockTransitions {
             hardfork,
-            deposit_contract_address: self.ethereum_deposit_contract_address(),
+            deposit_contract_address,
             parent_beacon_block_root,
             history_only,
+            history_predeploy_only: tempo,
             // Chains without a beacon chain never call the EIP-4788 contract, and their headers
             // carry no beacon root: Scroll's l2geth (which still applies EIP-2935), Arbitrum and
             // its Orbit chains, Polygon PoS, and Sonic.
             eip4788: !history_only && {
-                let chain_id = self.protocol_chain_id_at(evm_env);
                 !(arbitrum::is_arbitrum_chain(chain_id)
                     || matches!(
                         NamedChain::try_from(chain_id),
@@ -2206,22 +2215,20 @@ impl<N: Network> Backend<N> {
         }
     }
 
-    /// Returns the cap enforced on a transaction's gas limit, such as EIP-7825's or Tempo's, or
-    /// `None` when it is lifted with `u64::MAX`.
+    /// Returns the cap enforced on a transaction's gas limit, or `None` when there is none.
     ///
-    /// Under EIP-8037 the cap only bounds regular gas, and gas above it becomes the state gas
-    /// reservoir, so the gas limit itself is not capped.
+    /// Before EIP-8037 this is the EIP-7825 cap, or Tempo's or Monad's, and `u64::MAX` lifts it.
+    /// Under EIP-8037 that cap only bounds regular gas, and gas above it becomes the state gas
+    /// reservoir, so the total cap bounds the gas limit instead and the lift does not apply.
     pub(crate) fn enforced_tx_gas_limit_cap(&self, evm_env: &EvmEnv) -> Option<u64> {
-        if evm_env.cfg_env.tx_gas_limit_cap == Some(u64::MAX)
-            || evm_env.cfg_env.spec >= SpecId::AMSTERDAM
-        {
-            return None;
-        }
+        let mut version = Version::new(evm_env.cfg_env.spec);
+        version.tx_gas_limit_cap = evm_env.cfg_env.tx_gas_limit_cap();
+        let (cap, _) = version.tx_gas_caps();
         #[cfg(feature = "monad")]
-        if self.is_monad() {
+        if self.is_monad() && evm_env.cfg_env.tx_gas_limit_cap != Some(u64::MAX) {
             return Some(monad_evm2::MONAD_TX_GAS_LIMIT_CAP);
         }
-        Some(evm_env.cfg_env.tx_gas_limit_cap())
+        (cap != u64::MAX).then_some(cap)
     }
 
     pub(crate) fn fallback_tx_gas_limit(&self, evm_env: &EvmEnv) -> u64 {
