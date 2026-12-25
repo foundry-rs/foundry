@@ -23,7 +23,6 @@ use tempo_contracts::{
     zones::{IZoneOutbox, ZONE_OUTBOX_ADDRESS, ZonePortal},
 };
 
-mod abi;
 mod auth;
 mod earn;
 mod encryption;
@@ -238,7 +237,7 @@ impl DepositArgs {
                 .from(sender)
                 .into_transaction_request()
         } else {
-            let portal = abi::IZonePortal::new(self.portal, &provider);
+            let portal = ZonePortal::new(self.portal, &provider);
             let block = provider.get_block_number().await?;
             let key = portal
                 .encryptionKeyAtBlock(block)
@@ -471,6 +470,7 @@ fn print_receipt(receipt: &(impl ReceiptResponse + serde::Serialize)) -> Result<
 mod tests {
     use super::*;
     use crate::cmd::tempo::{TempoArgs, TempoSubcommand};
+    use alloy_sol_types::SolCall;
 
     #[test]
     fn zone_commands_accept_cast_keystore_wallets() {
@@ -536,5 +536,14 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn zone_abi_selectors() {
+        assert_eq!(ZonePortal::depositCall::SELECTOR, [0x03, 0xdd, 0x6f, 0x34]);
+        assert_eq!(ZonePortal::encryptionKeyAtBlockCall::SELECTOR, [0x39, 0xdc, 0x01, 0x5d]);
+        assert_eq!(IZoneOutbox::requestWithdrawal_0Call::SELECTOR, [0xb3, 0xb2, 0x00, 0xaa]);
+        assert_eq!(IZoneOutbox::requestWithdrawal_1Call::SELECTOR, [0xaf, 0x89, 0xd0, 0x17]);
+        assert_eq!(IZoneOutbox::calculateWithdrawalFeeCall::SELECTOR, [0x7b, 0x9c, 0x9a, 0xa4]);
     }
 }
