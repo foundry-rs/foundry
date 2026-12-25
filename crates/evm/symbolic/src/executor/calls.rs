@@ -1491,6 +1491,24 @@ impl SymbolicExecutor {
                     constrained_bytes_at(&mut self.cx, state, &bytes, 0, len)
                         .map(|pinned| (pinned, symbolic))
                 });
+            if pinned_input.is_none()
+                && let Some(number @ 6..=8) = number
+            {
+                return self.execute_bn254_precompile_call(
+                    executor,
+                    state,
+                    worklist,
+                    kind,
+                    to,
+                    call_caller,
+                    value,
+                    out_offset,
+                    &out_size,
+                    number,
+                    input,
+                    input_len,
+                );
+            }
             let outcome = match &pinned_input {
                 Some((pinned, _)) => {
                     execute_precompile(&mut self.cx, code_address, pinned, spec_id, gas)?
@@ -1814,22 +1832,19 @@ impl SymbolicExecutor {
                 if failure_sat {
                     let mut failure = state.clone();
                     failure.constraints = failure_constraints;
-                    match self.apply_precompile_outcome(
+                    if let Some(outcome) = self.queue_failed_precompile_call(
                         executor,
-                        &mut failure,
+                        state,
+                        worklist,
+                        failure,
                         kind,
                         to,
                         call_caller,
                         value.clone(),
                         out_offset.clone(),
                         out_size,
-                        None,
                     )? {
-                        StepOutcome::Continue => worklist.push_back(failure),
-                        outcome => {
-                            *state = failure;
-                            return Ok(outcome);
-                        }
+                        return Ok(outcome);
                     }
                 }
                 state.constraints = success_constraints;
@@ -1852,6 +1867,110 @@ impl SymbolicExecutor {
             out_size,
             outcome,
         )
+    }
+
+    /// Calls the BN254 precompile `number` with symbolic input, which forks into a successful and
+    /// a failed call.
+    #[expect(clippy::too_many_arguments)]
+    fn execute_bn254_precompile_call(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        kind: CallKind,
+        to: Address,
+        call_caller: Address,
+        value: SymExpr,
+        out_offset: SymExpr,
+        out_size: &BoundedCopySize,
+        number: u8,
+        input: SymBytes,
+        input_len: SymExpr,
+    ) -> Result<StepOutcome, SymbolicError> {
+        let mut output = None;
+        if let Some(call) = symbolic_bn254_precompile(&mut self.cx, number, input, input_len)? {
+            let (success_constraints, success_sat) =
+                self.constraints_with_condition(state, call.succeeds.clone())?;
+            let fails = call.succeeds.not(&mut self.cx);
+            let (failure_constraints, failure_sat) =
+                self.constraints_with_condition(state, fails)?;
+
+            let mut failure = state.clone();
+            failure.constraints = failure_constraints;
+            // A point that the solver only assumes to be off its curve may be on it in replay.
+            failure.witness_preferences.push(call.in_field.not(&mut self.cx));
+            if success_sat {
+                if failure_sat
+                    && let Some(outcome) = self.queue_failed_precompile_call(
+                        executor,
+                        state,
+                        worklist,
+                        failure,
+                        kind,
+                        to,
+                        call_caller,
+                        value.clone(),
+                        out_offset.clone(),
+                        out_size,
+                    )?
+                {
+                    return Ok(outcome);
+                }
+                state.constraints = success_constraints;
+                output = Some(call.output);
+            } else {
+                *state = failure;
+            }
+        }
+        self.apply_precompile_outcome(
+            executor,
+            state,
+            kind,
+            to,
+            call_caller,
+            value,
+            out_offset,
+            out_size,
+            output,
+        )
+    }
+
+    /// Queues `failure`, the path on which the precompile call of `state` fails. If that path ends
+    /// at the call, it replaces `state` instead, and this returns its outcome.
+    #[expect(clippy::too_many_arguments)]
+    fn queue_failed_precompile_call(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        mut failure: PathState,
+        kind: CallKind,
+        to: Address,
+        call_caller: Address,
+        value: SymExpr,
+        out_offset: SymExpr,
+        out_size: &BoundedCopySize,
+    ) -> Result<Option<StepOutcome>, SymbolicError> {
+        match self.apply_precompile_outcome(
+            executor,
+            &mut failure,
+            kind,
+            to,
+            call_caller,
+            value,
+            out_offset,
+            out_size,
+            None,
+        )? {
+            StepOutcome::Continue => {
+                worklist.push_back(failure);
+                Ok(None)
+            }
+            outcome => {
+                *state = failure;
+                Ok(Some(outcome))
+            }
+        }
     }
 
     /// Returns the gas a `gasleft()` call gives a precompile, with the value transfer stipend when

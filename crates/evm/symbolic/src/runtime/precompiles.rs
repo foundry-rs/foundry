@@ -5,6 +5,10 @@ use evm2::interpreter::gas::CALL_STIPEND;
 const SECP256K1_ORDER: U256 =
     U256::from_be_bytes(hex!("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"));
 
+/// Modulus of the BN254 base field, the exclusive bound of a valid point coordinate.
+const BN254_FIELD_MODULUS: U256 =
+    U256::from_be_bytes(hex!("30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47"));
+
 /// Address of `P256VERIFY`, which Osaka adds and BSC has before it.
 pub(crate) const P256VERIFY_ADDRESS: Address =
     address!("0x0000000000000000000000000000000000000100");
@@ -143,17 +147,8 @@ pub(crate) fn execute_symbolic_precompile(
         }
         Some(4) => Ok(Some(SymReturnData { len_word: input_len, bytes: input })),
         Some(5) => symbolic_modexp_precompile(cx, &input, input_len, spec_id, gas),
-        // Constant BN254 input runs the precompile before this; symbolic input may be an invalid
-        // point, which the model cannot tell.
-        Some(6 | 7) => {
-            Err(SymbolicError::Unsupported("symbolic bn254 precompile validity not modeled"))
-        }
-        Some(8) => {
-            let input_len = input_len.as_usize_or("symbolic precompile input")?;
-            if input_len % 192 != 0 {
-                return Ok(None);
-            }
-            Err(SymbolicError::Unsupported("symbolic bn254 precompile validity not modeled"))
+        Some(6..=8) => {
+            Err(SymbolicError::Unsupported("BN254 handled by execute_bn254_precompile_call"))
         }
         Some(9) => {
             let input_len = input_len.as_usize_or("symbolic precompile input")?;
@@ -182,6 +177,26 @@ pub(crate) fn execute_symbolic_precompile(
             Ok(Some(symbolic_fixed_len_precompile_output(cx, "blake2f", &input, input_len, 64)))
         }
         Some(10) => Err(SymbolicError::Unsupported("KZG handled by execute_kzg_precompile_call")),
+        None if address == P256VERIFY_ADDRESS => {
+            let input_len = input_len.as_usize_or("symbolic precompile input")?;
+            if input_len != 160 {
+                return Ok(Some(SymReturnData::empty(cx)));
+            }
+            if input_len > input.len() {
+                return Err(SymbolicError::Unsupported("out-of-bounds symbolic precompile input"));
+            }
+            // Whether the signature is valid is an opaque function of the input. An invalid one
+            // returns no data.
+            let opaque =
+                symbolic_fixed_len_precompile_output(cx, "p256verify", &input, input_len, 32).bytes;
+            let valid = opaque.word_at(cx, 0).nonzero_bool(cx);
+            let full_len = SymExpr::constant(cx, U256::from(32));
+            let empty_len = SymExpr::zero(cx);
+            let len = SymExpr::ite(cx, valid, full_len, empty_len);
+            let one = SymExpr::constant(cx, U256::ONE);
+            let bytes = SymBytes::word(cx, one);
+            Ok(Some(SymReturnData { len_word: len, bytes }))
+        }
         _ => {
             let input_len = input_len.as_usize_or("symbolic precompile input")?;
             if input_len > input.len() {
@@ -208,6 +223,62 @@ pub(crate) fn ecrecover_signature_well_formed(cx: &mut SymCx, input: &SymBytes) 
         valid.push(scalar.nonzero_bool(cx));
     }
     SymBoolExpr::and(cx, valid)
+}
+
+/// Opaque model of a BN254 precompile call on symbolic input.
+pub(crate) struct SymbolicBn254Call {
+    /// Whether every coordinate in the input is a field element. The call fails otherwise.
+    pub(crate) in_field: SymBoolExpr,
+    /// Whether the call succeeds, which also needs every point to be on its curve.
+    pub(crate) succeeds: SymBoolExpr,
+    /// What a successful call returns.
+    pub(crate) output: SymReturnData,
+}
+
+/// Returns the model of the BN254 precompile `number`, or `None` when the call fails for every
+/// input of this length.
+pub(crate) fn symbolic_bn254_precompile(
+    cx: &mut SymCx,
+    number: u8,
+    input: SymBytes,
+    input_len: SymExpr,
+) -> Result<Option<SymbolicBn254Call>, SymbolicError> {
+    // Addition and multiplication ignore trailing bytes and pad short input with zeros.
+    let (algorithm, input, coordinates_len) = match number {
+        6 => ("bn254_add", SymBytes::sized(cx, input, input_len, 128), 128),
+        7 => ("bn254_mul", SymBytes::sized(cx, input, input_len, 96), 64),
+        _ => {
+            let input_len = input_len.as_usize_or("symbolic precompile input")?;
+            if input_len % 192 != 0 {
+                return Ok(None);
+            }
+            if input_len > input.len() {
+                return Err(SymbolicError::Unsupported("out-of-bounds symbolic precompile input"));
+            }
+            ("bn254_pairing", input, input_len)
+        }
+    };
+    let in_field = (0..coordinates_len)
+        .step_by(32)
+        .map(|offset| {
+            let coordinate = input.word_at(cx, offset);
+            SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ult, &coordinate, BN254_FIELD_MODULUS)
+        })
+        .collect();
+    let in_field = SymBoolExpr::and(cx, in_field);
+
+    let opaque = symbolic_fixed_len_precompile_output(cx, algorithm, &input, input.len(), 96).bytes;
+    let on_curve = opaque.word_at(cx, 64).nonzero_bool(cx);
+    let succeeds = SymBoolExpr::and(cx, vec![in_field.clone(), on_curve]);
+    let bytes = if number == 8 {
+        let paired = opaque.word_at(cx, 0).nonzero_bool(cx);
+        let paired = SymExpr::bool_word(cx, paired);
+        SymBytes::word(cx, paired)
+    } else {
+        opaque.slice_concrete(cx, 0, 64)
+    };
+    let output = SymReturnData { len_word: SymExpr::constant(cx, U256::from(bytes.len())), bytes };
+    Ok(Some(SymbolicBn254Call { in_field, succeeds, output }))
 }
 
 pub(crate) fn symbolic_modexp_precompile(
