@@ -881,11 +881,11 @@ impl FailureTrace {
     }
 }
 
-/// Records where a call failed, cheaply enough to run during campaigns, so a replay of the same
-/// input can be checked to fail the same way, unlike its revert data, exit reason and gas, which
-/// other failure paths can reproduce.
+/// Records where a call failed, so a replay of the same input can be checked to fail the same way,
+/// unlike its revert data, exit reason and gas, which other failure paths can reproduce.
+/// [`Self::for_replays_from_same_state`] is cheap enough to run during campaigns.
 ///
-/// Unlike [`FailureTrace`], sites include values such as return labels, so only runs of the same
+/// Unlike `FailureTrace`, sites include values such as return labels, so only runs of the same
 /// input are comparable.
 #[derive(Clone, Debug, Default)]
 pub struct FailureProvenance {
@@ -908,9 +908,34 @@ pub struct FailureProvenance {
     /// Pc of the latest `JUMPI` of each frame in progress, taken or not, by the depth
     /// [`Self::record_revert`] receives.
     jumpis: Vec<usize>,
+    /// See [`Self::for_replays_from_same_state`].
+    replayed_from_same_state: bool,
+    /// Whether a cheatcode of the call can give a replay another result.
+    used_host: bool,
 }
 
 impl FailureProvenance {
+    /// Records provenances to compare with those of replays from the same state, with the same
+    /// seed for the cheatcodes.
+    ///
+    /// Such a replay runs exactly like the call until a cheatcode gives it another result, for
+    /// example because it reads a file that changed. Sites are only recorded from the first
+    /// cheatcode that can do so, since stepping their instructions slows down every frame.
+    pub fn for_replays_from_same_state() -> Self {
+        Self { replayed_from_same_state: true, ..Default::default() }
+    }
+
+    /// Records the sites of the rest of the call, whose cheatcodes can give a replay another
+    /// result.
+    pub(crate) const fn use_host(&mut self) {
+        self.used_host = true;
+    }
+
+    /// Returns whether the next sites are recorded.
+    pub(crate) const fn records_sites(&self) -> bool {
+        self.used_host || !self.replayed_from_same_state
+    }
+
     /// Returns the site of the instruction about to execute: the executing address, code and pc,
     /// and the stack values that look like return labels of internal functions.
     fn site<FEN: FoundryEvmNetwork>(interpreter: &InterpreterFor<'_, '_, FEN>) -> B256 {
@@ -950,22 +975,32 @@ impl FailureProvenance {
             Some((depth, keccak256([site.as_slice(), &jumpi.to_be_bytes()].concat())));
     }
 
-    /// Records the `JUMPI` about to execute at `pc` in the frame at `depth`.
+    /// Records the `JUMPI` about to execute at `pc` in the frame at `depth`, if
+    /// [`Self::records_sites`].
     pub(crate) fn record_jumpi(&mut self, depth: usize, pc: usize) {
+        if !self.records_sites() {
+            return;
+        }
         if self.jumpis.len() <= depth {
             self.jumpis.resize(depth + 1, 0);
         }
         self.jumpis[depth] = pc;
     }
 
-    /// Records the site of `interpreter`'s call that enters the frame at `depth`.
+    /// Records the site of `interpreter`'s call that enters the frame at `depth`, if sites are
+    /// recorded.
     pub fn enter_frame<FEN: FoundryEvmNetwork>(
         &mut self,
         depth: usize,
         interpreter: &InterpreterFor<'_, '_, FEN>,
     ) {
+        if !self.records_sites() {
+            return;
+        }
         // Most calls succeed, so their sites are only hashed once a failure needs them.
         self.truncate_callers(depth);
+        // Replays entered the frames that were in progress when recording started the same way.
+        self.caller_ends.resize(depth, self.caller_preimages.len());
         Self::site_preimage::<FEN>(interpreter, &mut self.caller_preimages);
         self.caller_ends.push(self.caller_preimages.len());
         // The entered frame, stepped at `depth + 1`, has not branched yet.
@@ -983,14 +1018,26 @@ impl FailureProvenance {
 
     /// Records the outcome of the frame at `depth` once all inspectors have finalized it, by the
     /// sites of the calls that led to it, given the interpreter of its caller, or of the frame
-    /// itself for the first frame.
-    pub fn finish_frame<FEN: FoundryEvmNetwork>(
+    /// itself for the first frame. `stepped` tells whether every instruction was stepped, as in
+    /// replays.
+    pub(crate) fn finish_frame<FEN: FoundryEvmNetwork>(
         &mut self,
         depth: usize,
         interpreter: &InterpreterFor<'_, '_, FEN>,
         result: &MessageResultFor<FEN>,
+        stepped: bool,
     ) {
         let pending_revert = self.pending_revert.take();
+        if !self.records_sites() {
+            // Only a halt at a `REVERT` or `INVALID` is known, which never is `OutOfGas`. Telling
+            // the others apart takes stepping them, so the campaign leaves this to the replay,
+            // which halts at the same instruction.
+            self.unknown |= !result.stop.is_success()
+                && result.stop != InstrStop::Revert
+                && (result.stop == InstrStop::OutOfGas
+                    || stepped && pending_revert.is_none_or(|(frame, _)| frame != depth + 1));
+            return;
+        }
         // The same callee fails the same way when entered through different calls.
         let callers = (!result.stop.is_success()).then(|| self.callers_hash());
         self.truncate_callers(depth);
@@ -1023,7 +1070,9 @@ impl FailureProvenance {
 
     /// Returns the provenance of the finished call, if known, and starts recording the next call.
     pub fn take(&mut self) -> Option<B256> {
-        let this = std::mem::take(self);
+        let next =
+            Self { replayed_from_same_state: self.replayed_from_same_state, ..Default::default() };
+        let this = std::mem::replace(self, next);
         (!this.unknown).then_some(this.hash)
     }
 
