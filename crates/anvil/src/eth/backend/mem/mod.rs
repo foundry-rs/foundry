@@ -1524,11 +1524,15 @@ impl<N: Network> Backend<N> {
         &self.evm_env
     }
 
-    /// Impersonation can change while a mined or replayed block is executing.
+    /// Impersonation, the chain ID, the coinbase and the block gas limit can change while a mined
+    /// or replayed block is executing. The published environment keeps their live values.
     fn publish_block_env(&self, mut next: EvmEnv) {
         next.block_env.difficulty = U256::ZERO;
         let mut live = self.evm_env.write();
         next.cfg_env.disable_eip3607 = live.cfg_env.disable_eip3607;
+        next.cfg_env.chain_id = live.cfg_env.chain_id;
+        next.block_env.beneficiary = live.block_env.beneficiary;
+        next.block_env.gas_limit = live.block_env.gas_limit;
         *live = next;
     }
 
