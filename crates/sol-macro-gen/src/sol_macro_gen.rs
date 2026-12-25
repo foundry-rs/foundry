@@ -23,6 +23,7 @@ use std::{
 };
 
 use heck::ToSnakeCase;
+use toml::Value;
 
 const SERDE_ARRAY_IMPL_MAX_LEN: usize = 32;
 const SERDE_WITH_DEP: &str =
@@ -174,17 +175,7 @@ edition = "2021"
         }
 
         toml_contents.push_str("\n[dependencies]\n");
-
-        let alloy_dep = Self::get_alloy_dep(alloy_version, alloy_rev);
-        write!(toml_contents, "{alloy_dep}")?;
-
-        if all_derives {
-            let serde_dep = r#"serde = { version = "1.0", features = ["derive"] }"#;
-            write!(toml_contents, "\n{serde_dep}")?;
-            if self.instances.iter().any(|instance| instance.needs_serde_with) {
-                write!(toml_contents, "\n{SERDE_WITH_DEP}")?;
-            }
-        }
+        toml_contents.push_str(&self.crate_dependencies(alloy_version, alloy_rev, all_derives));
 
         fs::write(cargo_toml_path, toml_contents).wrap_err("Failed to write Cargo.toml")?;
 
@@ -281,9 +272,11 @@ edition = "2021"
         is_mod: bool,
         alloy_version: Option<String>,
         alloy_rev: Option<String>,
+        all_derives: bool,
     ) -> Result<()> {
         if check_cargo_toml && !is_mod {
-            self.check_cargo_toml(name, version, crate_path, alloy_version, alloy_rev)?;
+            let dependencies = self.crate_dependencies(alloy_version, alloy_rev, all_derives);
+            Self::check_cargo_toml(name, version, crate_path, &dependencies)?;
         }
 
         let mut super_contents = BINDINGS_HEADER.to_string();
@@ -343,12 +336,10 @@ edition = "2021"
     }
 
     fn check_cargo_toml(
-        &self,
         name: &str,
         version: &str,
         crate_path: &Path,
-        alloy_version: Option<String>,
-        alloy_rev: Option<String>,
+        expected_dependencies: &str,
     ) -> Result<()> {
         eyre::ensure!(crate_path.is_dir(), "Crate path must be a directory");
 
@@ -358,16 +349,17 @@ edition = "2021"
         let cargo_toml_contents =
             fs::read_to_string(cargo_toml_path).wrap_err("Failed to read Cargo.toml")?;
 
-        let name_check = format!("name = \"{name}\"");
-        let version_check = format!("version = \"{version}\"");
-        let alloy_dep_check = Self::get_alloy_dep(alloy_version, alloy_rev);
-        let serde_with_consistent =
-            !self.instances.iter().any(|instance| instance.needs_serde_with)
-                || cargo_toml_contents.contains(SERDE_WITH_DEP);
-        let toml_consistent = cargo_toml_contents.contains(&name_check)
-            && cargo_toml_contents.contains(&version_check)
-            && cargo_toml_contents.contains(&alloy_dep_check)
-            && serde_with_consistent;
+        let manifest =
+            cargo_toml_contents.parse::<toml::Table>().wrap_err("Failed to parse Cargo.toml")?;
+        let package = manifest.get("package").ok_or_eyre("Missing [package] in Cargo.toml")?;
+        let dependencies =
+            manifest.get("dependencies").ok_or_eyre("Missing [dependencies] in Cargo.toml")?;
+        let expected = expected_dependencies.parse::<toml::Table>()?;
+        let toml_consistent = package.get("name").and_then(Value::as_str) == Some(name)
+            && package.get("version").and_then(Value::as_str) == Some(version)
+            && expected.iter().all(|(name, spec)| {
+                dependencies.get(name).is_some_and(|dep| dependency_matches(name, dep, spec))
+            });
         eyre::ensure!(
             toml_consistent,
             r#"The contents of Cargo.toml do not match the expected output of the latest `sol!` version.
@@ -377,11 +369,14 @@ edition = "2021"
         Ok(())
     }
 
-    /// Returns the `alloy` dependency string for the Cargo.toml file.
-    /// If `alloy_version` is provided, it will use that version from crates.io.
-    /// If `alloy_rev` is provided, it will use that revision from the GitHub repository.
-    fn get_alloy_dep(alloy_version: Option<String>, alloy_rev: Option<String>) -> String {
-        if let Some(alloy_version) = alloy_version {
+    /// Dependency declarations shared by crate generation and consistency checks.
+    fn crate_dependencies(
+        &self,
+        alloy_version: Option<String>,
+        alloy_rev: Option<String>,
+        all_derives: bool,
+    ) -> String {
+        let mut deps = if let Some(alloy_version) = alloy_version {
             format!(
                 r#"alloy = {{ version = "{alloy_version}", features = ["sol-types", "contract"] }}"#,
             )
@@ -391,8 +386,51 @@ edition = "2021"
             )
         } else {
             r#"alloy = { version = "1.0", features = ["sol-types", "contract"] }"#.to_string()
+        };
+        if all_derives {
+            deps.push('\n');
+            deps.push_str(r#"serde = { version = "1.0", features = ["derive"] }"#);
+            if self.instances.iter().any(|instance| instance.needs_serde_with) {
+                deps.push('\n');
+                deps.push_str(SERDE_WITH_DEP);
+            }
         }
+        deps
     }
+}
+
+/// Allow additional features, but keep the dependency source and activation unchanged.
+fn dependency_matches(name: &str, actual: &Value, expected: &Value) -> bool {
+    let (Some(features), Some(required)) = (
+        actual.get("features").and_then(Value::as_array),
+        expected.get("features").and_then(Value::as_array),
+    ) else {
+        return false;
+    };
+    let default_features = |dep: &Value| {
+        // The generated 2021 edition also accepts the underscore spelling.
+        dep.get("default-features")
+            .or_else(|| dep.get("default_features"))
+            .map_or(Some(true), Value::as_bool)
+    };
+    features.iter().all(Value::is_str)
+        && required.iter().all(|feature| features.contains(feature))
+        && default_features(actual) == default_features(expected)
+        && actual.get("optional").is_none_or(|v| v.as_bool() == Some(false))
+        && actual.get("package").is_none_or(|v| v.as_str() == Some(name))
+        && [
+            "version",
+            "git",
+            "rev",
+            "branch",
+            "tag",
+            "path",
+            "registry",
+            "registry-index",
+            "workspace",
+        ]
+        .iter()
+        .all(|&key| actual.get(key) == expected.get(key))
 }
 
 /// Writes individually validated and formatted expansions without reparsing the combined output.
