@@ -490,19 +490,47 @@ impl<S: CompilerSettings> CompilerCache<S> {
         Artifact: DeserializeOwned + Send + Sync,
         F: Fn(&Path) -> bool,
     {
-        let artifacts = self
-            .files
-            .iter()
-            .filter(|(file, _)| filter(file))
-            .collect::<Vec<_>>()
+        let mut cached_artifacts = Vec::new();
+        for (file, entry) in self.files.iter().filter(|(file, _)| filter(file)) {
+            for (name, versions) in &entry.artifacts {
+                for (version, profiles) in versions {
+                    for (profile, artifact) in profiles {
+                        cached_artifacts.push((file, name, version, profile, artifact));
+                    }
+                }
+            }
+        }
+
+        let files = cached_artifacts
             .into_par_iter()
-            .filter_map(|(file, entry)| {
-                entry
-                    .read_artifact_files()
-                    .map(|files| (!files.is_empty()).then(|| (file.clone(), files)))
-                    .transpose()
+            // Large artifacts are often next to each other. Do not leave a series of them to one
+            // thread.
+            .with_max_len(1)
+            .map(|(file, name, version, profile, cached_artifact)| {
+                // One stale artifact must not evict unrelated files or profiles.
+                let Some(artifact) = cached_artifact.read_verified()? else {
+                    return Ok(None);
+                };
+                let artifact = ArtifactFile {
+                    artifact,
+                    file: cached_artifact.path.clone(),
+                    version: version.clone(),
+                    build_id: cached_artifact.build_id.clone(),
+                    profile: profile.clone(),
+                };
+                Ok(Some((file, name, artifact)))
             })
-            .collect::<Result<ArtifactsMap<_>>>()?;
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut artifacts = ArtifactsMap::new();
+        for (file, name, artifact) in files.into_iter().flatten() {
+            artifacts
+                .entry(file.clone())
+                .or_default()
+                .entry(name.clone())
+                .or_default()
+                .push(artifact);
+        }
         Ok(Artifacts(artifacts))
     }
 
@@ -670,36 +698,6 @@ impl CacheEntry {
             .map_err(SolcError::msg)?
             .as_millis() as u64;
         Ok(last_modification_date)
-    }
-
-    /// Reads all artifact files associated with the `CacheEntry`
-    ///
-    /// **Note:** all artifact file paths should be absolute.
-    #[instrument(skip_all)]
-    fn read_artifact_files<Artifact: DeserializeOwned>(
-        &self,
-    ) -> Result<BTreeMap<String, Vec<ArtifactFile<Artifact>>>> {
-        let mut artifacts = BTreeMap::new();
-        for (artifact_name, versioned_files) in &self.artifacts {
-            let mut files = Vec::with_capacity(versioned_files.len());
-            for (version, cached_artifact) in versioned_files {
-                for (profile, cached_artifact) in cached_artifact {
-                    // One stale artifact must not evict unrelated files or profiles.
-                    let Some(artifact) = cached_artifact.read_verified()? else { continue };
-                    files.push(ArtifactFile {
-                        artifact,
-                        file: cached_artifact.path.clone(),
-                        version: version.clone(),
-                        build_id: cached_artifact.build_id.clone(),
-                        profile: profile.clone(),
-                    });
-                }
-            }
-            if !files.is_empty() {
-                artifacts.insert(artifact_name.clone(), files);
-            }
-        }
-        Ok(artifacts)
     }
 
     #[instrument(skip_all)]
