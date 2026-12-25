@@ -1492,6 +1492,37 @@ Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
     assert!(!stdout.contains("symbolic depth limit exceeded"), "{stdout}");
 }
 
+// The default `max_depth` leaves room for loops with a few hundred rounds, which cost little when
+// their conditions are constant.
+#[forgetest]
+fn symbolic_default_depth_fits_constant_loops(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicConstantLoop.t.sol",
+        r#"
+contract SymbolicConstantLoop {
+    function checkArray(uint256 x) public pure {
+        uint256[] memory values = new uint256[](300);
+        for (uint256 i; i < values.length; ++i) values[i] = x ^ i;
+        assert(values[299] ^ 299 == x);
+    }
+
+    function checkArrayFails(uint256 x) public pure {
+        uint256[] memory values = new uint256[](300);
+        for (uint256 i; i < values.length; ++i) values[i] = x ^ i;
+        assert(values[299] != 7);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicConstantLoop")).assert_failure().stdout_eq(str![[r#"
+...
+[PASS] checkArray(uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[300]] checkArrayFails(uint256) ([..])
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_finds_assert_counterexample(prj: _, cmd: _) {
     prj.add_test(

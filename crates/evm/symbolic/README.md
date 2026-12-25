@@ -871,7 +871,7 @@ solver = "z3"
 # the rest of a test after a query the solver left undecided.
 # This is the overall wall-clock bound for symbolic invariant exploration.
 timeout = 30
-max_depth = 10000
+max_depth = 100000
 max_paths = 1024
 exploration_order = "bfs"
 max_solver_queries = 10000
