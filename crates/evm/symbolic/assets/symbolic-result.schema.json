@@ -95,7 +95,6 @@
       "then": {
         "properties": {
           "incomplete": { "type": "null" },
-          "counterexample": { "$ref": "#/$defs/counterexample" },
           "replay": {
             "properties": {
               "required": { "const": true },
