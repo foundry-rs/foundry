@@ -3824,6 +3824,37 @@ Ran 1 test for test/SymbolicFuzzCorpusSeed.t.sol:SymbolicFuzzCorpusSeed
 }
 
 #[forgetest_init]
+fn symbolic_seed_corpus_reports_failing_fuzz_input(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicFuzzCorpusFailure.t.sol",
+        r#"
+contract SymbolicFuzzCorpusFailure {
+    function testFuzz_rareFailure(uint256 x) public pure {
+        unchecked {
+            assert(x * 7 != 1);
+        }
+    }
+}
+"#,
+    );
+
+    cmd.args([
+        "test",
+        "--match-test",
+        "testFuzz_rareFailure",
+        "--symbolic-seed-corpus",
+        "--fuzz-corpus-dir",
+        "fuzz_corpus",
+    ])
+    .assert_failure()
+    .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: calldata=0x[..] args=[49625181101706940895816136432294817651401421999560241731196107431962769845687 [4.962e76]]] testFuzz_rareFailure(uint256) (runs: [..], [AVG_GAS])
+...
+"#]]);
+}
+
+#[forgetest_init]
 fn symbolic_seed_corpus_is_best_effort_for_symbolic_incomplete(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicFuzzCorpusBestEffort.t.sol",
