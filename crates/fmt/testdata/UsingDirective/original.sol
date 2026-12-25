@@ -21,3 +21,4 @@ using UsingExampleLibrary for mapping(address owner => mapping(address spender =
 using {add, sub} for /** d */ mapping(address => uint256);
 using {add, sub} for /* a
  b */ mapping(address => uint256);
+using {addLiquidity, removeLiquidity, swapExactTokens, quoteExact} for /* note */ mapping(address => uint256);

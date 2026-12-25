@@ -320,11 +320,18 @@ impl<'ast> State<'_, 'ast> {
             let boxed = is_mapping_ty(ty);
             if boxed {
                 // Inside the box, a comment before the type moves the break of the box on the
-                // next run. Print it first and glue it to the type. The never-break before it
-                // keeps its line breaks out of the measure of a library list, and the one after
-                // it keeps the type on the last line of the comment.
-                if self.peek_comment_before(ty.span.lo()).is_some() {
-                    self.neverbreak();
+                // next run. Print it first and glue it to the type; the never-break after it
+                // keeps the type on the last line of the comment. A comment that prints on more
+                // than one line also gets a never-break before it. Without it, the line breaks
+                // of the comment count for a library list and split it. A comment on one line
+                // stays in that measure, so a list that does not fit with it still breaks.
+                let multi_line = self
+                    .peek_comment_before(ty.span.lo())
+                    .map(|cmnt| cmnt.is_doc || cmnt.lines.len() > 1);
+                if let Some(multi_line) = multi_line {
+                    if multi_line {
+                        self.neverbreak();
+                    }
                     self.print_comments(
                         ty.span.lo(),
                         CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
