@@ -1190,7 +1190,7 @@ fn parse_broadcast_results<N: Network>(
                     CallKind::Call => BroadcastTxType::Call,
                     CallKind::Create => BroadcastTxType::Create,
                     CallKind::Create2 => BroadcastTxType::Create2,
-                    _ => bail!("invalid tx type"),
+                    kind => bail!("unsupported broadcast transaction type {kind}"),
                 },
                 contractAddress: tx.contract_address.unwrap_or_default(),
                 success: receipt.status(),
@@ -1798,7 +1798,7 @@ mod tests {
         // Without a type filter, a recorded call kind without a `BroadcastTxType` is an error.
         let all = getBroadcasts_1Call { contractName: "Counter".to_owned(), chainId: 31337 };
         let err = all.apply_context(&mut cheats).unwrap_err();
-        assert_eq!(err.to_string(), "invalid tx type");
+        assert_eq!(err.to_string(), "unsupported broadcast transaction type STATICCALL");
 
         stdfs::remove_dir_all(root).unwrap();
     }
