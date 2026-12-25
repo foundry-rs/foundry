@@ -2339,6 +2339,16 @@ true}]}"#;
                 req => panic!("unexpected request: {req:?}"),
             }
         }
+
+        // A value of the wrong type is still an error.
+        for (method, params) in [
+            ("eth_feeHistory", r#""0x1","latest","x""#.to_string()),
+            ("ots_hasCode", format!(r#"{address},"x""#)),
+            ("debug_traceTransaction", format!(r#""{}","x""#, B256::ZERO)),
+        ] {
+            let s = format!(r#"{{"method":"{method}","params":[{params}]}}"#);
+            assert!(serde_json::from_str::<EthRequest>(&s).is_err(), "{s}");
+        }
     }
 
     #[test]
