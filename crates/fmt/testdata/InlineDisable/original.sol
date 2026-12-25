@@ -628,3 +628,18 @@ function mixedCommentInOpenDisabledRegion(I c) {
         // forgefmt: disable-end
     } catch {}
 }
+
+contract DisabledLineKeepsIndent {
+    /// @notice The owner.
+    address   public owner; // forgefmt: disable-line
+
+    // a comment
+    uint256   a; // forgefmt: disable-line
+    uint256 b;
+    uint256   c; // forgefmt: disable-line
+
+    function f() external {
+        // a comment
+        g(  ); // forgefmt: disable-line
+    }
+}

@@ -450,8 +450,16 @@ impl<'sess> State<'sess, '_> {
         if self.inline_config.is_disabled(span) && self.copied.is_some_and(|c| c.contains(span)) {
             return true;
         }
-        let cursor_span = self.cursor.span(span.hi());
+        let mut cursor_span = self.cursor.span(span.hi());
         if self.inline_config.is_disabled(cursor_span) {
+            // A hardbreak indents the line that the copy starts. Skip the source whitespace before
+            // the span, or each run adds the source indent to the printed one.
+            if self.is_bol_after_hardbreak()
+                && let Some(snip) = self.snippet(cursor_span)
+            {
+                let ws_len = snip.len() - snip.trim_start().len();
+                cursor_span = cursor_span.with_lo(cursor_span.lo() + BytePos(ws_len as u32));
+            }
             self.print_span_cold(cursor_span);
             return true;
         }
