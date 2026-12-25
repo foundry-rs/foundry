@@ -9913,6 +9913,132 @@ Suite result: FAILED. 10 passed; 12 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// An account at a symbolic address emits logs as that address, so an expectation on a concrete
+// address sees them where the two addresses are equal.
+#[forgetest_init]
+fn symbolic_accounts_act_as_their_symbolic_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicActor.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Actor {
+    event Acted();
+
+    function act() external {
+        emit Acted();
+    }
+}
+
+contract SymbolicActor is Test {
+    event Acted();
+
+    address constant KNOWN = address(0x12345678);
+
+    bytes code = type(Actor).runtimeCode;
+    // Computed before the run, which does not know that the address is a hash.
+    address predicted =
+        vm.computeCreate2Address(bytes32(uint256(5)), keccak256(type(Actor).creationCode), address(this));
+
+    function etched(address account) internal returns (Actor) {
+        // Not a precompile or an account that the run knows.
+        vm.assume(uint160(account) > type(uint16).max && uint160(account) < type(uint64).max);
+        vm.etch(account, code);
+        return Actor(account);
+    }
+
+    function checkExpectedEmitter(address account) public {
+        Actor actor = etched(account);
+        vm.expectEmit(account);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkForbiddenEmitter(address account) public {
+        Actor actor = etched(account);
+        vm.expectEmit(KNOWN, 0);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkRecordedEmitter(address account) public {
+        Actor actor = etched(account);
+        vm.recordLogs();
+        actor.act();
+        assert(vm.getRecordedLogs()[0].emitter != KNOWN);
+    }
+
+    function knownLogsJson() internal pure returns (string memory) {
+        return string.concat(
+            '[{"topics":["',
+            vm.toString(Acted.selector),
+            '"],"data":"0x","emitter":"',
+            vm.toString(KNOWN),
+            '"}]'
+        );
+    }
+
+    function checkRecordedEmitterJson(address account) public {
+        Actor actor = etched(account);
+        vm.recordLogs();
+        actor.act();
+        assert(keccak256(bytes(vm.getRecordedLogsJson())) != keccak256(bytes(knownLogsJson())));
+    }
+
+    function checkRecordedEmitterJsonFixedLater(address account) public {
+        Actor actor = etched(account);
+        vm.recordLogs();
+        actor.act();
+        vm.assume(account == KNOWN);
+        assert(keccak256(bytes(vm.getRecordedLogsJson())) == keccak256(bytes(knownLogsJson())));
+    }
+
+    // No hash is as small as KNOWN.
+    function checkCreatedEmitter(bytes32 salt) public {
+        Actor actor = new Actor{salt: salt}();
+        vm.expectEmit(address(actor));
+        emit Acted();
+        actor.act();
+        vm.expectEmit(KNOWN, 0);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkForbiddenCreatedEmitter(bytes32 salt) public {
+        bytes32 codeHash = keccak256(type(Actor).creationCode);
+        address known = vm.computeCreate2Address(bytes32(uint256(5)), codeHash, address(this));
+        Actor actor = new Actor{salt: salt}();
+        vm.expectEmit(known, 0);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkForbiddenPredictedEmitter(bytes32 salt) public {
+        Actor actor = new Actor{salt: salt}();
+        vm.expectEmit(predicted, 0);
+        emit Acted();
+        actor.act();
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("^SymbolicActor$"))).failure().stdout_eq(str![[r#"
+...
+Ran 8 tests for test/SymbolicActor.t.sol:SymbolicActor
+[PASS] checkCreatedEmitter(bytes32) ([METRICS])
+[PASS] checkExpectedEmitter(address) ([METRICS])
+[FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0x9dd115c90000000000000000000000000000000000000000000000000000000000000005 args=[0x0000000000000000000000000000000000000000000000000000000000000005]] checkForbiddenCreatedEmitter(bytes32) ([METRICS])
+[FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0xd91f9d7e0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkForbiddenEmitter(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkForbiddenPredictedEmitter(bytes32) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x51f616ae0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkRecordedEmitter(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getRecordedLogsJson emitter] checkRecordedEmitterJson(address) ([METRICS])
+[PASS] checkRecordedEmitterJsonFixedLater(address) ([METRICS])
+Suite result: FAILED. 3 passed; 5 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // `setUp` runs concretely, where the `svm.*` helpers have no code, so a `setUp` that calls one
 // fails with a reason that says so, while a `setUp` that fails without calling one keeps its
 // reason.

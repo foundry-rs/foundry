@@ -1751,7 +1751,7 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::ContinueData(if selector == getRecordedLogsCall::SELECTOR {
                     recorded_logs_return_data(&mut self.cx, logs)
                 } else {
-                    recorded_logs_json_return_data(&mut self.cx, logs)?
+                    recorded_logs_json_return_data(&mut self.cx, state, logs)?
                 }))
             }
             expectRevert_0Call::SELECTOR

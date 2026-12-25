@@ -990,7 +990,8 @@ impl PathState {
                         .collect();
                     let data_len = SymExpr::constant(cx, U256::from(log.data.len()));
                     let data = SymBytes::concrete(cx, log.data.to_vec());
-                    SymbolicLog::new(topics, data_len, data, log.emitter)
+                    let emitter = SymExpr::constant(cx, address_word(log.emitter));
+                    SymbolicLog::new(topics, data_len, data, emitter)
                 })
                 .collect();
             self.recorded_logs = Some(logs);
@@ -2591,7 +2592,8 @@ pub(crate) struct SymbolicLog {
     topics: Arc<[SymExpr]>,
     data_len: SymExpr,
     data: SymBytes,
-    emitter: Address,
+    /// Address word of the account that emitted the log.
+    emitter: SymExpr,
 }
 
 impl SymbolicLog {
@@ -2599,23 +2601,17 @@ impl SymbolicLog {
         topics: Vec<SymExpr>,
         data_len: SymExpr,
         data: SymBytes,
-        emitter: Address,
+        emitter: SymExpr,
     ) -> Self {
         Self { topics: topics.into(), data_len, data, emitter }
     }
 
-    pub(crate) fn into_parts(self) -> (Arc<[SymExpr]>, SymExpr, SymBytes, Address) {
+    pub(crate) fn into_parts(self) -> (Arc<[SymExpr]>, SymExpr, SymBytes, SymExpr) {
         (self.topics, self.data_len, self.data, self.emitter)
     }
 
     pub(crate) fn has_topics(&self) -> bool {
         !self.topics.is_empty()
-    }
-
-    pub(crate) fn remap_emitter(&mut self, from: Address, to: Address) {
-        if self.emitter == from {
-            self.emitter = to;
-        }
     }
 }
 
@@ -3179,7 +3175,7 @@ impl ExpectedEmit {
     ) -> Option<SymBoolExpr> {
         let mut conditions = Vec::new();
         if let Some(expected_emitter) = &self.emitter {
-            conditions.push(expected_emitter.address_match_condition(cx, actual.emitter));
+            conditions.push(expected_emitter.same_address_condition(cx, &actual.emitter));
         }
         // Like Forge, logs with different topic counts never match.
         if template.topics.len() != actual.topics.len() {

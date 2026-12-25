@@ -346,9 +346,7 @@ pub(crate) fn recorded_logs_return_data(cx: &mut SymCx, logs: Vec<SymbolicLog>) 
                     elements: vec![
                         SymbolicAbiValue::Array { elements: topics },
                         SymbolicAbiValue::Bytes { len: data_len, bytes: data },
-                        SymbolicAbiValue::Address {
-                            word: SymExpr::constant(cx, address_word(emitter)),
-                        },
+                        SymbolicAbiValue::Address { word: emitter },
                     ],
                 }
             })
@@ -360,6 +358,7 @@ pub(crate) fn recorded_logs_return_data(cx: &mut SymCx, logs: Vec<SymbolicLog>) 
 
 pub(crate) fn recorded_logs_json_return_data(
     cx: &mut SymCx,
+    state: &PathState,
     logs: Vec<SymbolicLog>,
 ) -> Result<SymReturnData, SymbolicError> {
     let mut bytes = Vec::new();
@@ -390,8 +389,11 @@ pub(crate) fn recorded_logs_json_return_data(
             push_hex_byte(cx, &mut bytes, byte);
         }
 
+        let emitter = state
+            .constrained_word(cx, &emitter)
+            .ok_or(SymbolicError::Unsupported("symbolic vm.getRecordedLogsJson emitter"))?;
         push_ascii(cx, &mut bytes, "\",\"emitter\":\"");
-        push_ascii(cx, &mut bytes, &format!("{emitter}"));
+        push_ascii(cx, &mut bytes, &word_to_address(emitter).to_string());
         push_ascii(cx, &mut bytes, "\"}");
     }
     push_ascii(cx, &mut bytes, "]");
