@@ -4187,10 +4187,17 @@ impl EthApi<FoundryNetwork> {
     /// Handler for ETH RPC call: `eth_newFilter`
     pub async fn new_filter(&self, filter: Filter) -> Result<String> {
         rpc_info!("eth_newFilter");
+        // Mining publishes a block and notifies its listeners under the mining lock. Take the
+        // listener and the head under that lock, so the historic query covers the blocks up to
+        // `best` and the listener reports each later block exactly once.
+        let (blocks, best) = {
+            let _mining = self.backend.lock_mining().await;
+            (self.new_block_notifications(), self.backend.best_number())
+        };
         // Valid future ranges have no historic logs to seed yet.
         let historic = match filter.block_option.get_from_block() {
             Some(BlockNumber::Number(from))
-                if *from > self.backend.best_number()
+                if *from > best
                     && filter.block_option.get_to_block().is_none_or(|to| {
                         to.is_latest() || to.as_number().is_some_and(|to| to >= *from)
                     }) =>
@@ -4203,11 +4210,11 @@ impl EthApi<FoundryNetwork> {
             {
                 vec![]
             }
-            Some(_) => self.backend.logs(filter.clone()).await?,
+            Some(_) => self.backend.logs_at(filter.clone(), best).await?,
             None => vec![],
         };
         let filter = EthFilter::Logs(Box::new(LogsFilter {
-            blocks: self.new_block_notifications(),
+            blocks,
             storage: self.storage_info(),
             filter: FilteredParams::new(Some(filter)),
             historic: Some(historic),

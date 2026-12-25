@@ -21,7 +21,7 @@ use alloy_provider::{
     ext::{DebugApi, TxPoolApi},
 };
 use alloy_rpc_types::{
-    AccountInfo, BlockId, BlockNumberOrTag, Filter, Index,
+    AccountInfo, BlockId, BlockNumberOrTag, Filter, Index, Log,
     anvil::Forking,
     request::{TransactionInput, TransactionRequest},
     state::EvmOverrides,
@@ -78,6 +78,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Notify;
 
 #[cfg(feature = "optimism")]
 use foundry_evm_hardforks::OpHardfork;
@@ -4903,6 +4904,62 @@ async fn test_fork_logs_cache_ignores_filter_set_order() {
 
     provider.get_logs(&filter.topic1(topics)).await.unwrap();
     assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fork_new_filter_reports_block_mined_during_historic_query() {
+    let (origin_api, origin_handle) = spawn(NodeConfig::test()).await;
+    origin_api.mine_one().await.unwrap();
+
+    // The proxy holds `eth_getLogs`, so the historic query of the filter waits on the fork.
+    let client = reqwest::Client::new();
+    let origin_url = origin_handle.http_endpoint();
+    let reached = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let router = Router::new().route(
+        "/",
+        post({
+            let (reached, resume) = (reached.clone(), resume.clone());
+            move |Json(request): Json<Value>| {
+                let client = client.clone();
+                let origin_url = origin_url.clone();
+                let (reached, resume) = (reached.clone(), resume.clone());
+                async move {
+                    if request["method"] == "eth_getLogs" {
+                        reached.notify_one();
+                        resume.notified().await;
+                    }
+                    Json(forward_rpc(&client, origin_url, &request).await)
+                }
+            }
+        }),
+    );
+    let (endpoint, _proxy) = serve_router(router).await;
+    let (api, handle) = spawn(fork_of(endpoint)).await;
+    let provider = handle.http_provider();
+    let sender = handle.dev_wallets().next().unwrap().address();
+
+    let install = api.new_filter(Filter::new().from_block(0));
+    let mine = async {
+        reached.notified().await;
+        // The init code is `PUSH1 0 PUSH1 0 LOG0 STOP`, so the block has one log.
+        let tx =
+            TransactionRequest::default().from(sender).with_deploy_code(bytes!("60006000a000"));
+        let receipt = send_tx_and_wait(&provider, tx).await;
+        resume.notify_one();
+        receipt
+    };
+    let (filter_id, receipt) = tokio::join!(install, mine);
+    let logs = receipt.inner.inner.logs();
+    assert_eq!(logs.len(), 1);
+
+    // The historic query does not cover the block, so the filter reports its log once.
+    let changes = async |id: String| {
+        provider.client().request::<_, Vec<Log>>("eth_getFilterChanges", (id,)).await.unwrap()
+    };
+    let filter_id = filter_id.unwrap();
+    assert_eq!(changes(filter_id.clone()).await, logs);
+    assert!(changes(filter_id).await.is_empty());
 }
 
 #[test]

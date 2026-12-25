@@ -740,11 +740,22 @@ where
 
     /// Returns the logs according to the filter
     pub async fn logs(&self, filter: Filter) -> Result<Vec<Log>, BlockchainError> {
+        self.logs_at(filter, self.best_number()).await
+    }
+
+    /// Returns the logs according to the filter, resolving its block range against the head
+    /// `best`.
+    ///
+    /// Blocks mined after `best` was read are not part of the result.
+    pub(crate) async fn logs_at(
+        &self,
+        filter: Filter,
+        best: u64,
+    ) -> Result<Vec<Log>, BlockchainError> {
         trace!(target: "backend", "get logs [{:?}]", filter);
         if let Some(hash) = filter.get_block_hash() {
             self.logs_for_block(filter, hash).await
         } else {
-            let best = self.best_number();
             let to_block = self
                 .convert_block_number_at(filter.block_option.get_to_block().copied(), best)
                 .min(best);
