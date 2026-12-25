@@ -565,10 +565,6 @@ impl<N: Network, B: ForkBlockEnv> BackendHandler<N, B> {
                 }
             }
             BackendRequest::BlockHash(number, sender) => {
-                if self.block_anchor.is_some_and(|anchor| number > anchor.number) {
-                    let _ = sender.send(Ok(B256::ZERO));
-                    return;
-                }
                 let hash = self
                     .pinned_block_hashes
                     .get(&(self.block_generation, number))
@@ -1716,8 +1712,8 @@ pub struct SharedBackend<N: Network = AnyNetwork, B: Serialize + Clone = serde_j
 
     /// The mode for the `SharedBackend` to block in place or not
     blocking_mode: BlockingMode,
-    /// Whether this backend is pinned to an immutable exact fork identity.
-    exact: bool,
+    /// The immutable root of an exact fork, which this backend is pinned to.
+    anchor: Option<ForkBlock>,
     /// Whether simulations are wanted, shared with the handler.
     access_list_gate: Arc<AccessListGate>,
     /// Cache writes sent to the handler and not applied yet, shared with it. Reads serve cached
@@ -1791,7 +1787,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
         );
         let blocking_mode = Default::default();
         let shared =
-            Self { backend, cache, blocking_mode, exact: false, access_list_gate, pending_writes };
+            Self { backend, cache, blocking_mode, anchor: None, access_list_gate, pending_writes };
         (shared, handler)
     }
 
@@ -1846,9 +1842,14 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
             Arc::clone(&access_list_gate),
             Arc::clone(&pending_writes),
         );
-        let blocking_mode = Default::default();
-        let shared =
-            Self { backend, cache, blocking_mode, exact: true, access_list_gate, pending_writes };
+        let shared = Self {
+            backend,
+            cache,
+            blocking_mode: Default::default(),
+            anchor: Some(anchor),
+            access_list_gate,
+            pending_writes,
+        };
         Ok((shared, handler))
     }
 
@@ -1858,7 +1859,7 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
             backend: self.backend.clone(),
             cache: self.cache.clone(),
             blocking_mode: mode,
-            exact: self.exact,
+            anchor: self.anchor,
             access_list_gate: Arc::clone(&self.access_list_gate),
             pending_writes: Arc::clone(&self.pending_writes),
         }
@@ -1876,7 +1877,10 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
 
     /// Updates the pinned block to fetch data from
     pub fn set_pinned_block(&self, block: impl Into<BlockId>) -> eyre::Result<()> {
-        eyre::ensure!(!self.exact, "exact fork backends must be replaced instead of re-pinned");
+        eyre::ensure!(
+            self.anchor.is_none(),
+            "exact fork backends must be replaced instead of re-pinned"
+        );
         let req = BackendRequest::SetPinnedBlock(block.into());
         self.backend.unbounded_send(req).map_err(|e| eyre::eyre!("{:?}", e))
     }
@@ -1995,6 +1999,10 @@ impl<N: Network, B: ForkBlockEnv> SharedBackend<N, B> {
     }
 
     fn do_get_block_hash(&self, number: u64) -> DatabaseResult<B256> {
+        if self.anchor.is_some_and(|anchor| number > anchor.number) && !self.backend.is_closed() {
+            // The fork has no such block. Once the handler is gone, all reads have to fail.
+            return Ok(B256::ZERO);
+        }
         self.blocking_mode.run(|| {
             let (sender, rx) = oneshot_channel();
             let req = BackendRequest::BlockHash(number, sender);
@@ -3534,6 +3542,15 @@ mod tests {
         assert!(matches!(account, Err(DatabaseError::Send(_))), "{account:?}");
         assert!(matches!(slot, Err(DatabaseError::Send(_))), "{slot:?}");
         assert_eq!(backend.pending_writes.load(Ordering::Acquire), 0);
+
+        // Also the hash of a block that the fork does not have.
+        let db = BlockchainDb::new(rpc.exact_meta(ANCHOR), None);
+        let anchor = ForkBlock::new(10, ANCHOR);
+        let (backend, handler) =
+            SharedBackend::new_with_anchor(rpc.provider(), db, anchor).unwrap();
+        drop(handler);
+        let hash = backend.block_hash(11);
+        assert!(matches!(hash, Err(DatabaseError::Send(_))), "{hash:?}");
     }
 
     /// A read after `set_provider` does not wait for a fetch in flight on the previous endpoint,
