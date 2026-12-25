@@ -3466,6 +3466,10 @@ pub(crate) struct SymbolicWorldState {
     destroyed_accounts: HashSet<Address>,
     pending_selfdestructs: HashSet<Address>,
     arbitrary_storage_accounts: HashMap<Address, bool>,
+    /// The members of `arbitrary_storage_accounts` that the run marked with
+    /// `vm.setArbitraryStorage`. Like the rest of Forge's cheatcode state, the marks stay across
+    /// reverts.
+    arbitrary_storage_test_accounts: HashSet<Address>,
     arbitrary_storage_copies: HashMap<Address, Address>,
     arbitrary_storage_all: bool,
     zero_init_symbolic_storage: bool,
@@ -3537,6 +3541,9 @@ pub(crate) struct SymbolicWorldState {
     /// contract where the world cannot clear the ring as Forge does. Reverts and snapshot restores
     /// clear it with the rest of the world.
     eip2935_history_unknown: bool,
+    /// Set once the run cooled storage slots, also in code that reverted. Forge draws for a cold
+    /// slot even where a write left it at zero.
+    cooled_slots: bool,
 }
 
 /// Storage slots that a condition on their reads covers.
@@ -3948,7 +3955,12 @@ impl SymbolicWorld {
         }
         Ok(assignments
             .into_iter()
-            .map(|((address, slot), value)| SymbolicStorageAssignment { address, slot, value })
+            .map(|((address, slot), value)| SymbolicStorageAssignment {
+                address,
+                slot,
+                value,
+                marked_in_test: self.arbitrary_storage_test_accounts.contains(&address),
+            })
             .collect())
     }
 
@@ -4359,6 +4371,7 @@ impl SymbolicWorld {
         move_account_entry(&mut state.code_cache, representative, to);
         move_account_entry(&mut state.nonces, representative, to);
         move_account_entry(&mut state.arbitrary_storage_accounts, representative, to);
+        move_account_member(&mut state.arbitrary_storage_test_accounts, representative, to);
         move_account_entry(&mut state.arbitrary_storage_copies, representative, to);
         for source in state.arbitrary_storage_copies.values_mut() {
             if *source == representative
@@ -5114,6 +5127,33 @@ impl SymbolicWorld {
         self.enable_arbitrary_storage(address, false);
     }
 
+    /// Makes the storage of `address` arbitrary as `vm.setArbitraryStorage` does, or returns
+    /// `false` where this world cannot tell which slots Forge draws for: Forge forgets the values
+    /// it drew for the account before, and draws where a cooled slot holds zero.
+    pub(crate) fn mark_arbitrary_storage(&mut self, address: Address, overwrite: bool) -> bool {
+        if self.may_have_arbitrary_storage(address)
+            || self.arbitrary_storage_copies.values().any(|source| *source == address)
+            || self.cooled_slots
+        {
+            return false;
+        }
+        self.insert_test_arbitrary_storage(address, overwrite);
+        true
+    }
+
+    fn insert_test_arbitrary_storage(&mut self, address: Address, overwrite: bool) {
+        self.enable_arbitrary_storage(address, overwrite);
+        let state = Arc::make_mut(&mut self.state);
+        state.arbitrary_storage_test_accounts.insert(address);
+        // Forge no longer treats the slots that `vm.store` wrote before as explicit.
+        state.explicit_slots.retain(|mark| mark.address != address);
+    }
+
+    /// Records that a cheatcode cooled storage slots.
+    pub(crate) fn mark_cooled_slots(&mut self) {
+        Arc::make_mut(&mut self.state).cooled_slots = true;
+    }
+
     /// Returns whether a storage read of `address` may draw an arbitrary value.
     pub(crate) fn may_have_arbitrary_storage(&self, address: Address) -> bool {
         self.arbitrary_storage_all
@@ -5136,10 +5176,20 @@ impl SymbolicWorld {
         }
     }
 
-    /// Keeps the first concrete slot reads, the explicit and untracked slots, and the cached
-    /// slots of `other`, a world a revert discarded. Forge keeps the values those reads drew
-    /// cached and the explicit slots marked, but drops the draws the reads saved in its journal.
+    /// Keeps the first concrete slot reads, the explicit and untracked slots, the cached slots,
+    /// and the accounts that `vm.setArbitraryStorage` marked in `other`, a world a revert
+    /// discarded. Forge keeps the values those reads drew cached and the explicit slots marked,
+    /// but drops the draws the reads saved in its journal.
     fn keep_concrete_slot_symbols_from(&mut self, other: &SymbolicWorldState) {
+        if other.cooled_slots && !self.cooled_slots {
+            self.mark_cooled_slots();
+        }
+        for address in &other.arbitrary_storage_test_accounts {
+            if !self.arbitrary_storage_test_accounts.contains(address) {
+                let overwrite = other.arbitrary_storage_accounts[address];
+                self.insert_test_arbitrary_storage(*address, overwrite);
+            }
+        }
         let untracked_journal =
             !self.untracked_slots.is_empty() || !other.untracked_slots.is_empty();
         // A settled alias moves or drops slots, so an equal count does not mean the same slots.

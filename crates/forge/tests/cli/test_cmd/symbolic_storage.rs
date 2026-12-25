@@ -3262,6 +3262,198 @@ contract SymbolicStorageReplay {
     assert_eq!(replayed, 3);
 }
 
+// `vm.setArbitraryStorage` in a test marks storage from there on, as in Forge: slots that the test
+// wrote before keep their values without `overwrite`, and a revert or a restored snapshot does not
+// undo the mark. Where Forge may draw again for a slot that already has a value, the run is
+// incomplete.
+#[forgetest_init]
+fn symbolic_arbitrary_storage_marked_in_test(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicStorageMark.t.sol",
+        r#"
+interface Vm {
+    function computeCreateAddress(address deployer, uint256 nonce) external pure returns (address);
+    function cool(address target) external;
+    function getNonce(address account) external view returns (uint64);
+    function revertToState(uint256 id) external returns (bool);
+    function setArbitraryStorage(address target) external;
+    function setArbitraryStorage(address target, bool overwrite) external;
+    function snapshotState() external returns (uint256);
+    function store(address target, bytes32 slot, bytes32 value) external;
+}
+
+contract Counter {
+    uint256 public count;
+    mapping(address => uint256) public balances;
+
+    function set(uint256 value) external {
+        count = value;
+    }
+}
+
+abstract contract SymbolicStorageMark {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    Counter counter;
+
+    function setUp() public {
+        counter = new Counter();
+    }
+
+    function markAndRevert(bool overwrite) external {
+        vm.setArbitraryStorage(address(counter), overwrite);
+        revert();
+    }
+}
+
+contract SymbolicStorageMarkFail is SymbolicStorageMark {
+    function checkValue() public {
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.count() != 7);
+    }
+
+    function checkMappingValue(address who) public {
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.balances(who) != 7);
+    }
+
+    function checkOverwrittenValue() public {
+        counter.set(5);
+        vm.setArbitraryStorage(address(counter), true);
+        assert(counter.count() != 7);
+    }
+
+    // The mark in the call that reverts also lets `count` be drawn over the stored value.
+    function checkOverwrittenStore() public {
+        vm.store(address(counter), 0, bytes32(uint256(5)));
+        try this.markAndRevert(true) {} catch {}
+        assert(counter.count() != 7);
+    }
+
+    function checkLaterContract() public {
+        address later = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+        vm.setArbitraryStorage(later);
+        counter = new Counter();
+        assert(address(counter) == later);
+        assert(counter.count() != 7);
+    }
+
+    function checkMarkSurvivesRevert() public {
+        try this.markAndRevert(false) {} catch {}
+        assert(counter.count() == 0);
+    }
+
+    function checkMarkSurvivesSnapshot() public {
+        uint256 id = vm.snapshotState();
+        vm.setArbitraryStorage(address(counter));
+        vm.revertToState(id);
+        assert(counter.count() == 0);
+    }
+}
+
+contract SymbolicStorageMarkPass is SymbolicStorageMark {
+    function checkEarlierWrite(uint256 value) public {
+        counter.set(value);
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.count() == value);
+    }
+
+    function checkEarlierStore(uint256 value) public {
+        vm.store(address(counter), 0, bytes32(value));
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.count() == value);
+    }
+
+    function checkLaterWrite(uint256 value) public {
+        vm.setArbitraryStorage(address(counter));
+        counter.set(value);
+        assert(counter.count() == value);
+    }
+
+    function checkOneValuePerSlot(address a, address b) public {
+        vm.setArbitraryStorage(address(counter));
+        if (a == b) assert(counter.balances(a) == counter.balances(b));
+    }
+}
+
+contract SymbolicStorageMarkIncomplete is SymbolicStorageMark {
+    function checkSecondMark() public {
+        vm.setArbitraryStorage(address(counter), true);
+        uint256 value = counter.count();
+        vm.setArbitraryStorage(address(counter), true);
+        assert(counter.count() == value);
+    }
+
+    function checkCooledSlot() public {
+        counter.set(0);
+        vm.cool(address(counter));
+        vm.setArbitraryStorage(address(counter));
+        assert(counter.count() == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicStorageMarkFail")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 7 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkFail
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLaterContract() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMappingValue(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMarkSurvivesRevert() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkMarkSurvivesSnapshot() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOverwrittenStore() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOverwrittenValue() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkValue() ([METRICS])
+Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    let replayed = replay_artifacts(
+        &prj,
+        &mut cmd,
+        "test_SymbolicStorageMark_t_sol_SymbolicStorageMarkFail",
+        str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] check[..] ([GAS])
+...
+"#]],
+    );
+    assert_eq!(replayed, 7);
+
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicStorageMarkPass")))
+        .success()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkPass
+[PASS] checkEarlierStore(uint256) ([METRICS])
+[PASS] checkEarlierWrite(uint256) ([METRICS])
+[PASS] checkLaterWrite(uint256) ([METRICS])
+[PASS] checkOneValuePerSlot(address,address) ([METRICS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+    assert_symbolic(cmd.forge_fuse().args(symbolic_contract("SymbolicStorageMarkIncomplete")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicStorageMark.t.sol:SymbolicStorageMarkIncomplete
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary, or after vm.cool, not modeled] checkCooledSlot() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.setArbitraryStorage of storage that is already arbitrary, or after vm.cool, not modeled] checkSecondMark() ([METRICS])
+Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    // A Solidity test would draw random values after the mark.
+    cmd.forge_fuse()
+        .args(["test", "--symbolic", "--emit-regression", "--mt", "checkValue"])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+...
+Warning: Skipping regression test for checkValue(): a Solidity test cannot choose the values of storage that the test makes arbitrary
+...
+"#]]);
+}
+
 // Two members of a struct in a mapping, `keccak(key, slot)` and `keccak(key', slot) + 1`, do not
 // alias when `key'` is the same value as `key` in another expression, here a masked copy.
 // A nested entry `keccak(id, keccak(key, root) + 1)` does not alias a top-level entry

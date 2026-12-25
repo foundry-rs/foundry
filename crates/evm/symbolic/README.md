@@ -737,6 +737,14 @@ token balances, token allowances, and oracle prices. Do not blanket-mark the
 invariant harness or protocol state as arbitrary; that can create unreachable
 states and counterexamples that concrete replay rejects.
 
+A test may also call the cheatcode itself. As in Forge, slots that the test wrote
+before keep their values without `overwrite`, and the storage stays arbitrary
+when the call that marked it reverts. Marking storage that is already arbitrary,
+or marking any storage after `vm.cool` or `vm.coolSlot`, reports incomplete, and
+so does the cheatcode with `symbolic.storage_layout = "generic"`.
+Counterexamples that depend on `svm.enableSymbolicStorage` do not replay, so
+prefer `vm.setArbitraryStorage`.
+
 Replay uses the storage values of the solver model at the slots observed during
 symbolic execution, for single-call tests and invariant sequences alike. On
 arbitrary-storage accounts, a value is used only where concrete arbitrary storage

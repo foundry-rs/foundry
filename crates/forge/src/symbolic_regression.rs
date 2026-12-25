@@ -59,6 +59,14 @@ pub(crate) fn emit_symbolic_regressions(
             )?;
             continue;
         }
+        if artifact.storage.iter().any(|assignment| assignment.marked_in_test) {
+            sh_warn!(
+                "Skipping regression test for {}: a Solidity test cannot choose the values of \
+                 storage that the test makes arbitrary",
+                artifact.test.test
+            )?;
+            continue;
+        }
         let key = (
             artifact.test.contract.clone(),
             artifact.test.test.clone(),
