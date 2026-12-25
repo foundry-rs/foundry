@@ -2,7 +2,7 @@ note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code siz
    ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
    │
 LL │ ┏     modifier multipleBeforePlaceholder() {
-LL │ ┃         checkPublic(msg.sender); // These should become _multipleBeforePlaceholderBefore()
+LL │ ┃         checkPublic(msg.sender); // These should become _multipleBeforePlaceholder()
 LL │ ┃         checkPrivate(msg.sender);
 LL │ ┃         checkInternal(msg.sender);
 LL │ ┃         _;
@@ -13,11 +13,11 @@ LL │ ┃     }
 help: wrap modifier logic to reduce code size
    ╭╴
 LL ±     modifier multipleBeforePlaceholder() {
-LL +         _multipleBeforePlaceholderBefore();
+LL +         _multipleBeforePlaceholder();
 LL +         _;
 LL +     }
 LL + 
-LL +     function _multipleBeforePlaceholderBefore() internal {
+LL +     function _multipleBeforePlaceholder() internal {
 LL +         checkPublic(msg.sender);
 LL +         checkPrivate(msg.sender);
 LL +         checkInternal(msg.sender);
@@ -29,7 +29,7 @@ note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code siz
    │
 LL │ ┏     modifier multipleAfterPlaceholder() {
 LL │ ┃         _;
-LL │ ┃         checkPublic(msg.sender); // These should become _multipleAfterPlaceholderAfter()
+LL │ ┃         checkPublic(msg.sender); // These should become _multipleAfterPlaceholder()
 LL │ ┃         checkPrivate(msg.sender);
 LL │ ┃         checkInternal(msg.sender);
 LL │ ┃     }
@@ -40,10 +40,10 @@ help: wrap modifier logic to reduce code size
    ╭╴
 LL ±     modifier multipleAfterPlaceholder() {
 LL +         _;
-LL +         _multipleAfterPlaceholderAfter();
+LL +         _multipleAfterPlaceholder();
 LL +     }
 LL + 
-LL +     function _multipleAfterPlaceholderAfter() internal {
+LL +     function _multipleAfterPlaceholder() internal {
 LL +         checkPublic(msg.sender);
 LL +         checkPrivate(msg.sender);
 LL +         checkInternal(msg.sender);
@@ -86,7 +86,7 @@ note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code siz
    ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
    │
 LL │ ┏     modifier beforeWrappedAfterKept(address sender) {
-LL │ ┃         checkPublic(sender); // These should become _beforeWrappedAfterKeptBefore(sender)
+LL │ ┃         checkPublic(sender); // These should become _beforeWrappedAfterKept(sender)
 LL │ ┃         checkPrivate(sender);
 LL │ ┃         _;
 LL │ ┃         checkInternal(sender); // This should stay in the modifier
@@ -97,12 +97,12 @@ LL │ ┃     }
 help: wrap modifier logic to reduce code size
    ╭╴
 LL ±     modifier beforeWrappedAfterKept(address sender) {
-LL +         _beforeWrappedAfterKeptBefore(sender);
+LL +         _beforeWrappedAfterKept(sender);
 LL +         _;
 LL +         checkInternal(sender);
 LL +     }
 LL + 
-LL +     function _beforeWrappedAfterKeptBefore(address sender) internal {
+LL +     function _beforeWrappedAfterKept(address sender) internal {
 LL +         checkPublic(sender);
 LL +         checkPrivate(sender);
 LL +     }
@@ -114,7 +114,7 @@ note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code siz
 LL │ ┏     modifier afterWrappedBeforeKept(address sender) {
 LL │ ┃         checkPublic(sender); // This should stay in the modifier
 LL │ ┃         _;
-LL │ ┃         checkPrivate(sender); // These should become _afterWrappedBeforeKeptAfter(sender)
+LL │ ┃         checkPrivate(sender); // These should become _afterWrappedBeforeKept(sender)
 LL │ ┃         checkInternal(sender);
 LL │ ┃     }
    │ ┗━━━━━┛
@@ -125,10 +125,10 @@ help: wrap modifier logic to reduce code size
 LL ±     modifier afterWrappedBeforeKept(address sender) {
 LL +         checkPublic(sender);
 LL +         _;
-LL +         _afterWrappedBeforeKeptAfter(sender);
+LL +         _afterWrappedBeforeKept(sender);
 LL +     }
 LL + 
-LL +     function _afterWrappedBeforeKeptAfter(address sender) internal {
+LL +     function _afterWrappedBeforeKept(address sender) internal {
 LL +         checkPrivate(sender);
 LL +         checkInternal(sender);
 LL +     }
@@ -153,10 +153,10 @@ LL +         assembly ("memory-safe") {
 LL +             mstore(0x00, 0)
 LL +         }
 LL +         _;
-LL +         _keepAssemblyBeforeAfter();
+LL +         _keepAssemblyBefore();
 LL +     }
 LL + 
-LL +     function _keepAssemblyBeforeAfter() internal {
+LL +     function _keepAssemblyBefore() internal {
 LL +         checkPublic(msg.sender);
 LL +         checkPrivate(msg.sender);
 LL +     }
@@ -166,7 +166,7 @@ note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code siz
    ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
    │
 LL │ ┏     modifier onlyOwner() {
-LL │ ┃         require(isOwner[msg.sender], "Not owner"); // _onlyOwnerBefore();
+LL │ ┃         require(isOwner[msg.sender], "Not owner"); // _onlyOwner();
 LL │ ┃         _;
 LL │ ┃     }
    │ ┗━━━━━┛
@@ -175,11 +175,11 @@ LL │ ┃     }
 help: wrap modifier logic to reduce code size
    ╭╴
 LL ±     modifier onlyOwner() {
-LL +         _onlyOwnerBefore();
+LL +         _onlyOwner();
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyOwnerBefore() internal view {
+LL +     function _onlyOwner() internal view {
 LL +         require(isOwner[msg.sender], "Not owner");
 LL +     }
    ╰╴
@@ -188,7 +188,7 @@ note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code siz
    ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
    │
 LL │ ┏     modifier onlyRole(bytes32 role) {
-LL │ ┃         if(!hasRole[msg.sender][role]) revert("Not authorized"); // _onlyRoleBefore(role);
+LL │ ┃         if(!hasRole[msg.sender][role]) revert("Not authorized"); // _onlyRole(role);
 LL │ ┃         _;
 LL │ ┃     }
    │ ┗━━━━━┛
@@ -197,11 +197,11 @@ LL │ ┃     }
 help: wrap modifier logic to reduce code size
    ╭╴
 LL ±     modifier onlyRole(bytes32 role) {
-LL +         _onlyRoleBefore(role);
+LL +         _onlyRole(role);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyRoleBefore(bytes32 role) internal view {
+LL +     function _onlyRole(bytes32 role) internal view {
 LL +         if(!hasRole[msg.sender][role]) revert("Not authorized");
 LL +     }
    ╰╴
@@ -210,7 +210,7 @@ note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code siz
    ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
    │
 LL │ ┏     modifier onlyRoleOrOpenRole(bytes32 role) {
-LL │ ┃         assert(hasRole[msg.sender][role] || hasRole[address(0)][role]); // _onlyRoleOrOpenRoleBefore(role);
+LL │ ┃         assert(hasRole[msg.sender][role] || hasRole[address(0)][role]); // _onlyRoleOrOpenRole(role);
 LL │ ┃         _;
 LL │ ┃     }
    │ ┗━━━━━┛
@@ -219,11 +219,11 @@ LL │ ┃     }
 help: wrap modifier logic to reduce code size
    ╭╴
 LL ±     modifier onlyRoleOrOpenRole(bytes32 role) {
-LL +         _onlyRoleOrOpenRoleBefore(role);
+LL +         _onlyRoleOrOpenRole(role);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyRoleOrOpenRoleBefore(bytes32 role) internal view {
+LL +     function _onlyRoleOrOpenRole(bytes32 role) internal view {
 LL +         assert(hasRole[msg.sender][role] || hasRole[address(0)][role]);
 LL +     }
    ╰╴
@@ -232,7 +232,7 @@ note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code siz
    ╭▸ ROOT/testdata/UnwrappedModifierLogic.sol:LL:CC
    │
 LL │ ┏     modifier onlyRoleOrAdmin(bytes32 role, address admin) {
-LL │ ┃         assert(hasRole[msg.sender][role] || msg.sender == admin); // _onlyRoleOrAdminBefore(role, admin);
+LL │ ┃         assert(hasRole[msg.sender][role] || msg.sender == admin); // _onlyRoleOrAdmin(role, admin);
 LL │ ┃         _;
 LL │ ┃     }
    │ ┗━━━━━┛
@@ -241,11 +241,11 @@ LL │ ┃     }
 help: wrap modifier logic to reduce code size
    ╭╴
 LL ±     modifier onlyRoleOrAdmin(bytes32 role, address admin) {
-LL +         _onlyRoleOrAdminBefore(role, admin);
+LL +         _onlyRoleOrAdmin(role, admin);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyRoleOrAdminBefore(bytes32 role, address admin) internal view {
+LL +     function _onlyRoleOrAdmin(bytes32 role, address admin) internal view {
 LL +         assert(hasRole[msg.sender][role] || msg.sender == admin);
 LL +     }
    ╰╴
@@ -264,11 +264,11 @@ LL │ ┃     }
 help: wrap modifier logic to reduce code size
    ╭╴
 LL ±     modifier assign(address sender) {
-LL +         _assignBefore(sender);
+LL +         _assign(sender);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _assignBefore(address sender) internal {
+LL +     function _assign(address sender) internal {
 LL +         bool _isOwner = true;
 LL +         isOwner[sender] = _isOwner;
 LL +     }
@@ -288,11 +288,11 @@ LL │ ┃     }
 help: wrap modifier logic to reduce code size
    ╭╴
 LL ±     modifier uncheckedBlock(address sender) {
-LL +         _uncheckedBlockBefore(sender);
+LL +         _uncheckedBlock(sender);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _uncheckedBlockBefore(address sender) internal pure {
+LL +     function _uncheckedBlock(address sender) internal pure {
 LL +         unchecked {
 LL +             sender;
 LL +         }
@@ -312,11 +312,11 @@ LL │ ┃     }
 help: wrap modifier logic to reduce code size
    ╭╴
 LL ±     modifier emitEvent(address sender) {
-LL +         _emitEventBefore(sender);
+LL +         _emitEvent(sender);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _emitEventBefore(address sender) internal {
+LL +     function _emitEvent(address sender) internal {
 LL +         emit DidSomething(sender);
 LL +     }
    ╰╴
@@ -334,11 +334,11 @@ LL │ ┃     }
 help: wrap modifier logic to reduce code size
    ╭╴
 LL ±     modifier onlyOwnerContract(address sender) {
-LL +         _onlyOwnerContractBefore(sender);
+LL +         _onlyOwnerContract(sender);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyOwnerContractBefore(address sender) internal {
+LL +     function _onlyOwnerContract(address sender) internal {
 LL +         c.onlyOwner(sender);
 LL +     }
    ╰╴

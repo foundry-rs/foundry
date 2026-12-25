@@ -1927,7 +1927,9 @@ fn lint_unwrapped_modifier_suggestion_compiles(prj: _, cmd: _) {
                 _;
                 require(msg.sender != address(0) && _checkAfter());
             }
-            function read(bytes calldata a) external view check(a, "tag", 0) {}
+            // Both check and checkBefore would otherwise retry the occupied _checkBefore.
+            modifier checkBefore(bytes calldata a, bytes memory b) { require(a.length > b.length); _; }
+            function read(bytes calldata a) external view check(a, "tag", 0) checkBefore(a, "tag") {}
             modifier paid() { require(msg.value != 0); _; }
             modifier nestedAssembly(bool active) { if (active) { assembly { sstore(0, 1) } } _; }
         }
@@ -1941,15 +1943,15 @@ fn lint_unwrapped_modifier_suggestion_compiles(prj: _, cmd: _) {
         .map(Result::unwrap)
         .collect::<Vec<_>>();
     diagnostics.sort_by_key(|d| d.spans[0].byte_start);
-    let expected = ["check", "check", "paid", "nestedAssembly"];
+    let expected = ["check", "check", "checkBefore", "paid", "nestedAssembly"];
     assert_eq!(diagnostics.len(), expected.len());
-    // Apply both edits backwards to preserve the original byte offsets.
+    // Apply edits backwards to preserve the original byte offsets.
     for (d, name) in diagnostics.into_iter().zip(expected).rev() {
         assert!(source[d.spans[0].byte_start as usize..].starts_with(&format!("modifier {name}(")));
         let mut edits = d.children.into_iter().flat_map(|c| c.spans).filter_map(|s| {
             Some((s.byte_start as usize..s.byte_end as usize, s.suggested_replacement?))
         });
-        if name == "check" {
+        if matches!(name, "check" | "checkBefore") {
             let (range, replacement) = edits.next().unwrap();
             source.replace_range(range, &replacement);
         }
@@ -2100,7 +2102,7 @@ fn lint_json_output_no_ansi_escape_codes(prj: _, cmd: _) {
             }
           ],
           "label": null,
-          "suggested_replacement": "modifier onlyOwner() {\n                _onlyOwnerBefore();\n                _;\n            }\n\n            function _onlyOwnerBefore() internal view {\n                require(isOwner[msg.sender], \"Not owner\");\n                require(msg.sender != address(0), \"Zero address\");\n            }",
+          "suggested_replacement": "modifier onlyOwner() {\n                _onlyOwner();\n                _;\n            }\n\n            function _onlyOwner() internal view {\n                require(isOwner[msg.sender], \"Not owner\");\n                require(msg.sender != address(0), \"Zero address\");\n            }",
           "suggestion_applicability": "MaybeIncorrect",
           "expansion": null
         }
@@ -2109,7 +2111,7 @@ fn lint_json_output_no_ansi_escape_codes(prj: _, cmd: _) {
       "rendered": null
     }
   ],
-  "rendered": "note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size\n\nhelp: wrap modifier logic to reduce code size\n 9 +                 _onlyOwnerBefore();\n10 +                 _;\n11 +             }\n12 + \n13 +             function _onlyOwnerBefore() internal view {\n14 +                 require(isOwner[msg.sender], \"Not owner\");\n15 +                 require(msg.sender != address(0), \"Zero address\");\n16 +             }\n   ╭▸ src/UnwrappedModifierTest.sol:8:13\n   │\n 8 │ ┏             modifier onlyOwner() {\n 9 │ ┃                 require(isOwner[msg.sender], \"Not owner\");\n10 │ ┃                 require(msg.sender != address(0), \"Zero address\");\n11 │ ┃                 _;\n12 │ ┃             }\n   │ ┗━━━━━━━━━━━━━┛\n   │\n   ╰ help: https://getfoundry.sh/forge/linting/unwrapped-modifier-logic\n   ╭╴\n 8 ±             modifier onlyOwner() {\n   ╰╴\n"
+  "rendered": "note[unwrapped-modifier-logic]: modifier logic can be wrapped to reduce code size\n\nhelp: wrap modifier logic to reduce code size\n 9 +                 _onlyOwner();\n10 +                 _;\n11 +             }\n12 + \n13 +             function _onlyOwner() internal view {\n14 +                 require(isOwner[msg.sender], \"Not owner\");\n15 +                 require(msg.sender != address(0), \"Zero address\");\n16 +             }\n   ╭▸ src/UnwrappedModifierTest.sol:8:13\n   │\n 8 │ ┏             modifier onlyOwner() {\n 9 │ ┃                 require(isOwner[msg.sender], \"Not owner\");\n10 │ ┃                 require(msg.sender != address(0), \"Zero address\");\n11 │ ┃                 _;\n12 │ ┃             }\n   │ ┗━━━━━━━━━━━━━┛\n   │\n   ╰ help: https://getfoundry.sh/forge/linting/unwrapped-modifier-logic\n   ╭╴\n 8 ±             modifier onlyOwner() {\n   ╰╴\n"
 }
 "#]],
         )

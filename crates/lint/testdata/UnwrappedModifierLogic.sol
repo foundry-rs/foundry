@@ -89,7 +89,7 @@ contract UnwrappedModifierLogicTest {
 
     // Bad because there are multiple valid function calls before the placeholder
     modifier multipleBeforePlaceholder() { //~NOTE: modifier logic can be wrapped to reduce code size
-        checkPublic(msg.sender); // These should become _multipleBeforePlaceholderBefore()
+        checkPublic(msg.sender); // These should become _multipleBeforePlaceholder()
         checkPrivate(msg.sender);
         checkInternal(msg.sender);
         _;
@@ -98,7 +98,7 @@ contract UnwrappedModifierLogicTest {
     // Bad because there are multiple valid function calls after the placeholder
     modifier multipleAfterPlaceholder() { //~NOTE: modifier logic can be wrapped to reduce code size
         _;
-        checkPublic(msg.sender); // These should become _multipleAfterPlaceholderAfter()
+        checkPublic(msg.sender); // These should become _multipleAfterPlaceholder()
         checkPrivate(msg.sender);
         checkInternal(msg.sender);
     }
@@ -115,7 +115,7 @@ contract UnwrappedModifierLogicTest {
     // Bad because there are multiple valid function calls before the placeholder.
     // The single call after the placeholder must be preserved in the rewrite.
     modifier beforeWrappedAfterKept(address sender) { //~NOTE: modifier logic can be wrapped to reduce code size
-        checkPublic(sender); // These should become _beforeWrappedAfterKeptBefore(sender)
+        checkPublic(sender); // These should become _beforeWrappedAfterKept(sender)
         checkPrivate(sender);
         _;
         checkInternal(sender); // This should stay in the modifier
@@ -126,7 +126,7 @@ contract UnwrappedModifierLogicTest {
     modifier afterWrappedBeforeKept(address sender) { //~NOTE: modifier logic can be wrapped to reduce code size
         checkPublic(sender); // This should stay in the modifier
         _;
-        checkPrivate(sender); // These should become _afterWrappedBeforeKeptAfter(sender)
+        checkPrivate(sender); // These should become _afterWrappedBeforeKept(sender)
         checkInternal(sender);
     }
 
@@ -137,7 +137,7 @@ contract UnwrappedModifierLogicTest {
             mstore(0x00, 0)
         }
         _;
-        checkPublic(msg.sender); // These should become _keepAssemblyBeforeAfter()
+        checkPublic(msg.sender); // These should become _keepAssemblyBefore()
         checkPrivate(msg.sender);
     }
 
@@ -147,25 +147,25 @@ contract UnwrappedModifierLogicTest {
 
     // Bad because `require` built-in is used.
     modifier onlyOwner() { //~NOTE: modifier logic can be wrapped to reduce code size
-        require(isOwner[msg.sender], "Not owner"); // _onlyOwnerBefore();
+        require(isOwner[msg.sender], "Not owner"); // _onlyOwner();
         _;
     }
 
     // Bad because `if/revert` is used.
     modifier onlyRole(bytes32 role) { //~NOTE: modifier logic can be wrapped to reduce code size
-        if(!hasRole[msg.sender][role]) revert("Not authorized"); // _onlyRoleBefore(role);
+        if(!hasRole[msg.sender][role]) revert("Not authorized"); // _onlyRole(role);
         _;
     }
 
     // Bad because `assert` built-in is used.
     modifier onlyRoleOrOpenRole(bytes32 role) { //~NOTE: modifier logic can be wrapped to reduce code size
-        assert(hasRole[msg.sender][role] || hasRole[address(0)][role]); // _onlyRoleOrOpenRoleBefore(role);
+        assert(hasRole[msg.sender][role] || hasRole[address(0)][role]); // _onlyRoleOrOpenRole(role);
         _;
     }
 
     // Bad because `assert` built-in is used (ensures we can parse multiple params).
     modifier onlyRoleOrAdmin(bytes32 role, address admin) { //~NOTE: modifier logic can be wrapped to reduce code size
-        assert(hasRole[msg.sender][role] || msg.sender == admin); // _onlyRoleOrAdminBefore(role, admin);
+        assert(hasRole[msg.sender][role] || msg.sender == admin); // _onlyRoleOrAdmin(role, admin);
         _;
     }
 
