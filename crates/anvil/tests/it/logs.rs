@@ -162,6 +162,12 @@ async fn get_block_receipts_assigns_log_indices() {
         hashes.push(api.send_transaction(WithOtherFields::new(transaction)).await.unwrap());
     }
 
+    // The timestamp of a pending block follows the wall clock and is part of its hash. A fixed
+    // timestamp keeps the pending reads below equal.
+    let latest = api.block_by_number(BlockNumberOrTag::Latest).await.unwrap().unwrap();
+    let timestamp = latest.header.timestamp + 1_000;
+    api.evm_set_next_block_timestamp(timestamp).unwrap();
+
     // A range that ends at `pending` reports the logs of the pending block, as its receipts do.
     let pending = BlockNumberOrTag::Pending;
     let pending_logs = api.logs(Filter::new().from_block(pending).to_block(pending)).await.unwrap();
@@ -187,6 +193,7 @@ async fn get_block_receipts_assigns_log_indices() {
     // The mined part of the range comes before the pending block.
     let mined_logs = api.logs(Filter::new().from_block(0)).await.unwrap();
     assert_eq!(mined_logs.len(), 3);
+    api.evm_set_next_block_timestamp(timestamp + 1_000).unwrap();
     let transaction =
         TransactionRequest::default().from(sender).to(one_log).nonce(3).gas_limit(30_000);
     api.send_transaction(WithOtherFields::new(transaction)).await.unwrap();
