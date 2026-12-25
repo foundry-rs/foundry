@@ -598,6 +598,7 @@ fn dump_sources(
     std::fs::create_dir_all(lib_dir)?;
 
     // move source files
+    let found = remappings.len();
     for entry in std::fs::read_dir(contract_dir)? {
         let entry = entry?;
         let folder_name = entry.file_name();
@@ -668,6 +669,7 @@ fn dump_sources(
     std::fs::remove_dir_all(tmp_dump_dir)?;
 
     // add remappings in the metadata
+    let mut moved = remappings.split_off(found);
     for mut r in meta.settings()?.remappings {
         if to_reorg {
             // we should update its remapped path in the same way as we dump sources
@@ -683,9 +685,16 @@ fn dump_sources(
                 PathBuf::from(&r.path)
             };
             r.path = new_path.to_string_lossy().to_string();
+            // The sources were compiled with this remapping, and its path now follows the move,
+            // so it replaces the one that the move added for a directory of the same name.
+            moved.retain(|moved| {
+                moved.context != r.context
+                    || moved.name.trim_end_matches('/') != r.name.trim_end_matches('/')
+            });
         }
         remappings.push(r);
     }
+    remappings.splice(found..found, moved);
 
     Ok(remappings.into_iter().map(|r| r.into_relative(root)).collect())
 }
@@ -1279,9 +1288,53 @@ mod tests {
             .await
             .unwrap();
             assert!(!root.join("lib/forge-std").exists());
-            dump_sources(&meta, &root, sources).unwrap();
+            let remappings = dump_sources(&meta, &root, sources).unwrap();
             assert!(root.join("lib/forge-std/src/console.sol").exists());
             assert!(!root.join(".gitmodules").exists());
+            let forge_std = |remappings: Vec<RelativeRemapping>| {
+                remappings
+                    .into_iter()
+                    .map(|r| r.to_string())
+                    .filter(|r| r.starts_with("forge-std"))
+                    .collect::<Vec<_>>()
+            };
+            if dir == "forge-std" {
+                let [remapping] = &forge_std(remappings)[..] else { unreachable!() };
+                assert!(remapping.ends_with("lib/forge-std/"));
+            }
+
+            // A remapping from the compiler settings replaces the one of the moved directory.
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().to_path_buf();
+            let SourceCodeMetadata::Sources(files) = meta.source_code else { unreachable!() };
+            meta.source_code = SourceCodeMetadata::Metadata {
+                language: None,
+                sources: files,
+                settings: Some(serde_json::json!({
+                    "remappings": [format!("forge-std/={dir}/src/")],
+                })),
+            };
+            let sources = CloneSources::new(&meta, false).unwrap();
+            CloneArgs::init_an_empty_project(&root, DependencyInstallOpts::default(), true)
+                .await
+                .unwrap();
+            let remappings = dump_sources(&meta, &root, sources).unwrap();
+            let [remapping] = &forge_std(remappings)[..] else { unreachable!() };
+            assert!(remapping.ends_with("lib/forge-std/src/"));
+
+            // With the original structure the settings paths are not rewritten, so the remapping
+            // of the moved directory stays.
+            if dir == "forge-std" {
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path().to_path_buf();
+                let sources = CloneSources::new(&meta, true).unwrap();
+                CloneArgs::init_an_empty_project(&root, DependencyInstallOpts::default(), true)
+                    .await
+                    .unwrap();
+                let remappings = forge_std(dump_sources(&meta, &root, sources).unwrap());
+                assert_eq!(remappings.len(), 2);
+                assert!(remappings[0].ends_with("src/forge-std/"));
+            }
         }
     }
 
