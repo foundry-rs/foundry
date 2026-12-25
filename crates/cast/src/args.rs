@@ -1556,8 +1556,8 @@ where
             add_configurable_account_details(&mut tx_json);
             let value =
                 tx_json.get(&field).ok_or_else(|| eyre::eyre!("invalid tx field: {field}"))?;
-            // The table prints these quantities in decimal. `--json` keeps the RPC encoding, and
-            // so does `type` on every network: it is an EIP-2718 identifier, not a quantity.
+            // The table prints these quantities in decimal. `--json` keeps the RPC encoding.
+            // `type` keeps it on every network too, although the row of a known type is decimal.
             let is_quantity = matches!(
                 field.as_str(),
                 "chainId"

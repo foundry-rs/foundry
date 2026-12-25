@@ -141,7 +141,8 @@ async fn tx_field_matches_table_row(cmd: _) {
 "#]]);
 
     // The default network does not know the type of a Tempo transaction, so its row prints the
-    // type in hex. Anvil reports no price paid for it, so `effectiveGasPrice` is empty.
+    // type in hex. Anvil reports no price paid for a Tempo transaction, also after it is mined,
+    // so `effectiveGasPrice` is empty. Update the expected value if anvil starts to report it.
     let (_api, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let endpoint = handle.http_endpoint();
     let output = cmd
