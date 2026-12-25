@@ -51,6 +51,7 @@ use std::{
     str::FromStr,
     sync::Arc,
 };
+use tempo_precompiles::tip20;
 
 mod record_debug_step;
 use foundry_common::fmt::format_token_raw;
@@ -2070,12 +2071,6 @@ fn clear_eip2935_history_storage(state: &mut State<'_>, features: EvmFeatures) -
     Ok(())
 }
 
-// Tempo TIP-1026 stores logoURI in TIP-20 storage slot 5, reusing the
-// previously-unused domainSeparator slot. This mirrors Tempo's
-// crates/precompiles/tests/storage_tests/solidity/testdata/tip20.layout.json
-// fixture, where `logoUri` has slot "5".
-const TIP20_LOGO_URI_SLOT_INDEX: u64 = 5;
-
 fn set_tip20_logo_uri<FEN: FoundryEvmNetwork>(
     ccx: &mut CheatsCtxt<'_, '_, FEN>,
     token: &Address,
@@ -2088,12 +2083,7 @@ fn set_tip20_logo_uri<FEN: FoundryEvmNetwork>(
     ccx.ensure_not_precompile(token)?;
     let state = ccx.evm.state_mut();
     touch_account(state, *token)?;
-    store_solidity_string(
-        state,
-        *token,
-        U256::from(TIP20_LOGO_URI_SLOT_INDEX),
-        new_logo_uri.as_bytes(),
-    )
+    store_solidity_string(state, *token, tip20::slots::LOGO_URI, new_logo_uri.as_bytes())
 }
 
 fn store_solidity_string(
