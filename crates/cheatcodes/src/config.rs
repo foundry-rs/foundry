@@ -5,7 +5,8 @@ use foundry_common::{ContractsByArtifact, fs::normalize_path};
 use foundry_compilers::{ArtifactId, ProjectPathsConfig, utils::canonicalize};
 use foundry_config::{
     Config, FsPermissions, ResolvedRpcEndpoint, ResolvedRpcEndpoints, RpcEndpoint, RpcEndpointUrl,
-    cache::StorageCachingConfig, fs_permissions::FsAccessKind,
+    cache::StorageCachingConfig,
+    fs_permissions::{FsAccessKind, FsAccessPermission},
 };
 use foundry_evm_core::opts::EvmOpts;
 use foundry_evm_traces::identifier::ExternalIdentifierConfig;
@@ -183,29 +184,42 @@ impl CheatsConfig {
     ///
     /// Returns the path to remove. This is the normalized version of `path`, unless `path` is a
     /// symlink. Removing a symlink must not affect its target, so the location of the link itself
-    /// is returned. In that case both the target and the link must be writable.
+    /// is returned. In that case both the target and the link must be writable, and no stricter
+    /// permission may be configured through the link, because it would stop applying.
     pub fn ensure_removal_allowed(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
         let path = path.as_ref();
+        // Look for a link before resolving `path`. If another test removes the link in between, the
+        // target must not be removed instead.
+        let link = self.symlink_location(path);
         let normalized = self.ensure_path_allowed(path, FsAccessKind::Write)?;
         self.ensure_not_foundry_toml(&normalized)?;
+        let Some(link) = link else { return Ok(normalized) };
 
+        self.ensure_normalized_path_allowed(&link, path, FsAccessKind::Write)?;
+        self.ensure_not_foundry_toml(&link)?;
+        for permission in &self.fs_permissions.permissions {
+            ensure!(
+                permission.access == FsAccessPermission::ReadWrite
+                    || canonicalize(&permission.path).is_err()
+                    || !resolves_through(&permission.path, &link),
+                "the symlink {} cannot be removed because the `fs_permissions` entry for {} depends on it",
+                link.strip_prefix(&self.root).unwrap_or(path).display(),
+                permission.path.strip_prefix(&self.root).unwrap_or(&permission.path).display()
+            );
+        }
+        Ok(link)
+    }
+
+    /// Returns the location of the symlink that `path` names, or `None` if it is not a symlink.
+    fn symlink_location(&self, path: &Path) -> Option<PathBuf> {
         // Resolve everything but the last component, using the same lexical fallback as
         // `normalized_path` if the target does not exist.
         let mut link = self.root.join(path);
         if !link.exists() {
             link = normalize_path(&link);
         }
-        let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
-            return Ok(normalized);
-        };
-        let link = self.normalized_path(parent).join(name);
-        if !link.is_symlink() {
-            return Ok(normalized);
-        }
-
-        self.ensure_normalized_path_allowed(&link, path, FsAccessKind::Write)?;
-        self.ensure_not_foundry_toml(&link)?;
-        Ok(link)
+        let link = self.normalized_path(link.parent()?).join(link.file_name()?);
+        link.is_symlink().then_some(link)
     }
 
     /// Returns true if the given `path` is the project's foundry.toml file
@@ -336,6 +350,20 @@ fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
     path
 }
 
+/// Returns true if the symlink at `link` is followed when resolving the existing `path`.
+fn resolves_through(path: &Path, link: &Path) -> bool {
+    path.ancestors().any(|ancestor| {
+        let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name()) else {
+            return false;
+        };
+        let Ok(parent) = canonicalize(parent) else { return false };
+        let location = parent.join(name);
+        location == link
+            || std::fs::read_link(&location)
+                .is_ok_and(|target| resolves_through(&parent.join(target), link))
+    })
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -400,7 +428,7 @@ mod tests {
             ("allowed/link/.", allowed.join("link")),
             ("allowed/missing/../link", allowed.join("link")),
             ("allowed/dangling", allowed.join("dangling")),
-            ("allowed/link/sub", sub),
+            ("allowed/link/sub", sub.clone()),
             ("allowed/link/sub/..", allowed.join("dir")),
         ] {
             assert_eq!(config.ensure_removal_allowed(path).unwrap(), expected, "{path}");
@@ -409,6 +437,30 @@ mod tests {
         // Both the link and its target must be writable.
         assert!(config.ensure_removal_allowed("allowed/to-denied").is_err());
         assert!(config.ensure_removal_allowed("denied/to-allowed").is_err());
+
+        // A link that a stricter permission goes through, directly or through another link, is
+        // kept.
+        std::fs::create_dir(sub.join("private")).unwrap();
+        symlink("link", allowed.join("chained")).unwrap();
+        symlink("dir", allowed.join("unrelated")).unwrap();
+        for (access, removable) in [
+            (FsAccessPermission::None, false),
+            (FsAccessPermission::Read, false),
+            (FsAccessPermission::Write, false),
+            (FsAccessPermission::ReadWrite, true),
+        ] {
+            let config = self::config(
+                &root,
+                FsPermissions::new(vec![
+                    PathPermission::read_write("allowed"),
+                    PathPermission::new("allowed/chained/sub/private", access),
+                ]),
+            );
+            for path in ["allowed/chained", "allowed/link"] {
+                assert_eq!(config.ensure_removal_allowed(path).is_ok(), removable, "{path}");
+            }
+            assert!(config.ensure_removal_allowed("allowed/unrelated").is_ok());
+        }
 
         // A link named `foundry.toml` is protected even if its target is not.
         let config = self::config(&root, FsPermissions::new(vec![PathPermission::read_write(".")]));
