@@ -611,6 +611,10 @@ this order:
    leaf that was not matched by a named or type-specific default.
 4. `symbolic.default_dynamic_length`.
 
+A pass covers only these lengths. While `symbolic.default_dynamic_length` keeps its
+default of 2, Forge warns about tests that passed with a value that no other setting
+covers, which includes `svm.createBytes(string)` and `svm.createString(string)`.
+
 Length-set config fields accept Halmos-style arrays and expand into separate
 symbolic calldata shapes. For nested dynamic values, Foundry explores the cross
 product implied by the selected outer lengths. Eager calldata expansion is capped

@@ -2745,6 +2745,65 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
     );
 }
 
+// A pass that covered `bytes`, `string` and array values only at the built-in length says so.
+#[forgetest_init]
+fn symbolic_warns_about_default_lengths(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicDefaultLengths.t.sol",
+        r#"
+interface Svm {
+    function createBytes(string calldata name) external returns (bytes memory);
+}
+
+contract SymbolicDefaultLengths {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function checkArray(uint256[] calldata values) external pure {
+        assert(values.length == 2);
+    }
+
+    function checkBytes(bytes calldata data) external pure {
+        assert(data.length == 2);
+    }
+
+    function checkCreatedBytes() external {
+        assert(svm.createBytes("data").length == 2);
+    }
+
+    /// forge-config: default.symbolic.default_bytes_lengths = [2, 3]
+    function checkConfiguredBytes(bytes calldata data) external pure {
+        assert(data.length < 4);
+    }
+
+    /// forge-config: default.symbolic.default_dynamic_length = 65
+    function checkConfiguredDefault(bytes calldata signature) external pure {
+        assert(signature.length == 65);
+    }
+
+    function checkFailure(bytes calldata data) external pure {
+        assert(data.length != 2);
+    }
+
+    function checkWord(uint256 value) external pure {
+        assert(value == value);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicDefaultLengths")))
+        .failure()
+        .stderr_eq(str![[r#"
+Warning: symbolic execution covered `bytes`, `string` and array values only at length 2 in the following test(s); set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` to cover other lengths:
+  checkArray(uint256[])
+  checkBytes(bytes)
+  checkCreatedBytes()
+Warning: Counterexample artifact: [..]
+Warning: Counterexample artifact: [..]
+
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_reports_calldata_variant_width_exhaustion(prj: _, cmd: _) {
     prj.add_test(

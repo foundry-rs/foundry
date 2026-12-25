@@ -9,6 +9,8 @@ pub(crate) struct SymCx {
     bytes: HashCons<SymBytesKind>,
     symbols: Interner<Symbol, DefaultHashBuilder>,
     replayable_inputs: SymbolicVars,
+    /// Number of `bytes`, `string` and array values that only got the default length.
+    pub(crate) default_lengths: usize,
     /// Ordered so that the closest hash below a constant is a range lookup.
     concrete_keccak_preimages: BTreeMap<U256, Arc<[SymExpr]>>,
     /// Recorded concrete hashes by their low 160 bits, the address a CREATE2 preimage hashes to.
@@ -72,6 +74,7 @@ impl SymCx {
             bytes,
             symbols: Interner::with_hasher(DefaultHashBuilder::default()),
             replayable_inputs: SymbolicVars::default(),
+            default_lengths: 0,
             concrete_keccak_preimages: BTreeMap::new(),
             concrete_keccak_addresses: HashMap::default(),
             concrete_sha256_preimages: HashMap::default(),

@@ -283,6 +283,27 @@ impl SuiteResult {
             warnings.push(warning);
         }
 
+        // A symbolic pass says nothing about other lengths, so name the tests that only covered
+        // the built-in default.
+        let default_length = SymbolicConfig::default().default_dynamic_length;
+        let default_length_tests = test_results
+            .iter()
+            .filter(|(_, result)| {
+                result.status.is_success()
+                    && result.symbolic.as_ref().is_some_and(|symbolic| {
+                        symbolic.solver.stats.default_lengths != 0
+                            && symbolic.bounds.default_dynamic_length == default_length
+                    })
+            })
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        if !default_length_tests.is_empty() {
+            warnings.push(format!(
+                "symbolic execution covered `bytes`, `string` and array values only at length {default_length} in the following test(s); set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` to cover other lengths:\n  {}",
+                default_length_tests.join("\n  ")
+            ));
+        }
+
         Self { duration, test_results, warnings, blocked_tests: Vec::new() }
     }
 

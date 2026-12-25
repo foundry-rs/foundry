@@ -408,7 +408,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
     }
 
     pub(super) fn next_dynamic_length_options(
-        &self,
+        &mut self,
         state: &mut SymbolicAbiState,
         name: &str,
         path: &AbiInputPath,
@@ -430,6 +430,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
             state.positional_dynamic_index += 1;
             vec![len]
         } else {
+            self.cx.default_lengths += 1;
             vec![self.config.default_dynamic_length]
         };
 

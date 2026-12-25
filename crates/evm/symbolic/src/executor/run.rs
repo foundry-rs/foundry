@@ -1203,9 +1203,7 @@ impl SymbolicExecutor {
     }
 
     pub(super) fn stats_with_paths(&self, paths: usize) -> SymbolicStats {
-        let mut stats = self.solver.stats();
-        stats.paths = paths;
-        stats
+        SymbolicStats { paths, default_lengths: self.cx.default_lengths, ..self.solver.stats() }
     }
 
     /// Returns the incomplete result for a run that `err` stopped after `paths` completed paths.
