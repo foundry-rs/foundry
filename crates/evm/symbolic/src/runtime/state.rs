@@ -361,13 +361,7 @@ fn asserted_order(cond: &SymBoolExpr, holds: bool) -> Option<(&SymExpr, &SymExpr
 
 fn masked_eq_pair<'a>(expr: &'a SymExpr, candidate: &'a SymExpr) -> Option<(&'a SymExpr, U256)> {
     let SymExprKind::BinOp(SymBinOp::And, left, right) = candidate.kind() else { return None };
-    if left == expr {
-        right.as_const().map(|mask| (expr, mask))
-    } else if right == expr {
-        left.as_const().map(|mask| (expr, mask))
-    } else {
-        None
-    }
+    if left == expr { right.as_const().map(|mask| (expr, mask)) } else { None }
 }
 
 fn collect_forced_vars(
