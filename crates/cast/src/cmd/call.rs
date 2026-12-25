@@ -272,7 +272,8 @@ impl CallArgs {
         }
 
         let figment = self.rpc.clone().into_figment(self.with_local_artifacts).merge(&self);
-        let (mut config, mut evm_opts) = super::load_cast_config_and_evm_opts(figment)?;
+        let (mut config, mut evm_opts) =
+            super::load_cast_config_and_evm_opts(figment, self.hardfork)?;
         evm_opts.fork_url = Some(config.get_rpc_url_or_localhost_http()?.into_owned());
         let has_tempo_session = self.tx.tempo.session_id()?.is_some();
         let requires_tempo = self.tx.tempo.is_tempo() || has_tempo_session;
@@ -291,8 +292,7 @@ impl CallArgs {
         let Some(auth_preflight) = self.preflight_auth_disclosure().await? else {
             return Ok(());
         };
-        evm_opts.infer_network_from_fork().await?;
-        super::validate_hardfork_network(self.hardfork, evm_opts.networks)?;
+        super::infer_network(&mut evm_opts, self.hardfork).await?;
         if self.chain.is_none()
             && let Some(chain_id) = evm_opts.env.chain_id
         {

@@ -272,7 +272,8 @@ impl RunArgs {
     /// Note: This executes the transaction(s) as is: Cheatcodes are disabled
     pub async fn run(self) -> Result<()> {
         let figment = self.rpc.clone().into_figment(self.with_local_artifacts).merge(&self);
-        let (mut config, mut evm_opts) = super::load_cast_config_and_evm_opts(figment)?;
+        let (mut config, mut evm_opts) =
+            super::load_cast_config_and_evm_opts(figment, self.hardfork)?;
         if config.eth_rpc_url.is_none()
             && let Some(chain) = self.etherscan.chain
         {
@@ -284,8 +285,7 @@ impl RunArgs {
         evm_opts.fork_url = Some(config.get_rpc_url_or_localhost_http()?.into_owned());
 
         // Auto-detect network from fork chain ID when not explicitly configured.
-        evm_opts.infer_network_from_fork().await?;
-        super::validate_hardfork_network(self.hardfork, evm_opts.networks)?;
+        super::infer_network(&mut evm_opts, self.hardfork).await?;
 
         if self.debug_trace_transaction {
             return self.remote_trace(config, evm_opts).await;

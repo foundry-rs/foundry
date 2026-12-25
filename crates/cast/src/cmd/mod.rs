@@ -27,10 +27,19 @@ use std::fmt::{Display, Write};
 const MAX_CONCURRENT_RPC_REQUESTS: usize = 5;
 
 /// Loads Cast's config and applies its normalized network to the EVM options.
-pub(crate) fn load_cast_config_and_evm_opts(figment: Figment) -> Result<(Box<Config>, EvmOpts)> {
+///
+/// Loading the config selects the network of a network-specific hardfork. If the hardfork is the
+/// `--hardfork` flag, the EVM options keep the network that is configured without it, so that
+/// [`infer_network`] can compare the two.
+pub(crate) fn load_cast_config_and_evm_opts(
+    figment: Figment,
+    hardfork_flag: Option<FoundryHardfork>,
+) -> Result<(Box<Config>, EvmOpts)> {
     let config = Box::new(load_config_from_provider(figment.clone())?);
     let mut evm_opts = figment.extract::<EvmOpts>()?;
-    evm_opts.networks = config.networks;
+    if hardfork_flag.is_none() {
+        evm_opts.networks = config.networks;
+    }
     Ok((config, evm_opts))
 }
 
@@ -161,14 +170,33 @@ pub(crate) fn validate_tempo_network(config: &Config, requires_tempo: bool) -> R
     Ok(())
 }
 
-/// Validates that a `--hardfork` belongs to the network that executes it, which is only known once
-/// it was inferred from the endpoint. Local execution ignores a hardfork of another network.
-pub(crate) fn validate_hardfork_network(
-    hardfork: Option<FoundryHardfork>,
-    networks: NetworkConfigs,
+/// Infers the network from the endpoint unless one is configured, and rejects a `--hardfork` of
+/// another network.
+///
+/// If the endpoint's network is unknown, the hardfork selects it.
+pub(crate) async fn infer_network(
+    evm_opts: &mut EvmOpts,
+    hardfork_flag: Option<FoundryHardfork>,
 ) -> Result<()> {
-    if let Some(hardfork) = hardfork {
-        networks.normalize_for_hardfork(hardfork).map_err(eyre::Report::msg)?;
+    let Some(hardfork) = hardfork_flag else { return evm_opts.infer_network_from_fork().await };
+    let is_configured = evm_opts.networks.has_network_selection();
+    evm_opts.networks =
+        evm_opts.networks.normalize_for_hardfork(hardfork).map_err(eyre::Report::msg)?;
+    evm_opts.infer_network_from_fork().await?;
+
+    if !is_configured && let Some(endpoint) = &evm_opts.fork_endpoint {
+        // Without Anvil metadata, the identity repeats the network that the hardfork selected.
+        let network = if endpoint.reported_hardfork.is_some() {
+            Some(endpoint.network)
+        } else {
+            NetworkVariant::from_known_chain_id(endpoint.execution_chain_id)
+                .map_err(eyre::Report::msg)?
+        };
+        if let Some(network) = network {
+            NetworkConfigs::from(network)
+                .normalize_for_hardfork(hardfork)
+                .map_err(eyre::Report::msg)?;
+        }
     }
     Ok(())
 }
@@ -270,7 +298,7 @@ mod tests {
     #[test]
     fn normalized_hardfork_network_is_applied_to_evm_opts() {
         let figment = Config::figment().merge(("hardfork", "monad:MonadNine"));
-        let (config, evm_opts) = load_cast_config_and_evm_opts(figment).unwrap();
+        let (config, evm_opts) = load_cast_config_and_evm_opts(figment, None).unwrap();
 
         assert!(config.networks.is_monad());
         assert!(evm_opts.networks.is_monad());
