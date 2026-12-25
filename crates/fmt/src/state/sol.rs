@@ -33,6 +33,7 @@ impl<'ast> State<'_, 'ast> {
         if let Some(item) = source_unit.items.first() {
             self.check_crlf(item.span.to(source_unit.items.last().unwrap().span));
         }
+        self.record_expr_int_types(source_unit);
 
         let mut items = source_unit.items.iter().peekable();
         let mut is_first = true;
