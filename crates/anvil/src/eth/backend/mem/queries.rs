@@ -746,7 +746,9 @@ where
     /// Returns the logs according to the filter, resolving its block range against the head
     /// `best`.
     ///
-    /// Blocks mined after `best` was read are not part of the result.
+    /// Blocks mined on top of `best` are not part of the result. Local blocks are read by height
+    /// when the query runs, so the result follows a reorg, rollback or `evm_revert` that replaces
+    /// blocks up to `best` after it was read.
     pub(crate) async fn logs_at(
         &self,
         filter: Filter,
