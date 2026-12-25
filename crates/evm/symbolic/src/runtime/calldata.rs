@@ -56,13 +56,14 @@ impl BoundedCopySize {
     pub(crate) fn read_from_memory(
         &self,
         cx: &mut SymCx,
-        memory: &SymMemory,
+        state: &PathState,
         offset: SymExpr,
     ) -> SymBytes {
+        let offset = state.memory_offset(cx, offset);
         match self {
-            Self::Concrete(size) => memory.read_bytes_offset(cx, offset, *size),
+            Self::Concrete(size) => state.memory.read_bytes_offset(cx, offset, *size),
             Self::Symbolic { size, max_size } => {
-                memory.read_bytes_symbolic_size(cx, offset, size.clone(), *max_size)
+                state.memory.read_bytes_symbolic_size(cx, offset, size.clone(), *max_size)
             }
         }
     }

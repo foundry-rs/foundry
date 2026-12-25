@@ -1116,6 +1116,7 @@ impl PathState {
         dest: SymExpr,
         size: &BoundedCopySize,
     ) -> Result<(), SymbolicError> {
+        let dest = self.memory_offset(cx, dest);
         let CallFrame { memory, return_data, .. } = &mut self.frame;
         memory.copy_call_output_offset(cx, dest, size, return_data)
     }
@@ -1130,6 +1131,13 @@ impl PathState {
         expr: &SymExpr,
     ) -> Option<Result<usize, U256>> {
         self.constrained_word(cx, expr).map(|value| usize::try_from(value).map_err(|_| value))
+    }
+
+    /// Returns the memory offset `word` with the bounds that this path puts on it.
+    pub(crate) fn memory_offset(&self, cx: &mut SymCx, word: SymExpr) -> MemoryOffset {
+        let minimum = self.lower_bound_usize(&word);
+        let maximum = self.upper_bound_usize(cx, &word);
+        MemoryOffset { word, minimum, maximum }
     }
 
     pub(crate) fn upper_bound_usize(&self, _cx: &mut SymCx, expr: &SymExpr) -> Option<usize> {

@@ -45,6 +45,15 @@ pub(crate) enum BoundedCopySize {
     Symbolic { size: SymExpr, max_size: usize },
 }
 
+/// A memory offset with the range that the path keeps it in. What a read or a write at the offset
+/// gives is only right on that path.
+#[derive(Clone, Debug)]
+pub(crate) struct MemoryOffset {
+    pub(crate) word: SymExpr,
+    pub(crate) minimum: usize,
+    pub(crate) maximum: Option<usize>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SymMemory {
     symbolic_writes: Vec<SymbolicMemoryWrite>,
@@ -194,10 +203,11 @@ impl SymMemory {
     fn store_symbolic_sized_bytes(
         &mut self,
         cx: &mut SymCx,
-        offset: SymExpr,
+        offset: MemoryOffset,
         bytes: SymBytes,
         access_size: SymExpr,
     ) {
+        let MemoryOffset { word: offset, minimum: minimum_offset, .. } = offset;
         if !bytes.is_empty() {
             if let Some(offset) = offset.eval().and_then(|offset| usize::try_from(offset).ok()) {
                 let size = Self::size_after_access(offset, bytes.len());
@@ -206,15 +216,20 @@ impl SymMemory {
             self.symbolic_writes.push(SymbolicMemoryWrite {
                 offset: offset.clone(),
                 bytes,
-                minimum_offset: 0,
+                minimum_offset,
             });
         }
         let size = Self::size_after_range_word(cx, offset, access_size);
         self.expand_to(cx, size);
     }
 
-    pub(crate) fn store_bytes_offset(&mut self, cx: &mut SymCx, offset: SymExpr, bytes: SymBytes) {
-        self.store_offset_with(cx, offset, 0, |_| bytes);
+    pub(crate) fn store_bytes_offset(
+        &mut self,
+        cx: &mut SymCx,
+        offset: MemoryOffset,
+        bytes: SymBytes,
+    ) {
+        self.store_offset_with(cx, offset.word, offset.minimum, |_| bytes);
     }
 
     pub(crate) fn load_word(
@@ -222,8 +237,7 @@ impl SymMemory {
         cx: &mut SymCx,
         offset: usize,
     ) -> Result<SymExpr, SymbolicError> {
-        let offset = SymExpr::constant(cx, U256::from(offset));
-        Ok(self.read_bytes_offset(cx, offset, 32).word_at(cx, 0))
+        Ok(self.read_bytes(cx, offset, 32).word_at(cx, 0))
     }
 
     /// Loads the 32 bytes at `offset`, which the path keeps within `minimum_offset` and
@@ -281,24 +295,25 @@ impl SymMemory {
     pub(crate) fn read_byte_exprs_offset(
         &self,
         cx: &mut SymCx,
-        offset: SymExpr,
+        offset: MemoryOffset,
         size: usize,
     ) -> Vec<SymExpr> {
         self.read_bytes_offset(cx, offset, size).materialize(cx)
     }
 
     pub(crate) fn read_bytes(&self, cx: &mut SymCx, offset: usize, size: usize) -> SymBytes {
-        let offset = SymExpr::constant(cx, U256::from(offset));
-        self.read_bytes_offset(cx, offset, size)
+        let word = SymExpr::constant(cx, U256::from(offset));
+        self.read_bytes_offset_with_bounds(cx, word, size, offset, Some(offset))
     }
 
     pub(crate) fn read_bytes_offset(
         &self,
         cx: &mut SymCx,
-        offset: SymExpr,
+        offset: MemoryOffset,
         size: usize,
     ) -> SymBytes {
-        self.read_bytes_offset_with_bounds(cx, offset, size, 0, None)
+        let MemoryOffset { word, minimum, maximum } = offset;
+        self.read_bytes_offset_with_bounds(cx, word, size, minimum, maximum)
     }
 
     pub(crate) fn read_bytes_offset_with_bounds(
@@ -441,7 +456,7 @@ impl SymMemory {
     pub(crate) fn read_byte_exprs_symbolic_size(
         &self,
         cx: &mut SymCx,
-        offset: SymExpr,
+        offset: MemoryOffset,
         size: SymExpr,
         max_size: usize,
     ) -> Vec<SymExpr> {
@@ -451,7 +466,7 @@ impl SymMemory {
     pub(crate) fn read_bytes_symbolic_size(
         &self,
         cx: &mut SymCx,
-        offset: SymExpr,
+        offset: MemoryOffset,
         size: SymExpr,
         max_size: usize,
     ) -> SymBytes {
@@ -506,15 +521,6 @@ impl SymMemory {
     /// Symbolic stores need not extend `materialized_size`, even when their offsets
     /// are const-evaluable. Enumerate that region only if it contains every write;
     /// otherwise fold all writes in insertion order so later writes win.
-    pub(crate) fn byte_dynamic_with_delta(
-        &self,
-        cx: &mut SymCx,
-        offset: &SymExpr,
-        delta: usize,
-    ) -> SymExpr {
-        self.byte_dynamic_with_delta_and_bounds(cx, offset, delta, 0, None)
-    }
-
     fn byte_dynamic_with_delta_and_bounds(
         &self,
         cx: &mut SymCx,
@@ -690,7 +696,7 @@ impl SymMemory {
     pub(crate) fn copy_bytes_size_offset(
         &mut self,
         cx: &mut SymCx,
-        dest: SymExpr,
+        dest: MemoryOffset,
         size: SymExpr,
         src: SymBytes,
     ) -> Result<(), SymbolicError> {
@@ -706,23 +712,22 @@ impl SymMemory {
             return Ok(());
         }
 
-        if let Some(dest) = dest.as_const() {
-            if let Ok(dest) = usize::try_from(dest) {
+        if let Some(offset) = dest.word.as_const() {
+            if let Ok(offset) = usize::try_from(offset) {
                 let bytes = (0..src.len())
                     .map(|idx| {
                         let source = src.byte(cx, idx);
-                        let existing = self.byte(cx, dest + idx);
+                        let existing = self.byte(cx, offset + idx);
                         Self::copy_size_byte(cx, idx, &size, source, existing)
                     })
                     .collect::<Vec<_>>();
                 let bytes = SymBytes::exprs(cx, bytes);
-                let dest = SymExpr::constant(cx, U256::from(dest));
                 self.store_symbolic_sized_bytes(cx, dest, bytes, size);
             }
         } else {
             let bytes = (0..src.len())
                 .map(|idx| {
-                    let existing = self.byte_dynamic_with_delta(cx, &dest, idx);
+                    let existing = self.call_output_existing_byte(cx, &dest, idx);
                     let source = src.byte(cx, idx);
                     Self::copy_size_byte(cx, idx, &size, source, existing)
                 })
@@ -736,7 +741,7 @@ impl SymMemory {
     pub(crate) fn copy_calldata_to_offset(
         &mut self,
         cx: &mut SymCx,
-        dest: SymExpr,
+        dest: MemoryOffset,
         offset: SymExpr,
         size: usize,
         calldata: &SymCalldata,
@@ -752,7 +757,7 @@ impl SymMemory {
     pub(crate) fn copy_calldata_symbolic_size(
         &mut self,
         cx: &mut SymCx,
-        dest: SymExpr,
+        dest: MemoryOffset,
         offset: SymExpr,
         size: SymExpr,
         max_size: usize,
@@ -777,7 +782,7 @@ impl SymMemory {
     pub(crate) fn copy_return_data_to_offset(
         &mut self,
         cx: &mut SymCx,
-        dest: SymExpr,
+        dest: MemoryOffset,
         offset: SymExpr,
         size: usize,
         return_data: &SymReturnData,
@@ -794,7 +799,7 @@ impl SymMemory {
     pub(crate) fn copy_return_data_symbolic_size(
         &mut self,
         cx: &mut SymCx,
-        dest: SymExpr,
+        dest: MemoryOffset,
         offset: SymExpr,
         size: SymExpr,
         max_size: usize,
@@ -811,7 +816,7 @@ impl SymMemory {
     pub(crate) fn copy_call_output_offset(
         &mut self,
         cx: &mut SymCx,
-        dest: SymExpr,
+        dest: MemoryOffset,
         size: &BoundedCopySize,
         return_data: &SymReturnData,
     ) -> Result<(), SymbolicError> {
@@ -849,7 +854,7 @@ impl SymMemory {
     pub(crate) fn call_output_byte(
         &self,
         cx: &mut SymCx,
-        dest: &SymExpr,
+        dest: &MemoryOffset,
         idx: usize,
         output_size: Option<&SymExpr>,
         return_data: &SymReturnData,
@@ -883,24 +888,24 @@ impl SymMemory {
     pub(crate) fn call_output_existing_byte(
         &self,
         cx: &mut SymCx,
-        dest: &SymExpr,
+        dest: &MemoryOffset,
         idx: usize,
     ) -> SymExpr {
-        if let Some(dest) = dest.as_const() {
+        if let Some(dest) = dest.word.as_const() {
             match usize::try_from(dest) {
                 Ok(dest) => self.byte(cx, dest + idx),
                 Err(_) => SymExpr::zero(cx),
             }
         } else {
-            self.byte_dynamic_with_delta(cx, dest, idx)
+            self.byte_dynamic_with_delta_and_bounds(cx, &dest.word, idx, dest.minimum, dest.maximum)
         }
     }
 
     pub(crate) fn copy_memory_to_offset(
         &mut self,
         cx: &mut SymCx,
-        dest: SymExpr,
-        src: SymExpr,
+        dest: MemoryOffset,
+        src: MemoryOffset,
         size: usize,
     ) -> Result<(), SymbolicError> {
         if size == 0 {
@@ -914,8 +919,8 @@ impl SymMemory {
     pub(crate) fn copy_memory_symbolic_size(
         &mut self,
         cx: &mut SymCx,
-        dest: SymExpr,
-        src: SymExpr,
+        dest: MemoryOffset,
+        src: MemoryOffset,
         size: SymExpr,
         max_size: usize,
     ) -> Result<(), SymbolicError> {
@@ -929,7 +934,7 @@ impl SymMemory {
     pub(crate) fn return_data(
         &self,
         cx: &mut SymCx,
-        offset: SymExpr,
+        offset: MemoryOffset,
         size: usize,
     ) -> Result<SymReturnData, SymbolicError> {
         let bytes = self.read_bytes_offset(cx, offset, size);
@@ -939,7 +944,7 @@ impl SymMemory {
     pub(crate) fn return_data_symbolic_size(
         &self,
         cx: &mut SymCx,
-        offset: SymExpr,
+        offset: MemoryOffset,
         size: SymExpr,
         max_size: usize,
     ) -> Result<SymReturnData, SymbolicError> {

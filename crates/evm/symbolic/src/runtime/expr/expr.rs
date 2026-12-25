@@ -672,6 +672,10 @@ impl SymExpr {
                     let value = Self::constant(cx, *value);
                     Self::ite(cx, condition, decremented, value)
                 }
+                // `(a + 64) - (a + 32) => 32`.
+                _ if let Some(difference) = left.constant_difference(&right) => {
+                    Self::constant(cx, difference)
+                }
                 _ => Self::from_kind(cx, SymExprKind::BinOp(binop, left, right)),
             },
             SymBinOp::Mul => match (left.kind(), right.kind()) {

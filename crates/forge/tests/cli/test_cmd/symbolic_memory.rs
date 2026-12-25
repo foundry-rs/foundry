@@ -1465,6 +1465,88 @@ contract SymbolicMemoryRead {
 "#]]);
 }
 
+// Copies to and from a symbolic offset consider only the positions that the path allows. After an
+// allocation of symbolic size every new object is at a symbolic offset. When such a copy may have
+// changed the free memory pointer or a length before it, `checkConcat` takes minutes.
+#[forgetest_init]
+fn symbolic_memory_copies_select_matching_positions(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMemoryCopy.t.sol",
+        r#"
+contract SymbolicMemoryCopy {
+    function checkEncode(uint256 n, uint256 x) public pure {
+        if (n > 64) return;
+        bytes memory filler = new bytes(n);
+        assert(keccak256(abi.encode(x, n)) == keccak256(abi.encode(x, filler.length)));
+        (uint256 a, uint256 b) = abi.decode(abi.encode(x, ~x), (uint256, uint256));
+        assert(a == x && b == ~x);
+    }
+
+    function checkReturnData(bytes calldata data, uint256 n) public view {
+        if (n > data.length) return;
+        for (uint256 i; i < 3; ++i) {
+            (bool ok, bytes memory output) = address(4).staticcall(data[:n]);
+            assert(ok && output.length == n);
+        }
+    }
+
+    function checkConcat(uint256 n, uint256 x) public pure {
+        if (n > 64) return;
+        for (uint256 i; i < 4; ++i) {
+            bytes memory joined = bytes.concat(new bytes(n), bytes32(x));
+            assert(joined.length == n + 32);
+        }
+    }
+
+    // Each kind of copy may or may not reach the byte at 0xa0.
+    function checkOverlap(uint256 at, uint256 size, uint256 kind) public view {
+        if (at > 33 || size > 33) return;
+        bytes memory source = new bytes(33);
+        uint256 actual;
+        assembly {
+            switch kind
+            case 0 { calldatacopy(add(source, 0x20), 4, 33) }
+            case 1 { codecopy(add(source, 0x20), 0, 33) }
+            default { mcopy(add(source, 0x20), 0x40, 33) }
+            mstore(0xe0, not(0))
+            mstore(0x100, not(0))
+            let to := add(0xe0, at)
+            switch kind
+            case 0 { calldatacopy(to, 4, size) }
+            case 1 { codecopy(to, 0, size) }
+            case 2 { mcopy(to, 0x40, size) }
+            default { pop(staticcall(gas(), 4, 0x40, size, to, size)) }
+            actual := byte(0, mload(0x100))
+        }
+        bool copied = at <= 32 && 32 - at < size;
+        assert(actual == (copied ? uint8(source[32 - at]) : 0xff));
+    }
+
+    function checkOverlapFails(uint256 at, uint256 size) public pure {
+        if (at > 32 || size > 1) return;
+        uint256 word;
+        assembly {
+            mstore(0xa0, not(0))
+            calldatacopy(add(0x80, at), 4, size)
+            word := mload(0xa0)
+        }
+        assert(word == type(uint256).max);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicMemoryCopy")).assert_failure().stdout_eq(str![[r#"
+...
+[PASS] checkConcat(uint256,uint256) ([..])
+[PASS] checkEncode(uint256,uint256) ([..] smt: 0, [..])
+[PASS] checkOverlap(uint256,uint256,uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[32, 1]] checkOverlapFails(uint256,uint256) ([..])
+[PASS] checkReturnData(bytes,uint256) ([..] smt: 0, [..])
+...
+"#]]);
+}
+
 // Past-end `CALLDATACOPY(dest, offset, symbolic_size)` where `offset >= calldatasize()` only
 // writes zeros, as `solc --via-ir` emits to zero-initialize `new T[](count)`, so `symbolic_size`
 // is not capped by `max_calldata_bytes`, dirty memory in `[dest, dest + size)` is cleared, bytes
