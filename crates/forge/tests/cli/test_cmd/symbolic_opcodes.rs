@@ -1096,6 +1096,31 @@ contract SymbolicLengthKeccak {
         assert(hash(a, len) ^ hash(~a, len) == hash(b, len) ^ hash(~b, len));
     }
 
+    // Always 0. The first few pairs that a query compares do not include all with equal inputs.
+    function zero(uint256 len, uint256 x, uint256 y) internal pure returns (uint16 h) {
+        require(len <= 32);
+        (uint256 a, uint256 b) = sums(x, y);
+        for (uint256 i = 0; i < 4; ++i) {
+            h ^= hash(a ^ i, len) ^ hash(b ^ i, len);
+        }
+    }
+
+    /// forge-config: default.symbolic.max_solver_queries = 30
+    function checkEqualInputsInFourPairs(uint256 len, uint256 x, uint256 y) external pure {
+        assert(zero(len, x, y) == 0);
+    }
+
+    // Always panics. The other selector, of a cheatcode error, is a failure too, but no input
+    // makes the hashes differ.
+    function checkFindsPanicWithEqualInputs(uint256 len, uint256 x, uint256 y) external pure {
+        uint256 selector = zero(len, x, y) == 0 ? 0x4e487b71 : 0xeeaa9e6f;
+        assembly {
+            mstore(0, shl(224, selector))
+            mstore(4, 1)
+            revert(0, 36)
+        }
+    }
+
     function checkEqualInputsOf128Bytes(uint256 len, uint256 x, uint256 y) external pure {
         require(len <= 128);
         (uint256 a, uint256 b) = sums(x, y);
@@ -1265,12 +1290,13 @@ contract SymbolicLengthKeccakUndecided is HardHashes {
         .failure()
         .stdout_eq(str![[r#"
 ...
-Ran 15 tests for test/SymbolicLengthKeccak.t.sol:SymbolicLengthKeccak
+Ran 17 tests for test/SymbolicLengthKeccak.t.sol:SymbolicLengthKeccak
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkBeyond128BytesIsIncomplete(uint256,uint256,uint256) ([METRICS])
 [PASS] checkBytesPastTheLengthAreIgnored(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEmptyInputs(uint256,uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualInputs(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualInputsBesideConstantLengths(uint256,uint256,uint256) ([METRICS])
+[PASS] checkEqualInputsInFourPairs(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualInputsInTwoPairs(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualInputsOf128Bytes(uint256,uint256,uint256) ([METRICS])
 [PASS] checkEqualLengths(uint256,uint256) ([METRICS])
@@ -1280,8 +1306,9 @@ Ran 15 tests for test/SymbolicLengthKeccak.t.sol:SymbolicLengthKeccak
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentConstantLength(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentLastByte(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsDifferentLength(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFindsPanicWithEqualInputs(uint256,uint256,uint256) ([METRICS])
 [PASS] checkManyHashesBesideConstantLengths(uint256,uint256,uint256) ([METRICS])
-Suite result: FAILED. 9 passed; 6 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 10 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
     }

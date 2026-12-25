@@ -663,6 +663,7 @@ enum DeferredIncomplete {
     Unsupported(&'static str),
     SolverUnknown,
     HardArithmetic,
+    InvalidKeccakModel,
 }
 
 const fn is_zero(value: &usize) -> bool {
