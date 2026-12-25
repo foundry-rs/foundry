@@ -26,22 +26,14 @@ impl Cheatcode for keyExistsTomlCall {
 impl Cheatcode for parseToml_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { toml } = self;
-        parse_toml(
-            toml,
-            "$",
-            state.analysis.as_ref().and_then(|analysis| analysis.struct_defs().ok()),
-        )
+        parse_toml(toml, "$", state.untyped_struct_defs())
     }
 }
 
 impl Cheatcode for parseToml_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { toml, key } = self;
-        parse_toml(
-            toml,
-            key,
-            state.analysis.as_ref().and_then(|analysis| analysis.struct_defs().ok()),
-        )
+        parse_toml(toml, key, state.untyped_struct_defs())
     }
 }
 

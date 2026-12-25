@@ -20,14 +20,15 @@ use alloy_provider::Provider;
 use alloy_rpc_types::BlockId;
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
 use forge_script_sequence::ScriptSequence;
-use foundry_cheatcodes::Wallets;
+use foundry_cheatcodes::{Wallets, script_struct_defs};
 use foundry_cli::{json::JsonMessage, opts::TempoOpts};
 use foundry_common::{
     ContractData, ContractsByArtifact, ContractsByArtifactBuilder,
     compile::ProjectCompiler,
     external_compiler::is_builtin_compiler_source,
+    fmt::StructDefinitions,
     fs::canonicalize_path,
-    namespaced_storage,
+    is_deploy_helper_path, namespaced_storage,
     provider::{ProviderBuilder, set_chain_poll_interval},
     tempo::configurable_account::{
         detect_configurable_account, parse_config, select_owners, stored_owner_keys,
@@ -69,6 +70,9 @@ pub struct BuildData {
     /// Whether to collect the contract sources, which only the debugger and internal call
     /// decoding read.
     pub collect_sources: bool,
+    /// Field names of the structs that the target can decode the objects of `vm.parseJson` and
+    /// `vm.parseToml` into. Empty unless solar read the sources that solc compiled for the target.
+    pub struct_defs: Arc<StructDefinitions>,
 }
 
 impl BuildData {
@@ -303,6 +307,7 @@ impl<FEN: FoundryEvmNetwork> PreprocessedState<FEN> {
         })?;
 
         let mut target_id: Option<ArtifactId> = None;
+        let mut target_sources = None;
 
         // Find target artifact id by name and path in compilation artifacts.
         for (id, contract) in output.artifact_ids().filter(|(id, _)| id.source == target_path) {
@@ -334,9 +339,30 @@ impl<FEN: FoundryEvmNetwork> PreprocessedState<FEN> {
                 }
             }
             target_id = Some(id);
+            target_sources = contract.metadata.as_ref().map(|metadata| &metadata.sources.inner);
         }
 
         let target = target_id.ok_or_eyre("Could not find target contract")?;
+
+        // Collect the struct definitions once for all executions. A clone of the build's parser has
+        // its remappings and include paths and none of its sources, so solar reads the target and
+        // follows the imports itself. The result counts only if these are the sources in the
+        // metadata of the target, apart from the deploy helpers of dynamic test linking, which
+        // exist in the compiler input alone.
+        let mut analysis = output.parser().solc().clone().into_compiler();
+        analysis.enter_mut(|compiler| {
+            let mut pcx = compiler.parse();
+            let _ = pcx.load_file(&target_path);
+            pcx.parse();
+            let _ = compiler.lower_asts();
+        });
+        let sources = target_sources.into_iter().flatten();
+        let sources = sources.filter(|(name, _)| !is_deploy_helper_path(Path::new(name)));
+        let sources = sources.map(|(name, source)| {
+            (project.root().join(name), source.keccak256.parse().unwrap_or_default())
+        });
+        let struct_defs = script_struct_defs(&analysis, &sources.collect::<Vec<_>>());
+        trace!(errors = analysis.dcx().err_count(), found = struct_defs.is_some(), "struct defs");
 
         let collect_sources = args.debug || script_config.config.tracing.decode_internal;
         Ok(CompiledState {
@@ -349,6 +375,7 @@ impl<FEN: FoundryEvmNetwork> PreprocessedState<FEN> {
                 target,
                 project_root: project.root().to_path_buf(),
                 collect_sources,
+                struct_defs: Arc::new(struct_defs.unwrap_or_default()),
             },
         })
     }

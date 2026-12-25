@@ -60,7 +60,7 @@ mod fs;
 pub use fs::get_artifact_code;
 
 mod inspector;
-pub use inspector::CheatcodeAnalysis;
+pub use inspector::{CheatcodeAnalysis, script_struct_defs};
 
 mod json;
 pub use json::parse_json_as;

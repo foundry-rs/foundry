@@ -79,7 +79,7 @@ pub use env_overrides::EnvOverrideState;
 mod repeat;
 
 pub mod analysis;
-pub use analysis::CheatcodeAnalysis;
+pub use analysis::{CheatcodeAnalysis, script_struct_defs};
 
 /// Runs nested executions on behalf of cheatcodes.
 ///

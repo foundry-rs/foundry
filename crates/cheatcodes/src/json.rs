@@ -29,14 +29,14 @@ impl Cheatcode for keyExistsJsonCall {
 impl Cheatcode for parseJson_0Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { json } = self;
-        parse_json(json, "$", state.struct_defs())
+        parse_json(json, "$", state.untyped_struct_defs())
     }
 }
 
 impl Cheatcode for parseJson_1Call {
     fn apply_context(&self, state: &mut CheatcodesCore) -> Result {
         let Self { json, key } = self;
-        parse_json(json, key, state.struct_defs())
+        parse_json(json, key, state.untyped_struct_defs())
     }
 }
 

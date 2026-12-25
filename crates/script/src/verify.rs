@@ -946,6 +946,7 @@ mod tests {
                 output: config.project().unwrap().compile().unwrap(),
                 target,
                 collect_sources: false,
+                struct_defs: Default::default(),
             },
         )
         .unwrap();
