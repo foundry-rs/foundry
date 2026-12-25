@@ -176,7 +176,6 @@ use std::{
     collections::BTreeMap,
     fmt::{self, Debug},
     io::{Read, Write},
-    ops::Mul,
     path::{Path, PathBuf},
     sync::{
         Arc,

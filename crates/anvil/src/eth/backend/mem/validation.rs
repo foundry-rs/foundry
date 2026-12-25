@@ -584,21 +584,17 @@ where
                 #[cfg(feature = "monad")]
                 _ if self.validate_monad_transaction_funds(pending, account, evm_env)? => {}
                 _ => {
-                    let max_cost = (tx.gas_limit() as u128)
-                        .saturating_mul(tx.max_fee_per_gas())
-                        .saturating_add(
-                            tx.blob_gas_used()
-                                .map(|g| g as u128)
-                                .unwrap_or(0)
-                                .mul(tx.max_fee_per_blob_gas().unwrap_or(0)),
-                        );
+                    // Each product of a `u64` and a `u128` fits in 192 bits, so the sum of both
+                    // cannot overflow a `U256`.
+                    let max_cost = U256::from(tx.gas_limit()) * U256::from(tx.max_fee_per_gas())
+                        + U256::from(tx.blob_gas_used().unwrap_or_default())
+                            * U256::from(tx.max_fee_per_blob_gas().unwrap_or_default());
                     // check sufficient funds: `gas * price + value`
-                    let req_funds =
-                        max_cost.checked_add(value.saturating_to()).ok_or_else(|| {
-                            debug!(target: "backend", "[{:?}] cost too high", tx.hash());
-                            InvalidTransactionError::InsufficientFunds
-                        })?;
-                    if account.balance < U256::from(req_funds) {
+                    let req_funds = max_cost.checked_add(value).ok_or_else(|| {
+                        debug!(target: "backend", "[{:?}] cost too high", tx.hash());
+                        InvalidTransactionError::InsufficientFunds
+                    })?;
+                    if account.balance < req_funds {
                         debug!(target: "backend", "[{:?}] insufficient balance={}, required={} account={:?}", tx.hash(), account.balance, req_funds, *pending.sender());
                         return Err(InvalidTransactionError::InsufficientFunds);
                     }
