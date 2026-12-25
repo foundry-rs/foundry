@@ -558,14 +558,6 @@ impl RunArgs {
         // the chain accepted.
         fork.evm_env.set_feature(EvmFeatures::BLOCK_GAS_LIMIT_CHECK, false);
 
-        // By default do not enforce transaction gas limits imposed by Osaka (EIP-7825) and
-        // Amsterdam (EIP-8037).
-        // Users can opt-in to enable these limits by setting `enable_tx_gas_limit` to true.
-        if !self.enable_tx_gas_limit {
-            fork.evm_env.version.tx_gas_limit_cap = u64::MAX;
-            fork.evm_env.version.tx_total_gas_cap = u64::MAX;
-        }
-
         // Replays enforce the chain's contract size limits rather than Foundry's unlimited
         // default.
         let default_version =
@@ -1307,6 +1299,10 @@ impl figment::Provider for RunArgs {
 
         if let Some(hardfork) = self.hardfork {
             map.insert("hardfork".into(), figment::value::Value::serialize(hardfork)?);
+        }
+
+        if self.enable_tx_gas_limit {
+            map.insert("enable_tx_gas_limit".into(), true.into());
         }
 
         Ok(Map::from([(Config::selected_profile(), map)]))
