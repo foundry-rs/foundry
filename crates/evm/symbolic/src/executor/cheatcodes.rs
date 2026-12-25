@@ -10,7 +10,7 @@ use foundry_evm::{
         },
     },
     executors::ITest,
-    inspectors::cheatcodes::{StorageHook, current_execution_context},
+    inspectors::cheatcodes::{StorageHook, apply_pure_cheatcode, current_execution_context},
 };
 
 use super::{
@@ -3509,7 +3509,25 @@ impl SymbolicExecutor {
                     bytes,
                 )))
             }
-            _ => Err(SymbolicError::Unsupported("symbolic Foundry cheatcode")),
+            _ => {
+                let result = state
+                    .memory
+                    .read_concrete(&mut self.cx, in_offset, in_size)
+                    .ok()
+                    .and_then(|input| VmCalls::abi_decode(&input).ok())
+                    .and_then(|call| apply_pure_cheatcode(&call))
+                    .ok_or(SymbolicError::Unsupported("symbolic Foundry cheatcode"))?;
+                Ok(match result {
+                    Ok(data) => CheatcodeOutcome::ContinueData(SymReturnData::from_concrete_bytes(
+                        &mut self.cx,
+                        data,
+                    )),
+                    Err(error) => CheatcodeOutcome::Revert(SymReturnData::from_concrete_bytes(
+                        &mut self.cx,
+                        error.abi_encode(),
+                    )),
+                })
+            }
         }
     }
 

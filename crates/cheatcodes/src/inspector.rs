@@ -4127,6 +4127,90 @@ const fn cheatcode_of<T: spec::CheatcodeDef>(_: &T) -> &'static spec::Cheatcode<
     T::CHEATCODE
 }
 
+/// Applies `calls` if its result depends on nothing but its arguments, and returns `None` for any
+/// other cheatcode.
+///
+/// The list is explicit because [`Cheatcode::apply_context_free`] may still access host state.
+pub fn apply_pure_cheatcode(calls: &Vm::VmCalls) -> Option<Result> {
+    macro_rules! apply {
+        ($($variant:ident),* $(,)?) => {
+            match calls {
+                $(Vm::VmCalls::$variant(cheat) => cheat
+                    .apply_context_free()
+                    .map_err(|error| error.with_cheatcode_name(cheatcode_of(cheat))),)*
+                _ => return None,
+            }
+        };
+    }
+    Some(apply!(
+        signP256,
+        publicKeyP256,
+        sort,
+        keyExists,
+        keyExistsJson,
+        parseJsonKeys,
+        parseJsonArrayLength,
+        parseJsonUint_0,
+        parseJsonUint_1,
+        parseJsonUintArray_0,
+        parseJsonUintArray_1,
+        parseJsonInt_0,
+        parseJsonInt_1,
+        parseJsonIntArray_0,
+        parseJsonIntArray_1,
+        parseJsonBool_0,
+        parseJsonBool_1,
+        parseJsonBoolArray_0,
+        parseJsonBoolArray_1,
+        parseJsonAddress_0,
+        parseJsonAddress_1,
+        parseJsonAddressArray_0,
+        parseJsonAddressArray_1,
+        parseJsonString_0,
+        parseJsonString_1,
+        parseJsonStringArray_0,
+        parseJsonStringArray_1,
+        parseJsonBytes_0,
+        parseJsonBytes_1,
+        parseJsonBytesArray_0,
+        parseJsonBytesArray_1,
+        parseJsonBytes32_0,
+        parseJsonBytes32_1,
+        parseJsonBytes32Array_0,
+        parseJsonBytes32Array_1,
+        keyExistsToml,
+        parseTomlKeys,
+        parseTomlUint_0,
+        parseTomlUint_1,
+        parseTomlUintArray_0,
+        parseTomlUintArray_1,
+        parseTomlInt_0,
+        parseTomlInt_1,
+        parseTomlIntArray_0,
+        parseTomlIntArray_1,
+        parseTomlBool_0,
+        parseTomlBool_1,
+        parseTomlBoolArray_0,
+        parseTomlBoolArray_1,
+        parseTomlAddress_0,
+        parseTomlAddress_1,
+        parseTomlAddressArray_0,
+        parseTomlAddressArray_1,
+        parseTomlString_0,
+        parseTomlString_1,
+        parseTomlStringArray_0,
+        parseTomlStringArray_1,
+        parseTomlBytes_0,
+        parseTomlBytes_1,
+        parseTomlBytesArray_0,
+        parseTomlBytesArray_1,
+        parseTomlBytes32_0,
+        parseTomlBytes32_1,
+        parseTomlBytes32Array_0,
+        parseTomlBytes32Array_1,
+    ))
+}
+
 const fn cheatcode_id(cheat: &spec::Cheatcode<'static>) -> &'static str {
     cheat.func.id
 }
