@@ -573,8 +573,11 @@ impl SymbolicExecutor {
                 } else {
                     decode_stack_immediate(immediate).map(|n| (0, n))
                 };
-                let Some((n, m)) = decoded else {
-                    return Ok(StepOutcome::ExceptionalHalt);
+                // The immediate gives the depth, so the stack check above does not cover it.
+                let height = state.stack.len();
+                let fits = |m| if op == opcode::DUPN { m <= height } else { m < height };
+                let Some((n, m)) = decoded.filter(|&(_, m)| fits(m)) else {
+                    return Ok(self.exceptional_halt(state));
                 };
                 if op == opcode::DUPN {
                     let value = state.stack.peek(m - 1)?.clone();

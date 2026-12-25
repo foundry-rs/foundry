@@ -727,6 +727,11 @@ contract SymbolicAmsterdamOpcodes is Test {
     address constant INVALID_IMMEDIATE = address(0x5000);
     // PUSH1 4; JUMP; DUPN; JUMPDEST; STOP. The JUMPDEST is the DUPN immediate.
     address constant JUMP_INTO_IMMEDIATE = address(0x6000);
+    // The same programs as above with one stack item less than the opcode needs, or just enough.
+    address constant SHORT_DUPN = address(0x7000);
+    address constant SHORT_SWAPN = address(0x7001);
+    address constant SHORT_EXCHANGE = address(0x7002);
+    address constant ENOUGH_FOR_EXCHANGE = address(0x7003);
 
     function setUp() public {
         vm.etch(SLOTNUM, hex"4b5f5260205ff3");
@@ -735,6 +740,14 @@ contract SymbolicAmsterdamOpcodes is Test {
         vm.etch(EXCHANGE, hex"5f355f5fe88e505f5260205ff3");
         vm.etch(INVALID_IMMEDIATE, hex"5f5fe65b00");
         vm.etch(JUMP_INTO_IMMEDIATE, hex"600456e65b00");
+        // PUSH0 x16; DUPN 17; STOP.
+        vm.etch(SHORT_DUPN, hex"5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5fe68000");
+        // PUSH0 x17; SWAPN 17; STOP.
+        vm.etch(SHORT_SWAPN, hex"5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5fe78000");
+        // PUSH0 x2; EXCHANGE 1 2; STOP.
+        vm.etch(SHORT_EXCHANGE, hex"5f5fe88e00");
+        // PUSH0 x3; EXCHANGE 1 2; STOP.
+        vm.etch(ENOUGH_FOR_EXCHANGE, hex"5f5f5fe88e00");
     }
 
     function read(address target, uint256 x) internal returns (uint256) {
@@ -771,6 +784,17 @@ contract SymbolicAmsterdamOpcodes is Test {
         (bool ok,) = INVALID_IMMEDIATE.call("");
         assertFalse(ok);
         (ok,) = JUMP_INTO_IMMEDIATE.call("");
+        assertTrue(ok);
+    }
+
+    function checkStackUnderflowHaltsTheFrame(uint256) public {
+        (bool ok,) = SHORT_DUPN.call("");
+        assertFalse(ok);
+        (ok,) = SHORT_SWAPN.call("");
+        assertFalse(ok);
+        (ok,) = SHORT_EXCHANGE.call("");
+        assertFalse(ok);
+        (ok,) = ENOUGH_FOR_EXCHANGE.call("");
         assertTrue(ok);
     }
 
@@ -821,18 +845,19 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
         "amsterdam",
         "--experimental",
         "--match-test",
-        "checkSlotNumber|checkRollSlotTruncatesHighBits|checkStackOpcodes|checkDupnFindsCounterexample|checkImmediateEncoding",
+        "checkSlotNumber|checkRollSlotTruncatesHighBits|checkStackOpcodes|checkDupnFindsCounterexample|checkImmediateEncoding|checkStackUnderflow",
     ]))
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 5 tests for test/SymbolicAmsterdamOpcodes.t.sol:SymbolicAmsterdamOpcodes
+Ran 6 tests for test/SymbolicAmsterdamOpcodes.t.sol:SymbolicAmsterdamOpcodes
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDupnFindsCounterexample(uint256) ([METRICS])
 [PASS] checkImmediateEncoding(uint256) ([METRICS])
 [PASS] checkRollSlotTruncatesHighBits(uint256) ([METRICS])
 [PASS] checkSlotNumber(uint64) ([METRICS])
 [PASS] checkStackOpcodes(uint256) ([METRICS])
-Suite result: FAILED. 4 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkStackUnderflowHaltsTheFrame(uint256) ([METRICS])
+Suite result: FAILED. 5 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
