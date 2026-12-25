@@ -2831,29 +2831,24 @@ impl<'ast> State<'_, 'ast> {
 
         // If no decision was made, estimate the length to be formatted.
         // NOTE: conservative check -> worst-case scenario is formatting as multi-line block.
-        let (then_margin, body_len) =
-            if let ast::StmtKind::For { init, cond, next, .. } = &stmt.kind {
-                let header_len = self.estimate_for_header_size(init, cond, next);
-                // A wrapped header can leave clauses beside the closing parenthesis.
-                if header_len >= self.space_left() {
-                    return Decision { outcome: false, is_cached: false };
-                }
-                (header_len, Some(self.estimate_inline_stmt_size(then)))
-            } else {
-                let (kw, body_len) = if matches!(stmt.kind, ast::StmtKind::While(..)) {
-                    // A braced body is wider in the source than its inlined form, so measure it
-                    // as printed, like the body of a `for` loop.
-                    ("while", Some(self.estimate_inline_stmt_size(then)))
-                } else {
-                    // Keep the existing source estimate of an `if` body.
-                    ("if", None)
-                };
-                // `kw (cond)`.
-                let header_len = kw.len() + 3 + self.estimate_size(cond);
-                // The body follows a header that fits, after a space. A wider header wraps and
-                // leaves the body beside `) `.
-                (if header_len <= self.space_left() { header_len + 1 } else { 2 }, body_len)
-            };
+        let then_margin = if let ast::StmtKind::For { init, cond, next, .. } = &stmt.kind {
+            let header_len = self.estimate_for_header_size(init, cond, next);
+            // A wrapped header can leave clauses beside the closing parenthesis.
+            if header_len >= self.space_left() {
+                return Decision { outcome: false, is_cached: false };
+            }
+            header_len
+        } else {
+            let kw = if matches!(stmt.kind, ast::StmtKind::While(..)) { "while" } else { "if" };
+            // `kw (cond)`.
+            let header_len = kw.len() + 3 + self.estimate_size(cond);
+            // The body follows a header that fits, after a space. A wider header wraps and
+            // leaves the body beside `) `.
+            if header_len <= self.space_left() { header_len + 1 } else { 2 }
+        };
+        // The source of a body can differ in width from its inlined form, so measure it as
+        // printed.
+        let body_len = Some(self.estimate_inline_stmt_size(then));
         if !self.is_inline_stmt(then, then_margin, body_len)
             || els_opt.is_some_and(|els| !self.is_inline_stmt(els, 6, None))
         {

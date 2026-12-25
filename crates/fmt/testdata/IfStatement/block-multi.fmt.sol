@@ -341,4 +341,24 @@ contract IfStatement {
             revert E();
         }
     }
+
+    function test_nestedIfFillsLine() external {
+        if (isActive) {
+            if (someLongVariableName < 10 && otherValue < 11) {
+                doIt();
+            }
+        }
+
+        if (isActive) {
+            if (someLongVariableName < 10 && otherValue < 1111) {
+                doIt();
+            }
+        }
+
+        if (isActive) {
+            if (someLongVariableName < 10 && otherValue < 111111) {
+                doIt();
+            }
+        }
+    }
 }
