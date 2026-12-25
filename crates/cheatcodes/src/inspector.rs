@@ -1586,6 +1586,23 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
             return None;
         }
 
+        // The symbolic engine treats the `svm.*` helpers as cheatcodes, so a call to one leaves a
+        // pending prank or expectation to the next call.
+        if let Some(replay) = &mut self.core.symbolic_replay
+            && matches!(call.kind, MessageKind::Call | MessageKind::StaticCall)
+            && replay.is_helper_call(target, &call.input.to_bytes(interp.memory()))
+        {
+            replay.answered_helper = true;
+            let (stop, output) = match replay.helper_returns.pop_front() {
+                Some(data) => (InstrStop::Return, data),
+                None => {
+                    replay.exhausted = true;
+                    (InstrStop::Revert, Error::encode("symbolic replay has no value for this call"))
+                }
+            };
+            return Some(MessageResultExt { stop, gas, output, ..Default::default() });
+        }
+
         // A callee can take or restore a snapshot before returning. Failed frames restore the flag.
         self.unexpected_native_value |= self.core.config.evm_opts.deny_native_value
             && transfer_value(call).is_some_and(|value| !value.is_zero());
@@ -2684,6 +2701,12 @@ impl<FEN: FoundryEvmNetwork> Cheatcodes<FEN> {
         #[cfg(feature = "monad")]
         let cheatcode_call = cheatcode_call
             || crate::monad::is_monad_cheatcode_call(self.extra_cheatcode_addresses, target);
+        let cheatcode_call = cheatcode_call
+            || self
+                .core
+                .symbolic_replay
+                .as_mut()
+                .is_some_and(|replay| std::mem::take(&mut replay.answered_helper));
         let tx_origin = interp.host().tx_env().origin;
 
         self.finish_created_accounts_frame(

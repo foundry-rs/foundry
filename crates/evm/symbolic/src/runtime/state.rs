@@ -702,9 +702,11 @@ pub(crate) struct PathState {
     /// Conditions a counterexample model meets when it can, so that replay reproduces it.
     pub(crate) witness_preferences: Vec<SymBoolExpr>,
     pub(crate) next_symbol: usize,
-    /// Return data of each `svm.*` helper call on this path, in call order. Like Forge's mocked
-    /// call queue, which replay uses to answer these calls, it survives reverts.
+    /// Return data of each `svm.*` helper call on this path, in call order. Like the queue with
+    /// which Forge answers these calls in replay, it survives reverts.
     pub(crate) svm_returns: Vec<SymReturnData>,
+    /// Return data of each `vm.random*` call on this path, as `svm_returns`.
+    pub(crate) random_returns: Vec<SymReturnData>,
     pub(crate) recorded_logs: Option<Vec<SymbolicLog>>,
     /// Bumped by `recordLogs` and `getRecordedLogs*` so open frame checkpoints know the buffer
     /// was reset.
@@ -823,6 +825,7 @@ impl PathState {
             witness_preferences: Vec::new(),
             next_symbol: 0,
             svm_returns: Vec::new(),
+            random_returns: Vec::new(),
             recorded_logs: None,
             recorded_logs_generation: 0,
             access_record: None,
@@ -1322,6 +1325,7 @@ impl PathState {
         self.witness_preferences = std::mem::take(&mut check.witness_preferences);
         self.next_symbol = self.next_symbol.max(check.next_symbol);
         self.svm_returns = std::mem::take(&mut check.svm_returns);
+        self.random_returns = std::mem::take(&mut check.random_returns);
         self.world.merge_check_metadata_from(&check.world);
         self.take_storage_hooks(check);
     }
@@ -1337,6 +1341,7 @@ impl PathState {
         self.witness_preferences = std::mem::take(&mut child.witness_preferences);
         self.next_symbol = child.next_symbol;
         self.svm_returns = std::mem::take(&mut child.svm_returns);
+        self.random_returns = std::mem::take(&mut child.random_returns);
         self.inherit_branch_target_progress(child);
         self.take_storage_hooks(child);
         self.mapping_hook_keccak_preimages =

@@ -59,6 +59,14 @@ pub(crate) fn emit_symbolic_regressions(
             )?;
             continue;
         }
+        if artifact.calls.iter().any(|call| !call.random_returns.is_empty()) {
+            sh_warn!(
+                "Skipping regression test for {}: a Solidity test cannot choose the values of \
+                 `vm.random*` calls",
+                artifact.test.test
+            )?;
+            continue;
+        }
         let key = (
             artifact.test.contract.clone(),
             artifact.test.test.clone(),
@@ -620,6 +628,7 @@ mod tests {
                 raw_args: None,
                 value: call.value,
                 svm_returns: Vec::new(),
+                random_returns: Vec::new(),
             },
         );
         let mut artifact = SymbolicCounterexampleArtifact::new(
@@ -652,6 +661,7 @@ mod tests {
             args: None,
             raw_args: None,
             svm_returns: Vec::new(),
+            random_returns: Vec::new(),
         }
     }
 

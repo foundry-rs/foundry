@@ -1066,17 +1066,22 @@ calldata does not fit, or an ABI type that symbolic calldata does not support
 makes the result incomplete.
 
 Concrete replay answers each helper call with the return data that the solver
-model gives it, in call order. The counterexample records this data as
-`svm_returns` in the JSON result, the replay artifact, and the generated
-regression test. If a replay makes more helper calls than the failing path did,
-Forge does not confirm the counterexample. Replay answers helper calls by
-position and does not check which helper a call names. Symbolic invariant replay
-does not answer helper calls yet, so an invariant counterexample that uses them
-reports incomplete.
+model gives it, in call order. As in the symbolic run, a helper call then counts as
+a cheatcode call, which leaves a pending `vm.prank` or expectation to the next
+call. The counterexample records this data as `svm_returns` in the JSON result, the
+replay artifact, and the generated regression test, which answers the calls with
+`vm.mockCalls`, so there a helper call uses up a pending `vm.prank`. If a replay
+makes more helper calls than the failing path did, Forge does not confirm the
+counterexample. Replay answers helper calls by position and does not check which
+helper a call names. Symbolic invariant replay does not answer helper calls yet, so
+an invariant counterexample that uses them reports incomplete.
 
-Forge also treats several `vm.random*` cheatcodes as symbolic value creators when
+Forge also treats the `vm.random*` cheatcodes as symbolic value creators when
 running symbolically. Dynamic byte and string creators use the same dynamic ABI
-bounds as function arguments.
+bounds as function arguments. Replay of a single-call counterexample answers these
+calls too, from `random_returns`, and rejects a value that the call could not draw.
+`--emit-regression` skips such counterexamples with a warning, since a Solidity test
+cannot choose the values.
 
 ## How It Works
 

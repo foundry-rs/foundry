@@ -1,7 +1,7 @@
 //! Cheatcode state shared by both execution engines.
 
 use crate::{
-    CheatcodeAnalysis, CheatsConfig, Error, ExpectedCallTracker, Wallets,
+    CheatcodeAnalysis, CheatsConfig, ExpectedCallTracker, Result, Wallets,
     evm::mock::{MockCallDataContext, MockCallReturnData},
     inspector::ArbitraryStorage,
 };
@@ -11,6 +11,7 @@ use alloy_primitives::{
 };
 use alloy_rpc_types::AccessList;
 use alloy_signer_local::PrivateKeySigner;
+use alloy_sol_types::{SolType, SolValue};
 use foundry_common::mapping_slots::MappingSlots;
 use foundry_wallets::wallet_multi::MultiWallet;
 use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
@@ -84,6 +85,8 @@ pub struct CheatcodesCore {
     pub intercept_next_create_call: bool,
     /// Addresses with arbitrary storage.
     pub arbitrary_storage: Option<ArbitraryStorage>,
+    /// Answers to cheatcodes while Forge replays a symbolic counterexample.
+    pub symbolic_replay: Option<SymbolicReplay>,
 }
 
 impl Default for CheatcodesCore {
@@ -118,6 +121,7 @@ impl CheatcodesCore {
             access_list: Default::default(),
             intercept_next_create_call: Default::default(),
             arbitrary_storage: Default::default(),
+            symbolic_replay: Default::default(),
         }
     }
 
@@ -168,30 +172,28 @@ impl CheatcodesCore {
         self.arbitrary_storage.get_or_insert_with(ArbitraryStorage::default)
     }
 
-    /// Answers the calls to `callee` whose calldata starts with `calldata` with `returns` in
-    /// order, and reverts every later call.
-    pub fn mock_call_sequence(&mut self, callee: Address, calldata: Bytes, returns: &[Bytes]) {
-        // A mock repeats its last return, so two reverting ends show if a call reached the first.
-        let end = MockCallReturnData {
-            reverts: true,
-            data: Error::encode("mocked call sequence has no more returns"),
-        };
-        let queue = returns
-            .iter()
-            .map(|data| MockCallReturnData { reverts: false, data: data.clone() })
-            .chain([end.clone(), end])
-            .collect();
-        self.mocked_calls
-            .entry(callee)
-            .or_default()
-            .insert(MockCallDataContext { calldata, value: None }, queue);
-    }
-
-    /// Returns whether a call to `callee` ran past the returns of a
-    /// [`Self::mock_call_sequence`] or of any other mock of `callee` with a single return, or
-    /// `None` when the mocks were cleared.
-    pub fn mock_call_sequence_exhausted(&self, callee: Address) -> Option<bool> {
-        self.mocked_calls.get(&callee).map(|mocks| mocks.values().any(|queue| queue.len() < 2))
+    /// Returns the value that a symbolic replay gives to a `vm.random*` call, or `None` outside of
+    /// a replay. A value that the call could not draw belongs to another call, so it ends the
+    /// replay like a missing one.
+    pub(crate) fn replayed_random<T: SolValue>(
+        &mut self,
+        can_draw: impl FnOnce(&T) -> bool,
+    ) -> Option<Result>
+    where
+        T: From<<T::SolType as SolType>::RustType>,
+    {
+        let replay = self.symbolic_replay.as_mut()?;
+        let value = replay
+            .random_returns
+            .pop_front()
+            .and_then(|data| T::abi_decode_validate(&data).ok())
+            .filter(can_draw);
+        replay.exhausted |= value.is_none();
+        Some(
+            value
+                .map(|value| value.abi_encode())
+                .ok_or_else(|| fmt_err!("symbolic replay has no value for this call")),
+        )
     }
 
     /// Returns whether earlier cheatcodes leave the next call alone. See
@@ -205,6 +207,7 @@ impl CheatcodesCore {
             access_list,
             intercept_next_create_call,
             arbitrary_storage,
+            symbolic_replay,
             // Only record what executed, or are read only by cheatcodes that are not repeatable.
             analysis: _,
             labels: _,
@@ -230,6 +233,49 @@ impl CheatcodesCore {
             && access_list.is_none()
             && !intercept_next_create_call
             && arbitrary_storage.is_none()
+            && symbolic_replay.is_none()
+    }
+}
+
+/// Answers to the cheatcodes whose results a symbolic test treats as arbitrary values, with which
+/// Forge replays a counterexample.
+#[derive(Clone, Debug)]
+pub struct SymbolicReplay {
+    helper_address: Address,
+    helper_selectors: Vec<[u8; 4]>,
+    pub(crate) helper_returns: VecDeque<Bytes>,
+    random_returns: VecDeque<Bytes>,
+    /// Whether a call found no answer, so the replay left the path of the counterexample.
+    pub exhausted: bool,
+    /// Whether the last call was a helper call, which ends like a cheatcode call.
+    pub(crate) answered_helper: bool,
+}
+
+impl SymbolicReplay {
+    /// Returns a replay that answers the helpers with `helper_selectors` at `helper_address` with
+    /// `helper_returns` and `vm.random*` calls with `random_returns`, both in call order.
+    pub fn new(
+        helper_address: Address,
+        helper_selectors: impl IntoIterator<Item = [u8; 4]>,
+        helper_returns: &[Bytes],
+        random_returns: &[Bytes],
+    ) -> Self {
+        Self {
+            helper_address,
+            helper_selectors: helper_selectors.into_iter().collect(),
+            helper_returns: helper_returns.iter().cloned().collect(),
+            random_returns: random_returns.iter().cloned().collect(),
+            exhausted: false,
+            answered_helper: false,
+        }
+    }
+
+    /// Returns whether a `CALL` or `STATICCALL` to `target` with `input` calls a helper.
+    pub(crate) fn is_helper_call(&self, target: Address, input: &[u8]) -> bool {
+        target == self.helper_address
+            && input
+                .get(..4)
+                .is_some_and(|input| self.helper_selectors.iter().any(|selector| selector == input))
     }
 }
 

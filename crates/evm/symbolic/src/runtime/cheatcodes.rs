@@ -293,6 +293,23 @@ pub(crate) fn symbolic_vm_cheatcode_min_input_size(selector: [u8; 4]) -> Option<
         .map(|cheatcode| abi_static_input_size(cheatcode.min_input_words()))
 }
 
+/// Returns whether `selector` draws a random value, which the engine treats as an arbitrary one.
+pub(crate) const fn is_random_cheatcode(selector: [u8; 4]) -> bool {
+    matches!(
+        selector,
+        randomUint_0Call::SELECTOR
+            | randomUint_1Call::SELECTOR
+            | randomUint_2Call::SELECTOR
+            | randomInt_0Call::SELECTOR
+            | randomInt_1Call::SELECTOR
+            | randomAddressCall::SELECTOR
+            | randomBoolCall::SELECTOR
+            | randomBytesCall::SELECTOR
+            | randomBytes4Call::SELECTOR
+            | randomBytes8Call::SELECTOR
+    )
+}
+
 pub(crate) const fn abi_static_input_size(words: usize) -> usize {
     4 + words * 32
 }

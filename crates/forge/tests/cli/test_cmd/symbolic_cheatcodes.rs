@@ -6205,8 +6205,8 @@ Ran 6 tests for test/SymbolicSvmCreators.t.sol:SymbolicSvmCreators
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmReplayClearedMocks(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmReplayFindsValues() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmReplayKeepsRevertedCalls() ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of `svm` values] checkSvmReplayRejectsDivergentHelperCall(bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of `svm` values] checkSvmReplayRejectsDivergentSnapshot(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of recorded values] checkSvmReplayRejectsDivergentHelperCall(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of recorded values] checkSvmReplayRejectsDivergentSnapshot(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkSvmReplayRejectsHashCandidate() ([METRICS])
 Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
@@ -6271,6 +6271,162 @@ Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
 
 // Like Forge, a pending `vm.expectRevert` stays pending during the next call, so frames below it
 // cannot set another, while storage hook callbacks run with it set aside.
+// Replay answers `vm.random*` and `svm.*` calls from the counterexample, and neither ends a pending
+// prank or expectation.
+#[forgetest_init]
+fn symbolic_replays_random_values(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRandomReplay.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function createUint256(string calldata name) external returns (uint256);
+}
+
+contract Recorder {
+    address public last;
+
+    function record(uint256) external {
+        last = msg.sender;
+    }
+}
+
+contract SymbolicRandomReplay is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    Recorder recorder;
+
+    function setUp() public {
+        recorder = new Recorder();
+    }
+
+    function checkRandomWords() public {
+        uint256 a = vm.randomUint();
+        uint256 b = vm.randomUint(10, 20);
+        uint256 c = vm.randomUint(8);
+        int256 d = vm.randomInt();
+        int256 e = vm.randomInt(16);
+        assert(!(a == 7 && b == 13 && c == 0xfe && d == -5 && e == -300));
+    }
+
+    function checkRandomTypes() public {
+        address a = vm.randomAddress();
+        bool b = vm.randomBool();
+        bytes4 c = vm.randomBytes4();
+        bytes8 d = vm.randomBytes8();
+        bytes memory e = vm.randomBytes(3);
+        assert(!(a == address(0xBEEF) && b && c == 0x12345678 && d == bytes8("12345678") && e[2] == 0x42));
+    }
+
+    function checkRandomAndHelper() public {
+        uint256 a = vm.randomUint();
+        uint256 b = svm.createUint256("b");
+        uint256 c = vm.randomUint();
+        assert(!(a == 3 && b == 4 && c == 5));
+    }
+
+    function checkRandomInRevertedCall() public {
+        try this.drawThenRevert() {} catch {}
+        assert(vm.randomUint() != 7);
+    }
+
+    function checkPrankOverHelper() public {
+        vm.prank(address(0xBEEF));
+        recorder.record(svm.createUint256("value"));
+        assert(recorder.last() != address(0xBEEF));
+    }
+
+    function checkExpectRevertOverHelper() public {
+        vm.expectRevert();
+        uint256 value = svm.createUint256("value");
+        this.alwaysRevert();
+        assert(value != 7);
+    }
+
+    // The model takes a hash below 0xbeef, so the value is one that the real call cannot draw.
+    function checkRandomOutOfRange(bytes32 preimage) public {
+        uint256 min = uint256(sha256(abi.encode(preimage)));
+        assert(vm.randomUint(min, type(uint256).max) != 0xbeef);
+    }
+
+    function checkRandomRangeHolds() public {
+        uint256 value = vm.randomUint(10, 20);
+        assert(value >= 10 && value <= 20);
+    }
+
+    function drawThenRevert() external {
+        vm.randomUint();
+        revert();
+    }
+
+    function alwaysRevert() external pure {
+        revert();
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--mc", "SymbolicRandomReplay"]))
+        .failure()
+        .stdout_eq(
+            str![[r#"
+...
+Ran 8 tests for test/SymbolicRandomReplay.t.sol:SymbolicRandomReplay
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectRevertOverHelper() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankOverHelper() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomAndHelper() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomInRevertedCall() ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of recorded values] checkRandomOutOfRange(bytes32) ([METRICS])
+[PASS] checkRandomRangeHolds() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomTypes() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomWords() ([METRICS])
+Suite result: FAILED. 1 passed; 7 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+            .unordered(),
+        );
+
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--emit-regression",
+            "--json",
+            "--match-test",
+            "checkRandomAndHelper",
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+...
+Warning: Skipping regression test for checkRandomAndHelper(): a Solidity test cannot choose the values of `vm.random*` calls
+...
+"#]])
+        .get_output()
+        .stdout
+        .clone();
+    let symbolic = &json_test_result(&output, "checkRandomAndHelper()")["symbolic"];
+    let random_returns = serde_json::json!([
+        "0x0000000000000000000000000000000000000000000000000000000000000003",
+        "0x0000000000000000000000000000000000000000000000000000000000000005",
+    ]);
+    assert_eq!(symbolic["counterexample"]["random_returns"], random_returns);
+    assert_eq!(
+        read_artifact_ref(&symbolic["artifact"])["calls"][0]["random_returns"],
+        random_returns
+    );
+
+    let artifact = symbolic["artifact"]["path"].as_str().unwrap();
+    cmd.forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", artifact])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: 		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 calldata=[..] args=[]] checkRandomAndHelper() ([GAS])
+...
+"#]]);
+}
+
 #[forgetest_init]
 fn symbolic_vm_expect_revert_registration_and_symbolic_data(prj: _, cmd: _) {
     prj.add_test(

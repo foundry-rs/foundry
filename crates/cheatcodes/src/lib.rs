@@ -72,7 +72,7 @@ mod script;
 pub use script::{Wallets, WalletsInner};
 
 mod state;
-pub use state::CheatcodesCore;
+pub use state::{CheatcodesCore, SymbolicReplay};
 
 mod string;
 pub use string::parse_value;
