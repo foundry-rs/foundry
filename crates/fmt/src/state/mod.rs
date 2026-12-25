@@ -1625,8 +1625,9 @@ fn style_doc_comment(style: DocCommentStyle, mut cmnt: Comment) -> Comment {
                     continue;
                 }
 
-                // Convert ' * {content}' to '/// {content}'. Solidity ends a line comment at any
-                // Unicode line terminator, so print the ones inside the content as spaces.
+                // Convert ' * {content}' to '/// {content}'. solc ends a line comment at any
+                // Unicode line terminator, not only at `\r` and `\n`, so print the ones inside the
+                // content as spaces.
                 let line =
                     line.replace(['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'], " ");
                 let trimmed = line.trim_start();

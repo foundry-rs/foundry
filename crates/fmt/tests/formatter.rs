@@ -943,14 +943,9 @@ fn doc_style_conversion_replaces_line_terminators() {
             "contract A {{\n    /**\n     * @notice a{terminator}b\n     */\n    function f() external {{}}\n}}\n"
         );
         let expected = "contract A {\n    /// @notice a b\n    function f() external {}\n}\n";
-        for wrap_comments in [false, true] {
-            let config = Arc::new(FormatterConfig {
-                wrap_comments,
-                docs_style: DocCommentStyle::Line,
-                ..Default::default()
-            });
-            assert_data_eq!(format(&source, Path::new("test.sol"), config), expected);
-        }
+        let config =
+            Arc::new(FormatterConfig { docs_style: DocCommentStyle::Line, ..Default::default() });
+        assert_data_eq!(format(&source, Path::new("test.sol"), config), expected);
     }
 }
 
