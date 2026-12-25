@@ -663,20 +663,26 @@ impl SymbolicExecutor {
                 state.expected_revert = None;
                 return_data =
                     error_string_return_data(&mut self.cx, "next call did not revert as expected");
+                success = false;
             } else {
                 // Like Forge, the reverter is the first call that failed since `vm.expectRevert`,
                 // which is this call unless an earlier one failed.
                 let first_failed_callee = state.first_failed_callee.or(Some(reverter));
                 let reverter = expected.reverted_by(Some(reverter), first_failed_callee);
-                if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
+                success = self.expected_revert_matches(state, &expected, reverter, &return_data)?;
+                if success {
+                    let done = expected.consume_one();
+                    state.expected_revert = (!done).then_some(expected);
+                    return_data = SymReturnData::from_concrete_bytes(
+                        &mut self.cx,
+                        DUMMY_CALL_OUTPUT.to_vec(),
+                    );
+                } else if self.fuzz_reverter_ignored(executor, state) {
+                    state.expected_revert = None;
+                } else {
                     return Ok(StepOutcome::Failure);
                 }
-                let done = expected.consume_one();
-                state.expected_revert = (!done).then_some(expected);
-                return_data =
-                    SymReturnData::from_concrete_bytes(&mut self.cx, DUMMY_CALL_OUTPUT.to_vec());
             }
-            success = !success;
         } else if !success && !assumed_revert {
             // Like Forge, a failure not consumed here can be the reverter of a pending
             // `vm.expectRevert`.

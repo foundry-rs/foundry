@@ -2707,6 +2707,10 @@ impl ExpectedRevert {
         self.remaining < self.count
     }
 
+    pub(crate) const fn has_reason(&self) -> bool {
+        !matches!(self.data, ExpectedRevertData::Any)
+    }
+
     pub(crate) fn match_condition(
         &self,
         cx: &mut SymCx,

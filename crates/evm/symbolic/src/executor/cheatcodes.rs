@@ -733,6 +733,11 @@ impl SymbolicExecutor {
                     parent.expected_revert = (!expected.consume_one()).then_some(expected);
                     JoinedCallOutcome::ExpectedRevert(parent)
                 }
+                JoinedCallOutcome::Success { parent, child, unmet_expected_revert: Some(_) }
+                    if self.fuzz_reverter_ignored(executor, &parent) =>
+                {
+                    JoinedCallOutcome::Revert { parent, child }
+                }
                 joined => joined,
             };
             match joined {

@@ -636,6 +636,8 @@ pub struct SymbolicExecutor {
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
     unwritten_storage_counterexample: Option<SymbolicRunResult>,
+    /// The contract of a running fuzz test whose `fail_on_revert` is off.
+    lenient_fuzz_target: Option<Address>,
 }
 
 /// Settings of a running equivalence check.

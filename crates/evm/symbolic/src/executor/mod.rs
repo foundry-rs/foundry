@@ -382,6 +382,11 @@ impl SymbolicExecutor {
                     unmet_expected_revert,
                 });
             }
+            // The error of the cheatcode that failed the call is not modeled, so it meets no
+            // reason.
+            if outcome.status == CallStatus::Failure && expected.has_reason() {
+                return Ok(JoinedCallOutcome::Failure(parent));
+            }
             let reverter = expected.reverted_by(failed_callee, parent.first_failed_callee);
             if !self.expected_revert_matches(
                 &mut parent,
@@ -389,6 +394,10 @@ impl SymbolicExecutor {
                 reverter,
                 &outcome.state.frame.return_data,
             )? {
+                if self.fuzz_reverter_ignored(executor, &parent) {
+                    parent.expected_revert = None;
+                    return Ok(JoinedCallOutcome::Revert { parent, child: outcome.state });
+                }
                 return Ok(JoinedCallOutcome::Failure(parent));
             }
             parent.expected_revert = (!expected.consume_one()).then_some(expected);
@@ -560,6 +569,7 @@ impl SymbolicExecutor {
                                     CallStatus::ExceptionalHalt,
                                 )
                             }
+                            _ if self.fuzz_reverter_ignored(executor, &state) => CallStatus::Revert,
                             _ => CallStatus::Failure,
                         };
                         outcomes.push(CallOutcome { status, state });
