@@ -315,10 +315,7 @@ impl<'ast> State<'_, 'ast> {
         }
         self.word(" for ");
         if let Some(ty) = ty {
-            // A mapping type that breaks indents its body against the enclosing box.
-            self.s.ibox(self.ind);
-            self.print_ty(ty);
-            self.end();
+            self.print_item_ty(ty);
         } else {
             self.word("*");
         }
@@ -562,11 +559,23 @@ impl<'ast> State<'_, 'ast> {
         self.word("type ");
         self.print_ident(name);
         self.word(" is ");
-        // A mapping type that breaks indents its body against the enclosing box.
-        self.s.ibox(self.ind);
-        self.print_ty(ty);
-        self.end();
+        self.print_item_ty(ty);
         self.word(";");
+    }
+
+    /// Prints the type of a `using` directive or of a user-defined value type.
+    ///
+    /// A mapping that breaks indents its body against the enclosing box, so it gets one here.
+    /// Other types open their own box.
+    fn print_item_ty(&mut self, ty: &'ast ast::Type<'ast>) {
+        let is_mapping = is_mapping_ty(ty);
+        if is_mapping {
+            self.s.ibox(self.ind);
+        }
+        self.print_ty(ty);
+        if is_mapping {
+            self.end();
+        }
     }
 
     // NOTE(rusowsky): Functions are the only source unit item that handle inline (disabled) format
@@ -3637,6 +3646,15 @@ fn assignment_member_depth(expr: &ast::Expr<'_>) -> usize {
             assignment_member_depth(child)
         }
         _ => 0,
+    }
+}
+
+/// Returns whether `ty` is a mapping or an array of mappings.
+fn is_mapping_ty(ty: &ast::Type<'_>) -> bool {
+    match &ty.kind {
+        ast::TypeKind::Mapping(..) => true,
+        ast::TypeKind::Array(array) => is_mapping_ty(&array.element),
+        _ => false,
     }
 }
 
