@@ -181,7 +181,9 @@ jobs:
       matrix:
         # Keep PR feedback fast by running the test matrix on Linux only.
         # Pushes to master retain cross-platform coverage.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["depot-ubuntu-latest-4"]' || '["depot-ubuntu-latest-4", "macos-latest", "windows-latest"]') }}
+        # Depot runners keep caches in Depot storage instead of the repository's 10 GB GitHub cache,
+        # which one push of this matrix used to fill and evict before the next push could reuse it.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["depot-ubuntu-latest-4"]' || '["depot-ubuntu-latest-4", "depot-macos-latest", "depot-windows-latest-4"]') }}
         rust: ["stable", "1.100"]
         flags: ["", "--all-features"]
         exclude:
@@ -208,6 +210,9 @@ jobs:
           fallback: none
       - uses: tempoxyz/gh-actions/vendor/mozilla-actions/sccache-action@2ab28a31ae569be9f780c7675b684471060afa40
       - uses: tempoxyz/gh-actions/vendor/Swatinem/rust-cache@2ab28a31ae569be9f780c7675b684471060afa40
+        with:
+          # Feature sets build different artifacts, so give each its own cache.
+          key: ${{ matrix.flags }}
       - name: test
         run: |
           # shellcheck disable=SC2086 # CRATES holds several -p arguments.
