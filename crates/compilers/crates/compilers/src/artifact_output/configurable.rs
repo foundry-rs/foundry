@@ -179,6 +179,10 @@ impl ArtifactOutput for ConfigurableArtifacts {
         utils::read_json_file_with(path, ConfigurableContractArtifact::from_json)
     }
 
+    fn parse_cached_abi(json: &str) -> serde_json::Result<Self::Artifact> {
+        ConfigurableContractArtifact::abi_from_json(json)
+    }
+
     /// Writes extra files for compiled artifact based on [Self::additional_files]
     fn handle_artifacts(
         &self,

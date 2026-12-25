@@ -72,6 +72,24 @@ impl ConfigurableContractArtifact {
             .or_else(|_| serde_json::from_str(json))
     }
 
+    /// Reads the ABI, the source ID and the AST of artifact JSON, and leaves the other fields
+    /// empty.
+    pub fn abi_from_json(json: &str) -> serde_json::Result<Self> {
+        #[derive(Deserialize)]
+        struct AbiArtifact {
+            abi: Option<JsonAbi>,
+            id: Option<u32>,
+            ast: Option<Ast>,
+        }
+
+        serde_json::from_str(json).map(|AbiArtifact { abi, id, ast }| Self {
+            abi,
+            id,
+            ast,
+            ..Default::default()
+        })
+    }
+
     /// Returns the inner element that contains the core bytecode related information
     pub fn into_contract_bytecode(self) -> CompactContractBytecode {
         self.into()
@@ -443,6 +461,7 @@ mod tests {
             "{} trailing",
             r#"{"abi":[],"abi":[]}"#,
             r#"{"deployedBytecode":null,"deployedBytecode":null}"#,
+            r#"{"abi":[],"ast":{"absolutePath":"a.sol","id":7,"nodeType":"SourceUnit","src":"0:1:7"}}"#,
         ] {
             assert_matches_deserialize(json);
         }
@@ -452,7 +471,12 @@ mod tests {
         let expected = serde_json::from_str::<ConfigurableContractArtifact>(json);
         let actual = ConfigurableContractArtifact::from_json(json);
         match expected {
-            Ok(expected) => assert_eq!(actual.unwrap(), expected, "{json}"),
+            Ok(expected) => {
+                let abi = ConfigurableContractArtifact::abi_from_json(json).unwrap();
+                assert_eq!((&abi.abi, abi.id), (&expected.abi, expected.id), "{json}");
+                assert_eq!(abi.ast, expected.ast, "{json}");
+                assert_eq!(actual.unwrap(), expected, "{json}");
+            }
             Err(expected) => {
                 assert_eq!(actual.unwrap_err().to_string(), expected.to_string(), "{json}")
             }

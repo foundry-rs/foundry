@@ -450,6 +450,8 @@ impl<'a, T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler>
     /// Only use this when the preprocessor keeps the functions of the contracts it rewrites and
     /// the caller ignores the contracts it adds: invalidation follows the preprocessed cache, so
     /// reused ABIs can also list stale events and errors.
+    ///
+    /// Of the reused artifacts, only the ABI, the source ID and the AST are read.
     pub fn reuse_preprocessed_abis(self) -> Self {
         Self { reuse_preprocessed_abis: true, ..self }
     }

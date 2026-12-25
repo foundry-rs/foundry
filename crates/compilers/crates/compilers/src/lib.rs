@@ -842,6 +842,10 @@ impl<T: ArtifactOutput<CompilerContract = C::CompilerContract>, C: Compiler> Art
         T::read_cached_artifact(path)
     }
 
+    fn parse_cached_abi(json: &str) -> serde_json::Result<Self::Artifact> {
+        T::parse_cached_abi(json)
+    }
+
     fn read_cached_artifacts<P, I>(files: I) -> Result<BTreeMap<PathBuf, Self::Artifact>>
     where
         I: IntoIterator<Item = P>,
