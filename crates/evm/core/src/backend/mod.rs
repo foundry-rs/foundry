@@ -28,7 +28,7 @@ use crate::{
         BackingDb, BlockContext, CapturedState, ChainFor, EthEvmNetwork, EvmEnvFor, EvmFactoryFor,
         ExecutedNested, ExecutionLifecycle, ExecutionPhase, ForkDb, ForkInfo, ForkPosition,
         FoundryDatabase, FoundryEvmExt, FoundryEvmFactory, FoundryEvmFor, FoundryEvmNetwork,
-        FoundryExecutionHooks, FoundryTxConversion, PersistentWrite, PreparedTx, SpecFor,
+        FoundryExecutionHooks, FoundryTxConversion, LocalDb, PersistentWrite, PreparedTx, SpecFor,
         StoredExt, TransactionRequestFor, TxFor, TxResultFor, TypesFor, block_txs, evm_env,
         full_transactions, merge_untracked_nested_changes, set_block_hash,
     },
@@ -54,7 +54,7 @@ use evm2::{
     EvmFeatures, Inspector,
     bytecode::Bytecode,
     evm::{
-        AccountInfo, Cache, DbResult, DynDatabase, EmptyDB, InMemoryDB, PendingState, State,
+        AccountInfo, Cache, DbResult, DynDatabase, InMemoryDB, PendingState, State,
         bal::{Bal, BlockAccessIndex},
     },
 };
@@ -201,7 +201,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         );
 
         let track = fork.evm_opts.networks.is_monad();
-        let mut backend = Self::with_fork_manager(forks, EmptyDB::default(), env);
+        let mut backend = Self::with_fork_manager(forks, LocalDb::default(), env);
         let id = backend.insert_prepared_fork(fork.url, resolved, env, track)?;
         let mut evm = backend.lifecycle.create_evm();
         backend.lifecycle.select_fork(&mut evm, Some(id), ExecutionPhase::Boundary)?;
@@ -219,7 +219,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         env: EvmEnvFor<FEN>,
     ) -> eyre::Result<Self> {
         trace!(target: "backend", forking_mode=?fork.is_some(), "creating executor backend");
-        let mut backend = Self::with_fork_manager(forks, EmptyDB::default(), env);
+        let mut backend = Self::with_fork_manager(forks, LocalDb::default(), env);
         if let Some(fork) = fork {
             let track = fork.evm_opts.networks.is_monad();
             let id = backend.insert_fork(fork, Some(env), track)?;
@@ -275,7 +275,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
     /// Network state can depend on the hardfork, such as Tempo's genesis, so a test contract pinned
     /// to another hardfork needs its own seed.
     pub fn clone_empty_with_env(&self, env: EvmEnvFor<FEN>) -> Self {
-        let mut backend = Self::with_fork_manager(self.forks.clone(), EmptyDB::default(), env);
+        let mut backend = Self::with_fork_manager(self.forks.clone(), LocalDb::default(), env);
         backend.set_networks(self.networks);
         backend
     }
