@@ -1,4 +1,4 @@
-use super::{init::InitArgs, install::DependencyInstallOpts};
+use super::{init::InitArgs, install::DependencyInstallOpts, remove::RemoveArgs};
 use alloy_primitives::{Address, Bytes, ChainId, TxHash};
 use clap::{Parser, ValueEnum, ValueHint};
 use eyre::{Result, WrapErr};
@@ -572,7 +572,12 @@ fn dump_sources(meta: &Metadata, root: &PathBuf, no_reorg: bool) -> Result<Vec<R
         && installed_forge_std.exists()
         && ["forge-std", "lib/forge-std"].iter().any(|dir| contract_dir.join(dir).exists())
     {
-        std::fs::remove_dir_all(installed_forge_std)?;
+        // A leftover gitlink would restore the installed version on the next build.
+        if Git::new(root).has_submodule_mapping(Path::new("lib/forge-std"))? {
+            RemoveArgs::remove_installed(root, "forge-std".parse()?)?;
+        } else {
+            std::fs::remove_dir_all(installed_forge_std)?;
+        }
     }
 
     // move source files
@@ -1096,9 +1101,11 @@ impl ExplorerClient for SourcifyClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{DepIdentifier, Lockfile};
     use alloy_primitives::{address, hex};
     use foundry_compilers::CompilerContract;
     use foundry_test_utils::rpc::next_etherscan_api_key;
+    use std::process::Command;
 
     #[expect(clippy::disallowed_macros)]
     fn assert_successful_compilation(root: &PathBuf) -> ProjectCompileOutput {
@@ -1234,6 +1241,58 @@ mod tests {
 
         assert!(root.join("src/Contract.sol").exists());
         assert!(!root.join("raw_sources").exists());
+    }
+
+    #[test]
+    fn test_dump_sources_replaces_forge_std_submodule() {
+        let upstream = tempfile::tempdir().unwrap();
+        let git = Git::new(upstream.path());
+        git.init().unwrap();
+        std::fs::write(upstream.path().join("Test.sol"), "contract Upstream {}").unwrap();
+        git.add(["Test.sol"]).unwrap();
+        git.commit("upstream").unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let git = Git::new(&root);
+        git.init().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let output = Command::new("git")
+            .current_dir(&root)
+            .args(["-c", "protocol.file.allow=always", "submodule", "add", "--"])
+            .arg(upstream.path())
+            .arg("lib/forge-std")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+        let mut lockfile = Lockfile::new(&root).with_git(&git);
+        lockfile.sync(&root.join("lib")).unwrap();
+        let other = DepIdentifier::Rev { rev: "abc123".into(), r#override: false };
+        lockfile.insert("lib/other".into(), other.clone());
+        lockfile.write().unwrap();
+
+        let mut meta = contract_metadata("Counter", false, None).items.remove(0);
+        meta.source_code = SourceCodeMetadata::Sources(HashMap::from([
+            ("src/Counter.sol".to_string(), "contract Counter {}".into()),
+            ("lib/forge-std/Test.sol".to_string(), "contract Verified {}".into()),
+        ]));
+        dump_sources(&meta, &root, false).unwrap();
+        git.add(["--all"]).unwrap();
+        git.commit("clone").unwrap();
+        let path = Path::new("lib/forge-std");
+        assert!(!git.has_submodule_mapping(path).unwrap());
+        assert!(!git.has_submodule_config(path).unwrap());
+        assert!(!git.git_path(Path::new("modules")).unwrap().join(path).exists());
+        lockfile.read().unwrap();
+        assert_eq!(lockfile.get(path), None);
+        assert_eq!(lockfile.get(Path::new("lib/other")), Some(&other));
+        let output = Command::new("git")
+            .current_dir(&root)
+            .args(["show", "HEAD:lib/forge-std/Test.sol"])
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, b"contract Verified {}");
     }
 
     #[test]
