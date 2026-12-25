@@ -384,8 +384,9 @@ impl SymBoolExpr {
     }
 
     /// Returns the hash kind, input length, and input bytes of a Keccak, sha256, or ripemd160
-    /// hash, whose first `Hash` entry is the input length. Other precompile outputs, such as
-    /// modexp, BLAKE2f with zero rounds, and ecrecover, collide, so they compare as words.
+    /// hash. Keccak keeps the length in its `len` field, while sha256 and ripemd160 store it as
+    /// their first `Hash` entry. Other precompile outputs, such as modexp, BLAKE2f with zero
+    /// rounds, and ecrecover, collide, so they compare as words.
     fn collision_resistant_hash_input(
         expr: &SymExpr,
     ) -> Option<(&'static str, &SymExpr, &[SymExpr])> {
