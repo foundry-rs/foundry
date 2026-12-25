@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 pub(crate) struct SymCx {
     words: HashCons<SymExprKind, SymExprMemo>,
-    bools: HashCons<SymBoolExprKind>,
+    bools: HashCons<SymBoolExprKind, SymBoolExprMemo>,
     bytes: HashCons<SymBytesKind>,
     symbols: Interner<Symbol, DefaultHashBuilder>,
     replayable_inputs: SymbolicVars,
@@ -32,6 +32,11 @@ pub(crate) struct SymCx {
     ///
     /// Keys are strong hash-consed handles, so the map is bounded like the SAT cache.
     solver_normalized_words: HashMap<SymExpr, SymExpr>,
+    /// Zero checks of `ite` words that the solver normalization distributed over the arms, or
+    /// `None` where it cannot. The flag is set for `!= 0`.
+    ///
+    /// Bounded like `solver_normalized_words`.
+    solver_zero_checks: HashMap<(SymExpr, bool), Option<SymBoolExpr>>,
     /// Scoped recorder used during cheatcode dispatch to capture the first splittable `Ite`
     /// condition encountered by `PathState::constrained_word`.
     pending_concrete_ite_split: Option<Option<SymBoolExpr>>,
@@ -82,17 +87,18 @@ impl SymCx {
             unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
             solver_normalized_words: HashMap::default(),
+            solver_zero_checks: HashMap::default(),
             pending_concrete_ite_split: None,
             pending_address_alias_split: None,
         }
     }
 
     pub(in crate::runtime) fn mk_expr_kind(&mut self, expr: SymExprKind) -> SymExpr {
-        SymExpr { kind: self.words.make(expr) }
+        SymExpr { kind: self.words.make_with(expr, SymExprMemo::new) }
     }
 
     pub(in crate::runtime) fn mk_bool_kind(&mut self, expr: SymBoolExprKind) -> SymBoolExpr {
-        SymBoolExpr { kind: self.bools.make(expr) }
+        SymBoolExpr { kind: self.bools.make_with(expr, SymBoolExprMemo::new) }
     }
 
     pub(in crate::runtime) fn mk_bytes_kind(&mut self, bytes: SymBytesKind) -> SymBytes {
@@ -241,6 +247,28 @@ impl SymCx {
             self.solver_normalized_words.clear();
         }
         self.solver_normalized_words.insert(expr, normalized);
+    }
+
+    /// Returns the memoized distribution of a zero check over the arms of `expr`.
+    pub(in crate::runtime) fn solver_zero_check(
+        &self,
+        expr: &SymExpr,
+        nonzero: bool,
+    ) -> Option<Option<SymBoolExpr>> {
+        self.solver_zero_checks.get(&(expr.clone(), nonzero)).cloned()
+    }
+
+    /// Memoizes the distribution of a zero check over the arms of `expr`.
+    pub(in crate::runtime) fn record_solver_zero_check(
+        &mut self,
+        expr: SymExpr,
+        nonzero: bool,
+        check: Option<SymBoolExpr>,
+    ) {
+        if self.solver_zero_checks.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            self.solver_zero_checks.clear();
+        }
+        self.solver_zero_checks.insert((expr, nonzero), check);
     }
 
     /// Starts recording the first splittable `Ite` condition hit by `PathState::constrained_word`

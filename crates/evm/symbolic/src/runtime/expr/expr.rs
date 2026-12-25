@@ -465,6 +465,31 @@ pub(in crate::runtime) struct SymExprMemo {
     known_bytes: OnceLock<([u8; 32], u32)>,
     /// The result of [`SymExpr::unsigned_bits`].
     unsigned_bits: OnceLock<u16>,
+    /// The result of [`SymExpr::contains_udiv`].
+    contains_udiv: bool,
+}
+
+impl SymExprMemo {
+    pub(in crate::runtime::expr) fn new(kind: &SymExprKind) -> Self {
+        let contains_udiv = match kind {
+            SymExprKind::Const(_) | SymExprKind::Var(_) | SymExprKind::GasLeft(_) => false,
+            SymExprKind::Keccak { len, bytes, .. } => {
+                len.contains_udiv() || bytes.iter().any(SymExpr::contains_udiv)
+            }
+            SymExprKind::Hash { bytes, .. } => bytes.iter().any(SymExpr::contains_udiv),
+            SymExprKind::Not(value) => value.contains_udiv(),
+            SymExprKind::BinOp(op, left, right) => {
+                *op == SymBinOp::UDiv || left.contains_udiv() || right.contains_udiv()
+            }
+            SymExprKind::TernOp(_, left, right, modulus) => {
+                left.contains_udiv() || right.contains_udiv() || modulus.contains_udiv()
+            }
+            SymExprKind::Ite(condition, then_expr, else_expr) => {
+                condition.contains_udiv() || then_expr.contains_udiv() || else_expr.contains_udiv()
+            }
+        };
+        Self { contains_udiv, ..Default::default() }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1626,7 +1651,7 @@ impl SymExpr {
     }
 
     pub(crate) fn contains_udiv(&self) -> bool {
-        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::UDiv, _, _)))
+        self.kind.memo().contains_udiv
     }
 
     pub(crate) fn contains_ite(&self) -> bool {

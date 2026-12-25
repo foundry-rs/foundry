@@ -4445,3 +4445,39 @@ contract SymbolicZeroInitFixedSlots is Test {
         .unordered(),
     );
 }
+
+// Each entry of the mapping is a choice between all entries written before it, so the conditions
+// and words of its zero check share most of their parts.
+#[forgetest_init]
+fn symbolic_checks_zero_of_entry_after_many_moves(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicMappingMoves.t.sol",
+        r#"
+contract SymbolicMappingMoves {
+    mapping(uint256 => uint256) values;
+
+    function checkClearsMovedEntry(
+        uint256[24] calldata to,
+        uint256[24] calldata from,
+        uint256 key
+    ) public {
+        for (uint256 i; i < 24; ++i) {
+            values[to[i]] = values[from[i]];
+        }
+        if (values[key] != 0) {
+            values[key] = 0;
+        }
+        assert(values[key] == 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicMappingMoves"))).success().stdout_eq(str![
+        [r#"
+...
+[PASS] checkClearsMovedEntry(uint256[24],uint256[24],uint256) ([METRICS])
+...
+"#]
+    ]);
+}

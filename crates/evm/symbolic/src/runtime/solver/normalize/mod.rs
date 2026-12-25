@@ -1336,9 +1336,21 @@ impl ConstraintContext {
     }
 
     fn bounded_bool_value(&self, expr: &SymBoolExpr) -> Option<bool> {
+        self.bounded_bool_value_cached(expr, &mut HashMap::default())
+    }
+
+    /// Like [`Self::bounded_bool_value`]. `conjunctions` keeps the value of each conjunction, so
+    /// one that several others share is decided once.
+    fn bounded_bool_value_cached(
+        &self,
+        expr: &SymBoolExpr,
+        conjunctions: &mut HashMap<SymBoolExpr, Option<bool>>,
+    ) -> Option<bool> {
         match expr.kind() {
             SymBoolExprKind::Const(value) => Some(*value),
-            SymBoolExprKind::Not(value) => self.bounded_bool_value(value).map(|value| !value),
+            SymBoolExprKind::Not(value) => {
+                self.bounded_bool_value_cached(value, conjunctions).map(|value| !value)
+            }
             SymBoolExprKind::Cmp(op, left, right) => {
                 // Solmate's `mulDivDown` overflow guard `MAX / y < x` is false once `x * y`
                 // cannot overflow, as `x * y <= MAX` implies `x <= MAX / y` for `y != 0`.
@@ -1415,14 +1427,21 @@ impl ConstraintContext {
             // Decides a conjunction such as unoptimized checked multiplication's
             // `x != 0 && x <= MAX / c`.
             SymBoolExprKind::And(terms) => {
+                if let Some(value) = conjunctions.get(expr) {
+                    return *value;
+                }
                 let mut value = Some(true);
                 for term in terms.iter() {
-                    match self.bounded_bool_value(term) {
-                        Some(false) => return Some(false),
+                    match self.bounded_bool_value_cached(term, conjunctions) {
+                        Some(false) => {
+                            value = Some(false);
+                            break;
+                        }
                         Some(true) => {}
                         None => value = None,
                     }
                 }
+                conjunctions.insert(expr.clone(), value);
                 value
             }
         }
@@ -2821,6 +2840,10 @@ impl SymExpr {
             });
         }
         let SymExprKind::Ite(condition, then_expr, else_expr) = self.kind() else { return None };
+        // Arms can share `ite`s, such as when each word is a choice between all earlier ones.
+        if let Some(check) = cx.solver_zero_check(self, nonzero) {
+            return check;
+        }
         let branch = |cx: &mut SymCx, expr: &Self| {
             expr.normalize_zero_check_for_solver(cx, nonzero).unwrap_or_else(|| {
                 let expr = normalize_expr_for_solver(cx, expr.clone());
@@ -2832,6 +2855,7 @@ impl SymExpr {
         let then_check = branch(cx, then_expr);
         let else_check = branch(cx, else_expr);
         if then_check.contains_udiv() || else_check.contains_udiv() {
+            cx.record_solver_zero_check(self.clone(), nonzero, None);
             return None;
         }
         // `ite(c, a, b) == 0 => (c && a == 0) || (!c && b == 0)`, and likewise for `!= 0`.
@@ -2839,7 +2863,9 @@ impl SymExpr {
         let then_condition = SymBoolExpr::and(cx, vec![condition.clone(), then_check]);
         let not_condition = condition.not(cx);
         let else_condition = SymBoolExpr::and(cx, vec![not_condition, else_check]);
-        Some(SymBoolExpr::or(cx, vec![then_condition, else_condition]))
+        let check = SymBoolExpr::or(cx, vec![then_condition, else_condition]);
+        cx.record_solver_zero_check(self.clone(), nonzero, Some(check.clone()));
+        Some(check)
     }
 }
 

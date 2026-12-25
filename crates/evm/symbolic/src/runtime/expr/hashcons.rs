@@ -118,6 +118,17 @@ impl<T, M> HashCons<T, M> {
 
 impl<T: Eq + Hash, M: Default> HashCons<T, M> {
     pub(in crate::runtime) fn make(&mut self, value: T) -> HashConsed<T, M> {
+        self.make_with(value, |_| M::default())
+    }
+}
+
+impl<T: Eq + Hash, M> HashCons<T, M> {
+    /// Returns the shared handle for `value`, computing its facts with `memo` if it is new.
+    pub(in crate::runtime) fn make_with(
+        &mut self,
+        value: T,
+        memo: impl FnOnce(&T) -> M,
+    ) -> HashConsed<T, M> {
         if self.table.len() >= self.gc_threshold {
             self.table.retain(|entry| entry.value.strong_count() != 0);
             self.gc_threshold = self.table.len().saturating_mul(2).max(MIN_GC_THRESHOLD);
@@ -155,7 +166,8 @@ impl<T: Eq + Hash, M: Default> HashCons<T, M> {
                     let _ = entry.remove();
                 }
                 Entry::Vacant(entry) => {
-                    let inner = Arc::new(HashConsedInner { hash, value, memo: M::default() });
+                    let memo = memo(&value);
+                    let inner = Arc::new(HashConsedInner { hash, value, memo });
                     entry.insert(HashConsEntry { hash, value: Arc::downgrade(&inner) });
                     return HashConsed { inner };
                 }
