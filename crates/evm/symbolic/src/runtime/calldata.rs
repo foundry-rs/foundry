@@ -33,14 +33,8 @@ impl SymCalldata {
                 Err(_) => SymExpr::zero(cx),
             };
         }
-        let mut result = SymExpr::zero(cx);
-        for candidate in (0..self.size).rev() {
-            let candidate_expr = SymExpr::constant(cx, U256::from(candidate));
-            let condition = SymBoolExpr::eq(cx, offset.clone(), candidate_expr);
-            let word = self.bytes.word_at(cx, candidate);
-            result = SymExpr::ite(cx, condition, word, result);
-        }
-        result
+        let offsets = offset.possible_values(0..self.size);
+        offset.select_value(cx, offsets, |cx, offset| self.bytes.word_at(cx, offset))
     }
 
     pub(crate) fn read_bytes_offset(

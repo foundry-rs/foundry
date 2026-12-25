@@ -195,15 +195,8 @@ impl SymBytes {
         offset: &SymExpr,
         delta: usize,
     ) -> SymExpr {
-        let mut result = SymExpr::zero(cx);
-        for candidate in (delta..self.len()).rev() {
-            let candidate_offset = candidate - delta;
-            let candidate_expr = SymExpr::constant(cx, U256::from(candidate_offset));
-            let condition = SymBoolExpr::eq(cx, offset.clone(), candidate_expr);
-            let byte = self.byte(cx, candidate);
-            result = SymExpr::ite(cx, condition, byte, result);
-        }
-        result
+        let offsets = offset.possible_values(0..self.len().saturating_sub(delta));
+        offset.select_value(cx, offsets, |cx, offset| self.byte(cx, offset + delta))
     }
 
     pub(crate) fn slice_concrete(&self, cx: &mut SymCx, offset: usize, len: usize) -> Self {

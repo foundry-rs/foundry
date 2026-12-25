@@ -1085,7 +1085,10 @@ impl PathState {
     /// deferred feasibility check is sound because `self.constraints` and
     /// `self.needs_feasibility_check` stay intact, so unsatisfiable paths are still discarded.
     pub(crate) fn load_memory_word(&mut self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
-        let bytes = self.frame.memory.load_word_bytes_offset(cx, offset);
+        let minimum_offset = self.lower_bound_usize(&offset);
+        let maximum_offset = self.upper_bound_usize(cx, &offset);
+        let bytes =
+            self.frame.memory.load_word_bytes_offset(cx, offset, minimum_offset, maximum_offset);
         if let Some(word) = bytes.try_word_at(cx, 0) {
             return word;
         }

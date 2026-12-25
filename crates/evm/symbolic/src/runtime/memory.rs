@@ -226,7 +226,15 @@ impl SymMemory {
         Ok(self.read_bytes_offset(cx, offset, 32).word_at(cx, 0))
     }
 
-    pub(crate) fn load_word_bytes_offset(&mut self, cx: &mut SymCx, offset: SymExpr) -> SymBytes {
+    /// Loads the 32 bytes at `offset`, which the path keeps within `minimum_offset` and
+    /// `maximum_offset`. The bytes are only right on that path.
+    pub(crate) fn load_word_bytes_offset(
+        &mut self,
+        cx: &mut SymCx,
+        offset: SymExpr,
+        minimum_offset: usize,
+        maximum_offset: Option<usize>,
+    ) -> SymBytes {
         let size = if let Some(offset) = offset.as_const() {
             let Ok(offset) = usize::try_from(offset) else {
                 let zero = SymExpr::zero(cx);
@@ -238,7 +246,7 @@ impl SymMemory {
         };
         self.expand_to(cx, size);
         // Share the byte-read path so symbolic writes are included.
-        self.read_bytes_offset(cx, offset, 32)
+        self.read_bytes_offset_with_bounds(cx, offset, 32, minimum_offset, maximum_offset)
     }
 
     pub(crate) fn read_concrete(
@@ -310,6 +318,23 @@ impl SymMemory {
             }
             let bytes = (0..size).map(|idx| self.byte(cx, offset + idx)).collect();
             SymBytes::exprs(cx, bytes)
+        } else if let Some(maximum_offset) = maximum_offset
+            && maximum_offset.checked_add(size).is_some()
+            && self.all_writes_bounded()
+        {
+            // No byte wraps, and all select from the same region, so read that once.
+            let end = self.materialized_size.min(maximum_offset.saturating_add(1));
+            let region_size = (end + size).saturating_sub(minimum_offset);
+            let region = self.read_byte_exprs(cx, minimum_offset, region_size);
+            let offsets = offset.possible_values(minimum_offset..end);
+            let bytes = (0..size)
+                .map(|idx| {
+                    offset.select_value(cx, offsets.clone(), |_, offset| {
+                        region[offset - minimum_offset + idx].clone()
+                    })
+                })
+                .collect();
+            SymBytes::exprs(cx, bytes)
         } else {
             let bytes = (0..size)
                 .map(|idx| {
@@ -324,6 +349,13 @@ impl SymMemory {
                 .collect();
             SymBytes::exprs(cx, bytes)
         }
+    }
+
+    /// Returns whether every write is at a constant offset and ends within `materialized_size`.
+    fn all_writes_bounded(&self) -> bool {
+        self.symbolic_writes
+            .iter()
+            .all(|write| write.concrete_end().is_some_and(|end| end <= self.materialized_size))
     }
 
     pub(crate) fn load_word_offset_with_bounds(
@@ -456,10 +488,12 @@ impl SymMemory {
             if write.concrete_offset().is_some() || write.minimum_offset > offset {
                 continue;
             }
-            for idx in 0..write.bytes.len() {
+            let offset = SymExpr::constant(cx, U256::from(offset));
+            // The condition below holds for no index but this one.
+            let index = SymExpr::binop(cx, SymBinOp::Sub, offset.clone(), write.offset.clone());
+            for idx in index.possible_values(0..write.bytes.len()) {
                 let write_offset = SymExpr::add_const(cx, write.offset.clone(), U256::from(idx));
-                let offset = SymExpr::constant(cx, U256::from(offset));
-                let condition = SymBoolExpr::eq(cx, write_offset, offset);
+                let condition = SymBoolExpr::eq(cx, write_offset, offset.clone());
                 let byte = write.bytes.byte(cx, idx);
                 result = SymExpr::ite(cx, condition, byte, result);
             }
@@ -489,23 +523,12 @@ impl SymMemory {
         minimum_offset: usize,
         maximum_offset: Option<usize>,
     ) -> SymExpr {
-        let materialized_size = self.materialized_size;
-        let all_writes_bounded = self
-            .symbolic_writes
-            .iter()
-            .all(|write| write.concrete_end().is_some_and(|end| end <= materialized_size));
         let maximum_target = maximum_offset.and_then(|offset| offset.checked_add(delta));
         let target_non_wrapping = delta == 0 || maximum_target.is_some();
 
-        if all_writes_bounded && target_non_wrapping {
-            let mut result = SymExpr::zero(cx);
-            for candidate in (delta..self.materialized_size).rev() {
-                let candidate_expr = SymExpr::constant(cx, U256::from(candidate - delta));
-                let condition = SymBoolExpr::eq(cx, offset.clone(), candidate_expr);
-                let byte = self.byte(cx, candidate);
-                result = SymExpr::ite(cx, condition, byte, result);
-            }
-            return result;
+        if target_non_wrapping && self.all_writes_bounded() {
+            let offsets = offset.possible_values(0..self.materialized_size.saturating_sub(delta));
+            return offset.select_value(cx, offsets, |cx, offset| self.byte(cx, offset + delta));
         }
 
         let target = SymExpr::add_const(cx, offset.clone(), U256::from(delta));
@@ -533,7 +556,9 @@ impl SymMemory {
                 }
                 continue;
             }
-            for idx in 0..write.bytes.len() {
+            // The condition below holds for no index but this one.
+            let index = SymExpr::binop(cx, SymBinOp::Sub, target.clone(), write.offset.clone());
+            for idx in index.possible_values(0..write.bytes.len()) {
                 let write_offset = SymExpr::add_const(cx, write.offset.clone(), U256::from(idx));
                 let condition = SymBoolExpr::eq(cx, write_offset, target.clone());
                 let byte = write.bytes.byte(cx, idx);
