@@ -33,4 +33,11 @@ contract UsingExampleContract {
         gt as >,
         gte as >=
     } for Bitmap global;
+    using UsingExampleLibrary for mapping(
+        address owner => mapping(address spender => uint256 allowance)
+    );
 }
+
+using UsingExampleLibrary for mapping(
+    address owner => mapping(address spender => uint256 allowance)
+);

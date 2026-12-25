@@ -315,7 +315,10 @@ impl<'ast> State<'_, 'ast> {
         }
         self.word(" for ");
         if let Some(ty) = ty {
+            // A mapping type that breaks indents its body against the enclosing box.
+            self.s.ibox(self.ind);
             self.print_ty(ty);
+            self.end();
         } else {
             self.word("*");
         }
@@ -559,7 +562,10 @@ impl<'ast> State<'_, 'ast> {
         self.word("type ");
         self.print_ident(name);
         self.word(" is ");
+        // A mapping type that breaks indents its body against the enclosing box.
+        self.s.ibox(self.ind);
         self.print_ty(ty);
+        self.end();
         self.word(";");
     }
 
