@@ -6670,6 +6670,11 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 // Like Forge, a pending `vm.expectRevert` settles on a revert of the test frame itself, including
 // a `vm.assume` rejection: it passes in internal expect-revert mode or after a deeper revert
 // matched, and fails otherwise.
+// Like Forge, the revert of a nested frame can meet the `vm.expectRevert` the frame itself set, in
+// internal expect-revert mode or after a deeper revert matched, and the call then succeeds.
+// An expectation that a nested frame leaves pending when it halts, when the caller's
+// `vm.assumeNoRevert` handles its revert, or when its revert leaves some of the count never passes.
+// It ends incomplete unless a counterexample replays.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_like_forge(prj: _, cmd: _) {
     prj.add_test(
@@ -7306,6 +7311,77 @@ contract TestFrameExpectRevert is Test {
         MulDiv.mulDivDown(x, 1, 0);
     }
 
+    function expectOwnRevert() external {
+        vm.expectRevert();
+        revert("own");
+    }
+
+    function expectCountedRevert(uint64 count) external {
+        vm.expectRevert(count);
+        try boomer.boom() {} catch {}
+        revert("own");
+    }
+
+    function expectRevertThenHalt() external {
+        vm.expectRevert();
+        assembly {
+            invalid()
+        }
+    }
+
+    function boomFails() external view returns (bool failed) {
+        try boomer.boom() {} catch {
+            failed = true;
+        }
+    }
+
+    function checkAssumeNoRevertLeavesExpectation(bool stop) public {
+        if (stop) return;
+        TestFrameVm(address(vm)).assumeNoRevert();
+        this.expectOwnRevert();
+    }
+
+    function checkAssumeNoRevertLeavesCountedExpectation(bool stop) public {
+        if (stop) return;
+        TestFrameVm(address(vm)).assumeNoRevert();
+        try this.expectCountedRevert(3) {} catch {}
+    }
+
+    function checkAssumeNoRevertLeavesExpectationThenFails(bool stop) public {
+        if (stop) return;
+        TestFrameVm(address(vm)).assumeNoRevert();
+        try this.expectOwnRevert() {} catch {}
+        assert(false);
+    }
+
+    function checkCountedRevertEndsInNestedFrame(bool stop) public {
+        if (stop) return;
+        this.expectCountedRevert(2);
+        assert(false);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalRevertEndsInNestedFrame(bool stop) public {
+        if (stop) return;
+        this.expectOwnRevert();
+        assert(false);
+    }
+
+    function checkLeftoverCountMetByNestedCall(bool stop) public {
+        if (stop) return;
+        this.expectCountedRevert(3);
+        try this.boomFails() returns (bool failed) {
+            assert(failed);
+        } catch {}
+    }
+
+    function checkExpectationSettledAtNestedHalt(bool stop) public {
+        if (stop) return;
+        try this.expectRevertThenHalt() {} catch (bytes memory err) {
+            assert(err.length == 0);
+        }
+    }
+
     /// forge-config: default.allow_internal_expect_revert = true
     function checkUnmetExpectCallEndsWithTest(uint256 x, uint256 y) public {
         vm.expectCall(address(boomer), abi.encodeCall(TestFrameBoomer.boom, ()));
@@ -7387,19 +7463,26 @@ Ran 6 tests for test/SymbolicExpectRevertCreateFailure.t.sol:SymbolicExpectRever
 [FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicValueUncaught(uint256) ([METRICS])
 Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
 
-Ran 11 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+Ran 18 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+[FAIL: next call did not revert as expected; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertLeavesCountedExpectation(bool) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert pending after vm.assumeNoRevert] checkAssumeNoRevertLeavesExpectation(bool) ([METRICS])
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertLeavesExpectationThenFails(bool) ([METRICS])
 [PASS] checkAssumeNoRevertOnMockedRevert(uint256) ([METRICS])
 [PASS] checkAssumeNoRevertThenTestFrameRevert(uint256) ([METRICS])
 [FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeRejectionWithoutFlag(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCountedRevertEndsInNestedFrame(bool) ([METRICS])
 [PASS] checkCountedRevertEndsInTestFrame(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert pending at an exceptional halt] checkExpectationSettledAtNestedHalt(bool) ([METRICS])
 [PASS] checkInternalAssertion(uint256) ([METRICS])
 [PASS] checkInternalAssumeRejection(uint256) ([METRICS])
 [PASS] checkInternalRevert(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertEndsInNestedFrame(bool) ([METRICS])
 [FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWithoutFlag(uint256,uint256) ([METRICS])
 [FAIL: Reverter != expected reverter: 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 != 0x000000000000000000000000000000000000bEEF; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWrongReverter(uint256,uint256) ([METRICS])
 [PASS] checkLeftoverCountEndsWithTest(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert pending after a nested revert] checkLeftoverCountMetByNestedCall(bool) ([METRICS])
 [PASS] checkUnmetExpectCallEndsWithTest(uint256,uint256) ([METRICS])
-Suite result: FAILED. 8 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 8 passed; 10 failed; 0 skipped; [ELAPSED]
 ...
 "#]].unordered());
 }
