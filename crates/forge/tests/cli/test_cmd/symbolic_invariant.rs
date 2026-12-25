@@ -1430,6 +1430,12 @@ contract PathLimits is Test {
     function invariant_tooFewPaths() public view {
         assertLt(target.count(), 2);
     }
+
+    /// forge-config: default.symbolic.max_paths = 3
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_tooFewPathsForSecondCall() public view {
+        assertLt(target.count(), 2);
+    }
 }
 
 contract DepthLimits is Test {
@@ -1451,6 +1457,11 @@ contract DepthLimits is Test {
     assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 3, "{result}");
     for (name, reason, paths) in [
         ("invariant_tooFewPaths()", "symbolic path limit exceeded (2)", 2),
+        (
+            "invariant_tooFewPathsForSecondCall()",
+            "symbolic path limit exceeded (3) after fully exploring invariant depth 1",
+            3,
+        ),
         ("invariant_endlessHandler()", "symbolic depth limit exceeded (1000)", 1),
     ] {
         let result = json_test_result(&output, name);

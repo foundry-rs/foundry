@@ -401,7 +401,9 @@ impl SymbolicExecutor {
         // Like a stateless proof, drain the deferred branches when nested hard arithmetic was the
         // only remaining limitation of a deterministic sequence search.
         let mut completed_paths = 0;
-        let mut result = self.run_invariant_inner(&input, &mut completed_paths);
+        let mut explored_depth = 0;
+        let mut result =
+            self.run_invariant_inner(&input, &mut completed_paths, &mut explored_depth);
         for mode in [DeferredPathMode::Yield, DeferredPathMode::Drain] {
             if !self.retries_nested_deferred(matches!(
                 &result,
@@ -415,14 +417,19 @@ impl SymbolicExecutor {
             self.deferred_incomplete = None;
             self.nested_deferred_mode = mode;
             completed_paths = 0;
-            result = self.run_invariant_inner(&input, &mut completed_paths);
+            explored_depth = 0;
+            result = self.run_invariant_inner(&input, &mut completed_paths, &mut explored_depth);
         }
 
         match result {
             Ok(result) => result,
             Err(err) => SymbolicInvariantRunResult::Incomplete {
                 kind: err.stop_reason(),
-                reason: err.to_string(),
+                reason: if explored_depth > 0 && matches!(err, SymbolicError::PathLimit(_)) {
+                    format!("{err} after fully exploring invariant depth {explored_depth}")
+                } else {
+                    err.to_string()
+                },
                 stats: self.stats_with_paths(completed_paths),
             },
         }
@@ -960,6 +967,7 @@ impl SymbolicExecutor {
         &mut self,
         input: &SymbolicInvariantRunInput<'_>,
         completed_paths: &mut usize,
+        explored_depth: &mut usize,
     ) -> Result<SymbolicInvariantRunResult, SymbolicError> {
         if input.targets.is_empty() {
             return Err(SymbolicError::Unsupported("symbolic invariant has no targets"));
@@ -1014,6 +1022,9 @@ impl SymbolicExecutor {
         let mut frontier = vec![initial];
         for depth in 0..input.depth {
             self.check_timeout()?;
+            if !reaches_new_target && self.deferred_incomplete.is_none() {
+                *explored_depth = depth;
+            }
             // A run can also end here. Longer runs do not make its final checks, so the paths of
             // these checks do not continue the sequences.
             if depth >= input.min_depth {
