@@ -2,8 +2,6 @@ pragma solidity ^0.8.8;
 
     type Hello is uint;
 
-type Allowances is mapping(address owner => mapping(address spender => uint256 allowance));
-
 contract TypeDefinition {
     event Moon(Hello world);
 

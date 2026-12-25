@@ -38,13 +38,21 @@ contract UsingExampleContract {
     );
     using EnumerableMapUpgradeable for EnumerableMapUpgradeable
         .UintToAddressMap;
-    using UsingExampleLibrary for 
-    /* c1 */
-    mapping(
-    address owner => mapping(address spender => uint256 allowance)
-);
+    using UsingExampleLibrary for /* c1 */ mapping(
+        address owner => mapping(address spender => uint256 allowance)
+    );
+    using UsingExampleLibrary for /* c1 */ mapping(address => uint256);
+    using UsingExampleLibrary for mapping(
+        address owner => mapping(address spender => uint256 allowance)
+    )[];
 }
 
 using UsingExampleLibrary for mapping(
     address owner => mapping(address spender => uint256 allowance)
 );
+using UsingExampleLibrary for /* c1 */ mapping(
+    address owner => mapping(address spender => uint256 allowance)
+);
+using UsingExampleLibrary for mapping(
+    address owner => mapping(address spender => uint256 allowance)
+)[];

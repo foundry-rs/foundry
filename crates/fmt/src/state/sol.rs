@@ -315,7 +315,28 @@ impl<'ast> State<'_, 'ast> {
         }
         self.word(" for ");
         if let Some(ty) = ty {
-            self.print_item_ty(ty);
+            // A mapping that breaks indents its body against the enclosing box, so it gets one
+            // here. Other types open their own box.
+            let boxed = is_mapping_ty(ty);
+            if boxed {
+                // Inside the box, a comment before the type moves the break of the box on the
+                // next run. Print it first and glue it to the type; the never-break stops
+                // `wrap_comments` from splitting it.
+                if self
+                    .print_comments(
+                        ty.span.lo(),
+                        CommentConfig::skip_ws().mixed_no_break().mixed_post_glued(),
+                    )
+                    .is_some()
+                {
+                    self.neverbreak();
+                }
+                self.s.ibox(self.ind);
+            }
+            self.print_ty(ty);
+            if boxed {
+                self.end();
+            }
         } else {
             self.word("*");
         }
@@ -559,25 +580,8 @@ impl<'ast> State<'_, 'ast> {
         self.word("type ");
         self.print_ident(name);
         self.word(" is ");
-        self.print_item_ty(ty);
-        self.word(";");
-    }
-
-    /// Prints the type of a `using` directive or of a user-defined value type.
-    ///
-    /// A mapping that breaks indents its body against the enclosing box, so it gets one here.
-    /// Other types open their own box.
-    fn print_item_ty(&mut self, ty: &'ast ast::Type<'ast>) {
-        // `print_ty` prints a comment before the type inside the box, which moves the break of the
-        // box on the next run. Such a type gets no box.
-        let boxed = is_mapping_ty(ty) && self.peek_comment_before(ty.span.lo()).is_none();
-        if boxed {
-            self.s.ibox(self.ind);
-        }
         self.print_ty(ty);
-        if boxed {
-            self.end();
-        }
+        self.word(";");
     }
 
     // NOTE(rusowsky): Functions are the only source unit item that handle inline (disabled) format

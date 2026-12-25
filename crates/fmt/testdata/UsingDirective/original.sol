@@ -11,6 +11,10 @@ using {eq as ==, ne as !=, lt as <, lte as <=, gt as >, gte as >=} for Bitmap gl
 using UsingExampleLibrary for mapping(address owner => mapping(address spender => uint256 allowance));
 using EnumerableMapUpgradeable for EnumerableMapUpgradeable.UintToAddressMap;
 using UsingExampleLibrary for /* c1 */ mapping(address owner => mapping(address spender => uint256 allowance));
+using UsingExampleLibrary for /* c1 */ mapping(address => uint256);
+using UsingExampleLibrary for mapping(address owner => mapping(address spender => uint256 allowance))[];
 }
 
 using UsingExampleLibrary for mapping(address owner => mapping(address spender => uint256 allowance));
+using UsingExampleLibrary for /* c1 */ mapping(address owner => mapping(address spender => uint256 allowance));
+using UsingExampleLibrary for mapping(address owner => mapping(address spender => uint256 allowance))[];
