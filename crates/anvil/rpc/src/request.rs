@@ -2,6 +2,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
 };
+use serde_json::value::RawValue;
 use std::fmt;
 
 /// A JSON-RPC request object, a method call
@@ -83,11 +84,12 @@ impl<'de> Deserialize<'de> for Request {
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut calls = Vec::new();
-                // Each entry is buffered first, so a JSON syntax error still fails the request.
-                while let Some(entry) = seq.next_element::<serde_json::Value>()? {
-                    let call =
-                        if entry.is_object() { RpcCall::deserialize(entry).ok() } else { None };
-                    calls.push(call.unwrap_or(RpcCall::Invalid { id: Id::Null }));
+                // Each entry is buffered as raw JSON first, so a JSON syntax error still fails the
+                // request, and an entry decodes from text as a single call does.
+                while let Some(entry) = seq.next_element::<Box<RawValue>>()? {
+                    let entry = entry.get();
+                    let call = entry.starts_with('{').then(|| serde_json::from_str(entry).ok());
+                    calls.push(call.flatten().unwrap_or(RpcCall::Invalid { id: Id::Null }));
                 }
                 Ok(Request::Batch(calls))
             }
@@ -232,6 +234,15 @@ mod tests {
                 RpcCall::Invalid { id: Id::String("x".to_owned()) },
             ])
         );
+
+        // An entry decodes as a single call does. A JSON integer above `u64::MAX` is a valid
+        // param.
+        let s = r#"[{"jsonrpc": "2.0", "method": "anvil_setBalance", "params": ["0x00000000000000000000000000000000000000aa", 20000000000000000000], "id": 1}]"#;
+        let Request::Batch(calls) = serde_json::from_str(s).unwrap() else { unreachable!() };
+        assert_eq!(calls, [serde_json::from_str::<RpcCall>(&s[1..s.len() - 1]).unwrap()]);
+        assert!(matches!(calls[0], RpcCall::MethodCall(_)));
+        let single: Request = serde_json::from_str(&s[1..s.len() - 1]).unwrap();
+        assert_eq!(single, Request::Single(calls[0].clone()));
 
         // An array is never a single call.
         let obj: Request = serde_json::from_str(r#"["2.0", "eth_call", [], 1]"#).unwrap();
