@@ -4179,6 +4179,10 @@ impl EthApi<FoundryNetwork> {
         if to_block > best {
             return Err(BlockchainError::BlockOutOfRange(best, to_block));
         }
+        if filter.block_option.get_to_block().is_some_and(BlockNumber::is_pending) {
+            let transactions = self.pool.ready_transactions().collect();
+            return self.backend.logs_with_pending_block(filter, transactions).await;
+        }
         self.backend.logs(filter).await
     }
 

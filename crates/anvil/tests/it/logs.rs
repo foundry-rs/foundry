@@ -161,7 +161,40 @@ async fn get_block_receipts_assigns_log_indices() {
             .gas_limit(30_000);
         hashes.push(api.send_transaction(WithOtherFields::new(transaction)).await.unwrap());
     }
+
+    // A range that ends at `pending` reports the logs of the pending block, as its receipts do.
+    let pending = BlockNumberOrTag::Pending;
+    let pending_logs = api.logs(Filter::new().from_block(pending).to_block(pending)).await.unwrap();
+    let pending_receipts = api.block_receipts(BlockId::pending()).await.unwrap().unwrap();
+    let receipt_logs = pending_receipts
+        .iter()
+        .flat_map(|receipt| receipt.0.inner.inner.logs().to_vec())
+        .collect::<Vec<_>>();
+    assert_eq!(pending_logs.len(), 3);
+    assert_eq!(pending_logs, receipt_logs);
+    assert_eq!(pending_logs[0].block_number, Some(1));
+    assert_eq!(
+        api.logs(Filter::new().from_block(0).to_block(pending)).await.unwrap(),
+        pending_logs
+    );
+    let one_log_filter = Filter::new().address(one_log).from_block(0).to_block(pending);
+    assert_eq!(api.logs(one_log_filter.clone()).await.unwrap(), pending_logs[..1]);
+    // A range that does not end at `pending` only covers mined blocks.
+    assert!(api.logs(Filter::new().from_block(0)).await.unwrap().is_empty());
+
     api.mine_one().await.unwrap();
+
+    // The mined part of the range comes before the pending block.
+    let mined_logs = api.logs(Filter::new().from_block(0)).await.unwrap();
+    assert_eq!(mined_logs.len(), 3);
+    let transaction =
+        TransactionRequest::default().from(sender).to(one_log).nonce(3).gas_limit(30_000);
+    api.send_transaction(WithOtherFields::new(transaction)).await.unwrap();
+    let logs = api.logs(Filter::new().from_block(0).to_block(pending)).await.unwrap();
+    assert_eq!(logs[..3], mined_logs);
+    assert_eq!(logs[3..], api.logs(one_log_filter.from_block(pending)).await.unwrap());
+    assert_eq!((logs.len(), logs[3].block_number, logs[3].log_index), (4, Some(2), Some(0)));
+    assert_eq!(api.logs(Filter::new().from_block(0)).await.unwrap(), mined_logs);
 
     let receipts = api.block_receipts(BlockId::latest()).await.unwrap().unwrap();
     assert_eq!(receipts.len(), 3);
