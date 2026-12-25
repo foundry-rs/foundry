@@ -748,10 +748,12 @@ impl<FEN: FoundryEvmNetwork> SessionSource<FEN> {
         let src = self.to_repl_source();
         sources.insert(self.file_name.clone().into(), Source::new(src));
 
-        // Without a forge-std remapping, provide the built-in `Vm.sol` for imports of it. Only add
-        // it when imported, since an unused source can need its own compiler version.
+        // Without a forge-std remapping, provide the built-in `Vm.sol` for imports of it. Without a
+        // pinned version, an unused source can need its own compiler, so add it only when the REPL
+        // code imports it.
         if !self.config.no_vm
-            && self.global_code.contains("forge-std/Vm.sol")
+            && (self.config.foundry_config.solc.is_some()
+                || self.global_code.contains("forge-std/Vm.sol"))
             && !self
                 .config
                 .foundry_config

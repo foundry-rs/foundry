@@ -337,6 +337,21 @@ repl_test!(import_selects_solc_version, |repl| {
     repl.expect("Decimal: 1");
 });
 
+// With a pinned version, project files can import the built-in `Vm` without forge-std.
+repl_test!(import_builtin_vm_transitively, &format!("--use {SOLC_VERSION}"), |repl| {
+    let source = repl.project().root().join("src/UsesVm.sol");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(
+        source,
+        "pragma solidity ^0.8.0;\nimport {Vm} from \"forge-std/Vm.sol\";\n\
+         contract UsesVm { function f() external pure returns (uint256) { return 5; } }",
+    )
+    .unwrap();
+    repl.sendln("import {UsesVm} from \"src/UsesVm.sol\"");
+    repl.sendln("new UsesVm().f()");
+    repl.expect("Decimal: 5");
+});
+
 // Issue #4617: Test code after assembly return.
 repl_test!(assembly_return, |repl| {
     repl.sendln("uint x = 1;");
