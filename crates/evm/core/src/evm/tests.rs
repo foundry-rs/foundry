@@ -1,5 +1,5 @@
 use super::*;
-use crate::{backend::RevertStateSnapshotAction, fork::ForkId};
+use crate::{backend::RevertStateSnapshotAction, eip2935::HISTORY_SERVE_WINDOW, fork::ForkId};
 use alloy_consensus::{Transaction as _, TxEip1559, transaction::Recovered};
 use alloy_eips::{BlockNumHash, Encodable2718};
 use alloy_network::{
@@ -15,7 +15,7 @@ use alloy_sol_types::SolCall;
 use evm2::{
     EvmFeatures, Inspector, SpecId,
     bytecode::Bytecode,
-    evm::{AccountInfo, Cache, DbResult, DynDatabase, InMemoryDB, State},
+    evm::{AccountInfo, Cache, DbResult, DynDatabase, EmptyDB, InMemoryDB, State},
     interpreter::{Interpreter, Message, MessageResult},
 };
 use foundry_common::tempo::configurable_account::abi_owners;
@@ -526,6 +526,21 @@ fn snapshots_share_the_accepted_state() {
     let mut evm = lifecycle.create_evm();
     lifecycle.snapshot(&mut evm);
     assert_eq!(shared(&evm), None);
+}
+
+/// A local chain has the same block hashes as an empty database, whether it remembers them or not.
+#[test]
+fn local_block_hashes_depend_on_the_number() {
+    let window = HISTORY_SERVE_WINDOW as u64;
+    let near = (0..2 * window).map(U256::from);
+    let far = (0..=64).map(|shift| U256::from(window) << (3 * shift)).chain([U256::MAX]);
+    let numbers = near.chain(far).collect::<Vec<_>>();
+    for number in numbers.iter().chain(numbers.iter().rev()) {
+        let expected = EmptyDB::default().get_block_hash(number).unwrap();
+        for _ in 0..2 {
+            assert_eq!(LocalDb::default().get_block_hash(number).unwrap(), expected, "{number}");
+        }
+    }
 }
 
 /// An execution that is not committed leaves the accepted state shared with its other holders,
