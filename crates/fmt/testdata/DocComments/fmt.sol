@@ -97,6 +97,10 @@ contract HelloWorld {
      */
     function malformedIndentOverflow() external {}
 
+    /// @notice Adds one to the first value.
+    /// @param a /* unused */ The first value.
+    function lineDocWithBlockEnd(uint256 a) external {}
+
     function inlineDocCommentInSignature(uint256 a)
         external
         /**

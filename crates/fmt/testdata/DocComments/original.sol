@@ -92,6 +92,10 @@ function withALongNameThatWillCauseCommentWrap() public {
     */
     function malformedIndentOverflow() external {}
 
+    /// @notice Adds one to the first value.
+    /// @param a /* unused */ The first value.
+    function lineDocWithBlockEnd(uint256 a) external {}
+
     function inlineDocCommentInSignature(uint256 a) external /** vis */ returns (uint256) {}
 
     function inlineDocComments(uint256 a) external returns (uint256 /** r */) {
