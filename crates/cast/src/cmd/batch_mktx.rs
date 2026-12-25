@@ -95,16 +95,11 @@ impl BatchMakeTxArgs {
             tempo::resolve_session_or_wallet_signer(&tx.tempo, &eth.wallet, chain.id()).await?
         };
 
-        // Raw unsigned and node-signed transactions keep the account's first unscoped key, since
-        // no wallet preparation runs. Otherwise, without one, preparation selects a key from the
-        // encoded calls.
-        if let Some(access_key) = &tempo_access_key {
-            if raw_unsigned || ethsign {
-                tx.tempo.key_id = Some(access_key.key_id()?);
-            } else if tx.tempo.key_id.is_none() {
-                tx.tempo.key_id = access_key.key_id().ok();
-            }
-        }
+        tempo::set_access_key_id(
+            &mut tx.tempo,
+            tempo_access_key.as_ref(),
+            raw_unsigned || ethsign,
+        )?;
 
         let account_signer = if raw_unsigned || ethsign || tempo_access_key.is_some() {
             tempo::ensure_no_account_signer(
