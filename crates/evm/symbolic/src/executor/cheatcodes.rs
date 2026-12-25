@@ -736,8 +736,7 @@ impl SymbolicExecutor {
                 joined => joined,
             };
             match joined {
-                JoinedCallOutcome::Failure(parent)
-                | JoinedCallOutcome::Success { parent, unmet_expected_revert: Some(_), .. } => {
+                JoinedCallOutcome::Failure(parent) => {
                     *state = parent;
                     return Ok(StepOutcome::Failure);
                 }
@@ -761,31 +760,52 @@ impl SymbolicExecutor {
                     )?;
                     parents.push_back(parent);
                 }
-                JoinedCallOutcome::Success { mut parent, child, .. } => {
+                JoinedCallOutcome::Success { mut parent, child, mut unmet_expected_revert } => {
+                    // Like Forge's `create_end`, the CREATE settles a `vm.expectRevert` that
+                    // internal mode leaves pending after a successful call.
+                    if parent.expected_revert.take().is_some() {
+                        unmet_expected_revert = Some("next call did not revert as expected");
+                    }
                     parent.world = child.world;
                     if isolated {
                         parent.world.restore_transient_storage(&failure_world);
                     }
-                    self.observe_expected_create(
-                        &mut parent,
-                        creator,
-                        CreateKind::Create,
-                        &child.frame.return_data,
-                    )?;
+                    // Like a native CREATE, under an unmet `vm.expectRevert` the code stays
+                    // deployed, but `expectCreate` does not count it and the cheatcode call
+                    // reverts with a `CheatcodeError` the caller can catch.
+                    if unmet_expected_revert.is_none() {
+                        self.observe_expected_create(
+                            &mut parent,
+                            creator,
+                            CreateKind::Create,
+                            &child.frame.return_data,
+                        )?;
+                    }
                     if !parent.world.is_destroyed(created) {
                         parent
                             .world
                             .install_code(created, child.frame.return_data.to_code(&mut self.cx)?);
                     }
-                    let return_data =
-                        SymReturnData::from_words(&mut self.cx, vec![created_word.clone()]);
-                    complete_cheatcode_call(
-                        &mut self.cx,
-                        &mut parent,
-                        out_offset.clone(),
-                        out_size,
-                        return_data,
-                    )?;
+                    if let Some(reason) = unmet_expected_revert {
+                        let return_data = error_string_return_data(&mut self.cx, reason);
+                        revert_cheatcode_call(
+                            &mut self.cx,
+                            &mut parent,
+                            out_offset.clone(),
+                            out_size,
+                            return_data,
+                        )?;
+                    } else {
+                        let return_data =
+                            SymReturnData::from_words(&mut self.cx, vec![created_word.clone()]);
+                        complete_cheatcode_call(
+                            &mut self.cx,
+                            &mut parent,
+                            out_offset.clone(),
+                            out_size,
+                            return_data,
+                        )?;
+                    }
                     parents.push_back(parent);
                 }
                 JoinedCallOutcome::Revert { mut parent, child } => {

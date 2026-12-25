@@ -16,9 +16,9 @@ use foundry_cli::{
     utils::{LoadConfig, get_provider, load_config_from_provider},
 };
 use foundry_common::{provider::RetryProvider, shell};
-use foundry_config::{Chain, Config, figment::Figment};
+use foundry_config::{Chain, Config, FoundryHardfork, figment::Figment};
 use foundry_evm::{core::bytecode::InstIter, opts::EvmOpts};
-use foundry_evm_networks::NetworkVariant;
+use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
 use futures::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
@@ -157,6 +157,18 @@ pub(crate) fn validate_tempo_network(config: &Config, requires_tempo: bool) -> R
             "Tempo transaction options conflict with configured network `{}`",
             config.networks.execution_profile_name()
         );
+    }
+    Ok(())
+}
+
+/// Validates that a `--hardfork` belongs to the network that executes it, which is only known once
+/// it was inferred from the endpoint. Local execution ignores a hardfork of another network.
+pub(crate) fn validate_hardfork_network(
+    hardfork: Option<FoundryHardfork>,
+    networks: NetworkConfigs,
+) -> Result<()> {
+    if let Some(hardfork) = hardfork {
+        networks.normalize_for_hardfork(hardfork).map_err(eyre::Report::msg)?;
     }
     Ok(())
 }
