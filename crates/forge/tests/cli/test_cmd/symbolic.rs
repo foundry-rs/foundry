@@ -2963,7 +2963,8 @@ contract SymbolicRegressionSequenceTarget {
     uint256 public value;
 
     function set(uint256 x) external {
-        if (x == 7) {
+        // The origin of each call is its sender.
+        if (x == 7 && tx.origin == msg.sender) {
             value = 11;
         }
     }
@@ -2975,6 +2976,7 @@ contract SymbolicRegressionSequence is Test {
     function setUp() public {
         target = new SymbolicRegressionSequenceTarget();
         targetContract(address(target));
+        targetSender(address(0xBEEF));
     }
 
     function invariant_counterNeverEleven() public view {
