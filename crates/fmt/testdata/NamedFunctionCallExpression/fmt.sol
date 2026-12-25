@@ -48,5 +48,11 @@ contract NamedFunctionCallExpression {
                 0
             )
         });
+
+        SimpleStruct memory simple5 = SimpleStruct({
+            val: getVal( // comment10
+                0
+            )
+        });
     }
 }
