@@ -3264,18 +3264,10 @@ fn chain_fork(chain_id: u64, url: String) -> NodeConfig {
 }
 
 /// An origin on `chain_id` that funds `address` with `balance`.
-fn funded_origin(
-    chain_id: u64,
-    genesis_timestamp: Option<u64>,
-    address: Address,
-    balance: U256,
-) -> NodeConfig {
-    let config = NodeConfig::test().with_chain_id(Some(chain_id));
-    let config = match genesis_timestamp {
-        Some(timestamp) => config.with_genesis_timestamp(Some(timestamp)),
-        None => config,
-    };
-    config.with_funded_accounts([(address, balance)].into_iter().collect())
+fn funded_origin(chain_id: u64, address: Address, balance: U256) -> NodeConfig {
+    NodeConfig::test()
+        .with_chain_id(Some(chain_id))
+        .with_funded_accounts([(address, balance)].into_iter().collect())
 }
 
 /// Spawns an origin on `chain_id` and then sets the balance of `address` to `balance`.
@@ -3302,7 +3294,7 @@ async fn test_fork_reset_reuses_cached_remote_state() {
     let balance = U256::from(1337u64);
     let (chain_id, cache_dir) = fresh_chain_cache(address);
 
-    let (_origin_api, origin_handle) = spawn(funded_origin(chain_id, None, address, balance)).await;
+    let (_origin_api, origin_handle) = spawn(funded_origin(chain_id, address, balance)).await;
     let (api, handle) = spawn(chain_fork(chain_id, origin_handle.http_endpoint())).await;
     let provider = handle.http_provider();
     let fork_block_number = api.anvil_node_info().await.unwrap().fork_config.fork_block_number;
@@ -3335,9 +3327,9 @@ async fn test_fork_reset_block_zero_does_not_reuse_cache_for_new_rpc_url() {
 
     async {
         let (_first_origin_api, first_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, first_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, first_balance).await;
         let (_second_origin_api, second_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, second_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, second_balance).await;
         let (api, handle) = spawn(
             chain_fork(chain_id, first_origin_handle.http_endpoint())
                 .with_fork_block_number(Some(0u64)),
@@ -3377,9 +3369,9 @@ async fn test_fork_reset_does_not_reuse_cache_for_new_rpc_url() {
 
     async {
         let (first_origin_api, first_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, first_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, first_balance).await;
         let (second_origin_api, second_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, second_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, second_balance).await;
         first_origin_api.mine_one().await.unwrap();
         first_origin_api.mine_one().await.unwrap();
         second_origin_api.mine_one().await.unwrap();
@@ -3496,7 +3488,7 @@ async fn test_fork_reset_invalidates_cache_for_same_url_anvil_identity_change() 
 
     async {
         let (origin_api, origin_handle) =
-            spawn(funded_origin(chain_id, None, address, first_balance)).await;
+            spawn(funded_origin(chain_id, address, first_balance)).await;
         let origin_url = origin_handle.http_endpoint();
         let (api, handle) = spawn(chain_fork(chain_id, origin_url.clone())).await;
         let provider = handle.http_provider();
@@ -3612,9 +3604,9 @@ async fn test_fork_reset_to_new_url_does_not_reuse_old_cache() {
 
     async {
         let (_first_origin_api, first_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, first_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, first_balance).await;
         let (_second_origin_api, second_origin_handle) =
-            spawn(funded_origin(chain_id, Some(timestamp), address, second_balance)).await;
+            spawn_origin_with_balance(chain_id, timestamp, address, second_balance).await;
         let (api, handle) = spawn(chain_fork(chain_id, first_origin_handle.http_endpoint())).await;
         let provider = handle.http_provider();
 
