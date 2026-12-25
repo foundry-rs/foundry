@@ -3104,7 +3104,17 @@ impl<'ast> State<'_, 'ast> {
         } else {
             state.print_stmt_as_block(stmt, stmt.span.hi(), true);
         }
-        state.s.eof().len()
+        // The sizing state has no comments. A line comment inside the braces of the body stays
+        // beside the inlined statement, so add its width and the space before it.
+        let comments_len = self
+            .comments
+            .iter()
+            .skip_while(|cmnt| cmnt.pos() < stmt.span.lo())
+            .take_while(|cmnt| cmnt.pos() < stmt.span.hi())
+            .filter(|cmnt| !cmnt.style.is_blank())
+            .map(|cmnt| 1 + cmnt.lines.iter().map(String::len).sum::<usize>())
+            .sum::<usize>();
+        state.s.eof().len() + comments_len
     }
 
     /// Keeps both the printer and explicit layout decisions unbounded while measuring statements.

@@ -100,4 +100,12 @@ contract ForStatement {
             i++;
         }
     }
+
+    function bodyCommentFillsLine() external {
+        for (uint256 i; i < someLongVariableName && i < n; ++i) doIt(); // step
+
+        for (uint256 i; i < someLongVariableName && i < max; ++i) {
+            doIt(); // step
+        }
+    }
 }

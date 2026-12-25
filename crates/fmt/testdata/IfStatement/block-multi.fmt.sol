@@ -350,15 +350,29 @@ contract IfStatement {
         }
 
         if (isActive) {
-            if (someLongVariableName < 10 && otherValue < 1111) {
+            if (someLongVariableName < 10 && otherValue < 111) {
                 doIt();
             }
         }
 
         if (isActive) {
-            if (someLongVariableName < 10 && otherValue < 111111) {
+            if (someLongVariableName < 10 && otherValue < 1111) {
                 doIt();
             }
+        }
+    }
+
+    function test_bodyCommentFillsLine() external {
+        if (someLongVariableName < 10 && otherValue < 11) {
+            doIt(); // keep going
+        }
+
+        if (someLongVariableName < 10 && otherValue < 111) {
+            doIt(); // keep going
+        }
+
+        if (someLongVariableName < 10 && otherValue < 1111) {
+            doIt(); // keep going
         }
     }
 }
