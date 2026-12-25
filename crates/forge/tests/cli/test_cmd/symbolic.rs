@@ -6882,6 +6882,48 @@ contract RoundedProductTest {
         assert(value / 21 == value / 3 / 7);
     }
 
+    function checkThreeLevelNestedQuotient(uint256 value) external pure {
+        assert(value / 10 / 10 / 10 == value / 1000);
+    }
+
+    function checkXorThreeLevelNestedQuotient(uint256 x, uint256 k) external pure {
+        uint256 y = x ^ k;
+        assert(y / 1e6 / 1e6 / 1e6 == y / 1e18);
+    }
+
+    function checkMixedShiftNestedQuotient(uint256 value) external pure {
+        assert((value / 10) >> 1 == value / 20);
+        assert((value >> 1) / 10 == value / 20);
+    }
+
+    function checkRefactoredNestedQuotient(uint256 value) external pure {
+        assert(value / 2 / 15 == value / 3 / 10);
+    }
+
+    function checkSymbolicInnerNestedQuotient(uint256 value, uint256 d) external pure {
+        require(d > 0);
+        assert(((value / d) / 10) / 2 == (value / d) / 20);
+    }
+
+    // Keeping nested quotients un-folded in `SymExpr` preserves quotient-level bounds and
+    // Euclidean/rounding identities on the intermediate quotient.
+    function checkWeekQuotientBounds(uint256 ts, uint256 rate) external pure {
+        uint256 day = (ts ^ rate) / 86400;
+        assert(day / 7 * 7 <= day && day / 7 <= day);
+    }
+
+    function checkXorQuotientEuclidean(uint256 x, uint256 k) external pure {
+        unchecked {
+            uint256 y = (x ^ k) / 10;
+            assert((y / 7) * 7 + y % 7 == y);
+        }
+    }
+
+    function checkHalfUpRoundedQuotient(uint128 a) external pure {
+        uint256 r = (uint256(a) * 1e27 + 5e26) / 1e27;
+        assert(r / 1e9 == uint256(a) / 1e9);
+    }
+
     function checkNestedQuotientIsNotFiner(uint256 value) external pure {
         assert(value / 1e9 / 1e9 == value / 1e17);
     }
@@ -6893,6 +6935,17 @@ contract RoundedProductTest {
     // The divisors' product wraps to `2**129 + 1`, which must not stand in for it.
     function checkWrappedNestedDivisor(uint256 value) external pure {
         assert(value / (2 ** 128 + 1) / (2 ** 128 + 1) == value / (2 ** 129 + 1));
+    }
+
+    // The divisors' product is exactly `2**256 - 1`, so `value == type(uint256).max` yields `1`.
+    function checkNearOverflowNestedQuotient(uint256 value) external pure {
+        assert(
+            value / 3 / 0x5555555555555555555555555555555555555555555555555555555555555555 == 0
+        );
+    }
+
+    function checkMismatchedMixedShiftQuotient(uint256 value) external pure {
+        assert((value / 10) >> 1 == value / 21);
     }
 
     // A fee that is itself a constant division keeps its Euclidean and ceiling relations.
@@ -7070,8 +7123,11 @@ contract RoundedProductTest {
 }
 "#,
     );
-    for optimized in [false, true] {
-        prj.update_config(|config| config.optimizer = Some(optimized));
+    for (optimized, via_ir) in [(false, false), (true, false), (true, true)] {
+        prj.update_config(|config| {
+            config.optimizer = Some(optimized);
+            config.via_ir = via_ir;
+        });
         let output = forge_stdout(
             &mut cmd,
             [
@@ -7081,13 +7137,21 @@ contract RoundedProductTest {
                 "--symbolic-timeout",
                 "30",
                 "--match-test",
-                "check(Exact(TickSpacing|Lot|ConstantLot|Granularity|EarlyReturn|Assembly|Downstream|Guard|CeilingRoundTrip|RemainderSubtractionQuotient|Converse)|FloorError|DividendRelation|WrappingDividendRelation|CeilingError|CeilingRoundTrip|SymbolicDivisorFacts|EuclideanIdentities|SymbolicEuclideanIdentity|NarrowFloorError|NestedConstantQuotient|ReversedNestedConstantQuotient|NestedFeeEuclideanIdentity|NestedFeeCeiling|BasisPointsFee|SlippageMinimum|TransferConservation)",
+                "check(Exact(TickSpacing|Lot|ConstantLot|Granularity|EarlyReturn|Assembly|Downstream|Guard|CeilingRoundTrip|RemainderSubtractionQuotient|Converse)|FloorError|DividendRelation|WrappingDividendRelation|CeilingError|CeilingRoundTrip|SymbolicDivisorFacts|EuclideanIdentities|SymbolicEuclideanIdentity|NarrowFloorError|NestedConstantQuotient|ReversedNestedConstantQuotient|ThreeLevelNestedQuotient|XorThreeLevelNestedQuotient|MixedShiftNestedQuotient|RefactoredNestedQuotient|SymbolicInnerNestedQuotient|WeekQuotientBounds|XorQuotientEuclidean|HalfUpRoundedQuotient|NestedFeeEuclideanIdentity|NestedFeeCeiling|BasisPointsFee|SlippageMinimum|TransferConservation)",
             ],
             true,
         );
         for signature in [
             "checkNestedConstantQuotient(uint256)",
             "checkReversedNestedConstantQuotient(uint256)",
+            "checkThreeLevelNestedQuotient(uint256)",
+            "checkXorThreeLevelNestedQuotient(uint256,uint256)",
+            "checkMixedShiftNestedQuotient(uint256)",
+            "checkRefactoredNestedQuotient(uint256)",
+            "checkSymbolicInnerNestedQuotient(uint256,uint256)",
+            "checkWeekQuotientBounds(uint256,uint256)",
+            "checkXorQuotientEuclidean(uint256,uint256)",
+            "checkHalfUpRoundedQuotient(uint128)",
             "checkNestedFeeEuclideanIdentity(uint128,uint16)",
             "checkNestedFeeCeiling(uint128,uint16)",
             "checkExactTickSpacing(uint24,uint24)",
@@ -7105,7 +7169,7 @@ contract RoundedProductTest {
             let result = json_test_result(&output, signature);
             assert_eq!(
                 result["symbolic"]["solver"]["stats"]["smt_queries"], 0,
-                "{signature}, optimized={optimized}: {result}"
+                "{signature}, optimized={optimized}, via_ir={via_ir}: {result}"
             );
         }
         let output = forge_stdout(
@@ -7117,7 +7181,7 @@ contract RoundedProductTest {
                 "--symbolic-timeout",
                 "30",
                 "--match-test",
-                "check(CeilingIsNotExact|WrappingCeiling|ReversedFloorError|NestedQuotientIsNotFiner|NestedQuotientOfOtherValue|WrappedNestedDivisor|MixedEuclideanSum|Exact(WithoutDivisibility|OtherDivisor|ZeroDivisor|ThreeWayCheck|MismatchedDivisor|MismatchedZeroCheck|BoundedConverse))",
+                "check(CeilingIsNotExact|WrappingCeiling|ReversedFloorError|NestedQuotientIsNotFiner|NestedQuotientOfOtherValue|WrappedNestedDivisor|NearOverflowNestedQuotient|MismatchedMixedShiftQuotient|MixedEuclideanSum|Exact(WithoutDivisibility|OtherDivisor|ZeroDivisor|ThreeWayCheck|MismatchedDivisor|MismatchedZeroCheck|BoundedConverse))",
             ],
             false,
         );
@@ -7127,6 +7191,8 @@ contract RoundedProductTest {
             "checkReversedFloorError",
             "checkNestedQuotientIsNotFiner",
             "checkWrappedNestedDivisor",
+            "checkNearOverflowNestedQuotient",
+            "checkMismatchedMixedShiftQuotient",
         ] {
             let signature = format!("{test}(uint256)");
             let result = json_test_result(&output, &signature);

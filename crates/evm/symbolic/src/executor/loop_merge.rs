@@ -44,6 +44,14 @@ impl LoopMerge {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
+
+    pub(super) const fn candidate_seen(&self) -> bool {
+        self.candidate_seen
+    }
+
+    pub(super) const fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
 }
 
 /// A loop around a JUMPI whose body only runs stack opcodes and jumps to pushed destinations.
@@ -80,6 +88,8 @@ struct JoinedRegion {
     stack: SymStack,
     depth: usize,
     leaves: usize,
+    /// Whether any joined iteration read `ORIGIN` (over-approximated across joined iterations).
+    reads_origin: bool,
 }
 
 impl SymbolicExecutor {
@@ -151,10 +161,7 @@ impl SymbolicExecutor {
         taken: &SymBoolExpr,
         dest: usize,
     ) -> bool {
-        if self.config.loop_bound.is_some()
-            || self.equivalence.is_some()
-            || !state.satisfies_branch_target()
-        {
+        if self.config.loop_bound.is_some() || !state.satisfies_branch_target() {
             return false;
         }
         let branch_pc = state.pc - 1;
@@ -219,6 +226,7 @@ impl SymbolicExecutor {
         state.stack = joined.stack;
         state.pc = exit;
         state.depth = state.depth.max(joined.depth);
+        state.reads_origin |= joined.reads_origin;
         if joined.cond.as_const() != Some(true) {
             let (seed_models, _) = state.split_corpus_seed_models(&joined.cond);
             state.set_corpus_seed_models(seed_models);
@@ -451,6 +459,7 @@ impl SymbolicExecutor {
                     stack,
                     depth: taken_joined.depth.max(fallthrough_joined.depth),
                     leaves: taken_joined.leaves + fallthrough_joined.leaves,
+                    reads_origin: taken_joined.reads_origin || fallthrough_joined.reads_origin,
                 })
             }
         })
@@ -488,6 +497,7 @@ impl SymbolicExecutor {
                     stack: state.stack.clone(),
                     depth: state.depth,
                     leaves: 1,
+                    reads_origin: state.reads_origin,
                 }));
             }
             region.steps += 1;
