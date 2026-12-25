@@ -157,8 +157,8 @@ pub(crate) fn attach_symbolic_regressions_to_suites<'a>(
     }
 }
 
-fn load_artifact(path: &Path) -> Result<SymbolicCounterexampleArtifact> {
-    let value = fs::read_json_file::<serde_json::Value>(path)?;
+/// Checks that a symbolic counterexample artifact has the supported schema version and name.
+pub(crate) fn check_artifact_schema(value: &serde_json::Value, path: &Path) -> Result<()> {
     let schema_version =
         value.get("schema_version").and_then(serde_json::Value::as_u64).ok_or_else(|| {
             eyre::eyre!(
@@ -183,6 +183,12 @@ fn load_artifact(path: &Path) -> Result<SymbolicCounterexampleArtifact> {
             path.display()
         );
     }
+    Ok(())
+}
+
+fn load_artifact(path: &Path) -> Result<SymbolicCounterexampleArtifact> {
+    let value = fs::read_json_file::<serde_json::Value>(path)?;
+    check_artifact_schema(&value, path)?;
     let artifact = serde_json::from_value::<SymbolicCounterexampleArtifact>(value)?;
     if artifact.replay.status != SymbolicReplayStatus::Confirmed {
         bail!(

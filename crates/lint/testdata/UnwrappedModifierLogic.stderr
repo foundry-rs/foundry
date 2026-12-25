@@ -179,7 +179,7 @@ LL +         _onlyOwner();
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyOwner() internal {
+LL +     function _onlyOwner() internal view {
 LL +         require(isOwner[msg.sender], "Not owner");
 LL +     }
    ╰╴
@@ -201,7 +201,7 @@ LL +         _onlyRole(role);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyRole(bytes32 role) internal {
+LL +     function _onlyRole(bytes32 role) internal view {
 LL +         if(!hasRole[msg.sender][role]) revert("Not authorized");
 LL +     }
    ╰╴
@@ -223,7 +223,7 @@ LL +         _onlyRoleOrOpenRole(role);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyRoleOrOpenRole(bytes32 role) internal {
+LL +     function _onlyRoleOrOpenRole(bytes32 role) internal view {
 LL +         assert(hasRole[msg.sender][role] || hasRole[address(0)][role]);
 LL +     }
    ╰╴
@@ -245,7 +245,7 @@ LL +         _onlyRoleOrAdmin(role, admin);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _onlyRoleOrAdmin(bytes32 role, address admin) internal {
+LL +     function _onlyRoleOrAdmin(bytes32 role, address admin) internal view {
 LL +         assert(hasRole[msg.sender][role] || msg.sender == admin);
 LL +     }
    ╰╴
@@ -292,7 +292,7 @@ LL +         _uncheckedBlock(sender);
 LL +         _;
 LL +     }
 LL + 
-LL +     function _uncheckedBlock(address sender) internal {
+LL +     function _uncheckedBlock(address sender) internal pure {
 LL +         unchecked {
 LL +             sender;
 LL +         }

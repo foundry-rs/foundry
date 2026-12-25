@@ -1894,20 +1894,23 @@ impl PathState {
                     }
                 }
             }
-            if account != representative {
-                // A waiting frame that runs the code of the representative account keeps its
-                // address.
-                if self.waiting_accounts.contains(&representative) {
-                    return Err(SymbolicError::Unsupported(
-                        "symbolic address fixed in a call that the code at it made",
-                    ));
-                }
-                if self.world.state_conflicts(executor, representative, account) {
-                    return Err(SymbolicError::Unsupported(
-                        "symbolic address fixed to an account the run knew only after state was \
-                         written through the address",
-                    ));
-                }
+            // The word names its own representative, a real account such as one a CREATE2
+            // collided with, so the state written on it is already where it belongs.
+            if account == representative {
+                self.world.settle_symbolic_address(&word, representative, account);
+                continue;
+            }
+            // A waiting frame that runs the code of the representative account keeps its address.
+            if self.waiting_accounts.contains(&representative) {
+                return Err(SymbolicError::Unsupported(
+                    "symbolic address fixed in a call that the code at it made",
+                ));
+            }
+            if self.world.state_conflicts(executor, representative, account) {
+                return Err(SymbolicError::Unsupported(
+                    "symbolic address fixed to an account the run knew only after state was \
+                     written through the address",
+                ));
             }
             if self.persistent_accounts.remove(&representative) {
                 self.persistent_accounts.insert(account);
@@ -4633,7 +4636,9 @@ impl SymbolicWorld {
         }
         // The balance, nonce, and code of a deleted account say already that it is empty, and
         // the account may have a balance since.
-        state.destroyed_accounts.remove(&representative);
+        if to != representative {
+            state.destroyed_accounts.remove(&representative);
+        }
         for set in [
             &mut state.created_accounts,
             &mut state.current_transaction_created_accounts,

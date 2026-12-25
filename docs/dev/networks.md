@@ -168,7 +168,9 @@ of auxiliary state, document:
 - how fork creation, selection, rolling, reset, and RPC replacement reinitialize it;
 - how `vm.transact`, script simulation, calls, estimates, access lists, traces, and historical replay
   obtain the correct block and transaction context;
-- which caches derive from it and how those caches are invalidated.
+- which caches derive from it and how those caches are invalidated;
+- where contracts can read it outside of accounts. Such a read has to set `Cheatcodes::unrepeatable`,
+  or invariant checks that depend on it are skipped after it changed.
 
 If state must survive a nested execution, implement the transfer explicitly at the factory, context,
 or journal boundary. Do not rely on cloning the ordinary account database to preserve state owned by

@@ -78,6 +78,21 @@ fn parent_chain(chain: u64, zone: u32) -> Result<u64> {
     Ok(parent)
 }
 
+/// Returns the chain ID of zone `zone` on the Tempo chain `parent`, the inverse of
+/// [`parent_chain`].
+pub(super) fn zone_chain_id(parent: u64, zone: u32) -> Result<u64> {
+    let chain = match parent {
+        4217 => 421_700_000 + u64::from(zone),
+        42431 => 1_424_310_000 + u64::from(zone),
+        _ => (parent << 32) | u64::from(zone),
+    };
+    ensure!(
+        parent_chain(chain, zone).ok() == Some(parent),
+        "zone {zone} on chain {parent} has no valid zone chain ID"
+    );
+    Ok(chain)
+}
+
 fn public_rpc(parent: u64) -> Result<&'static str> {
     match parent {
         4217 => Ok("https://rpc.tempo.xyz"),
@@ -208,6 +223,12 @@ mod tests {
             [(421_700_007, 8), (1_424_310_000, 0), (1 << 31, 1), ((4217 << 32) | 1, 1)]
         {
             assert!(parent_chain(chain, zone).is_err());
+        }
+        assert_eq!(zone_chain_id(4217, 7).unwrap(), 421_700_007);
+        assert_eq!(zone_chain_id(42431, 3).unwrap(), 1_424_310_003);
+        assert_eq!(zone_chain_id(31337, 2).unwrap(), (31337 << 32) | 2);
+        for (parent, zone) in [(4217, 0), (4217, 1_002_610_000), (1 << 20, 1), (1 << 32, 1)] {
+            assert!(zone_chain_id(parent, zone).is_err());
         }
     }
 
