@@ -1,4 +1,6 @@
-use super::symbolic_helpers::{assert_symbolic_witness, symbolic_test};
+use super::symbolic_helpers::{
+    assert_symbolic_witness, json_test_result, symbolic_test, symbolic_test_json,
+};
 use foundry_test_utils::{forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt};
 
 /// Asserts that the output contains each suite block, in any order of the suites.
@@ -918,6 +920,307 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 2 tests for test/SymbolicOsakaPrecompiles.t.sol:SymbolicOsakaPrecompiles
 [PASS] checkBlsAndP256Precompiles(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicTargetIncludesBlsPrecompiles(address) ([METRICS])
+...
+"#]]);
+}
+
+// Precompiles follow the configured network, hardfork, and chain, for calls and for cheatcodes. A
+// call that may run a precompile the engine does not model leaves the test incomplete, instead of
+// acting as a call to an empty account.
+#[forgetest_init]
+fn symbolic_precompiles_follow_network(prj: _, cmd: _) {
+    prj.add_test(
+        "NetworkPrecompiles.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+abstract contract Precompiles is Test {
+    // Returns whether `0x100` verifies a valid P256 signature.
+    function verifiesP256() internal view returns (bool) {
+        (, bytes memory out) = address(0x100).staticcall(
+            hex"4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d"
+            hex"a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac"
+            hex"36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d60"
+            hex"4aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff3"
+            hex"7618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e"
+        );
+        return out.length == 32;
+    }
+
+    // Returns whether `vm.etch` accepts `target`, which it does not for a precompile.
+    function etches(address target) internal returns (bool ok) {
+        (ok,) = address(vm).call(abi.encodeWithSignature("etch(address,bytes)", target, hex"00"));
+    }
+}
+
+/// forge-config: default.networks.network = "optimism"
+contract OptimismPrecompiles is Precompiles {
+    /// forge-config: default.hardfork = "optimism:Ecotone"
+    function checkEcotone() public {
+        assert(!verifiesP256());
+        assert(etches(address(0x100)));
+    }
+
+    /// forge-config: default.hardfork = "optimism:Fjord"
+    function checkFjordHasNoP256() public view {
+        assert(!verifiesP256());
+    }
+
+    /// forge-config: default.hardfork = "optimism:Granite"
+    function checkGranite() public {
+        assert(verifiesP256());
+        assert(!etches(address(0x100)));
+        // Granite limits the input of the BN254 pairing to 112,687 bytes.
+        (bool ok,) = address(8).staticcall(new bytes(588 * 192));
+        assert(!ok);
+    }
+}
+
+/// forge-config: default.evm_version = "prague"
+contract BscPrecompiles is Precompiles {
+    function setUp() public {
+        vm.chainId(56);
+        vm.warp(1_780_000_000);
+    }
+
+    function checkBsc() public {
+        assert(verifiesP256());
+        assert(!etches(address(0x100)));
+    }
+
+    function restoreAndVerify(uint256 snapshot) external returns (bool) {
+        vm.revertToState(snapshot);
+        vm.warp(1_780_000_000);
+        return verifiesP256();
+    }
+
+    // The isolated call keeps the precompiles of the time at which it starts.
+    function checkRestoredTime() public {
+        uint256 snapshot = vm.snapshotState();
+        vm.warp(1);
+        assert(this.restoreAndVerify(snapshot));
+    }
+}
+
+/// forge-config: default.evm_version = "prague"
+contract EthereumPrecompiles is Precompiles {
+    function checkAnyTime(uint64 time) public {
+        vm.warp(time);
+        assert(!verifiesP256());
+    }
+
+    // The chain may become BSC, which has `P256VERIFY` before Osaka.
+    function checkAnyChain(uint64 chainId) public {
+        vm.chainId(chainId);
+        vm.warp(1_780_000_000);
+        assert(!verifiesP256());
+    }
+
+    // BSC has no precompile above `0x100`.
+    function checkAnyChainWithOtherTarget(uint64 chainId, address target) public {
+        vm.assume(target.code.length == 0 && uint160(target) > 0x100 && target != CONSOLE);
+        vm.chainId(chainId);
+        vm.etch(target, hex"00");
+        (bool ok,) = target.call("");
+        assert(ok);
+    }
+}
+
+/// forge-config: default.networks.network = "tempo"
+/// forge-config: default.hardfork = "tempo:T1"
+contract TempoT1Precompiles is Precompiles {
+    function checkT1(bytes32 base) public {
+        assert(!verifiesP256());
+        assert(etches(address(0x100)));
+        // Osaka's limit on the lengths does not apply yet either.
+        (bool ok,) = address(5).staticcall(abi.encode(1025, 1, 1, base, new bytes(1025)));
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkWrittenTargetMayBeToken(address target) public {
+        vm.assume(target.code.length == 0 && uint160(target) > 0x1000 && target != CONSOLE);
+        vm.deal(target, 1);
+        (bool ok,) = target.call("");
+        assert(ok);
+    }
+}
+
+/// forge-config: default.networks.network = "tempo"
+contract TempoPrecompiles is Precompiles {
+    // Every address with this prefix is a precompile, which fails without a token.
+    function checkToken() public {
+        address token = 0x20c0000000000000000000000000000012345678;
+        assert(token.code.length == 0);
+        (bool ok,) = token.call("");
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkTargetMayBeToken(address target) public {
+        vm.assume(target.code.length == 0 && uint160(target) > 0x1000 && target != CONSOLE);
+        (bool ok,) = target.call("");
+        assert(ok);
+    }
+}
+"#,
+    );
+    prj.add_test(
+        "CeloPrecompiles.t.sol",
+        r#"
+import {Precompiles} from "./NetworkPrecompiles.t.sol";
+
+contract CeloPrecompiles is Precompiles {
+    address constant TRANSFER = address(0xfd);
+
+    function checkAccount() public {
+        assert(TRANSFER.code.length == 0);
+        assert(TRANSFER.codehash == 0);
+        assert(!etches(TRANSFER));
+    }
+
+    function checkCall() public {
+        (bool ok,) = TRANSFER.call{value: 1}("");
+        assert(ok);
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkSymbolicTarget(address target) public {
+        vm.assume(target == TRANSFER || target == address(4));
+        (bool ok,) = target.call("");
+        assert(ok);
+    }
+}
+"#,
+    );
+
+    assert_suites(
+        assert_symbolic_witness(
+            cmd.args(symbolic_test("^check")).args(["--no-match-contract", "Celo"]),
+        )
+        .failure(),
+        &[
+            r#"Ran 3 tests for test/NetworkPrecompiles.t.sol:OptimismPrecompiles
+[PASS] checkEcotone() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkFjordHasNoP256() ([METRICS])
+[PASS] checkGranite() ([METRICS])
+"#,
+            r#"Ran 2 tests for test/NetworkPrecompiles.t.sol:BscPrecompiles
+[PASS] checkBsc() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkRestoredTime() ([METRICS])
+"#,
+            r#"Ran 3 tests for test/NetworkPrecompiles.t.sol:EthereumPrecompiles
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkAnyChain(uint64) ([METRICS])
+[PASS] checkAnyChainWithOtherTarget(uint64,address) ([METRICS])
+[PASS] checkAnyTime(uint64) ([METRICS])
+"#,
+            r#"Ran 2 tests for test/NetworkPrecompiles.t.sol:TempoT1Precompiles
+[PASS] checkT1(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkWrittenTargetMayBeToken(address) ([METRICS])
+"#,
+            r#"Ran 2 tests for test/NetworkPrecompiles.t.sol:TempoPrecompiles
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkTargetMayBeToken(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkToken() ([METRICS])
+"#,
+        ],
+    );
+
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("^check")).args([
+        "--celo",
+        "--match-contract",
+        "Celo",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 3 tests for test/CeloPrecompiles.t.sol:CeloPrecompiles
+[PASS] checkAccount() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkCall() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkSymbolicTarget(address) ([METRICS])
+...
+"#]]);
+}
+
+// A handler call can run a network's precompile as well. Celo's transfer precompile rejects every
+// caller but the token.
+#[forgetest_init]
+fn symbolic_invariant_reports_network_precompile(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 0);
+    prj.add_test(
+        "CeloInvariant.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface ITransfer {
+    function transfer(address from, address to, uint256 value) external;
+}
+
+contract CeloInvariant is Test {
+    function setUp() public {
+        string[] memory artifacts = new string[](1);
+        artifacts[0] = "ITransfer";
+        targetInterface(FuzzInterface(address(0xfd), artifacts));
+        targetSender(address(1234));
+    }
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_transferSucceeds() public {}
+}
+"#,
+    );
+
+    let output = cmd
+        .args(symbolic_test_json("invariant_transferSucceeds"))
+        .arg("--celo")
+        .assert_success()
+        .get_output()
+        .stdout
+        .clone();
+    let result = json_test_result(&output, "invariant_transferSucceeds()");
+    assert_eq!(
+        result["symbolic"]["incomplete"]["reason"],
+        "unsupported symbolic execution feature: network precompile not modeled",
+        "{result}"
+    );
+}
+
+// Base runs Ethereum's precompiles as well, and one for each token address, which it does not list.
+#[cfg(feature = "base")]
+#[forgetest_init]
+fn symbolic_precompiles_follow_base(prj: _, cmd: _) {
+    prj.add_test(
+        "BasePrecompiles.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract BasePrecompiles is Test {
+    function checkHash() public pure {
+        assert(sha256("abc") == 0xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad);
+    }
+
+    // A token's precompile fails before the factory creates the token.
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkToken(address token) public {
+        vm.assume(uint160(token) >> 72 == 0xb200000000000000000000);
+        (bool ok,) = token.call("");
+        assert(ok);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_test("^check")).args([
+        "--network",
+        "base",
+        "--hardfork",
+        "base:Beryl",
+    ]))
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/BasePrecompiles.t.sol:BasePrecompiles
+[PASS] checkHash() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: network precompile not modeled] checkToken(address) ([METRICS])
 ...
 "#]]);
 }

@@ -1178,7 +1178,7 @@ impl SymbolicExecutor {
         for address in state.world.reached_accounts() {
             if address == invariant_address
                 || targets.setup_contracts.contains_key(&address)
-                || is_precompile_for_spec(address, executor.spec_id)
+                || executor.is_listed_precompile(address)
                 || [CHEATCODE_ADDRESS, HARDHAT_CONSOLE_ADDRESS, SYMBOLIC_VM_COMPAT_ADDRESS]
                     .contains(&address)
             {

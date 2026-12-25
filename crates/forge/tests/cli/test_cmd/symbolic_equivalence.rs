@@ -3309,8 +3309,16 @@ contract CallsPrecompile {
         }
     }
 
+    function celoCodeSize() external view returns (uint256 out) {
+        assembly { out := extcodesize(0xfd) }
+    }
+
     function bscP256Verify() external view returns (uint256 out) {
         require(block.chainid == 56 && block.timestamp == 1720000000);
+        return p256Verify();
+    }
+
+    function p256Verify() public view returns (uint256 out) {
         bytes memory signature =
             hex"4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d"
             hex"a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac"
@@ -3338,9 +3346,17 @@ contract AssumesEmptyAccount {
         }
     }
 
+    function celoCodeSize() external pure returns (uint256) {
+        return 0;
+    }
+
     function bscP256Verify() external view returns (uint256) {
         require(block.chainid == 56 && block.timestamp == 1720000000);
         return 0;
+    }
+
+    function p256Verify() external pure returns (uint256) {
+        return 32;
     }
 }
 "#,
@@ -3368,8 +3384,17 @@ contract AssumesEmptyAccount {
         "{out}"
     );
 
+    // A configured chain ID does not make it that precompile on every chain.
+    let check = equivalence(&mut cmd, &calls, &assumes, &["--sig", "p256Verify()", "--value", "0"]);
+    check.envs([("FOUNDRY_CHAIN_ID", "56"), ("FOUNDRY_BLOCK_TIMESTAMP", "1720000000")]);
+    check.assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+...
+"#]]);
+
     // Celo's transfer precompile has no code either, but rejects empty input.
     prj.update_config(|config| config.networks = NetworkConfigs::with_celo());
+    assert_equivalent(&mut cmd, &calls, &assumes, &["--sig", "celoCodeSize()", "--value", "0"]);
     not_equivalent(&mut cmd, &calls, &assumes, &celo_args);
 }
 

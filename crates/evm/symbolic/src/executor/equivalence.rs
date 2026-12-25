@@ -1470,8 +1470,7 @@ fn words_equal(cx: &mut SymCx, a: &SymBytes, b: &SymBytes) -> SymBoolExpr {
 /// the configured network, and `P256VERIFY`, which BSC has before Osaka, as the chain ID is
 /// symbolic.
 fn possible_precompile_addresses(executor: &ExecutorView<'_>) -> Vec<Address> {
-    let mut addresses = active_precompile_addresses(executor.spec_id);
-    addresses.extend_from_slice(&executor.network_precompiles);
+    let mut addresses = executor.precompile_addresses.clone();
     addresses.push(P256VERIFY_ADDRESS);
     addresses.sort_unstable();
     addresses.dedup();
