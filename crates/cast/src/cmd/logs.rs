@@ -105,35 +105,29 @@ impl LogsArgs {
         let subscription = provider.subscribe_logs(&filter).await?.into_stream();
 
         // Subscribe to blocks when a `to_block` is set so the stream ends once it is passed.
-        let to_block = filter.get_to_block();
-        let blocks = match to_block {
+        let blocks = match filter.get_to_block() {
             Some(_) => Some(provider.subscribe_blocks().await?.into_stream()),
             None => None,
         };
 
         // Break on the cancel signal so the JSON array is still closed.
-        stream_logs(
-            &mut std::io::stdout(),
-            subscription,
-            blocks,
-            to_block,
-            event.as_ref(),
-            ctrl_c(),
-        )
-        .await
+        stream_logs(&mut std::io::stdout(), subscription, blocks, &filter, event.as_ref(), ctrl_c())
+            .await
     }
 }
 
-/// Writes the logs of `logs` to `output` until the stream ends, `blocks` passes `to_block`, or
-/// `cancel` resolves.
+/// Writes logs in the filter's block range until the stream ends, a block passes the upper bound,
+/// or `cancel` resolves.
 async fn stream_logs<H: BlockHeader>(
     output: &mut impl std::io::Write,
     mut logs: impl Stream<Item = Log> + Unpin,
     mut blocks: Option<impl Stream<Item = H> + Unpin>,
-    to_block: Option<u64>,
+    filter: &Filter,
     event: Option<&Event>,
     cancel: impl Future,
 ) -> Result<()> {
+    let from_block = filter.get_from_block();
+    let to_block = filter.get_to_block();
     let format_json = shell::is_json();
     if format_json {
         write!(output, "[")?;
@@ -155,12 +149,14 @@ async fn stream_logs<H: BlockHeader>(
             },
             log = logs.next() => {
                 let Some(log) = log else { break };
-                // Log subscriptions ignore the filter's block range, so a log past `to_block` can
-                // arrive before the block that passes it.
-                if let (Some(block), Some(to_block)) = (log.block_number, to_block)
-                    && block > to_block
-                {
-                    break;
+                // Providers can ignore the subscription's block range and deliver logs before heads.
+                if let Some(block) = log.block_number {
+                    if to_block.is_some_and(|end| block > end) {
+                        break;
+                    }
+                    if from_block.is_some_and(|start| block < start) {
+                        continue;
+                    }
                 }
                 if format_json {
                     if !first {
@@ -834,15 +830,15 @@ mod logs_bisecting {
         Log { block_number: Some(block), ..Default::default() }
     }
 
-    /// Streams `logs` up to `to_block` while the block subscription stays silent.
-    async fn streamed(logs: Vec<Log>, to_block: u64) -> String {
+    /// Streams `logs` with `filter` while the block subscription stays silent.
+    async fn streamed(logs: Vec<Log>, filter: Filter) -> String {
         let mut output = Vec::new();
         let blocks = futures::stream::pending::<alloy_rpc_types::Header>();
         stream_logs(
             &mut output,
             futures::stream::iter(logs),
             Some(blocks),
-            Some(to_block),
+            &filter,
             None,
             futures::future::pending::<()>(),
         )
@@ -873,7 +869,7 @@ mod logs_bisecting {
             &mut output,
             logs.boxed(),
             Some(blocks),
-            Some(1),
+            &Filter::new().to_block(1),
             None,
             futures::future::pending::<()>(),
         )
@@ -883,12 +879,23 @@ mod logs_bisecting {
         assert_eq!(*polls.lock().unwrap(), 1);
     }
 
+    #[tokio::test]
+    async fn subscription_skips_logs_before_from_block() {
+        let filter = Filter::new().from_block(5);
+        let expected = [5, 6].map(|block| format_log(&log_at(block), None).0 + "\n").concat();
+        assert_eq!(streamed(vec![log_at(4), log_at(5), log_at(6)], filter).await, expected);
+    }
+
     // Log subscriptions ignore the filter's block range, so a log can arrive before the block that
     // passes `to_block` does.
     #[tokio::test]
     async fn subscription_stops_at_first_log_past_to_block() {
         let expected = [5, 6].map(|block| format_log(&log_at(block), None).0 + "\n").concat();
-        assert_eq!(streamed(vec![log_at(5), log_at(6), log_at(7), log_at(6)], 6).await, expected);
+        assert_eq!(
+            streamed(vec![log_at(5), log_at(6), log_at(7), log_at(6)], Filter::new().to_block(6))
+                .await,
+            expected
+        );
     }
 
     /// Mock transport that records the `eth_getLogs` `[fromBlock, toBlock]` ranges it is asked for
