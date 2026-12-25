@@ -370,11 +370,19 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         &mut self.lifecycle.active_mut().env
     }
 
-    /// Sets the spec of the active context, keeping Foundry's execution policy.
+    /// Sets the spec of the active context, keeping Foundry's execution policy. An active fork gets
+    /// the state its network gives the spec, such as the zone contracts of a later Tempo hardfork.
     pub fn set_spec_id(&mut self, spec: impl Into<SpecFor<FEN>>) -> &mut Self {
-        let env = self.evm_env();
-        *self.evm_env_mut() = self.lifecycle.factory().env_with_spec(env, spec.into());
+        let env = self.lifecycle.factory().env_with_spec(self.evm_env(), spec.into());
+        self.lifecycle.set_context_env(self.lifecycle.forks().active(), env);
         self
+    }
+
+    /// Reapplies the state the active fork's network gives its spec, such as after replacing
+    /// accounts with the ones the remote holds.
+    pub fn upgrade_fork(&mut self) {
+        let active = self.lifecycle.forks().active();
+        self.lifecycle.upgrade_fork(active);
     }
 
     // ---- Executions ----
@@ -818,11 +826,10 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
             return Ok(());
         }
         let running = evm_env(evm);
-        let factory = self.lifecycle.factory().clone();
-        let context = self.lifecycle.forks_mut().context_mut(Some(id)).expect("fork exists");
-        let mut env = factory.env_with_spec(context.env, running.spec);
+        let context = self.lifecycle.forks().context(Some(id)).expect("fork exists");
+        let mut env = self.lifecycle.factory().env_with_spec(context.env, running.spec);
         env.set_feature(EvmFeatures::FEE_CHARGE, running.version.feature(EvmFeatures::FEE_CHARGE));
-        context.env = env;
+        self.lifecycle.set_context_env(Some(id), env);
         self.lifecycle.select_fork(evm, Some(id), phase)
     }
 
@@ -847,7 +854,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         } else {
             None
         };
-        let db = ForkDb::new(backend, remote.context().source_chain_id);
+        let db = ForkDb::new(backend, remote.context().source_chain_id, remote.hardfork());
         self.roll_lifecycle_fork(evm, id, db, env, None, phase)?;
         let block = Some(remote.number());
         self.set_fork_info(
@@ -1381,7 +1388,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         let ForkResult { id, backend, fork: remote } = resolved;
         let cursor =
             if track { Some(self.block_end_cursor(&backend, &remote, &env)?) } else { None };
-        let db = ForkDb::new(backend, remote.context().source_chain_id);
+        let db = ForkDb::new(backend, remote.context().source_chain_id, remote.hardfork());
         let info = ForkInfo {
             id,
             url,
@@ -1564,7 +1571,7 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
             .roll_fork_exact_with_bal(info.id.clone(), target.fork_block, target.mined)?;
         let source_chain_id = remote.context().source_chain_id;
         let env = self.fork_env(&options.evm_opts, &remote, &target.block, spec);
-        let db = ForkDb::new(backend, source_chain_id);
+        let db = ForkDb::new(backend, source_chain_id, remote.hardfork());
         let mut cursor = None;
         let replayed = target.mined && target.index.is_some_and(|index| index > 0);
         let cache = if target.mined {
