@@ -2472,6 +2472,27 @@ contract SymbolicBlockEnvironment is Test {
         assertEq(got[1], hashes[1]);
     }
 
+    function activeFork() external view returns (uint256) {
+        return vm.activeFork();
+    }
+
+    function rollFork(uint256 blockNumber) external {
+        vm.rollFork(blockNumber);
+    }
+
+    // The concrete twin pins the messages.
+    function checkNoActiveFork() public {
+        assertFalse(isFork());
+        vm.expectRevert("vm.activeFork: no active fork");
+        this.activeFork();
+        vm.expectRevert("vm.rollFork: No fork active");
+        this.rollFork(block.number);
+    }
+
+    function testNoActiveFork() public {
+        checkNoActiveFork();
+    }
+
     // Concretely `revertToState` restores the block environment and gas price with the state.
     function checkSnapshotRestoresEnvironment(uint256) public {
         vm.chainId(5);
@@ -2698,10 +2719,12 @@ Ran 3 tests for test/SymbolicEtchEip7702.t.sol:SymbolicEtchEip7702
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.etch EIP-7702 code] checkEtchRejectsMalformedDelegation(bytes2) ([METRICS])
 Suite result: FAILED. 1 passed; 2 failed; 0 skipped; [ELAPSED]
 
-Ran 2 tests for test/SymbolicBlockEnvironment.t.sol:SymbolicBlockEnvironment
+Ran 4 tests for test/SymbolicBlockEnvironment.t.sol:SymbolicBlockEnvironment
 [PASS] checkBlockEnvironment(uint256) ([METRICS])
+[PASS] checkNoActiveFork() ([METRICS])
 [PASS] checkSnapshotRestoresEnvironment(uint256) ([METRICS])
-Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] testNoActiveFork() ([GAS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
 
 Ran 9 tests for test/SymbolicEnvironmentArgumentChecks.t.sol:SymbolicEnvironmentArgumentChecks
 [FAIL: vm.blobBaseFee: blob base fee must be less than 2^128; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkBlobBaseFeeRejectsLargeValue() ([METRICS])
@@ -3312,7 +3335,8 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]].unordered());
 }
 
-// Pre-Cancun, Forge rejects `blobBaseFee` before it checks the value's range.
+// Pre-Cancun, Forge rejects `blobBaseFee` before it checks the value's range, and it rejects the
+// blob hash cheatcodes. Pre-Paris, it rejects `prevrandao`. The concrete twins pin the messages.
 #[forgetest_init]
 fn symbolic_shanghai_selfdestruct_and_blob_base_fee(prj: _, cmd: _) {
     prj.add_test(
@@ -3379,6 +3403,60 @@ contract SymbolicPreCancunBlobBaseFee is Test {
             )
         );
     }
+
+    function setBlobhashes() external {
+        vm.blobhashes(new bytes32[](1));
+    }
+
+    function getBlobhashes() external view {
+        vm.getBlobhashes();
+    }
+
+    function checkPreCancunBlobhashes() public {
+        vm.expectRevert(
+            "vm.blobhashes: `blobhashes` is not supported before the Cancun hard fork; see EIP-4844: https://eips.ethereum.org/EIPS/eip-4844"
+        );
+        this.setBlobhashes();
+        vm.expectRevert(
+            "vm.getBlobhashes: `getBlobhashes` is not supported before the Cancun hard fork; see EIP-4844: https://eips.ethereum.org/EIPS/eip-4844"
+        );
+        this.getBlobhashes();
+    }
+
+    function testPreCancunBlobhashes() public {
+        checkPreCancunBlobhashes();
+    }
+}
+"#,
+    );
+
+    prj.add_test(
+        "SymbolicPreParisPrevrandao.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicPreParisPrevrandao is Test {
+    bytes constant REASON =
+        "vm.prevrandao: `prevrandao` is not supported before the Paris hard fork, use `difficulty` instead; see EIP-4399: https://eips.ethereum.org/EIPS/eip-4399";
+
+    function setPrevrandao(bytes32 value) external {
+        vm.prevrandao(value);
+    }
+
+    function setPrevrandao(uint256 value) external {
+        vm.prevrandao(value);
+    }
+
+    function checkPreParisPrevrandao(uint256 value) public {
+        vm.expectRevert(REASON);
+        this.setPrevrandao(bytes32(value));
+        vm.expectRevert(REASON);
+        this.setPrevrandao(value);
+    }
+
+    function testPreParisPrevrandao() public {
+        checkPreParisPrevrandao(1);
+    }
 }
 "#,
     );
@@ -3389,7 +3467,7 @@ contract SymbolicPreCancunBlobBaseFee is Test {
         "--evm-version",
         "shanghai",
         "--match-test",
-        "^(checkSelfdestruct|checkPreCancunBlobBaseFee)\\(",
+        "^(checkSelfdestruct|checkPreCancunBlobBaseFee|(check|test)PreCancunBlobhashes)\\(",
     ]))
     .success()
     .stdout_eq(
@@ -3399,13 +3477,33 @@ Ran 1 test for test/SymbolicSelfdestruct.t.sol:SymbolicSelfdestruct
 [PASS] checkSelfdestruct(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
-Ran 1 test for test/SymbolicPreCancunBlobBaseFee.t.sol:SymbolicPreCancunBlobBaseFee
+Ran 3 tests for test/SymbolicPreCancunBlobBaseFee.t.sol:SymbolicPreCancunBlobBaseFee
 [PASS] checkPreCancunBlobBaseFee() ([METRICS])
-Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+[PASS] checkPreCancunBlobhashes() ([METRICS])
+[PASS] testPreCancunBlobhashes() ([GAS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]
         .unordered(),
     );
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--evm-version",
+        "london",
+        "--match-test",
+        "^(check|test)PreParisPrevrandao\\(",
+    ]))
+    .success()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/SymbolicPreParisPrevrandao.t.sol:SymbolicPreParisPrevrandao
+[PASS] checkPreParisPrevrandao(uint256) ([METRICS])
+[PASS] testPreParisPrevrandao() ([GAS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
 }
 
 // SELFDESTRUCT under Cancun keeps existing accounts and deletes same-transaction ones at the
@@ -6705,8 +6803,8 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 // Like Forge, an unmet `vm.expectRevert` makes the next call revert with a cheatcode error that
 // the caller may catch, and a call that succeeded keeps its state changes.
 // Like Forge, a matched `vm.expectRevert` compares reasons by raw bytes or by the message of
-// `Error(string)`, matches `bytes4` exactly, and returns Forge's dummy call output and CREATE
-// address.
+// `Error(string)`, whatever follows it, matches `bytes4` exactly, and returns Forge's dummy call
+// output and CREATE address.
 // Like Forge, the reverter of a `vm.expectRevert` is the first call or reverting CREATE that failed
 // below it, even when that failure was caught, or the call itself when a count is expected. A
 // DELEGATECALL reverts as the caller, a halting CREATE leaves no reverter to check, and a halting
@@ -6718,6 +6816,11 @@ Suite result: FAILED. 0 passed; 2 failed; 0 skipped; [ELAPSED]
 // Like Forge, a pending `vm.expectRevert` settles on a revert of the test frame itself, including
 // a `vm.assume` rejection: it passes in internal expect-revert mode or after a deeper revert
 // matched, and fails otherwise.
+// Like Forge, the revert of a nested frame can meet the `vm.expectRevert` the frame itself set, in
+// internal expect-revert mode or after a deeper revert matched, and the call then succeeds.
+// An expectation that a nested frame leaves pending when it halts, when the caller's
+// `vm.assumeNoRevert` handles its revert, or when its revert leaves some of the count never passes.
+// It ends incomplete unless a counterexample replays.
 #[forgetest_init]
 fn symbolic_vm_expect_revert_like_forge(prj: _, cmd: _) {
     prj.add_test(
@@ -6863,6 +6966,12 @@ contract MatchToken {
     function failEmpty() external pure {
         revert("");
     }
+
+    function failWith(bytes memory data) external pure {
+        assembly {
+            revert(add(data, 32), mload(data))
+        }
+    }
 }
 
 contract MatchBadCtor {
@@ -6896,6 +7005,30 @@ contract SymbolicExpectRevertMatch is Test {
         MatchToken token = new MatchToken();
         vm.expectPartialRevert(MatchToken.Unauthorized.selector);
         token.deny();
+    }
+
+    function checkTrailingData(uint256 data) public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(bytes("boom"));
+        token.failWith(abi.encodePacked(abi.encodeWithSignature("Error(string)", "boom"), data));
+    }
+
+    function checkTrailingDataWrongReason(uint256 data) public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(bytes("boom"));
+        token.failWith(abi.encodePacked(abi.encodeWithSignature("Error(string)", "bang"), data));
+    }
+
+    function checkReasonAtOtherOffset() public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(bytes("boom"));
+        token.failWith(abi.encodePacked(bytes4(0x08c379a0), uint256(64), uint256(0), uint256(4), bytes32("boom")));
+    }
+
+    function checkUnpaddedReason(bytes4 reason) public {
+        MatchToken token = new MatchToken();
+        vm.expectRevert(abi.encodePacked(reason));
+        token.failWith(abi.encodePacked(bytes4(0x08c379a0), uint256(32), uint256(4), reason));
     }
 
     function checkMatchedCallOutput() public {
@@ -7354,6 +7487,77 @@ contract TestFrameExpectRevert is Test {
         MulDiv.mulDivDown(x, 1, 0);
     }
 
+    function expectOwnRevert() external {
+        vm.expectRevert();
+        revert("own");
+    }
+
+    function expectCountedRevert(uint64 count) external {
+        vm.expectRevert(count);
+        try boomer.boom() {} catch {}
+        revert("own");
+    }
+
+    function expectRevertThenHalt() external {
+        vm.expectRevert();
+        assembly {
+            invalid()
+        }
+    }
+
+    function boomFails() external view returns (bool failed) {
+        try boomer.boom() {} catch {
+            failed = true;
+        }
+    }
+
+    function checkAssumeNoRevertLeavesExpectation(bool stop) public {
+        if (stop) return;
+        TestFrameVm(address(vm)).assumeNoRevert();
+        this.expectOwnRevert();
+    }
+
+    function checkAssumeNoRevertLeavesCountedExpectation(bool stop) public {
+        if (stop) return;
+        TestFrameVm(address(vm)).assumeNoRevert();
+        try this.expectCountedRevert(3) {} catch {}
+    }
+
+    function checkAssumeNoRevertLeavesExpectationThenFails(bool stop) public {
+        if (stop) return;
+        TestFrameVm(address(vm)).assumeNoRevert();
+        try this.expectOwnRevert() {} catch {}
+        assert(false);
+    }
+
+    function checkCountedRevertEndsInNestedFrame(bool stop) public {
+        if (stop) return;
+        this.expectCountedRevert(2);
+        assert(false);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function checkInternalRevertEndsInNestedFrame(bool stop) public {
+        if (stop) return;
+        this.expectOwnRevert();
+        assert(false);
+    }
+
+    function checkLeftoverCountMetByNestedCall(bool stop) public {
+        if (stop) return;
+        this.expectCountedRevert(3);
+        try this.boomFails() returns (bool failed) {
+            assert(failed);
+        } catch {}
+    }
+
+    function checkExpectationSettledAtNestedHalt(bool stop) public {
+        if (stop) return;
+        try this.expectRevertThenHalt() {} catch (bytes memory err) {
+            assert(err.length == 0);
+        }
+    }
+
     /// forge-config: default.allow_internal_expect_revert = true
     function checkUnmetExpectCallEndsWithTest(uint256 x, uint256 y) public {
         vm.expectCall(address(boomer), abi.encodeCall(TestFrameBoomer.boom, ()));
@@ -7382,14 +7586,18 @@ Ran 11 tests for test/SymbolicExpectRevertUnmet.t.sol:SymbolicExpectRevertUnmet
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrongReasonPayload() ([METRICS])
 Suite result: FAILED. 5 passed; 6 failed; 0 skipped; [ELAPSED]
 
-Ran 6 tests for test/SymbolicExpectRevertMatch.t.sol:SymbolicExpectRevertMatch
+Ran 10 tests for test/SymbolicExpectRevertMatch.t.sol:SymbolicExpectRevertMatch
 [PASS] checkEmptyReason() ([METRICS])
 [PASS] checkMatchedCallOutput() ([METRICS])
 [PASS] checkMatchedCreateAddress() ([METRICS])
 [PASS] checkPartialSelector() ([METRICS])
+[PASS] checkReasonAtOtherOffset() ([METRICS])
 [FAIL: Error != expected error: Unauthorized(0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496) != custom error 0x8e4a23d6; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSelectorWithArgs() ([METRICS])
 [PASS] checkStringReason(uint256) ([METRICS])
-Suite result: FAILED. 5 passed; 1 failed; 0 skipped; [ELAPSED]
+[PASS] checkTrailingData(uint256) ([METRICS])
+[FAIL: Error != expected error: bang != boom; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkTrailingDataWrongReason(uint256) ([METRICS])
+[PASS] checkUnpaddedReason(bytes4) ([METRICS])
+Suite result: FAILED. 8 passed; 2 failed; 0 skipped; [ELAPSED]
 
 Ran 17 tests for test/SymbolicExpectRevertReverter.t.sol:SymbolicExpectRevertReverter
 [PASS] checkCaughtInner() ([METRICS])
@@ -7435,19 +7643,26 @@ Ran 6 tests for test/SymbolicExpectRevertCreateFailure.t.sol:SymbolicExpectRever
 [FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSymbolicValueUncaught(uint256) ([METRICS])
 Suite result: FAILED. 2 passed; 4 failed; 0 skipped; [ELAPSED]
 
-Ran 11 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+Ran 18 tests for test/TestFrameExpectRevert.t.sol:TestFrameExpectRevert
+[FAIL: next call did not revert as expected; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertLeavesCountedExpectation(bool) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert pending after vm.assumeNoRevert] checkAssumeNoRevertLeavesExpectation(bool) ([METRICS])
+[FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertLeavesExpectationThenFails(bool) ([METRICS])
 [PASS] checkAssumeNoRevertOnMockedRevert(uint256) ([METRICS])
 [PASS] checkAssumeNoRevertThenTestFrameRevert(uint256) ([METRICS])
 [FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeRejectionWithoutFlag(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCountedRevertEndsInNestedFrame(bool) ([METRICS])
 [PASS] checkCountedRevertEndsInTestFrame(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert pending at an exceptional halt] checkExpectationSettledAtNestedHalt(bool) ([METRICS])
 [PASS] checkInternalAssertion(uint256) ([METRICS])
 [PASS] checkInternalAssumeRejection(uint256) ([METRICS])
 [PASS] checkInternalRevert(uint256,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertEndsInNestedFrame(bool) ([METRICS])
 [FAIL: call didn't revert at a lower depth than cheatcode call depth; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWithoutFlag(uint256,uint256) ([METRICS])
 [FAIL: Reverter != expected reverter: 0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 != 0x000000000000000000000000000000000000bEEF; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkInternalRevertWrongReverter(uint256,uint256) ([METRICS])
 [PASS] checkLeftoverCountEndsWithTest(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert pending after a nested revert] checkLeftoverCountMetByNestedCall(bool) ([METRICS])
 [PASS] checkUnmetExpectCallEndsWithTest(uint256,uint256) ([METRICS])
-Suite result: FAILED. 8 passed; 3 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 8 passed; 10 failed; 0 skipped; [ELAPSED]
 ...
 "#]].unordered());
 }
@@ -7984,6 +8199,10 @@ contract SymbolicAssumeNoRevertFilterTarget {
     function anyExpected(uint256 x) external pure {
         revert Expected(x);
     }
+
+    function message() external pure {
+        revert("message");
+    }
 }
 
 contract SymbolicAssumeNoRevertRevertingCreate {
@@ -8129,6 +8348,32 @@ contract SymbolicAssumeNoRevertFilters is Test {
         assertTrue(ok);
     }
 
+    // Like Forge, a partial match compares only the selector.
+    function checkAssumeNoRevertPartialDataCaughtFails(uint256 x) public {
+        symbolicVm.assume(x != 8);
+        symbolicVm.assumeNoRevert(SymbolicVm.PotentialRevert({
+            reverter: address(target),
+            partialMatch: true,
+            revertData: abi.encodeWithSelector(Expected.selector, uint256(8))
+        }));
+
+        (, bytes memory data) =
+            address(target).call(abi.encodeWithSelector(target.anyExpected.selector, x));
+        assertTrue(keccak256(data) != keccak256("FOUNDRY::ASSUME"));
+    }
+
+    // Like Forge, a partial match also accepts the whole message of a string reason.
+    function checkAssumeNoRevertPartialMessageCaughtFails(uint256) public {
+        symbolicVm.assumeNoRevert(SymbolicVm.PotentialRevert({
+            reverter: address(target),
+            partialMatch: true,
+            revertData: bytes("message")
+        }));
+
+        (, bytes memory data) = address(target).call(abi.encodeCall(target.message, ()));
+        assertTrue(keccak256(data) != keccak256("FOUNDRY::ASSUME"));
+    }
+
     // Like Forge, the filter names the first contract that reverted inside the call, not the callee.
     function filterNestedRevert(address reverter) internal {
         bytes memory reason = abi.encodeWithSelector(Expected.selector, uint256(7));
@@ -8211,18 +8456,20 @@ Suite result: ok. 5 passed; 0 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 
-    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("^checkAssumeNoRevert(Caught|FilteredCaught|NestedReverterFilterCaught|WrongData|WrongReverter)Fails\\(")))
+    assert_symbolic_witness(cmd.forge_fuse().args(symbolic_test("^checkAssumeNoRevert(Caught|FilteredCaught|NestedReverterFilterCaught|PartialDataCaught|PartialMessageCaught|WrongData|WrongReverter)Fails\\(")))
     .failure()
     .stdout_eq(
         str![[r#"
 ...
-Ran 5 tests for test/SymbolicAssumeNoRevertFilters.t.sol:SymbolicAssumeNoRevertFilters
+Ran 7 tests for test/SymbolicAssumeNoRevertFilters.t.sol:SymbolicAssumeNoRevertFilters
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertCaughtFails(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertFilteredCaughtFails(uint256) ([METRICS])
 [FAIL: assertion failed: 0x464f554e4452593a3a415353554d45 != 0x080982c60000000000000000000000000000000000000000000000000000000000000007; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertNestedReverterFilterCaughtFails(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertPartialDataCaughtFails(uint256) ([METRICS])
+[FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertPartialMessageCaughtFails(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertWrongDataFails(uint256) ([METRICS])
 [FAIL: assertion failed; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkAssumeNoRevertWrongReverterFails(uint256) ([METRICS])
-Suite result: FAILED. 0 passed; 5 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 0 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
 "#]]
         .unordered(),

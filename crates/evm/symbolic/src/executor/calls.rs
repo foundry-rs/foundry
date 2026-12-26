@@ -1227,7 +1227,6 @@ impl SymbolicExecutor {
                         revert_cheatcode_call(&mut self.cx, state, out_offset, &out_size, ret)?;
                         return Ok(StepOutcome::Continue);
                     }
-                    CheatcodeOutcome::Failure => return Ok(StepOutcome::Failure),
                     CheatcodeOutcome::Fork { mut passing, revert } => {
                         // The cheatcode only read memory, so the passing branch gets the caller's.
                         passing.memory = state.memory.clone();

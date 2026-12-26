@@ -346,21 +346,20 @@ impl SymbolicExecutor {
                     if isolated {
                         parent.world.end_isolated_transaction(&failure_world);
                     }
-                    // Under an unmet `vm.expectRevert`, the caller sees a failed CREATE, but the
-                    // code stays deployed and `expectCreate` does not count it.
-                    if unmet_expected_revert.is_none() {
-                        self.observe_expected_create(&mut parent, creator, kind, runtime)?;
-                    }
                     if !parent.world.is_destroyed(created) {
                         parent.world.install_code(created, runtime.to_code(&mut self.cx)?);
                     }
+                    // Under an unmet `vm.expectRevert`, the caller sees a failed CREATE, but the
+                    // code stays deployed and `expectCreate` does not count it.
                     if let Some(reason) = unmet_expected_revert {
                         parent.return_data = error_string_return_data(&mut self.cx, reason);
                         parent.stack.push(SymExpr::zero(&mut self.cx))?;
+                        parents.push_back(parent);
                     } else {
                         parent.stack.push(created_word.clone())?;
+                        parents
+                            .extend(self.observe_expected_create(parent, creator, kind, runtime)?);
                     }
-                    parents.push_back(parent);
                 }
                 JoinedCallOutcome::Revert { mut parent, child } => {
                     parent.return_data = child.frame.return_data;
