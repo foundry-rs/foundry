@@ -925,16 +925,21 @@ async fn base_eip8130_txpool_keeps_independent_nonce_channels() {
         send_envelope(&provider, &eip8130_envelope_with_nonce(&signer, first_key, 0, 0)).await;
     let second =
         send_envelope(&provider, &eip8130_envelope_with_nonce(&signer, second_key, 0, 0)).await;
+    // The channels do not advance the account nonce, so a regular transaction starts at zero.
+    let regular = TransactionRequest::default().with_from(sender).with_to(sender);
+    let regular = provider.send_transaction(regular.into()).await.unwrap();
     let status = provider.txpool_status().await.unwrap();
-    assert_eq!(status.pending, 2);
+    assert_eq!(status.pending, 3);
     let content = provider.txpool_content().await.unwrap();
     let pending = content.pending.get(&sender).unwrap();
     assert!(pending.contains_key("1:0"));
     assert!(pending.contains_key("2:0"));
+    assert!(pending.contains_key("0"));
 
     api.mine_one().await.unwrap();
     assert!(first.get_receipt().await.unwrap().status());
     assert!(second.get_receipt().await.unwrap().status());
+    assert!(regular.get_receipt().await.unwrap().status());
 
     for nonce_key in [first_key, second_key] {
         let nonce = provider
@@ -1135,6 +1140,7 @@ async fn base_eip8130_txpool_replaces_nonce_free_by_replay_id() {
     let replacement_hash = *replacement.tx_hash();
     let independent_hash = *independent.tx_hash();
     assert_eq!(provider.txpool_status().await.unwrap().pending, 2);
+    assert_eq!(provider.get_transaction_count(signer.address()).pending().await.unwrap(), 0);
 
     api.mine_one().await.unwrap();
     assert!(provider.get_transaction_receipt(original_hash).await.unwrap().is_none());
