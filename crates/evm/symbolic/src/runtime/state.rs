@@ -1129,9 +1129,12 @@ impl PathState {
     }
 
     /// Returns the memory offset `word` with the bounds that this path puts on it.
+    ///
+    /// Without an upper bound, the positions after `word` may wrap around to zero, which only a
+    /// range of size zero allows, so there is no lower bound either.
     pub(crate) fn memory_offset(&self, cx: &mut SymCx, word: SymExpr) -> MemoryOffset {
-        let minimum = self.lower_bound_usize(&word);
         let maximum = self.upper_bound_usize(cx, &word);
+        let minimum = maximum.map_or(0, |_| self.lower_bound_usize(&word));
         MemoryOffset { word, minimum, maximum }
     }
 

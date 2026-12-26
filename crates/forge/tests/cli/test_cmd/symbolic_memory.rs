@@ -1598,6 +1598,19 @@ contract SymbolicMemoryCopy {
         assert(actual == (copied ? uint8(source[32 - at]) : 0xff));
     }
 
+    // An empty copy to the end of the address space does not bring back the word at zero.
+    function checkEmptyCopy(uint256 to, uint256 size, uint256 cleared, uint256 at) public pure {
+        if (size > 33 || cleared > 32) return;
+        uint256 word;
+        assembly {
+            mstore(0, not(0))
+            calldatacopy(or(to, 0x80), 4, size)
+            calldatacopy(0, calldatasize(), cleared)
+            word := mload(at)
+        }
+        if (size == 0 && cleared == 32 && at == 0) assert(word == 0);
+    }
+
     function checkOverlapFails(uint256 at, uint256 size) public pure {
         if (at > 32 || size > 1) return;
         uint256 word;
@@ -1615,6 +1628,7 @@ contract SymbolicMemoryCopy {
     cmd.args(symbolic_contract("SymbolicMemoryCopy")).assert_failure().stdout_eq(str![[r#"
 ...
 [PASS] checkConcat(uint256,uint256) ([..])
+[PASS] checkEmptyCopy(uint256,uint256,uint256,uint256) ([..])
 [PASS] checkEncode(uint256,uint256) ([..] smt: 0, [..])
 [PASS] checkOverlap(uint256,uint256,uint256) ([..])
 [FAIL: panic: assertion failed (0x01); counterexample: [..] args=[32, 1]] checkOverlapFails(uint256,uint256) ([..])
