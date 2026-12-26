@@ -620,10 +620,10 @@ pub struct SymbolicStats {
     /// Number of raced queries whose `unsat` came from the integer encoding.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub int_encoding_unsat: usize,
-    /// Number of `bytes`, `string` and array values that only had the length
-    /// `symbolic.default_dynamic_length`, because no other setting covers them.
+    /// Whether a `bytes`, `string` or array value only had the length
+    /// `symbolic.default_dynamic_length`, because no other setting covers it.
     #[serde(skip)]
-    pub default_lengths: usize,
+    pub used_default_length: bool,
 }
 
 /// SMT-LIB-backed symbolic executor.

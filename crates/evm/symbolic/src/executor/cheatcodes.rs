@@ -3649,7 +3649,7 @@ impl SymbolicExecutor {
                 Ok(SymReturnData::from_words(&mut self.cx, vec![value]))
             }
             SymbolicVmCheatcode::CreateBytes | SymbolicVmCheatcode::CreateString => {
-                self.cx.default_lengths += 1;
+                self.cx.used_default_length = true;
                 let bytes =
                     state.fresh_bytes(&mut self.cx, self.config.default_dynamic_length as usize);
                 Ok(abi_bytes_return(&mut self.cx, bytes))

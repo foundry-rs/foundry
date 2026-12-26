@@ -2858,7 +2858,7 @@ Warning: `symbolic.dynamic_lengths` key `amount` of `checkOutOfRange(bytes[],uin
 Warning: `symbolic.dynamic_lengths` key `dta` of `checkMisspelled(bytes)` matches no dynamic input and has no effect
 Warning: `symbolic.dynamic_lengths` key `items[1]` of `checkOutOfRange(bytes[],uint256)` matches no dynamic input and has no effect
 Warning: `symbolic.dynamic_lengths` key `mmo` of `invariant_lengthIsBounded()` matches no dynamic input and has no effect
-Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, and pass a length to `svm.createBytes` and `svm.createString`:
+Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:
   checkMisspelled(bytes)
   checkOutOfRange(bytes[],uint256)
 
@@ -2969,12 +2969,69 @@ contract SymbolicDefaultLengths {
     assert_symbolic(cmd.args(symbolic_contract("SymbolicDefaultLengths")))
         .failure()
         .stderr_eq(str![[r#"
-Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, and pass a length to `svm.createBytes` and `svm.createString`:
+Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:
   checkArray(uint256[])
   checkBytes(bytes)
   checkCreatedBytes()
 Warning: Counterexample artifact: [..]
 Warning: Counterexample artifact: [..]
+
+"#]]);
+
+    // An invariant whose campaign passes gets no warning if its symbolic run is incomplete.
+    prj.add_test(
+        "SymbolicDefaultInvariantLengths.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MemoHandler {
+    uint256 public length;
+
+    function set(bytes calldata memo) external {
+        length = memo.length;
+    }
+}
+
+abstract contract DefaultInvariantLengths is Test {
+    MemoHandler handler;
+
+    function setUp() public virtual {
+        handler = new MemoHandler();
+        targetContract(address(handler));
+    }
+}
+
+/// forge-config: default.invariant.runs = 1
+/// forge-config: default.invariant.depth = 1
+/// forge-config: default.symbolic.invariant_depth = 1
+contract SymbolicDefaultInvariantLengths is DefaultInvariantLengths {
+    function setUp() public override {
+        super.setUp();
+        targetSender(address(this));
+    }
+
+    function invariant_complete() public view {
+        assertTrue(handler.length() < 1000);
+    }
+}
+
+/// forge-config: default.invariant.runs = 1
+/// forge-config: default.invariant.depth = 1
+/// forge-config: default.symbolic.invariant_depth = 1
+contract SymbolicDefaultInvariantLengthsIncomplete is DefaultInvariantLengths {
+    function invariant_incomplete() public view {
+        assertTrue(handler.length() < 1000);
+    }
+}
+"#,
+    );
+
+    cmd.forge_fuse()
+        .args(symbolic_contract("SymbolicDefaultInvariantLengths"))
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:
+  invariant_complete()
 
 "#]]);
 }

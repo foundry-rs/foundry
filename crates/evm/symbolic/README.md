@@ -636,8 +636,8 @@ this order:
 4. `symbolic.default_dynamic_length`.
 
 A pass covers only these lengths. While `symbolic.default_dynamic_length` keeps its
-default of 2, Forge warns about tests that passed with a value that no other setting
-covers. That includes `svm.createBytes(string)` and `svm.createString(string)`, which
+default of 2, Forge warns about tests whose symbolic run passed with a value that no
+other setting covers. That includes `svm.createBytes(string)` and `svm.createString(string)`, which
 always use this length; `svm.createBytes(uint256,string)` and
 `svm.createString(uint256,string)` take another one.
 

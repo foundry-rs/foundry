@@ -252,7 +252,7 @@ impl SmtLibSubprocessSolver {
             smt_max_query_time_ms: millis(self.smt_max_query_time),
             int_encoding_races: self.int_encoding_races,
             int_encoding_unsat: self.int_encoding_unsat,
-            default_lengths: 0,
+            used_default_length: false,
         }
     }
 

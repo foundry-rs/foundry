@@ -292,17 +292,18 @@ impl SuiteResult {
         let default_length_tests = test_results
             .iter()
             .filter(|(_, result)| {
-                result.status.is_success()
-                    && result.symbolic.as_ref().is_some_and(|symbolic| {
-                        symbolic.solver.stats.default_lengths != 0
-                            && symbolic.bounds.default_dynamic_length == default_length
-                    })
+                // An invariant can pass its campaign although the symbolic run is incomplete.
+                result.symbolic.as_ref().is_some_and(|symbolic| {
+                    symbolic.status == SymbolicResultStatus::Pass
+                        && symbolic.solver.stats.used_default_length
+                        && symbolic.bounds.default_dynamic_length == default_length
+                })
             })
             .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>();
         if !default_length_tests.is_empty() {
             warnings.push(format!(
-                "symbolic execution covered some `bytes`, `string` or array values only at length {default_length} in the following test(s); to cover other lengths, set `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths`, and pass a length to `svm.createBytes` and `svm.createString`:\n  {}",
+                "symbolic execution covered some `bytes`, `string` or array values only at length {default_length} in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:\n  {}",
                 default_length_tests.join("\n  ")
             ));
         }
