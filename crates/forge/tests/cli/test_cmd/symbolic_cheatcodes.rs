@@ -3266,6 +3266,30 @@ Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+#[forgetest_init]
+fn symbolic_names_unsupported_cheatcode(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnsupportedCheatcode.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicUnsupportedCheatcode is Test {
+    function checkCopyStorage(address to) public {
+        vm.copyStorage(address(this), to);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicUnsupportedCheatcode")).assert_failure().stdout_eq(str![[
+        r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode vm.copyStorage] checkCopyStorage(address) ([..])
+...
+"#
+    ]]);
+}
+
 // Like Forge, `envOr` only falls back to its default when the variable is not set, so a value
 // that is not valid unicode is not replaced by the default.
 #[cfg(unix)]
@@ -3408,10 +3432,10 @@ Ran 8 tests for test/SymbolicPureHelpers.t.sol:SymbolicPureHelpers
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkJson(uint256) ([METRICS])
 [PASS] checkP256() ([METRICS])
 [PASS] checkSort() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Foundry cheatcode] checkSymbolicKey(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode vm.publicKeyP256] checkSymbolicKey(uint256) ([METRICS])
 [PASS] checkToml() ([METRICS])
 [FAIL: vm.parseJsonUint: path ".missing" must return exactly one JSON value; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUncaughtError() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Foundry cheatcode] checkUntypedJson() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode vm.parseJson] checkUntypedJson() ([METRICS])
 Suite result: FAILED. 4 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]

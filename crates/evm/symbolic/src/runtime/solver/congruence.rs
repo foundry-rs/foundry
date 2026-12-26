@@ -50,7 +50,7 @@ type HashPair = (usize, usize);
 /// that reads a symbolic number of bytes from a small buffer.
 struct HashNode {
     symbol: Symbol,
-    /// `keccak256` for `Keccak` nodes, otherwise the precompile name.
+    /// `keccak256` for `Keccak` nodes, otherwise the name of the precompile or unknown function.
     algorithm: &'static str,
     bytes: Arc<[SymExpr]>,
     /// The range of `bytes` the hash reads, or the whole buffer for a symbolic length.
@@ -70,7 +70,7 @@ impl HashNode {
             {
                 (*name, *algorithm, bytes, 1, bytes.first()?)
             }
-            // Chunked precompiles (`blake2f`, `modexp`) read every stored byte.
+            // Chunked precompiles (`blake2f`, `modexp`) and unknown functions read every byte.
             SymExprKind::Hash { name, algorithm, bytes } => {
                 return Some(Self {
                     symbol: *name,

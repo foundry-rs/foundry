@@ -739,6 +739,12 @@ impl SymbolicExecutor {
             opcode::BLOCKHASH if state.world.in_legacy_failed_call() => {
                 return Err(SymbolicError::Unsupported(LEGACY_FAILED_UNMODELED));
             }
+            opcode::BLOCKHASH if let Some(mode) = &mut self.equivalence => {
+                mode.reads_block_hashes = true;
+                let number = state.stack.pop()?;
+                let hash = state.block.unknown_block_hash_word(&mut self.cx, number);
+                state.stack.push(hash)?;
+            }
             opcode::BLOCKHASH => {
                 let number = state.stack.pop()?;
                 let hash = state.block.block_hash_word(&mut self.cx, executor, number)?;
@@ -1107,6 +1113,9 @@ impl SymbolicExecutor {
                 }
             }
             opcode::TLOAD => {
+                if let Some(mode) = &mut self.equivalence {
+                    mode.uses_transient_storage = true;
+                }
                 let key = state.stack.pop()?;
                 let value = state.world.tload(&mut self.cx, state.storage_address, key);
                 state.stack.push(value)?;
@@ -1114,6 +1123,9 @@ impl SymbolicExecutor {
             opcode::TSTORE => {
                 if state.is_static {
                     return Ok(self.exceptional_halt(state));
+                }
+                if let Some(mode) = &mut self.equivalence {
+                    mode.uses_transient_storage = true;
                 }
                 let key = state.stack.pop()?;
                 let value = state.stack.pop()?;
@@ -1475,6 +1487,16 @@ impl SymbolicExecutor {
                 }
                 .clone();
                 state.stack.push(value)?;
+            }
+            opcode::BLOBHASH if let Some(mode) = &mut self.equivalence => {
+                mode.reads_blob_hashes = true;
+                let index = state.stack.pop()?;
+                let hash = if mode.unknown_transaction {
+                    unknown_function_word(&mut self.cx, "blobhash", vec![index])
+                } else {
+                    SymExpr::zero(&mut self.cx)
+                };
+                state.stack.push(hash)?;
             }
             opcode::BLOBHASH => {
                 let index = state.stack.pop()?;
