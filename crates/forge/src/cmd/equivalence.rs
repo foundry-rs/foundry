@@ -9,7 +9,7 @@ use clap::{Parser, ValueHint};
 use evm2::{EvmFeatures, SpecId, bytecode::Bytecode, interpreter::InstrStop};
 use eyre::{Result, WrapErr, bail};
 use foundry_cli::utils::parse_uint;
-use foundry_common::{sh_println, shell};
+use foundry_common::{DEV_CHAIN_ID, sh_println, shell};
 use foundry_config::{Config, FoundryHardfork, SymbolicStorageLayout};
 use foundry_evm::{
     backend::Backend,
@@ -154,6 +154,8 @@ impl EquivalenceArgs {
             ),
             None,
         );
+        // The check leaves the chain ID open, so a configured one must not choose the precompiles.
+        evm_env.set_chain_id(DEV_CHAIN_ID);
         let backend = Backend::<EthEvmNetwork>::spawn(None, evm_env)?;
         // Leave `LogCollector` disabled: `RawCallResult.logs` reads committed `LOG0..LOG4` events
         // directly from `evm2`, without intercepting `HARDHAT_CONSOLE_ADDRESS` calls.

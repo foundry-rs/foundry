@@ -9,6 +9,7 @@ use foundry_evm::{
     core::{
         backend::GLOBAL_FAIL_SLOT,
         eip2935::{HISTORY_SERVE_WINDOW, HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
+        evm::bsc_p256,
     },
     inspectors::cheatcodes::{Error, ExpectedCallType, StorageHook, expect_revert_mismatch},
 };
@@ -2261,8 +2262,10 @@ impl PathState {
         if self.constrained_word(cx, &word).is_none() {
             self.world.record_pranked_address(word.clone());
             if !self.world.alias_holds_state(&word) {
-                let precompiles = active_precompile_addresses(executor.spec_id)
-                    .into_iter()
+                let precompiles = executor
+                    .precompile_addresses
+                    .iter()
+                    .copied()
                     .filter(|precompile| {
                         let eq = SymBoolExpr::eq_word_const(cx, &word, address_word(*precompile));
                         !self.constraints.contains(&eq.not(cx))
@@ -4014,7 +4017,7 @@ impl SymbolicWorld {
         if !self.symbolic_accounts
             || self.created_accounts.contains(&address)
             || self.destroyed_accounts.contains(&address)
-            || is_precompile_for_spec(address, executor.spec_id)
+            || executor.is_listed_precompile(address)
         {
             return Ok(false);
         }
@@ -6416,7 +6419,7 @@ impl SymbolicWorld {
                 known.push(address);
             }
         }
-        known.extend(active_precompile_addresses(executor.spec_id));
+        known.extend(&executor.precompile_addresses);
         known.sort_unstable();
         known.dedup();
         Ok(known)
@@ -6721,7 +6724,7 @@ impl SymbolicWorld {
         let candidates = self
             .candidate_addresses(executor, |world, address| world.written_code.contains(&address));
         for address in candidates {
-            if is_precompile_for_spec(address, executor.spec_id)
+            if executor.is_listed_precompile(address)
                 || (!self.symbolic_accounts
                     && (address == CHEATCODE_ADDRESS || address == SYMBOLIC_VM_COMPAT_ADDRESS))
             {
@@ -6746,7 +6749,7 @@ impl SymbolicWorld {
         executor: &ExecutorView<'_>,
     ) -> Vec<Address> {
         let mut addresses = self.concrete_alias_candidates(executor);
-        addresses.extend(active_precompile_addresses(executor.spec_id));
+        addresses.extend(&executor.precompile_addresses);
         addresses.sort_unstable();
         addresses.dedup();
         addresses
@@ -6772,7 +6775,7 @@ impl SymbolicWorld {
         if self.arbitrary_storage_all {
             return self.concrete_alias_candidates_with_precompiles(executor);
         }
-        let mut candidates = active_precompile_addresses(executor.spec_id);
+        let mut candidates = executor.precompile_addresses.clone();
         candidates.extend(self.arbitrary_storage_accounts.keys().copied());
         candidates.extend(self.arbitrary_storage_copies.keys().copied());
         candidates.sort_unstable();
@@ -6915,6 +6918,9 @@ pub(crate) struct SymbolicBlock {
     pub(crate) slot_num: SymExpr,
     pub(crate) block_hashes: HashMap<U256, SymExpr>,
     pub(crate) blob_hashes: Vec<B256>,
+    /// Whether `vm.chainId` or `vm.warp` may have changed BSC's `P256VERIFY` rules on this path. A
+    /// change back does not clear it, since a call that started in between keeps the other rules.
+    pub(crate) p256_changed: bool,
 }
 
 impl SymbolicBlock {
@@ -6932,6 +6938,7 @@ impl SymbolicBlock {
             slot_num: SymExpr::zero(cx),
             block_hashes: HashMap::default(),
             blob_hashes: Vec::new(),
+            p256_changed: false,
         }
     }
 
@@ -6950,7 +6957,24 @@ impl SymbolicBlock {
             slot_num: SymExpr::constant(cx, block.slot_num),
             block_hashes: HashMap::default(),
             blob_hashes: executor.blob_hashes.clone(),
+            p256_changed: false,
         }
+    }
+
+    /// Records whether the chain ID or timestamp may give BSC's `P256VERIFY` other rules than the
+    /// run started with. Forge follows a new timestamp only in some later calls, such as isolated
+    /// ones, so the path keeps the rules it started with and calls report incomplete.
+    pub(crate) fn track_p256_rules(&mut self, executor: &ExecutorView<'_>) {
+        // An open timestamp only matters on BSC, whose rules differ between these bounds.
+        let bounds = self
+            .timestamp
+            .as_const()
+            .map_or([0, u64::MAX], |timestamp| [timestamp.saturating_to(); 2]);
+        self.p256_changed |= self.chain_id.as_const().is_none_or(|chain_id| {
+            bounds.iter().any(|timestamp| {
+                bsc_p256(chain_id.saturating_to(), *timestamp) != executor.bsc_p256
+            })
+        });
     }
 
     /// Stores a block hash as `vm.setBlockhash` does, returning `false` for a block after the
