@@ -580,7 +580,7 @@ impl SymbolicExecutor {
         ) {
             state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
-        if self.split_concrete_ite_operands(state, worklist, op) {
+        if self.split_concrete_ite_operands(executor, state, worklist, op) {
             return Ok(StepOutcome::Forked);
         }
 
@@ -1428,7 +1428,20 @@ impl SymbolicExecutor {
                 let deletes = spec_id < SpecId::CANCUN
                     || state.world.was_created_in_current_transaction(state.address);
                 if self.equivalence.is_some() {
-                    let beneficiary = state.stack.pop()?;
+                    let beneficiary = state.stack.pop()?.address_operand(&mut self.cx);
+                    if state.observes_transfer_logs(executor) {
+                        let cx = &mut self.cx;
+                        let from = state.world.word_for_address(cx, state.address);
+                        let from = from.address_operand(cx);
+                        let balance = state.balance(cx, executor, state.address)?;
+                        // Ether sent to its own account does not move, so its log stands for none.
+                        let to_itself = SymBoolExpr::eq(cx, from.clone(), beneficiary.clone());
+                        let zero = SymExpr::zero(cx);
+                        let moved = SymExpr::ite(cx, to_itself, zero, balance);
+                        let mut log = SymbolicLog::transfer(cx, from, beneficiary.clone(), moved);
+                        log.unknown_world = Some(state.world.unknown_world(cx));
+                        state.record_log(log);
+                    }
                     state.world.equivalence_selfdestruct(
                         &mut self.cx,
                         executor,
@@ -1475,6 +1488,15 @@ impl SymbolicExecutor {
                 } else {
                     return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
                 };
+                let address = state.address;
+                if beneficiary != address && state.observes_transfer_logs(executor) {
+                    let balance = state.balance(&mut self.cx, executor, address)?;
+                    if let Some(cond) = self.transfer_log_split(executor, state, &balance) {
+                        self.fork_current_step_on_condition(&beneficiary_pre_state, worklist, cond);
+                        return Ok(StepOutcome::Forked);
+                    }
+                    self.log_transfer(executor, state, address, beneficiary, balance)?;
+                }
                 if deletes {
                     state.world.selfdestruct_legacy(
                         &mut self.cx,

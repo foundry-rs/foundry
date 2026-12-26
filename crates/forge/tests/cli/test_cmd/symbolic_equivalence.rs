@@ -1080,6 +1080,119 @@ Error: forge equivalence only supports Ethereum hardforks, not `tempo:T3`
 }
 
 #[forgetest]
+fn equivalence_follows_amsterdam_ether_rules(prj: _, cmd: _) {
+    let args = ["--value", "0", "--calldata-lengths", "0", "--promise-no-reent"];
+    // These codes stop unless the contract holds the ether that they send. Creates a contract with
+    // 1 wei that self-destructs to its creator against to 0xdead, then self-destructs to 0xdead.
+    let routed = [
+        "0x47600114600857005b6133ff5f526002601e6001f061deadff",
+        "0x47600114600857005b6361deadff5f526004601c6001f061deadff",
+    ];
+    // Sends 1 wei twice against 2 wei once to 0xdead, unless it has code.
+    let split = [
+        "0x61dead3b600247101715600e57005b5f5f5f5f600161dead5af1505f5f5f5f600161dead5af15000",
+        "0x61dead3b600247101715600e57005b5f5f5f5f600261dead5af15000",
+    ];
+    // Creates a contract with 1 wei that self-destructs to itself, and returns its balance against
+    // zero. If the creation fails, both return the balance of the zero address.
+    let kept = [
+        "0x47600557005b6130ff5f526002601e6001f0315f5260205ff3",
+        "0x47600557005b6130ff5f526002601e6001f080159031025f5260205ff3",
+    ];
+    // Calls unknown code before against after 1 wei goes to a new contract, which sends it back.
+    let bounced = [
+        "0x3447151715600957005b70685f5f5f5f34335af1005f5260096017f35f526011600f5ff080602957005b5f5f5f5f5f61beef5af1505f5f5f5f6001855af15000",
+        "0x3447151715600957005b70685f5f5f5f34335af1005f5260096017f35f526011600f5ff080602957005b5f5f5f5f6001855af1505f5f5f5f5f61beef5af15000",
+    ];
+    prj.update_config(|config| config.evm_version = EvmVersion::Osaka);
+    for [code_a, code_b] in [routed, split, kept, bounced] {
+        assert_equivalent(&mut cmd, code_a, code_b, &args);
+    }
+
+    // From Amsterdam onward each transfer emits a log (EIP-7708).
+    prj.update_config(|config| config.evm_version = EvmVersion::Amsterdam);
+    equivalence(&mut cmd, routed[0], routed[1], &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  slot number 0
+  code-a: returned no data
+  code-b: returned no data
+  code-a logs:
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b logs:
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+    equivalence(&mut cmd, split[0], split[1], &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  slot number 0
+  code-a: returned no data
+  code-b: returned no data
+  code-a logs:
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b logs:
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000002
+Explored [..]
+
+"#]]);
+    // A contract that self-destructs to itself keeps its balance (EIP-8246).
+    equivalence(&mut cmd, kept[0], kept[1], &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  slot number 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+    // The unknown code may emit a log before or after those of the transfers.
+    equivalence(&mut cmd, bounced[0], bounced[1], &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it answers 2 calls into unknown code[..]
+
+"#]]);
+    // Sends its ether to 0xdead unless the timestamp is zero, by a product against by a branch,
+    // then emits a log. A transfer of no ether emits none.
+    let chosen = [
+        "0x5f5f5f5f421515470261dead5af15f5fa000",
+        "0x426012575f5f5f5f5f61dead5af15f5fa0005b5f5f5f5f4761dead5af15f5fa000",
+    ];
+    // Pays the sender, then the rest to 0xdead by creating a contract that self-destructs to it.
+    // One code leaves the new address on the stack.
+    let forced = [
+        "0x5f5f5f5f42335af1506361deadff5f526004601c47f000",
+        "0x5f5f5f5f42335af1506361deadff5f526004601c47f05000",
+    ];
+    for [code_a, code_b] in [chosen, forced] {
+        assert_equivalent(&mut cmd, code_a, code_b, &args);
+    }
+    // Sends its ether to 0xdead before against after a log, unless 0xdead has code. This differs
+    // only if there is any ether.
+    let swapped = [
+        "0x61dead3b15600957005b5f5f5f5f4761dead5af15f5fa000",
+        "0x61dead3b15600957005b5f5fa05f5f5f5f4761dead5af100",
+    ];
+    // Creates a contract that self-destructs to 0xdead against one whose creation reverts, which
+    // differs only if the address already holds ether.
+    let funded = ["0x6361deadff5f526004601c5ff000", "0x625f5ffd5f526003601d5ff000"];
+    for [code_a, code_b] in [swapped, funded] {
+        not_equivalent(&mut cmd, code_a, code_b, &args);
+    }
+    // Pays 12 bytes of the input to one address, or the first of them to another one. Each may be
+    // zero, so each code has 2^12 different lists of logs.
+    let pay = |to: u8, byte: u8| format!("5f5f5f5f5f3560{byte:02x}1a60{to:02x}5af150");
+    let rest = (1..12).map(|byte| pay(4, byte)).collect::<String>();
+    let [code_a, code_b] = [4, 3].map(|to| format!("0x4761100010600957005b{}{rest}00", pay(to, 0)));
+    let args = ["--value", "0", "--calldata-lengths", "32", "--promise-no-reent"];
+    not_equivalent(&mut cmd, &code_a, &code_b, &args);
+}
+
+#[forgetest]
 fn equivalence_bounds_memory_ranges_at_the_end_of_the_host_word(cmd: _) {
     // `size` is calldataload(0) & 63, and only an empty range fits at `offset`, 2^64 - 33.
     let (size, offset) = ("603f5f3516", "67ffffffffffffffdf");
