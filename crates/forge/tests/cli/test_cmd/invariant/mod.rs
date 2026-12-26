@@ -3073,7 +3073,8 @@ fn selected_optimization_runs_separately(prj: _, cmd: _) {
         r#"
 contract OptHandler {
     uint256 public x;
-    function bump(uint256 v) public { x += v % 100; }
+    // Every call improves the optimum, so that a best sequence always exists.
+    function bump(uint256 v) public { x += v % 100 + 1; }
 }
    "#,
     );
