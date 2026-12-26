@@ -450,13 +450,9 @@ impl<'gcx, 'src> BytecodeDependencyCollector<'gcx, 'src> {
         self.preserve_native_bytecode = previous;
     }
 
-    /// Records a source containing embedded code and all of its transitive imports.
-    fn collect_source_dependencies(&mut self, source_id: SourceId) {
-        if !self.visited_sources.insert(source_id) {
-            return;
-        }
-        let source = self.gcx.hir.source(source_id);
-        if let FileName::Real(path) = &source.file.name {
+    /// Records a source containing embedded code.
+    fn collect_source(&mut self, source_id: SourceId) {
+        if let FileName::Real(path) = &self.gcx.hir.source(source_id).file.name {
             let path = normalize_path(&self.root_dir.join(path));
             if path != self.source_path {
                 self.native_dependencies.insert(path);
@@ -464,7 +460,15 @@ impl<'gcx, 'src> BytecodeDependencyCollector<'gcx, 'src> {
         } else {
             self.has_unresolved_native_dependency = true;
         }
-        for &(_, imported_source) in source.imports {
+    }
+
+    /// Records a source containing embedded code and all of its transitive imports.
+    fn collect_source_dependencies(&mut self, source_id: SourceId) {
+        if !self.visited_sources.insert(source_id) {
+            return;
+        }
+        self.collect_source(source_id);
+        for &(_, imported_source) in self.gcx.hir.source(source_id).imports {
             self.collect_source_dependencies(imported_source);
         }
     }
@@ -768,11 +772,12 @@ impl<'gcx> Visit<'gcx> for BytecodeDependencyCollector<'gcx, '_> {
             }
             ExprKind::New(ty) => {
                 // Direct calls are handled above. Any other use, such as `(new X).value(1)()`
-                // before Solidity 0.7, is not rewritten and embeds the contract.
+                // before Solidity 0.7, is not rewritten and embeds the contract. The cache already
+                // invalidates the source of X when an import changes the bytecode of X.
                 if let TypeKind::Custom(item_id) = ty.kind
                     && let Some(contract_id) = item_id.as_contract()
                 {
-                    self.collect_source_dependencies(self.gcx.hir.contract(contract_id).source);
+                    self.collect_source(self.gcx.hir.contract(contract_id).source);
                 }
             }
             _ => {}
