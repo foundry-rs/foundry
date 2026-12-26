@@ -457,7 +457,15 @@ fn read_code(hex_code: Option<&str>, file: Option<&PathBuf>, flag: &str) -> Resu
         (None, None) => bail!("{flag} or {flag}-file is required"),
     };
     let text = text.split_whitespace().collect::<String>();
-    hex::decode(&text).map(Bytes::from).wrap_err_with(|| format!("{flag} is not valid hex"))
+    let code =
+        hex::decode(&text).map(Bytes::from).wrap_err_with(|| format!("{flag} is not valid hex"))?;
+    let bytecode = Bytecode::new_raw_checked(code.clone())
+        .wrap_err_with(|| format!("{flag} is not valid runtime bytecode"))?;
+    // Execution would follow the delegation, while the check compares the codes themselves.
+    if bytecode.is_eip7702() {
+        bail!("{flag} is an EIP-7702 delegation designator; pass the code it delegates to instead");
+    }
+    Ok(code)
 }
 
 /// Puts the counterexample's pre-state and block environment into the concrete executor.
@@ -505,6 +513,8 @@ fn prepare_replay(
     evm_env.set_feature(EvmFeatures::BALANCE_CHECK, false);
     evm_env.set_feature(EvmFeatures::BALANCE_TOP_UP, false);
     evm_env.set_feature(EvmFeatures::BASE_FEE_CHECK, false);
+    // The replayed call may use more gas than the model's block gas limit.
+    evm_env.set_feature(EvmFeatures::BLOCK_GAS_LIMIT_CHECK, false);
     let block = &mut evm_env.block;
     block.number = env.number;
     block.timestamp = env.timestamp;
@@ -532,6 +542,7 @@ fn replay(
         calldata.clone(),
         env.value,
     );
+    evm_env.block.gas_limit = env.gas_limit;
     evm_env.block.basefee = env.basefee;
     // Enforce EIP-3607 when the transaction originates at `env.caller`, while still allowing a
     // contract `msg.sender` to be replayed directly when `msg.sender != tx.origin`.
@@ -632,6 +643,7 @@ fn env_json(env: &SymbolicEquivalenceEnv) -> serde_json::Value {
         "prevrandao": env.prevrandao,
         "gas_limit": env.gas_limit,
         "basefee": env.basefee,
+        "blob_basefee": env.blob_basefee,
         "chain_id": env.chain_id,
         "coinbase": env.coinbase,
         "gas_price": env.gas_price,

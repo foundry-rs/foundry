@@ -795,6 +795,9 @@ forge equivalence --code-a "$(forge inspect A deployedBytecode)" \
 forge equivalence --code-a-file a.hex --code-b-file b.hex --sig "transfer(address,uint256)"
 ```
 
+Code that starts with `0xef01`, the prefix of an EIP-7702 delegation designator,
+is rejected.
+
 The model matches hevm's:
 
 - Calldata has a symbolic length of at most `--max-calldata` bytes (default
@@ -846,13 +849,19 @@ gas where the other doesn't is not equivalent; `--ignore-out-of-gas` leaves
 those inputs out, which compares the codes modulo gas as hevm and the Solidity
 optimizer do.
 
+With that flag, inputs on which an opcode halts for another reason before memory
+expands, such as a `RETURNDATACOPY` beyond the return data or a `CALL` that
+sends value in a static frame, are still compared.
+
 A counterexample is replayed through the concrete executor with the model's
 environment and pre-state—including zero-filled placeholder bytecode (or a
 23-byte EIP-7702 delegation designator for `tx.origin` on Prague+) and
 pre-state nonces for external accounts—and printed with both results and every
 storage slot, balance, nonce and code that differs; the command then exits with
-a non-zero status. A model that plain execution does not reproduce, such as one
-that answers calls into unknown code, depends on `GAS`, constrains
+a non-zero status. Calldata, environment values and storage that the model
+leaves open replay as zero. The replayed call may use more gas than the block
+gas limit of the model. A model that plain execution does not reproduce, such as
+one that answers calls into unknown code, depends on `GAS`, constrains
 `EXTCODEHASH` of unknown non-empty code (which placeholder bytecode cannot
 match), or needs `tx.origin` to differ from the sender on a path that reads
 `ORIGIN`, is reported as an incomplete check, never as a counterexample.

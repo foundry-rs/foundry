@@ -48,8 +48,7 @@ impl SymbolicExecutor {
         let pre_call_state = (!state.function_mocks.is_empty()
             || !free_write_targets.is_empty()
             || !state.expected_calls.is_empty()
-            || !state.call_mocks.is_empty()
-            || (state.is_static && matches!(kind, CallKind::Call)))
+            || !state.call_mocks.is_empty())
         .then(|| state.clone());
         let call_pc = state.pc.saturating_sub(1);
         // A word the fork decides in place leaves the remaining words to decide.
@@ -87,6 +86,19 @@ impl SymbolicExecutor {
         let in_size = state.stack.peek(in_offset_idx + 1)?.clone();
         let out_offset = state.stack.peek(in_offset_idx + 2)?.clone();
         let out_size = state.stack.peek(in_offset_idx + 3)?.clone();
+        // evm2 rejects a value in a static frame before memory expands, so the memory guards cannot
+        // drop that halt as out of gas.
+        if state.is_static && matches!(kind, CallKind::Call) {
+            let value = state.stack.peek(2)?.clone();
+            self.ensure_gas_modeled(&value)?;
+            let no_value = match state.constrained_word(&mut self.cx, &value) {
+                Some(value) => SymBoolExpr::constant(&mut self.cx, value.is_zero()),
+                None => SymBoolExpr::eq_word_const(&mut self.cx, &value, U256::ZERO),
+            };
+            if let Some(outcome) = self.apply_memory_access_guard(state, worklist, no_value)? {
+                return Ok(outcome);
+            }
+        }
         if let Some(outcome) =
             self.guard_memory_range(executor, state, worklist, &in_offset, &in_size)?
         {
@@ -136,44 +148,6 @@ impl SymbolicExecutor {
 
         in_size.expand_memory(&mut self.cx, &mut state.memory, in_offset.clone());
         out_size.expand_memory(&mut self.cx, &mut state.memory, out_offset.clone());
-
-        if state.is_static && matches!(kind, CallKind::Call) {
-            let halts = match state.constrained_word(&mut self.cx, &value) {
-                Some(value) => !value.is_zero(),
-                None => {
-                    let zero = SymBoolExpr::eq_word_const(&mut self.cx, &value, U256::ZERO);
-                    let (zero_constraints, zero_sat) =
-                        self.constraints_with_condition(state, zero.clone())?;
-                    let nonzero = zero.not(&mut self.cx);
-                    let (nonzero_constraints, nonzero_sat) =
-                        self.constraints_with_condition(state, nonzero)?;
-                    match (zero_sat, nonzero_sat) {
-                        (zero_sat, true) => {
-                            if zero_sat {
-                                let mut zero_state = pre_call_state
-                                    .as_ref()
-                                    .expect("static calls preserve pre-call state")
-                                    .clone();
-                                zero_state.pc = call_pc;
-                                zero_state.constraints = zero_constraints;
-                                worklist.push_back(zero_state);
-                            }
-                            state.constraints = nonzero_constraints;
-                            true
-                        }
-                        (true, false) => {
-                            state.constraints = zero_constraints;
-                            false
-                        }
-                        (false, false) => return Ok(StepOutcome::AssumeRejected),
-                    }
-                }
-            };
-            if halts {
-                state.return_data = SymReturnData::empty(&mut self.cx);
-                return Ok(StepOutcome::ExceptionalHalt);
-            }
-        }
 
         let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
         // Gas is not modeled, so calldata derived from `GAS` / `gasleft()` must fail closed instead

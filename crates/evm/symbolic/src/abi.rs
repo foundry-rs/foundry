@@ -48,7 +48,7 @@ impl SymbolicCalldata {
     pub(super) fn raw(cx: &mut SymCx, len: usize, prefix: &str) -> Self {
         let words = (0..len.div_ceil(32))
             .map(|idx| {
-                let word = SymExpr::var(cx, &format!("{prefix}_raw{len}_{idx}"));
+                let word = SymExpr::replayable_input(cx, &format!("{prefix}_raw{len}_{idx}"));
                 SymBytes::word(cx, word)
             })
             .collect::<Vec<_>>();
@@ -396,9 +396,7 @@ impl<'a, 'cx> SymbolicAbiBuilder<'a, 'cx> {
     }
 
     pub(super) fn fresh_word(&mut self, name: &str) -> SymExpr {
-        let symbol = self.cx.intern(name);
-        self.cx.mark_replayable_input(symbol);
-        SymExpr::get_var(self.cx, symbol)
+        SymExpr::replayable_input(self.cx, name)
     }
 
     pub(super) fn fresh_byte(&mut self, state: &mut SymbolicAbiState, name: &str) -> SymExpr {
