@@ -212,13 +212,12 @@ impl<'ast> State<'_, 'ast> {
                         // An empty doc comment in the line style prints nothing, so the box
                         // opened above is still the last token.
                         Some(Token::Begin(_)) => {}
-                        // A run that ends with such an empty doc comment has the space of the
-                        // comment before it as the last token.
-                        Some(token) if token.is_space() => {}
                         // A run of mixed comments ends without a break, so there is none to
                         // adjust. Print the space that a single comment has before the closing
-                        // parenthesis. A disabled comment is copied verbatim and gets no space.
-                        _ if state.cursor.enabled => state.nbsp(),
+                        // parenthesis. A run that ends with such an empty doc comment already
+                        // has the space of the comment before it, buffered or printed. A disabled
+                        // comment is copied verbatim and gets no space.
+                        _ if state.cursor.enabled && !state.s.ends_with(' ') => state.nbsp(),
                         _ => {}
                     }
                 } else {

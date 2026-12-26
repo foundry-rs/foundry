@@ -43,6 +43,8 @@ more text. */ > 0) { return 1; }
         h(/* m1 */ /* m2
         more text. */);
         h(/* A long comment that takes most of a narrow line */ /* and one more that does not fit */);
+        h(/* A long comment that takes most of a narrow line */ /* and one more that does not fit */ /** */);
+        h(/* a */ /** x */ /** */);
         emit E(/* m1 */ /* m2 */);
         revert Err(/* m1 */ /* m2 */);
         new D(/* m1 */ /* m2 */);
