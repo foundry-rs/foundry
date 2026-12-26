@@ -196,6 +196,11 @@ impl SymbolicExecutor {
         if let Some(expected) = outcome.state.expected_revert.take() {
             const DEPTH_REASON: &str =
                 "call didn't revert at a lower depth than cheatcode call depth";
+            // Like Forge, `vm.assumeNoRevert` handles a revert first, which leaves the expectation
+            // pending for later calls and the calls they make. That is not modeled.
+            if assume_no_revert.is_some() && outcome.status == CallStatus::Revert {
+                self.defer_incomplete("symbolic vm.expectRevert pending after vm.assumeNoRevert");
+            }
             match outcome.status {
                 // Like Forge's `create_end`, a CREATE always settles the expectation.
                 CallStatus::Success
@@ -225,12 +230,14 @@ impl SymbolicExecutor {
                         unmet_expected_revert: Some(reason),
                     });
                 }
-                // A frame ran deeper, so Forge's depth check passes and a matching revert is
-                // handled like a failed call below. A mismatch reverts with Forge's
-                // `CheatcodeError`, which the caller can catch. Like Forge, `vm.assumeNoRevert`
-                // handles the revert first.
+                // Forge's depth check passes, so a matching revert is handled like a failed call
+                // below. A mismatch reverts with Forge's `CheatcodeError`, which the caller can
+                // catch. Like Forge, `vm.assumeNoRevert` handles the revert first.
                 CallStatus::Revert
-                    if expected.deeper_frame_ran() && parent.expected_revert.is_none() =>
+                    if parent.expected_revert.is_none()
+                        && (expected.deeper_frame_ran()
+                            || expected.matched_any()
+                            || executor.internal_expect_revert) =>
                 {
                     // Forge halts a constructor whose runtime is rejected, a status this arm does
                     // not model.
@@ -283,13 +290,13 @@ impl SymbolicExecutor {
                     outcome.state.frame.return_data =
                         error_string_return_data(&mut self.cx, DEPTH_REASON);
                 }
-                // Forge's depth check also passes for a halt, which it matches like a revert.
-                CallStatus::ExceptionalHalt if expected.deeper_frame_ran() => {
-                    return Err(SymbolicError::Unsupported(
+                // Forge settles the expectation at a halt like at a revert. That is not modeled.
+                CallStatus::ExceptionalHalt => {
+                    self.defer_incomplete(
                         "symbolic vm.expectRevert pending at an exceptional halt",
-                    ));
+                    );
                 }
-                CallStatus::Revert | CallStatus::ExceptionalHalt | CallStatus::Failure => {}
+                CallStatus::Revert | CallStatus::Failure => {}
             }
         }
         if let Some(assumption) = &mut parent.assume_no_revert_next_call {
@@ -311,7 +318,6 @@ impl SymbolicExecutor {
                 state.recorded_logs_generation,
             );
             parent.world = failure_world.clone();
-            parent.unknown_world = state.unknown_world.clone();
             parent.world.take_snapshots_from(&mut outcome.state.world);
             // The path keeps the failed call's constraints, so keep its replay metadata too,
             // including the symbolic address aliases the replayed writes resolve through.
@@ -392,6 +398,11 @@ impl SymbolicExecutor {
                 return Ok(JoinedCallOutcome::Failure(parent));
             }
             parent.expected_revert = (!expected.consume_one()).then_some(expected);
+            // The calls that later ones make can meet what is left of the callee's own count. That
+            // is not modeled.
+            if state.expected_revert.is_none() && parent.expected_revert.is_some() {
+                self.defer_incomplete("symbolic vm.expectRevert pending after a nested revert");
+            }
             return Ok(JoinedCallOutcome::ExpectedRevert(parent));
         }
 
