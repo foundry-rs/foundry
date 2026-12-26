@@ -1125,15 +1125,19 @@ impl SymbolicExecutor {
             if depth >= input.min_depth {
                 let checked =
                     symbolic_invariant_should_check(depth, input.depth, input.check_interval);
-                let invariant = (!checked).then_some(input.invariant);
-                for sequence in &frontier {
-                    for check in invariant.into_iter().chain(input.after_invariant) {
+                let (check, after_invariant) = if checked {
+                    (input.after_invariant, None)
+                } else {
+                    (Some(input.invariant), input.after_invariant)
+                };
+                if let Some(check) = check {
+                    for sequence in &frontier {
                         let checks = self.execute_invariant_check(
                             &input.executor,
                             &sequence.state,
                             input.invariant_address,
                             check,
-                            None,
+                            after_invariant,
                             completed_paths,
                         )?;
                         unchecked |= checks.is_empty();
@@ -1153,6 +1157,7 @@ impl SymbolicExecutor {
             let mut next_frontier = Vec::new();
             for sequence in frontier {
                 self.check_timeout()?;
+                let extended = next_frontier.len();
                 for (target_idx, target) in input.targets.iter().enumerate() {
                     for (sender_idx, sender) in senders.iter().copied().enumerate() {
                         self.check_timeout()?;
@@ -1269,15 +1274,22 @@ impl SymbolicExecutor {
                         }
                     }
                 }
+                // No handler call completed after this sequence. The first call has to, as only the
+                // state after `setUp` was checked. A sequence that is too short to be a run never
+                // got `afterInvariant`, nor the final check unless the interval has one here.
+                if next_frontier.len() == extended {
+                    unchecked |= depth == 0
+                        || (depth < input.min_depth
+                            && (input.after_invariant.is_some()
+                                || !symbolic_invariant_should_check(
+                                    depth,
+                                    input.depth,
+                                    input.check_interval,
+                                )));
+                }
             }
 
             if next_frontier.is_empty() {
-                // Without a completed call, only the state after `setUp` was checked. Without a
-                // sequence that is long enough to be a run, `afterInvariant` never ran, nor did the
-                // final check of a predicate that is not checked after every call.
-                unchecked |= depth == 0
-                    || (depth < input.min_depth
-                        && (input.after_invariant.is_some() || input.check_interval != 1));
                 break;
             }
             frontier = next_frontier;

@@ -759,10 +759,11 @@ Assumptions in target handler calls continue to discard inputs normally, while a
 `vm.skip(true)` there reverts the call, as in Forge's invariant campaign.
 
 A run is incomplete instead of passing when assumptions or `symbolic.loop` drop
-every path of all handler calls, or every path of a check on a reached state.
-With an `afterInvariant` hook or a `check_interval` other than 1, it is also
-incomplete when no sequence is long enough to get the checks at the end of a
-run. Reverted handler calls count as completed.
+every path of the first handler call, or every path of a check on a reached
+state. It is also incomplete when they drop every path of all handler calls after
+a sequence that is too short for the checks at the end of a run and still needs
+them: for an `afterInvariant` hook, or because `check_interval` did not check the
+invariant after its last call. Reverted handler calls count as completed.
 
 A target handler call that fails an assertion breaks the invariant whatever
 `fail_on_revert` says, as in that campaign. This includes a call whose own frame
