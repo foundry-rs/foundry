@@ -503,8 +503,13 @@ function onStore(
 ```
 
 Concrete and symbolic execution use the same callback contract. Re-registering
-an access kind replaces its callback for that target. Callback reverts propagate
-through the post-operation callback. Registration survives EVM reverts, while
+an access kind replaces its callback for that target. A callback that fails
+reverts the frame that made the access with the callback's return data, so a
+failed assertion in it counts as it does in any other nested call. If it fails
+with a cheatcode error whose message depends on symbolic data, such as that of a
+`vm.expectRevert` that symbolic revert data does not match, the run reports
+incomplete unless it finds a counterexample. Registration and other cheatcode
+effects, such as `vm.warp`, survive EVM reverts, while
 callback state follows the enclosing EVM context and rolls back with it. Hooks
 use the effective storage account, so a `delegatecall` is attributed to the
 caller's storage context. Hooks are suppressed throughout the callback's call
@@ -520,7 +525,8 @@ invariant targets, but explicit selector configuration can still target them.
 The callback runs as an ordinary call frame, so it consumes one of the 1024
 protocol call-depth slots; a storage access at the maximum legal call depth
 that would otherwise succeed can have its callback rejected as too deep, which
-propagates as a failure of the storage operation.
+propagates as a failure of the storage operation. Invariant functions and
+`afterInvariant` commit nothing, so hooks that they register end with them.
 
 Aggregate ghosts such as `ghost = ghost - oldValue + newValue` require an
 initialization model consistent with the ghost's starting value. Use
@@ -694,12 +700,14 @@ without an SMT call.
 Branches are also not merged while a branch-target search has not yet reached
 its target.
 
-`symbolic.loop` bounds loops in which a path keeps forking. A path takes each
-backward jump at most that many times, counting only iterations in which it
-forked, such as at a `JUMPI` both of whose arms can run or at a call that may
-fail. A loop with a constant number of iterations therefore runs to its end,
-even when it decodes symbolic values or checks additions that cannot overflow,
-unless its body branches. Paths that would iterate further are dropped. Each of
+`symbolic.loop` bounds loops in which a path keeps forking. A path repeats each
+loop at most that many times, counting only iterations in which it forked, such
+as at a `JUMPI` both of whose arms can run or at a call that may fail. A loop
+with a constant number of iterations therefore runs to its end, even when it
+decodes symbolic values or checks additions that cannot overflow, unless its
+body branches. A recursive call counts as an iteration. A call of another
+internal function does not, because a loop condition that calls one runs once
+more than the loop body. Paths that would iterate further are dropped. Each of
 them makes the run incomplete unless paths that parted from it after the loop's
 first iteration end their call, at least one of them without reverting, and take
 every branch in the loop that it did not take, except those that only revert. A

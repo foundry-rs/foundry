@@ -746,6 +746,9 @@ pub(crate) struct PathState {
     pub(crate) reverter: Option<Address>,
     /// Assertion cheatcodes set this even when their revert is caught by the handler.
     pub(crate) assertion_failed: bool,
+    /// Whether a call reverted without matching its `vm.expectRevert`, even when the caller caught
+    /// the error.
+    pub(crate) expected_revert_failed: bool,
     /// Whether the test frame ended in a revert that a `vm.expectRevert` settled, whose writes
     /// Forge rolls back before it calls `failed()` under `legacy_assertions`.
     pub(crate) test_revert_expected: bool,
@@ -773,6 +776,8 @@ pub(crate) struct PathState {
     pub(crate) mapping_storage_store_hooks: HashMap<(Address, U256), StorageHook>,
     pub(crate) mapping_hook_keccak_preimages: HashMap<(Address, SymExpr), Arc<[SymExpr]>>,
     pub(crate) storage_hook_active: bool,
+    /// Whether the storage hook callback of the opcode at `pc` failed, which reverts this frame
+    /// with the callback's data in `return_data`.
     pub(crate) pending_storage_hook_revert: bool,
     /// Cheatcode writes that survive a revert of the frame that made them, as in Forge.
     pub(crate) persistent_writes: Vec<PersistentWrite>,
@@ -847,6 +852,7 @@ impl PathState {
             first_reverted_callee: None,
             reverter: None,
             assertion_failed: false,
+            expected_revert_failed: false,
             test_revert_expected: false,
             state_snapshot_failure: false,
             skip_payloads: Vec::new(),
@@ -1040,26 +1046,28 @@ impl PathState {
         self.call_depth - self.call_depth_base >= CALL_DEPTH_LIMIT as usize
     }
 
-    /// Returns the program counter with the return addresses on the stack, so an internal function
-    /// called from different sites does not count as one loop. Each address counts once, so the
-    /// return address a recursive call pushes again keeps the key and recursion stays bounded.
-    pub(crate) fn loop_key(&self, code: &SymCode) -> (usize, Vec<usize>) {
-        let mut return_pcs = Vec::new();
+    /// Returns the program counter and then the return addresses on the stack, so an internal
+    /// function called from different sites does not count as one loop. Each address counts once,
+    /// so the return address a recursive call pushes again keeps the key and recursion stays
+    /// bounded.
+    pub(crate) fn loop_key(&self, code: &SymCode) -> Vec<usize> {
+        let mut key = vec![self.pc];
         for pc in self
             .stack
             .iter()
             .filter_map(|word| word.as_const().and_then(|word| usize::try_from(word).ok()))
             .filter(|pc| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
         {
-            if !return_pcs.contains(&pc) {
-                return_pcs.push(pc);
+            if !key[1..].contains(&pc) {
+                key.push(pc);
             }
         }
-        (self.pc, return_pcs)
+        key
     }
 
     pub(crate) fn storage_hook_child(&self, frame: CallFrame) -> Self {
         let mut child = self.child(frame);
+        child.frame.is_storage_hook = true;
         child.storage_hook_active = true;
         child.outer_expected_revert = false;
         child.recorded_logs = None;
@@ -1071,6 +1079,20 @@ impl PathState {
         child.function_mocks.clear();
         child.set_branch_target(None);
         child
+    }
+
+    /// Puts back the cheatcode state of `state`, the frame a storage hook callback interrupted,
+    /// that [`Self::storage_hook_child`] set aside. Like Forge, this drops what the callback did
+    /// to it.
+    pub(crate) fn restore_storage_hook_state(&mut self, state: &Self) {
+        self.recorded_logs = state.recorded_logs.clone();
+        self.recorded_logs_generation = state.recorded_logs_generation;
+        self.access_record = state.access_record.clone();
+        self.expected_emits = state.expected_emits.clone();
+        self.expected_calls = state.expected_calls.clone();
+        self.expected_creates = state.expected_creates.clone();
+        self.call_mocks = state.call_mocks.clone();
+        self.function_mocks = state.function_mocks.clone();
     }
 
     /// Loads a 32-byte word from memory, peeling top-level byte `Ite` guards already decided by
@@ -1339,13 +1361,6 @@ impl PathState {
         self.svm_returns = std::mem::take(&mut check.svm_returns);
         self.random_returns = std::mem::take(&mut check.random_returns);
         self.world.merge_check_metadata_from(&check.world);
-        self.take_storage_hooks(check);
-    }
-
-    fn take_storage_hooks(&mut self, other: &mut Self) {
-        self.storage_load_hooks = std::mem::take(&mut other.storage_load_hooks);
-        self.storage_store_hooks = std::mem::take(&mut other.storage_store_hooks);
-        self.mapping_storage_store_hooks = std::mem::take(&mut other.mapping_storage_store_hooks);
     }
 
     pub(crate) fn take_call_outcome_state(&mut self, child: &mut Self) {
@@ -1356,12 +1371,12 @@ impl PathState {
         self.svm_returns = std::mem::take(&mut child.svm_returns);
         self.random_returns = std::mem::take(&mut child.random_returns);
         self.inherit_branch_target_progress(child);
-        self.take_storage_hooks(child);
         self.mapping_hook_keccak_preimages =
             std::mem::take(&mut child.mapping_hook_keccak_preimages);
         self.recorded_logs = child.recorded_logs.take();
         self.recorded_logs_generation = child.recorded_logs_generation;
         self.assertion_failed |= child.assertion_failed;
+        self.expected_revert_failed |= child.expected_revert_failed;
         self.state_snapshot_failure |= child.state_snapshot_failure;
         self.expected_emits = child.expected_emits.clone();
         self.take_inspector_state(child);
@@ -1386,6 +1401,9 @@ impl PathState {
         self.expected_creates = std::mem::take(&mut other.expected_creates);
         self.call_mocks = std::mem::take(&mut other.call_mocks);
         self.function_mocks = std::mem::take(&mut other.function_mocks);
+        self.storage_load_hooks = std::mem::take(&mut other.storage_load_hooks);
+        self.storage_store_hooks = std::mem::take(&mut other.storage_store_hooks);
+        self.mapping_storage_store_hooks = std::mem::take(&mut other.mapping_storage_store_hooks);
     }
 
     /// Drops logs recorded by a failed call that started with `len` logs in `generation`.
@@ -1469,6 +1487,7 @@ impl PathState {
             recorded_logs_generation: _,
             // A reverted call does not hand these on, or the next call starts without them.
             expected_emits: _,
+            expected_revert_failed: _,
             depth: _,
             call_depth: _,
             call_depth_base: _,
@@ -2733,9 +2752,10 @@ impl PathState {
         false
     }
 
-    /// Returns whether a call ended with a `vm.expectEmit` expectation unmet.
-    pub(crate) fn expected_emit_failed(&self) -> bool {
-        self.expected_emits.iter().any(|expected| expected.failed)
+    /// Returns whether a call ended with a `vm.expectEmit` expectation unmet, or reverted without
+    /// matching its `vm.expectRevert`.
+    pub(crate) fn expectation_failed(&self) -> bool {
+        self.expected_revert_failed || self.expected_emits.iter().any(|expected| expected.failed)
     }
 
     /// Returns the index of the expectation that Forge's `observe_log` fills or checks with the
@@ -3143,6 +3163,10 @@ impl ExpectedRevert {
     /// Returns whether at least one expected revert has already matched.
     pub(crate) const fn matched_any(&self) -> bool {
         self.remaining < self.count
+    }
+
+    pub(crate) const fn has_reason(&self) -> bool {
+        !matches!(self.data, ExpectedRevertData::Any)
     }
 
     pub(crate) fn match_condition(
@@ -3774,6 +3798,8 @@ pub(crate) struct CallFrame {
     pub(crate) callvalue: SymExpr,
     pub(crate) is_static: bool,
     pub(crate) is_constructor: bool,
+    /// Whether this is the frame of a storage hook callback itself, not of a call that it makes.
+    pub(crate) is_storage_hook: bool,
     pub(crate) calldata: SymCalldata,
     pub(crate) stack: SymStack,
     pub(crate) memory: SymMemory,
@@ -3800,6 +3826,7 @@ impl CallFrame {
             callvalue,
             is_static,
             is_constructor: false,
+            is_storage_hook: false,
             calldata,
             stack: SymStack::default(),
             memory: SymMemory::default(),
@@ -3814,11 +3841,12 @@ impl CallFrame {
 pub(crate) struct PathLoops {
     /// For each step after which more than one path went on, what these paths ran.
     pub(crate) forks: Vec<Arc<Mutex<ForkCoverage>>>,
-    /// Backward jumps taken per [`PathState::loop_key`] of the destination.
-    pub(crate) jumps: HashMap<(usize, Vec<usize>), LoopJumps>,
-    /// The step of the last visit per [`PathState::loop_key`] of a `JUMPDEST` and the number of
-    /// `forks` before it.
-    pub(crate) jumpdests: HashMap<(usize, Vec<usize>), (usize, usize)>,
+    /// Jumps that repeated a loop per [`PathState::loop_key`] of the destination.
+    pub(crate) jumps: HashMap<Vec<usize>, LoopJumps>,
+    /// The step at which the path first passed each `JUMPDEST` in the current iterations of its
+    /// loops and the number of `forks` before it, per [`PathState::loop_key`] and in the order it
+    /// passed them.
+    pub(crate) passed: IndexMap<Vec<usize>, (usize, usize)>,
     /// The last step at which the path took each arm of a `JUMPI`, by its program counter and
     /// whether it jumped, and the program counter of the arm. The step is zero for an arm that
     /// the path did not take.
@@ -3893,7 +3921,7 @@ impl CutLoop {
     }
 }
 
-/// Backward jumps of a path to one destination.
+/// Jumps of a path that repeated one loop.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LoopJumps {
     /// The step at which the path entered the loop.
@@ -3901,8 +3929,6 @@ pub(crate) struct LoopJumps {
     pub(crate) total: u32,
     /// Jumps that count against `symbolic.loop`.
     pub(crate) count: u32,
-    /// Number of the path's `forks` at the last of them.
-    pub(crate) forks: usize,
     /// Number of the path's `forks` at the first jump.
     pub(crate) first_forks: usize,
     /// Number of the path's `forks` at the last jump beyond `symbolic.loop`.
