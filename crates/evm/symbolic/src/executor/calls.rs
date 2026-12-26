@@ -167,7 +167,7 @@ impl SymbolicExecutor {
         in_size.expand_memory(&mut self.cx, &mut state.memory, in_offset.clone());
         out_size.expand_memory(&mut self.cx, &mut state.memory, out_offset.clone());
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
+        let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());
         // Gas is not modeled, so calldata derived from `GAS` / `gasleft()` must fail closed instead
         // of handing the callee a fabricated gas value.
         if !self.symbolic_gas() && call_input.contains_gasleft(&mut self.cx) {
@@ -1292,6 +1292,9 @@ impl SymbolicExecutor {
                         return_data
                     }
                 };
+                if to == CHEATCODE_ADDRESS && is_random_cheatcode(selector) {
+                    state.random_returns.push(return_data.clone());
+                }
 
                 state.return_data = return_data;
                 state.copy_call_output_offset(&mut self.cx, out_offset, &out_size)?;
@@ -1350,7 +1353,7 @@ impl SymbolicExecutor {
         {
             // Forge's console inspector reverts a call it cannot decode.
             let error = in_size
-                .read_from_memory(&mut self.cx, &state.memory, in_offset)
+                .read_from_memory(&mut self.cx, state, in_offset)
                 .concrete_bytes(&mut self.cx, "symbolic console input")
                 .ok()
                 .and_then(|input| console::hh::ConsoleCalls::abi_decode(&input).err());
@@ -1371,7 +1374,7 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Continue);
         }
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
+        let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());
         let calldata = in_size.calldata(&mut self.cx, call_input.clone());
         // `vm.mockFunction` swaps the code that runs, and the concrete inspector matches
         // `vm.expectCall` against that address, so resolve the redirect before observing.
@@ -1470,7 +1473,7 @@ impl SymbolicExecutor {
         }
         if runs_precompile && is_ethereum_precompile(code_address) {
             let input_len = in_size.size_word(&mut self.cx);
-            let input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset);
+            let input = in_size.read_from_memory(&mut self.cx, state, in_offset);
             let number = precompile_number(code_address);
             if number == Some(10) {
                 let input_bytes = input.materialize(&mut self.cx);
@@ -2336,7 +2339,7 @@ impl SymbolicExecutor {
             return Err(SymbolicError::Unsupported("symbolic CALL target"));
         }
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
+        let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());
         let calldata = in_size.calldata(&mut self.cx, call_input.clone());
         let mut parents = VecDeque::new();
         if outside_sat {
@@ -2388,8 +2391,7 @@ impl SymbolicExecutor {
                     )?;
                 }
                 if outcome.is_none() {
-                    let input =
-                        in_size.read_from_memory(&mut self.cx, &branch.memory, in_offset.clone());
+                    let input = in_size.read_from_memory(&mut self.cx, &branch, in_offset.clone());
                     let input_len = in_size.size_word(&mut self.cx);
                     outcome = Some(self.call_unknown_code(
                         executor,
