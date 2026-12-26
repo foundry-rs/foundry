@@ -219,14 +219,15 @@ pub struct SymbolicConfig {
     /// Solver timeout in seconds.
     ///
     /// It bounds each SMT query, and also the deferred hard-arithmetic solver phase of stateless
-    /// tests, frontier solving, and the whole wall-clock exploration of a symbolic invariant test
-    /// before it falls back to fuzzing. Once the solver leaves a branch of a stateless test
-    /// undecided, which makes the test incomplete, it also bounds the rest of that test, starting
-    /// from the first undecided query, or once a path reaches `max_depth`, starting there. When a
-    /// stateless test reaches `max_paths` and is rerun with merged loop exits, the rerun takes one
-    /// more timeout, or what is left of the running one; in `forge equivalence`, both passes share
-    /// the configured timeout. A timeout makes the result incomplete. `0` removes these limits,
-    /// except for `live`, where it disables assistance.
+    /// tests, all their checks of whether an iteration counts for `loop`, frontier solving, and
+    /// the whole wall-clock exploration of a symbolic invariant test before it falls back to
+    /// fuzzing. Once the solver leaves a branch of a stateless test undecided, which makes the
+    /// test incomplete, it also bounds the rest of that test, starting from the first undecided
+    /// query, or once a path reaches `max_depth`, starting there. When a stateless test reaches
+    /// `max_paths` and is rerun with merged loop exits, the rerun takes one more timeout, or what
+    /// is left of the running one; in `forge equivalence`, both passes share the configured
+    /// timeout. A timeout makes the result incomplete. `0` removes these limits, except for
+    /// `live`, where it disables assistance.
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///

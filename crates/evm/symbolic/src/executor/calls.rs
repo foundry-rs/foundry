@@ -993,9 +993,15 @@ impl SymbolicExecutor {
                 }
                 let Some(constraints) = arms.undecided.pop() else { break };
                 drop(arms);
-                self.start_timeout_if_unset();
-                self.check_timeout()?;
-                let feasible = match self.is_sat_with_state(state, &constraints) {
+                let feasible = if self.timeout().is_some_and(|t| self.loop_fork_check_time >= t) {
+                    Err(SymbolicError::SolverUnknown)
+                } else {
+                    let start = Instant::now();
+                    let feasible = self.is_sat_with_state(state, &constraints);
+                    self.loop_fork_check_time += start.elapsed();
+                    feasible
+                };
+                let feasible = match feasible {
                     // Counts as a fork, so that the bound still ends the loop.
                     Err(SymbolicError::SolverUnknown) => {
                         self.defer_solver_unknown();

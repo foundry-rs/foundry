@@ -998,8 +998,9 @@ solver = "z3"
 # `solver_command` is set. Entries with spaces/quotes/backslashes are parsed as
 # argv strings, not shell snippets.
 # solver_portfolio = ["yices", "z3"]
-# Per SMT query and, for stateless tests, the deferred hard-arithmetic phase and
-# the rest of a test after a query the solver left undecided.
+# Per SMT query and, for stateless tests, the deferred hard-arithmetic phase, all
+# checks of whether an iteration counts for `loop`, and the rest of a test after a
+# query the solver left undecided.
 # This is the overall wall-clock bound for symbolic invariant exploration.
 timeout = 30
 max_depth = 100000
