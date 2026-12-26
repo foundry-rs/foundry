@@ -1,7 +1,7 @@
 use super::{
     backend::{
         db::{CacheDB, DatabaseRef, apply_block_overrides, apply_state_overrides},
-        env::{BlobExcessGasAndPrice, BlockEnv},
+        env::{BlobExcessGasAndPrice, BlockEnv, SpecId},
         evm::PrecompileOverrides,
         mem::{
             BlockRequest, CallOutcome, ConsoleLogs, GasEstimateCallOptions, MonadReplayContext,
@@ -51,7 +51,10 @@ use alloy_consensus::{
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{
     eip2718::{EIP4844_TX_TYPE_ID, Encodable2718},
-    eip4844::DATA_GAS_PER_BLOB,
+    eip4844::{
+        BlobTransactionSidecar, DATA_GAS_PER_BLOB, deserialize_blobs, env_settings::EnvKzgSettings,
+    },
+    eip7594::BlobTransactionSidecarEip7594,
     eip7910::{EthConfig, EthForkConfig},
 };
 use alloy_network::{
@@ -3322,7 +3325,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<String> {
         rpc_info!("eth_signTransaction");
-        let request = self.parse_transaction_request(request)?;
+        let request = self.parse_send_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
 
@@ -3342,7 +3345,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<TxHash> {
         rpc_info!("eth_sendTransaction");
-        let request = self.parse_transaction_request(request)?;
+        let request = self.parse_send_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
         // Keep nonce selection and pool insertion atomic with respect to other requests from
@@ -3374,7 +3377,7 @@ impl EthApi<FoundryNetwork> {
         gas_limit: Option<U64>,
     ) -> Result<TxHash> {
         rpc_info!("eth_resend");
-        let mut request = self.parse_transaction_request(request)?;
+        let mut request = self.parse_send_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
         let nonce = request.nonce().ok_or_else(|| {
@@ -3994,7 +3997,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<FillTransaction<AnyRpcTransaction>> {
         rpc_info!("eth_fillTransaction");
-        let mut request = self.parse_transaction_request(request)?;
+        let mut request = self.parse_send_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
 
@@ -4907,7 +4910,8 @@ impl EthApi<FoundryNetwork> {
                         (pending, None)
                     }
 
-                    TransactionData::JSON(request) => {
+                    TransactionData::JSON(mut request) => {
+                        self.fill_blob_sidecar(&mut request)?;
                         let request = if request.transaction_type
                             == Some(foundry_primitives::CIP64_TX_TYPE)
                             || request
@@ -5095,7 +5099,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<TxHash> {
         rpc_info!("eth_sendUnsignedTransaction");
-        let request = self.parse_transaction_request(request)?;
+        let request = self.parse_send_request(request)?;
         // either use the impersonated account of the request's `from` field
         let from = request.from().ok_or(BlockchainError::NoSignerAvailable)?;
 
@@ -5971,6 +5975,55 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<FoundryTransactionRequest> {
         self.backend.parse_transaction_request(request)
+    }
+
+    /// Parses a request a transaction is built from, building its blob sidecar first.
+    fn parse_send_request(
+        &self,
+        mut request: WithOtherFields<TransactionRequest>,
+    ) -> Result<FoundryTransactionRequest> {
+        self.fill_blob_sidecar(&mut request)?;
+        self.parse_transaction_request(request)
+    }
+
+    /// Builds the sidecar of a request that carries only blobs, as geth does, since they don't
+    /// form one and would otherwise be dropped. Requests with blob hashes are left unchanged.
+    fn fill_blob_sidecar(&self, request: &mut WithOtherFields<TransactionRequest>) -> Result<()> {
+        if request.sidecar.is_some() || request.blob_versioned_hashes.is_some() {
+            return Ok(());
+        }
+        // Empty blobs carry nothing, so like a missing field they keep the request's type.
+        let Some(blobs) = request
+            .other
+            .get("blobs")
+            .filter(|blobs| blobs.as_array().is_some_and(|blobs| !blobs.is_empty()))
+        else {
+            return Ok(());
+        };
+        // alloy parses blobs with complete commitments and proofs into the sidecar, so these are
+        // partial.
+        if ["commitments", "proofs", "cellProofs"]
+            .iter()
+            .any(|key| request.other.get(*key).is_some_and(|value| !value.is_null()))
+        {
+            return Err(RpcError::invalid_params("blobs require commitments and proofs").into());
+        }
+        // Blob transactions are priced with dynamic fees, so a legacy price would be ignored.
+        if request.gas_price.is_some() {
+            return Err(RpcError::invalid_params("blob transactions don't take gasPrice").into());
+        }
+        let blobs =
+            deserialize_blobs(blobs).map_err(|err| RpcError::invalid_params(err.to_string()))?;
+        let settings = EnvKzgSettings::Default.get();
+        let sidecar = if self.backend.spec_id() >= SpecId::OSAKA {
+            BlobTransactionSidecarEip7594::try_from_blobs_with_settings(blobs, settings)
+                .map(Into::into)
+        } else {
+            BlobTransactionSidecar::try_from_blobs_with_settings(blobs, settings).map(Into::into)
+        }
+        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+        request.sidecar = Some(sidecar);
+        Ok(())
     }
 
     async fn request_nonce_for_transaction(
