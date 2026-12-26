@@ -1429,9 +1429,13 @@ impl SymbolicExecutor {
             | opcode::SLOTNUM => {
                 let value = match op {
                     opcode::ADDRESS => &state.address_word,
-                    opcode::CALLER => &state.caller_word,
+                    opcode::CALLER => {
+                        self.observe_caller(state);
+                        &state.caller_word
+                    }
                     opcode::ORIGIN => {
                         state.reads_origin = true;
+                        self.observe_sender(&state.origin_word);
                         &state.origin_word
                     }
                     opcode::CALLVALUE => &state.callvalue,

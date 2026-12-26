@@ -2843,6 +2843,14 @@ impl TestArgs {
                     for artifact in &result.counterexample_artifacts {
                         sh_warn!("Counterexample artifact: {}", artifact.path.display())?;
                     }
+                    // The fuzz campaign decides the status of an invariant whose symbolic run is
+                    // incomplete, so its pass would look like a proof.
+                    if result.status.is_success()
+                        && let Some(symbolic) = &result.symbolic
+                        && let Some(incomplete) = &symbolic.incomplete
+                    {
+                        sh_warn!("{name} is not proven: {}", incomplete.reason)?;
+                    }
 
                     if let TestKind::Invariant { metrics, .. } = &result.kind
                         && !metrics.is_empty()

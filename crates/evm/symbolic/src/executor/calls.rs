@@ -13,6 +13,12 @@ impl SymbolicExecutor {
         used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
+        // Forge applies a prank by the caller of a message, which a DELEGATECALL inherits.
+        if matches!(kind, CallKind::DelegateCall)
+            && (state.prank.has_active() || !state.root_pranks.is_empty())
+        {
+            self.observe_caller(state);
+        }
         let is_cheatcode_call = self.equivalence.is_none()
             && matches!(kind, CallKind::Call | CallKind::StaticCall)
             && state
@@ -1549,7 +1555,12 @@ impl SymbolicExecutor {
 
         // Like the concrete inspector, a mock target's own delegation is not resolved.
         let code_address = match function_mock {
-            Some(mock) => mock,
+            Some(mock) => {
+                // The mocked function uses the storage of `to`, which may have no code itself.
+                let account = SymExpr::constant(&mut self.cx, address_word(to));
+                self.observe_account_storage(executor, state, account)?;
+                mock
+            }
             None => self.call_code_account(executor, state, to)?,
         };
         if self.equivalence.is_some()

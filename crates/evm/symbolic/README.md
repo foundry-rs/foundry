@@ -85,6 +85,9 @@ Forge reports symbolic test outcomes as:
 - `FAIL: incomplete symbolic execution (...)`: Forge could not complete the
   search or validate a counterexample for this run. Treat this outcome as "not
   established".
+- `PASS` with the warning `... is not proven: ...`: the symbolic run of an
+  invariant was incomplete, and the invariant fuzz campaign, which then decides
+  the status, found no failure. Treat this outcome as "not established" too.
 
 When `--json` is enabled, each symbolic test result includes a stable
 `symbolic` object in addition to the legacy test fields. The schema lives at
@@ -665,8 +668,10 @@ Supported ABI shapes include:
 
 ## Stateful Symbolic Invariants
 
-When `--symbolic` is enabled, `invariant*` and `statefulFuzz*` functions use a
-bounded symbolic call sequence instead of the normal invariant fuzzer.
+When `--symbolic` is enabled, `invariant*` and `statefulFuzz*` functions first run
+a bounded symbolic call sequence. A replayed counterexample fails the test.
+Otherwise the normal invariant fuzz campaign follows and decides the status, also
+when the symbolic run was incomplete.
 Each selected symbolic invariant runs in a separate campaign with its own inline
 configuration, result, and counterexample replay.
 
@@ -695,6 +700,19 @@ targets project contracts that a sequence creates or touches, so a sequence that
 reaches a contract with project code that the artifact filters target and
 `setUp` did not deploy makes the run
 incomplete instead of passing.
+
+Without `targetSender`, Forge draws a random sender for each handler call, while
+symbolic sequences use only the default sender. They then prove an invariant only
+if no explored call depends on its sender. Otherwise the run is incomplete, and
+`setUp` has to name the senders with `targetSender`. A handler call depends on
+its sender once any of its frames reads it through `msg.sender`, `tx.origin`, or
+`vm.readCallers`, or makes a `DELEGATECALL` as the sender while a prank is
+active. A prank that a nested call leaves active also counts, as does the use of
+the storage of an account without code through `vm.load`, `vm.etch`, or
+`vm.mockFunction`, since Forge deletes an empty account that sends a call.
+An invariant predicate or `afterInvariant` that reads `tx.origin` or calls
+`vm.readCallers` counts too, since Forge can give it the origin of an earlier
+handler call that left a prank active.
 
 Within an invariant predicate or `afterInvariant`, including nested calls,
 `vm.assume` is supported only when the current path constraints imply its

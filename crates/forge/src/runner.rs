@@ -4782,7 +4782,6 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 .collect::<Vec<_>>();
             let unsupported_domain_reason = symbolic_invariant_unsupported_domain_reason(
                 invariant_config,
-                &sender_filters,
                 &symbolic_targets,
                 evm.executor.legacy_assertions(),
             );
@@ -6717,15 +6716,11 @@ pub(crate) fn effective_test_function_kind(
 
 fn symbolic_invariant_unsupported_domain_reason(
     invariant_config: &InvariantConfig,
-    sender_filters: &SenderFilters,
     symbolic_targets: &[SymbolicInvariantTarget],
     legacy_assertions: bool,
 ) -> Option<&'static str> {
     if legacy_assertions {
         return Some("symbolic execution does not model the legacy_assertions failed() call");
-    }
-    if sender_filters.targeted.is_empty() {
-        return Some("symbolic invariant execution requires explicit target senders");
     }
     if invariant_config.has_delay() {
         return Some("symbolic invariant execution does not model warp/roll delays");
