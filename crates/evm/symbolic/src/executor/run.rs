@@ -1120,7 +1120,7 @@ impl SymbolicExecutor {
 
         // When every state is checked alike, a sequence with a reverted call that changed nothing
         // finds only what the sequence without it finds.
-        let skips_reverted_calls = input.check_interval == 1 && input.after_invariant.is_none();
+        let same_checks = input.check_interval == 1 && input.after_invariant.is_none();
         let mut completed_call = false;
         let mut reaches_new_target = false;
         let mut frontier = vec![initial];
@@ -1156,7 +1156,12 @@ impl SymbolicExecutor {
                     }
                 }
             }
-            if !reaches_new_target && self.deferred_incomplete().is_none() {
+            // Sequences too short for a run have not made the checks of its end.
+            if (same_checks || depth >= input.min_depth)
+                && !unchecked
+                && !reaches_new_target
+                && self.deferred_incomplete().is_none()
+            {
                 *explored_depth = depth;
             }
             let mut next_frontier = Vec::new();
@@ -1237,7 +1242,7 @@ impl SymbolicExecutor {
                                         let mut reverted_state = sequence.state.clone();
                                         reverted_state
                                             .take_reverted_top_level_effects(outcome.state);
-                                        if skips_reverted_calls
+                                        if same_checks
                                             && !reverted_state
                                                 .reverted_call_changed_state(&sequence.state)
                                         {

@@ -1450,6 +1450,11 @@ contract RunEndLimits is Test {
     /// forge-config: default.symbolic.invariant_depth = 2
     function invariant_tooFewPathsForRunEnd() public pure {}
 
+    // A run makes two calls, so nothing checked the end of a run yet.
+    /// forge-config: default.symbolic.max_paths = 3
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_tooFewPathsForFixedRunEnd() public pure {}
+
     function afterInvariant() public pure {}
 }
 
@@ -1478,6 +1483,7 @@ contract DepthLimits is Test {
             3,
         ),
         ("invariant_tooFewPathsForRunEnd()", "symbolic path limit exceeded (3)", 3),
+        ("invariant_tooFewPathsForFixedRunEnd()", "symbolic path limit exceeded (3)", 3),
         ("invariant_endlessHandler()", "symbolic depth limit exceeded (1000)", 1),
     ] {
         let result = json_test_result(&output, name);
