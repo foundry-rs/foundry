@@ -1070,22 +1070,23 @@ impl PathState {
         self.call_depth - self.call_depth_base >= CALL_DEPTH_LIMIT as usize
     }
 
-    /// Returns the program counter with the return addresses on the stack, so an internal function
-    /// called from different sites does not count as one loop. Each address counts once, so the
-    /// return address a recursive call pushes again keeps the key and recursion stays bounded.
-    pub(crate) fn loop_key(&self, code: &SymCode) -> (usize, Vec<usize>) {
-        let mut return_pcs = Vec::new();
+    /// Returns the program counter and then the return addresses on the stack, so an internal
+    /// function called from different sites does not count as one loop. Each address counts once,
+    /// so the return address a recursive call pushes again keeps the key and recursion stays
+    /// bounded.
+    pub(crate) fn loop_key(&self, code: &SymCode) -> Vec<usize> {
+        let mut key = vec![self.pc];
         for pc in self
             .stack
             .iter()
             .filter_map(|word| word.as_const().and_then(|word| usize::try_from(word).ok()))
             .filter(|pc| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
         {
-            if !return_pcs.contains(&pc) {
-                return_pcs.push(pc);
+            if !key[1..].contains(&pc) {
+                key.push(pc);
             }
         }
-        (self.pc, return_pcs)
+        key
     }
 
     pub(crate) fn storage_hook_child(&self, frame: CallFrame) -> Self {
@@ -3739,11 +3740,12 @@ impl CallFrame {
 pub(crate) struct PathLoops {
     /// For each step after which more than one path went on, what these paths ran.
     pub(crate) forks: Vec<Arc<Mutex<ForkCoverage>>>,
-    /// Backward jumps taken per [`PathState::loop_key`] of the destination.
-    pub(crate) jumps: HashMap<(usize, Vec<usize>), LoopJumps>,
-    /// The step of the last visit per [`PathState::loop_key`] of a `JUMPDEST` and the number of
-    /// `forks` before it.
-    pub(crate) jumpdests: HashMap<(usize, Vec<usize>), (usize, usize)>,
+    /// Jumps that repeated a loop per [`PathState::loop_key`] of the destination.
+    pub(crate) jumps: HashMap<Vec<usize>, LoopJumps>,
+    /// The step at which the path first passed each `JUMPDEST` in the current iterations of its
+    /// loops and the number of `forks` before it, per [`PathState::loop_key`] and in the order it
+    /// passed them.
+    pub(crate) passed: IndexMap<Vec<usize>, (usize, usize)>,
     /// The last step at which the path took each arm of a `JUMPI`, by its program counter and
     /// whether it jumped, and the program counter of the arm. The step is zero for an arm that
     /// the path did not take.
@@ -3818,7 +3820,7 @@ impl CutLoop {
     }
 }
 
-/// Backward jumps of a path to one destination.
+/// Jumps of a path that repeated one loop.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LoopJumps {
     /// The step at which the path entered the loop.
@@ -3826,8 +3828,6 @@ pub(crate) struct LoopJumps {
     pub(crate) total: u32,
     /// Jumps that count against `symbolic.loop`.
     pub(crate) count: u32,
-    /// Number of the path's `forks` at the last of them.
-    pub(crate) forks: usize,
     /// Number of the path's `forks` at the first jump.
     pub(crate) first_forks: usize,
     /// Number of the path's `forks` at the last jump beyond `symbolic.loop`.

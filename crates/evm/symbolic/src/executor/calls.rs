@@ -844,8 +844,9 @@ impl SymbolicExecutor {
     ) -> Result<StepOutcome, SymbolicError> {
         let pc = state.pc;
         if self.config.loop_bound.is_some() && op == opcode::JUMPDEST {
+            // A path that passes a place again on its way forward is still in the same iteration.
             let visit = (state.depth, state.loops.forks.len());
-            state.loops.jumpdests.insert(state.loop_key(code), visit);
+            state.loops.passed.entry(state.loop_key(code)).or_insert(visit);
         }
         let queued = worklist.len();
         let outcome = self.step(executor, code, state, worklist, used_paths, op)?;
@@ -891,8 +892,8 @@ impl SymbolicExecutor {
     }
 
     /// Returns whether a path may go on after a step at `source_pc`, which it may not when it
-    /// jumped back more than `bound` times, and records the forks in the loop of a path that may
-    /// not.
+    /// repeated a loop more than `bound` times, and records the forks in the loop of a path that
+    /// may not.
     fn take_loop_jump(
         &mut self,
         state: &mut PathState,
@@ -906,16 +907,31 @@ impl SymbolicExecutor {
         let key = state.loop_key(code);
         let loops = &mut state.loops;
         let forks = loops.forks.len();
-        let jumps = loops.jumps.entry(key).or_insert_with_key(|key| {
-            // The first iteration began at the last visit of the destination. The jump ends none if
-            // there was no visit, as when a helper function behind its caller returns.
-            let (first_step, entry_forks) =
-                loops.jumpdests.get(key).copied().unwrap_or((state.depth, forks));
-            LoopJumps { first_step, forks: entry_forks, first_forks: forks, ..Default::default() }
+        // A jump back repeats a loop if the path passed its destination in the current iterations
+        // of the loops around it. A call, which leaves the address after it on the stack, is
+        // recursive if one of its callers, whose keys are prefixes of this one, passed the
+        // destination. Other jumps back reach code that only lies earlier, such as a function, its
+        // caller, or the place where the arms of a branch meet. A loop condition makes them once
+        // more than the loop body, so counting them would drop a path that leaves the loop after
+        // `bound` iterations.
+        let shortest = if key[1..].contains(&(source_pc + 1)) { 1 } else { key.len() };
+        let passed =
+            (shortest..=key.len()).rev().find_map(|len| loops.passed.get(&key[..len]).copied());
+        // The next iteration passes the places after the destination again.
+        if let Some(index) = loops.passed.get_index_of(&key) {
+            loops.passed.truncate(index);
+        }
+        loops.passed.insert(key.clone(), (state.depth, forks));
+        let Some((first_step, last_forks)) = passed else { return true };
+
+        let jumps = loops.jumps.entry(key).or_insert_with(|| LoopJumps {
+            first_step,
+            first_forks: forks,
+            ..Default::default()
         });
         // An iteration in which the path did not fork, as in a loop with a constant number of
         // iterations, adds no paths to bound.
-        if jumps.forks != forks {
+        if last_forks != forks {
             if jumps.count >= bound {
                 let first_step = jumps.first_step;
                 let untaken_arms = loops
@@ -933,7 +949,6 @@ impl SymbolicExecutor {
                 return false;
             }
             jumps.count += 1;
-            jumps.forks = forks;
         }
         jumps.total += 1;
         if jumps.total > bound {

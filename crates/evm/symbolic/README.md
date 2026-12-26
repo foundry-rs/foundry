@@ -694,12 +694,14 @@ without an SMT call.
 Branches are also not merged while a branch-target search has not yet reached
 its target.
 
-`symbolic.loop` bounds loops in which a path keeps forking. A path takes each
-backward jump at most that many times, counting only iterations in which it
-forked, such as at a `JUMPI` both of whose arms can run or at a call that may
-fail. A loop with a constant number of iterations therefore runs to its end,
-even when it decodes symbolic values or checks additions that cannot overflow,
-unless its body branches. Paths that would iterate further are dropped. Each of
+`symbolic.loop` bounds loops in which a path keeps forking. A path repeats each
+loop at most that many times, counting only iterations in which it forked, such
+as at a `JUMPI` both of whose arms can run or at a call that may fail. A loop
+with a constant number of iterations therefore runs to its end, even when it
+decodes symbolic values or checks additions that cannot overflow, unless its
+body branches. A recursive call counts as an iteration. A call of another
+internal function does not, because a loop condition that calls one runs once
+more than the loop body. Paths that would iterate further are dropped. Each of
 them makes the run incomplete unless paths that parted from it after the loop's
 first iteration end their call, at least one of them without reverting, and take
 every branch in the loop that it did not take, except those that only revert. A

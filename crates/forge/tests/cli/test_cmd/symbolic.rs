@@ -1504,13 +1504,28 @@ contract SymbolicLoopBound is Test {
 
     function down(uint256 n) internal pure returns (uint256) {
         if (n == 0) return 0;
-        return down(n - 1);
+        return down(n - 1) + 1;
     }
 
     // A recursive call pushes the same return address again, so the bound still applies.
     /// forge-config: default.symbolic.loop = 2
     function checkLoopBoundLimitsRecursion(uint256 n) public pure {
-        assert(down(n) == 0);
+        assert(down(n) <= 2);
+    }
+
+    // Each condition calls a function for the checked multiplication once more than its loop
+    // iterates. For `n = 5` and `m = 3`, the inner loop iterates twice in the first iteration of
+    // the outer one and not at all in the second.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundIgnoresCallsInNestedConditions(uint256 n, uint256 m) public pure {
+        uint256 i = 1;
+        uint256 pairs;
+        for (; i * i < n; ++i) {
+            for (uint256 j = i; i * j < m; ++j) {
+                ++pairs;
+            }
+        }
+        assert(i != 3 || pairs != 2);
     }
 
     // The loop always runs five times, and no decoded value or checked addition in it can fail. An
@@ -1607,9 +1622,10 @@ contract SymbolicLoopBound is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 11 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
+Ran 12 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [PASS] checkLoopBound(uint8) ([METRICS])
 [PASS] checkLoopBoundCountsCalleeBranches(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresCallsInNestedConditions(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresConstantLoop(uint8[5],uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresEarlierBranch(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInternalCalls(uint256,bool) ([METRICS])
@@ -1619,7 +1635,7 @@ Ran 11 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsCodeBehindSearch(uint256[4]) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedLoop(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedSearch(uint256) ([METRICS])
-Suite result: FAILED. 4 passed; 7 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 4 passed; 8 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
