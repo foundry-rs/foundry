@@ -9627,7 +9627,6 @@ interface Vm {
     function revertToState(uint256 snapshotId) external returns (bool);
     function copyStorage(address from, address to) external;
     function load(address target, bytes32 slot) external view returns (bytes32);
-    function getNonce(address account) external view returns (uint64);
 }
 
 contract Value {
@@ -9736,8 +9735,13 @@ contract IsolatedCopyTest {
         this.rollTwice();
     }
 
+    function accessAndRevert() external view {
+        balanceCost(address(0xBEEF));
+        revert();
+    }
+
     function testRollKeepsColdAccount() public {
-        vm.getNonce(address(0xBEEF));
+        try this.accessAndRevert() {} catch {}
         vm.rollFork(1);
         require(balanceCost(address(0xBEEF)) == balanceCost(address(0xCAFE)), "warmed by the roll");
     }
