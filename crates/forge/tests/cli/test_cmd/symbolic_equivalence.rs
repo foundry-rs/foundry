@@ -694,8 +694,13 @@ fn equivalence_follows_amsterdam_ether_rules(prj: _, cmd: _) {
         "0x47600557005b6130ff5f526002601e6001f0315f5260205ff3",
         "0x47600557005b6130ff5f526002601e6001f0505f5f5260205ff3",
     ];
+    // Calls unknown code before against after 1 wei goes to a new contract, which sends it back.
+    let bounced = [
+        "0x3447151715600957005b70685f5f5f5f34335af1005f5260096017f35f526011600f5ff080602957005b5f5f5f5f5f61beef5af1505f5f5f5f6001855af15000",
+        "0x3447151715600957005b70685f5f5f5f34335af1005f5260096017f35f526011600f5ff080602957005b5f5f5f5f6001855af1505f5f5f5f5f61beef5af15000",
+    ];
     prj.update_config(|config| config.evm_version = EvmVersion::Osaka);
-    for [code_a, code_b] in [routed, split, kept] {
+    for [code_a, code_b] in [routed, split, kept, bounced] {
         assert_equivalent(&mut cmd, code_a, code_b, &args);
     }
 
@@ -736,6 +741,11 @@ Not equivalent: the contracts differ on calldata 0x
   code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
   code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
 Explored [..]
+
+"#]]);
+    // The unknown code may emit a log before or after those of the transfers.
+    equivalence(&mut cmd, bounced[0], bounced[1], &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it answers 2 calls into unknown code[..]
 
 "#]]);
     // Sends its ether to 0xdead unless the timestamp is zero, by a product against by a branch,

@@ -2102,7 +2102,9 @@ impl SymbolicExecutor {
                 ));
             }
         }
-        let log = SymbolicLog::transfer(&mut self.cx, from, to, value);
+        let mut log = SymbolicLog::transfer(&mut self.cx, from, to, value);
+        log.unknown_world =
+            self.equivalence.is_some().then(|| state.world.unknown_world(&mut self.cx));
         // The transfer is one part of a step, so no other path can go on from here.
         let mut other_paths = VecDeque::new();
         let outcome = self.handle_log(executor, state, &mut other_paths, log)?;
