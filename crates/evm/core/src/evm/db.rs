@@ -16,6 +16,7 @@ use evm2::{
     },
     interpreter::Word,
 };
+use foundry_evm_hardforks::FoundryHardfork;
 use foundry_fork_db::{ForkBlockEnv, SharedBackend};
 use parking_lot::RwLock;
 use std::{
@@ -37,6 +38,12 @@ pub trait FoundryDatabase: DynDatabase {
 
     /// Returns the source chain ID of the active fork, independent of execution overrides.
     fn active_fork_source_chain_id(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns the hardfork the active fork's remote state is at, independent of the execution
+    /// spec, or `None` if it is unknown.
+    fn active_fork_hardfork(&self) -> Option<FoundryHardfork> {
         None
     }
 
@@ -96,6 +103,10 @@ impl FoundryDatabase for Box<dyn BackingDb> {
 
     fn active_fork_source_chain_id(&self) -> Option<u64> {
         (**self).active_fork_source_chain_id()
+    }
+
+    fn active_fork_hardfork(&self) -> Option<FoundryHardfork> {
+        (**self).active_fork_hardfork()
     }
 
     fn evict_account(&self, address: &Address) {
@@ -221,11 +232,13 @@ impl ForkCode {
 /// A remote fork's backing database: Foundry's RPC-backed fork cache, read by evm2.
 ///
 /// The fork cache stores raw remote accounts. This adapter converts them into evm2 accounts and
-/// supplies the source chain identity and the execution spec's empty-account policy.
+/// supplies the source chain identity and hardfork and the execution spec's empty-account policy.
 #[derive(Debug)]
 pub struct ForkDb<D> {
     db: D,
     source_chain_id: u64,
+    /// Hardfork of the forked block, if known.
+    hardfork: Option<FoundryHardfork>,
     /// Whether empty accounts do not exist (EIP-161), local to this execution's handle.
     eip161: AtomicBool,
     /// Bytecode built from the fork cache, shared by the handles cloned from this one.
@@ -233,9 +246,16 @@ pub struct ForkDb<D> {
 }
 
 impl<D> ForkDb<D> {
-    /// Wraps a fork cache whose remote state belongs to `source_chain_id`.
-    pub fn new(db: D, source_chain_id: u64) -> Self {
-        Self { db, source_chain_id, eip161: AtomicBool::new(true), code: ForkCode::default() }
+    /// Wraps a fork cache whose remote state belongs to `source_chain_id` and is at `hardfork`, if
+    /// known.
+    pub fn new(db: D, source_chain_id: u64, hardfork: Option<FoundryHardfork>) -> Self {
+        Self {
+            db,
+            source_chain_id,
+            hardfork,
+            eip161: AtomicBool::new(true),
+            code: ForkCode::default(),
+        }
     }
 
     /// Returns the wrapped fork cache.
@@ -249,6 +269,7 @@ impl<D: Clone> Clone for ForkDb<D> {
         Self {
             db: self.db.clone(),
             source_chain_id: self.source_chain_id,
+            hardfork: self.hardfork,
             eip161: AtomicBool::new(self.eip161.load(Ordering::Relaxed)),
             code: self.code.clone(),
         }
@@ -289,6 +310,10 @@ impl<N: Network, B: ForkBlockEnv> FoundryDatabase for ForkDb<SharedBackend<N, B>
 
     fn active_fork_source_chain_id(&self) -> Option<u64> {
         Some(self.source_chain_id)
+    }
+
+    fn active_fork_hardfork(&self) -> Option<FoundryHardfork> {
+        self.hardfork
     }
 
     fn evict_account(&self, address: &Address) {
@@ -438,6 +463,10 @@ impl FoundryDatabase for AcceptedView {
 
     fn active_fork_source_chain_id(&self) -> Option<u64> {
         self.backing.active_fork_source_chain_id()
+    }
+
+    fn active_fork_hardfork(&self) -> Option<FoundryHardfork> {
+        self.backing.active_fork_hardfork()
     }
 
     fn evict_account(&self, address: &Address) {

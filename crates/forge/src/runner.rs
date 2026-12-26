@@ -6397,7 +6397,8 @@ fn apply_symbolic_storage<FEN: FoundryEvmNetwork>(
 ) -> Result<()> {
     for assignment in storage {
         if let Some(cheats) = executor.inspector_mut().cheatcodes.as_mut()
-            && (cheats.has_arbitrary_storage(&assignment.address)
+            && (assignment.marked_in_test
+                || cheats.has_arbitrary_storage(&assignment.address)
                 || cheats.is_arbitrary_storage_copy(&assignment.address))
         {
             cheats.set_arbitrary_storage_replay_value(

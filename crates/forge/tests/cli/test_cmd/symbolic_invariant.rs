@@ -1118,7 +1118,7 @@ contract FinalCheckRunLength is RunLengthBase {
 }
 
 #[forgetest_init]
-fn symbolic_invariant_checks_preserve_storage_hook_registration(prj: _, cmd: _) {
+fn symbolic_invariant_storage_hooks_end_with_check(prj: _, cmd: _) {
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -1211,14 +1211,16 @@ contract SymbolicInvariantStorageHookRegistration is Test {
         mappingGhost = 3;
     }
 
+    // Checks do not commit cheatcode state, so the hooks that this one registers run neither in
+    // later handler calls nor in `afterInvariant`.
     /// forge-config: default.symbolic.invariant_depth = 2
     /// forge-config: default.invariant.check_interval = 1
     /// forge-config: default.invariant.runs = 1
-    /// forge-config: default.invariant.depth = 1
-    function invariant_hookReplacementPersists() public {
+    /// forge-config: default.invariant.depth = 2
+    function invariant_hookReplacementEnds() public {
         if (target.steps() == 2) {
-            assertEq(ghost, 2);
-            assertEq(mappingGhost, 2);
+            assertEq(ghost, 1);
+            assertEq(mappingGhost, 1);
         }
         hookVm.registerSstoreHook(address(target), this.replacementHook.selector);
         hookVm.registerMappingSstoreHook(
@@ -1227,6 +1229,9 @@ contract SymbolicInvariantStorageHookRegistration is Test {
     }
 
     function afterInvariant() public {
+        target.step(3);
+        assertEq(ghost, 1);
+        assertEq(mappingGhost, 1);
         hookVm.registerSstoreHook(address(target), this.afterInvariantHook.selector);
         hookVm.registerMappingSstoreHook(
             address(mappingTarget), bytes32(0), this.afterInvariantMappingHook.selector
@@ -1239,9 +1244,127 @@ contract SymbolicInvariantStorageHookRegistration is Test {
 "#,
     );
 
-    let result = invariant_result(&mut cmd, "invariant_hookReplacementPersists", true);
+    let result = invariant_result(&mut cmd, "invariant_hookReplacementEnds", true);
     assert_eq!(result["status"], "Success");
     assert_eq!(result["symbolic"]["status"], "pass");
+    assert_eq!(result["kind"]["Invariant"]["calls"], 2);
+}
+
+// An assertion that fails in a storage hook callback fails the handler call, as in concrete
+// invariant campaigns, also when the handler catches the revert of the access. A cheatcode that
+// fails there only reverts the access, and the other inputs of the handler still run.
+#[forgetest_init]
+fn symbolic_invariant_storage_hook_assertion_fails_handler(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantStorageHookAssertion.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract HookedCounter {
+    uint256 public number;
+
+    function set(uint256 newNumber) external {
+        number = newNumber;
+    }
+}
+
+contract HookedHandler is Test {
+    HookedCounter counter = new HookedCounter();
+    HookedCounter nonceCounter = new HookedCounter();
+    uint256 number;
+    uint256 public last;
+
+    constructor() {
+        vm.registerSstoreHook(address(this), this.onStore.selector);
+        vm.registerSstoreHook(address(counter), this.onCounterStore.selector);
+        vm.registerSstoreHook(address(nonceCounter), this.onNonceCounterStore.selector);
+    }
+
+    function onStore(address, bytes32, bytes32, bytes32 newValue) external pure {
+        assert(uint256(newValue) != 5);
+    }
+
+    function onCounterStore(address, bytes32, bytes32, bytes32 newValue) external pure {
+        vm.assertNotEq(uint256(newValue), 5);
+    }
+
+    function onNonceCounterStore(address, bytes32, bytes32, bytes32 newValue) external {
+        if (uint256(newValue) == 5) {
+            vm.expectRevert("expected");
+            this.failOther();
+        }
+    }
+
+    function failOther() external pure {
+        revert("other");
+    }
+
+    function set(uint256 newNumber) external {
+        number = newNumber;
+    }
+
+    function trySet(uint256 newNumber) external {
+        try counter.set(newNumber) {} catch {}
+    }
+
+    function setNonceCounter(uint256 newNumber) external {
+        nonceCounter.set(newNumber);
+        last = newNumber;
+    }
+}
+
+abstract contract StorageHookAssertion is Test {
+    HookedHandler handler;
+
+    function targetHandler(bytes4 selector) internal {
+        handler = new HookedHandler();
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
+        targetContract(address(handler));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_holds() public view {
+        assertNotEq(handler.last(), 6);
+    }
+}
+
+contract RootStorageHookAssertion is StorageHookAssertion {
+    function setUp() public {
+        targetHandler(HookedHandler.set.selector);
+    }
+}
+
+contract CaughtStorageHookAssertion is StorageHookAssertion {
+    function setUp() public {
+        targetHandler(HookedHandler.trySet.selector);
+    }
+}
+
+contract StorageHookCheatcodeError is StorageHookAssertion {
+    function setUp() public {
+        targetHandler(HookedHandler.setNonceCounter.selector);
+    }
+}
+"#,
+    );
+
+    for contract in [
+        "^RootStorageHookAssertion$",
+        "^CaughtStorageHookAssertion$",
+        "^StorageHookCheatcodeError$",
+    ] {
+        let result =
+            json_result(&mut cmd, symbolic_contract_json(contract), false, "invariant_holds()");
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+    }
 }
 
 #[forgetest_init]
@@ -1810,12 +1933,31 @@ contract SymbolicTerminalRevertInvariant is Test {
         require(!target.broken(), "broken");
     }
 }
+
+contract SymbolicTerminalRevertAfterInvariant is Test {
+    TerminalRevertTarget target;
+
+    function setUp() public {
+        target = new TerminalRevertTarget();
+        targetContract(address(target));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_checkedAtEnd() public pure {}
+
+    function afterInvariant() public view {
+        require(!target.broken(), "broken");
+    }
+}
 "#,
     );
 
-    let result = invariant_result(&mut cmd, "invariant_neverBroken", false);
-    assert_eq!(result["status"], "Failure");
-    assert_eq!(result["symbolic"]["status"], "fail_counterexample");
+    for name in ["invariant_neverBroken", "invariant_checkedAtEnd"] {
+        let result = invariant_result(cmd.forge_fuse(), name, false);
+        assert_eq!(result["status"], "Failure");
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample");
+    }
 }
 
 // Handler calls and checks whose paths are all dropped, here by `symbolic.loop`, prove nothing, and
@@ -2051,6 +2193,8 @@ contract MockedValue {
 
 contract SymbolicRevertedCheatcodeEffects is Test {
     MockedValue source;
+    uint256 calls;
+    bool hooked;
     bool broken;
 
     function setUp() public {
@@ -2064,11 +2208,17 @@ contract SymbolicRevertedCheatcodeEffects is Test {
 
     function mockAndRevert() external {
         vm.mockCall(address(source), abi.encodeCall(source.read, ()), abi.encode(uint256(42)));
+        vm.registerSstoreHook(address(this), this.onStore.selector);
         revert("after mock");
     }
 
+    function onStore(address, bytes32, bytes32, bytes32) external {
+        hooked = true;
+    }
+
     function breakIfMocked() external {
-        if (source.read() == 42) broken = true;
+        calls++;
+        if (source.read() == 42 && hooked) broken = true;
     }
 
     /// forge-config: default.symbolic.invariant_depth = 2
@@ -2080,7 +2230,7 @@ contract SymbolicRevertedCheatcodeEffects is Test {
 "#,
     );
 
-    // Concrete confirmation must preserve the mock installed by the reverted handler call.
+    // Concrete confirmation must preserve the mock and hook installed by the reverted handler call.
     let result = invariant_result(&mut cmd, "invariant_notBroken", false);
     assert_eq!(result["status"], "Failure");
     assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
@@ -2447,6 +2597,131 @@ contract SymbolicConsumedPrankInvariant is Test {
         assert(!handler.violated());
     }
 }
+
+contract StoppedPranker {
+    Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function act() external {
+        VM.startPrank(address(0xB0B));
+        VM.stopPrank();
+    }
+}
+
+contract NestingHandler {
+    StoppedPranker nested = new StoppedPranker();
+    bool public violated;
+
+    function nest() external {
+        try nested.act() {}
+        catch {
+            violated = true;
+        }
+    }
+}
+
+contract SymbolicNestedPrankInvariant is Test {
+    NestingHandler handler;
+
+    function setUp() public {
+        handler = new NestingHandler();
+        targetContract(address(handler));
+        targetContract(address(new PrankingHandler()));
+    }
+
+    // Concretely the unused prank of another handler also blocks one in a nested call. No fuzz
+    // runs, so only the symbolic phase can find it.
+    /// forge-config: default.symbolic.invariant_depth = 2
+    /// forge-config: default.invariant.runs = 0
+    function invariant_otherHandlerPrankBlocksNestedPrank() public view {
+        assert(!handler.violated());
+    }
+}
+
+contract SymbolicPrankOriginInvariant is Test {
+    SenderReporter reporter;
+
+    function setUp() public {
+        reporter = new SenderReporter();
+        targetContract(address(new PrankingHandler()));
+        targetSender(address(0xB0B));
+    }
+
+    // Concretely every call at the depth of a prank restores the origin the prank was set under,
+    // here the sender of the handler. No fuzz runs, so only the symbolic phase can find it.
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 0
+    function invariant_prankRestoresHandlerOrigin() public view {
+        reporter.who();
+        assert(tx.origin == msg.sender);
+    }
+}
+
+contract OriginReadingHandler {
+    Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    SenderReporter reporter = new SenderReporter();
+    bool public violated;
+
+    function act() external {
+        if (tx.origin != msg.sender) violated = true;
+        VM.prank(address(0x777), address(0x888));
+        reporter.who();
+    }
+}
+
+contract SymbolicRestoredOriginInvariant is Test {
+    OriginReadingHandler handler;
+
+    function setUp() public {
+        handler = new OriginReadingHandler();
+        targetContract(address(handler));
+        targetSender(address(0xB0B));
+        targetSender(address(0xA11CE));
+    }
+
+    // The origin that a prank restores ends with its handler call, so a later one by another
+    // sender has its own.
+    /// forge-config: default.symbolic.invariant_depth = 2
+    /// forge-config: default.invariant.runs = 0
+    function invariant_restoredOriginEndsWithHandlerCall() public view {
+        assert(!handler.violated());
+    }
+}
+
+contract OriginHandler {
+    Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function act(address origin) external {
+        VM.startPrank(address(this), origin);
+        this.start();
+        VM.stopPrank();
+        this.report();
+    }
+
+    function start() external {
+        VM.startPrank(address(0xB0B));
+    }
+
+    function report() external view {
+        this.ping();
+    }
+
+    function ping() external pure {}
+}
+
+contract SymbolicLeftOriginInvariant is Test {
+    function setUp() public {
+        targetContract(address(new OriginHandler()));
+        targetSender(address(0xB0B));
+    }
+
+    // Concretely ping() restores the origin that start() set its prank under, which stays for the
+    // predicate. The symbolic phase does not model that for a symbolic origin.
+    /// forge-config: default.symbolic.invariant_depth = 1
+    /// forge-config: default.invariant.runs = 0
+    function invariant_handlerLeavesNoOrigin() public view {
+        assert(tx.origin == msg.sender);
+    }
+}
 "#,
     );
 
@@ -2577,6 +2852,60 @@ Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 [SEED] (use `--fuzz-seed` to reproduce)
 
 "#]]);
+
+    assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("invariant_otherHandlerPrankBlocksNestedPrank")),
+    )
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Failing tests:
+Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicNestedPrankInvariant
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 2, shrunk: 2)
+		[SENDER] [SENDER] calldata=act() [ARGS]
+		[SENDER] [SENDER] calldata=nest() [ARGS]
+ invariant_otherHandlerPrankBlocksNestedPrank() ([METRICS])
+
+Encountered a total of 1 failing tests, 0 tests succeeded
+
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
+
+[SEED] (use `--fuzz-seed` to reproduce)
+
+"#]]);
+
+    assert_symbolic_witness(
+        prj.forge_command().args(symbolic_test("invariant_prankRestoresHandlerOrigin")),
+    )
+    .failure()
+    .stdout_eq(str![[r#"
+...
+Failing tests:
+Encountered 1 failing test in test/SymbolicHandlerPrankInvariant.t.sol:SymbolicPrankOriginInvariant
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=act() [ARGS]
+ invariant_prankRestoresHandlerOrigin() ([METRICS])
+
+Encountered a total of 1 failing tests, 0 tests succeeded
+
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
+
+[SEED] (use `--fuzz-seed` to reproduce)
+
+"#]]);
+
+    let result = invariant_result(&mut cmd, "invariant_restoredOriginEndsWithHandlerCall", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+
+    let result = invariant_result(&mut cmd, "invariant_handlerLeavesNoOrigin", true);
+    assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+    assert_eq!(
+        result["symbolic"]["incomplete"]["reason"],
+        "unsupported symbolic execution feature: symbolic tx.origin left by an earlier call",
+        "{result}"
+    );
 }
 
 #[forgetest_init]
@@ -2858,6 +3187,211 @@ Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
 [SEED] (use `--fuzz-seed` to reproduce)
 
 "#]]);
+}
+
+// A handler call to an account with an EIP-7702 delegation runs the code of the delegate with the
+// address and storage of the account, as a nested call does.
+#[forgetest_init]
+fn symbolic_invariant_runs_delegated_target(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantDelegatedTarget.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract DelegatedCounter {
+    address immutable self = address(this);
+    uint256 public count;
+
+    function bump(uint256 key) external {
+        uint256 size;
+        assembly {
+            size := codesize()
+        }
+        bool delegated = address(this) != self && address(this).code.length == 23;
+        if (key == 7 && delegated && size == self.code.length) count++;
+    }
+}
+
+contract SymbolicInvariantDelegatedTarget is Test {
+    DelegatedCounter account = DelegatedCounter(address(0xB0B));
+
+    function setUp() public {
+        address delegate = address(new DelegatedCounter());
+        vm.etch(address(account), abi.encodePacked(hex"ef0100", delegate));
+        string[] memory artifacts = new string[](1);
+        artifacts[0] = "DelegatedCounter";
+        targetInterface(FuzzInterface({addr: address(account), artifacts: artifacts}));
+        targetContract(address(account));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_countZero() public view {
+        assertEq(account.count(), 0);
+    }
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_countZero", false);
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+    assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+}
+
+// Mocks and `vm.expectCall` also apply to the call of a handler, a predicate, `afterInvariant` or a
+// stateless test itself.
+#[forgetest_init]
+fn symbolic_root_calls_apply_mocks(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicRootCallMocks.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MockedTarget {
+    uint256 public value;
+    uint256 public ticks;
+    bool public redirected;
+
+    function set(uint256 x) external {
+        value = x;
+    }
+
+    function tick() external returns (uint256) {
+        ticks++;
+        return 0;
+    }
+
+    function redirect() external virtual {}
+}
+
+contract MockedTargetImpl is MockedTarget {
+    function redirect() external override {
+        redirected = true;
+    }
+}
+
+contract SymbolicRootCallMocks is Test {
+    MockedTarget target = new MockedTarget();
+    uint256 reads;
+    uint256 read;
+
+    function setUp() public {
+        targetContract(address(target));
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = this.readTick.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+        targetSender(address(0x1234));
+
+        vm.mockCall(address(target), abi.encodeCall(MockedTarget.set, (5)), "");
+        vm.mockFunction(address(target), address(new MockedTargetImpl()), abi.encodeCall(MockedTarget.redirect, ()));
+        bytes[] memory ticks = new bytes[](2);
+        (ticks[0], ticks[1]) = (abi.encode(1), abi.encode(2));
+        vm.mockCalls(address(target), abi.encodeCall(MockedTarget.tick, ()), ticks);
+        vm.mockCallRevert(address(this), abi.encodeCall(this.invariant_reverted, ()), "");
+        bytes memory panic = abi.encodeWithSignature("Panic(uint256)", 1);
+        vm.mockCallRevert(address(this), abi.encodePacked(this.checkPanicked.selector), panic);
+        vm.expectCall(address(this), abi.encodeCall(this.invariant_counted, ()), 0);
+    }
+
+    function readTick() external {
+        reads++;
+        read = target.tick();
+    }
+
+    function invariant_mocked() public view {
+        assertNotEq(target.value(), 5);
+        assertEq(target.ticks(), 0);
+    }
+
+    function invariant_redirected() public view {
+        assertFalse(target.redirected());
+    }
+
+    function invariant_queued() public view {
+        assertTrue(reads != 1 || read == 1);
+    }
+
+    function invariant_reverted() public pure {}
+
+    function invariant_counted() public pure {}
+
+    function checkPanicked(uint256) public pure {}
+}
+
+contract SymbolicAfterInvariantMock is Test {
+    function setUp() public {
+        targetContract(address(new MockedTarget()));
+        targetSender(address(0x1234));
+        vm.mockCallRevert(address(this), abi.encodeCall(this.afterInvariant, ()), "");
+        // No call can match this expectation, so none needs its gas.
+        vm.expectCallMinGas(address(0x1234), 0, 1, "", 0);
+    }
+
+    function invariant_after() public pure {}
+
+    function afterInvariant() public pure {}
+}
+
+// The nested call exceeds the count, which reverts the handler and then the predicate.
+contract SymbolicExceededCount is Test {
+    MockedTarget target = new MockedTarget();
+
+    function setUp() public {
+        targetContract(address(this));
+        targetSender(address(0x1234));
+        vm.expectCall(address(target), abi.encodeCall(MockedTarget.tick, ()), 0);
+    }
+
+    function exceed() external {
+        target.tick();
+    }
+
+    /// forge-config: default.invariant.check_interval = 0
+    function invariant_exceeded() public pure {}
+}
+
+// The mock runs a precompile, which rejects the input.
+contract SymbolicPrecompileMock is Test {
+    function setUp() public {
+        address target = address(new MockedTarget());
+        targetContract(target);
+        targetSender(address(0x1234));
+        vm.mockFunction(target, address(9), abi.encodeCall(MockedTarget.redirect, ()));
+    }
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_precompile() public pure {}
+}
+"#,
+    );
+
+    let output =
+        cmd.args(["test", "--symbolic", "--json"]).assert_failure().get_output().stdout.clone();
+    for (signature, status, replay) in [
+        ("invariant_redirected()", "fail_counterexample", "confirmed"),
+        ("invariant_mocked()", "pass", "not_required"),
+        ("invariant_queued()", "fail_counterexample", "confirmed"),
+        ("invariant_reverted()", "fail_counterexample", "confirmed"),
+        ("invariant_counted()", "fail_counterexample", "confirmed"),
+        ("invariant_after()", "fail_counterexample", "confirmed"),
+        ("invariant_exceeded()", "fail_counterexample", "confirmed"),
+        ("invariant_precompile()", "incomplete", "not_required"),
+        ("checkPanicked(uint256)", "fail_counterexample", "confirmed"),
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], status, "{signature}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], replay, "{signature}: {result}");
+    }
 }
 
 #[forgetest_init]
@@ -3343,6 +3877,231 @@ contract SymbolicHandlerUnmetExpectRevert is Test {
 }
 "#]],
     );
+}
+
+// As in Forge's invariant campaign, a pending `vm.expectRevert` is settled when a call of the
+// sequence ends, also by a revert or a halt, and `vm.assumeNoRevert` ends with the call. Other
+// unmet expectations stay pending for the next call.
+#[forgetest_init]
+fn symbolic_invariant_settles_pending_expectations(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+    });
+
+    prj.add_test(
+        "SymbolicPendingExpectations.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PendingCallee {
+    function fails() external pure returns (uint256) {
+        revert();
+    }
+}
+
+abstract contract PendingBase is Test {
+    event Ping();
+
+    PendingCallee callee = new PendingCallee();
+    bool reached;
+
+    function setUp() public {
+        targetContract(address(this));
+        targetSender(address(0x1234));
+    }
+
+    // The block number that `leave` sets survives its revert. The caught revert would meet an
+    // expectation that is still pending.
+    function go() external virtual {
+        if (block.number == 42) {
+            try callee.fails() {} catch { reached = true; }
+        }
+    }
+
+    // The caught reverts meet an expectation that is still pending, which else fails this check.
+    function check() internal view {
+        try callee.fails() {} catch {}
+        try callee.fails() {} catch {}
+        assertFalse(reached);
+    }
+}
+
+// The revert does not meet the expectation, which ends with it.
+contract DroppedExpectation is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert(uint64(2));
+        revert();
+    }
+
+    function invariant_dropped() public view {
+        check();
+    }
+}
+
+// The revert is the second of three expected ones.
+contract KeptExpectation is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert(uint64(3));
+        callee.fails();
+        revert();
+    }
+
+    function go() external override {
+        if (block.number == 42) {
+            callee.fails();
+            reached = true;
+        }
+    }
+
+    function invariant_kept() public view {
+        check();
+    }
+}
+
+// A revert that meets the expectation is a success without effects, also in a predicate.
+contract MetExpectation is PendingBase {
+    function leave() external {
+        vm.expectRevert(uint64(2));
+        callee.fails();
+        reached = true;
+        revert();
+    }
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_met() public {
+        assertFalse(reached);
+        vm.expectRevert(uint64(2));
+        callee.fails();
+        revert();
+    }
+
+    function afterInvariant() public {
+        vm.expectRevert(uint64(2));
+        callee.fails();
+        revert();
+    }
+}
+
+// Only one value meets the expectation and leaves a count, which fails the invariant.
+contract AmbiguousExpectation is PendingBase {
+    error Reason(uint256);
+
+    function leave(uint256 x) external {
+        vm.expectRevert(abi.encodeWithSelector(Reason.selector, 1), uint64(3));
+        this.failWith(1);
+        failWith(x);
+    }
+
+    function failWith(uint256 x) public pure {
+        revert Reason(x);
+    }
+
+    function invariant_ambiguous() public pure {}
+}
+
+// A call that returns without meeting the expectation reverts, but Forge keeps its writes.
+contract ReturnedExpectation is PendingBase {
+    function leave() external {
+        vm.expectRevert();
+        reached = true;
+    }
+
+    function invariant_returned() public view {
+        assertFalse(reached);
+    }
+}
+
+contract RejectedAssumption is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert();
+        vm.assume(false);
+    }
+
+    function invariant_rejected() public view {
+        check();
+    }
+}
+
+// An `INVALID` fails an assertion only without a pending expectation.
+contract HaltedExpectation is PendingBase {
+    function leave() external {
+        vm.roll(42);
+        vm.expectRevert();
+        assembly { invalid() }
+    }
+
+    function go() external override {
+        if (block.number == 42) assembly { invalid() }
+    }
+
+    function invariant_halted() public view {
+        check();
+    }
+}
+
+contract EndedAssumption is PendingBase {
+    function leave() external {
+        if (!reached) vm.assumeNoRevert();
+        reached = true;
+    }
+
+    function go() external override {
+        if (reached) callee.fails();
+    }
+
+    /// forge-config: default.invariant.fail_on_revert = true
+    function invariant_ended() public pure {}
+}
+
+contract UnmetEmit is PendingBase {
+    function leave() external {
+        vm.expectEmit();
+        emit Ping();
+        revert();
+    }
+
+    /// forge-config: default.invariant.check_interval = 0
+    function invariant_unmet() public pure {}
+}
+
+// Unlike a revert, an exceptional halt ends an expectation that no log is emitted.
+contract HaltedEmit is PendingBase {
+    function leave() external {
+        vm.expectEmit(address(this), 0);
+        emit Ping();
+        assembly { returndatacopy(0, 0, 1000) }
+    }
+
+    /// forge-config: default.invariant.check_interval = 2
+    function invariant_haltedEmit() public {
+        emit Ping();
+    }
+}
+"#,
+    );
+
+    let output =
+        cmd.args(["test", "--symbolic", "--json"]).assert_failure().get_output().stdout.clone();
+    for (signature, status, replay) in [
+        ("invariant_dropped()", "fail_counterexample", "confirmed"),
+        ("invariant_kept()", "fail_counterexample", "confirmed"),
+        ("invariant_met()", "pass", "not_required"),
+        ("invariant_ambiguous()", "incomplete", "not_required"),
+        ("invariant_returned()", "fail_counterexample", "confirmed"),
+        ("invariant_rejected()", "fail_counterexample", "confirmed"),
+        ("invariant_halted()", "fail_counterexample", "confirmed"),
+        ("invariant_ended()", "fail_counterexample", "confirmed"),
+        ("invariant_unmet()", "fail_counterexample", "confirmed"),
+        ("invariant_haltedEmit()", "pass", "not_required"),
+    ] {
+        let result = json_test_result(&output, signature);
+        assert_eq!(result["symbolic"]["status"], status, "{signature}: {result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], replay, "{signature}: {result}");
+    }
 }
 
 #[forgetest_init]
@@ -4041,10 +4800,8 @@ contract LeftPrankTarget is Target {
 }
 
 contract PrankedProxyTarget is Target {
-    // A mock answers the DELEGATECALL, since the engine does not support others under a prank.
     function step(uint8) external override {
         bytes memory data = abi.encodeCall(Probe.nothing, ());
-        VM.mockCall(address(probe), data, new bytes(0));
         VM.startPrank(address(0xA11CE));
         (bool ok,) = address(probe).delegatecall(data);
         VM.stopPrank();
@@ -4109,7 +4866,7 @@ contract LeftOrigin is SenderInvariant(new LeftOriginTarget()) {
     function invariant_holds() public view override {
         // After this call, Forge restores the origin of the handler call that left the prank.
         target.value();
-        assertEq(tx.origin, DEFAULT_SENDER);
+        assertTrue(tx.origin != address(0xB0B));
     }
 }
 
@@ -4162,7 +4919,9 @@ contract MockedFunction is SenderInvariant(new Target()) {
         &json[format!("test/SymbolicInvariantSenders.t.sol:{contract}")]["test_results"]["invariant_holds()"]
             ["symbolic"]
     };
-    for contract in ["Plain", "NestedSender", "Proxy", "PredicateSender", "TargetStorage"] {
+    for contract in
+        ["Plain", "NestedSender", "Proxy", "PredicateSender", "LeftPrank", "TargetStorage"]
+    {
         let symbolic = symbolic(contract);
         assert_eq!(symbolic["status"], "pass", "{contract}: {symbolic}");
     }
@@ -4170,7 +4929,6 @@ contract MockedFunction is SenderInvariant(new Target()) {
         "Owned",
         "Origin",
         "Callers",
-        "LeftPrank",
         "LeftOrigin",
         "PrankedProxy",
         "ActivePrank",

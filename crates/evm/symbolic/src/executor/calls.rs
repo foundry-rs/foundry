@@ -13,12 +13,6 @@ impl SymbolicExecutor {
         used_paths: usize,
         kind: CallKind,
     ) -> Result<StepOutcome, SymbolicError> {
-        // Forge applies a prank by the caller of a message, which a DELEGATECALL inherits.
-        if matches!(kind, CallKind::DelegateCall)
-            && (state.prank.has_active() || !state.root_pranks.is_empty())
-        {
-            self.observe_caller(state);
-        }
         let is_cheatcode_call = self.equivalence.is_none()
             && matches!(kind, CallKind::Call | CallKind::StaticCall)
             && state
@@ -30,10 +24,22 @@ impl SymbolicExecutor {
                     state.constrained_word(&mut self.cx, &target).map(word_to_address)
                 })
                 .is_some_and(|to| to == CHEATCODE_ADDRESS || to == SYMBOLIC_VM_COMPAT_ADDRESS);
-        let prank_writes = (!is_cheatcode_call && state.prank.has_active()).then(|| {
+        let delegates = matches!(kind, CallKind::DelegateCall);
+        // Whether the frame's own caller set the prank decides who calls the delegate.
+        if delegates && let Some(pranked) = state.next_call_prank_condition(&mut self.cx, delegates)
+        {
+            self.observe_caller(state);
+            if state.constrained_bool(&mut self.cx, &pranked).is_none() {
+                self.fork_current_step_on_condition(state, worklist, pranked);
+                return Ok(StepOutcome::Forked);
+            }
+        }
+        let pranked =
+            !is_cheatcode_call && state.next_call_prank(&mut self.cx, delegates).is_some();
+        let prank_writes = pranked.then(|| {
             (
                 self.call_writes_pranked_caller(executor, state, kind),
-                self.call_writes_pranked_origin(state, kind),
+                self.call_writes_pranked_origin(state),
             )
         });
         let free_write_targets = if is_cheatcode_call {
@@ -76,7 +82,13 @@ impl SymbolicExecutor {
         if let Some((writes_caller, writes_origin)) = prank_writes {
             let prank_pre_state = state.clone();
             self.cx.start_recording_concrete_ite_split();
-            state.resolve_prank_addresses(&mut self.cx, executor, writes_caller, writes_origin);
+            state.resolve_prank_addresses(
+                &mut self.cx,
+                executor,
+                delegates,
+                writes_caller,
+                writes_origin,
+            );
             if self.fork_on_recorded_split(Some(&prank_pre_state), worklist) {
                 return Ok(StepOutcome::Forked);
             }
@@ -357,6 +369,8 @@ impl SymbolicExecutor {
         Ok((match_sat, mismatch_sat))
     }
 
+    /// Counts a call for the `vm.expectCall` expectations it matches. Returns whether the path goes
+    /// on: a test call that exceeds an exact count fails, while a sequence call reverts at its end.
     fn observe_expected_call(
         &mut self,
         state: &mut PathState,
@@ -365,7 +379,8 @@ impl SymbolicExecutor {
         gas: &SymExpr,
         calldata: &SymCalldata,
     ) -> Result<bool, SymbolicError> {
-        if state.expected_calls.is_empty() {
+        // Forge drops the expectations of a storage hook callback with it, without checking them.
+        if state.expected_calls.is_empty() || state.storage_hook_active {
             return Ok(true);
         }
         // Like Forge, the call counts for every expectation it matches.
@@ -391,7 +406,7 @@ impl SymbolicExecutor {
             }
             state.expected_calls.push(expected);
         }
-        Ok(observed)
+        Ok(observed || state.root_calldata.is_none())
     }
 
     fn take_call_mock(
@@ -489,6 +504,21 @@ impl SymbolicExecutor {
         Ok(None)
     }
 
+    /// Returns the account whose code `vm.mockFunction` runs for a call to `to` with `calldata`.
+    fn function_mock(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        to: Address,
+        calldata: &SymCalldata,
+    ) -> Result<Option<Address>, SymbolicError> {
+        if !self.function_mock_may_match(executor, state, to, calldata)? {
+            return Ok(None);
+        }
+        let callee = self.call_code_account(executor, state, to)?;
+        self.function_mock_target(state, callee, calldata)
+    }
+
     /// Whether a function mock can match a call to `to` with `calldata` on this path, so its key,
     /// the call's code address, is needed.
     fn function_mock_may_match(
@@ -534,7 +564,7 @@ impl SymbolicExecutor {
     }
 
     /// Returns the code address of a call to `to`, whose code runs unless a mock redirects it.
-    fn call_code_account(
+    pub(super) fn call_code_account(
         &mut self,
         executor: &ExecutorView<'_>,
         state: &mut PathState,
@@ -604,6 +634,31 @@ impl SymbolicExecutor {
 
         state.constraints = match_constraints;
         Ok(true)
+    }
+
+    /// Returns the data of the `CheatcodeError` that Forge reverts with when a call that ends with
+    /// `status` and `return_data` does not meet `expected`, or `None` when it does. The error is
+    /// `Unsupported` when the data depends on symbolic values.
+    pub(super) fn expected_revert_mismatch_data(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        expected: &ExpectedRevert,
+        reverter: Option<&SymExpr>,
+        status: InstrStop,
+        return_data: &SymReturnData,
+    ) -> Result<Option<SymReturnData>, SymbolicError> {
+        if return_data.len_word.as_const().is_none() {
+            return Err(SymbolicError::Unsupported(EXPECT_REVERT_MISMATCH_REASON));
+        }
+        let retdata =
+            return_data.read_concrete(&mut self.cx, EXPECT_REVERT_MISMATCH_REASON)?.into();
+        let no_contracts = None;
+        let known_contracts =
+            executor.cheatcodes.map_or(&no_contracts, |cheats| &cheats.config.available_artifacts);
+        let error = expected
+            .mismatch_error(reverter, status, &retdata, known_contracts)
+            .ok_or(SymbolicError::Unsupported(EXPECT_REVERT_MISMATCH_REASON))?;
+        Ok(error.map(|error| SymReturnData::from_concrete_bytes(&mut self.cx, error.abi_encode())))
     }
 
     /// Returns a concrete call input that Forge's console decodes or rejects like `input`, which
@@ -683,7 +738,8 @@ impl SymbolicExecutor {
 
     /// Finishes a call that runs no callee code, such as a mock, a precompile, an account without
     /// code or a failed value transfer, applying a pending `vm.expectRevert` as Forge's
-    /// `call_end` does. Like `join_call_outcome`, a mismatch fails the path.
+    /// `call_end` does. Like `join_call_outcome`, a mismatch reverts with an error that the caller
+    /// can catch, or fails the path when that error is not modeled.
     ///
     /// Like `join_call_outcome`, a revert under `vm.assumeNoRevert` skips `vm.expectRevert`, and
     /// a matching revert returns `FOUNDRY::ASSUME`.
@@ -736,6 +792,7 @@ impl SymbolicExecutor {
                 state.expected_revert = None;
                 return_data =
                     error_string_return_data(&mut self.cx, "next call did not revert as expected");
+                success = false;
             } else {
                 // Like Forge, the reverter is the first call that failed since `vm.expectRevert`,
                 // which is this call unless an earlier one failed.
@@ -743,15 +800,34 @@ impl SymbolicExecutor {
                 let first_failed_callee = state.first_failed_callee.clone();
                 let reverter =
                     expected.reverted_by(callee, first_failed_callee.as_ref().or(callee));
-                if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
+                success = self.expected_revert_matches(state, &expected, reverter, &return_data)?;
+                if success {
+                    let done = expected.consume_one();
+                    state.expected_revert = (!done).then_some(expected);
+                    return_data = SymReturnData::from_concrete_bytes(
+                        &mut self.cx,
+                        DUMMY_CALL_OUTPUT.to_vec(),
+                    );
+                } else if status == CallStatus::Revert
+                    // Forge describes empty data by how the call failed, which is not known here.
+                    && !return_data.len_word.as_const().is_some_and(|len| len.is_zero())
+                    && let Ok(Some(error)) = self.expected_revert_mismatch_data(
+                        executor,
+                        &expected,
+                        reverter,
+                        InstrStop::Revert,
+                        &return_data,
+                    )
+                {
+                    state.expected_revert = None;
+                    state.expected_revert_failed = true;
+                    return_data = error;
+                } else if self.fuzz_reverter_ignored(executor, state) {
+                    state.expected_revert = None;
+                } else {
                     return Ok(StepOutcome::Failure);
                 }
-                let done = expected.consume_one();
-                state.expected_revert = (!done).then_some(expected);
-                return_data =
-                    SymReturnData::from_concrete_bytes(&mut self.cx, DUMMY_CALL_OUTPUT.to_vec());
             }
-            success = !success;
         } else if !success && !assumed_revert {
             // Like Forge, a failure not consumed here can be the reverter of a pending
             // `vm.expectRevert`.
@@ -844,8 +920,9 @@ impl SymbolicExecutor {
     ) -> Result<StepOutcome, SymbolicError> {
         let pc = state.pc;
         if self.config.loop_bound.is_some() && op == opcode::JUMPDEST {
+            // A path that passes a place again on its way forward is still in the same iteration.
             let visit = (state.depth, state.loops.forks.len());
-            state.loops.jumpdests.insert(state.loop_key(code), visit);
+            state.loops.passed.entry(state.loop_key(code)).or_insert(visit);
         }
         let queued = worklist.len();
         let outcome = self.step(executor, code, state, worklist, used_paths, op)?;
@@ -872,18 +949,25 @@ impl SymbolicExecutor {
         let continues = matches!(outcome, StepOutcome::Continue);
         // The path that a `vm.assume` rejects continues with its check still deferred, only to be
         // dropped.
-        let forked =
-            paths.len() + usize::from(continues && !state.has_deferred_feasibility_check()) > 1;
-        let fork = forked.then(Arc::default);
+        let continued = usize::from(continues && !state.has_deferred_feasibility_check());
+        let fork = (paths.len() + continued > 1).then(|| {
+            let undecided = paths
+                .iter()
+                .filter(|path| path.has_deferred_feasibility_check())
+                .map(|path| path.constraints.clone())
+                .collect::<Vec<_>>();
+            let feasible = paths.len() + continued - undecided.len();
+            Arc::new(Mutex::new(ForkCoverage::new(feasible, undecided)))
+        });
         for mut path in paths {
             path.loops.forks.extend(fork.clone());
-            if self.take_loop_jump(&mut path, code, pc, bound) {
+            if self.take_loop_jump(&mut path, code, pc, bound)? {
                 worklist.push_back(path);
             }
         }
         if continues {
             state.loops.forks.extend(fork);
-            if !self.take_loop_jump(state, code, pc, bound) {
+            if !self.take_loop_jump(state, code, pc, bound)? {
                 return Ok(StepOutcome::AssumeRejected);
             }
         }
@@ -891,32 +975,61 @@ impl SymbolicExecutor {
     }
 
     /// Returns whether a path may go on after a step at `source_pc`, which it may not when it
-    /// jumped back more than `bound` times, and records the forks in the loop of a path that may
-    /// not.
+    /// repeated a loop more than `bound` times, and records the forks in the loop of a path that
+    /// may not.
     fn take_loop_jump(
         &mut self,
         state: &mut PathState,
         code: &SymCode,
         source_pc: usize,
         bound: u32,
-    ) -> bool {
+    ) -> Result<bool, SymbolicError> {
         if state.pc >= source_pc {
-            return true;
+            return Ok(true);
         }
         let key = state.loop_key(code);
         let loops = &mut state.loops;
         let forks = loops.forks.len();
-        let jumps = loops.jumps.entry(key).or_insert_with_key(|key| {
-            // The first iteration began at the last visit of the destination. The jump ends none if
-            // there was no visit, as when a helper function behind its caller returns.
-            let (first_step, entry_forks) =
-                loops.jumpdests.get(key).copied().unwrap_or((state.depth, forks));
-            LoopJumps { first_step, forks: entry_forks, first_forks: forks, ..Default::default() }
+        // A jump back repeats a loop if the path passed its destination in the current iterations
+        // of the loops around it. A call, which leaves the address after it on the stack, is
+        // recursive if one of its callers, whose keys are prefixes of this one, passed the
+        // destination. Other jumps back reach code that only lies earlier, such as a function, its
+        // caller, or the place where the arms of a branch meet. A loop condition makes them once
+        // more than the loop body, so counting them would drop a path that leaves the loop after
+        // `bound` iterations.
+        let shortest = if key[1..].contains(&(source_pc + 1)) { 1 } else { key.len() };
+        let passed =
+            (shortest..=key.len()).rev().find_map(|len| loops.passed.get(&key[..len]).copied());
+        // The next iteration passes the places after the destination again.
+        if let Some(index) = loops.passed.get_index_of(&key) {
+            loops.passed.truncate(index);
+        }
+        loops.passed.insert(key.clone(), (state.depth, forks));
+        let Some((first_step, last_forks)) = passed else { return Ok(true) };
+
+        let mut jumps = loops.jumps.remove(&key).unwrap_or_else(|| LoopJumps {
+            first_step,
+            first_forks: forks,
+            ..Default::default()
         });
         // An iteration in which the path did not fork, as in a loop with a constant number of
         // iterations, adds no paths to bound.
-        if jumps.forks != forks {
-            if jumps.count >= bound {
+        if last_forks != forks {
+            jumps.counted.push(last_forks..forks);
+            if jumps.counted.len() > bound as usize {
+                // The solver may not have decided every arm yet, and the path did not fork where
+                // the other arm is infeasible. Only a path that the bound may drop asks, as such
+                // arms often need hard arithmetic.
+                let mut counted = Vec::with_capacity(jumps.counted.len());
+                for iteration in jumps.counted {
+                    if self.any_forked(state, &state.loops.forks[iteration.clone()])? {
+                        counted.push(iteration);
+                    }
+                }
+                jumps.counted = counted;
+            }
+            if jumps.counted.len() > bound as usize {
+                let loops = &state.loops;
                 let first_step = jumps.first_step;
                 let untaken_arms = loops
                     .arms
@@ -930,16 +1043,52 @@ impl SymbolicExecutor {
                     .collect();
                 let forks = loops.forks[jumps.first_forks..].to_vec();
                 self.cut_loops.push(CutLoop { forks, first_step, untaken_arms });
-                return false;
+                return Ok(false);
             }
-            jumps.count += 1;
-            jumps.forks = forks;
         }
         jumps.total += 1;
         if jumps.total > bound {
             jumps.forks_past_bound = forks;
         }
-        true
+        state.loops.jumps.insert(key, jumps);
+        Ok(true)
+    }
+
+    /// Returns whether more than one arm of any of the `forks` of a path is feasible, which asks
+    /// the solver about arms that it has not decided yet.
+    fn any_forked(
+        &mut self,
+        state: &PathState,
+        forks: &[Arc<Mutex<ForkCoverage>>],
+    ) -> Result<bool, SymbolicError> {
+        for fork in forks {
+            loop {
+                let mut arms = fork.lock().unwrap();
+                if arms.feasible > 1 {
+                    return Ok(true);
+                }
+                let Some(constraints) = arms.undecided.pop() else { break };
+                drop(arms);
+                let feasible = if self.timeout().is_some_and(|t| self.loop_fork_check_time >= t) {
+                    Err(SymbolicError::SolverUnknown)
+                } else {
+                    let start = Instant::now();
+                    let feasible = self.is_sat_with_state(state, &constraints);
+                    self.loop_fork_check_time += start.elapsed();
+                    feasible
+                };
+                let feasible = match feasible {
+                    // Counts as a fork, so that the bound still ends the loop.
+                    Err(SymbolicError::SolverUnknown) => {
+                        self.defer_solver_unknown();
+                        true
+                    }
+                    feasible => feasible?,
+                };
+                fork.lock().unwrap().feasible += usize::from(feasible);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn handle_log(
@@ -1486,17 +1635,16 @@ impl SymbolicExecutor {
             return Err(SymbolicError::Unsupported("legacy_assertions failed() call"));
         }
 
-        if self.equivalence.is_none() && to == HARDHAT_CONSOLE_ADDRESS {
-            // Forge's console inspector reverts a call it cannot decode. It only sees calls whose
-            // destination is the console address, so DELEGATECALL and CALLCODE run the console's
-            // empty code instead.
-            let error = if matches!(kind, CallKind::Call | CallKind::StaticCall) {
-                let input = in_size.read_from_memory(&mut self.cx, state, in_offset);
-                let input = self.concrete_console_input(state, &input, &in_size)?;
-                console::hh::ConsoleCalls::abi_decode(&input).err()
-            } else {
-                None
-            };
+        // Forge only treats calls whose destination is the console address as console calls, so
+        // DELEGATECALL and CALLCODE run the console's empty code instead, like any other call.
+        if self.equivalence.is_none()
+            && to == HARDHAT_CONSOLE_ADDRESS
+            && matches!(kind, CallKind::Call | CallKind::StaticCall)
+        {
+            // Forge's console inspector reverts a call it cannot decode.
+            let input = in_size.read_from_memory(&mut self.cx, state, in_offset);
+            let input = self.concrete_console_input(state, &input, &in_size)?;
+            let error = console::hh::ConsoleCalls::abi_decode(&input).err();
             state.return_data = match &error {
                 Some(error) => {
                     state.record_cheatcode_revert(&mut self.cx, HARDHAT_CONSOLE_ADDRESS);
@@ -1516,12 +1664,7 @@ impl SymbolicExecutor {
         let calldata = in_size.calldata(&mut self.cx, call_input.clone());
         // `vm.mockFunction` swaps the code that runs, and the concrete inspector matches
         // `vm.expectCall` against that address, so resolve the redirect before observing.
-        let function_mock = if self.function_mock_may_match(executor, state, to, &calldata)? {
-            let callee = self.call_code_account(executor, state, to)?;
-            self.function_mock_target(state, callee, &calldata)?
-        } else {
-            None
-        };
+        let function_mock = self.function_mock(executor, state, to, &calldata)?;
         let code_address = function_mock.unwrap_or(to);
         if !state.expected_calls.is_empty() {
             let concrete_value = self.transfer_value(state, kind, &value);
@@ -1529,9 +1672,9 @@ impl SymbolicExecutor {
                 return Ok(StepOutcome::Failure);
             }
         }
-        let inherited_prank = state.callers();
-        let call_context = (!matches!(kind, CallKind::DelegateCall))
-            .then(|| state.prank_for_next_call(&mut self.cx));
+        let delegates = matches!(kind, CallKind::DelegateCall);
+        let (call_caller, call_caller_word, callee_pranks) =
+            state.prank_next_call(&mut self.cx, delegates);
         // An isolated CALL is its own transaction, so it bumps the caller's nonce even when the
         // call fails. Concrete Forge answers a mocked call before isolating it.
         let isolated =
@@ -1543,7 +1686,6 @@ impl SymbolicExecutor {
             to
         };
         if matches!(kind, CallKind::Call | CallKind::CallCode) {
-            let call_caller = call_context.as_ref().expect("value calls have a call context").0;
             if isolated && !self.has_call_mock(state, code_address, &value, &calldata)? {
                 state.world.increment_nonce(executor, call_caller)?;
             }
@@ -1568,7 +1710,7 @@ impl SymbolicExecutor {
             {
                 let (return_data, reverts) = mock.into_parts();
                 // Unlike the EVM, Forge emits no log for the ether it moves in a mocked call.
-                if !reverts && let Some((call_caller, _, _)) = call_context {
+                if !reverts && matches!(kind, CallKind::Call | CallKind::CallCode) {
                     state.world.transfer(
                         &mut self.cx,
                         executor,
@@ -1590,11 +1732,6 @@ impl SymbolicExecutor {
                 );
             }
         }
-        if matches!(kind, CallKind::DelegateCall) && state.prank.has_active() {
-            return Err(SymbolicError::Unsupported("symbolic prank delegatecall"));
-        }
-        let (call_caller, call_caller_word, pranked_origin) =
-            call_context.unwrap_or_else(|| state.prank_for_next_call(&mut self.cx));
 
         // A call beyond the call depth limit fails before it transfers value or runs
         // any code, including a precompile.
@@ -1845,11 +1982,11 @@ impl SymbolicExecutor {
                 CallKind::DelegateCall => (
                     state.address,
                     state.storage_address,
-                    state.caller,
+                    call_caller,
                     state.callvalue.clone(),
                     state.is_static,
                     state.address_word.clone(),
-                    state.caller_word.clone(),
+                    call_caller_word,
                 ),
                 CallKind::CallCode => (
                     state.address,
@@ -1875,14 +2012,10 @@ impl SymbolicExecutor {
 
         let original_world = state.world.clone();
         let mut child = state.child(frame);
-        child.prank.inherited = inherited_prank;
+        child.pranks = callee_pranks;
         if isolated {
             child.world.start_isolated_transaction();
             child.call_depth_base = child.call_depth;
-        }
-        if let Some((origin, origin_word)) = pranked_origin {
-            child.origin = origin;
-            child.origin_word = origin_word;
         }
         self.apply_call_value_transfer(executor, &mut child, kind, to, call_caller, value)?;
         let outcomes = self.execute_external_call(executor, child, &child_code, used_paths)?;
@@ -2443,8 +2576,10 @@ impl SymbolicExecutor {
         let mut candidates = state.world.symbolic_call_targets(&mut self.cx, executor)?;
         let sends_value = matches!(kind, CallKind::Call | CallKind::CallCode)
             && state.constrained_word(&mut self.cx, &value).is_none_or(|word| !word.is_zero());
-        let pranked_target =
-            state.world.is_pranked_address(&target) || state.prank.mentions_address(&target);
+        let delegates = matches!(kind, CallKind::DelegateCall);
+        let (caller, origin) = state.next_call_prank_words(&mut self.cx, delegates);
+        let pranked_target = state.world.is_pranked_address(&target)
+            || caller.iter().chain(&origin).any(|word| target.symbolic_address_equivalent(word));
         // An equivalence check abstracts a target that is no known contract as one unknown
         // function of the call's inputs, which also covers precompiles and cheatcode addresses.
         if self.equivalence.is_none() {
@@ -2576,10 +2711,7 @@ impl SymbolicExecutor {
                 self.defer_incomplete("mocked or expected symbolic CALL target");
             }
 
-            if matches!(kind, CallKind::DelegateCall) && branch.prank.has_active() {
-                return Err(SymbolicError::Unsupported("symbolic prank delegatecall"));
-            }
-            let (call_caller, _, _) = branch.prank_for_next_call(&mut self.cx);
+            let (call_caller, _, _) = branch.prank_next_call(&mut self.cx, delegates);
             if matches!(kind, CallKind::Call) && branch.starts_isolated_transaction(executor) {
                 branch.world.increment_nonce(executor, call_caller)?;
             }
@@ -3008,6 +3140,68 @@ impl SymbolicExecutor {
             }
         }
         Ok(conditions)
+    }
+
+    /// Applies the mocks and expectations that match the call which starts the frame of `state`.
+    /// Forge's inspector applies them to a call from outside the EVM as to a nested one. Returns a
+    /// path for each feasible combination of matches that does not run a precompile.
+    pub(super) fn apply_root_call_hooks(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: PathState,
+    ) -> Result<Vec<PathState>, SymbolicError> {
+        // Forge calls `failed()` with the cheatcode state from before the test.
+        if state.world.in_legacy_failed_call() {
+            return Ok(vec![state]);
+        }
+        let to = state.address;
+        let has_hooks = !state.expected_calls.is_empty()
+            || !state.call_mocks.is_empty()
+            || !state.function_mocks.is_empty();
+        if !has_hooks && !executor.precompiles.contains(to) {
+            return Ok(vec![state]);
+        }
+        let value = state.callvalue.clone();
+        let calldata = state.calldata.clone();
+        // Only the gas filter of a `vm.expectCall` that may match reads the gas, and rejects it.
+        let gas = SymExpr::gas_left(&mut self.cx, state.next_symbol);
+        let candidates = self.split_symbolic_target_candidate(
+            executor,
+            state,
+            CallKind::Call,
+            to,
+            &value,
+            &gas,
+            &calldata,
+        )?;
+        let mut paths = Vec::with_capacity(candidates.len());
+        for mut state in candidates {
+            let function_mock = self.function_mock(executor, &mut state, to, &calldata)?;
+            let code_address = function_mock.unwrap_or(to);
+            let value = self.transfer_value(&state, CallKind::Call, &value);
+            // A call that exceeds an exact count fails when it ends.
+            self.observe_expected_call(&mut state, code_address, value, &gas, &calldata)?;
+            if let Some(mock) = self.take_call_mock(&mut state, code_address, value, &calldata)? {
+                (state.return_data, state.mock_reverts) = mock.into_parts();
+                state.mocked_code = Some(SymCode::empty(&mut self.cx));
+            } else if executor.precompiles.contains(code_address) {
+                // Only this path ends, as other targets may still have a counterexample.
+                self.defer_incomplete(if is_ethereum_precompile(code_address) {
+                    "symbolic root call to a precompile"
+                } else {
+                    NETWORK_PRECOMPILE_REASON
+                });
+                continue;
+            } else if let Some(mock) = function_mock {
+                // The mocked function uses the storage of `to`, which may have no code itself.
+                let account = SymExpr::constant(&mut self.cx, address_word(to));
+                self.observe_account_storage(executor, &mut state, account)?;
+                // Like the concrete inspector, a mock target's own delegation is not resolved.
+                state.mocked_code = Some(state.world.extcode(&mut self.cx, executor, mock)?);
+            }
+            paths.push(state);
+        }
+        Ok(paths)
     }
 
     pub(super) fn ensure_gas_modeled(&self, expr: &SymExpr) -> Result<(), SymbolicError> {
