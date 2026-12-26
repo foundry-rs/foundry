@@ -400,7 +400,7 @@ contract TimeoutTest is Test {
 Compiler run successful!
 
 Ran 1 test for test/TimeoutTest.t.sol:TimeoutTest
-[PASS] invariant_counter_timeout() (runs: 0, calls: 0, reverts: 0)
+[PASS] invariant_counter_timeout() (runs: [..], calls: [..], reverts: 0)
 ...
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 
