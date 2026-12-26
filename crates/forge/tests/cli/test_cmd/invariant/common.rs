@@ -4485,8 +4485,9 @@ contract InvariantMinimizeTest is Test {
         .stdout_eq(str![[r#"
 ...
 Ran 1 test for test/InvariantMinimize.t.sol:InvariantMinimizeTest
-[FAIL: assertion failed: 1001 != 7]
-	[Sequence] (original: 5, shrunk: 1)
+[FAIL: assertion failed: 5001 != 0]
+	[Sequence] (original: 10, shrunk: 2)
+		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=[test/InvariantMinimize.t.sol:Gate]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=setB(uint256) args=[5001]
 		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=[test/InvariantMinimize.t.sol:Gate]0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f calldata=setA(uint256) args=[1001]
 ...
 "#]]);
@@ -5278,6 +5279,58 @@ contract ForkSwitchTest is Test {
 [FAIL: changed]
 ...
  invariant_balance() (block: 1) (runs: 1, calls: 5, reverts: 0)
+...
+"#]]);
+}
+
+// Only the code of a contract on the fork holds the value that breaks the invariant.
+#[forgetest_init]
+async fn invariant_collects_constants_of_forked_code(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    // Stores 1 in slot 0 if the calldata is 0xc0ffee254729296a.
+    api.anvil_set_code(
+        address!("0x0000000000000000000000000000000000001234"),
+        bytes!("60003567c0ffee254729296a14601157005b600160005500"),
+    )
+    .await
+    .unwrap();
+
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 1000;
+        config.invariant.shrink_run_limit = 0;
+    });
+    prj.add_test(
+        "ForkConstants.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Handler {
+    function open(uint256[32] calldata keys) external {
+        for (uint256 i; i < keys.length; i++) {
+            (bool success,) = address(0x1234).call(abi.encode(keys[i]));
+            require(success);
+        }
+    }
+}
+
+contract ForkConstantsTest is Test {
+    function setUp() public {
+        vm.createSelectFork(vm.envString("INVARIANT_RPC_URL"));
+        targetContract(address(new Handler()));
+    }
+
+    function invariant_closed() public view {
+        require(vm.load(address(0x1234), 0) == 0, "opened");
+    }
+}
+"#,
+    );
+
+    cmd.env("INVARIANT_RPC_URL", handle.http_endpoint());
+    cmd.args(["test", "--fuzz-seed", "1"]).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: opened]
 ...
 "#]]);
 }

@@ -2927,12 +2927,17 @@ impl EthApi<FoundryNetwork> {
     }
 
     async fn inner_raw_transaction(&self, hash: B256) -> Result<Option<Bytes>> {
-        match self.pool.get_transaction(hash) {
-            Some(tx) => Ok(Some(tx.transaction.encoded_2718().into())),
-            None => match self.backend.transaction_by_hash(hash).await? {
-                Some(tx) => encode_rpc_transaction(&tx).map(Some),
-                None => Ok(None),
-            },
+        let pooled = self.pool.get_transaction(hash);
+        // The pool drops a transaction only after its block is stored, so prefer the mined one.
+        // Only local blocks count: the remote may have mined a pooled transaction after the fork.
+        let mined = if pooled.is_some() {
+            self.backend.mined_transaction_by_hash(hash)
+        } else {
+            self.backend.transaction_by_hash(hash).await?
+        };
+        match mined {
+            Some(tx) => encode_rpc_transaction(&tx).map(Some),
+            None => Ok(pooled.map(|tx| tx.transaction.encoded_2718().into())),
         }
     }
 
@@ -4039,8 +4044,10 @@ impl EthApi<FoundryNetwork> {
     /// Handler for ETH RPC call: `eth_getTransactionByHash`
     pub async fn transaction_by_hash(&self, hash: B256) -> Result<Option<AnyRpcTransaction>> {
         rpc_info!("eth_getTransactionByHash");
-        let mut tx =
-            self.pool.get_transaction(hash).map(|pending| self.build_pool_transaction(pending));
+        let mut tx = self
+            .pool
+            .get_transaction(hash)
+            .map(|pending| self.build_mined_or_pool_transaction(pending));
         if tx.is_none() {
             tx = self.backend.transaction_by_hash(hash).await?
         }
@@ -4086,6 +4093,17 @@ impl EthApi<FoundryNetwork> {
         AnyRpcTransaction(WithOtherFields { inner: tx, other })
     }
 
+    /// Builds a pooled transaction, or its mined version if its block is already stored, because
+    /// the pool drops a transaction only after that.
+    fn build_mined_or_pool_transaction(
+        &self,
+        pending: PendingTransaction<FoundryTxEnvelope>,
+    ) -> AnyRpcTransaction {
+        self.backend
+            .mined_transaction_by_hash(*pending.hash())
+            .unwrap_or_else(|| self.build_pool_transaction(pending))
+    }
+
     /// Returns all ready transactions from the local pending pool.
     ///
     /// Handler for ETH RPC call: `eth_pendingTransactions`
@@ -4117,7 +4135,7 @@ impl EthApi<FoundryNetwork> {
                 && *pending_tx.pending_transaction.sender() == sender
             {
                 return Ok(Some(
-                    self.build_pool_transaction(pending_tx.pending_transaction.clone()),
+                    self.build_mined_or_pool_transaction(pending_tx.pending_transaction.clone()),
                 ));
             }
         }
@@ -4218,10 +4236,20 @@ impl EthApi<FoundryNetwork> {
     /// Handler for ETH RPC call: `eth_newFilter`
     pub async fn new_filter(&self, filter: Filter) -> Result<String> {
         rpc_info!("eth_newFilter");
+        // Mining publishes a block and notifies its listeners under the mining lock. Take the
+        // listener and the head under that lock, so a block mined during this call is neither
+        // lost nor reported twice: the historic query covers the blocks up to `best` and the
+        // listener reports each later block. The historic query runs without the lock and reads
+        // the local blocks by height, so a reorg, rollback or `evm_revert` during this call is
+        // not covered.
+        let (blocks, best) = {
+            let _mining = self.backend.lock_mining().await;
+            (self.new_block_notifications(), self.backend.best_number())
+        };
         // Valid future ranges have no historic logs to seed yet.
         let historic = match filter.block_option.get_from_block() {
             Some(BlockNumber::Number(from))
-                if *from > self.backend.best_number()
+                if *from > best
                     && filter.block_option.get_to_block().is_none_or(|to| {
                         to.is_latest() || to.as_number().is_some_and(|to| to >= *from)
                     }) =>
@@ -4234,11 +4262,11 @@ impl EthApi<FoundryNetwork> {
             {
                 vec![]
             }
-            Some(_) => self.backend.logs(filter.clone()).await?,
+            Some(_) => self.backend.logs_at(filter.clone(), best).await?,
             None => vec![],
         };
         let filter = EthFilter::Logs(Box::new(LogsFilter {
-            blocks: self.new_block_notifications(),
+            blocks,
             storage: self.storage_info(),
             filter: FilteredParams::new(Some(filter)),
             historic: Some(historic),
@@ -5353,7 +5381,7 @@ impl EthApi<FoundryNetwork> {
 
         tokio::spawn(async move {
             while let Some(hash) = hashes.next().await {
-                if let Ok(Some(txn)) = this.transaction_by_hash(hash).await
+                if let Ok(Some(txn)) = this.full_pending_transaction(hash).await
                     && tx.send(txn).is_err()
                 {
                     break;
@@ -5376,7 +5404,7 @@ impl EthApi<FoundryNetwork> {
 
         tokio::spawn(async move {
             while let Some(hash) = hashes.next().await {
-                if let Ok(Some(txn)) = this.transaction_by_hash(hash).await
+                if let Ok(Some(txn)) = this.full_pending_transaction(hash).await
                     && tx.send(txn).await.is_err()
                 {
                     break;
@@ -5385,6 +5413,15 @@ impl EthApi<FoundryNetwork> {
         });
 
         rx
+    }
+
+    /// Returns a transaction for the streams of full pending transactions. They show it as pending
+    /// while the pool has it, even if its block is already stored.
+    async fn full_pending_transaction(&self, hash: B256) -> Result<Option<AnyRpcTransaction>> {
+        match self.pool.get_transaction(hash) {
+            Some(pending) => Ok(Some(self.build_pool_transaction(pending))),
+            None => self.backend.transaction_by_hash(hash).await,
+        }
     }
 
     /// Returns a listener for new block receipts.
@@ -6506,7 +6543,7 @@ fn rpc_header(block: AnyRpcBlock) -> WithOtherFields<AnyRpcHeader> {
 mod tests {
     use super::*;
     use crate::{NodeConfig, spawn};
-    use alloy_primitives::bytes;
+    use alloy_primitives::{bytes, keccak256};
     use foundry_evm_core::constants::HARDHAT_CONSOLE_ADDRESS;
     use foundry_evm_hardforks::EthereumHardfork;
 
@@ -6608,6 +6645,30 @@ mod tests {
         let initial = crate::eth::fees::INITIAL_BASE_FEE;
         assert_eq!(api.backend.evm_env().read().block_env.basefee, initial);
         assert_eq!(api.base_fee().unwrap(), Some(U256::from(initial)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_filter_waits_for_active_mining() {
+        let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+        let from = handle.dev_accounts().next().unwrap();
+        // The init code is `PUSH1 0 PUSH1 0 LOG0 STOP`, so the block has one log.
+        let tx = TransactionRequest::default().from(from).with_deploy_code(bytes!("60006000a000"));
+        api.send_transaction(WithOtherFields::new(tx)).await.unwrap();
+
+        // Model an in-flight miner that publishes its block before completing. The filter must
+        // wait for it: a listener taken before the block also gets the block that the historic
+        // query covers, and a head read before the block loses it.
+        let mining = api.backend.lock_mining().await;
+        let mut install = std::pin::pin!(api.new_filter(Filter::new().from_block(0)));
+        assert!(futures::poll!(install.as_mut()).is_pending());
+        api.mine_one_locked(false).await.unwrap();
+        drop(mining);
+
+        let id = install.await.unwrap();
+        let logs = api.logs(Filter::new().from_block(0)).await.unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(api.get_filter_changes(&id).await, ResponseResult::success(logs));
+        assert_eq!(api.get_filter_changes(&id).await, ResponseResult::success(Vec::<Log>::new()));
     }
 
     // Gas estimation runs the call at the highest gas limit, then once per step of a binary
@@ -6868,5 +6929,33 @@ mod tests {
         let BlockchainError::RpcError(error) = error else { panic!("{error}") };
         assert_eq!(error.code, ErrorCode::ServerError(-32002));
         assert_eq!(error.message, "request timed out");
+    }
+
+    // Mining stores a block before the pool drops its transactions.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stored_transactions_are_not_served_from_the_pool() {
+        let (api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+        let from = handle.dev_accounts().next().unwrap();
+        let request = serde_json::json!({ "from": from, "to": from, "blobs": [Blob::ZERO] });
+        let hash = api.send_transaction(serde_json::from_value(request).unwrap()).await.unwrap();
+
+        // Mining on the backend stores the block and leaves the pool as it is.
+        api.backend.mine_block(api.pool.ready_transactions().collect()).await.unwrap();
+        assert!(api.pool.contains(&hash));
+
+        let block_hash = Some(api.backend.best_hash());
+        let tx = api.transaction_by_hash(hash).await.unwrap().unwrap();
+        assert_eq!(tx.block_hash, block_hash);
+        let tx = api.transaction_by_sender_and_nonce(from, U256::ZERO).await.unwrap().unwrap();
+        assert_eq!(tx.block_hash, block_hash);
+        // The pool encodes the transaction with its blobs, which its hash doesn't cover.
+        let raw = api.raw_transaction(hash).await.unwrap().unwrap();
+        assert_eq!(keccak256(raw), hash);
+        // Streams of pending transactions show it as pending. A restored pool announces it again.
+        let mut subscription = api.full_pending_transactions();
+        let mut filter = api.full_pending_transactions_filter();
+        api.pool.restore(api.pool.snapshot());
+        assert_eq!(subscription.recv().await.unwrap().block_hash, None);
+        assert_eq!(filter.recv().await.unwrap().block_hash, None);
     }
 }

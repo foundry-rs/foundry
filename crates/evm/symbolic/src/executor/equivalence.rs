@@ -372,9 +372,10 @@ impl SymbolicExecutor {
                         )?;
                         // Both transactions end before their states are compared, which deletes
                         // the accounts they self-destructed.
+                        let executor = &input.executor;
                         for world in [&mut state_a.world, &mut state_b.world] {
-                            world.burn_deleted_balances(&mut self.cx, &input.executor)?;
-                            world.clear_transaction_scoped_state(&mut self.cx);
+                            world.burn_deleted_balances(&mut self.cx, executor)?;
+                            world.clear_transaction_scoped_state(&mut self.cx, executor);
                         }
                         state_b.constraints.extend(state_a.world.take_account_constraints());
                         state_b.link_account_constraints();
@@ -560,7 +561,7 @@ impl SymbolicExecutor {
         // accounts and must not block alias settlement.
         root.persistent_accounts.clear();
         root.world.set_storage_layout(self.config.storage_layout);
-        root.world.clear_transaction_scoped_state(cx);
+        root.world.clear_transaction_scoped_state(cx, &input.executor);
         if self.equivalence.is_some_and(|mode| mode.unknown_transaction) {
             root.world.enable_unknown_transient_storage();
         }
@@ -636,27 +637,11 @@ impl SymbolicExecutor {
 
         let logs_a = state_a.recorded_logs.clone().unwrap_or_default();
         let logs_b = state_b.recorded_logs.clone().unwrap_or_default();
-        if logs_a.len() != logs_b.len() {
-            return Ok(SymBoolExpr::constant(&mut self.cx, true));
+        let logs_differ = self.logs_mismatch(&logs_a, &logs_b);
+        if logs_differ.as_const() == Some(true) {
+            return Ok(logs_differ);
         }
-        for (log_a, log_b) in logs_a.into_iter().zip(logs_b) {
-            // Unknown code may emit logs too, so calls into it before or after a log differ.
-            if let (Some(left), Some(right)) = (&log_a.unknown_world, &log_b.unknown_world) {
-                let same = SymBoolExpr::eq(&mut self.cx, left.clone(), right.clone());
-                diffs.push(same.not(&mut self.cx));
-            }
-            let (topics_a, len_a, data_a, emitter_a) = log_a.into_parts();
-            let (topics_b, len_b, data_b, emitter_b) = log_b.into_parts();
-            if topics_a.len() != topics_b.len() {
-                return Ok(SymBoolExpr::constant(&mut self.cx, true));
-            }
-            diffs.push(SymBoolExpr::eq(&mut self.cx, emitter_a, emitter_b).not(&mut self.cx));
-            for (topic_a, topic_b) in topics_a.iter().zip(topics_b.iter()) {
-                let same = SymBoolExpr::eq(&mut self.cx, topic_a.clone(), topic_b.clone());
-                diffs.push(same.not(&mut self.cx));
-            }
-            diffs.push(bytes_mismatch(&mut self.cx, (&len_a, &data_a), (&len_b, &data_b)));
-        }
+        diffs.push(logs_differ);
 
         diffs.push(self.world_mismatch(executor, &mut state_a.world, &mut state_b.world)?);
         let left = state_a.world.unknown_world(&mut self.cx);
@@ -720,6 +705,54 @@ impl SymbolicExecutor {
             }
         }
         Ok(SymBoolExpr::or(&mut self.cx, diffs))
+    }
+
+    /// Returns the condition under which two runs emitted different logs. The log of an ether
+    /// transfer (EIP-7708) stands for none where it holds no ether.
+    fn logs_mismatch(
+        &mut self,
+        mut logs_a: &[SymbolicLog],
+        mut logs_b: &[SymbolicLog],
+    ) -> SymBoolExpr {
+        let cx = &mut self.cx;
+        // Equal logs at either end stand for none in both runs or in neither.
+        while let ([log_a, rest_a @ ..], [log_b, rest_b @ ..]) = (logs_a, logs_b)
+            && log_a == log_b
+        {
+            (logs_a, logs_b) = (rest_a, rest_b);
+        }
+        while let ([rest_a @ .., log_a], [rest_b @ .., log_b]) = (logs_a, logs_b)
+            && log_a == log_b
+        {
+            (logs_a, logs_b) = (rest_a, rest_b);
+        }
+        // Each log with whether it was emitted and the number of logs emitted before it.
+        let [(logs_a, count_a), (logs_b, count_b)] = [logs_a, logs_b].map(|logs| {
+            let mut count = SymExpr::zero(cx);
+            let logs = logs
+                .iter()
+                .map(|log| {
+                    let emitted = log.is_absent(cx).not(cx);
+                    let one = SymExpr::bool_word(cx, emitted.clone());
+                    let next = SymExpr::binop(cx, SymBinOp::Add, count.clone(), one);
+                    (log, emitted, std::mem::replace(&mut count, next))
+                })
+                .collect::<Vec<_>>();
+            (logs, count)
+        });
+        // The runs differ in the number of their logs, or in two logs at the same position.
+        let mut diffs = vec![SymBoolExpr::eq(cx, count_a, count_b).not(cx)];
+        for (log_a, emitted_a, before_a) in &logs_a {
+            for (log_b, emitted_b, before_b) in &logs_b {
+                let paired = SymBoolExpr::eq(cx, before_a.clone(), before_b.clone());
+                if paired.as_const() != Some(false) {
+                    let differ = log_mismatch(cx, log_a, log_b);
+                    let conditions = vec![emitted_a.clone(), emitted_b.clone(), paired, differ];
+                    diffs.push(SymBoolExpr::and(cx, conditions));
+                }
+            }
+        }
+        SymBoolExpr::or(cx, diffs)
     }
 
     /// Abstracts a call into unknown code: its success, return data and, for a state-changing
@@ -822,6 +855,16 @@ impl SymbolicExecutor {
             let zero = SymExpr::zero(cx);
             let moved = SymExpr::ite(cx, failed, zero, value.clone());
             let caller_word = state.world.word_for_address(cx, caller).address_operand(cx);
+            if to != caller
+                && state.observes_transfer_logs(executor)
+                && moved.as_const() != Some(U256::ZERO)
+            {
+                // A failed call moves no ether, so its log stands for none.
+                let mut log =
+                    SymbolicLog::transfer(cx, caller_word.clone(), target.clone(), moved.clone());
+                log.unknown_world = Some(world.clone());
+                state.record_log(log);
+            }
             state.world.change_balance(cx, &caller_word, SymBinOp::Sub, moved.clone());
             state.world.change_balance(cx, &target, SymBinOp::Add, moved);
             state.world.change_balance(cx, &caller_word, SymBinOp::Add, ether_in.clone());
@@ -1349,6 +1392,27 @@ fn union<T: PartialEq>(mut left: Vec<T>, right: Vec<T>) -> Vec<T> {
         }
     }
     left
+}
+
+/// Returns the condition under which two logs differ.
+fn log_mismatch(cx: &mut SymCx, log_a: &SymbolicLog, log_b: &SymbolicLog) -> SymBoolExpr {
+    let (topics_a, len_a, data_a, emitter_a) = log_a.clone().into_parts();
+    let (topics_b, len_b, data_b, emitter_b) = log_b.clone().into_parts();
+    if topics_a.len() != topics_b.len() {
+        return SymBoolExpr::constant(cx, true);
+    }
+    let mut diffs = vec![
+        SymBoolExpr::eq(cx, emitter_a, emitter_b).not(cx),
+        bytes_mismatch(cx, (&len_a, &data_a), (&len_b, &data_b)),
+    ];
+    // Unknown code may emit logs too, so calls into it before or after a log differ.
+    if let (Some(left), Some(right)) = (&log_a.unknown_world, &log_b.unknown_world) {
+        diffs.push(SymBoolExpr::eq(cx, left.clone(), right.clone()).not(cx));
+    }
+    for (topic_a, topic_b) in topics_a.iter().zip(topics_b.iter()) {
+        diffs.push(SymBoolExpr::eq(cx, topic_a.clone(), topic_b.clone()).not(cx));
+    }
+    SymBoolExpr::or(cx, diffs)
 }
 
 /// Returns the condition under which two byte buffers differ in length or in a byte in range.

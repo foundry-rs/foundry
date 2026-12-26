@@ -42,7 +42,7 @@ use std::{
     ops::{ControlFlow, Deref, DerefMut},
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -361,6 +361,9 @@ pub struct SymbolicInvariantRunInput<'a> {
     pub excluded_senders: Vec<Address>,
     /// Maximum number of sequence calls to execute.
     pub depth: usize,
+    /// Minimum number of calls after which a run can end. The checks at the end of a run apply to
+    /// every sequence of at least this many calls, and always to those of `depth` calls.
+    pub min_depth: usize,
     /// Concrete invariant check interval. `0` means only check at sequence end.
     pub check_interval: u32,
     /// Whether ordinary target-call reverts should be reported as failures.
@@ -624,6 +627,10 @@ pub struct SymbolicStats {
     /// Number of raced queries whose `unsat` came from the integer encoding.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub int_encoding_unsat: usize,
+    /// Whether a `bytes`, `string` or array value only had the length
+    /// `symbolic.default_dynamic_length`, because no other setting covers it.
+    #[serde(skip)]
+    pub used_default_length: bool,
 }
 
 /// SMT-LIB-backed symbolic executor.
@@ -649,6 +656,8 @@ pub struct SymbolicExecutor {
     /// when a call's inputs and ordinal provably match.
     equivalence_side_a_calls: Option<Arc<[runtime::UnknownCall]>>,
     loop_merge: executor::LoopMerge,
+    /// The paths that `symbolic.loop` dropped.
+    cut_loops: Vec<runtime::CutLoop>,
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
     unwritten_storage_counterexample: Option<SymbolicRunResult>,

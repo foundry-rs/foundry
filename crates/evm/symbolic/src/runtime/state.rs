@@ -1,7 +1,8 @@
 use super::*;
 use alloy_sol_types::{Revert, SolError};
 use evm2::{
-    evm::AccountInfo,
+    constants::EIP7708_TRANSFER_TOPIC,
+    evm::{AccountInfo, SYSTEM_ADDRESS},
     interpreter::{InstrStop, gas::CALL_STIPEND},
 };
 use foundry_common::contracts::ContractsByArtifact;
@@ -729,8 +730,8 @@ pub(crate) struct PathState {
     branch_target: Option<SymbolicBranchTarget>,
     branch_target_reached: bool,
     needs_feasibility_check: bool,
-    /// Backward jumps taken per destination and return addresses on the stack.
-    pub(crate) loop_jumps: HashMap<(usize, Vec<usize>), u32>,
+    /// What `symbolic.loop` needs to know about this path in its call.
+    pub(crate) loops: PathLoops,
     pub(crate) expected_revert: Option<ExpectedRevert>,
     /// Whether a calling frame has a pending `vm.expectRevert`, which Forge tracks globally, so
     /// this frame cannot set another. Storage hook callbacks start without it, as Forge sets the
@@ -844,7 +845,7 @@ impl PathState {
             branch_target: None,
             branch_target_reached: false,
             needs_feasibility_check: false,
-            loop_jumps: HashMap::default(),
+            loops: PathLoops::default(),
             expected_revert: None,
             outer_expected_revert: false,
             first_failed_callee: None,
@@ -1049,7 +1050,7 @@ impl PathState {
         // A prank changes the call being entered; calls made by the callee use normal EVM caller
         // semantics unless the callee sets its own prank.
         child.prank = SymbolicPrank::default();
-        child.loop_jumps.clear();
+        child.loops = PathLoops::default();
         child.outer_expected_revert = self.outer_expected_revert || self.expected_revert.is_some();
         child.expected_revert = None;
         child.first_failed_callee = None;
@@ -1067,6 +1068,24 @@ impl PathState {
     /// Returns whether a CALL or CREATE issued by this frame exceeds the call depth limit.
     pub(crate) const fn at_call_depth_limit(&self) -> bool {
         self.call_depth - self.call_depth_base >= CALL_DEPTH_LIMIT as usize
+    }
+
+    /// Returns the program counter with the return addresses on the stack, so an internal function
+    /// called from different sites does not count as one loop. Each address counts once, so the
+    /// return address a recursive call pushes again keeps the key and recursion stays bounded.
+    pub(crate) fn loop_key(&self, code: &SymCode) -> (usize, Vec<usize>) {
+        let mut return_pcs = Vec::new();
+        for pc in self
+            .stack
+            .iter()
+            .filter_map(|word| word.as_const().and_then(|word| usize::try_from(word).ok()))
+            .filter(|pc| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
+        {
+            if !return_pcs.contains(&pc) {
+                return_pcs.push(pc);
+            }
+        }
+        (self.pc, return_pcs)
     }
 
     pub(crate) fn storage_hook_child(&self, frame: CallFrame) -> Self {
@@ -1091,7 +1110,10 @@ impl PathState {
     /// deferred feasibility check is sound because `self.constraints` and
     /// `self.needs_feasibility_check` stay intact, so unsatisfiable paths are still discarded.
     pub(crate) fn load_memory_word(&mut self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
-        let bytes = self.frame.memory.load_word_bytes_offset(cx, offset);
+        let minimum_offset = self.lower_bound_usize(&offset);
+        let maximum_offset = self.upper_bound_usize(cx, &offset);
+        let bytes =
+            self.frame.memory.load_word_bytes_offset(cx, offset, minimum_offset, maximum_offset);
         if let Some(word) = bytes.try_word_at(cx, 0) {
             return word;
         }
@@ -1119,6 +1141,7 @@ impl PathState {
         dest: SymExpr,
         size: &BoundedCopySize,
     ) -> Result<(), SymbolicError> {
+        let dest = self.memory_offset(cx, dest);
         let CallFrame { memory, return_data, .. } = &mut self.frame;
         memory.copy_call_output_offset(cx, dest, size, return_data)
     }
@@ -1133,6 +1156,16 @@ impl PathState {
         expr: &SymExpr,
     ) -> Option<Result<usize, U256>> {
         self.constrained_word(cx, expr).map(|value| usize::try_from(value).map_err(|_| value))
+    }
+
+    /// Returns the memory offset `word` with the bounds that this path puts on it.
+    ///
+    /// Without an upper bound, the positions after `word` may wrap around to zero, which only a
+    /// range of size zero allows, so there is no lower bound either.
+    pub(crate) fn memory_offset(&self, cx: &mut SymCx, word: SymExpr) -> MemoryOffset {
+        let maximum = self.upper_bound_usize(cx, &word);
+        let minimum = maximum.map_or(0, |_| self.lower_bound_usize(&word));
+        MemoryOffset { word, minimum, maximum }
     }
 
     pub(crate) fn upper_bound_usize(&self, _cx: &mut SymCx, expr: &SymExpr) -> Option<usize> {
@@ -1393,6 +1426,18 @@ impl PathState {
         }
     }
 
+    /// Records the revert of a cheatcode or console call to `callee`, which can be the reverter of
+    /// a pending `vm.expectRevert` or `vm.assumeNoRevert`, including one this frame set.
+    pub(crate) fn record_cheatcode_revert(&mut self, cx: &mut SymCx, callee: Address) {
+        let word = SymExpr::constant(cx, address_word(callee));
+        self.first_failed_callee.get_or_insert_with(|| word.clone());
+        self.first_reverted_callee.get_or_insert_with(|| word.clone());
+        self.reverter.get_or_insert(callee);
+        if let Some(assumption) = &mut self.assume_no_revert_next_call {
+            assumption.reverted_by.get_or_insert(word);
+        }
+    }
+
     pub(crate) fn take_reverted_top_level_effects(&mut self, mut reverted: Self) {
         let recorded_logs_len = self.recorded_logs.as_ref().map_or(0, Vec::len);
         let recorded_logs_generation = self.recorded_logs_generation;
@@ -1417,6 +1462,101 @@ impl PathState {
             self.root_pranks.insert(reverted.frame.address, reverted.prank);
         }
         self.prank = self.root_pranks.remove(&self.frame.address).unwrap_or_default();
+    }
+
+    /// Returns whether a reverted top-level call that led from `before` to this state left
+    /// anything behind that a later call or check can observe.
+    ///
+    /// If not, a concrete sequence reaches the same state without the call, so whatever can follow
+    /// here can also follow `before`. All fields are listed, so that a new one has to be sorted in.
+    pub(crate) fn reverted_call_changed_state(&self, before: &Self) -> bool {
+        let Self {
+            block,
+            gas_price,
+            world,
+            prank,
+            root_pranks,
+            recorded_logs,
+            access_record,
+            assertion_failed,
+            state_snapshot_failure,
+            expected_revert,
+            assume_no_revert_next_call,
+            expected_calls,
+            expected_creates,
+            call_mocks,
+            function_mocks,
+            persistent_accounts,
+            wallets,
+            labels,
+            symbolic_labels,
+            storage_load_hooks,
+            storage_store_hooks,
+            mapping_storage_store_hooks,
+            // Only matter to an expectation that is pending, which counts as a change below.
+            first_failed_callee: _,
+            first_reverted_callee: _,
+            // Conditions of the path, and values that are free to differ in every call.
+            constraints: _,
+            witness: _,
+            witness_preferences: _,
+            next_symbol: _,
+            svm_returns: _,
+            random_returns: _,
+            recorded_logs_generation: _,
+            // A reverted call does not hand these on, or the next call starts without them.
+            expected_emits: _,
+            depth: _,
+            call_depth: _,
+            call_depth_base: _,
+            origin: _,
+            origin_word: _,
+            ffi_enabled: _,
+            frame: _,
+            root_calldata: _,
+            invariant_predicate: _,
+            corpus_seed_models: _,
+            branch_target: _,
+            branch_target_reached: _,
+            needs_feasibility_check: _,
+            loops: _,
+            outer_expected_revert: _,
+            test_revert_expected: _,
+            skip_payloads: _,
+            memory_halt_pc: _,
+            mapping_hook_keccak_preimages: _,
+            storage_hook_active: _,
+            pending_storage_hook_revert: _,
+            persistent_writes: _,
+            // Only fuzz tests and equivalence checks use these.
+            reverter: _,
+            unknown_calls: _,
+            reads_origin: _,
+        } = self;
+        expected_revert.is_some()
+            || assume_no_revert_next_call.is_some()
+            || before.expected_revert.is_some()
+            || before.assume_no_revert_next_call.is_some()
+            || block.changed_for_next_call(&before.block)
+            || *gas_price != before.gas_price
+            || *prank != before.prank
+            || *root_pranks != before.root_pranks
+            || *recorded_logs != before.recorded_logs
+            || *access_record != before.access_record
+            || *assertion_failed != before.assertion_failed
+            || *state_snapshot_failure != before.state_snapshot_failure
+            || *expected_calls != before.expected_calls
+            || *expected_creates != before.expected_creates
+            || *call_mocks != before.call_mocks
+            || *function_mocks != before.function_mocks
+            || *persistent_accounts != before.persistent_accounts
+            || *wallets != before.wallets
+            || *labels != before.labels
+            || *symbolic_labels != before.symbolic_labels
+            || *storage_load_hooks != before.storage_load_hooks
+            || *storage_store_hooks != before.storage_store_hooks
+            || *mapping_storage_store_hooks != before.mapping_storage_store_hooks
+            || world.reverted_call_changed_state(&before.world)
     }
 
     /// Returns `true` if the path can be materialized into a replayable corpus seed.
@@ -2473,6 +2613,14 @@ impl PathState {
         }
     }
 
+    /// Returns whether an ether transfer emits a log (EIP-7708) that this path observes, as
+    /// recorded logs and a pending `vm.expectEmit` that it may fill or match do.
+    pub(crate) fn observes_transfer_logs(&self, executor: &ExecutorView<'_>) -> bool {
+        executor.spec_id >= SpecId::AMSTERDAM
+            && (self.recorded_logs.is_some()
+                || self.expected_emits.iter().any(ExpectedEmit::may_observe_transfer_log))
+    }
+
     pub(crate) fn record_sload(&mut self, address: Address, slot: SymExpr) {
         if let Some(record) = self.access_record.as_mut().filter(|record| !record.stopped) {
             record.read(address, slot);
@@ -2795,6 +2943,25 @@ impl SymbolicLog {
         emitter: SymExpr,
     ) -> Self {
         Self { topics: topics.into(), data_len, data, emitter, unknown_world: None }
+    }
+
+    /// Returns the log of an ether transfer (EIP-7708).
+    pub(crate) fn transfer(cx: &mut SymCx, from: SymExpr, to: SymExpr, value: SymExpr) -> Self {
+        let topic = SymExpr::constant(cx, EIP7708_TRANSFER_TOPIC.into());
+        let topics = vec![topic, from.address_operand(cx), to.address_operand(cx)];
+        let data_len = SymExpr::constant(cx, U256::from(32));
+        let emitter = SymExpr::constant(cx, address_word(SYSTEM_ADDRESS));
+        Self::new(topics, data_len, SymBytes::word(cx, value), emitter)
+    }
+
+    /// Returns the condition under which this is the log of a transfer of no ether, which emits
+    /// none.
+    pub(crate) fn is_absent(&self, cx: &mut SymCx) -> SymBoolExpr {
+        if self.emitter.as_const() != Some(address_word(SYSTEM_ADDRESS)) {
+            return SymBoolExpr::constant(cx, false);
+        }
+        let value = self.data.word_at(cx, 0);
+        SymBoolExpr::eq_word_const(cx, &value, U256::ZERO)
     }
 
     pub(crate) fn into_parts(self) -> (Arc<[SymExpr]>, SymExpr, SymBytes, SymExpr) {
@@ -3173,7 +3340,7 @@ pub(crate) fn register_expected_call(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CallMock {
     pub(crate) callee: SymExpr,
     value: Option<U256>,
@@ -3398,6 +3565,21 @@ impl ExpectedEmit {
         self.found
     }
 
+    /// Returns whether the log of an ether transfer (EIP-7708) may fill the template or match it.
+    /// A log that does neither changes nothing.
+    fn may_observe_transfer_log(&self) -> bool {
+        if self.found {
+            return false;
+        }
+        let Some(template) = &self.template else { return true };
+        let topic = template.topics.first().and_then(SymExpr::as_const);
+        let emitter = self.emitter.as_ref().and_then(SymExpr::as_const);
+        template.topics.len() == 3
+            && (!self.checks.topics[0]
+                || topic.is_none_or(|topic| B256::from(topic) == EIP7708_TRANSFER_TOPIC))
+            && emitter.is_none_or(|emitter| word_to_address(emitter) == SYSTEM_ADDRESS)
+    }
+
     pub(crate) fn match_condition(
         &self,
         cx: &mut SymCx,
@@ -3549,6 +3731,107 @@ impl CallFrame {
             return_data: SymReturnData::empty(cx),
         }
     }
+}
+
+/// The loops of a path in its call, recorded only for `symbolic.loop`. Steps are values of
+/// [`PathState::depth`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PathLoops {
+    /// For each step after which more than one path went on, what these paths ran.
+    pub(crate) forks: Vec<Arc<Mutex<ForkCoverage>>>,
+    /// Backward jumps taken per [`PathState::loop_key`] of the destination.
+    pub(crate) jumps: HashMap<(usize, Vec<usize>), LoopJumps>,
+    /// The step of the last visit per [`PathState::loop_key`] of a `JUMPDEST` and the number of
+    /// `forks` before it.
+    pub(crate) jumpdests: HashMap<(usize, Vec<usize>), (usize, usize)>,
+    /// The last step at which the path took each arm of a `JUMPI`, by its program counter and
+    /// whether it jumped, and the program counter of the arm. The step is zero for an arm that
+    /// the path did not take.
+    pub(crate) arms: HashMap<(usize, bool), (usize, usize)>,
+}
+
+impl PathLoops {
+    /// Records that the `JUMPI` at `pc` took one of its arms, which start at `dest` and after it.
+    pub(crate) fn take_arm(&mut self, step: usize, pc: usize, dest: usize, jumped: bool) {
+        for (arm, start) in [(true, dest), (false, pc + 1)] {
+            let (last, _) = self.arms.entry((pc, arm)).or_insert((0, start));
+            if arm == jumped {
+                *last = step;
+            }
+        }
+    }
+
+    /// Records for the paths that parted from this one which arms it took and, if it `completed`
+    /// its call, that it did. A loop that it ran past `symbolic.loop` shows nothing about the
+    /// paths that parted from it in that loop.
+    pub(crate) fn leave(&self, completed: bool) {
+        let past_bound = self
+            .jumps
+            .values()
+            .map(|jumps| jumps.first_forks..jumps.forks_past_bound)
+            .filter(|forks| !forks.is_empty())
+            .collect::<Vec<_>>();
+        for (index, fork) in self.forks.iter().enumerate() {
+            if past_bound.iter().any(|forks| forks.contains(&index)) {
+                continue;
+            }
+            let mut fork = fork.lock().unwrap();
+            fork.completed |= completed;
+            for (&arm, &(step, _)) in &self.arms {
+                let last = fork.arms.entry(arm).or_default();
+                *last = step.max(*last);
+            }
+        }
+    }
+}
+
+/// What the paths that went on from a fork ran before their call ended.
+#[derive(Debug, Default)]
+pub(crate) struct ForkCoverage {
+    /// Whether one of them completed the call without reverting.
+    completed: bool,
+    /// The last step at which one of them took each arm of a `JUMPI`.
+    arms: HashMap<(usize, bool), usize>,
+}
+
+/// A path that `symbolic.loop` dropped.
+#[derive(Debug)]
+pub(crate) struct CutLoop {
+    /// Its forks since the first iteration of the loop.
+    pub(crate) forks: Vec<Arc<Mutex<ForkCoverage>>>,
+    /// The step at which it entered the loop.
+    pub(crate) first_step: usize,
+    /// The arms of the `JUMPI`s in the loop that it did not take, without those that only revert.
+    pub(crate) untaken_arms: Vec<(usize, bool)>,
+}
+
+impl CutLoop {
+    /// Returns whether paths that parted from the dropped one in the loop completed the call and
+    /// took every arm that it did not, so that all code in and behind the loop ran.
+    pub(crate) fn is_covered(&self) -> bool {
+        self.forks.iter().any(|fork| fork.lock().unwrap().completed)
+            && self.untaken_arms.iter().all(|arm| {
+                self.forks.iter().any(|fork| {
+                    fork.lock().unwrap().arms.get(arm).is_some_and(|&step| step > self.first_step)
+                })
+            })
+    }
+}
+
+/// Backward jumps of a path to one destination.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LoopJumps {
+    /// The step at which the path entered the loop.
+    pub(crate) first_step: usize,
+    pub(crate) total: u32,
+    /// Jumps that count against `symbolic.loop`.
+    pub(crate) count: u32,
+    /// Number of the path's `forks` at the last of them.
+    pub(crate) forks: usize,
+    /// Number of the path's `forks` at the first jump.
+    pub(crate) first_forks: usize,
+    /// Number of the path's `forks` at the last jump beyond `symbolic.loop`.
+    pub(crate) forks_past_bound: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -3894,10 +4177,10 @@ pub(crate) struct SymbolicWorld {
 }
 
 impl SymbolicWorldState {
-    /// Deletes the accounts that self-destructed in the transaction that just ended.
-    fn apply_pending_selfdestructs(&mut self, cx: &mut SymCx) {
+    /// Deletes the accounts that self-destructed in the transaction that just ended. From
+    /// Amsterdam onward they keep the balance they still hold (EIP-8246).
+    fn apply_pending_selfdestructs(&mut self, cx: &mut SymCx, executor: &ExecutorView<'_>) {
         for address in std::mem::take(&mut self.pending_selfdestructs) {
-            self.balances.insert(address, SymExpr::zero(cx));
             self.nonces.insert(address, 0);
             self.code_cache.insert(address, SymCode::empty(cx));
             self.written_code.insert(address);
@@ -3905,8 +4188,11 @@ impl SymbolicWorldState {
             self.transient_storage.retain(|write| write.address != address);
             // A deleted account reads zero storage like a fresh one.
             self.created_accounts.insert(address);
-            self.existing_accounts.remove(&address);
-            self.destroyed_accounts.insert(address);
+            if executor.spec_id < SpecId::AMSTERDAM {
+                self.balances.insert(address, SymExpr::zero(cx));
+                self.existing_accounts.remove(&address);
+                self.destroyed_accounts.insert(address);
+            }
         }
     }
 }
@@ -4151,10 +4437,14 @@ impl SymbolicWorld {
     }
 
     /// Clears transaction-scoped state at a top-level call boundary.
-    pub(crate) fn clear_transaction_scoped_state(&mut self, cx: &mut SymCx) {
+    pub(crate) fn clear_transaction_scoped_state(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) {
         self.start_journal_generation();
         let state = Arc::make_mut(&mut self.state);
-        state.apply_pending_selfdestructs(cx);
+        state.apply_pending_selfdestructs(cx, executor);
         self.start_top_level_transaction();
         for snapshot in self.snapshots.values_mut() {
             snapshot.transaction = None;
@@ -4996,6 +5286,104 @@ impl SymbolicWorld {
         self.next_snapshot_id = other.next_snapshot_id;
         self.backend_snapshots = std::mem::take(&mut other.backend_snapshots);
         self.storage_snapshots = std::mem::take(&mut other.storage_snapshots);
+    }
+
+    /// Returns whether a reverted top-level call that led from `before` to this world left
+    /// anything behind, like [`PathState::reverted_call_changed_state`].
+    fn reverted_call_changed_state(&self, before: &Self) -> bool {
+        let Self {
+            state,
+            snapshots,
+            next_snapshot_id,
+            backend_snapshots,
+            storage_snapshots,
+            // Numbers of transactions, which end with the call.
+            transaction: _,
+            caller_transaction: _,
+            // Conditions of the path, and context of a read or check that is over.
+            slot_symbol_links: _,
+            unaliased_slot_preferences: _,
+            account_constraints: _,
+            symbolic_account_guard: _,
+            untracked_value: _,
+            legacy_failed_target: _,
+            legacy_failed_unmodeled: _,
+        } = self;
+        let SymbolicWorldState {
+            storage,
+            transient_storage,
+            created_accounts,
+            current_transaction_created_accounts,
+            balances,
+            code_cache,
+            written_code,
+            nonces,
+            existing_accounts,
+            destroyed_accounts,
+            pending_selfdestructs,
+            arbitrary_storage_accounts,
+            arbitrary_storage_test_accounts,
+            arbitrary_storage_copies,
+            arbitrary_storage_all,
+            explicit_slots,
+            untracked_slots,
+            drawn_slots,
+            cached_slots,
+            eip2935_history_unknown,
+            cooled_slots,
+            // The next call starts without them.
+            loaded_slots: _,
+            // Only equivalence checks use these.
+            initial_balances: _,
+            balance_changes: _,
+            unknown_transient_storage: _,
+            // Modes that a run keeps.
+            zero_init_symbolic_storage: _,
+            symbolic_accounts: _,
+            // What the run read and learned, which does not change the state.
+            state_reads: _,
+            code_write_history: _,
+            symbolic_key_base_reads: _,
+            symbolic_base_read_accounts: _,
+            symbolic_code_accounts: _,
+            symbolic_codehash_accounts: _,
+            unknown_account_changes: _,
+            non_empty_nonce_words: _,
+            origin_word: _,
+            symbolic_address_aliases: _,
+            symbolic_address_equivalences: _,
+            pranked_symbolic_addresses: _,
+            guarded_symbolic_addresses: _,
+            replay_storage_slots: _,
+            replay_symbolic_storage_keys: _,
+            concrete_slot_symbols: _,
+            journal_generation: _,
+        } = &**state;
+        *next_snapshot_id != before.next_snapshot_id
+            || snapshots.len() != before.snapshots.len()
+            || *backend_snapshots != before.backend_snapshots
+            || storage_snapshots.len() != before.storage_snapshots.len()
+            || *storage != before.storage
+            || *transient_storage != before.transient_storage
+            || *created_accounts != before.created_accounts
+            || *current_transaction_created_accounts != before.current_transaction_created_accounts
+            || *balances != before.balances
+            || *written_code != before.written_code
+            || written_code.iter().any(|a| code_cache.get(a) != before.code_cache.get(a))
+            || *nonces != before.nonces
+            || *existing_accounts != before.existing_accounts
+            || *destroyed_accounts != before.destroyed_accounts
+            || *pending_selfdestructs != before.pending_selfdestructs
+            || *arbitrary_storage_accounts != before.arbitrary_storage_accounts
+            || *arbitrary_storage_test_accounts != before.arbitrary_storage_test_accounts
+            || *arbitrary_storage_copies != before.arbitrary_storage_copies
+            || *arbitrary_storage_all != before.arbitrary_storage_all
+            || *explicit_slots != before.explicit_slots
+            || *untracked_slots != before.untracked_slots
+            || *drawn_slots != before.drawn_slots
+            || *cached_slots != before.cached_slots
+            || *eip2935_history_unknown != before.eip2935_history_unknown
+            || *cooled_slots != before.cooled_slots
     }
 
     /// Returns whether `id` is a snapshot the backend held when the run started.
@@ -5944,20 +6332,22 @@ impl SymbolicWorld {
     }
 
     /// Burns the ether that accounts of an equivalence check got after they self-destructed, which
-    /// the end of the transaction deletes with them.
+    /// the end of the transaction deletes with them until Amsterdam (EIP-8246).
     pub(crate) fn burn_deleted_balances(
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
     ) -> Result<(), SymbolicError> {
-        for address in self.pending_selfdestructs.clone() {
-            self.burn_balance(cx, executor, address)?;
+        if executor.spec_id < SpecId::AMSTERDAM {
+            for address in self.pending_selfdestructs.clone() {
+                self.burn_balance(cx, executor, address)?;
+            }
         }
         Ok(())
     }
 
-    /// Implements `SELFDESTRUCT` in an equivalence check. An account that the transaction
-    /// `deletes` loses its ether even when it is its own beneficiary.
+    /// Implements `SELFDESTRUCT` in an equivalence check. Until Amsterdam, an account that the
+    /// transaction `deletes` loses its ether even when it is its own beneficiary (EIP-8246).
     pub(crate) fn equivalence_selfdestruct(
         &mut self,
         cx: &mut SymCx,
@@ -5969,11 +6359,13 @@ impl SymbolicWorld {
         let word = self.word_for_address(cx, address);
         let balance = self.equivalence_balance(cx, executor, &word)?;
         self.change_balance(cx, beneficiary, SymBinOp::Add, balance.clone());
-        if deletes {
+        if deletes && executor.spec_id < SpecId::AMSTERDAM {
             self.burn_balance(cx, executor, address)?;
-            Arc::make_mut(&mut self.state).pending_selfdestructs.insert(address);
         } else {
             self.change_balance(cx, &word, SymBinOp::Sub, balance);
+        }
+        if deletes {
+            Arc::make_mut(&mut self.state).pending_selfdestructs.insert(address);
         }
         Ok(())
     }
@@ -6143,10 +6535,13 @@ impl SymbolicWorld {
         address: Address,
         beneficiary: Address,
     ) -> Result<(), SymbolicError> {
-        self.send_selfdestruct_balance(cx, executor, address, beneficiary)?;
+        let sent = self.send_selfdestruct_balance(cx, executor, address, beneficiary)?;
         let zero = SymExpr::zero(cx);
         let state = Arc::make_mut(&mut self.state);
-        state.balances.insert(address, zero);
+        // A contract that is its own beneficiary burns its balance until Amsterdam (EIP-8246).
+        if sent || executor.spec_id < SpecId::AMSTERDAM {
+            state.balances.insert(address, zero);
+        }
         state.pending_selfdestructs.insert(address);
         Ok(())
     }
@@ -7091,7 +7486,7 @@ fn move_account_member(set: &mut HashSet<Address>, from: Address, to: Option<Add
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SymbolicBlock {
     pub(crate) chain_id: SymExpr,
     pub(crate) coinbase: Address,
@@ -7112,6 +7507,12 @@ pub(crate) struct SymbolicBlock {
 }
 
 impl SymbolicBlock {
+    /// Returns whether a call that starts here runs in another environment than one that starts in
+    /// `before`. Each call starts without the block hashes set in an earlier one.
+    fn changed_for_next_call(&self, before: &Self) -> bool {
+        Self { block_hashes: before.block_hashes.clone(), ..self.clone() } != *before
+    }
+
     pub(crate) fn new(cx: &mut SymCx) -> Self {
         Self {
             chain_id: SymExpr::one(cx),

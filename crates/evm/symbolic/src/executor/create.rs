@@ -167,7 +167,7 @@ impl SymbolicExecutor {
         {
             state.memory.read_bytes(&mut self.cx, offset, *len)
         } else {
-            size.read_from_memory(&mut self.cx, &state.memory, offset)
+            size.read_from_memory(&mut self.cx, state, offset)
         };
         let size = size.size_word(&mut self.cx);
         let initcode = SymCode::with_size_word(&mut self.cx, bytes, size);
@@ -299,7 +299,8 @@ impl SymbolicExecutor {
         }
         child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.world.set_nonce(created, 1);
-        child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
+        child.world.transfer(&mut self.cx, executor, creator, created, value.clone(), false)?;
+        self.log_transfer(executor, &mut child, creator, created, value)?;
 
         let outcomes = self.execute_external_call(executor, child, &initcode, used_paths)?;
         if outcomes.is_empty() {

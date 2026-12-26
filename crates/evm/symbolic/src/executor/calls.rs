@@ -155,7 +155,7 @@ impl SymbolicExecutor {
         in_size.expand_memory(&mut self.cx, &mut state.memory, in_offset.clone());
         out_size.expand_memory(&mut self.cx, &mut state.memory, out_offset.clone());
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
+        let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());
         // Gas is not modeled, so calldata derived from `GAS` / `gasleft()` must fail closed instead
         // of handing the callee a fabricated gas value.
         if !self.symbolic_gas() && call_input.contains_gasleft(&mut self.cx) {
@@ -606,6 +606,81 @@ impl SymbolicExecutor {
         Ok(true)
     }
 
+    /// Returns a concrete call input that Forge's console decodes or rejects like `input`, which
+    /// is `size` bytes long.
+    ///
+    /// The console rejects an unknown selector whatever follows it. Symbolic arguments of a known
+    /// function are assumed to be encoded correctly, so zeros stand for their symbolic bytes, which
+    /// decode unless the input is too short for the function.
+    fn concrete_console_input(
+        &mut self,
+        state: &mut PathState,
+        input: &SymBytes,
+        size: &BoundedCopySize,
+    ) -> Result<Vec<u8>, SymbolicError> {
+        let mut concrete = match input.concrete_bytes(&mut self.cx, "symbolic console input") {
+            Ok(input) => input,
+            Err(_) => {
+                // The size decides below how much of the input the console sees.
+                let input = input.without_size();
+                let selector = input.right_aligned_word(&mut self.cx, 0, 4);
+                let selector = match self.constrained_word_with_solver(state, &selector)? {
+                    Some(selector) => selector,
+                    None => {
+                        // Few selectors name a console function, so the path follows the revert.
+                        // Zero names none.
+                        self.defer_incomplete("symbolic console selector");
+                        U256::ZERO
+                    }
+                };
+                let mut concrete = Vec::with_capacity(input.len());
+                for offset in 0..input.len() {
+                    let byte = input.byte(&mut self.cx, offset);
+                    let mut known = byte.as_const();
+                    // Solidity copies the input with its size before the call, so a byte can be
+                    // constant only where the console sees it.
+                    if let BoundedCopySize::Symbolic { size, .. } = size
+                        && known.is_none()
+                    {
+                        let offset = SymExpr::constant(&mut self.cx, U256::from(offset));
+                        let seen =
+                            SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ult, offset, size.clone());
+                        if let Some(constraints) = self.constraints_for_condition(state, seen)? {
+                            let mut seen = state.clone();
+                            seen.constraints = constraints;
+                            known = self.constrained_word_with_solver(&seen, &byte)?;
+                        }
+                    }
+                    concrete.push(known.map_or(0, |byte| byte.to::<u8>()));
+                }
+                for (byte, selector) in concrete.iter_mut().zip(&selector.to_be_bytes::<32>()[28..])
+                {
+                    *byte = *selector;
+                }
+                concrete
+            }
+        };
+        // `input` is padded up to the bound of a symbolic size. The console accepts it from the
+        // shortest size that it decodes, and the path follows the revert of a shorter one.
+        if let BoundedCopySize::Symbolic { size, .. } = size
+            && let Some(min_size) = (0..=concrete.len())
+                .find(|&size| console::hh::ConsoleCalls::abi_decode(&concrete[..size]).is_ok())
+        {
+            let short = SymBoolExpr::cmp_word_const(
+                &mut self.cx,
+                SymCmpOp::Ult,
+                size,
+                U256::from(min_size),
+            );
+            if let Some(constraints) = self.constraints_for_condition(state, short)? {
+                self.defer_incomplete("symbolic console input size");
+                state.constraints = constraints;
+                concrete.truncate(min_size - 1);
+            }
+        }
+        Ok(concrete)
+    }
+
     /// Finishes a call that runs no callee code, such as a mock, a precompile, an account without
     /// code or a failed value transfer, applying a pending `vm.expectRevert` as Forge's
     /// `call_end` does. Like `join_call_outcome`, a mismatch fails the path.
@@ -756,38 +831,114 @@ impl SymbolicExecutor {
         }
     }
 
-    pub(super) fn take_loop_jump(
-        &self,
+    /// Runs `op` as [`Self::step`] does and applies `symbolic.loop` to the paths it leaves, which
+    /// are `state`, if it continues, and those it queued.
+    pub(super) fn bounded_step(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        code: &SymCode,
+        state: &mut PathState,
+        worklist: &mut VecDeque<PathState>,
+        used_paths: usize,
+        op: u8,
+    ) -> Result<StepOutcome, SymbolicError> {
+        let pc = state.pc;
+        if self.config.loop_bound.is_some() && op == opcode::JUMPDEST {
+            let visit = (state.depth, state.loops.forks.len());
+            state.loops.jumpdests.insert(state.loop_key(code), visit);
+        }
+        let queued = worklist.len();
+        let outcome = self.step(executor, code, state, worklist, used_paths, op)?;
+        let Some(bound) = self.config.loop_bound else { return Ok(outcome) };
+
+        // A branch that can go only one way, such as an overflow check that never fails, unrolls
+        // no loop, so the queued paths are checked now instead of when they are explored.
+        let mut paths = Vec::new();
+        for mut path in worklist.split_off(queued) {
+            if path.take_deferred_feasibility_check() {
+                match self.branch_feasibility_with_state(&mut path) {
+                    Ok(BranchFeasibility::Sat) => {}
+                    Ok(BranchFeasibility::Unsat) => continue,
+                    Ok(BranchFeasibility::NeedsSolver) => path.defer_feasibility_check(),
+                    Err(SymbolicError::SolverUnknown) => {
+                        self.defer_solver_unknown();
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            paths.push(path);
+        }
+        let continues = matches!(outcome, StepOutcome::Continue);
+        // The path that a `vm.assume` rejects continues with its check still deferred, only to be
+        // dropped.
+        let forked =
+            paths.len() + usize::from(continues && !state.has_deferred_feasibility_check()) > 1;
+        let fork = forked.then(Arc::default);
+        for mut path in paths {
+            path.loops.forks.extend(fork.clone());
+            if self.take_loop_jump(&mut path, code, pc, bound) {
+                worklist.push_back(path);
+            }
+        }
+        if continues {
+            state.loops.forks.extend(fork);
+            if !self.take_loop_jump(state, code, pc, bound) {
+                return Ok(StepOutcome::AssumeRejected);
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Returns whether a path may go on after a step at `source_pc`, which it may not when it
+    /// jumped back more than `bound` times, and records the forks in the loop of a path that may
+    /// not.
+    fn take_loop_jump(
+        &mut self,
         state: &mut PathState,
         code: &SymCode,
         source_pc: usize,
-        dest: usize,
+        bound: u32,
     ) -> bool {
-        let Some(bound) = self.config.loop_bound else {
-            return true;
-        };
-        if dest >= source_pc {
+        if state.pc >= source_pc {
             return true;
         }
-        // Key the back-edge by the return addresses on the stack, so an internal function called
-        // from different sites does not count as one loop. Each address counts once, so the return
-        // address a recursive call pushes again keeps the key and recursion stays bounded.
-        let mut return_pcs = Vec::new();
-        for pc in state
-            .stack
-            .iter()
-            .filter_map(|word| word.as_const().and_then(|word| usize::try_from(word).ok()))
-            .filter(|pc| code.is_valid_jumpdest(*pc).is_ok_and(|valid| valid))
-        {
-            if !return_pcs.contains(&pc) {
-                return_pcs.push(pc);
+        let key = state.loop_key(code);
+        let loops = &mut state.loops;
+        let forks = loops.forks.len();
+        let jumps = loops.jumps.entry(key).or_insert_with_key(|key| {
+            // The first iteration began at the last visit of the destination. The jump ends none if
+            // there was no visit, as when a helper function behind its caller returns.
+            let (first_step, entry_forks) =
+                loops.jumpdests.get(key).copied().unwrap_or((state.depth, forks));
+            LoopJumps { first_step, forks: entry_forks, first_forks: forks, ..Default::default() }
+        });
+        // An iteration in which the path did not fork, as in a loop with a constant number of
+        // iterations, adds no paths to bound.
+        if jumps.forks != forks {
+            if jumps.count >= bound {
+                let first_step = jumps.first_step;
+                let untaken_arms = loops
+                    .arms
+                    .iter()
+                    .filter(|&(&(pc, jumped), &(step, start))| {
+                        step <= first_step
+                            && loops.arms[&(pc, !jumped)].0 > first_step
+                            && !code.only_reverts(&mut self.cx, start)
+                    })
+                    .map(|(&arm, _)| arm)
+                    .collect();
+                let forks = loops.forks[jumps.first_forks..].to_vec();
+                self.cut_loops.push(CutLoop { forks, first_step, untaken_arms });
+                return false;
             }
+            jumps.count += 1;
+            jumps.forks = forks;
         }
-        let count = state.loop_jumps.entry((dest, return_pcs)).or_default();
-        if *count >= bound {
-            return false;
+        jumps.total += 1;
+        if jumps.total > bound {
+            jumps.forks_past_bound = forks;
         }
-        *count += 1;
         true
     }
 
@@ -989,6 +1140,7 @@ impl SymbolicExecutor {
             let prev_deferred = self.deferred_incomplete;
             let prev_deadline = self.deadline;
             let prev_stateless_retry_safe = self.stateless_retry_safe;
+            let prev_cut_loops_len = self.cut_loops.len();
             let prev_worklist_len = worklist.len();
             let fallback_in_offset = in_offset.clone();
             let fallback_in_size = in_size.clone();
@@ -1298,6 +1450,7 @@ impl SymbolicExecutor {
                 this.deadline = prev_deadline;
                 this.cx.set_deadline(prev_deadline);
                 this.stateless_retry_safe = prev_stateless_retry_safe;
+                this.cut_loops.truncate(prev_cut_loops_len);
                 worklist.truncate(prev_worklist_len);
             };
             if let Some((canonical, existing_words)) = recorded_alias_split {
@@ -1338,19 +1491,15 @@ impl SymbolicExecutor {
             // destination is the console address, so DELEGATECALL and CALLCODE run the console's
             // empty code instead.
             let error = if matches!(kind, CallKind::Call | CallKind::StaticCall) {
-                in_size
-                    .read_from_memory(&mut self.cx, &state.memory, in_offset)
-                    .concrete_bytes(&mut self.cx, "symbolic console input")
-                    .ok()
-                    .and_then(|input| console::hh::ConsoleCalls::abi_decode(&input).err())
+                let input = in_size.read_from_memory(&mut self.cx, state, in_offset);
+                let input = self.concrete_console_input(state, &input, &in_size)?;
+                console::hh::ConsoleCalls::abi_decode(&input).err()
             } else {
                 None
             };
             state.return_data = match &error {
                 Some(error) => {
-                    let console =
-                        SymExpr::constant(&mut self.cx, address_word(HARDHAT_CONSOLE_ADDRESS));
-                    state.first_failed_callee.get_or_insert(console);
+                    state.record_cheatcode_revert(&mut self.cx, HARDHAT_CONSOLE_ADDRESS);
                     SymReturnData::from_concrete_bytes(
                         &mut self.cx,
                         error.abi_encode_revert().into(),
@@ -1363,7 +1512,7 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Continue);
         }
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
+        let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());
         let calldata = in_size.calldata(&mut self.cx, call_input.clone());
         // `vm.mockFunction` swaps the code that runs, and the concrete inspector matches
         // `vm.expectCall` against that address, so resolve the redirect before observing.
@@ -1418,8 +1567,16 @@ impl SymbolicExecutor {
                 self.take_call_mock(state, code_address, concrete_value, &calldata)?
             {
                 let (return_data, reverts) = mock.into_parts();
+                // Unlike the EVM, Forge emits no log for the ether it moves in a mocked call.
                 if !reverts && let Some((call_caller, _, _)) = call_context {
-                    self.apply_call_value_transfer(executor, state, kind, to, call_caller, value)?;
+                    state.world.transfer(
+                        &mut self.cx,
+                        executor,
+                        call_caller,
+                        transfer_to,
+                        value,
+                        true,
+                    )?;
                 }
                 return self.finish_codeless_call(
                     executor,
@@ -1468,7 +1625,7 @@ impl SymbolicExecutor {
         }
         if runs_precompile && is_ethereum_precompile(code_address) {
             let input_len = in_size.size_word(&mut self.cx);
-            let input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset);
+            let input = in_size.read_from_memory(&mut self.cx, state, in_offset);
             let number = precompile_number(code_address);
             if number == Some(10) {
                 let input_bytes = input.materialize(&mut self.cx);
@@ -2056,7 +2213,22 @@ impl SymbolicExecutor {
                 self.apply_call_value_transfer(executor, state, kind, to, call_caller, value)?;
                 (CallStatus::Success, return_data)
             }
-            None => (CallStatus::ExceptionalHalt, SymReturnData::empty(&mut self.cx)),
+            None => {
+                // Forge matches a pending `vm.expectEmit` with the log of the undone transfer.
+                if state.observes_transfer_logs(executor) {
+                    let mut undone = state.clone();
+                    self.apply_call_value_transfer(
+                        executor,
+                        &mut undone,
+                        kind,
+                        to,
+                        call_caller,
+                        value,
+                    )?;
+                    state.expected_emits = undone.expected_emits;
+                }
+                (CallStatus::ExceptionalHalt, SymReturnData::empty(&mut self.cx))
+            }
         };
         self.finish_codeless_call(
             executor,
@@ -2084,7 +2256,55 @@ impl SymbolicExecutor {
             CallKind::CallCode => state.address,
             CallKind::DelegateCall | CallKind::StaticCall => return Ok(()),
         };
-        state.world.transfer(&mut self.cx, executor, from, to, value, true)
+        state.world.transfer(&mut self.cx, executor, from, to, value.clone(), true)?;
+        self.log_transfer(executor, state, from, to, value)
+    }
+
+    /// Emits the log of an ether transfer (EIP-7708). A transfer of no ether or from an account to
+    /// itself emits none.
+    pub(super) fn log_transfer(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        from: Address,
+        to: Address,
+        value: SymExpr,
+    ) -> Result<(), SymbolicError> {
+        if from == to || !state.observes_transfer_logs(executor) {
+            return Ok(());
+        }
+        let from = state.world.word_for_address(&mut self.cx, from).address_operand(&mut self.cx);
+        let to = state.world.word_for_address(&mut self.cx, to).address_operand(&mut self.cx);
+        let mut unlogged = vec![SymBoolExpr::eq_word_const(&mut self.cx, &value, U256::ZERO)];
+        // A pranked sender may name a target that the run did not know when it forked the sender.
+        if state.world.is_pranked_address(&from) {
+            unlogged.push(SymBoolExpr::eq(&mut self.cx, from.clone(), to.clone()));
+        }
+        let unlogged = SymBoolExpr::or(&mut self.cx, unlogged);
+        match state.constrained_bool(&mut self.cx, &unlogged) {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            // An equivalence check decides this when it compares the logs.
+            None if self.equivalence.is_some() => {}
+            None if !self.constraints_with_condition(state, unlogged)?.1 => {}
+            None => {
+                return Err(SymbolicError::Unsupported(
+                    "log of an ether transfer that may be zero or to its sender",
+                ));
+            }
+        }
+        let mut log = SymbolicLog::transfer(&mut self.cx, from, to, value);
+        log.unknown_world =
+            self.equivalence.is_some().then(|| state.world.unknown_world(&mut self.cx));
+        // The transfer is one part of a step, so no other path can go on from here.
+        let mut other_paths = VecDeque::new();
+        let outcome = self.handle_log(executor, state, &mut other_paths, log)?;
+        if !matches!(outcome, StepOutcome::Continue) || !other_paths.is_empty() {
+            return Err(SymbolicError::Unsupported(
+                "vm.expectEmit that may match the log of an ether transfer",
+            ));
+        }
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2231,6 +2451,9 @@ impl SymbolicExecutor {
             candidates.push(SYMBOLIC_VM_COMPAT_ADDRESS);
             if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
                 candidates.push(CHEATCODE_ADDRESS);
+            } else if target.address_keccak().is_none() {
+                // No hash is assumed to name Forge's console.
+                candidates.push(HARDHAT_CONSOLE_ADDRESS);
             }
             candidates.extend(&executor.precompile_addresses);
         }
@@ -2327,16 +2550,19 @@ impl SymbolicExecutor {
         // only because the stateless-prank fast path deferred concrete caller resolution; allow
         // them even when `symbolic_call_targets` is false so callbacks and refunds to a pranked
         // caller keep working (at the cost of candidate fan-out at the callback site rather than
-        // at the outer call).
+        // at the outer call). Any other target needs the option where the codeless call below is
+        // not exact: where an unknown account may answer it, and where the call sends value, which
+        // the balance of an account the run first reads later does not show.
         if !self.config.symbolic_call_targets
             && !pranked_target
             && self.equivalence.is_none()
             && outside_sat
+            && (sends_value || !executor.unknown_accounts_are_empty(&state.block.chain_id))
         {
             return Err(SymbolicError::Unsupported("symbolic CALL target"));
         }
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
+        let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());
         let calldata = in_size.calldata(&mut self.cx, call_input.clone());
         let mut parents = VecDeque::new();
         if outside_sat {
@@ -2391,8 +2617,7 @@ impl SymbolicExecutor {
                     )?;
                 }
                 if outcome.is_none() {
-                    let input =
-                        in_size.read_from_memory(&mut self.cx, &branch.memory, in_offset.clone());
+                    let input = in_size.read_from_memory(&mut self.cx, &branch, in_offset.clone());
                     let input_len = in_size.size_word(&mut self.cx);
                     outcome = Some(self.call_unknown_code(
                         executor,
@@ -2438,13 +2663,13 @@ impl SymbolicExecutor {
                     &out_size,
                 )?;
                 if outcome.is_none() {
-                    branch.world.transfer(
-                        &mut self.cx,
+                    self.apply_call_value_transfer(
                         executor,
-                        call_caller,
+                        &mut branch,
+                        kind,
                         transfer_to,
+                        call_caller,
                         value.clone(),
-                        true,
                     )?;
                 }
             }
@@ -2601,6 +2826,7 @@ impl SymbolicExecutor {
             }
         }
 
+        let path_limit = self.config.path_width() as usize;
         let mut out = Vec::new();
         for mut branch in branches {
             let code_address = match callee {
@@ -2633,8 +2859,8 @@ impl SymbolicExecutor {
                 for condition in conditions {
                     match_branches = self.split_branches_on(match_branches, condition)?;
                 }
-                if out.len() + match_branches.len() > self.config.path_width() as usize {
-                    return Err(SymbolicError::CallPathLimit);
+                if out.len() + match_branches.len() > path_limit {
+                    return Err(SymbolicError::PathLimit(path_limit));
                 }
                 out.extend(match_branches);
             }
@@ -2648,6 +2874,7 @@ impl SymbolicExecutor {
         branches: Vec<PathState>,
         condition: SymBoolExpr,
     ) -> Result<Vec<PathState>, SymbolicError> {
+        let path_limit = self.config.path_width() as usize;
         let mismatch_condition = condition.clone().not(&mut self.cx);
         let mut next = Vec::with_capacity(branches.len());
         for branch in branches {
@@ -2672,8 +2899,8 @@ impl SymbolicExecutor {
                 }
                 (false, false) => {}
             }
-            if next.len() > self.config.path_width() as usize {
-                return Err(SymbolicError::CallPathLimit);
+            if next.len() > path_limit {
+                return Err(SymbolicError::PathLimit(path_limit));
             }
         }
         Ok(next)
