@@ -2343,6 +2343,19 @@ contract EtchedHelper {
     }
 }
 
+contract EtchedImmutable {
+    uint256 public immutable stored;
+
+    constructor(uint256 value) {
+        stored = value;
+    }
+
+    // Makes the code longer than `max_dynamic_length`.
+    function text() external pure returns (string memory) {
+        return "The code that a constructor with a symbolic argument returns contains that argument as an immutable";
+    }
+}
+
 contract SymbolicEtch is Test {
     function checkEtch(uint256) public {
         address target = address(0xBEEF);
@@ -2371,6 +2384,16 @@ contract SymbolicEtch is Test {
         assertEq(copied[0], bytes1(0x60));
         assertEq(copied[1], bytes1(value));
         assertEq(copied[2], bytes1(0x00));
+    }
+
+    // Runs a constructor at a chosen address, as forge-std's `deployCodeTo` does.
+    function checkEtchSymbolicImmutable(uint256 value) public {
+        address target = address(0xF00D);
+        vm.etch(target, abi.encodePacked(type(EtchedImmutable).creationCode, abi.encode(value)));
+        (bool ok, bytes memory runtime) = target.call("");
+        assert(ok && runtime.length > 256);
+        vm.etch(target, runtime);
+        assertEq(EtchedImmutable(target).stored(), value);
     }
 
     // PUSH1 4; JUMP; op; JUMPDEST; STOP. A PUSH1 `op` turns the JUMPDEST into push data, so the
@@ -2662,11 +2685,12 @@ Ran 18 tests for test/SymbolicApproxAssert.t.sol:SymbolicApproxAssert
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic assertion message] checkWrappingMessageLength(uint256) ([METRICS])
 Suite result: FAILED. 5 passed; 13 failed; 0 skipped; [ELAPSED]
 
-Ran 3 tests for test/SymbolicEtch.t.sol:SymbolicEtch
+Ran 4 tests for test/SymbolicEtch.t.sol:SymbolicEtch
 [PASS] checkEtch(uint256) ([METRICS])
 [PASS] checkEtchSymbolicBytes(uint8) ([METRICS])
+[PASS] checkEtchSymbolicImmutable(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic bytecode jump table] checkEtchSymbolicJumpTable(bytes1) ([METRICS])
-Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 
 Ran 3 tests for test/SymbolicEtchEip7702.t.sol:SymbolicEtchEip7702
 [PASS] checkEtchAllowsLegacyPrefix() ([METRICS])
@@ -2909,6 +2933,105 @@ Ran 7 tests for test/SymbolicEnvCryptoConsole.t.sol:SymbolicEnvCryptoConsole
 [PASS] checkParseToStringUtilities() ([METRICS])
 [PASS] checkStringUtilities() ([METRICS])
 Suite result: ok. 7 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn symbolic_vm_sign_symbolic_digest(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicSign.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract PermitToken {
+    uint256 constant HALF_ORDER = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+
+    mapping(address => mapping(address => uint256)) public allowance;
+    mapping(address => uint256) public nonces;
+
+    function permitDigest(address owner, address spender, uint256 value) public view returns (bytes32) {
+        bytes32 domain = keccak256(abi.encode("PermitToken", block.chainid, address(this)));
+        bytes32 message = keccak256(abi.encode(owner, spender, value, nonces[owner]));
+        return keccak256(abi.encodePacked("\x19\x01", domain, message));
+    }
+
+    function permit(address owner, address spender, uint256 value, uint8 v, bytes32 r, bytes32 s) external {
+        require(uint256(s) <= HALF_ORDER, "malleable");
+        address signer = ecrecover(permitDigest(owner, spender, value), v, r, s);
+        require(signer != address(0) && signer == owner, "bad signature");
+        nonces[owner]++;
+        allowance[owner][spender] = value;
+    }
+}
+
+contract SymbolicSign is Test {
+    uint256 constant KEY = 0xA11CE;
+    uint256 constant ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+
+    PermitToken token;
+    address owner;
+
+    function setUp() public {
+        token = new PermitToken();
+        owner = vm.addr(KEY);
+    }
+
+    function permit(address spender, uint256 value) internal {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(KEY, token.permitDigest(owner, spender, value));
+        token.permit(owner, spender, value, v, r, s);
+    }
+
+    function checkPermit(address spender, uint256 value) public {
+        permit(spender, value);
+        assertEq(token.allowance(owner, spender), value);
+    }
+
+    function checkPermitFindsAllowance(address spender, uint256 value) public {
+        permit(spender, value);
+        assertTrue(token.allowance(owner, spender) != 12345);
+    }
+
+    function checkCompactSignature(bytes32 digest) public view {
+        (bytes32 r, bytes32 vs) = vm.signCompact(KEY, digest);
+        bytes32 s = vs & bytes32(uint256(type(int256).max));
+        assertEq(ecrecover(digest, uint8(uint256(vs) >> 255) + 27, r, s), owner);
+    }
+
+    function checkEqualDigests(bytes32 a, bytes32 b) public view {
+        vm.assume(uint256(a) ^ uint256(b) == 0);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(KEY, a);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(KEY, b);
+        assertTrue(v == v2 && r == r2 && s == s2);
+        assertEq(ecrecover(b, v, r, s), owner);
+    }
+
+    // The digests `a` and `a + ORDER` recover to the same address.
+    function checkOtherDigestIsIncomplete(bytes32 a, bytes32 b) public view {
+        vm.assume(a != b);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(KEY, a);
+        assertTrue(ecrecover(b, v, r, s) != owner);
+    }
+
+    // The mirrored signature recovers to the signer as well.
+    function checkMirroredSignature(bytes32 digest) public view {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(KEY, digest);
+        assertTrue(ecrecover(digest, 55 - v, r, bytes32(ORDER - uint256(s))) != owner);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicSign")).assert_failure().stdout_eq(str![[r#"
+...
+Ran 6 tests for test/SymbolicSign.t.sol:SymbolicSign
+[PASS] checkCompactSignature(bytes32) ([..])
+[PASS] checkEqualDigests(bytes32,bytes32) ([..])
+[FAIL: assertion failed; counterexample: [..]] checkMirroredSignature(bytes32) ([..])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkOtherDigestIsIncomplete(bytes32,bytes32) ([..])
+[PASS] checkPermit(address,uint256) ([..])
+[FAIL: assertion failed; counterexample: [..], 12345 [1.234e4]]] checkPermitFindsAllowance(address,uint256) ([..])
+Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

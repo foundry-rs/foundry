@@ -668,9 +668,9 @@ impl SymMemory {
         dest: SymExpr,
         size: SymExpr,
         src: SymBytes,
-    ) -> Result<(), SymbolicError> {
+    ) {
         if src.is_empty() {
-            return Ok(());
+            return;
         }
         if let Some(size) = size.eval() {
             let size = usize::try_from(size).map_or(src.len(), |size| size.min(src.len()));
@@ -678,7 +678,7 @@ impl SymMemory {
                 let src = src.slice_concrete(cx, 0, size);
                 self.store_bytes_offset(cx, dest, src);
             }
-            return Ok(());
+            return;
         }
 
         if let Some(dest) = dest.as_const() {
@@ -705,7 +705,6 @@ impl SymMemory {
             let bytes = SymBytes::exprs(cx, bytes);
             self.store_symbolic_sized_bytes(cx, dest, bytes, size);
         }
-        Ok(())
     }
 
     pub(crate) fn copy_calldata_to_offset(
@@ -732,9 +731,9 @@ impl SymMemory {
         size: SymExpr,
         max_size: usize,
         calldata: &SymCalldata,
-    ) -> Result<(), SymbolicError> {
+    ) {
         let bytes = calldata.read_bytes_offset(cx, offset, max_size);
-        self.copy_bytes_size_offset(cx, dest, size, bytes)
+        self.copy_bytes_size_offset(cx, dest, size, bytes);
     }
 
     fn copy_size_byte(
@@ -780,7 +779,8 @@ impl SymMemory {
         }
         return_data.check_copy_range(&offset, max_size)?;
         let bytes = return_data.read_bytes_offset(cx, offset, max_size);
-        self.copy_bytes_size_offset(cx, dest, size, bytes)
+        self.copy_bytes_size_offset(cx, dest, size, bytes);
+        Ok(())
     }
 
     pub(crate) fn copy_call_output_offset(
@@ -877,13 +877,12 @@ impl SymMemory {
         dest: SymExpr,
         src: SymExpr,
         size: usize,
-    ) -> Result<(), SymbolicError> {
+    ) {
         if size == 0 {
-            return Ok(());
+            return;
         }
         let bytes = self.read_bytes_offset(cx, src, size);
         self.store_bytes_offset(cx, dest, bytes);
-        Ok(())
     }
 
     pub(crate) fn copy_memory_symbolic_size(
@@ -893,12 +892,12 @@ impl SymMemory {
         src: SymExpr,
         size: SymExpr,
         max_size: usize,
-    ) -> Result<(), SymbolicError> {
+    ) {
         if max_size == 0 {
-            return Ok(());
+            return;
         }
         let source = self.read_bytes_offset(cx, src, max_size);
-        self.copy_bytes_size_offset(cx, dest, size, source)
+        self.copy_bytes_size_offset(cx, dest, size, source);
     }
 
     pub(crate) fn return_data(
@@ -906,9 +905,9 @@ impl SymMemory {
         cx: &mut SymCx,
         offset: SymExpr,
         size: usize,
-    ) -> Result<SymReturnData, SymbolicError> {
+    ) -> SymReturnData {
         let bytes = self.read_bytes_offset(cx, offset, size);
-        Ok(SymReturnData::from_bytes(cx, bytes))
+        SymReturnData::from_bytes(cx, bytes)
     }
 
     pub(crate) fn return_data_symbolic_size(
@@ -917,11 +916,11 @@ impl SymMemory {
         offset: SymExpr,
         size: SymExpr,
         max_size: usize,
-    ) -> Result<SymReturnData, SymbolicError> {
-        Ok(SymReturnData {
+    ) -> SymReturnData {
+        SymReturnData {
             bytes: self.read_bytes_symbolic_size(cx, offset, size.clone(), max_size),
             len_word: size,
-        })
+        }
     }
 }
 

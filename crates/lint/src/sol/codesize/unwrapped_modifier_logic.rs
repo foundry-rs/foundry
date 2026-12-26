@@ -196,7 +196,8 @@ fn snippet<'gcx>(
             hir::StateMutability::Pure => " pure",
             hir::StateMutability::View => " view",
             hir::StateMutability::NonPayable => "",
-            // A read of `msg.value` can mask writes in the same expression.
+            // A read of `msg.value` can mask writes in the same expression, and a helper without
+            // a mutability specifier would break `view` functions that use the modifier.
             hir::StateMutability::Payable => return None,
         };
         let body = stmts

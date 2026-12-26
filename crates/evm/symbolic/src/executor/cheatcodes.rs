@@ -617,13 +617,13 @@ impl SymbolicExecutor {
         child.call_depth_base = child.call_depth;
         child.world = failure_world.clone();
         if isolated {
-            child.world.clear_transient_storage();
+            child.world.start_isolated_transaction();
         }
         if let Some((origin, origin_word)) = pranked_origin {
             child.origin = origin;
             child.origin_word = origin_word;
         }
-        child.world.mark_current_transaction_created(created);
+        child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.persistent_writes.push(PersistentWrite::Created(created));
         child.world.set_nonce(created, 1);
         child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
@@ -769,7 +769,7 @@ impl SymbolicExecutor {
                     }
                     parent.world = child.world;
                     if isolated {
-                        parent.world.restore_transient_storage(&failure_world);
+                        parent.world.end_isolated_transaction(&failure_world);
                     }
                     // Like a native CREATE, under an unmet `vm.expectRevert` the code stays
                     // deployed, but `expectCreate` does not count it and the cheatcode call
@@ -2100,7 +2100,11 @@ impl SymbolicExecutor {
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             readCallersCall::SELECTOR => {
-                Ok(CheatcodeOutcome::Continue(state.read_callers_words(&mut self.cx)))
+                let words = state.read_callers_words(&mut self.cx);
+                for word in &words {
+                    self.observe_sender(word);
+                }
+                Ok(CheatcodeOutcome::Continue(words))
             }
             addrCall::SELECTOR => {
                 let private_key = read_constrained_word(&mut self.cx, 0, "symbolic vm.addr")?;
@@ -2112,13 +2116,16 @@ impl SymbolicExecutor {
                 let compact = selector == signCompact_1Call::SELECTOR;
                 let message = if compact { "symbolic vm.signCompact" } else { "symbolic vm.sign" };
                 let private_key = read_constrained_word(&mut self.cx, 0, message)?;
-                let digest = read_constrained_word(&mut self.cx, 1, message)?;
-                Ok(CheatcodeOutcome::Continue(sign_hash_words(
-                    &mut self.cx,
-                    private_key,
-                    digest,
-                    compact,
-                )?))
+                let digest = read_word(&mut self.cx, 1)?;
+                let words = if let Some(digest) = state.constrained_word(&mut self.cx, &digest) {
+                    sign_hash_words(&mut self.cx, private_key, digest, compact)?
+                } else {
+                    let (words, constraints) =
+                        sign_symbolic_hash_words(&mut self.cx, private_key, &digest, compact)?;
+                    state.constraints.extend(constraints);
+                    words
+                };
+                Ok(CheatcodeOutcome::Continue(words))
             }
             deriveKey_0Call::SELECTOR
             | deriveKey_1Call::SELECTOR
@@ -2242,6 +2249,7 @@ impl SymbolicExecutor {
             }
             loadCall::SELECTOR => {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
+                self.observe_account_storage(executor, state, target.clone())?;
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 self.resolve_folded_slot(&state.world, None, &slot);
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
@@ -2287,7 +2295,7 @@ impl SymbolicExecutor {
                         &format!("vm.etch: cannot use precompile {target} as an argument"),
                     )));
                 }
-                // Constant code of any length is read whole; only symbolic code is bounded.
+                // Constant code is read whole. Other code is never longer than the input.
                 let code = if let Ok(code) = read_abi_dynamic_bytes_arg(
                     &mut self.cx,
                     &state.memory,
@@ -2303,7 +2311,7 @@ impl SymbolicExecutor {
                         state,
                         args_offset,
                         1,
-                        self.config.max_dynamic_length as usize,
+                        in_size,
                         "symbolic vm.etch",
                     )?;
                     SymCode::from_byte_exprs(&mut self.cx, code)
@@ -2338,6 +2346,8 @@ impl SymbolicExecutor {
                         state.world.mark_eip2935_history_unknown();
                     }
                 }
+                let account = SymExpr::constant(&mut self.cx, address_word(target));
+                self.observe_account_storage(executor, state, account)?;
                 state.world.install_code(target, code);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }

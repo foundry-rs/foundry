@@ -167,6 +167,8 @@ pub(crate) struct SmtLibSubprocessSolver {
     normalization_cache: NormalizationCache,
     sat_cache: HashMap<Vec<SymBoolExpr>, bool>,
     model_cache: HashMap<Vec<SymBoolExpr>, SymbolicModel>,
+    /// Joins the models of the constraint groups that the current call finds satisfiable.
+    witness: SymbolicModel,
     /// Normalized constraint sets on which the hard-arithmetic witness search found nothing.
     hard_arith_fallback_misses: HashSet<Vec<SymBoolExpr>>,
     /// Whether a query of this run was undecided with its symbolic-length hash axioms. Later ones
@@ -212,6 +214,7 @@ impl SmtLibSubprocessSolver {
             normalization_cache: NormalizationCache::default(),
             sat_cache: HashMap::default(),
             model_cache: HashMap::default(),
+            witness: SymbolicModel::default(),
             hard_arith_fallback_misses: HashSet::default(),
             skip_symbolic_len_axioms: false,
             sat_queries: 0,
@@ -302,26 +305,34 @@ impl SmtLibSubprocessSolver {
     }
 
     /// Returns satisfiability with path-local storage symbols that concrete replay can set.
+    ///
+    /// `witness` is a model of earlier constraints of the same path. If a model of `constraints`
+    /// is found, it replaces `witness`.
     pub(crate) fn is_sat_with_replayable_storage(
         &mut self,
         cx: &mut SymCx,
         constraints: &[SymBoolExpr],
         replayable_storage: &SymbolicVars,
+        witness: &mut Option<Arc<SymbolicModel>>,
     ) -> Result<bool, SymbolicError> {
         self.with_replayable_storage(replayable_storage, |solver| {
-            solver.is_sat_inner(cx, constraints, false).and_then(BranchFeasibility::into_result)
+            solver
+                .is_sat_inner(cx, constraints, witness, false)
+                .and_then(BranchFeasibility::into_result)
         })
     }
 
-    /// Returns branch feasibility with path-local storage symbols concrete replay can set.
+    /// Returns branch feasibility with path-local storage symbols concrete replay can set, and
+    /// updates `witness` like [`Self::is_sat_with_replayable_storage`].
     pub(crate) fn branch_feasibility_with_replayable_storage(
         &mut self,
         cx: &mut SymCx,
         constraints: &[SymBoolExpr],
         replayable_storage: &SymbolicVars,
+        witness: &mut Option<Arc<SymbolicModel>>,
     ) -> Result<BranchFeasibility, SymbolicError> {
         self.with_replayable_storage(replayable_storage, |solver| {
-            solver.is_sat_inner(cx, constraints, true)
+            solver.is_sat_inner(cx, constraints, witness, true)
         })
     }
 
@@ -600,22 +611,38 @@ impl SmtLibSubprocessSolver {
         &mut self,
         cx: &mut SymCx,
         constraints: &[SymBoolExpr],
+        witness: &mut Option<Arc<SymbolicModel>>,
         defer_hard_arith_without_witness: bool,
     ) -> Result<BranchFeasibility, SymbolicError> {
         self.sat_queries += 1;
+        if let Some(model) = witness
+            && is_witness(cx, constraints, model)
+        {
+            self.sat_cache_hits += 1;
+            trace!("is_sat: satisfied by the witness of the path");
+            return Ok(BranchFeasibility::Sat);
+        }
+        // Groups this call does not solve again keep their values.
+        self.witness = witness.as_deref().cloned().unwrap_or_default();
         let (normalized, congruence) = normalize_sat_constraints_with_congruence(
             cx,
             constraints,
             &mut self.normalization_cache,
         );
-        self.is_sat_normalized(
+        let feasibility = self.is_sat_normalized(
             cx,
             constraints,
             &normalized,
             congruence,
             defer_hard_arith_without_witness,
             GroupSplitMode::All,
-        )
+        )?;
+        if matches!(feasibility, BranchFeasibility::Sat)
+            && is_witness(cx, constraints, &self.witness)
+        {
+            *witness = Some(Arc::new(std::mem::take(&mut self.witness)));
+        }
+        Ok(feasibility)
     }
 
     fn is_sat_normalized(
@@ -631,6 +658,9 @@ impl SmtLibSubprocessSolver {
         if let Some(result) = self.sat_cache.get(&cache_key) {
             self.sat_cache_hits += 1;
             trace!(result, "is_sat: normalized cache hit");
+            if let Some(model) = self.model_cache.get(&cache_key) {
+                self.witness.extend(model);
+            }
             return Ok(if *result { BranchFeasibility::Sat } else { BranchFeasibility::Unsat });
         }
         if self.has_cached_unsat_subset(&cache_key) {
@@ -799,6 +829,7 @@ impl SmtLibSubprocessSolver {
         }
         if zero_witness {
             self.cache_sat_result(cache_key, true);
+            self.witness.extend(zero_model(constraints).into_iter().flatten());
             return Ok(BranchFeasibility::Sat);
         }
         if let Some(model) = local_fallback_model(&working_smt, constraints, &plan) {
@@ -995,6 +1026,7 @@ impl SmtLibSubprocessSolver {
     }
 
     fn cache_model_result(&mut self, key: Vec<SymBoolExpr>, model: SymbolicModel) {
+        self.witness.extend(&model);
         cache_result(&mut self.model_cache, key, model, SYMBOLIC_SOLVER_MODEL_CACHE_MAX_ENTRIES);
     }
 
@@ -1353,6 +1385,18 @@ where
     if cache.len() < max_entries || cache.contains_key(&key) {
         cache.insert(key, value);
     }
+}
+
+/// Returns whether `model` satisfies `constraints`, none of which depends on `gasleft()` or on a
+/// hash that takes its value from the model, because equal inputs could then hash differently.
+fn is_witness(cx: &SymCx, constraints: &[SymBoolExpr], model: &SymbolicModel) -> bool {
+    eval_model_constraints(constraints, model)
+        && !constraints.iter().any(|constraint| {
+            constraint.visit_bool(|expr| {
+                matches!(expr.kind(), SymExprKind::GasLeft(_) | SymExprKind::Hash { .. })
+            })
+        })
+        && model_storage_consistent(cx, constraints, model)
 }
 
 /// Returns an all-zero assignment over every evaluation variable in `constraints` when zeros

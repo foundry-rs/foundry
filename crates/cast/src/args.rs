@@ -24,7 +24,7 @@ use alloy_primitives::{
 };
 use alloy_provider::{PendingTransactionError, Provider};
 use alloy_rlp::{decode_exact, encode};
-use alloy_rpc_types::BlockId;
+use alloy_rpc_types::{BlockId, EIP1186AccountProofResponse};
 use alloy_transport::TransportError;
 use clap::{CommandFactory, Parser};
 use eyre::{ContextCompat, OptionExt, Result, WrapErr};
@@ -42,6 +42,7 @@ use foundry_common::{
     abi::{
         abi_decode_calldata, abi_decode_event_data, encode_function_args,
         encode_function_args_packed, encode_function_args_raw, get_error, get_event, get_func,
+        reconstruct_event_params,
     },
     fmt::{
         UIfmt, UIfmtSignatureExt, add_configurable_account_details, format_uint_exp,
@@ -403,25 +404,20 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             print_tokens_with_warnings(&values, warnings)?;
         }
         CastSubcommand::Abi(AbiSubcommand::AbiEncode { sig, packed, args }) => {
-            let out = if packed {
-                // If the signature is a tuple, we need to prefix it to make it a function
-                let sig = if sig.trim_start().starts_with('(') { format!("foo{sig}") } else { sig };
-
-                let func = get_func(&sig)?;
-                let encoded = encode_function_args_packed(&func, &args).map_err(|e| {
-                    let e = with_trailing_flag_hint(e, func.inputs.len(), &args);
-                    eyre::eyre!("Could not ABI encode the function and arguments: {e}")
-                })?;
-                hex::encode_prefixed(encoded)
+            // If the signature is a tuple, we need to prefix it to make it a function
+            let sig =
+                if packed && sig.trim_start().starts_with('(') { format!("foo{sig}") } else { sig };
+            let func = get_func(&sig)?;
+            let encoded = if packed {
+                encode_function_args_packed(&func, &args)
             } else {
-                let func = get_func(&sig)?;
-                let encoded = encode_function_args_raw(&func, &args).map_err(|e| {
-                    let e = with_trailing_flag_hint(e, func.inputs.len(), &args);
-                    eyre::eyre!("Could not ABI encode the function and arguments: {e}")
-                })?;
-                hex::encode_prefixed(encoded)
-            };
-            print_scalar(out)?;
+                encode_function_args_raw(&func, &args)
+            }
+            .map_err(|e| {
+                let e = with_trailing_flag_hint(e, func.inputs.len(), &args);
+                eyre::eyre!("Could not ABI encode the function and arguments: {e}")
+            })?;
+            print_scalar(hex::encode_prefixed(encoded))?;
         }
         CastSubcommand::Abi(AbiSubcommand::AbiEncodeEvent { sig, args }) => {
             let event = get_event(&sig)?;
@@ -510,17 +506,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 if topics.is_empty() {
                     abi_decode_event_data(&event, &data)?
                 } else {
-                    let decoded = event.decode_log_parts(topics, &data)?;
-                    let mut indexed = decoded.indexed.into_iter();
-                    let mut body = decoded.body.into_iter();
-                    event
-                        .inputs
-                        .iter()
-                        .map(|input| {
-                            if input.indexed { indexed.next() } else { body.next() }
-                                .expect("decoded event has a value for each input")
-                        })
-                        .collect()
+                    reconstruct_event_params(&event, &event.decode_log_parts(topics, &data)?)
                 }
             } else {
                 let data = strip_0x(&data);
@@ -529,12 +515,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 else {
                     eyre::bail!("No matching event signature found for selector `{selector}`");
                 };
-                // Keep `--json` stdout a single JSON document.
-                if shell::is_json() {
-                    let _ = sh_eprintln!("{}", event.signature());
-                } else {
-                    let _ = sh_println!("{}", event.signature());
-                }
+                print_identified_signature(&event.signature());
                 let expected = event.selector();
                 eyre::ensure!(
                     expected == selector,
@@ -568,12 +549,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 else {
                     eyre::bail!("No matching error signature found for selector `{selector}`");
                 };
-                // Keep `--json` stdout a single JSON document.
-                if shell::is_json() {
-                    let _ = sh_eprintln!("{}", error.signature());
-                } else {
-                    let _ = sh_println!("{}", error.signature());
-                }
+                print_identified_signature(&error.signature());
                 error
             };
             print_tokens(&error.decode_error(&hex::decode(data)?)?.body)?;
@@ -815,25 +791,19 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 ),
             ];
 
-            let genesis_hash = provider
-                .get_block_by_number(0.into())
-                .await?
-                .ok_or_eyre("block not found")?
-                .header
-                .hash
-                .to_string();
-            let chain = match genesis_hash.as_str() {
+            let block_hash = async |number: u64| -> Result<String> {
+                Ok(provider
+                    .get_block_by_number(number.into())
+                    .await?
+                    .ok_or_eyre("block not found")?
+                    .header
+                    .hash
+                    .to_string())
+            };
+            let chain = match block_hash(0).await?.as_str() {
                 // Ethereum and Ethereum Classic share the genesis block and split at the DAO fork.
                 "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3" => {
-                    match provider
-                        .get_block_by_number(1920000.into())
-                        .await?
-                        .ok_or_eyre("block not found")?
-                        .header
-                        .hash
-                        .to_string()
-                        .as_str()
-                    {
+                    match block_hash(1920000).await?.as_str() {
                         "0x94365e3a8c0b35089c1d1195081fe7489b528a84b22199c916180db8b28ade7f" => {
                             "etclive"
                         }
@@ -842,15 +812,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 }
                 // Avalanche and Fuji share the genesis block.
                 "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b" => {
-                    match provider
-                        .get_block_by_number(1.into())
-                        .await?
-                        .ok_or_eyre("block not found")?
-                        .header
-                        .hash
-                        .to_string()
-                        .as_str()
-                    {
+                    match block_hash(1).await?.as_str() {
                         "0x738639479dc82d199365626f90caa82f7eafcfe9ed354b456fb3d294597ceb53" => {
                             "avalanche-fuji"
                         }
@@ -1058,26 +1020,10 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             )?;
         }
         CastSubcommand::Query(QuerySubcommand::Codehash { block, who, slots, rpc }) => {
-            let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
-            print_scalar(
-                provider
-                    .get_proof(who, slots)
-                    .block_id(block.unwrap_or_default())
-                    .await?
-                    .code_hash
-                    .to_string(),
-            )?;
+            print_scalar(account_proof(&rpc, who, slots, block).await?.code_hash.to_string())?;
         }
         CastSubcommand::Query(QuerySubcommand::StorageRoot { block, who, slots, rpc }) => {
-            let (provider, who) = rpc_provider_and_address(&rpc, who).await?;
-            print_scalar(
-                provider
-                    .get_proof(who, slots)
-                    .block_id(block.unwrap_or_default())
-                    .await?
-                    .storage_hash
-                    .to_string(),
-            )?;
+            print_scalar(account_proof(&rpc, who, slots, block).await?.storage_hash.to_string())?;
         }
         CastSubcommand::Query(QuerySubcommand::ChannelId {
             payer,
@@ -1115,10 +1061,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             print_scalar(format!("{channel_id:#x}"))?;
         }
         CastSubcommand::Query(QuerySubcommand::Proof { address, slots, rpc, block }) => {
-            let (provider, address) = rpc_provider_and_address(&rpc, address).await?;
-            let value =
-                provider.get_proof(address, slots).block_id(block.unwrap_or_default()).await?;
-            print_json_object(value)?;
+            print_json_object(account_proof(&rpc, address, slots, block).await?)?;
         }
         CastSubcommand::Query(QuerySubcommand::Rpc(cmd)) => cmd.run().await?,
         CastSubcommand::Query(QuerySubcommand::Storage(cmd)) => cmd.run().await?,
@@ -1240,10 +1183,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
         // 4Byte
         CastSubcommand::Abi(AbiSubcommand::FourByte { selector }) => {
             let selector = stdin::unwrap_line(selector)?;
-            let sigs = with_local_first(
-                local_function_signature(selector).await?,
-                decode_function_selector(selector).await,
-            )?;
+            let sigs = function_signatures(selector).await?;
             if sigs.is_empty() {
                 eyre::bail!("No matching function signatures found for selector `{selector}`");
             }
@@ -1256,11 +1196,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
             let calldata = stdin::unwrap_line(calldata)?;
 
             if calldata.len() == 10 {
-                let selector = calldata.parse()?;
-                let sigs = with_local_first(
-                    local_function_signature(selector).await?,
-                    decode_function_selector(selector).await,
-                )?;
+                let sigs = function_signatures(calldata.parse()?).await?;
                 if sigs.is_empty() {
                     eyre::bail!("No matching function signatures found for calldata `{calldata}`");
                 }
@@ -1512,6 +1448,17 @@ async fn rpc_provider_and_address(
     let provider = rpc_provider(rpc)?;
     let who = who.resolve(&provider).await?;
     Ok((provider, who))
+}
+
+/// Fetches the EIP-1186 proof of `who` and its storage `slots` at `block`.
+async fn account_proof(
+    rpc: &RpcOpts,
+    who: NameOrAddress,
+    slots: Vec<B256>,
+    block: Option<BlockId>,
+) -> Result<EIP1186AccountProofResponse> {
+    let (provider, who) = rpc_provider_and_address(rpc, who).await?;
+    Ok(provider.get_proof(who, slots).block_id(block.unwrap_or_default()).await?)
 }
 
 /// Resolves `who` when given, otherwise returns `default`.
@@ -1801,6 +1748,16 @@ fn find_optimized_selector(
         .ok_or_eyre("No selector found")
 }
 
+/// Prints a signature identified from its selector, to stderr under `--json` to keep stdout a
+/// single JSON document.
+fn print_identified_signature(signature: &str) {
+    if shell::is_json() {
+        let _ = sh_eprintln!("{signature}");
+    } else {
+        let _ = sh_println!("{signature}");
+    }
+}
+
 fn strip_0x(s: &str) -> &str {
     s.strip_prefix("0x").unwrap_or(s)
 }
@@ -1829,6 +1786,14 @@ async fn local_function_signature(selector: Selector) -> Result<Option<String>> 
         .await
         .pop()
         .flatten())
+}
+
+/// Returns the signatures of a function selector, from the local cache first, then remotely.
+async fn function_signatures(selector: Selector) -> Result<Vec<String>> {
+    with_local_first(
+        local_function_signature(selector).await?,
+        decode_function_selector(selector).await,
+    )
 }
 
 /// Lists a signature from the local cache first, followed by the other signatures found remotely.

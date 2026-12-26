@@ -1,4 +1,4 @@
-use crate::cmd::confirm_continue;
+use crate::cmd::{confirm_continue, print_json_success_or};
 use alloy_chains::Chain;
 use alloy_dyn_abi::TypedData;
 use alloy_primitives::{Address, B256, Bytes, U256, eip191_hash_message, hex};
@@ -823,20 +823,11 @@ impl WalletSubcommands {
                 };
 
                 let signature = hex::encode(signature);
-                if shell::verbosity() == 0 {
-                    print_scalar(format!("0x{signature}"))?;
-                } else if shell::is_json() {
-                    print_json_success(json!({
-                        "message": message,
-                        "address": address,
-                        "signature": signature,
-                    }))?;
-                } else {
-                    sh_status!("Successfully signed!")?;
-                    sh_status!("   Message: {message}")?;
-                    sh_status!("   Address: {address}")?;
-                    sh_println!("0x{signature}")?;
-                }
+                print_signed(
+                    &format!("0x{signature}"),
+                    json!({ "message": message, "address": address, "signature": signature }),
+                    &[("Message", &message), ("Address", &address)],
+                )?;
             }
             Self::SignAuth { rpc, nonce, chain, force, wallet, address, self_broadcast } => {
                 let config = rpc.load_config()?;
@@ -865,22 +856,16 @@ impl WalletSubcommands {
                 let signature = wallet.sign_hash(&auth.signature_hash()).await?;
                 let signed = hex::encode_prefixed(alloy_rlp::encode(auth.into_signed(signature)));
 
-                if shell::verbosity() == 0 {
-                    print_scalar(signed)?;
-                } else if shell::is_json() {
-                    print_json_success(json!({
+                print_signed(
+                    &signed,
+                    json!({
                         "nonce": nonce,
                         "chain_id": chain_id,
                         "address": wallet.address(),
                         "signature": signed,
-                    }))?;
-                } else {
-                    sh_status!("Successfully signed!")?;
-                    sh_status!("   Nonce: {nonce}")?;
-                    sh_status!("   Chain ID: {chain_id}")?;
-                    sh_status!("   Address: {}", wallet.address())?;
-                    sh_println!("{signed}")?;
-                }
+                    }),
+                    &[("Nonce", &nonce), ("Chain ID", &chain_id), ("Address", &wallet.address())],
+                )?;
             }
             Self::Verify { message, signature, address, data, from_file, no_hash, rpc } => {
                 let typed_data = data.then(|| parse_typed_data(&message, from_file)).transpose()?;
@@ -888,11 +873,10 @@ impl WalletSubcommands {
                 if !signature::verify(address, hash, signature, &rpc).await? {
                     eyre::bail!("Validation failed. Address {address} did not sign this message.");
                 }
-                if shell::is_json() {
-                    print_json_success(json!({"address": address, "result": true}))?;
-                } else {
-                    sh_println!("Validation succeeded. Address {address} signed this message.")?;
-                }
+                print_json_success_or(
+                    json!({"address": address, "result": true}),
+                    format!("Validation succeeded. Address {address} signed this message."),
+                )?;
             }
             Self::Import {
                 account_name,
@@ -963,24 +947,12 @@ flag to set your key via:
                     }
                 }
             }
-            Self::List(cmd) => {
-                cmd.run().await?;
-            }
-            Self::Session(args) => {
-                args.run().await?;
-            }
-            Self::TouchId(args) => {
-                args.run()?;
-            }
-            Self::Owners(args) => {
-                args.run().await?;
-            }
-            Self::Upgrade(args) => {
-                args.run().await?;
-            }
-            Self::Assemble(args) => {
-                args.run().await?;
-            }
+            Self::List(cmd) => cmd.run().await?,
+            Self::Session(args) => args.run().await?,
+            Self::TouchId(args) => args.run()?,
+            Self::Owners(args) => args.run().await?,
+            Self::Upgrade(args) => args.run().await?,
+            Self::Assemble(args) => args.run().await?,
             Self::Remove { name, dir, unsafe_password } => {
                 let keystore_path = existing_keystore_path(&name, dir)?;
                 let password = password_or_prompt(unsafe_password, "Enter password: ")?;
@@ -994,14 +966,10 @@ flag to set your key via:
                     format!("Failed to remove keystore file at {}", keystore_path.display())
                 })?;
 
-                if shell::is_json() {
-                    print_json_success(json!({"account": name, "removed": true}))?;
-                } else {
-                    sh_println!(
-                        "{}",
-                        format!("`{name}` keystore was removed successfully.").green()
-                    )?;
-                }
+                print_json_success_or(
+                    json!({"account": name, "removed": true}),
+                    format!("`{name}` keystore was removed successfully.").green(),
+                )?;
             }
             Self::PrivateKey {
                 wallet,
@@ -1050,16 +1018,10 @@ flag to set your key via:
                 let wallet = PrivateKeySigner::decrypt_keystore(keypath, password)?;
 
                 let private_key = wallet.to_bytes();
-                if shell::is_json() {
-                    print_json_success(
-                        json!({"account": account_name, "private_key": private_key}),
-                    )?;
-                } else {
-                    sh_println!(
-                        "{}",
-                        format!("{account_name}'s private key is: {private_key}").green()
-                    )?;
-                }
+                print_json_success_or(
+                    json!({"account": account_name, "private_key": private_key}),
+                    format!("{account_name}'s private key is: {private_key}").green(),
+                )?;
             }
             Self::ChangePassword {
                 account_name,
@@ -1154,17 +1116,13 @@ flag to set your key via:
                 }
 
                 let address = wallet.address();
-                if shell::is_json() {
-                    print_json_success(json!({"account": account_name, "address": address}))?;
-                } else {
-                    sh_println!(
-                        "{}",
-                        format!(
-                            "Password for keystore `{account_name}` was changed successfully. Address: {address:?}"
-                        )
-                        .green()
-                    )?;
-                }
+                print_json_success_or(
+                    json!({"account": account_name, "address": address}),
+                    format!(
+                        "Password for keystore `{account_name}` was changed successfully. Address: {address:?}"
+                    )
+                    .green(),
+                )?;
             }
         };
 
@@ -1371,6 +1329,27 @@ fn print_new_addresses(
         }
         None => sh_status!("{address_label}{owner}")?,
     }
+    Ok(())
+}
+
+/// Prints a signing result: `signed` alone at verbosity 0, `json` under `--json`, and otherwise
+/// the `fields` on stderr followed by `signed` on stdout.
+fn print_signed(
+    signed: &str,
+    json: Value,
+    fields: &[(&str, &dyn std::fmt::Display)],
+) -> Result<()> {
+    if shell::verbosity() == 0 {
+        return print_scalar(signed);
+    }
+    if shell::is_json() {
+        return print_json_success(json);
+    }
+    sh_status!("Successfully signed!")?;
+    for (label, value) in fields {
+        sh_status!("   {label}: {value}")?;
+    }
+    sh_println!("{signed}")?;
     Ok(())
 }
 
