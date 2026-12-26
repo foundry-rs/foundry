@@ -31,6 +31,7 @@ impl SymbolicExecutor {
             cut_loops: Vec::new(),
             unwritten_storage_counterexample: None,
             unobserved_sender: None,
+            lenient_fuzz_target: None,
         }
     }
 
@@ -55,6 +56,7 @@ impl SymbolicExecutor {
         self.cut_loops.clear();
         self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
+        self.lenient_fuzz_target = None;
         self.deadline = if use_wall_clock_deadline { self.timeout_deadline() } else { None };
         self.cx.set_deadline(self.deadline);
     }
@@ -598,6 +600,8 @@ impl SymbolicExecutor {
         let bytecode = account.code.ok_or(SymbolicError::MissingCode(input.target))?;
         let code = SymCode::from_bytecode(&mut self.cx, &bytecode);
         self.folded_slots = FoldedSlots::register(&mut self.cx, &input.executor, self.deadline);
+        self.lenient_fuzz_target =
+            (input.fuzz_fail_on_revert == Some(false)).then_some(input.target);
         let mut roots = Vec::new();
         for calldata in SymbolicCalldata::variants(input.function, &self.config, &mut self.cx)? {
             let corpus_seed_models = input
@@ -645,21 +649,6 @@ impl SymbolicExecutor {
                     path_limit, "symbolic path limit reached"
                 );
                 return Err(SymbolicError::PathLimit(path_limit));
-            }
-            if std::mem::take(&mut state.pending_storage_hook_revert) {
-                // A fuzz test fails on a revert, which this path does not attribute to a reverter.
-                if input.fuzz_fail_on_revert.is_some() {
-                    self.defer_incomplete("symbolic fuzz test revert in a storage hook");
-                }
-                self.collect_branch_candidate(
-                    branch_candidates.as_deref_mut(),
-                    input.function,
-                    &state,
-                )?;
-                *completed_paths += 1;
-                reverted_paths += 1;
-                pending_skips.clear();
-                continue;
             }
             let _path_span = trace_span!(
                 "symbolic_path",
@@ -746,7 +735,7 @@ impl SymbolicExecutor {
                     | StepOutcome::ExceptionalHalt
                     | StepOutcome::Failure
                     | StepOutcome::Revert
-                        if fuzz_reverter_ignored(input, &state) =>
+                        if self.fuzz_reverter_ignored(&input.executor, &state) =>
                     {
                         *completed_paths += 1;
                         normal_paths += 1;
@@ -858,7 +847,8 @@ impl SymbolicExecutor {
                             memory_halt_pc: state.memory_halt_pc,
                             storage,
                             // A failure in a call or create the test made can be caught, and a
-                            // failed `vm.expectEmit` fails the path whatever the test reverts with.
+                            // failed `vm.expectEmit` or `vm.expectRevert` fails the path whatever
+                            // the test reverts with.
                             test_frame_failure: !matches!(
                                 op,
                                 Some(
@@ -869,7 +859,7 @@ impl SymbolicExecutor {
                                         | opcode::CREATE
                                         | opcode::CREATE2
                                 )
-                            ) && !state.expected_emit_failed(),
+                            ) && !state.expectation_failed(),
                             stats: self.stats_with_paths(*completed_paths + 1),
                             fallback: None,
                         };
@@ -1422,6 +1412,19 @@ impl SymbolicExecutor {
         let (kind, reason) = self.incomplete_reason(err);
         SymbolicRunResult::Incomplete { kind, reason, stats: self.stats_with_paths(paths) }
     }
+
+    /// Returns whether Forge's `fail_on_revert` rule ignores the first reverting callee of the
+    /// running fuzz test on `state`, which makes the test pass however the path ends. A failure
+    /// then only reverts its call, because the other paths of the call can still fail the test.
+    pub(super) fn fuzz_reverter_ignored(
+        &self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+    ) -> bool {
+        self.lenient_fuzz_target.is_some_and(|target| {
+            should_ignore_revert(false, target, state.reverter, executor.extra_cheatcode_addresses)
+        })
+    }
 }
 
 fn order_roots_by_corpus_seed_count(roots: &mut [PathState], order: SymbolicExplorationOrder) {
@@ -1449,17 +1452,4 @@ const fn symbolic_invariant_should_check(
 ) -> bool {
     sequence_len == depth
         || (check_interval != 0 && sequence_len.is_multiple_of(check_interval as usize))
-}
-
-/// Returns whether Forge's `fail_on_revert` rule ignores the first reverting callee of the fuzz
-/// test of `input` on `state`, which makes the test pass.
-fn fuzz_reverter_ignored(input: &SymbolicRunInput<'_>, state: &PathState) -> bool {
-    input.fuzz_fail_on_revert.is_some_and(|fail_on_revert| {
-        should_ignore_revert(
-            fail_on_revert,
-            input.target,
-            Some(state.reverter.unwrap_or(input.target)),
-            input.executor.extra_cheatcode_addresses,
-        )
-    })
 }

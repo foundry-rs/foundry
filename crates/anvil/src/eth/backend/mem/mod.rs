@@ -571,6 +571,8 @@ pub struct CallOutcome {
     pub output: Bytes,
     /// Gas consumed by the call, including calldata floors and refunds.
     pub gas_used: u128,
+    /// Gas spent by the call before refunds, including calldata floors.
+    pub gas_spent: u128,
     /// State changes of the call.
     pub state: PendingState,
 }
@@ -580,6 +582,7 @@ impl From<Executed> for CallOutcome {
         Self {
             exit: result.stop,
             gas_used: result.tx_gas_used() as u128,
+            gas_spent: result.total_gas_spent.max(result.floor_gas) as u128,
             output: result.output,
             state,
         }

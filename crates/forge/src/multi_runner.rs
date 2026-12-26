@@ -338,8 +338,8 @@ impl<FEN: FoundryEvmNetwork> MultiContractRunner<FEN> {
     /// fails to resolve, so that the runner reports the error during setup.
     ///
     /// Only contract-level config selects the backend's hardfork: a function-level hardfork pin
-    /// runs over network state seeded at its contract's hardfork, since `setUp` runs once per
-    /// contract.
+    /// runs over local network state seeded at its contract's hardfork, since `setUp` runs once per
+    /// contract. A fork still gets the state changes of a later pin, see [`Executor::set_spec_id`].
     fn contract_tcfg(&self, identifier: &str) -> Cow<'_, TestRunnerConfig<FEN>> {
         if !self.tcfg.inline_config.contains_contract(identifier) {
             return Cow::Borrowed(&self.tcfg);

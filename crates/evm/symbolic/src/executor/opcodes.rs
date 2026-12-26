@@ -212,6 +212,12 @@ impl SymbolicExecutor {
         hook: StorageHook,
         calldata: SymCalldata,
     ) -> Result<StepOutcome, SymbolicError> {
+        if state.at_call_depth_limit() {
+            // The callback is rejected as too deep, which reverts this frame without data.
+            state.reverter.get_or_insert(hook.callback_target);
+            state.return_data = SymReturnData::empty(&mut self.cx);
+            return self.classify_revert(executor, state);
+        }
         let code = state.world.extcode(&mut self.cx, executor, hook.callback_target)?;
         if code.is_empty() {
             return Ok(StepOutcome::Continue);
@@ -238,24 +244,11 @@ impl SymbolicExecutor {
         for mut outcome in outcomes {
             reject_left_prank(executor, &outcome.state)?;
             let mut parent = state.clone();
-            parent.constraints = std::mem::take(&mut outcome.state.constraints);
-            parent.witness_preferences = std::mem::take(&mut outcome.state.witness_preferences);
-            parent.next_symbol = outcome.state.next_symbol;
-            parent.svm_returns = std::mem::take(&mut outcome.state.svm_returns);
-            parent.random_returns = std::mem::take(&mut outcome.state.random_returns);
-            parent.storage_load_hooks = std::mem::take(&mut outcome.state.storage_load_hooks);
-            parent.storage_store_hooks = std::mem::take(&mut outcome.state.storage_store_hooks);
-            parent.mapping_storage_store_hooks =
-                std::mem::take(&mut outcome.state.mapping_storage_store_hooks);
-            parent.mapping_hook_keccak_preimages =
-                std::mem::take(&mut outcome.state.mapping_hook_keccak_preimages);
-            parent.persistent_writes = std::mem::take(&mut outcome.state.persistent_writes);
-            parent.storage_hook_active = false;
-            parent.reverter = outcome.state.reverter;
+            parent.take_call_outcome_state(&mut outcome.state);
+            parent.restore_storage_hook_state(state);
 
             if outcome.status == CallStatus::Success {
                 parent.world = outcome.state.world;
-                parent.block = outcome.state.block;
             } else {
                 if outcome.status == CallStatus::Revert {
                     parent.reverter.get_or_insert(hook.callback_target);
@@ -264,18 +257,22 @@ impl SymbolicExecutor {
                 parent.world.merge_replay_metadata_from(&outcome.state.world);
                 let start = state.persistent_writes.len();
                 parent.replay_persistent_writes(&mut self.cx, executor, start)?;
+                if outcome.status == CallStatus::Failure {
+                    // The caller can catch the error of a cheatcode, but the message of this one is
+                    // not modeled. A test that reverts afterwards fails.
+                    self.defer_incomplete("symbolic cheatcode error in a storage hook");
+                    parent.expected_revert_failed = true;
+                }
+                // Like Forge, the frame that made the access reverts with the callback's data. It
+                // does so when it steps the opcode again, as each path may end differently.
+                parent = rerun_current_step(&parent);
                 parent.return_data = outcome.state.frame.return_data;
                 parent.pending_storage_hook_revert = true;
             }
             parents.push_back(parent);
         }
 
-        Ok(match self.resume_parent_paths(state, worklist, parents) {
-            StepOutcome::Continue if std::mem::take(&mut state.pending_storage_hook_revert) => {
-                StepOutcome::Revert
-            }
-            outcome => outcome,
-        })
+        Ok(self.resume_parent_paths(state, worklist, parents))
     }
 
     fn push_comparison_result(
@@ -533,6 +530,9 @@ impl SymbolicExecutor {
         used_paths: usize,
         op: u8,
     ) -> Result<StepOutcome, SymbolicError> {
+        if std::mem::take(&mut state.pending_storage_hook_revert) {
+            return self.classify_revert(executor, state);
+        }
         // A path that kept running without a feasibility check, such as a caught `vm.assume`
         // rejection, is checked before it calls out or logs: a callee, cheatcodes in particular,
         // or a pending `vm.expectEmit` can record limitations for the whole run.
@@ -1867,8 +1867,11 @@ impl SymbolicExecutor {
         state: &mut PathState,
     ) -> Result<StepOutcome, SymbolicError> {
         // Forge consumes this assumption in call_end, not create_end. A constructor must leave
-        // both its revert bytes and any pending assumption for the caller to handle.
-        let assumed = !state.frame.is_constructor && state.assume_no_revert_next_call.is_some();
+        // both its revert bytes and any pending assumption for the caller to handle. A storage
+        // hook callback also keeps its revert bytes, and its assumption ends with it.
+        let assumed = !state.frame.is_constructor
+            && !state.frame.is_storage_hook
+            && state.assume_no_revert_next_call.is_some();
         if assumed
             && let Some(assumption) = state.assume_no_revert_next_call.take()
             && self.assume_no_revert_matches(
@@ -1981,8 +1984,9 @@ impl SymbolicExecutor {
             }
         }
         // A call that failed a pending `vm.expectEmit` reverted with a bare string, so an
-        // uncaught failure is classified from the expectation, not from the revert data.
-        if state.root_calldata.is_some() && state.expected_emit_failed() {
+        // uncaught failure is classified from the expectation, not from the revert data. A caught
+        // failure of a `vm.expectRevert` can also be the reason for this revert.
+        if state.root_calldata.is_some() && state.expectation_failed() {
             return Ok(StepOutcome::Failure);
         }
         Ok(StepOutcome::Revert)
