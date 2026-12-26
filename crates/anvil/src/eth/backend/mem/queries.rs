@@ -751,11 +751,25 @@ where
 
     /// Returns the logs according to the filter
     pub async fn logs(&self, filter: Filter) -> Result<Vec<Log>, BlockchainError> {
+        self.logs_at(filter, self.best_number()).await
+    }
+
+    /// Returns the logs according to the filter, resolving its block range against the head
+    /// `best`.
+    ///
+    /// Blocks mined on top of `best` are not part of the result. Local blocks are read by height
+    /// when the query runs, so the result follows a reorg, rollback or `evm_revert` that replaces
+    /// blocks up to `best` after it was read.
+    pub(crate) async fn logs_at(
+        &self,
+        filter: Filter,
+        best: u64,
+    ) -> Result<Vec<Log>, BlockchainError> {
         trace!(target: "backend", "get logs [{:?}]", filter);
         if let Some(hash) = filter.get_block_hash() {
             self.logs_for_block(filter, hash).await
         } else {
-            self.logs_until(&filter, self.best_number()).await
+            self.logs_until(&filter, best).await
         }
     }
 

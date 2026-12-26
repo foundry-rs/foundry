@@ -287,7 +287,7 @@ frontier_limit = 256
 solver = "z3"
 integer_encoding = "auto"
 timeout = 30
-max_depth = 10000
+max_depth = 100000
 max_paths = 1024
 invariant_depth = 10
 exploration_order = "bfs"
@@ -2547,7 +2547,7 @@ fn test_default_config(prj: _, cmd: _) {
     "solver": "z3",
     "integer_encoding": "auto",
     "timeout": 30,
-    "max_depth": 10000,
+    "max_depth": 100000,
     "max_paths": 1024,
     "invariant_depth": 10,
     "exploration_order": "bfs",

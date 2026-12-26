@@ -34,7 +34,7 @@ alloy-dyn-abi.workspace = true
 alloy-network.workspace = true
 alloy-signer.workspace = true
 alloy-json-abi.workspace = true
-alloy-primitives.workspace = true
+alloy-primitives = { workspace = true, features = ["keccak-cache-global"] }
 alloy-provider.workspace = true
 alloy-rlp.workspace = true
 alloy-chains.workspace = true

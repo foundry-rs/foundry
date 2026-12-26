@@ -1956,7 +1956,7 @@
       "section": "symbolic",
       "type": "integer",
       "table": false,
-      "default": "10000",
+      "default": "100000",
       "env": [
         "FOUNDRY_SYMBOLIC_MAX_DEPTH"
       ],
