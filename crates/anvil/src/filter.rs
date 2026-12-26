@@ -215,6 +215,8 @@ where
     /// Returns all the logs since the last time this filter was polled
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Vec<Log> {
         let mut logs = self.historic.take().unwrap_or_default();
+        // Blocks whose logs came from history were delivered, so their removals are too.
+        let delivered = logs.iter().filter_map(|log| log.block_hash).collect::<B256Set>();
         // Unwinds queue their removed logs before dropping blocks, so a block found missing here
         // has its removed logs in this same drain.
         let mut skipped = B256Set::default();
@@ -230,9 +232,10 @@ where
                         }
                         // The block was unwound before this poll, so its logs were never
                         // returned and its removed logs are dropped too.
-                        None => {
+                        None if !delivered.contains(&block.hash) => {
                             skipped.insert(block.hash);
                         }
+                        None => {}
                     }
                 }
                 ChainNotification::RemovedLogs(removed) => logs.extend(
@@ -249,7 +252,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NodeConfig, spawn};
+    use crate::{NodeConfig, eth::backend::notifications::NewBlockNotification, spawn};
+    use alloy_primitives::B256;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn log_queries_refresh_expiry_without_preserving_idle_filters() {
@@ -288,5 +292,31 @@ mod tests {
         }
         assert!(!active.contains_key(&ids[2]));
         assert!(!active.contains_key(&block_id));
+    }
+
+    // A filter installed before a block's notification gets the block's logs as history, so an
+    // unwind before the first poll still returns their removals.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn historic_logs_keep_removals_of_unwound_blocks() {
+        let (api, _handle) = spawn(NodeConfig::test()).await;
+        let hash = B256::with_last_byte(1);
+        let log = Log { block_hash: Some(hash), block_number: Some(1), ..Default::default() };
+        let removed = Log { removed: true, ..log.clone() };
+        let (tx, blocks) = futures::channel::mpsc::unbounded();
+        tx.unbounded_send(ChainNotification::Block(NewBlockNotification {
+            hash,
+            header: Default::default(),
+        }))
+        .unwrap();
+        tx.unbounded_send(ChainNotification::RemovedLogs(Arc::new(vec![removed.clone()]))).unwrap();
+        let mut filter = LogsFilter {
+            blocks,
+            storage: api.storage_info(),
+            filter: FilteredParams::new(Some(Filter::default())),
+            historic: Some(vec![log.clone()]),
+        };
+
+        let logs = futures::future::poll_fn(|cx| Poll::Ready(filter.poll(cx))).await;
+        assert_eq!(logs, vec![log, removed]);
     }
 }
