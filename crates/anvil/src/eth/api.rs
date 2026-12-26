@@ -4242,6 +4242,7 @@ impl EthApi<FoundryNetwork> {
             storage: self.storage_info(),
             filter: FilteredParams::new(Some(filter)),
             historic: Some(historic),
+            historic_blocks: Default::default(),
         }));
         Ok(self.filters.add_filter(filter).await)
     }

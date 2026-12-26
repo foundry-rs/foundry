@@ -304,6 +304,33 @@ async fn get_filter_changes_reorg_removed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn get_filter_changes_skips_unpolled_reverted_blocks() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let (_, provider, account, contract) = deploy_storage(&handle).await;
+
+    let filter = Filter::new().address(*contract.address());
+    let filter_id: String = provider.client().request("eth_newFilter", (filter,)).await.unwrap();
+    let snapshot = api.evm_snapshot().await.unwrap();
+
+    set_value(&contract, account, "polled".to_string()).await;
+    let changes: Vec<Log> =
+        provider.client().request("eth_getFilterChanges", (filter_id.clone(),)).await.unwrap();
+    assert_eq!(changes.len(), 1);
+    let mut polled = changes.into_iter().next().unwrap();
+    assert!(!polled.removed);
+
+    // This block is reverted before the filter sees it.
+    set_value(&contract, account, "unpolled".to_string()).await;
+    assert!(api.evm_revert(snapshot).await.unwrap());
+
+    // Only the log the filter returned comes back as removed.
+    let changes: Vec<Log> =
+        provider.client().request("eth_getFilterChanges", (filter_id,)).await.unwrap();
+    polled.removed = true;
+    assert_eq!(changes, vec![polled]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn get_logs_invalid_filters_return_errors() {
     // Each case mines `mined` blocks and builds its filter from the resulting head.
     type FilterAt = fn(u64) -> Filter;
