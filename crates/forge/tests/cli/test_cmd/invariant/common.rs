@@ -290,6 +290,8 @@ Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
     // Test that max_assume_rejects is respected.
     prj.update_config(|config| {
         config.invariant.max_assume_rejects = 1;
+        // Zero is so common that ten calls can be accepted before a second one is rejected.
+        config.invariant.depth = 1000;
     });
 
     assert_invariant(&mut cmd).failure().stdout_eq(str![[r#"

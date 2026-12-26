@@ -1,7 +1,7 @@
 use super::{
     backend::{
         db::{CacheDB, DatabaseRef, apply_block_overrides, apply_state_overrides},
-        env::{BlobExcessGasAndPrice, BlockEnv},
+        env::{BlobExcessGasAndPrice, BlockEnv, SpecId},
         evm::PrecompileOverrides,
         mem::{
             BlockRequest, CallOutcome, ConsoleLogs, GasEstimateCallOptions, MonadReplayContext,
@@ -51,7 +51,10 @@ use alloy_consensus::{
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{
     eip2718::{EIP4844_TX_TYPE_ID, Encodable2718},
-    eip4844::DATA_GAS_PER_BLOB,
+    eip4844::{
+        BlobTransactionSidecar, DATA_GAS_PER_BLOB, deserialize_blobs, env_settings::EnvKzgSettings,
+    },
+    eip7594::BlobTransactionSidecarEip7594,
     eip7910::{EthConfig, EthForkConfig},
 };
 use alloy_network::{
@@ -1688,7 +1691,10 @@ impl<N: Network> EthApi<N> {
         let block_id = block_id.unwrap_or_default();
         let block_request = self.trace_block_request(block_id).await?;
         let fees = FeeDetails::for_call(&request)?;
-        self.backend.trace_call(request, fees, trace_types, block_request, block_id).await
+        self.on_blocking_task(|this| async move {
+            this.backend.trace_call(request, fees, trace_types, block_request, block_id).await
+        })
+        .await
     }
 
     /// Returns traces for the transaction hash via parity's tracing endpoint
@@ -1964,9 +1970,12 @@ impl EthApi<FoundryNetwork> {
         let pending_transaction = new_pending_transaction(transaction)?;
         let block_request = self.trace_block_request(block_number.unwrap_or_default()).await?;
 
-        self.backend
-            .trace_raw_transaction(pending_transaction, trace_types, Some(block_request))
-            .await
+        self.on_blocking_task(|this| async move {
+            this.backend
+                .trace_raw_transaction(pending_transaction, trace_types, Some(block_request))
+                .await
+        })
+        .await
     }
 
     /// Increases the balance of an account.
@@ -3316,7 +3325,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<String> {
         rpc_info!("eth_signTransaction");
-        let request = self.parse_transaction_request(request)?;
+        let request = self.parse_send_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
 
@@ -3336,7 +3345,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<TxHash> {
         rpc_info!("eth_sendTransaction");
-        let request = self.parse_transaction_request(request)?;
+        let request = self.parse_send_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
         // Keep nonce selection and pool insertion atomic with respect to other requests from
@@ -3368,7 +3377,7 @@ impl EthApi<FoundryNetwork> {
         gas_limit: Option<U64>,
     ) -> Result<TxHash> {
         rpc_info!("eth_resend");
-        let mut request = self.parse_transaction_request(request)?;
+        let mut request = self.parse_send_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
         let nonce = request.nonce().ok_or_else(|| {
@@ -3929,29 +3938,35 @@ impl EthApi<FoundryNetwork> {
         }
 
         self.backend.prefetch_impersonated_configurable_accounts([request.from]).await;
-        self.backend
-            .with_database_at_and_context(Some(block_request), |state, block_env, monad_context| {
-                let mut cache_db = CacheDB::new(&*state);
-                if let Some(state_override) = state_override {
-                    apply_state_overrides(state_override, &mut cache_db)?;
-                }
+        self.on_blocking_task(|this| async move {
+            this.backend
+                .with_database_at_and_context(
+                    Some(block_request),
+                    |state, block_env, monad_context| {
+                        let mut cache_db = CacheDB::new(&*state);
+                        if let Some(state_override) = state_override {
+                            apply_state_overrides(state_override, &mut cache_db)?;
+                        }
 
-                let (exit, gas_used, access_list) =
-                    self.backend.build_access_list_with_state_and_context(
-                        &cache_db,
-                        typed_request,
-                        block_env,
-                        monad_context,
-                        deadline,
-                    )?;
+                        let (exit, gas_used, access_list) =
+                            this.backend.build_access_list_with_state_and_context(
+                                &cache_db,
+                                typed_request,
+                                block_env,
+                                monad_context,
+                                deadline,
+                            )?;
 
-                Ok(AccessListResult {
-                    access_list,
-                    gas_used: U256::from(gas_used),
-                    error: execution_error(exit),
-                })
-            })
-            .await
+                        Ok(AccessListResult {
+                            access_list,
+                            gas_used: U256::from(gas_used),
+                            error: execution_error(exit),
+                        })
+                    },
+                )
+                .await
+        })
+        .await
     }
 
     /// Estimate gas needed for execution of given contract.
@@ -3982,7 +3997,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<FillTransaction<AnyRpcTransaction>> {
         rpc_info!("eth_fillTransaction");
-        let mut request = self.parse_transaction_request(request)?;
+        let mut request = self.parse_send_request(request)?;
 
         let from = self.sender_or_first_account(request.from())?;
 
@@ -4191,6 +4206,10 @@ impl EthApi<FoundryNetwork> {
         if to_block > best {
             return Err(BlockchainError::BlockOutOfRange(best, to_block));
         }
+        if filter.block_option.get_to_block().is_some_and(BlockNumber::is_pending) {
+            let transactions = self.pool.ready_transactions().collect();
+            return self.backend.logs_with_pending_block(filter, transactions).await;
+        }
         self.backend.logs(filter).await
     }
 
@@ -4223,6 +4242,7 @@ impl EthApi<FoundryNetwork> {
             storage: self.storage_info(),
             filter: FilteredParams::new(Some(filter)),
             historic: Some(historic),
+            historic_blocks: Default::default(),
         }));
         Ok(self.filters.add_filter(filter).await)
     }
@@ -4482,7 +4502,10 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("debug_traceCall");
         let block_request = self.block_request(block_number).await?;
         let fees = FeeDetails::for_call(&request)?;
-        self.backend.call_with_tracing(request, fees, Some(block_request), opts).await
+        self.on_blocking_task(|this| async move {
+            this.backend.call_with_tracing(request, fees, Some(block_request), opts).await
+        })
+        .await
     }
 
     /// Traces calls sequentially on top of the same block.
@@ -4496,7 +4519,10 @@ impl EthApi<FoundryNetwork> {
         rpc_info!("trace_callMany");
         let block_request = self.trace_block_request(block_number.unwrap_or_default()).await?;
 
-        self.backend.trace_call_many(calls, Some(block_request)).await
+        self.on_blocking_task(|this| async move {
+            this.backend.trace_call_many(calls, Some(block_request)).await
+        })
+        .await
     }
 }
 
@@ -4885,7 +4911,8 @@ impl EthApi<FoundryNetwork> {
                         (pending, None)
                     }
 
-                    TransactionData::JSON(request) => {
+                    TransactionData::JSON(mut request) => {
+                        self.fill_blob_sidecar(&mut request)?;
                         let request = if request.transaction_type
                             == Some(foundry_primitives::CIP64_TX_TYPE)
                             || request
@@ -5073,7 +5100,7 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<TxHash> {
         rpc_info!("eth_sendUnsignedTransaction");
-        let request = self.parse_transaction_request(request)?;
+        let request = self.parse_send_request(request)?;
         // either use the impersonated account of the request's `from` field
         let from = request.from().ok_or(BlockchainError::NoSignerAvailable)?;
 
@@ -5949,6 +5976,55 @@ impl EthApi<FoundryNetwork> {
         request: WithOtherFields<TransactionRequest>,
     ) -> Result<FoundryTransactionRequest> {
         self.backend.parse_transaction_request(request)
+    }
+
+    /// Parses a request a transaction is built from, building its blob sidecar first.
+    fn parse_send_request(
+        &self,
+        mut request: WithOtherFields<TransactionRequest>,
+    ) -> Result<FoundryTransactionRequest> {
+        self.fill_blob_sidecar(&mut request)?;
+        self.parse_transaction_request(request)
+    }
+
+    /// Builds the sidecar of a request that carries only blobs, as geth does, since they don't
+    /// form one and would otherwise be dropped. Requests with blob hashes are left unchanged.
+    fn fill_blob_sidecar(&self, request: &mut WithOtherFields<TransactionRequest>) -> Result<()> {
+        if request.sidecar.is_some() || request.blob_versioned_hashes.is_some() {
+            return Ok(());
+        }
+        // Empty blobs carry nothing, so like a missing field they keep the request's type.
+        let Some(blobs) = request
+            .other
+            .get("blobs")
+            .filter(|blobs| blobs.as_array().is_some_and(|blobs| !blobs.is_empty()))
+        else {
+            return Ok(());
+        };
+        // alloy parses blobs with complete commitments and proofs into the sidecar, so these are
+        // partial.
+        if ["commitments", "proofs", "cellProofs"]
+            .iter()
+            .any(|key| request.other.get(*key).is_some_and(|value| !value.is_null()))
+        {
+            return Err(RpcError::invalid_params("blobs require commitments and proofs").into());
+        }
+        // Blob transactions are priced with dynamic fees, so a legacy price would be ignored.
+        if request.gas_price.is_some() {
+            return Err(RpcError::invalid_params("blob transactions don't take gasPrice").into());
+        }
+        let blobs =
+            deserialize_blobs(blobs).map_err(|err| RpcError::invalid_params(err.to_string()))?;
+        let settings = EnvKzgSettings::Default.get();
+        let sidecar = if self.backend.spec_id() >= SpecId::OSAKA {
+            BlobTransactionSidecarEip7594::try_from_blobs_with_settings(blobs, settings)
+                .map(Into::into)
+        } else {
+            BlobTransactionSidecar::try_from_blobs_with_settings(blobs, settings).map(Into::into)
+        }
+        .map_err(|err| RpcError::invalid_params(err.to_string()))?;
+        request.sidecar = Some(sidecar);
+        Ok(())
     }
 
     async fn request_nonce_for_transaction(

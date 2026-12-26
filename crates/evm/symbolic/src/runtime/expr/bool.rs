@@ -101,6 +101,10 @@ impl SymBoolExpr {
             }
         }
 
+        if let Some(value) = Self::keccak_cmp_small_constant(op, &left, &right) {
+            return Self::constant(cx, value);
+        }
+
         match op {
             SymCmpOp::Eq => {
                 if let Some(condition) = Self::ite_eq_arm(cx, &left, &right)
@@ -287,11 +291,13 @@ impl SymBoolExpr {
             return None;
         };
         if then_expr == expected {
-            let else_matches = Self::eq(cx, else_expr.clone(), expected.clone());
+            let else_matches =
+                ensure_sufficient_stack(|| Self::eq(cx, else_expr.clone(), expected.clone()));
             return Some(Self::or(cx, vec![condition.clone(), else_matches]));
         }
         if else_expr == expected {
-            let then_matches = Self::eq(cx, then_expr.clone(), expected.clone());
+            let then_matches =
+                ensure_sufficient_stack(|| Self::eq(cx, then_expr.clone(), expected.clone()));
             let condition = Self::not_bool(cx, condition.clone());
             return Some(Self::or(cx, vec![condition, then_matches]));
         }
@@ -350,10 +356,11 @@ impl SymBoolExpr {
 
     /// Returns the conditions under which two byte sequences of equal length are equal. 32 bytes
     /// that spell out a word on each side compare as that word, such as a hash in a CREATE2
-    /// preimage, which may compare by its own preimage in turn. Since a preimage may hold a hash
-    /// many times, which compares it as many times, that nesting is bounded in depth and in the
-    /// words one comparison and those it nests compare; past either bound, bytes compare one by
-    /// one.
+    /// preimage, and 20 bytes that spell out an address as that address, such as the creator in a
+    /// CREATE preimage, both of which may compare by their own preimage in turn. Since a preimage
+    /// may hold a hash many times, which compares it as many times, that nesting is bounded in
+    /// depth and in the words one comparison and those it nests compare; past either bound, bytes
+    /// compare one by one.
     fn bytes_eq(cx: &mut SymCx, left: &[SymExpr], right: &[SymExpr]) -> Vec<Self> {
         const MAX_WORD_EQ_DEPTH: usize = 4;
         const WORD_EQ_BUDGET: usize = 32;
@@ -368,12 +375,14 @@ impl SymBoolExpr {
             if words
                 && cx.word_eq_budget > 0
                 && left[index] != right[index]
-                && let Some(left) = SymExpr::word_of_bytes(cx, &left[index..])
-                && let Some(right) = SymExpr::word_of_bytes(cx, &right[index..])
+                && let Some((len, left, right)) = [32, 20].into_iter().find_map(|len| {
+                    let left = SymExpr::word_of_bytes(cx, &left[index..], len)?;
+                    Some((len, left, SymExpr::word_of_bytes(cx, &right[index..], len)?))
+                })
             {
                 cx.word_eq_budget -= 1;
                 conditions.push(Self::eq(cx, left, right));
-                index += 32;
+                index += len;
             } else {
                 conditions.push(Self::eq(cx, left[index].clone(), right[index].clone()));
                 index += 1;
@@ -419,9 +428,28 @@ impl SymBoolExpr {
             return Some(Self::constant(cx, false));
         }
         // `keccak(a) & mask == keccak(b) & mask => keccak(a) == keccak(b)` for a known `b`.
-        let known = cx.concrete_keccak_with_address(other)?;
+        let known = cx.concrete_address_hash(other)?;
         let known = SymExpr::constant(cx, known);
         Some(Self::eq(cx, hash, known))
+    }
+
+    /// Decides an unsigned comparison of a Keccak hash with a constant below `2^64`. No hash is
+    /// assumed to be that small, as for the address bits of a hash.
+    fn keccak_cmp_small_constant(op: SymCmpOp, left: &SymExpr, right: &SymExpr) -> Option<bool> {
+        if matches!(op, SymCmpOp::Slt | SymCmpOp::Sgt) {
+            return None;
+        }
+        let is_small = |value: &U256| *value < U256::ONE << 64;
+        // Each hash compares with such a constant as the largest word does.
+        match (left.kind(), right.kind()) {
+            (SymExprKind::Keccak { .. }, SymExprKind::Const(value)) if is_small(value) => {
+                Some(op.eval(U256::MAX, *value))
+            }
+            (SymExprKind::Const(value), SymExprKind::Keccak { .. }) if is_small(value) => {
+                Some(op.eval(*value, U256::MAX))
+            }
+            _ => None,
+        }
     }
 
     /// Computes a conservative upper bound for the unfolded Boolean result without interning it.
@@ -727,7 +755,7 @@ impl SymBoolExpr {
             return expr.clone();
         }
 
-        let expr = match self.kind() {
+        let expr = ensure_sufficient_stack(|| match self.kind() {
             SymBoolExprKind::Const(_) => self.clone(),
             SymBoolExprKind::Not(value) => {
                 let value = value.fold_cached(cx, folder, folded);
@@ -741,7 +769,7 @@ impl SymBoolExpr {
             SymBoolExprKind::Cmp(op, left, right) => {
                 Self::cmp(cx, *op, left.clone(), right.clone())
             }
-        };
+        });
         let expr = folder(cx, expr);
         folded.insert(self, expr.clone());
         expr
@@ -769,7 +797,7 @@ impl SymBoolExpr {
             return expr.clone();
         }
 
-        let expr = match self.kind() {
+        let expr = ensure_sufficient_stack(|| match self.kind() {
             SymBoolExprKind::Const(_) => self.clone(),
             SymBoolExprKind::Not(value) => {
                 let value = value.fold_exprs_cached(cx, folder, folded);
@@ -787,7 +815,7 @@ impl SymBoolExpr {
                 let right = right.fold_cached(cx, folder, folded);
                 Self::cmp(cx, *op, left, right)
             }
-        };
+        });
         folded.bools.insert(self, expr.clone());
         expr
     }

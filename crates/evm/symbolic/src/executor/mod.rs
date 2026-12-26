@@ -138,7 +138,7 @@ impl SymbolicExecutor {
         loop {
             while let Some(mut state) = self.pop_next_path(paths) {
                 if state.take_deferred_feasibility_check() {
-                    match self.branch_feasibility_with_state(&state) {
+                    match self.branch_feasibility_with_state(&mut state) {
                         Ok(BranchFeasibility::Sat) => {}
                         Ok(BranchFeasibility::Unsat) => continue,
                         Ok(BranchFeasibility::NeedsSolver) => {
@@ -178,15 +178,15 @@ impl SymbolicExecutor {
         state: &PathState,
         failure_world: &SymbolicWorld,
         mut outcome: CallOutcome,
-        failed_callee: Option<Address>,
+        failed_callee: Option<&SymExpr>,
         assume_no_revert: Option<&AssumeNoRevert>,
     ) -> Result<JoinedCallOutcome, SymbolicError> {
         reject_left_prank(executor, &outcome.state)?;
         let mut parent = state.clone();
         parent.first_failed_callee =
-            parent.first_failed_callee.or(outcome.state.first_failed_callee);
+            parent.first_failed_callee.or_else(|| outcome.state.first_failed_callee.clone());
         parent.first_reverted_callee =
-            parent.first_reverted_callee.or(outcome.state.first_reverted_callee);
+            parent.first_reverted_callee.or_else(|| outcome.state.first_reverted_callee.clone());
         parent.take_call_outcome_state(&mut outcome.state);
         // Like Forge's `call_end`, a frame that ends with its own `vm.expectRevert` still pending
         // reverts. If a deeper revert already matched a counted expectation, Forge's depth check
@@ -196,6 +196,11 @@ impl SymbolicExecutor {
         if let Some(expected) = outcome.state.expected_revert.take() {
             const DEPTH_REASON: &str =
                 "call didn't revert at a lower depth than cheatcode call depth";
+            // Like Forge, `vm.assumeNoRevert` handles a revert first, which leaves the expectation
+            // pending for later calls and the calls they make. That is not modeled.
+            if assume_no_revert.is_some() && outcome.status == CallStatus::Revert {
+                self.defer_incomplete("symbolic vm.expectRevert pending after vm.assumeNoRevert");
+            }
             match outcome.status {
                 // Like Forge's `create_end`, a CREATE always settles the expectation.
                 CallStatus::Success
@@ -203,7 +208,7 @@ impl SymbolicExecutor {
                 {
                     // The reverter history belongs to the expectation, which the child reset.
                     parent.expected_revert = Some(expected);
-                    parent.first_failed_callee = outcome.state.first_failed_callee;
+                    parent.first_failed_callee = outcome.state.first_failed_callee.clone();
                     return Ok(JoinedCallOutcome::Success {
                         parent,
                         child: outcome.state,
@@ -225,12 +230,14 @@ impl SymbolicExecutor {
                         unmet_expected_revert: Some(reason),
                     });
                 }
-                // A frame ran deeper, so Forge's depth check passes and a matching revert is
-                // handled like a failed call below. A mismatch reverts with Forge's
-                // `CheatcodeError`, which the caller can catch. Like Forge, `vm.assumeNoRevert`
-                // handles the revert first.
+                // Forge's depth check passes, so a matching revert is handled like a failed call
+                // below. A mismatch reverts with Forge's `CheatcodeError`, which the caller can
+                // catch. Like Forge, `vm.assumeNoRevert` handles the revert first.
                 CallStatus::Revert
-                    if expected.deeper_frame_ran() && parent.expected_revert.is_none() =>
+                    if parent.expected_revert.is_none()
+                        && (expected.deeper_frame_ran()
+                            || expected.matched_any()
+                            || executor.internal_expect_revert) =>
                 {
                     // Forge halts a constructor whose runtime is rejected, a status this arm does
                     // not model.
@@ -241,7 +248,7 @@ impl SymbolicExecutor {
                     }
                     let reverter = expected.reverted_by(
                         failed_callee,
-                        outcome.state.first_failed_callee.or(failed_callee),
+                        outcome.state.first_failed_callee.as_ref().or(failed_callee),
                     );
                     let constraints = parent.constraints.len();
                     if assume_no_revert.is_some()
@@ -253,7 +260,7 @@ impl SymbolicExecutor {
                         )?
                     {
                         parent.expected_revert = Some(expected);
-                        parent.first_failed_callee = outcome.state.first_failed_callee;
+                        parent.first_failed_callee = outcome.state.first_failed_callee.clone();
                     } else if parent.constraints.len() != constraints {
                         return Err(SymbolicError::Unsupported(
                             "ambiguous symbolic vm.expectRevert match",
@@ -283,19 +290,22 @@ impl SymbolicExecutor {
                     outcome.state.frame.return_data =
                         error_string_return_data(&mut self.cx, DEPTH_REASON);
                 }
-                // Forge's depth check also passes for a halt, which it matches like a revert.
-                CallStatus::ExceptionalHalt if expected.deeper_frame_ran() => {
-                    return Err(SymbolicError::Unsupported(
+                // Forge settles the expectation at a halt like at a revert. That is not modeled.
+                CallStatus::ExceptionalHalt => {
+                    self.defer_incomplete(
                         "symbolic vm.expectRevert pending at an exceptional halt",
-                    ));
+                    );
                 }
-                CallStatus::Revert | CallStatus::ExceptionalHalt | CallStatus::Failure => {}
+                CallStatus::Revert | CallStatus::Failure => {}
             }
         }
         if let Some(assumption) = &mut parent.assume_no_revert_next_call {
             // CREATE leaves the assumption pending, but nested CALL reverts still establish its
             // first reverter. The CREATE revert itself is not a call_end event.
-            assumption.reverted_by = assumption.reverted_by.or(outcome.state.first_reverted_callee);
+            assumption.reverted_by = assumption
+                .reverted_by
+                .take()
+                .or_else(|| outcome.state.first_reverted_callee.clone());
         }
         if outcome.state.frame.is_constructor
             && let Some(child_assumption) = outcome.state.assume_no_revert_next_call.take()
@@ -311,7 +321,6 @@ impl SymbolicExecutor {
                 state.recorded_logs_generation,
             );
             parent.world = failure_world.clone();
-            parent.unknown_world = state.unknown_world.clone();
             parent.world.take_snapshots_from(&mut outcome.state.world);
             // The path keeps the failed call's constraints, so keep its replay metadata too,
             // including the symbolic address aliases the replayed writes resolve through.
@@ -344,8 +353,9 @@ impl SymbolicExecutor {
         {
             let reverter = assumption
                 .reverted_by
-                .or(outcome.state.first_reverted_callee)
-                .unwrap_or(outcome.state.address);
+                .as_ref()
+                .or(outcome.state.first_reverted_callee.as_ref())
+                .unwrap_or(&outcome.state.address_word);
             if self.assume_no_revert_matches(
                 &parent,
                 assumption,
@@ -364,7 +374,7 @@ impl SymbolicExecutor {
         }
         // Like Forge, the first failure inside the call precedes the call's own failure, which
         // `vm.assumeNoRevert` handles before it is recorded.
-        parent.first_failed_callee = parent.first_failed_callee.or(failed_callee);
+        parent.first_failed_callee = parent.first_failed_callee.or_else(|| failed_callee.cloned());
 
         if let Some(mut expected) = parent.expected_revert.clone() {
             // Like Forge, a call that succeeds under `vm.expectRevert` keeps its state, but the
@@ -382,7 +392,8 @@ impl SymbolicExecutor {
                     unmet_expected_revert,
                 });
             }
-            let reverter = expected.reverted_by(failed_callee, parent.first_failed_callee);
+            let first_failed_callee = parent.first_failed_callee.clone();
+            let reverter = expected.reverted_by(failed_callee, first_failed_callee.as_ref());
             if !self.expected_revert_matches(
                 &mut parent,
                 &expected,
@@ -392,6 +403,11 @@ impl SymbolicExecutor {
                 return Ok(JoinedCallOutcome::Failure(parent));
             }
             parent.expected_revert = (!expected.consume_one()).then_some(expected);
+            // The calls that later ones make can meet what is left of the callee's own count. That
+            // is not modeled.
+            if state.expected_revert.is_none() && parent.expected_revert.is_some() {
+                self.defer_incomplete("symbolic vm.expectRevert pending after a nested revert");
+            }
             return Ok(JoinedCallOutcome::ExpectedRevert(parent));
         }
 
@@ -479,7 +495,8 @@ impl SymbolicExecutor {
             loop {
                 self.check_timeout()?;
                 if state.depth >= depth_limit {
-                    return Err(SymbolicError::Unsupported("symbolic depth limit exceeded"));
+                    self.drop_path_at_depth_limit()?;
+                    break;
                 }
                 state.depth += 1;
 
@@ -554,11 +571,21 @@ impl SymbolicExecutor {
                             StepOutcome::ExceptionalHalt => {
                                 // An exceptional halt returns no output.
                                 state.return_data = SymReturnData::empty(&mut self.cx);
-                                Self::failed_call_status(
-                                    sequence,
-                                    &state,
-                                    CallStatus::ExceptionalHalt,
-                                )
+                                // Like Forge, a sequence call that itself ends in `INVALID`, the
+                                // failed `assert` of Solidity before 0.8, fails an assertion,
+                                // unless an unmet expectation turns the halt into a revert. A
+                                // pending `vm.expectRevert` is left to replay, because Forge may
+                                // have dropped it when an earlier call of the sequence reverted.
+                                let status = if sequence
+                                    && op == Some(opcode::INVALID)
+                                    && (state.expected_revert.is_some()
+                                        || state.expectations_satisfied())
+                                {
+                                    CallStatus::Failure
+                                } else {
+                                    CallStatus::ExceptionalHalt
+                                };
+                                Self::failed_call_status(sequence, &state, status)
                             }
                             _ => CallStatus::Failure,
                         };
