@@ -999,7 +999,7 @@ impl SymbolicExecutor {
             opcode::SLOAD => {
                 let key = state.stack.pop()?;
                 state.record_sload(state.storage_address, key.clone());
-                self.resolve_folded_slot(&state.world, Some(state.storage_address), &key);
+                self.resolve_folded_slot(state, Some(state.storage_address), &key);
                 let concrete_key = state.constrained_word(&mut self.cx, &key);
                 let value = state.world.sload(
                     &mut self.cx,
@@ -1033,7 +1033,7 @@ impl SymbolicExecutor {
                 }
                 let key = state.stack.peek(0)?.clone();
                 state.stack.peek(1)?;
-                self.resolve_folded_slot(&state.world, Some(state.storage_address), &key);
+                self.resolve_folded_slot(state, Some(state.storage_address), &key);
                 let hook = (!state.storage_hook_active)
                     .then(|| state.storage_store_hooks.get(&state.storage_address).copied())
                     .flatten();
@@ -1891,19 +1891,21 @@ impl SymbolicExecutor {
     }
 
     /// Registers the folded nested mapping preimages needed to compare `key` with the storage
-    /// written in `world`, only with writes to `address` when given: that of a constant `key`
-    /// itself, and that of a constant chain root two mapping levels shallower than a chain it is
-    /// compared with, such as the folded `C = values[7][9]` of `values[7][9][id] = keccak(id . C)`
-    /// against a write to `values[k1][k2][id]`.
+    /// written in `state`, only with writes to `address` when given: those of the constant slots
+    /// that `key` or a later key may name, and that of a constant chain root two mapping levels
+    /// shallower than a chain it is compared with, such as the folded `C = values[7][9]` of
+    /// `values[7][9][id] = keccak(id . C)` against a write to `values[k1][k2][id]`.
     pub(super) fn resolve_folded_slot(
         &mut self,
-        world: &SymbolicWorld,
+        state: &PathState,
         address: Option<Address>,
         key: &SymExpr,
     ) {
-        if let Some(slot) = key.as_const()
-            && !self.folded_slots.resolve_nested(&mut self.cx, slot, false, self.deadline)
-        {
+        // The storage cached from `setUp` treats a constant without a preimage as a possible alias
+        // of every symbolic key, and a hook needs the mapping of the constant slot itself.
+        let eager = self.config.storage_layout == SymbolicStorageLayout::ZeroInit
+            || !state.mapping_storage_store_hooks.is_empty();
+        if !self.folded_slots.resolve_accessed(&mut self.cx, key, eager, self.deadline) {
             self.defer_incomplete("folded mapping slot search incomplete");
             return;
         }
@@ -1914,7 +1916,7 @@ impl SymbolicExecutor {
         // The search only finds roots folded from two mapping levels, as level-one roots are
         // registered up front, so only chains two levels apart can alias through one.
         let mut roots = Vec::new();
-        for write in world.written_storage_keys(address) {
+        for write in state.world.written_storage_keys(address) {
             if let Some((write_root, write_depth)) = write.storage_mapping_root(&mut self.cx)
                 && write_root != root
                 && write_depth.abs_diff(depth) == 2

@@ -2240,7 +2240,7 @@ impl SymbolicExecutor {
                 }
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
                 let value = state.memory.load_word(&mut self.cx, in_offset + 68)?;
-                self.resolve_folded_slot(&state.world, None, &slot);
+                self.resolve_folded_slot(state, None, &slot);
                 // Forge marks the slot explicit for good, so its reads return the journal value
                 // even after a revert drops this write.
                 let marked_slot = match state.constrained_word(&mut self.cx, &slot) {
@@ -2273,7 +2273,7 @@ impl SymbolicExecutor {
                 let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
                 self.observe_account_storage(executor, state, target.clone())?;
                 let slot = state.memory.load_word(&mut self.cx, in_offset + 36)?;
-                self.resolve_folded_slot(&state.world, None, &slot);
+                self.resolve_folded_slot(state, None, &slot);
                 let concrete_slot = state.constrained_word(&mut self.cx, &slot);
                 let value =
                     state.world.load_word(&mut self.cx, executor, target, slot, concrete_slot)?;
