@@ -4,6 +4,7 @@ use foundry_compilers::artifacts::EvmVersion;
 use foundry_evm::hardfork::TempoHardfork;
 use foundry_evm_networks::NetworkConfigs;
 use foundry_test_utils::{TestCommand, forgetest, str, util::OutputExt};
+use std::time::{Duration, Instant};
 
 // Returns `calldataload(4) + 1` with the addition's operands in either order.
 const ADD_ONE: &str = "0x60043560010160005260206000f3";
@@ -67,6 +68,97 @@ fn equivalence_proves_and_refutes_add_one(cmd: _) {
     assert_eq!(json["status"], "not_equivalent");
     assert!(json["calldata"].as_str().unwrap().starts_with("0xb3de648b"), "{json}");
     assert_eq!(json["args"].as_array().unwrap().len(), 1);
+}
+
+// These codes compute words that nest so many operations that walking them recursively needs more
+// stack than the main thread has left.
+#[forgetest]
+fn equivalence_compares_deeply_nested_results(prj: _, cmd: _) {
+    // The second code adds one to the result of the first.
+    let pair = |code: &str| ["", "600101"].map(|add_one| format!("0x{code}{add_one}5f5260205ff3"));
+    let args = ["--calldata-lengths", "32"];
+
+    // `h = (~h) ** 32`, 500 times from `h = x`. Each power expands into multiplications.
+    let [code_a, code_b] = pair(&format!("5f35{}", "196020900a".repeat(500)));
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000000000
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0xc9597394c8e4e25644ebe38015cd460000060f00000002000000000100000000
+  code-b: returned 0xc9597394c8e4e25644ebe38015cd460000060f00000002000000000100000001
+Explored [..]
+
+"#]]);
+
+    prj.update_config(|config| config.symbolic.max_depth = 1_000_000);
+
+    // `storage[i] = i` for `i` from 30000 down to 1, then `h = storage[x]`, plus one unless
+    // `h == x`.
+    let [code_a, code_b] = pair("6175305b808055600190038061000357505f35805481811461001f576001015b");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000000000
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+
+    // `h = iszero((i < x) * h)` for `i` from 25000 down to 1, for an `x` above 0xffff, which
+    // decides every comparison. Both codes branch on `h` and return `x`.
+    let [code_a, code_b] =
+        pair("5f3561ffff811161000c57005b5f6161a85b9082821002159060019003806100115750610027575b");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000010000
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000010000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000010001
+Explored [..]
+
+"#]]);
+
+    // `h = i - h` for `i` from 40000 down to 1, starting from `h = x`, plus one unless
+    // `h == 0x1234`, which holds for a single `x` that the solver has to find.
+    let [code_a, code_b] =
+        pair("5f35619c405b90810390600190038061000557506112348114610020576001015b");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000006054
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000001234
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000001235
+Explored [..]
+
+"#]]);
+
+    // The same from 1500, in the innermost of 150 nested calls, which take most of the stack. The
+    // second calldata word counts the calls.
+    let [code_a, code_b] = pair(
+        "5f35602035806096146023576001016020525f5260205f60405f5f305af15060205ff3\
+         5b506105dc5b9081039060019003806028575061123481146041576001015b",
+    );
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000001522
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000001234
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000001235
+Explored [..]
+
+"#]]);
+
+    // A read from 30000 nested mappings, also in the innermost call: `slot = keccak256(17 . slot)`
+    // from slot 7, and `storage[slot]` after a write to `keccak256(x . 5)`.
+    let [code_a, code_b] = pair(
+        "5f35602035806096146023576001016020525f5260205f60405f5f305af15060205ff3\
+         5b505060076175305b9060205260115f5260405f2090600190038061002b57505f355f52\
+         6005602052600160405f205554",
+    );
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x0000000000000000000000000000000000000000000000000000000000000000
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
 }
 
 #[forgetest]
@@ -677,6 +769,274 @@ fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
 }
 
 #[forgetest]
+fn equivalence_treats_slot_number_as_symbolic(prj: _, cmd: _) {
+    prj.update_config(|config| config.evm_version = EvmVersion::Amsterdam);
+    // Returns `slotnum() == 5` against zero.
+    let slot_is_five = "0x4b6005145f5260205ff3";
+    equivalence(&mut cmd, slot_is_five, "0x60205ff3", &[]).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  slot number 5
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+    // Slot numbers fit in 64 bits: returns `slotnum() >> 64` against zero.
+    assert_equivalent(&mut cmd, "0x4b60401c5f5260205ff3", "0x60205ff3", &[]);
+    // Before Amsterdam the opcode is undefined, like INVALID.
+    prj.update_config(|config| config.evm_version = EvmVersion::Osaka);
+    assert_equivalent(&mut cmd, slot_is_five, "0xfe", &[]);
+}
+
+#[forgetest]
+fn equivalence_treats_blob_hashes_as_unknown(prj: _, cmd: _) {
+    // Return `blobhash(0)`, `blobhash(1)`, and `blobhash(calldataload(0))`.
+    let first_hash = "0x5f495f5260205ff3";
+    let second_hash = "0x6001495f5260205ff3";
+    let hash_at_input = "0x5f35495f5260205ff3";
+    let zero = "0x60205ff3";
+    // The transaction may carry blobs, but replay has none.
+    for (code_a, code_b) in [(first_hash, zero), (hash_at_input, zero), (first_hash, second_hash)] {
+        equivalence(&mut cmd, code_a, code_b, &[]).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it depends on blob hashes
+
+"#]]);
+    }
+    // Both codes read the same hash, also at an index that is only equal on a path:
+    // `blobhash(calldataload(0) == calldataload(32) ? calldataload(32) : calldataload(0))`.
+    assert_equivalent(&mut cmd, first_hash, "0x5b5f495f5260205ff3", &[]);
+    let hash_at_equal_input = "0x602035805f3514600d57505f355b495f5260205ff3";
+    assert_equivalent(&mut cmd, hash_at_input, hash_at_equal_input, &[]);
+    // `blobhash(0) + (calldataload(0) == 5)` against `2 * blobhash(0)` differs without blobs too,
+    // which replay confirms.
+    let out = not_equivalent(
+        &mut cmd,
+        "0x5f356005145f49015f5260205ff3",
+        "0x5f495f49015f5260205ff3",
+        &["--calldata-lengths", "32"],
+    );
+    assert!(out.contains(&format!("calldata 0x{:064x}\n", 5)), "{out}");
+    // Before Cancun the opcode is undefined, like INVALID.
+    prj.update_config(|config| config.evm_version = EvmVersion::Shanghai);
+    assert_equivalent(&mut cmd, first_hash, "0xfe", &[]);
+}
+
+#[forgetest]
+fn equivalence_treats_transient_storage_at_entry_as_unknown(prj: _, cmd: _) {
+    // Earlier calls of the transaction may have written transient storage, also when persistent
+    // storage is still empty, but replay starts with none: `tload(0)` against zero and `tload(1)`.
+    let entry = "0x5f5c5f5260205ff3";
+    for (code_b, args) in [
+        ("0x60205ff3", &[][..]),
+        ("0x60205ff3", &["--empty-storage"]),
+        ("0x60015c5f5260205ff3", &[]),
+    ] {
+        equivalence(&mut cmd, entry, code_b, args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it depends on transient storage at entry
+
+"#]]);
+    }
+    // `tload(0) != 0 ? 1 : calldataload(0) == 5` against zero also differs without a transient
+    // value, which replay confirms.
+    let out = not_equivalent(
+        &mut cmd,
+        "0x5f5c60105760055f35145f5260205ff35b60015f5260205ff3",
+        "0x60205ff3",
+        &["--calldata-lengths", "32"],
+    );
+    assert!(out.contains(&format!("calldata 0x{:064x}\n", 5)), "{out}");
+
+    prj.add_source(
+        "Transient.sol",
+        r#"
+contract Reader {
+    fallback() external {
+        assembly {
+            mstore(0, tload(0))
+            return(0, 32)
+        }
+    }
+}
+
+contract Frames {
+    uint256 public transient entry;
+
+    function setAndRevert(uint256 value) external {
+        entry = value;
+        revert();
+    }
+
+    function reverted(uint256 value) external returns (uint256) {
+        try this.setAndRevert(value) {} catch {}
+        return entry;
+    }
+
+    function viewed() external view returns (uint256) {
+        return this.entry();
+    }
+
+    function delegated() external returns (uint256) {
+        (, bytes memory data) = address(new Reader()).delegatecall("");
+        return abi.decode(data, (uint256));
+    }
+
+    function overwritten(uint256 x, uint256 y) external returns (uint256 value) {
+        assembly {
+            tstore(x, 7)
+            value := tload(y)
+        }
+    }
+
+    function created() external returns (uint256) {
+        (, bytes memory data) = address(new Reader()).call("");
+        return abi.decode(data, (uint256));
+    }
+
+    function salted(bytes32 salt) external returns (uint256) {
+        (, bytes memory data) = address(new Reader{salt: salt}()).call("");
+        return abi.decode(data, (uint256));
+    }
+}
+
+contract Direct {
+    uint256 transient entry;
+
+    function reverted(uint256) external view returns (uint256) {
+        return entry;
+    }
+
+    function viewed() external view returns (uint256) {
+        return entry;
+    }
+
+    function delegated() external returns (uint256) {
+        new Reader();
+        return entry;
+    }
+
+    function overwritten(uint256 x, uint256 y) external view returns (uint256 value) {
+        assembly {
+            value := tload(y)
+        }
+        if (x == y) value = 7;
+    }
+
+    function created() external returns (uint256) {
+        new Reader();
+        return 0;
+    }
+
+    function salted(bytes32 salt) external returns (uint256) {
+        new Reader{salt: salt}();
+        return 0;
+    }
+}
+
+contract Swapped {
+    uint256 transient entry;
+
+    function reverted(uint256) external pure returns (uint256) {
+        return 0;
+    }
+
+    function viewed() external pure returns (uint256) {
+        return 0;
+    }
+
+    function delegated() external returns (uint256) {
+        new Reader();
+        return 0;
+    }
+
+    function overwritten(uint256 x, uint256 y) external pure returns (uint256) {
+        return x == y ? 7 : 0;
+    }
+
+    function created() external returns (uint256) {
+        new Reader();
+        return entry;
+    }
+
+    function salted(bytes32 salt) external returns (uint256) {
+        new Reader{salt: salt}();
+        return entry;
+    }
+}
+
+contract Guarded {
+    bool transient locked;
+    uint256 public total;
+
+    modifier nonReentrant() {
+        require(!locked);
+        locked = true;
+        _;
+        locked = false;
+    }
+
+    function add(uint256 amount) external nonReentrant returns (uint256) {
+        total += amount;
+        return total;
+    }
+}
+"#,
+    );
+    // Every frame at the contracts' account reads the same values, which reverts bring back, while
+    // accounts created in the call start with none.
+    let [frames, direct, swapped] = deployed_bytecodes(&mut cmd, ["Frames", "Direct", "Swapped"]);
+    for sig in [
+        "reverted(uint256)",
+        "viewed()",
+        "delegated()",
+        "overwritten(uint256,uint256)",
+        "created()",
+        "salted(bytes32)",
+    ] {
+        let args = ["--sig", sig, "--value", "0"];
+        assert_equivalent(&mut cmd, &frames, &direct, &args);
+        equivalence(&mut cmd, &frames, &swapped, &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it [..]depends on transient storage at entry
+
+"#]]);
+    }
+    // A lock in transient storage may be taken at entry, for both builds alike.
+    let [unoptimized] = deployed_bytecodes(&mut cmd, ["Guarded"]);
+    prj.update_config(|config| config.optimizer = Some(true));
+    let [optimized] = deployed_bytecodes(&mut cmd, ["Guarded"]);
+    assert_ne!(unoptimized, optimized);
+    assert_equivalent(&mut cmd, &unoptimized, &optimized, &[]);
+}
+
+#[forgetest]
+fn equivalence_models_block_hashes(cmd: _) {
+    // Equal block numbers have one hash: `blockhash(number - 1)`, also written as
+    // `blockhash(~(~number + 1))`.
+    let parent = "0x60014303405f5260205ff3";
+    assert_equivalent(&mut cmd, parent, "0x431960010119405f5260205ff3", &[]);
+    // The hashes of two blocks may differ, which replay confirms: `blockhash(number - 1)` against
+    // `blockhash(number - 2)`, each multiplied by `number > 2` so that both blocks exist.
+    let parent_after_two = "0x600243116001430340025f5260205ff3";
+    not_equivalent(&mut cmd, parent_after_two, "0x600243116002430340025f5260205ff3", &[]);
+    // The current block and `number - 257` read zero, but `number - 256` does not.
+    for code_a in ["0x43405f5260205ff3", "0x6101014303405f5260205ff3"] {
+        assert_equivalent(&mut cmd, code_a, "0x60205ff3", &[]);
+    }
+    not_equivalent(&mut cmd, "0x6101004303405f5260205ff3", "0x60205ff3", &[]);
+    // `blockhash(n)` of an input `n` against `n < number && number - n <= 256 ? blockhash(n) : 0`.
+    let checked = "0x435f3510156018576101005f354303116018575f35405f525b60205ff3";
+    assert_equivalent(&mut cmd, "0x5f35405f5260205ff3", checked, &[]);
+    // The solver may pick any hash, such as in `blockhash(number - 1) == 5`, but replay has its
+    // own.
+    equivalence(&mut cmd, "0x60056001430340145f5260205ff3", "0x60205ff3", &[])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it depends on block hashes
+
+"#]]);
+}
+
+#[forgetest]
 fn equivalence_deletes_self_destructed_accounts(prj: _, cmd: _) {
     // Before Cancun, a self-destructed account is deleted with its storage at transaction end:
     // `sstore(0, 42)` followed by `selfdestruct(address())` against `sstore(0, 42)`, `stop`.
@@ -717,6 +1077,119 @@ Error: forge equivalence only supports Ethereum hardforks, not `tempo:T3`
 
 "#
     ]]);
+}
+
+#[forgetest]
+fn equivalence_follows_amsterdam_ether_rules(prj: _, cmd: _) {
+    let args = ["--value", "0", "--calldata-lengths", "0", "--promise-no-reent"];
+    // These codes stop unless the contract holds the ether that they send. Creates a contract with
+    // 1 wei that self-destructs to its creator against to 0xdead, then self-destructs to 0xdead.
+    let routed = [
+        "0x47600114600857005b6133ff5f526002601e6001f061deadff",
+        "0x47600114600857005b6361deadff5f526004601c6001f061deadff",
+    ];
+    // Sends 1 wei twice against 2 wei once to 0xdead, unless it has code.
+    let split = [
+        "0x61dead3b600247101715600e57005b5f5f5f5f600161dead5af1505f5f5f5f600161dead5af15000",
+        "0x61dead3b600247101715600e57005b5f5f5f5f600261dead5af15000",
+    ];
+    // Creates a contract with 1 wei that self-destructs to itself, and returns its balance against
+    // zero. If the creation fails, both return the balance of the zero address.
+    let kept = [
+        "0x47600557005b6130ff5f526002601e6001f0315f5260205ff3",
+        "0x47600557005b6130ff5f526002601e6001f080159031025f5260205ff3",
+    ];
+    // Calls unknown code before against after 1 wei goes to a new contract, which sends it back.
+    let bounced = [
+        "0x3447151715600957005b70685f5f5f5f34335af1005f5260096017f35f526011600f5ff080602957005b5f5f5f5f5f61beef5af1505f5f5f5f6001855af15000",
+        "0x3447151715600957005b70685f5f5f5f34335af1005f5260096017f35f526011600f5ff080602957005b5f5f5f5f6001855af1505f5f5f5f5f61beef5af15000",
+    ];
+    prj.update_config(|config| config.evm_version = EvmVersion::Osaka);
+    for [code_a, code_b] in [routed, split, kept, bounced] {
+        assert_equivalent(&mut cmd, code_a, code_b, &args);
+    }
+
+    // From Amsterdam onward each transfer emits a log (EIP-7708).
+    prj.update_config(|config| config.evm_version = EvmVersion::Amsterdam);
+    equivalence(&mut cmd, routed[0], routed[1], &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  slot number 0
+  code-a: returned no data
+  code-b: returned no data
+  code-a logs:
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b logs:
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007d8cb8f412b3ee9ac79558791333f41d2b1ccdac, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
+Explored [..]
+
+"#]]);
+    equivalence(&mut cmd, split[0], split[1], &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  slot number 0
+  code-a: returned no data
+  code-b: returned no data
+  code-a logs:
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b logs:
+    0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE topics [0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef, 0x0000000000000000000000007fa9385be102ac3eac297483dd6233d62b3e1496, 0x000000000000000000000000000000000000000000000000000000000000dead] data 0x0000000000000000000000000000000000000000000000000000000000000002
+Explored [..]
+
+"#]]);
+    // A contract that self-destructs to itself keeps its balance (EIP-8246).
+    equivalence(&mut cmd, kept[0], kept[1], &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  slot number 0
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+    // The unknown code may emit a log before or after those of the transfers.
+    equivalence(&mut cmd, bounced[0], bounced[1], &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it answers 2 calls into unknown code[..]
+
+"#]]);
+    // Sends its ether to 0xdead unless the timestamp is zero, by a product against by a branch,
+    // then emits a log. A transfer of no ether emits none.
+    let chosen = [
+        "0x5f5f5f5f421515470261dead5af15f5fa000",
+        "0x426012575f5f5f5f5f61dead5af15f5fa0005b5f5f5f5f4761dead5af15f5fa000",
+    ];
+    // Pays the sender, then the rest to 0xdead by creating a contract that self-destructs to it.
+    // One code leaves the new address on the stack.
+    let forced = [
+        "0x5f5f5f5f42335af1506361deadff5f526004601c47f000",
+        "0x5f5f5f5f42335af1506361deadff5f526004601c47f05000",
+    ];
+    for [code_a, code_b] in [chosen, forced] {
+        assert_equivalent(&mut cmd, code_a, code_b, &args);
+    }
+    // Sends its ether to 0xdead before against after a log, unless 0xdead has code. This differs
+    // only if there is any ether.
+    let swapped = [
+        "0x61dead3b15600957005b5f5f5f5f4761dead5af15f5fa000",
+        "0x61dead3b15600957005b5f5fa05f5f5f5f4761dead5af100",
+    ];
+    // Creates a contract that self-destructs to 0xdead against one whose creation reverts, which
+    // differs only if the address already holds ether.
+    let funded = ["0x6361deadff5f526004601c5ff000", "0x625f5ffd5f526003601d5ff000"];
+    for [code_a, code_b] in [swapped, funded] {
+        not_equivalent(&mut cmd, code_a, code_b, &args);
+    }
+    // Pays 12 bytes of the input to one address, or the first of them to another one. Each may be
+    // zero, so each code has 2^12 different lists of logs.
+    let pay = |to: u8, byte: u8| format!("5f5f5f5f5f3560{byte:02x}1a60{to:02x}5af150");
+    let rest = (1..12).map(|byte| pay(4, byte)).collect::<String>();
+    let [code_a, code_b] = [4, 3].map(|to| format!("0x4761100010600957005b{}{rest}00", pay(to, 0)));
+    let args = ["--value", "0", "--calldata-lengths", "32", "--promise-no-reent"];
+    not_equivalent(&mut cmd, &code_a, &code_b, &args);
 }
 
 #[forgetest]
@@ -2366,6 +2839,93 @@ Explored [..]
 }
 
 #[forgetest]
+fn equivalence_lets_creations_collide_with_existing_accounts(cmd: _) {
+    // Both codes run `create`, after which one returns whether it failed and the other `result`.
+    let failed = |create: &str, result: &str| {
+        [format!("0x{create}155f5260205ff3"), format!("0x{create}50{result}5f5260205ff3")]
+    };
+    let args = ["--value", "0", "--calldata-lengths", "0", "--promise-no-reent"];
+
+    // An earlier call may have deployed to the address of `create(0, 0, 0)`.
+    let create = "5f5f5ff0";
+    let [code_a, code_b] = failed(create, "5f");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  pre-state [..] of 0x7D8CB8F412B3ee9AC79558791333F41d2b1ccDAC: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // The same for `create2(0, 0, 0, 0)` and its address.
+    let create2 = "5f5f5f5ff5";
+    let address = "737a3d6f26c2a4bdd09dd9377a260f5a65f364bee8";
+    let [code_a, code_b] = failed(create2, "5f");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  pre-state [..] of 0x7A3d6f26C2A4BdD09dD9377A260f5a65f364Bee8: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // After `require(extcodehash(address) == keccak256(""))`, only a nonce can be there.
+    let [code_a, code_b] = failed(&format!("{address}3f5f5f20146020575f5ffd5b{create2}"), "5f");
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender [..], value 0, block 0, timestamp 0
+  pre-state nonce of 0x7A3d6f26C2A4BdD09dD9377A260f5a65f364Bee8: [..]
+  code-a: returned 0x0000000000000000000000000000000000000000000000000000000000000001
+  code-b: returned 0x0000000000000000000000000000000000000000000000000000000000000000
+Explored [..]
+
+"#]]);
+
+    // The creation always fails if the address is the sender, which has a nonce, if a
+    // `staticcall` to it returned data, if it has code after `call(gas(), 0xdead, 0, 0, 0, 0, 0)`,
+    // and after the same creation.
+    for taken in [
+        format!("{address}3314601d575f5ffd5b"),
+        format!("5f5f5f5f{address}5afa503d6023575f5ffd5b"),
+        format!("5f5f5f5f5f61dead5af150{address}3b6027575f5ffd5b"),
+        format!("{create2}50"),
+    ] {
+        let [code_a, code_b] = failed(&format!("{taken}{create2}"), "6001");
+        assert_equivalent(&mut cmd, &code_a, &code_b, &args);
+    }
+
+    // A failed creation uses up the nonce, so after `require(extcodehash(next) == 0)`, the second
+    // of two always succeeds.
+    let next = "735615deb798bb3e4dfa0139dfa1b3d433cc23b72f";
+    let creates = format!("{next}3f15601d575f5ffd5b{create}50{create}");
+    let [code_a, code_b] = failed(&creates, "5f");
+    assert_equivalent(&mut cmd, &code_a, &code_b, &args);
+
+    // The code size at the address of `create2(0, 0, 0, calldataload(0))` is the same before and
+    // after it: the created contract has no code, and none is created where there is some.
+    let create2 = "5f355f5f5ff5";
+    let address = "305f5260ff600b535f356020525f5f206040526055600b20";
+    assert_equivalent(
+        &mut cmd,
+        &format!("0x{address}3b{create2}505f5260205ff3"),
+        &format!("0x{create2}50{address}3b5f5260205ff3"),
+        &["--value", "0", "--calldata-lengths", "32"],
+    );
+
+    // `return(0, create2(0, 22, 10, salt))` for code that returns one byte: the sender pays the
+    // call value, and is not at the created address.
+    let clone =
+        |salt: &str| format!("0x6960016000526001601ff35f525f35{salt}600a60165ff55f5260205ff3");
+    let args = ["--calldata-lengths", "32"];
+    assert_equivalent(&mut cmd, &clone(""), &clone("600118600118"), &args);
+    not_equivalent(&mut cmd, &clone(""), &clone("600118"), &args);
+}
+
+#[forgetest]
 fn equivalence_masks_dirty_upper_bits_on_target_operands(prj: _, cmd: _) {
     prj.add_source(
         "Managed.sol",
@@ -3503,8 +4063,23 @@ contract CallsPrecompile {
         }
     }
 
+    function celoCodeSize() external view returns (uint256 out) {
+        assembly { out := extcodesize(0xfd) }
+    }
+
+    function tempoFactory() external view returns (uint256 out) {
+        address factory = 0x20Fc000000000000000000000000000000000000;
+        assembly {
+            if iszero(extcodesize(factory)) { out := staticcall(gas(), factory, 0, 0, 0, 0) }
+        }
+    }
+
     function bscP256Verify() external view returns (uint256 out) {
         require(block.chainid == 56 && block.timestamp == 1720000000);
+        return p256Verify();
+    }
+
+    function p256Verify() public view returns (uint256 out) {
         bytes memory signature =
             hex"4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d"
             hex"a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac"
@@ -3532,9 +4107,23 @@ contract AssumesEmptyAccount {
         }
     }
 
+    function celoCodeSize() external pure returns (uint256) {
+        return 0;
+    }
+
+    function tempoFactory() external view returns (uint256 out) {
+        assembly {
+            if iszero(extcodesize(0x20Fc000000000000000000000000000000000000)) { out := 1 }
+        }
+    }
+
     function bscP256Verify() external view returns (uint256) {
         require(block.chainid == 56 && block.timestamp == 1720000000);
         return 0;
+    }
+
+    function p256Verify() external pure returns (uint256) {
+        return 32;
     }
 }
 "#,
@@ -3562,9 +4151,27 @@ contract AssumesEmptyAccount {
         "{out}"
     );
 
+    // A configured chain ID does not make it that precompile on every chain.
+    let check = equivalence(&mut cmd, &calls, &assumes, &["--sig", "p256Verify()", "--value", "0"]);
+    check.envs([("FOUNDRY_CHAIN_ID", "56"), ("FOUNDRY_BLOCK_TIMESTAMP", "1720000000")]);
+    check.assert_failure().stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x[..]
+...
+"#]]);
+
     // Celo's transfer precompile has no code either, but rejects empty input.
     prj.update_config(|config| config.networks = NetworkConfigs::with_celo());
+    assert_equivalent(&mut cmd, &calls, &assumes, &["--sig", "celoCodeSize()", "--value", "0"]);
     not_equivalent(&mut cmd, &calls, &assumes, &celo_args);
+
+    // Neither has Tempo's token factory, but the check does not run it.
+    let args = ["--sig", "tempoFactory()", "--value", "0"];
+    assert_equivalent(&mut cmd, &calls, &assumes, &args);
+    prj.update_config(|config| config.networks = NetworkConfigs::with_tempo());
+    equivalence(&mut cmd, &calls, &assumes, &args).assert_failure().stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x[..] did not replay concretely; it answers 1 calls into unknown code[..]
+
+"#]]);
 }
 
 #[forgetest]
@@ -4188,6 +4795,7 @@ contract ReadsAfterCall is Distinct {
 
     function childSpent(address target, address factory) external distinct(target, factory) returns (bool) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         uint256 before = address(child).balance;
         child.destroy(payable(address(0x2000)));
@@ -4384,6 +4992,7 @@ contract AssumesUnchanged is Distinct {
 
     function childSpent(address target, address factory) external distinct(target, factory) returns (bool) {
         Child child = new Child();
+        require(address(child).balance == 0);
         assembly { pop(call(gas(), factory, 0, 0, 0, 0, 0)) }
         child.destroy(payable(address(0x2000)));
         return true;
@@ -5499,4 +6108,31 @@ contract BalancesB is Payments {
     ] {
         assert_equivalent(&mut cmd, &code_a, &code_b, &args(sig));
     }
+}
+
+// The programs write to memory at symbolic offsets and call contracts they create, so simplifying
+// a single constraint takes longer than the timeout.
+#[forgetest]
+fn equivalence_timeout_ends_simplification(cmd: _) {
+    let code = |target: &str| {
+        format!(
+            "0x6020361415610040576020355f1061001c5760203560b15261002e565b601f3560005d60046080fd601f35\
+             60c0525b5f5c60015c106020350160055260405ff35b6098610091600039609860005ff061030052603d6101\
+             29600039603d5f5ff0610320526001603b51601f60646080610320513c6040601f6020351660046060600261\
+             03{target}515af16055526101005ff30061008c80600c6000396000f37f8000000000000000000000000000\
+             0000000000000000000000000000000000007fffffffffffffffffffffffffffffffffffffffffffffffffff\
+             ffffffffffffff6005040561005657603c35451860f552610085565b604060c0fd7f80000000000000000000\
+             000000000000000000000000000000000000000000006001526020355f525b60216020f30061003180600c60\
+             00396000f36001354a011561000f576005603b525b5f356101001a603c3560891216600255600460601b4301\
+             6020536101006000f300"
+        )
+    };
+    let (code_a, code_b) = (code("00"), code("01"));
+    let args =
+        ["--promise-no-reent", "--max-calldata", "96", "--max-returndata", "64", "--timeout", "1"];
+    let started = Instant::now();
+    // A replay can still find the difference once the time is up.
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(20), "the check exceeded its timeout: {elapsed:?}");
 }

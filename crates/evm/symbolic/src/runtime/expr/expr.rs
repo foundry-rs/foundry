@@ -1,11 +1,12 @@
 use super::{hashcons::HashConsed, *};
 use evm2::interpreter::i256::{i256_div, i256_mod};
-use std::sync::OnceLock;
+use std::{ops::Range, sync::OnceLock};
 
 // Boolean selector recovery is an optional expression rewrite. Bound it to one word's worth of
 // unique nodes so adversarial expression trees cannot make construction unbounded.
 const MAX_BITWISE_BOOL_WORD_VISITS: usize = 256;
 const MAX_CONSTANT_DIFFERENCE_VISITS: usize = 256;
+const MAX_KNOWN_LOW_BITS_VISITS: usize = 256;
 // Storage layout keys `keccak(..) + offset` are assumed not to alias fixed slots or other hash
 // bases only while the offset stays below `2^64`, the bound Solidity's `push` enforces on
 // dynamic array lengths.
@@ -82,7 +83,8 @@ impl SymExpr {
                 {
                     return SymBoolExpr::eq(cx, self.clone(), write_key.clone());
                 }
-                let read_base = read_base.storage_base_eq(cx, &write_base);
+                let read_base =
+                    ensure_sufficient_stack(|| read_base.storage_base_eq(cx, &write_base));
                 let read_offset = SymBoolExpr::eq(cx, read_offset, write_offset);
                 let same_layout_slot = SymBoolExpr::and(cx, vec![read_base, read_offset]);
                 if large_offset.as_const() == Some(false) {
@@ -117,7 +119,7 @@ impl SymExpr {
         {
             let read = Self::from_bytes(cx, read[..32].iter().cloned());
             let write = Self::from_bytes(cx, write[..32].iter().cloned());
-            return read.storage_base_eq(cx, &write);
+            return ensure_sufficient_stack(|| read.storage_base_eq(cx, &write));
         }
         let (Some(read), Some(write)) =
             (self.storage_mapping_key(cx), other.storage_mapping_key(cx))
@@ -138,7 +140,7 @@ impl SymExpr {
         };
 
         let key_eq = storage_mapping_key_eq(cx, &read, &write);
-        let slot_eq = read.slot.storage_base_eq(cx, &write.slot);
+        let slot_eq = ensure_sufficient_stack(|| read.slot.storage_base_eq(cx, &write.slot));
         SymBoolExpr::and(cx, vec![key_eq, slot_eq])
     }
 
@@ -189,10 +191,12 @@ impl SymExpr {
         let slot = Self::from_bytes(cx, bytes[32..64].iter().cloned());
         match slot.kind() {
             SymExprKind::Const(_) if slot.keccak_preimage(cx, 64).is_some() => {
-                slot.storage_mapping_root_slot(cx)
+                ensure_sufficient_stack(|| slot.storage_mapping_root_slot(cx))
             }
             SymExprKind::Const(slot) => Some(*slot),
-            SymExprKind::Keccak { .. } => slot.storage_mapping_root_slot(cx),
+            SymExprKind::Keccak { .. } => {
+                ensure_sufficient_stack(|| slot.storage_mapping_root_slot(cx))
+            }
             _ => None,
         }
     }
@@ -221,7 +225,7 @@ impl SymExpr {
             }
             SymExprKind::BinOp(SymBinOp::Add, left, right) => {
                 [(left, right), (right, left)].into_iter().find_map(|(key, term)| {
-                    let (base, offset) = key.storage_layout_key(cx)?;
+                    let (base, offset) = ensure_sufficient_stack(|| key.storage_layout_key(cx))?;
                     (!term.contains_keccak())
                         .then(|| (base, Self::binop(cx, SymBinOp::Add, offset, term.clone())))
                 })
@@ -465,6 +469,31 @@ pub(in crate::runtime) struct SymExprMemo {
     known_bytes: OnceLock<([u8; 32], u32)>,
     /// The result of [`SymExpr::unsigned_bits`].
     unsigned_bits: OnceLock<u16>,
+    /// The result of [`SymExpr::contains_udiv`].
+    contains_udiv: bool,
+}
+
+impl SymExprMemo {
+    pub(in crate::runtime::expr) fn new(kind: &SymExprKind) -> Self {
+        let contains_udiv = match kind {
+            SymExprKind::Const(_) | SymExprKind::Var(_) | SymExprKind::GasLeft(_) => false,
+            SymExprKind::Keccak { len, bytes, .. } => {
+                len.contains_udiv() || bytes.iter().any(SymExpr::contains_udiv)
+            }
+            SymExprKind::Hash { bytes, .. } => bytes.iter().any(SymExpr::contains_udiv),
+            SymExprKind::Not(value) => value.contains_udiv(),
+            SymExprKind::BinOp(op, left, right) => {
+                *op == SymBinOp::UDiv || left.contains_udiv() || right.contains_udiv()
+            }
+            SymExprKind::TernOp(_, left, right, modulus) => {
+                left.contains_udiv() || right.contains_udiv() || modulus.contains_udiv()
+            }
+            SymExprKind::Ite(condition, then_expr, else_expr) => {
+                condition.contains_udiv() || then_expr.contains_udiv() || else_expr.contains_udiv()
+            }
+        };
+        Self { contains_udiv, ..Default::default() }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -678,6 +707,10 @@ impl SymExpr {
                     let decremented = Self::constant(cx, value.wrapping_sub(U256::ONE));
                     let value = Self::constant(cx, *value);
                     Self::ite(cx, condition, decremented, value)
+                }
+                // `(a + 64) - (a + 32) => 32`.
+                _ if let Some(difference) = left.constant_difference(&right) => {
+                    Self::constant(cx, difference)
                 }
                 _ => Self::from_kind(cx, SymExprKind::BinOp(binop, left, right)),
             },
@@ -1259,8 +1292,13 @@ impl SymExpr {
                     return value.clone();
                 }
                 // `(a | b) & mask => (a & mask) | (b & mask)`.
-                let left = Self::and_const_probing(cx, left.clone(), mask, probe_shr, masked_ors);
-                let right = Self::and_const_probing(cx, right.clone(), mask, probe_shr, masked_ors);
+                let (left, right) = ensure_sufficient_stack(|| {
+                    let left =
+                        Self::and_const_probing(cx, left.clone(), mask, probe_shr, masked_ors);
+                    let right =
+                        Self::and_const_probing(cx, right.clone(), mask, probe_shr, masked_ors);
+                    (left, right)
+                });
                 let value = Self::binop(cx, SymBinOp::Or, left, right);
                 masked_ors.insert(key, value.clone());
                 value
@@ -1372,8 +1410,12 @@ impl SymExpr {
             }
             // Distribute only when it collapses part of the OR; expanding broad
             // bit-smearing chains eagerly makes SMT CSE much larger.
-            let left = Self::shr_const_cached(cx, left.clone(), U256::from(shift), shifted_ors);
-            let right = Self::shr_const_cached(cx, right.clone(), U256::from(shift), shifted_ors);
+            let (left, right) = ensure_sufficient_stack(|| {
+                let left = Self::shr_const_cached(cx, left.clone(), U256::from(shift), shifted_ors);
+                let right =
+                    Self::shr_const_cached(cx, right.clone(), U256::from(shift), shifted_ors);
+                (left, right)
+            });
             let value = if left.as_const().is_some_and(|value| value.is_zero()) {
                 right
             } else if right.as_const().is_some_and(|value| value.is_zero()) {
@@ -1685,7 +1727,7 @@ impl SymExpr {
     }
 
     pub(crate) fn contains_udiv(&self) -> bool {
-        self.visit_bool(|expr| matches!(expr.kind(), SymExprKind::BinOp(SymBinOp::UDiv, _, _)))
+        self.kind.memo().contains_udiv
     }
 
     pub(crate) fn contains_ite(&self) -> bool {
@@ -1703,7 +1745,7 @@ impl SymExpr {
             return false;
         }
 
-        match self.kind() {
+        ensure_sufficient_stack(|| match self.kind() {
             SymExprKind::Keccak { len, bytes, .. } => {
                 len.contains_ite_cached(visited, true)
                     || bytes.iter().any(|byte| byte.contains_ite_cached(visited, true))
@@ -1724,7 +1766,7 @@ impl SymExpr {
             | SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
             | SymExprKind::Ite(_, _, _) => unreachable!("leaf expression handled before descent"),
-        }
+        })
     }
 
     pub(in crate::runtime) fn udiv_operands(&self) -> Option<(&Self, &Self)> {
@@ -1785,7 +1827,7 @@ impl SymExpr {
             let right = right.known_bytes();
             std::array::from_fn(|index| Some(f(left[index]?, right[index]?)))
         };
-        let bytes = match self.kind() {
+        let bytes = ensure_sufficient_stack(|| match self.kind() {
             SymExprKind::Const(value) => value.to_be_bytes::<32>().map(Some),
             SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
@@ -1834,7 +1876,7 @@ impl SymExpr {
                 _ => [None; 32],
             },
             SymExprKind::TernOp(_, _, _, _) => [None; 32],
-        };
+        });
         let known = (0..32)
             .filter(|&index| bytes[index].is_some())
             .fold(0, |mask, index| mask | 1 << index);
@@ -2018,6 +2060,83 @@ impl SymExpr {
         bit_widths.get(self).copied()
     }
 
+    /// Returns `(bits, low)` such that this word equals `low` modulo `2^bits` under every
+    /// assignment, as `(i << 5) + 36` equals 4 modulo 32.
+    ///
+    /// Results that wrap keep their low bits, because `2^bits` divides the word modulus.
+    fn known_low_bits(&self, remaining: &mut usize) -> (usize, U256) {
+        if let Some(value) = self.as_const() {
+            return (256, value);
+        }
+        let (SymExprKind::BinOp(_, left, right) | SymExprKind::Ite(_, left, right)) = self.kind()
+        else {
+            return (0, U256::ZERO);
+        };
+        let Some(next) = remaining.checked_sub(1) else { return (0, U256::ZERO) };
+        *remaining = next;
+        let (left_bits, left) = left.known_low_bits(remaining);
+        let (right_bits, right) = right.known_low_bits(remaining);
+        let common_bits = left_bits.min(right_bits);
+        let (bits, low) = match self.kind() {
+            // Both values are possible, so only the low bits that they share are known.
+            SymExprKind::Ite(..) => (common_bits.min((left ^ right).trailing_zeros()), left),
+            // The low bits of these results do not depend on higher bits of the operands.
+            SymExprKind::BinOp(
+                op @ (SymBinOp::Add | SymBinOp::Sub | SymBinOp::Or | SymBinOp::Xor),
+                ..,
+            ) => (common_bits, op.eval(left, right)),
+            // A constant factor with `n` trailing zeros and a shift by `n` append `n` zero bits.
+            SymExprKind::BinOp(op @ SymBinOp::Mul, ..) if right_bits == 256 => {
+                (left_bits.saturating_add(right.trailing_zeros()), op.eval(left, right))
+            }
+            SymExprKind::BinOp(op @ SymBinOp::Shl, ..) if right_bits == 256 => {
+                (left_bits.saturating_add(right.saturating_to()), op.eval(left, right))
+            }
+            // A constant mask with `n` trailing zeros clears `n` bits, known or not.
+            SymExprKind::BinOp(op @ SymBinOp::And, ..) if right_bits == 256 => {
+                (left_bits.max(right.trailing_zeros()), op.eval(left, right))
+            }
+            _ => return (0, U256::ZERO),
+        };
+        let bits = bits.min(256);
+        (bits, mask_bits(low, bits))
+    }
+
+    /// Returns the values in `range` that the known low bits of this word allow.
+    pub(crate) fn possible_values(
+        &self,
+        range: Range<usize>,
+    ) -> impl DoubleEndedIterator<Item = usize> + Clone {
+        let mut remaining = MAX_KNOWN_LOW_BITS_VISITS;
+        let (bits, low) = self.known_low_bits(&mut remaining);
+        // Comparing fewer bits than are known can only allow more values.
+        let step = 1usize << bits.min(usize::BITS as usize - 1);
+        let skipped = low.wrapping_to::<usize>().wrapping_sub(range.start) & (step - 1);
+        (range.start.saturating_add(skipped)..range.end).step_by(step)
+    }
+
+    /// Selects what `read` returns for the one of the distinct `values` that this word equals, or
+    /// zero when it equals none.
+    pub(crate) fn select_value(
+        &self,
+        cx: &mut SymCx,
+        values: impl DoubleEndedIterator<Item = usize>,
+        mut read: impl FnMut(&mut SymCx, usize) -> Self,
+    ) -> Self {
+        let mut result = Self::zero(cx);
+        for value in values.rev() {
+            // At most one condition holds, so a value that reads as zero needs none.
+            let word = read(cx, value);
+            if word.as_const().is_some_and(|word| word.is_zero()) {
+                continue;
+            }
+            let value = Self::constant(cx, U256::from(value));
+            let condition = SymBoolExpr::eq(cx, self.clone(), value);
+            result = Self::ite(cx, condition, word, result);
+        }
+        result
+    }
+
     pub(crate) fn extracted_byte(&self, cx: &mut SymCx, index: usize) -> Self {
         debug_assert!(index < 32);
         let bits = (31 - index) * 8;
@@ -2095,10 +2214,10 @@ impl SymExpr {
         Self::binop(cx, SymBinOp::Shl, base, shift)
     }
 
-    /// Returns the word whose 32 big-endian bytes start `bytes`, either extracted from one
+    /// Returns the word whose low `len` big-endian bytes start `bytes`, either extracted from one
     /// word or all constant, so a comparison of those bytes can compare one word instead.
-    pub(crate) fn word_of_bytes(cx: &mut SymCx, bytes: &[Self]) -> Option<Self> {
-        let bytes = bytes.get(..32)?;
+    pub(crate) fn word_of_bytes(cx: &mut SymCx, bytes: &[Self], len: usize) -> Option<Self> {
+        let bytes = bytes.get(..len)?;
         if let Some(constant) = bytes
             .iter()
             .map(|byte| byte.as_const().and_then(|value| u8::try_from(value).ok()))
@@ -2106,15 +2225,20 @@ impl SymExpr {
         {
             return Some(Self::constant(cx, U256::from_be_slice(&constant)));
         }
-        let source = bytes[0].extracted_shifted_byte_source(0)?;
+        let first = 32 - len;
+        let source = bytes[0].extracted_shifted_byte_source(first)?;
         bytes
             .iter()
-            .enumerate()
+            .zip(first..)
             .skip(1)
-            .all(|(index, byte)| {
+            .all(|(byte, index)| {
                 byte.extracted_shifted_byte_source(index).as_ref() == Some(&source)
             })
-            .then(|| Self::shifted_word_source(cx, source.0, source.1))
+            .then(|| {
+                let word = Self::shifted_word_source(cx, source.0, source.1);
+                let mask = Self::constant(cx, U256::MAX >> (first * 8));
+                Self::binop(cx, SymBinOp::And, word, mask)
+            })
     }
 
     pub(crate) fn strip_low_byte_mask(&self) -> &Self {
@@ -2142,95 +2266,103 @@ impl SymExpr {
     ) -> Option<Self> {
         debug_assert!(index < 32);
 
-        let term = match self.kind() {
-            SymExprKind::Const(value) => {
-                return Some(Self::constant(cx, U256::from(value.to_be_bytes::<32>()[index])));
-            }
-            SymExprKind::Var(_)
-            | SymExprKind::GasLeft(_)
-            | SymExprKind::Keccak { .. }
-            | SymExprKind::Hash { .. } => return Some(self.extracted_byte(cx, index)),
-            _ if let Some(term) = byte_terms.get(&(self.clone(), index)) => {
-                return Some(term.clone());
-            }
-            SymExprKind::Not(value) => {
-                // Complement within the byte, as a full-word `Not` would set the upper bits.
-                let value = value.byte_term_cached(cx, index, byte_terms)?;
-                let mask = Self::constant(cx, U256::from(0xff));
-                Self::binop(cx, SymBinOp::Xor, value, mask)
-            }
-            SymExprKind::Ite(cond, then_expr, else_expr) => {
-                let then_expr = then_expr.byte_term_cached(cx, index, byte_terms)?;
-                let else_expr = else_expr.byte_term_cached(cx, index, byte_terms)?;
-                Self::ite(cx, cond.clone(), then_expr, else_expr)
-            }
-            SymExprKind::BinOp(op, left, right) => match op {
-                SymBinOp::And | SymBinOp::Or | SymBinOp::Xor => {
-                    let left = left.byte_term_cached(cx, index, byte_terms)?;
-                    let right = right.byte_term_cached(cx, index, byte_terms)?;
-                    // The byte that keeps the other operand as it is.
-                    let identity = U256::from(if *op == SymBinOp::And { 0xff } else { 0 });
-                    if left.as_const() == Some(identity) {
-                        right
-                    } else if right.as_const() == Some(identity) {
-                        left
-                    } else {
-                        Self::binop(cx, *op, left, right)
-                    }
+        ensure_sufficient_stack(|| {
+            let term = match self.kind() {
+                SymExprKind::Const(value) => {
+                    return Some(Self::constant(cx, U256::from(value.to_be_bytes::<32>()[index])));
                 }
-                SymBinOp::Shl | SymBinOp::Shr => {
-                    let shift = right.eval()?;
-                    if shift >= U256::from(256) {
-                        return Some(Self::zero(cx));
-                    }
-                    let shift = usize::try_from(shift).expect("checked byte shift");
-                    if shift % 8 != 0 {
-                        return None;
-                    }
-                    let source = if *op == SymBinOp::Shl {
-                        Some(index + shift / 8).filter(|source| *source < 32)
-                    } else {
-                        index.checked_sub(shift / 8)
-                    };
-                    match source {
-                        Some(source) => left.byte_term_cached(cx, source, byte_terms)?,
-                        None => return Some(Self::zero(cx)),
-                    }
+                SymExprKind::Var(_)
+                | SymExprKind::GasLeft(_)
+                | SymExprKind::Keccak { .. }
+                | SymExprKind::Hash { .. } => return Some(self.extracted_byte(cx, index)),
+                _ if let Some(term) = byte_terms.get(&(self.clone(), index)) => {
+                    return Some(term.clone());
                 }
-                _ => return None,
-            },
-            SymExprKind::TernOp(_, _, _, _) => return None,
-        };
-        byte_terms.insert((self.clone(), index), term.clone());
-        Some(term)
+                SymExprKind::Not(value) => {
+                    // Complement within the byte, as a full-word `Not` would set the upper bits.
+                    let value = value.byte_term_cached(cx, index, byte_terms)?;
+                    let mask = Self::constant(cx, U256::from(0xff));
+                    Self::binop(cx, SymBinOp::Xor, value, mask)
+                }
+                SymExprKind::Ite(cond, then_expr, else_expr) => {
+                    let then_expr = then_expr.byte_term_cached(cx, index, byte_terms)?;
+                    let else_expr = else_expr.byte_term_cached(cx, index, byte_terms)?;
+                    Self::ite(cx, cond.clone(), then_expr, else_expr)
+                }
+                SymExprKind::BinOp(op, left, right) => match op {
+                    SymBinOp::And | SymBinOp::Or | SymBinOp::Xor => {
+                        let left = left.byte_term_cached(cx, index, byte_terms)?;
+                        let right = right.byte_term_cached(cx, index, byte_terms)?;
+                        // The byte that keeps the other operand as it is.
+                        let identity = U256::from(if *op == SymBinOp::And { 0xff } else { 0 });
+                        if left.as_const() == Some(identity) {
+                            right
+                        } else if right.as_const() == Some(identity) {
+                            left
+                        } else {
+                            Self::binop(cx, *op, left, right)
+                        }
+                    }
+                    SymBinOp::Shl | SymBinOp::Shr => {
+                        let shift = right.eval()?;
+                        if shift >= U256::from(256) {
+                            return Some(Self::zero(cx));
+                        }
+                        let shift = usize::try_from(shift).expect("checked byte shift");
+                        if shift % 8 != 0 {
+                            return None;
+                        }
+                        let source = if *op == SymBinOp::Shl {
+                            Some(index + shift / 8).filter(|source| *source < 32)
+                        } else {
+                            index.checked_sub(shift / 8)
+                        };
+                        match source {
+                            Some(source) => left.byte_term_cached(cx, source, byte_terms)?,
+                            None => return Some(Self::zero(cx)),
+                        }
+                    }
+                    _ => return None,
+                },
+                SymExprKind::TernOp(_, _, _, _) => return None,
+            };
+            byte_terms.insert((self.clone(), index), term.clone());
+            Some(term)
+        })
     }
 
     pub(crate) fn equality_forces_const(
         &self,
-        value: U256,
+        mut value: U256,
         expr: &Self,
         context: &[SymBoolExpr],
     ) -> Option<U256> {
-        if self == expr {
-            return Some(value);
-        }
+        let mut word = self;
         // `x - c == v`, `c - x == v`, and `x + c == v` pin `x`, as solc's `iszero(sub(x, c))`
         // form of `x == c` does.
-        if let SymExprKind::BinOp(op @ (SymBinOp::Sub | SymBinOp::Add), left, right) = self.kind() {
+        while word != expr
+            && let SymExprKind::BinOp(op @ (SymBinOp::Sub | SymBinOp::Add), left, right) =
+                word.kind()
+        {
             if let Some(constant) = right.as_const() {
-                let value = match op {
+                value = match op {
                     SymBinOp::Sub => value.wrapping_add(constant),
                     _ => value.wrapping_sub(constant),
                 };
-                return left.equality_forces_const(value, expr, context);
-            }
-            if *op == SymBinOp::Sub
+                word = left;
+            } else if *op == SymBinOp::Sub
                 && let Some(constant) = left.as_const()
             {
-                return right.equality_forces_const(constant.wrapping_sub(value), expr, context);
+                value = constant.wrapping_sub(value);
+                word = right;
+            } else {
+                break;
             }
         }
-        let mask = masked_expr_matches(self.kind(), expr)?;
+        if word == expr {
+            return Some(value);
+        }
+        let mask = masked_expr_matches(word.kind(), expr)?;
         ((value & !mask).is_zero() && context_forces_masked_expr(context, expr, mask))
             .then_some(value)
     }
@@ -2401,7 +2533,7 @@ impl SymExpr {
             return expr.clone();
         }
 
-        let expr = match self.kind() {
+        let expr = ensure_sufficient_stack(|| match self.kind() {
             SymExprKind::Const(_) | SymExprKind::Var(_) | SymExprKind::GasLeft(_) => self.clone(),
             SymExprKind::Keccak { name, len, bytes } => {
                 let len = len.fold_cached(cx, folder, folded);
@@ -2433,7 +2565,7 @@ impl SymExpr {
                 let else_expr = else_expr.fold_cached(cx, folder, folded);
                 Self::ite(cx, condition, then_expr, else_expr)
             }
-        };
+        });
         let expr = folder(cx, expr);
         folded.words.insert(self, expr.clone());
         expr
@@ -2657,6 +2789,18 @@ pub(crate) fn symbolic_hash_word_with_len(
     SymExpr::hash_symbol(cx, name, algorithm, std::iter::once(len).chain(bytes).collect())
 }
 
+/// Returns the unknown value of `function` at `inputs`, which is the same for equal inputs. Values
+/// at different inputs may be equal, and any value may be zero.
+pub(crate) fn unknown_function_word(
+    cx: &mut SymCx,
+    function: &'static str,
+    inputs: Vec<SymExpr>,
+) -> SymExpr {
+    let bytes = inputs.into_iter().flat_map(|input| input.into_byte_exprs(cx)).collect::<Vec<_>>();
+    let len = SymExpr::constant(cx, U256::from(bytes.len()));
+    symbolic_hash_word_with_len(cx, function, bytes, len)
+}
+
 /// Returns the CREATE2 address of `initcode`.
 pub(crate) fn create2_address_word(
     cx: &mut SymCx,
@@ -2699,6 +2843,23 @@ pub(crate) fn create2_address_word(
     };
     let address = state.world.create2_symbolic_address_slot(word.clone());
     Ok((word, address))
+}
+
+/// Returns the address of the contract that `creator` creates with CREATE at `nonce`.
+pub(crate) fn create_address_word(
+    cx: &mut SymCx,
+    state: &mut PathState,
+    creator: Address,
+    nonce: u64,
+) -> (SymExpr, Address) {
+    // A creator at a symbolic address deploys from that address, not from its placeholder.
+    let deployer = state
+        .world
+        .placeholder_word(creator)
+        .unwrap_or_else(|| SymExpr::constant(cx, address_word(creator)));
+    let word = create_hash_address_word(cx, &deployer, nonce);
+    let address = state.world.create2_symbolic_address_slot(word.clone());
+    (word, address)
 }
 
 /// Returns the CREATE2 address of concrete `initcode`, recording the preimages of its init code
@@ -2755,11 +2916,13 @@ pub(crate) fn compute_create_address_word(
     let deployer_concrete = state.constrained_word(cx, &deployer).map(word_to_address);
     let nonce_concrete = state.constrained_word(cx, &nonce);
 
-    if let (Some(deployer), Some(nonce)) = (deployer_concrete, nonce_concrete) {
+    if let Some(nonce) = nonce_concrete {
         let Ok(nonce) = u64::try_from(nonce) else {
             return Err(SymbolicError::Unsupported("symbolic vm.computeCreateAddress nonce"));
         };
-        return Ok(SymExpr::constant(cx, address_word(deployer.create(nonce))));
+        let deployer = deployer_concrete
+            .map_or(deployer, |deployer| SymExpr::constant(cx, address_word(deployer)));
+        return Ok(create_hash_address_word(cx, &deployer, nonce));
     }
 
     let deployer_identity = deployer_identity(deployer_concrete, &deployer);
@@ -2810,6 +2973,29 @@ fn create2_hash_address_word(
     let hash = keccak_word(cx, bytes);
     let mask = SymExpr::constant(cx, (U256::ONE << 160) - U256::ONE);
     SymExpr::binop(cx, SymBinOp::And, hash, mask)
+}
+
+/// Builds `keccak256(rlp([deployer, nonce]))` cut to an address, recording the preimage of a
+/// concrete one for comparisons.
+pub(crate) fn create_hash_address_word(cx: &mut SymCx, deployer: &SymExpr, nonce: u64) -> SymExpr {
+    // RLP writes a number as its bytes behind their count, but a single byte below 0x80 as is.
+    let mut nonce = U256::from(nonce).to_be_bytes_trimmed_vec();
+    if !matches!(nonce[..], [0..=0x7f]) {
+        nonce.insert(0, 0x80 + nonce.len() as u8);
+    }
+    let header = [0xc0 + 21 + nonce.len() as u8, 0x80 + 20];
+    let mut bytes = Vec::with_capacity(22 + nonce.len());
+    bytes.extend(header.map(|byte| SymExpr::constant(cx, U256::from(byte))));
+    bytes.extend((12..32).map(|index| byte_expr(cx, index, deployer)));
+    bytes.extend(nonce.into_iter().map(|byte| SymExpr::constant(cx, U256::from(byte))));
+    let hash = if let Ok(concrete) = concrete_expr_bytes(&bytes, "symbolic CREATE address") {
+        let hash = keccak256(concrete).into();
+        cx.record_derived_address_preimage(hash, bytes.into());
+        SymExpr::constant(cx, hash)
+    } else {
+        keccak_word(cx, bytes)
+    };
+    hash.address_operand(cx)
 }
 
 /// Identifies a deployer in a stable address symbol name.

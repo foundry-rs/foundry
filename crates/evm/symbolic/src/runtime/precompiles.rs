@@ -13,35 +13,19 @@ const BN254_FIELD_MODULUS: U256 =
 pub(crate) const P256VERIFY_ADDRESS: Address =
     address!("0x0000000000000000000000000000000000000100");
 
-pub(crate) fn precompile_number_for_spec(address: Address, spec_id: SpecId) -> Option<u8> {
+/// Returns the number of the precompile at `address` if symbolic input to it is modeled.
+pub(crate) fn precompile_number(address: Address) -> Option<u8> {
     let (zeros, number) = address.as_slice().split_at(PRECOMPILE_ADDRESS_LEADING_ZEROS);
-    if zeros.iter().any(|byte| *byte != 0) {
-        return None;
-    }
     match number[0] {
-        0 | 11.. => None,
-        5..=8 if spec_id < SpecId::BYZANTIUM => None,
-        9 if spec_id < SpecId::ISTANBUL => None,
-        10 if spec_id < SpecId::CANCUN => None,
-        number => Some(number),
+        number @ 1..=10 if zeros.iter().all(|byte| *byte == 0) => Some(number),
+        _ => None,
     }
 }
 
-/// Returns the canonical precompiles active under `spec_id`.
-pub(crate) fn active_precompiles(spec_id: SpecId) -> Precompiles {
-    Precompiles::base(spec_id)
-}
-
-/// Returns the addresses of the canonical precompiles active under `spec_id`, in address order.
-pub(crate) fn active_precompile_addresses(spec_id: SpecId) -> Vec<Address> {
-    let mut addresses = active_precompiles(spec_id).as_map().addresses().collect::<Vec<_>>();
-    addresses.sort_unstable();
-    addresses
-}
-
-/// Returns whether `address` is a canonical precompile active under `spec_id`.
-pub(crate) fn is_precompile_for_spec(address: Address, spec_id: SpecId) -> bool {
-    active_precompiles(spec_id).as_map().contains(&address)
+/// Returns whether `address` is a precompile of Ethereum, on any hardfork. These read nothing but
+/// their input, unlike those other networks add.
+pub(crate) fn is_ethereum_precompile(address: Address) -> bool {
+    <Precompiles>::base(SpecId::NEXT).as_map().contains(&address)
 }
 
 /// Returns the most gas a `gasleft()` call gives a precompile in a transaction with `gas_limit`
@@ -51,68 +35,35 @@ pub(crate) fn precompile_call_gas(gas_limit: u64, sends_value: bool) -> u64 {
     if sends_value { forwarded.saturating_add(CALL_STIPEND.into()) } else { forwarded }
 }
 
-/// Executes a canonical precompile on concrete input with at most `gas` gas.
+/// Executes an Ethereum precompile as the configured network does, on concrete input with at most
+/// `gas` gas.
 ///
 /// Returns `None` when the precompile fails, including when it runs out of gas.
 pub(crate) fn execute_precompile(
     cx: &mut SymCx,
+    executor: &ExecutorView<'_>,
     address: Address,
     input: &[u8],
-    spec_id: SpecId,
     gas: u64,
-) -> Result<Option<SymReturnData>, SymbolicError> {
-    if !is_precompile_for_spec(address, spec_id) {
-        return Err(SymbolicError::Unsupported("unsupported precompile"));
-    }
-    // evm2's precompile table runs these through an EVM; select the same input-only
-    // implementations the base table registers for `spec_id`.
-    let run = match u16::from_be_bytes([address[18], address[19]]) {
-        0x01 => secp256k1::run,
-        0x02 => hash::run_sha256,
-        0x03 => hash::run_ripemd160,
-        0x04 => identity::run,
-        0x05 if spec_id.enables(SpecId::OSAKA) => modexp::run_osaka,
-        0x05 if spec_id.enables(SpecId::BERLIN) => modexp::run_berlin,
-        0x05 => modexp::run_byzantium,
-        0x06 if spec_id.enables(SpecId::ISTANBUL) => bn254::add::run_istanbul,
-        0x06 => bn254::add::run_byzantium,
-        0x07 if spec_id.enables(SpecId::ISTANBUL) => bn254::mul::run_istanbul,
-        0x07 => bn254::mul::run_byzantium,
-        0x08 if spec_id.enables(SpecId::ISTANBUL) => bn254::pair::run_istanbul,
-        0x08 => bn254::pair::run_byzantium,
-        0x09 => blake2::run,
-        0x0a => kzg_point_evaluation::run,
-        0x0b => bls12_381::g1_add::run,
-        0x0c => bls12_381::g1_msm::run,
-        0x0d => bls12_381::g2_add::run,
-        0x0e => bls12_381::g2_msm::run,
-        0x0f => bls12_381::pairing::run,
-        0x10 => bls12_381::map_fp_to_g1::run,
-        0x11 => bls12_381::map_fp2_to_g2::run,
-        0x100 => secp256r1::run_osaka,
-        _ => return Err(SymbolicError::Unsupported("unsupported precompile")),
-    };
-
-    match run(input, &mut GasTracker::new(gas)) {
-        Ok(output) => Ok(Some(SymReturnData::from_concrete_bytes(cx, output.bytes().to_vec()))),
-        Err(_) => Ok(None),
-    }
+) -> Option<SymReturnData> {
+    let output = executor.precompiles.run(address, input, gas)?;
+    Some(SymReturnData::from_concrete_bytes(cx, output.into()))
 }
 
 pub(crate) fn execute_symbolic_precompile(
     cx: &mut SymCx,
+    executor: &ExecutorView<'_>,
     address: Address,
     input: SymBytes,
     input_len: SymExpr,
-    spec_id: SpecId,
     gas: u64,
 ) -> Result<Option<SymReturnData>, SymbolicError> {
-    match precompile_number_for_spec(address, spec_id) {
+    match precompile_number(address) {
         Some(1) => {
             // ECRECOVER ignores trailing bytes and pads short input with zeros.
             let input = SymBytes::sized(cx, input, input_len, 128);
             if let Ok(input) = input.concrete_bytes(cx, "symbolic ecrecover input") {
-                return execute_precompile(cx, address, &input, spec_id, gas);
+                return Ok(execute_precompile(cx, executor, address, &input, gas));
             }
             let signer = match symbolic_signer(cx, &input)? {
                 Some((signed, signer)) => {
@@ -160,7 +111,7 @@ pub(crate) fn execute_symbolic_precompile(
             Ok(Some(SymReturnData::from_byte_exprs(cx, bytes)))
         }
         Some(4) => Ok(Some(SymReturnData { len_word: input_len, bytes: input })),
-        Some(5) => symbolic_modexp_precompile(cx, &input, input_len, spec_id, gas),
+        Some(5) => symbolic_modexp_precompile(cx, executor, &input, input_len, gas),
         Some(6..=8) => {
             Err(SymbolicError::Unsupported("BN254 handled by execute_bn254_precompile_call"))
         }
@@ -219,7 +170,7 @@ pub(crate) fn execute_symbolic_precompile(
             let input = input
                 .slice_concrete(cx, 0, input_len)
                 .concrete_bytes(cx, "symbolic precompile input")?;
-            execute_precompile(cx, address, &input, spec_id, gas)
+            Ok(execute_precompile(cx, executor, address, &input, gas))
         }
     }
 }
@@ -297,11 +248,12 @@ pub(crate) fn symbolic_bn254_precompile(
 
 pub(crate) fn symbolic_modexp_precompile(
     cx: &mut SymCx,
+    executor: &ExecutorView<'_>,
     input: &SymBytes,
     input_len: SymExpr,
-    spec_id: SpecId,
     gas: u64,
 ) -> Result<Option<SymReturnData>, SymbolicError> {
+    let spec_id = modexp_spec(executor);
     let input_len = input_len.as_usize_or("symbolic precompile input")?;
     if input_len > input.len() {
         return Err(SymbolicError::Unsupported("out-of-bounds symbolic precompile input"));
@@ -361,6 +313,18 @@ pub(crate) fn symbolic_modexp_precompile(
         .filter(|modulus_len| *modulus_len <= 4096)
         .ok_or(SymbolicError::Unsupported("symbolic modexp output length"))?;
     Ok(Some(symbolic_fixed_len_precompile_output(cx, "modexp", input, input_len, modulus_len)))
+}
+
+/// Returns the hardfork whose modexp precompile the configured network has. Tempo keeps the one
+/// before Osaka until T1C, although its EVM follows Osaka from the start.
+fn modexp_spec(executor: &ExecutorView<'_>) -> SpecId {
+    // Osaka's rejects this input, whose only nonzero length exceeds the limit of EIP-7823.
+    let mut header = [0; 96];
+    header[24..32].copy_from_slice(&(MODEXP_INPUT_SIZE_LIMIT as u64 + 1).to_be_bytes());
+    match executor.precompiles.run(Address::with_last_byte(5), &header, u64::MAX) {
+        Some(_) => executor.spec_id.min(SpecId::PRAGUE),
+        None => executor.spec_id,
+    }
 }
 
 /// Returns the gas the modexp precompile for `spec_id` charges for these lengths and leading

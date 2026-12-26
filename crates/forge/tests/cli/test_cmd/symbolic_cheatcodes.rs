@@ -3266,6 +3266,30 @@ Suite result: FAILED. 3 passed; 3 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+#[forgetest_init]
+fn symbolic_names_unsupported_cheatcode(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicUnsupportedCheatcode.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SymbolicUnsupportedCheatcode is Test {
+    function checkCopyStorage(address to) public {
+        vm.copyStorage(address(this), to);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicUnsupportedCheatcode")).assert_failure().stdout_eq(str![[
+        r#"
+...
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode vm.copyStorage] checkCopyStorage(address) ([..])
+...
+"#
+    ]]);
+}
+
 // Like Forge, `envOr` only falls back to its default when the variable is not set, so a value
 // that is not valid unicode is not replaced by the default.
 #[cfg(unix)]
@@ -3408,10 +3432,10 @@ Ran 8 tests for test/SymbolicPureHelpers.t.sol:SymbolicPureHelpers
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkJson(uint256) ([METRICS])
 [PASS] checkP256() ([METRICS])
 [PASS] checkSort() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Foundry cheatcode] checkSymbolicKey(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode vm.publicKeyP256] checkSymbolicKey(uint256) ([METRICS])
 [PASS] checkToml() ([METRICS])
 [FAIL: vm.parseJsonUint: path ".missing" must return exactly one JSON value; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUncaughtError() ([METRICS])
-[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Foundry cheatcode] checkUntypedJson() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: cheatcode vm.parseJson] checkUntypedJson() ([METRICS])
 Suite result: FAILED. 4 passed; 4 failed; 0 skipped; [ELAPSED]
 ...
 "#]]
@@ -3977,6 +4001,264 @@ Ran 1 test for test/SymbolicSelfdestructCancunWrongDelete.t.sol:SymbolicSelfdest
 Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]].unordered());
+}
+
+// From Amsterdam onward each ether transfer emits a log (EIP-7708), and a contract that
+// self-destructs to itself keeps its ether (EIP-8246).
+#[forgetest_init]
+fn symbolic_amsterdam_ether_transfers(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 0);
+    prj.add_test(
+        "SymbolicAmsterdamEther.t.sol",
+        r#"
+import "forge-std/Test.sol";
+import {IERC20} from "forge-std/interfaces/IERC20.sol";
+import {IERC721} from "forge-std/interfaces/IERC721.sol";
+
+contract Killable {
+    constructor() payable {}
+
+    function die(address payable beneficiary) external {
+        selfdestruct(beneficiary);
+    }
+}
+
+contract Shop {
+    function buy() external payable {
+        emit IERC721.Transfer(address(0), msg.sender, 1);
+        emit IERC20.Approval(msg.sender, address(this), msg.value);
+        emit IERC20.Transfer(msg.sender, address(this), msg.value);
+    }
+}
+
+contract SymbolicAmsterdamEther is Test {
+    address constant LOGGER = 0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE;
+    address payable constant BOB = payable(address(0xB0B));
+
+    event Transfer(address indexed from, address indexed to, uint256 value);
+
+    function assertTransfer(Vm.Log memory log, address from, address to, uint256 value)
+        internal
+        pure
+    {
+        assertEq(log.emitter, LOGGER);
+        assertEq(log.topics.length, 3);
+        assertEq(log.topics[0], Transfer.selector);
+        assertEq(log.topics[1], bytes32(uint256(uint160(from))));
+        assertEq(log.topics[2], bytes32(uint256(uint160(to))));
+        assertEq(log.data, abi.encode(value));
+    }
+
+    function checkTransferLogs(uint256 value) public {
+        vm.assume(value <= 1 ether);
+        vm.recordLogs();
+        (bool ok,) = BOB.call{value: value}("");
+        assertTrue(ok);
+        Killable created = new Killable{value: 2}();
+        created.die(BOB);
+        address deployed = vm.deployCode("SymbolicAmsterdamEther.t.sol:Killable", "", 3);
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        // A transfer of no ether emits no log.
+        uint256 next = value == 0 ? 0 : 1;
+        assertEq(logs.length, next + 3);
+        if (value != 0) assertTransfer(logs[0], address(this), BOB, value);
+        assertTransfer(logs[next], address(this), address(created), 2);
+        assertTransfer(logs[next + 1], address(created), BOB, 2);
+        assertTransfer(logs[next + 2], address(this), deployed, 3);
+    }
+
+    function checkNoTransferLog(uint256 value) public {
+        vm.assume(value <= 1 ether);
+        vm.recordLogs();
+        (bool ok,) = BOB.call{value: value}("");
+        assertTrue(ok);
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    // The contract may be created with no ether, and may have none left when it dies.
+    function checkCreatedLogs(uint256 value, uint256 left) public {
+        vm.assume(value <= 1 ether && left <= 1 ether);
+        vm.recordLogs();
+        Killable created = new Killable{value: value}();
+        vm.deal(address(created), left);
+        created.die(BOB);
+        assertEq(vm.getRecordedLogs().length, (value == 0 ? 0 : 1) + (left == 0 ? 0 : 1));
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkUnknownTargetLogs(address to) public {
+        vm.assume(to.code.length == 0 && uint160(to) > 0xffff && to != CONSOLE);
+        vm.recordLogs();
+        (bool ok,) = to.call{value: 5}("");
+        assertTrue(ok);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertTransfer(logs[0], address(this), to, 5);
+    }
+
+    // Unlike the EVM, Forge moves the ether of a mocked call without a log.
+    function checkMockedCallLogsNothing() public {
+        vm.mockCall(BOB, bytes(""), "");
+        vm.recordLogs();
+        (bool ok,) = BOB.call{value: 5}("");
+        assertTrue(ok);
+        assertEq(BOB.balance, 5);
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    function checkExpectTransferLog() public {
+        vm.expectEmit(LOGGER);
+        emit Transfer(address(this), BOB, 5);
+        (bool ok,) = BOB.call{value: 5}("");
+        assertTrue(ok);
+
+        // Forge also matches the log of a transfer that a failing precompile undoes.
+        vm.expectEmit(LOGGER);
+        emit Transfer(address(this), address(9), 5);
+        (ok,) = address(9).call{value: 5}("");
+        assertFalse(ok);
+    }
+
+    // The log of the transfer matches none of these, by its number of topics, its signature and its
+    // emitter. So the value is not split.
+    /// forge-config: default.symbolic.max_paths = 1
+    function checkExpectOtherLogs(uint256 value) public {
+        vm.assume(value <= 1 ether);
+        Shop shop = new Shop();
+        vm.expectEmit();
+        emit IERC721.Transfer(address(0), address(this), 1);
+        vm.expectEmit();
+        emit IERC20.Approval(address(this), address(shop), value);
+        vm.expectEmit(address(shop));
+        emit IERC20.Transfer(address(this), address(shop), value);
+        shop.buy{value: value}();
+    }
+
+    function checkForbidTransferLog() public {
+        vm.expectEmit(LOGGER, 0);
+        emit Transfer(address(this), BOB, 5);
+        (bool ok,) = BOB.call{value: 5}("");
+        assertTrue(ok);
+    }
+
+    // `who` may be BOB, whose transfer to himself emits no log.
+    function checkUnknownSenderLogs(address who) public {
+        vm.deal(who, 5);
+        vm.recordLogs();
+        vm.prank(who);
+        (bool ok,) = BOB.call{value: 5}("");
+        assertTrue(ok);
+        assertEq(vm.getRecordedLogs().length, 1);
+    }
+
+    function selfdestructToSelf(uint256 value) internal returns (uint256) {
+        vm.assume(value <= 1 ether);
+        Killable killable = new Killable{value: value}();
+        killable.die(payable(address(killable)));
+        return address(killable).balance;
+    }
+
+    function checkSelfdestructKeepsEther(uint256 value) public {
+        assertEq(selfdestructToSelf(value), value);
+    }
+
+    function checkSelfdestructBurnsEther(uint256 value) public {
+        assertEq(selfdestructToSelf(value), 0);
+    }
+}
+
+contract Killer {
+    Killable public killed;
+
+    constructor() payable {}
+
+    function kill() external {
+        killed = new Killable{value: 2}();
+        killed.die(payable(address(killed)));
+        new Killable{value: 3}().die(payable(address(killed)));
+    }
+}
+
+contract SymbolicAmsterdamEtherInvariant is Test {
+    Killer killer;
+
+    function setUp() public {
+        killer = new Killer{value: 5}();
+        targetContract(address(killer));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    function invariant_selfdestructBurnsEther() public view {
+        assertEq(address(killer.killed()).balance, 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--hardfork",
+        "osaka",
+        "--match-test",
+        "checkNoTransferLog|checkForbidTransferLog|BurnsEther",
+    ]))
+    .success()
+    .stdout_eq(
+        str![[r#"
+...
+Ran 1 test for test/SymbolicAmsterdamEther.t.sol:SymbolicAmsterdamEtherInvariant
+[PASS] invariant_selfdestructBurnsEther() ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 3 tests for test/SymbolicAmsterdamEther.t.sol:SymbolicAmsterdamEther
+[PASS] checkForbidTransferLog() ([METRICS])
+[PASS] checkNoTransferLog(uint256) ([METRICS])
+[PASS] checkSelfdestructBurnsEther(uint256) ([METRICS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+        .unordered(),
+    );
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--hardfork",
+        "amsterdam",
+        "--match-contract",
+        "SymbolicAmsterdamEther",
+    ]))
+    .failure()
+    .stdout_eq(
+        str![[r#"
+...
+Ran 1 test for test/SymbolicAmsterdamEther.t.sol:SymbolicAmsterdamEtherInvariant
+[FAIL: assertion failed: 5 != 0]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=kill() [ARGS]
+ invariant_selfdestructBurnsEther() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 11 tests for test/SymbolicAmsterdamEther.t.sol:SymbolicAmsterdamEther
+[PASS] checkCreatedLogs(uint256,uint256) ([METRICS])
+[PASS] checkExpectOtherLogs(uint256) ([METRICS])
+[PASS] checkExpectTransferLog() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: vm.expectEmit that may match the log of an ether transfer] checkForbidTransferLog() ([METRICS])
+[PASS] checkMockedCallLogsNothing() ([METRICS])
+[FAIL: assertion failed: 1 != 0; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoTransferLog(uint256) ([METRICS])
+[FAIL: assertion failed: [..] != 0; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSelfdestructBurnsEther(uint256) ([METRICS])
+[PASS] checkSelfdestructKeepsEther(uint256) ([METRICS])
+[PASS] checkTransferLogs(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: log of an ether transfer that may be zero or to its sender] checkUnknownSenderLogs(address) ([METRICS])
+[PASS] checkUnknownTargetLogs(address) ([METRICS])
+Suite result: FAILED. 7 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+        .unordered(),
+    );
 }
 
 // Like Forge on Prague and later, `vm.roll` and `vm.setBlockhash` write EIP-2935 history storage,
@@ -6791,8 +7073,8 @@ Ran 6 tests for test/SymbolicSvmCreators.t.sol:SymbolicSvmCreators
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmReplayClearedMocks(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmReplayFindsValues() ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSvmReplayKeepsRevertedCalls() ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of `svm` values] checkSvmReplayRejectsDivergentHelperCall(bytes32) ([METRICS])
-[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: ran out of `svm` values] checkSvmReplayRejectsDivergentSnapshot(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: diverged from the recorded values] checkSvmReplayRejectsDivergentHelperCall(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: diverged from the recorded values] checkSvmReplayRejectsDivergentSnapshot(bytes32) ([METRICS])
 [FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay] checkSvmReplayRejectsHashCandidate() ([METRICS])
 Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
@@ -6809,6 +7091,11 @@ Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
             "checkSvmReplayFindsValues",
         ])
         .assert_failure()
+        .stderr_eq(str![[r#"
+...
+Warning: Skipping regression test for checkSvmReplayFindsValues(): a Solidity test cannot give `svm.*` and `vm.random*` calls their recorded values; use `--replay-symbolic-artifact [..]`
+...
+"#]])
         .get_output()
         .stdout
         .clone();
@@ -6829,14 +7116,6 @@ Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
 [FAIL: panic: assertion failed (0x01); counterexample: 		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 calldata=0x9bdeff27 args=[]] checkSvmReplayFindsValues() ([GAS])
 ...
 "#]]);
-    cmd.forge_fuse()
-        .args(["test", "--match-test", "test_regression_checkSvmReplayFindsValues_symbolic"])
-        .assert_failure()
-        .stdout_eq(str![[r#"
-...
-[FAIL: panic: assertion failed (0x01)] test_regression_checkSvmReplayFindsValues_symbolic() ([GAS])
-...
-"#]]);
 
     // Invariant replay does not answer `svm` calls, so the handler revert must not confirm.
     let output = cmd
@@ -6853,6 +7132,397 @@ Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
         result["symbolic"]["incomplete"]["reason"],
         "unsupported symbolic execution feature: symbolic invariant replay of svm values"
     );
+}
+
+// Replay answers `vm.random*` and `svm.*` calls from the counterexample, and neither ends a pending
+// prank or expectation.
+#[forgetest_init]
+fn symbolic_replays_random_values(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicRandomReplay.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function createUint256(string calldata name) external returns (uint256);
+}
+
+contract Recorder {
+    address public last;
+
+    function record(uint256) external {
+        last = msg.sender;
+    }
+}
+
+contract SymbolicRandomReplay is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    Recorder recorder;
+
+    function setUp() public {
+        recorder = new Recorder();
+    }
+
+    function checkRandomWords() public {
+        uint256 a = vm.randomUint();
+        uint256 b = vm.randomUint(10, 20);
+        uint256 c = vm.randomUint(8);
+        int256 d = vm.randomInt();
+        int256 e = vm.randomInt(16);
+        assert(!(a == 7 && b == 13 && c == 0xfe && d == -5 && e == -300));
+    }
+
+    function checkRandomTypes() public {
+        address a = vm.randomAddress();
+        bool b = vm.randomBool();
+        bytes4 c = vm.randomBytes4();
+        bytes8 d = vm.randomBytes8();
+        bytes memory e = vm.randomBytes(3);
+        assert(!(a == address(0xBEEF) && b && c == 0x12345678 && d == bytes8("12345678") && e[2] == 0x42));
+    }
+
+    function checkRandomAndHelper() public {
+        uint256 a = vm.randomUint();
+        uint256 b = svm.createUint256("b");
+        uint256 c = vm.randomUint();
+        assert(!(a == 3 && b == 4 && c == 5));
+    }
+
+    function checkRandomInRevertedCall() public {
+        try this.drawThenRevert() {} catch {}
+        assert(vm.randomUint() != 7);
+    }
+
+    function checkPrankOverHelper() public {
+        vm.prank(address(0xBEEF));
+        recorder.record(svm.createUint256("value"));
+        assert(recorder.last() != address(0xBEEF));
+    }
+
+    function checkExpectRevertOverHelper() public {
+        vm.expectRevert();
+        uint256 value = svm.createUint256("value");
+        this.alwaysRevert();
+        assert(value != 7);
+    }
+
+    // The model takes a hash below 0xbeef, so the value is one that the real call cannot draw.
+    function checkRandomOutOfRange(bytes32 preimage) public {
+        uint256 min = uint256(sha256(abi.encode(preimage)));
+        assert(vm.randomUint(min, type(uint256).max) != 0xbeef);
+    }
+
+    function checkRandomRangeHolds() public {
+        uint256 value = vm.randomUint(10, 20);
+        assert(value >= 10 && value <= 20);
+    }
+
+    function drawThenRevert() external {
+        vm.randomUint();
+        revert();
+    }
+
+    function alwaysRevert() external pure {
+        revert();
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--mc", "SymbolicRandomReplay"]))
+        .failure()
+        .stdout_eq(
+            str![[r#"
+...
+Ran 8 tests for test/SymbolicRandomReplay.t.sol:SymbolicRandomReplay
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectRevertOverHelper() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPrankOverHelper() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomAndHelper() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomInRevertedCall() ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: diverged from the recorded values] checkRandomOutOfRange(bytes32) ([METRICS])
+[PASS] checkRandomRangeHolds() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomTypes() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkRandomWords() ([METRICS])
+Suite result: FAILED. 1 passed; 7 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+            .unordered(),
+        );
+
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--symbolic",
+            "--emit-regression",
+            "--json",
+            "--match-test",
+            "checkRandomAndHelper",
+        ])
+        .assert_failure()
+        .stderr_eq(str![[r#"
+...
+Warning: Skipping regression test for checkRandomAndHelper(): a Solidity test cannot give `svm.*` and `vm.random*` calls their recorded values; use `--replay-symbolic-artifact [..]`
+...
+"#]])
+        .get_output()
+        .stdout
+        .clone();
+    let symbolic = &json_test_result(&output, "checkRandomAndHelper()")["symbolic"];
+    let random_returns = serde_json::json!([
+        "0x0000000000000000000000000000000000000000000000000000000000000003",
+        "0x0000000000000000000000000000000000000000000000000000000000000005",
+    ]);
+    assert_eq!(symbolic["counterexample"]["random_returns"], random_returns);
+    assert_eq!(
+        read_artifact_ref(&symbolic["artifact"])["calls"][0]["random_returns"],
+        random_returns
+    );
+
+    let artifact = symbolic["artifact"]["path"].as_str().unwrap();
+    cmd.forge_fuse()
+        .args(["test", "--replay-symbolic-artifact", artifact])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: 		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 calldata=[..] args=[]] checkRandomAndHelper() ([GAS])
+...
+"#]]);
+}
+
+// Two ids of `svm.snapshotStorage` are equal exactly when the storage of the account is.
+#[forgetest_init]
+fn symbolic_storage_snapshot_ids(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicStorageSnapshots.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+interface Svm {
+    function createUint256(string calldata name) external returns (uint256);
+    function enableSymbolicStorage(address target) external;
+    function snapshotStorage(address target) external returns (uint256);
+}
+
+contract Vault {
+    uint256 public total;
+    mapping(address => uint256) public balances;
+
+    function poke() external {}
+
+    function set(uint256 value) external {
+        total = value;
+    }
+
+    function setThenRevert(uint256 value) external {
+        total = value;
+        revert();
+    }
+
+    function setBalance(address user, uint256 value) external {
+        balances[user] = value;
+    }
+
+    function addBalance(address user, uint256 value) external {
+        unchecked {
+            balances[user] += value;
+        }
+    }
+}
+
+contract SymbolicStorageSnapshots is Test {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+    Vault vault;
+    Vault arbitrary;
+    Vault overwritten;
+
+    function setUp() public {
+        vault = new Vault();
+        arbitrary = new Vault();
+        vm.setArbitraryStorage(address(arbitrary));
+        overwritten = new Vault();
+        overwritten.set(4);
+        vm.setArbitraryStorage(address(overwritten), true);
+    }
+
+    function id() internal returns (uint256) {
+        return svm.snapshotStorage(address(vault));
+    }
+
+    function idInCall() external returns (uint256) {
+        return id();
+    }
+
+    function revertWithId(address, bytes32, bytes32, bytes32) external {
+        uint256 idInHook = id();
+        assembly {
+            mstore(0, idInHook)
+            revert(0, 32)
+        }
+    }
+
+    function checkUnchangedStorageKeepsId(uint256 value) public {
+        uint256 before = id();
+        vault.poke();
+        assert(id() == before);
+        try vault.setThenRevert(value) {} catch {}
+        assert(id() == before);
+    }
+
+    function checkRestoredStorageKeepsId() public {
+        uint256 first = id();
+        vault.set(5);
+        uint256 second = id();
+        assert(second != first);
+        vault.set(0);
+        assert(id() == first);
+        vault.set(5);
+        assert(id() == second);
+    }
+
+    function checkIdFollowsValue(address user, uint256 value) public {
+        uint256 before = id();
+        vault.addBalance(user, value);
+        assert((id() == before) == (value == 0));
+    }
+
+    function checkOtherAccountHasOwnIds(uint256 value) public {
+        uint256 before = svm.snapshotStorage(address(this));
+        vault.set(value);
+        assert(svm.snapshotStorage(address(this)) == before);
+        assert(id() != before);
+    }
+
+    function checkPokeChangesStorage() public {
+        uint256 before = id();
+        vault.poke();
+        assert(id() != before);
+    }
+
+    function checkSetKeepsStorage(uint256 value) public {
+        uint256 before = id();
+        vault.set(value);
+        assert(id() == before);
+    }
+
+    function checkSetKeepsStorageInCall(uint256 value) public {
+        uint256 before = this.idInCall();
+        vault.set(value);
+        assert(this.idInCall() == before);
+    }
+
+    function checkIdOfFailedHook() public {
+        vm.registerSstoreHook(address(arbitrary), this.revertWithId.selector);
+        try arbitrary.set(1) {
+            vm.assume(false);
+        } catch (bytes memory data) {
+            vault.set(4);
+            assert(id() == abi.decode(data, (uint256)));
+        }
+    }
+
+    // The ids of two accounts differ, so only the created values can be equal.
+    function checkOnlyCreatedValuesAreEqual(bool create) public {
+        uint256 first = create ? svm.createUint256("first") : id();
+        uint256 second = create ? svm.createUint256("second") : svm.snapshotStorage(address(this));
+        assert(first != second);
+    }
+
+    function checkStoreToSnapshotAccount(address target) public {
+        // `vm.store` rejects precompiles.
+        vm.assume(uint160(target) > 0xfff);
+        uint256 before = svm.snapshotStorage(address(0xBEEF));
+        vm.store(target, 0, bytes32(uint256(7)));
+        assert(svm.snapshotStorage(address(0xBEEF)) == before);
+    }
+
+    function checkStoreToCreatedAccount(bytes32 salt, address target) public {
+        vm.assume(uint160(target) > 0xfff);
+        Vault created = new Vault{salt: salt}();
+        uint256 before = svm.snapshotStorage(address(created));
+        vm.store(target, 0, bytes32(uint256(7)));
+        assert(svm.snapshotStorage(address(created)) == before);
+    }
+
+    // Only a balance that Forge does not hold would keep the id.
+    function checkUnwrittenBalance(address user) public {
+        uint256 before = id();
+        vault.setBalance(user, 5);
+        assert(id() != before);
+    }
+
+    function checkReadOfArbitraryStorage() public {
+        uint256 before = svm.snapshotStorage(address(arbitrary));
+        uint256 total = arbitrary.total();
+        assert(svm.snapshotStorage(address(arbitrary)) == before);
+        assert(total != 5);
+    }
+
+    function checkArbitraryStorage() public {
+        svm.enableSymbolicStorage(address(vault));
+        uint256 before = id();
+        vault.set(5);
+        assert(id() != before);
+    }
+
+    function checkReadOverwritesStorage() public {
+        uint256 before = svm.snapshotStorage(address(overwritten));
+        overwritten.total();
+        assert(svm.snapshotStorage(address(overwritten)) == before);
+    }
+
+    function checkSymbolicTarget(address target) public {
+        svm.snapshotStorage(target);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(["test", "--symbolic", "--mc", "SymbolicStorageSnapshots"]))
+        .failure()
+        .stdout_eq(
+            str![[r#"
+...
+Ran 16 tests for test/SymbolicStorageSnapshots.t.sol:SymbolicStorageSnapshots
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage after a change of arbitrary storage or a deployment] checkArbitraryStorage() ([METRICS])
+[PASS] checkIdFollowsValue(address,uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkIdOfFailedHook() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkOnlyCreatedValuesAreEqual(bool) ([METRICS])
+[PASS] checkOtherAccountHasOwnIds(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkPokeChangesStorage() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkReadOfArbitraryStorage() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage after a change of arbitrary storage or a deployment] checkReadOverwritesStorage() ([METRICS])
+[PASS] checkRestoredStorageKeepsId() ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetKeepsStorage(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSetKeepsStorageInCall(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage after a write through a symbolic address] checkStoreToCreatedAccount(bytes32,address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkStoreToSnapshotAccount(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: svm.snapshotStorage of a symbolic address] checkSymbolicTarget(address) ([METRICS])
+[PASS] checkUnchangedStorageKeepsId(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Error): symbolic counterexample did not replay: diverged from the recorded values] checkUnwrittenBalance(address) ([METRICS])
+Suite result: FAILED. 4 passed; 12 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+            .unordered(),
+        );
+
+    // Replay checks the ids, so it does not confirm simpler arguments that keep the storage or
+    // compare the ids of two accounts.
+    let output = cmd
+        .forge_fuse()
+        .args(symbolic_test_json("check(Set|Only)"))
+        .assert_failure()
+        .get_output()
+        .stdout
+        .clone();
+    for (test, args) in [
+        ("checkSetKeepsStorage(uint256)", "1"),
+        ("checkSetKeepsStorageInCall(uint256)", "1"),
+        ("checkOnlyCreatedValuesAreEqual(bool)", "true"),
+    ] {
+        let symbolic = &json_test_result(&output, test)["symbolic"];
+        assert_eq!(symbolic["counterexample"]["args"], args, "{test}");
+    }
 }
 
 // Like Forge, a pending `vm.expectRevert` stays pending during the next call, so frames below it
@@ -8283,6 +8953,101 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 Ran 1 test for test/SymbolicMockCall.t.sol:SymbolicMockCall
 [PASS] checkMockCallRemockReplacesStaleValue(uint256) ([METRICS])
 Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+// Like Forge's ABI decoding, cheatcodes that compare an address take the low 160 bits of its word.
+#[forgetest_init]
+fn symbolic_vm_compared_addresses_ignore_higher_bits(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicAddressWord.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract Child {}
+
+contract Target {
+    event Hit();
+
+    uint256 public value = 1;
+
+    function hit() external {
+        emit Hit();
+    }
+
+    function fail() external pure {
+        revert();
+    }
+
+    function create() external {
+        new Child();
+    }
+}
+
+contract SymbolicAddressWord is Test {
+    event Hit();
+
+    uint256 constant HIGH_BIT = 1 << 200;
+
+    Target target = new Target();
+    uint256 word = HIGH_BIT + uint160(address(target));
+    bytes data = abi.encodeWithSignature("value()");
+
+    function cheat(bytes memory input) internal returns (bytes memory output) {
+        bool ok;
+        (ok, output) = address(vm).call(input);
+        assertTrue(ok);
+    }
+
+    function checkExpectations() public {
+        cheat(abi.encodeWithSignature("expectCall(address,bytes)", word, data));
+        target.value();
+        cheat(abi.encodeWithSignature("expectEmit(address)", word));
+        emit Hit();
+        target.hit();
+        cheat(abi.encodeWithSignature("expectRevert(address)", word));
+        target.fail();
+        cheat(abi.encodeWithSignature("expectCreate(bytes,address)", type(Child).runtimeCode, word));
+        target.create();
+    }
+
+    function checkForbiddenCall() public {
+        cheat(abi.encodeWithSignature("expectCall(address,bytes,uint64)", word, data, 0));
+        target.value();
+    }
+
+    function checkMocks() public {
+        cheat(abi.encodeWithSignature("mockCall(address,bytes,bytes)", word, data, abi.encode(2)));
+        assertEq(target.value(), 2);
+        bytes[] memory values = new bytes[](1);
+        values[0] = abi.encode(3);
+        cheat(abi.encodeWithSignature("mockCalls(address,bytes,bytes[])", word, data, values));
+        assertEq(target.value(), 3);
+    }
+
+    function checkAccesses(address account) public {
+        vm.assume(account == address(target));
+        vm.record();
+        target.value();
+        bytes memory slots = cheat(abi.encodeWithSignature("accesses(address)", HIGH_BIT + uint160(account)));
+        (bytes32[] memory reads,) = abi.decode(slots, (bytes32[], bytes32[]));
+        assertEq(reads.length, 1);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_contract("^SymbolicAddressWord$")))
+        .failure()
+        .stdout_eq(str![[r#"
+...
+Ran 4 tests for test/SymbolicAddressWord.t.sol:SymbolicAddressWord
+[PASS] checkAccesses(address) ([METRICS])
+[PASS] checkExpectations() ([METRICS])
+[FAIL: expected call to 0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f with data 0x3fa4f245 to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkForbiddenCall() ([METRICS])
+[PASS] checkMocks() ([METRICS])
+Suite result: FAILED. 3 passed; 1 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -10648,6 +11413,366 @@ Suite result: FAILED. 10 passed; 12 failed; 0 skipped; [ELAPSED]
 "#]]);
 }
 
+// An account at a symbolic address emits logs, reverts, creates contracts, and accesses storage as
+// that address, so an expectation, a query, or a storage hook for a concrete address must not miss
+// that where the two addresses are equal.
+#[forgetest_init]
+fn symbolic_accounts_act_as_their_symbolic_address(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicActor.t.sol",
+        r#"
+import "forge-std/Test.sol";
+import {VmSafe} from "forge-std/Vm.sol";
+
+contract Child {}
+
+contract Actor {
+    event Acted();
+
+    uint256 public value;
+    mapping(uint256 => uint256) values;
+
+    function act() external {
+        emit Acted();
+    }
+
+    function create() external returns (address) {
+        return address(new Child());
+    }
+
+    function create2() external returns (address) {
+        return address(new Child{salt: 0}());
+    }
+
+    function deployCode() external returns (address) {
+        return Vm(address(uint160(uint256(keccak256("hevm cheat code"))))).deployCode("SymbolicActor.t.sol:Child");
+    }
+
+    function fail() external pure {
+        revert("failed");
+    }
+
+    function set() external {
+        values[0] = 1;
+    }
+}
+
+contract Failing {
+    constructor(Actor actor) {
+        actor.fail();
+    }
+}
+
+// The storage hooks that it registers call its fallback.
+contract Observer is TestBase {
+    uint256 public calls;
+    address public self;
+
+    fallback() external {
+        calls++;
+        self = address(this);
+    }
+
+    function observeLoads(address account) external {
+        vm.registerSloadHook(account, 0);
+    }
+
+    function observeStores(address account) external {
+        vm.registerSstoreHook(account, 0);
+    }
+
+    function observeValues(address account) external {
+        vm.registerMappingSstoreHook(account, bytes32(uint256(1)), 0);
+    }
+}
+
+contract SymbolicActor is Test {
+    event Acted();
+
+    address constant KNOWN = address(0x12345678);
+
+    bytes code = type(Actor).runtimeCode;
+    // Computed before the run, which does not know that the address is a hash.
+    address predicted =
+        vm.computeCreate2Address(bytes32(uint256(5)), keccak256(type(Actor).creationCode), address(this));
+
+    function etched(address account) internal returns (Actor) {
+        // Not a precompile or an account that the run knows.
+        vm.assume(uint160(account) > type(uint16).max && uint160(account) < type(uint64).max);
+        vm.etch(account, code);
+        return Actor(account);
+    }
+
+    function checkExpectedEmitter(address account) public {
+        Actor actor = etched(account);
+        vm.expectEmit(account);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkForbiddenEmitter(address account) public {
+        Actor actor = etched(account);
+        vm.expectEmit(KNOWN, 0);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkRecordedEmitter(address account) public {
+        Actor actor = etched(account);
+        vm.recordLogs();
+        actor.act();
+        assert(vm.getRecordedLogs()[0].emitter != KNOWN);
+    }
+
+    function knownLogsJson() internal pure returns (string memory) {
+        return string.concat(
+            '[{"topics":["',
+            vm.toString(Acted.selector),
+            '"],"data":"0x","emitter":"',
+            vm.toString(KNOWN),
+            '"}]'
+        );
+    }
+
+    function checkRecordedEmitterJson(address account) public {
+        Actor actor = etched(account);
+        vm.recordLogs();
+        actor.act();
+        assert(keccak256(bytes(vm.getRecordedLogsJson())) != keccak256(bytes(knownLogsJson())));
+    }
+
+    function checkRecordedEmitterJsonFixedLater(address account) public {
+        Actor actor = etched(account);
+        vm.recordLogs();
+        actor.act();
+        vm.assume(account == KNOWN);
+        assert(keccak256(bytes(vm.getRecordedLogsJson())) == keccak256(bytes(knownLogsJson())));
+    }
+
+    // No hash is as small as KNOWN.
+    function checkCreatedEmitter(bytes32 salt) public {
+        Actor actor = new Actor{salt: salt}();
+        vm.expectEmit(address(actor));
+        emit Acted();
+        actor.act();
+        vm.expectEmit(KNOWN, 0);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkForbiddenCreatedEmitter(bytes32 salt) public {
+        bytes32 codeHash = keccak256(type(Actor).creationCode);
+        address known = vm.computeCreate2Address(bytes32(uint256(5)), codeHash, address(this));
+        Actor actor = new Actor{salt: salt}();
+        vm.expectEmit(known, 0);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkForbiddenPredictedEmitter(bytes32 salt) public {
+        Actor actor = new Actor{salt: salt}();
+        vm.expectEmit(predicted, 0);
+        emit Acted();
+        actor.act();
+    }
+
+    function checkCreate(address account) public {
+        Actor actor = etched(account);
+        assert(actor.create() == vm.computeCreateAddress(account, 0));
+        assert(actor.create() == address(uint160(uint256(keccak256(abi.encodePacked(hex"d694", account, hex"01"))))));
+        vm.setNonce(account, 0x80);
+        assert(actor.create() == address(uint160(uint256(keccak256(abi.encodePacked(hex"d794", account, hex"8180"))))));
+    }
+
+    function checkCreateKnown(address account) public {
+        assert(etched(account).create() != vm.computeCreateAddress(KNOWN, 0));
+    }
+
+    function checkCreate2Known(address account) public {
+        etched(account).create2();
+        address known = vm.computeCreate2Address(0, keccak256(type(Child).creationCode), KNOWN);
+        assert(known.code.length == 0);
+    }
+
+    function checkDeployCodeKnown(address account) public {
+        assert(etched(account).deployCode() != vm.computeCreateAddress(KNOWN, 0));
+    }
+
+    function checkExpectedReverter(address account) public {
+        Actor actor = etched(account);
+        vm.expectRevert(account);
+        actor.fail();
+        vm.expectRevert(account);
+        new Failing(actor);
+    }
+
+    function checkExpectedCreatedReverter(bytes32 salt) public {
+        bytes32 codeHash = keccak256(abi.encodePacked(type(Failing).creationCode, uint256(0)));
+        vm.expectRevert(vm.computeCreate2Address(salt, codeHash, address(this)));
+        new Failing{salt: salt}(Actor(address(0)));
+    }
+
+    // A run that `vm.assumeNoRevert` rejects sees other revert data.
+    function checkAssumedReverter(address account) public {
+        Actor actor = etched(account);
+        vm.assumeNoRevert(VmSafe.PotentialRevert(KNOWN, false, "failed"));
+        (, bytes memory data) = address(actor).call(abi.encodeCall(Actor.fail, ()));
+        assert(keccak256(data) == keccak256(abi.encodeWithSignature("Error(string)", "failed")));
+    }
+
+    function checkAssumedReverterFixedLater(address account) public {
+        Actor other = new Actor();
+        Actor actor = etched(account);
+        vm.assumeNoRevert(VmSafe.PotentialRevert(KNOWN, false, "failed"));
+        try new Failing(actor) {} catch {}
+        vm.assume(account == KNOWN);
+        (, bytes memory data) = address(other).call(abi.encodeCall(Actor.fail, ()));
+        assert(keccak256(data) == keccak256(abi.encodeWithSignature("Error(string)", "failed")));
+    }
+
+    function deployFailing(Actor actor) external {
+        vm.expectRevert(KNOWN);
+        vm.deployCode("SymbolicActor.t.sol:Failing", abi.encode(actor));
+    }
+
+    function checkReverterMessage(address account) public {
+        Actor actor = etched(account);
+        try this.deployFailing(actor) {} catch (bytes memory data) {
+            string memory message = string.concat(
+                "Reverter != expected reverter: ", vm.toString(address(1 << 20)), " != ", vm.toString(KNOWN)
+            );
+            assert(keccak256(data) != keccak256(abi.encodeWithSignature("CheatcodeError(string)", message)));
+        }
+    }
+
+    function checkExpectedDeployer(address account) public {
+        Actor actor = etched(account);
+        vm.expectCreate(type(Child).runtimeCode, account);
+        actor.create();
+    }
+
+    function checkExpectedCreatedDeployer(bytes32 salt) public {
+        Actor actor = new Actor{salt: salt}();
+        vm.expectCreate2(type(Child).runtimeCode, address(actor));
+        actor.create2();
+    }
+
+    // Each creation meets the expectation at one of the two addresses.
+    function checkExpectedEitherDeployer(address deployer) public {
+        Actor first = new Actor();
+        Actor second = new Actor();
+        vm.assume((deployer == address(first)) != (deployer == address(second)));
+        vm.expectCreate(type(Child).runtimeCode, deployer);
+        first.create();
+        second.create();
+        assert(deployer != address(first));
+    }
+
+    function checkAccesses(address account) public {
+        Actor actor = etched(account);
+        vm.record();
+        actor.value();
+        (bytes32[] memory reads,) = vm.accesses(account);
+        assert(reads.length == 1);
+        vm.assume(account == KNOWN);
+        (reads,) = vm.accesses(KNOWN);
+        assert(reads.length == 1);
+    }
+
+    function checkAccessesKnown(address account) public {
+        Actor actor = etched(account);
+        vm.record();
+        actor.value();
+        (bytes32[] memory reads,) = vm.accesses(KNOWN);
+        assert(reads.length == 0);
+    }
+
+    function checkLoadHookKnown(address account) public {
+        Observer observer = new Observer();
+        observer.observeLoads(KNOWN);
+        etched(account).value();
+        assert(observer.calls() == 0);
+    }
+
+    function checkStoreHookKnown(address account) public {
+        Observer observer = new Observer();
+        observer.observeStores(KNOWN);
+        etched(account).set();
+        assert(observer.calls() == 0);
+    }
+
+    function checkMappingStoreHookKnown(address account) public {
+        Observer observer = new Observer();
+        observer.observeValues(KNOWN);
+        etched(account).set();
+        assert(observer.calls() == 0);
+    }
+
+    // Neither a hook for stores nor one of another contract observes the load.
+    function checkUnobservedLoad(bytes32 salt) public {
+        Observer observer = new Observer();
+        observer.observeStores(predicted);
+        observer.observeLoads(address(new Actor()));
+        new Actor{salt: salt}().value();
+        assert(observer.calls() == 0);
+    }
+
+    function checkHookCallback(address account) public {
+        Actor actor = new Actor();
+        Actor other = new Actor();
+        etched(account);
+        vm.etch(account, type(Observer).runtimeCode);
+        Observer observer = Observer(account);
+        observer.observeLoads(address(actor));
+        observer.observeStores(address(actor));
+        observer.observeValues(address(other));
+        actor.value();
+        assert(observer.self() == account);
+        vm.assume(account == KNOWN);
+        actor.value();
+        actor.set();
+        other.set();
+        assert(observer.calls() == 4);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("^SymbolicActor$"))).failure().stdout_eq(str![[r#"
+...
+Ran 27 tests for test/SymbolicActor.t.sol:SymbolicActor
+[PASS] checkAccesses(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x58f9aead0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkAccessesKnown(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: ambiguous symbolic vm.assumeNoRevert match] checkAssumedReverter(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xb8a9ccdc0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkAssumedReverterFixedLater(address) ([METRICS])
+[PASS] checkCreate(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: created address that may equal an account's address without a hashed preimage] checkCreate2Known(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x59c31a080000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkCreateKnown(address) ([METRICS])
+[PASS] checkCreatedEmitter(bytes32) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.deployCode creator] checkDeployCodeKnown(address) ([METRICS])
+[PASS] checkExpectedCreatedDeployer(bytes32) ([METRICS])
+[PASS] checkExpectedCreatedReverter(bytes32) ([METRICS])
+[PASS] checkExpectedDeployer(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0xd19b12aa0000000000000000000000005615deb798bb3e4dfa0139dfa1b3d433cc23b72f args=[0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f]] checkExpectedEitherDeployer(address) ([METRICS])
+[PASS] checkExpectedEmitter(address) ([METRICS])
+[PASS] checkExpectedReverter(address) ([METRICS])
+[FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0x9dd115c90000000000000000000000000000000000000000000000000000000000000005 args=[0x0000000000000000000000000000000000000000000000000000000000000005]] checkForbiddenCreatedEmitter(bytes32) ([METRICS])
+[FAIL: log emitted but expected 0 times; counterexample: 		[SENDER] [SENDER] calldata=0xd91f9d7e0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkForbiddenEmitter(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkForbiddenPredictedEmitter(bytes32) ([METRICS])
+[PASS] checkHookCallback(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: storage hook at a symbolic address] checkLoadHookKnown(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: storage hook at a symbolic address] checkMappingStoreHookKnown(address) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] calldata=0x51f616ae0000000000000000000000000000000000000000000000000000000012345678 args=[0x0000000000000000000000000000000012345678]] checkRecordedEmitter(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getRecordedLogsJson emitter] checkRecordedEmitterJson(address) ([METRICS])
+[PASS] checkRecordedEmitterJsonFixedLater(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.expectRevert mismatch data] checkReverterMessage(address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: storage hook at a symbolic address] checkStoreHookKnown(address) ([METRICS])
+[PASS] checkUnobservedLoad(bytes32) ([METRICS])
+Suite result: FAILED. 11 passed; 16 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
 // `setUp` runs concretely, where the `svm.*` helpers have no code, so a `setUp` that calls one
 // fails with a reason that says so, while a `setUp` that fails without calling one keeps its
 // reason.
@@ -11317,7 +12442,7 @@ contract SymbolicHooksSinglePath is Test {
         assert(target.pingEmpty());
     }
 
-    // The created contract is assumed not to be at the target, whose address the run did not hash.
+    // The created contract is assumed not to be at the target, which another hash placed.
     function checkCreatedContractMeetsOwnHookOnly(bytes32 salt) public {
         MockCallbackTarget mockImpl = new MockCallbackTarget();
         address created = address(new Peer{salt: salt}());
@@ -11333,8 +12458,12 @@ contract SymbolicHooksSinglePath is Test {
 contract SymbolicStartPrankStatefulFollowup is Test {
     LazyPrankTarget target;
     Peer fundedPeer;
+    address saltedPeer;
 
     function setUp() public {
+        saltedPeer = vm.computeCreate2Address(
+            bytes32(uint256(5)), keccak256(type(Peer).creationCode), address(this)
+        );
         target = new LazyPrankTarget();
         fundedPeer = new Peer();
         vm.deal(address(fundedPeer), 5);
@@ -11528,6 +12657,14 @@ contract SymbolicStartPrankStatefulFollowup is Test {
         assert(!ok);
     }
 
+    // Salt 5 puts the contract there, but the run does not know the input of a hash from `setUp`.
+    function checkCreatedContractReachesExpectCallOnComputedAddress(bytes32 salt) public {
+        address created = address(new Peer{salt: salt}());
+        vm.expectCall(saltedPeer, "", 0);
+        (bool ok,) = created.call("");
+        assert(!ok);
+    }
+
     function checkCountedExpectCallsOnOneAccountConflict(address first, address second) public {
         vm.expectCall(first, "", 0);
         vm.expectCall(second, "", 0);
@@ -11654,8 +12791,9 @@ contract SymbolicStartPrankStatefulFollowup is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 28 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
+Ran 29 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: vm.expectCall: counted expected calls can only bet set once; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkCountedExpectCallsOnOneAccountConflict(address,address) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic Keccak counterexample model did not validate] checkCreatedContractReachesExpectCallOnComputedAddress(bytes32) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 1 time, but was called 0 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkDealDeployThenExpectCallFindsVmCounterexample(address) ([METRICS])
 [FAIL: expected call to [..] with data 0x to be called 3 times, but was called 2 times; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkExpectCallsOnOneAccountAdd(address) ([METRICS])
@@ -11683,7 +12821,7 @@ Ran 28 tests for test/SymbolicLazyPrank.t.sol:SymbolicStartPrankStatefulFollowup
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnknownTargetBesideExpectCallFindsCounterexample(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: mocked or expected symbolic CALL target] checkUnknownTargetReachesMockFunction(address) ([METRICS])
 [FAIL: expected call to 0x00000000000000000000000000000000000A11cE with data 0x to be called 0 times, but was called 1 time; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkWrittenTargetReachesExpectCallOnUnknownAccount(address) ([METRICS])
-Suite result: FAILED. 3 passed; 25 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 3 passed; 26 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }

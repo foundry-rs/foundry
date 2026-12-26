@@ -103,6 +103,19 @@ impl Printer {
         last_line.trim().is_empty()
     }
 
+    /// Returns whether a hardbreak that is still buffered started the current line. Unlike a line
+    /// break inside verbatim-printed source, a hardbreak indents the line.
+    pub fn is_bol_after_hardbreak(&self) -> bool {
+        for i in self.buf.index_range().rev() {
+            match &self.buf[i].token {
+                token if token.is_hardbreak() => return true,
+                Token::String(s) if s.contains('\n') || !s.trim().is_empty() => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Removes a trailing space from the last word, skipping box boundaries, so that a line
     /// break printed next does not leave trailing whitespace.
     pub fn trim_trailing_space(&mut self) {

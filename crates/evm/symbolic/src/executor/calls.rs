@@ -155,7 +155,7 @@ impl SymbolicExecutor {
         in_size.expand_memory(&mut self.cx, &mut state.memory, in_offset.clone());
         out_size.expand_memory(&mut self.cx, &mut state.memory, out_offset.clone());
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
+        let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());
         // Gas is not modeled, so calldata derived from `GAS` / `gasleft()` must fail closed instead
         // of handing the callee a fabricated gas value.
         if !self.symbolic_gas() && call_input.contains_gasleft(&mut self.cx) {
@@ -581,7 +581,7 @@ impl SymbolicExecutor {
         &mut self,
         state: &mut PathState,
         expected: &ExpectedRevert,
-        reverter: Option<Address>,
+        reverter: Option<&SymExpr>,
         return_data: &SymReturnData,
     ) -> Result<bool, SymbolicError> {
         let Some(condition) = expected.match_condition(&mut self.cx, reverter, return_data) else {
@@ -632,8 +632,9 @@ impl SymbolicExecutor {
             && state.check_expected_emit_after_call(kind);
         let assumption = state.assume_no_revert_next_call.take();
         let assumed_revert = status == CallStatus::Revert && assumption.is_some();
+        let reverter_word = state.world.word_for_address(&mut self.cx, reverter);
         if status == CallStatus::Revert {
-            state.first_reverted_callee.get_or_insert(reverter);
+            state.first_reverted_callee.get_or_insert_with(|| reverter_word.clone());
             state.reverter.get_or_insert(reverter);
         }
         if let Some(assumption) = &assumption
@@ -641,7 +642,7 @@ impl SymbolicExecutor {
             && self.assume_no_revert_matches(
                 state,
                 assumption,
-                assumption.reverted_by.unwrap_or(reverter),
+                assumption.reverted_by.as_ref().unwrap_or(&reverter_word),
                 &return_data,
             )?
         {
@@ -663,8 +664,10 @@ impl SymbolicExecutor {
             } else {
                 // Like Forge, the reverter is the first call that failed since `vm.expectRevert`,
                 // which is this call unless an earlier one failed.
-                let first_failed_callee = state.first_failed_callee.or(Some(reverter));
-                let reverter = expected.reverted_by(Some(reverter), first_failed_callee);
+                let callee = Some(&reverter_word);
+                let first_failed_callee = state.first_failed_callee.clone();
+                let reverter =
+                    expected.reverted_by(callee, first_failed_callee.as_ref().or(callee));
                 if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
                     return Ok(StepOutcome::Failure);
                 }
@@ -677,7 +680,7 @@ impl SymbolicExecutor {
         } else if !success && !assumed_revert {
             // Like Forge, a failure not consumed here can be the reverter of a pending
             // `vm.expectRevert`.
-            state.first_failed_callee.get_or_insert(reverter);
+            state.first_failed_callee.get_or_insert(reverter_word);
         }
         // Like Forge, the failure is a bare string; `classify_revert` reads it from the pending
         // expectation when the revert reaches the top frame.
@@ -698,7 +701,7 @@ impl SymbolicExecutor {
         &mut self,
         state: &PathState,
         assumption: &AssumeNoRevert,
-        reverter: Address,
+        reverter: &SymExpr,
         return_data: &SymReturnData,
     ) -> Result<bool, SymbolicError> {
         let Some(filters) = &assumption.filters else {
@@ -1277,6 +1280,9 @@ impl SymbolicExecutor {
                         return_data
                     }
                 };
+                if to == CHEATCODE_ADDRESS && is_random_cheatcode(selector) {
+                    state.random_returns.push(return_data.clone());
+                }
 
                 state.return_data = return_data;
                 state.copy_call_output_offset(&mut self.cx, out_offset, &out_size)?;
@@ -1290,7 +1296,7 @@ impl SymbolicExecutor {
             let restore = |this: &mut Self, worklist: &mut VecDeque<PathState>| {
                 this.deferred_incomplete = prev_deferred;
                 this.deadline = prev_deadline;
-                this.solver.set_deadline(prev_deadline);
+                this.cx.set_deadline(prev_deadline);
                 this.stateless_retry_safe = prev_stateless_retry_safe;
                 worklist.truncate(prev_worklist_len);
             };
@@ -1333,7 +1339,7 @@ impl SymbolicExecutor {
             // empty code instead.
             let error = if matches!(kind, CallKind::Call | CallKind::StaticCall) {
                 in_size
-                    .read_from_memory(&mut self.cx, &state.memory, in_offset)
+                    .read_from_memory(&mut self.cx, state, in_offset)
                     .concrete_bytes(&mut self.cx, "symbolic console input")
                     .ok()
                     .and_then(|input| console::hh::ConsoleCalls::abi_decode(&input).err())
@@ -1342,7 +1348,9 @@ impl SymbolicExecutor {
             };
             state.return_data = match &error {
                 Some(error) => {
-                    state.first_failed_callee.get_or_insert(HARDHAT_CONSOLE_ADDRESS);
+                    let console =
+                        SymExpr::constant(&mut self.cx, address_word(HARDHAT_CONSOLE_ADDRESS));
+                    state.first_failed_callee.get_or_insert(console);
                     SymReturnData::from_concrete_bytes(
                         &mut self.cx,
                         error.abi_encode_revert().into(),
@@ -1355,7 +1363,7 @@ impl SymbolicExecutor {
             return Ok(StepOutcome::Continue);
         }
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
+        let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());
         let calldata = in_size.calldata(&mut self.cx, call_input.clone());
         // `vm.mockFunction` swaps the code that runs, and the concrete inspector matches
         // `vm.expectCall` against that address, so resolve the redirect before observing.
@@ -1410,8 +1418,16 @@ impl SymbolicExecutor {
                 self.take_call_mock(state, code_address, concrete_value, &calldata)?
             {
                 let (return_data, reverts) = mock.into_parts();
+                // Unlike the EVM, Forge emits no log for the ether it moves in a mocked call.
                 if !reverts && let Some((call_caller, _, _)) = call_context {
-                    self.apply_call_value_transfer(executor, state, kind, to, call_caller, value)?;
+                    state.world.transfer(
+                        &mut self.cx,
+                        executor,
+                        call_caller,
+                        transfer_to,
+                        value,
+                        true,
+                    )?;
                 }
                 return self.finish_codeless_call(
                     executor,
@@ -1447,11 +1463,21 @@ impl SymbolicExecutor {
             );
         }
 
-        let spec_id = executor.spec_id;
-        if is_precompile_for_spec(code_address, spec_id) {
+        let runs_precompile = executor.precompiles.contains(code_address);
+        // An equivalence check abstracts a precompile that is not modeled as unknown code below.
+        if self.equivalence.is_none() {
+            if runs_precompile && !is_ethereum_precompile(code_address) {
+                self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
+                return Ok(StepOutcome::AssumeRejected);
+            }
+            if code_address == P256VERIFY_ADDRESS && state.block.p256_changed {
+                self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
+            }
+        }
+        if runs_precompile && is_ethereum_precompile(code_address) {
             let input_len = in_size.size_word(&mut self.cx);
-            let input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset);
-            let number = precompile_number_for_spec(code_address, spec_id);
+            let input = in_size.read_from_memory(&mut self.cx, state, in_offset);
+            let number = precompile_number(code_address);
             if number == Some(10) {
                 let input_bytes = input.materialize(&mut self.cx);
                 return self.execute_kzg_precompile_call(
@@ -1502,14 +1528,14 @@ impl SymbolicExecutor {
             }
             let outcome = match &pinned_input {
                 Some((pinned, _)) => {
-                    execute_precompile(&mut self.cx, code_address, pinned, spec_id, gas)?
+                    execute_precompile(&mut self.cx, executor, code_address, pinned, gas)
                 }
                 None => execute_symbolic_precompile(
                     &mut self.cx,
+                    executor,
                     code_address,
                     input.clone(),
                     input_len.clone(),
-                    spec_id,
                     gas,
                 )?,
             };
@@ -1533,10 +1559,10 @@ impl SymbolicExecutor {
                 && let Some(concrete) = &outcome
                 && let Ok(Some(symbolic)) = execute_symbolic_precompile(
                     &mut self.cx,
+                    executor,
                     code_address,
                     input,
                     input_len,
-                    spec_id,
                     gas,
                 )
             {
@@ -1584,6 +1610,9 @@ impl SymbolicExecutor {
                 outcome,
             );
         }
+        if let Some(target) = &target_word {
+            self.defer_unlisted_precompile(executor, state, target)?;
+        }
 
         // Like the concrete inspector, a mock target's own delegation is not resolved.
         let code_address = match function_mock {
@@ -1596,7 +1625,8 @@ impl SymbolicExecutor {
             None => self.call_code_account(executor, state, to)?,
         };
         if self.equivalence.is_some()
-            && state.world.is_unknown_account(&mut self.cx, executor, code_address)?
+            && (runs_precompile
+                || state.world.is_unknown_account(&mut self.cx, executor, code_address)?)
         {
             let target = target_word
                 .or_else(|| state.world.symbolic_word_for_address(to))
@@ -1714,18 +1744,18 @@ impl SymbolicExecutor {
         let assume_no_revert = state.assume_no_revert_next_call.take();
         let mut parents = VecDeque::with_capacity(outcomes.len());
         for mut outcome in outcomes {
-            let failed_callee =
-                (!matches!(outcome.status, CallStatus::Success)).then_some(outcome.state.address);
+            let callee = outcome.state.address_word.clone();
             if matches!(outcome.status, CallStatus::Revert) {
-                outcome.state.first_reverted_callee.get_or_insert(outcome.state.address);
+                outcome.state.first_reverted_callee.get_or_insert_with(|| callee.clone());
                 outcome.state.reverter.get_or_insert(outcome.state.address);
             }
+            let failed_callee = (!matches!(outcome.status, CallStatus::Success)).then_some(callee);
             let (mut parent, success) = match self.join_call_outcome(
                 executor,
                 state,
                 &original_world,
                 outcome,
-                failed_callee,
+                failed_callee.as_ref(),
                 assume_no_revert.as_ref(),
             )? {
                 JoinedCallOutcome::Failure(parent) => {
@@ -1791,7 +1821,7 @@ impl SymbolicExecutor {
     ) -> Result<StepOutcome, SymbolicError> {
         let gas = self.precompile_gas(executor, state, kind, &value);
         if let Some(outcome) =
-            kzg_constrained_outcome(&mut self.cx, state, &input, &input_len, gas)?
+            kzg_constrained_outcome(&mut self.cx, executor, state, &input, &input_len, gas)?
         {
             return self.apply_precompile_outcome(
                 executor,
@@ -1865,6 +1895,31 @@ impl SymbolicExecutor {
             out_size,
             outcome,
         )
+    }
+
+    /// Reports a call to `target` incomplete if the path leaves open whether it names a precompile
+    /// that the network does not list, or `P256VERIFY` after its rules may have changed. A
+    /// contract's CREATE2 address names neither.
+    fn defer_unlisted_precompile(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        target: &SymExpr,
+    ) -> Result<(), SymbolicError> {
+        if self.equivalence.is_some()
+            || target.as_const().is_some()
+            || target.address_keccak().is_some()
+        {
+            return Ok(());
+        }
+        let p256 =
+            SymBoolExpr::eq_word_const(&mut self.cx, target, address_word(P256VERIFY_ADDRESS));
+        if executor.unlisted_precompiles
+            || (state.block.p256_changed && self.constraints_with_condition(state, p256)?.1)
+        {
+            self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
+        }
+        Ok(())
     }
 
     /// Calls the BN254 precompile `number` with symbolic input, which forks into a successful and
@@ -2009,7 +2064,22 @@ impl SymbolicExecutor {
                 self.apply_call_value_transfer(executor, state, kind, to, call_caller, value)?;
                 (CallStatus::Success, return_data)
             }
-            None => (CallStatus::ExceptionalHalt, SymReturnData::empty(&mut self.cx)),
+            None => {
+                // Forge matches a pending `vm.expectEmit` with the log of the undone transfer.
+                if state.observes_transfer_logs(executor) {
+                    let mut undone = state.clone();
+                    self.apply_call_value_transfer(
+                        executor,
+                        &mut undone,
+                        kind,
+                        to,
+                        call_caller,
+                        value,
+                    )?;
+                    state.expected_emits = undone.expected_emits;
+                }
+                (CallStatus::ExceptionalHalt, SymReturnData::empty(&mut self.cx))
+            }
         };
         self.finish_codeless_call(
             executor,
@@ -2037,7 +2107,55 @@ impl SymbolicExecutor {
             CallKind::CallCode => state.address,
             CallKind::DelegateCall | CallKind::StaticCall => return Ok(()),
         };
-        state.world.transfer(&mut self.cx, executor, from, to, value, true)
+        state.world.transfer(&mut self.cx, executor, from, to, value.clone(), true)?;
+        self.log_transfer(executor, state, from, to, value)
+    }
+
+    /// Emits the log of an ether transfer (EIP-7708). A transfer of no ether or from an account to
+    /// itself emits none.
+    pub(super) fn log_transfer(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &mut PathState,
+        from: Address,
+        to: Address,
+        value: SymExpr,
+    ) -> Result<(), SymbolicError> {
+        if from == to || !state.observes_transfer_logs(executor) {
+            return Ok(());
+        }
+        let from = state.world.word_for_address(&mut self.cx, from).address_operand(&mut self.cx);
+        let to = state.world.word_for_address(&mut self.cx, to).address_operand(&mut self.cx);
+        let mut unlogged = vec![SymBoolExpr::eq_word_const(&mut self.cx, &value, U256::ZERO)];
+        // A pranked sender may name a target that the run did not know when it forked the sender.
+        if state.world.is_pranked_address(&from) {
+            unlogged.push(SymBoolExpr::eq(&mut self.cx, from.clone(), to.clone()));
+        }
+        let unlogged = SymBoolExpr::or(&mut self.cx, unlogged);
+        match state.constrained_bool(&mut self.cx, &unlogged) {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            // An equivalence check decides this when it compares the logs.
+            None if self.equivalence.is_some() => {}
+            None if !self.constraints_with_condition(state, unlogged)?.1 => {}
+            None => {
+                return Err(SymbolicError::Unsupported(
+                    "log of an ether transfer that may be zero or to its sender",
+                ));
+            }
+        }
+        let mut log = SymbolicLog::transfer(&mut self.cx, from, to, value);
+        log.unknown_world =
+            self.equivalence.is_some().then(|| state.world.unknown_world(&mut self.cx));
+        // The transfer is one part of a step, so no other path can go on from here.
+        let mut other_paths = VecDeque::new();
+        let outcome = self.handle_log(executor, state, &mut other_paths, log)?;
+        if !matches!(outcome, StepOutcome::Continue) || !other_paths.is_empty() {
+            return Err(SymbolicError::Unsupported(
+                "vm.expectEmit that may match the log of an ether transfer",
+            ));
+        }
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2185,7 +2303,7 @@ impl SymbolicExecutor {
             if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
                 candidates.push(CHEATCODE_ADDRESS);
             }
-            candidates.extend(active_precompiles(executor.spec_id).as_map().addresses());
+            candidates.extend(&executor.precompile_addresses);
         }
         // Only the real cheatcode address uses Forge's decoder. The compatibility address is an
         // ordinary call target unless its selector names a symbolic-VM operation.
@@ -2289,10 +2407,11 @@ impl SymbolicExecutor {
             return Err(SymbolicError::Unsupported("symbolic CALL target"));
         }
 
-        let call_input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset.clone());
+        let call_input = in_size.read_from_memory(&mut self.cx, state, in_offset.clone());
         let calldata = in_size.calldata(&mut self.cx, call_input.clone());
         let mut parents = VecDeque::new();
         if outside_sat {
+            self.defer_unlisted_precompile(executor, state, &target)?;
             let mut branch = state.clone();
             branch.constraints = outside_constraints;
 
@@ -2343,8 +2462,7 @@ impl SymbolicExecutor {
                     )?;
                 }
                 if outcome.is_none() {
-                    let input =
-                        in_size.read_from_memory(&mut self.cx, &branch.memory, in_offset.clone());
+                    let input = in_size.read_from_memory(&mut self.cx, &branch, in_offset.clone());
                     let input_len = in_size.size_word(&mut self.cx);
                     outcome = Some(self.call_unknown_code(
                         executor,
@@ -2390,13 +2508,13 @@ impl SymbolicExecutor {
                     &out_size,
                 )?;
                 if outcome.is_none() {
-                    branch.world.transfer(
-                        &mut self.cx,
+                    self.apply_call_value_transfer(
                         executor,
-                        call_caller,
+                        &mut branch,
+                        kind,
                         transfer_to,
+                        call_caller,
                         value.clone(),
-                        true,
                     )?;
                 }
             }
@@ -2780,6 +2898,7 @@ const KZG_RESIDUAL_REASON: &str = "symbolic KZG point-evaluation precompile resi
 
 fn kzg_constrained_outcome(
     cx: &mut SymCx,
+    executor: &ExecutorView<'_>,
     state: &PathState,
     input: &[SymExpr],
     input_len: &SymExpr,
@@ -2796,8 +2915,8 @@ fn kzg_constrained_outcome(
     }
 
     if let Some(input) = constrained_bytes_at(cx, state, input, 0, input_len) {
-        return execute_precompile(cx, Address::with_last_byte(10), &input, SpecId::CANCUN, gas)
-            .map(Some);
+        let address = Address::with_last_byte(10);
+        return Ok(Some(execute_precompile(cx, executor, address, &input, gas)));
     }
 
     if constrained_byte(cx, state, &input[0])

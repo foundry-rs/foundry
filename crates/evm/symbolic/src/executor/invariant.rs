@@ -286,7 +286,7 @@ impl SymbolicExecutor {
         calldata: SymCalldata,
         constraints: Vec<SymBoolExpr>,
     ) -> Result<SequenceCall, SymbolicError> {
-        state.world.clear_transaction_scoped_state(&mut self.cx);
+        state.world.clear_transaction_scoped_state(&mut self.cx, executor);
         state.mapping_hook_keccak_preimages.clear();
         let code = state.world.extcode(&mut self.cx, executor, target)?;
         state.call_depth = 0;
@@ -311,6 +311,10 @@ impl SymbolicExecutor {
         state.frame =
             CallFrame::new(&mut self.cx, target, target, sender, callvalue, false, calldata);
         state.constraints.extend(constraints);
+        // The call runs the precompile, not the code at its address.
+        if executor.precompiles.contains(target) && !is_ethereum_precompile(target) {
+            self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
+        }
         Ok(SequenceCall {
             code,
             worklist: VecDeque::from([state]),

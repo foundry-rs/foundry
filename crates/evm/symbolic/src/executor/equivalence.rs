@@ -21,6 +21,7 @@ struct EquivalenceEnv {
     basefee: SymExpr,
     blob_basefee: SymExpr,
     chain_id: SymExpr,
+    slot_num: SymExpr,
     coinbase: SymExpr,
     gas_price: SymExpr,
     constraints: Vec<SymBoolExpr>,
@@ -88,6 +89,19 @@ impl EquivalenceEnv {
             &gas_price,
             U256::ONE << 128,
         ));
+        // Blocks have a slot number from Amsterdam on, which fits in 64 bits as well.
+        let slot_num = if input.executor.spec_id >= SpecId::AMSTERDAM {
+            let slot_num = SymExpr::var(cx, "env_slotnum");
+            constraints.push(SymBoolExpr::cmp_word_const(
+                cx,
+                SymCmpOp::Ult,
+                &slot_num,
+                U256::ONE << 64,
+            ));
+            slot_num
+        } else {
+            SymExpr::zero(cx)
+        };
         Self {
             address,
             caller,
@@ -101,6 +115,7 @@ impl EquivalenceEnv {
             basefee,
             blob_basefee: SymExpr::replayable_input(cx, "env_blobbasefee"),
             chain_id,
+            slot_num,
             coinbase,
             gas_price,
             constraints,
@@ -122,10 +137,11 @@ impl SymbolicExecutor {
     /// Checks whether two runtime bytecodes behave identically for every modeled input.
     ///
     /// Both codes run at one account from the same symbolic pre-state on shared symbolic calldata
-    /// and a shared symbolic environment: sender, origin, call value, block values, gas price,
-    /// and the balances, code sizes and code hashes of accounts without known code. Each program
-    /// reads its own unconstrained `GAS`. Calls into unknown code are abstracted as one fixed
-    /// unknown function of their inputs, so equal calls of the two programs get equal answers.
+    /// and a shared symbolic environment: sender, origin, call value, block values, gas price, blob
+    /// hashes, transient storage at entry, and the balances, code sizes and code hashes of accounts
+    /// without known code. Each program reads its own unconstrained `GAS`. Calls into unknown code
+    /// are abstracted as one fixed unknown function of their inputs, so equal calls of the two
+    /// programs get equal answers.
     ///
     /// The programs are equivalent when every pair of feasible paths agrees on success and on
     /// return or revert data and, when both succeed, on the emitted logs and on the storage,
@@ -138,8 +154,6 @@ impl SymbolicExecutor {
         input: SymbolicEquivalenceInput<'_>,
     ) -> SymbolicEquivalenceResult {
         self.reset_run_state(true);
-        self.solver.clear_context_caches();
-        self.cx = SymCx::new();
         if input.code_a == input.code_b {
             return SymbolicEquivalenceResult::Equivalent { stats: SymbolicStats::default() };
         }
@@ -155,22 +169,36 @@ impl SymbolicExecutor {
             promise_no_reent: input.promise_no_reent,
             max_returndata: input.max_returndata,
             reads_gas: false,
+            reads_block_hashes: false,
+            reads_blob_hashes: false,
+            uses_transient_storage: false,
+            unknown_transaction: false,
             ignore_out_of_gas: input.ignore_out_of_gas,
         });
         let mut completed_paths = 0;
-        let result = match self.run_equivalence_inner(&input, &mut completed_paths) {
-            Err(err)
-                if err.is_path_limit()
-                    && self.loop_merge.candidate_seen()
-                    && self.config.loop_bound.is_none()
-                    && self.check_timeout().is_ok() =>
-            {
-                self.retry_equivalence_with_merged_loop_exits(&input, err, &mut completed_paths)
-            }
-            result => result,
-        };
+        let mut result = self.run_equivalence_pass(&input, &mut completed_paths);
+        // A replay has no blob hashes and starts with empty transient storage, so the first pass
+        // reads both as zero and finds the differences that a replay confirms. Only programs that
+        // agree then and use either need the second pass, in which they are unknown.
+        if matches!(result, Ok(None))
+            && self.deferred_incomplete.is_none()
+            && let Some(mode) = &mut self.equivalence
+            && (mode.reads_blob_hashes || mode.uses_transient_storage)
+        {
+            mode.reset_reads();
+            mode.unknown_transaction = true;
+            let mut unknown_paths = 0;
+            result = self.run_equivalence_pass(&input, &mut unknown_paths);
+            completed_paths += unknown_paths;
+        }
         self.equivalence_side_a_calls = None;
-        let reads_gas = self.equivalence.take().is_some_and(|mode| mode.reads_gas);
+        let mode = self.equivalence.take();
+        let reads_gas = mode.is_some_and(|mode| mode.reads_gas);
+        let reads_block_hashes = mode.is_some_and(|mode| mode.reads_block_hashes);
+        let reads_blob_hashes =
+            mode.is_some_and(|mode| mode.unknown_transaction && mode.reads_blob_hashes);
+        let uses_transient_storage =
+            mode.is_some_and(|mode| mode.unknown_transaction && mode.uses_transient_storage);
         let stats = self.stats_with_paths(completed_paths);
         match result {
             Ok(Some(counterexample)) => SymbolicEquivalenceResult::Counterexample {
@@ -180,6 +208,9 @@ impl SymbolicExecutor {
                 env: Box::new(counterexample.env),
                 unknown_calls: counterexample.unknown_calls,
                 reads_gas,
+                reads_block_hashes,
+                reads_blob_hashes,
+                uses_transient_storage,
                 reads_origin: counterexample.reads_origin,
                 unknown_codehash: counterexample.unknown_codehash,
                 stats,
@@ -197,6 +228,26 @@ impl SymbolicExecutor {
         }
     }
 
+    /// Compares the programs on all of their paths, once more with merged loop exits when the paths
+    /// exceed the limit.
+    fn run_equivalence_pass(
+        &mut self,
+        input: &SymbolicEquivalenceInput<'_>,
+        completed_paths: &mut usize,
+    ) -> Result<Option<SymbolicEquivalenceCounterexample>, SymbolicError> {
+        match self.run_equivalence_inner(input, completed_paths) {
+            Err(err)
+                if err.is_path_limit()
+                    && self.loop_merge.candidate_seen()
+                    && self.config.loop_bound.is_none()
+                    && self.check_timeout().is_ok() =>
+            {
+                self.retry_equivalence_with_merged_loop_exits(input, err, completed_paths)
+            }
+            result => result,
+        }
+    }
+
     /// Reruns an equivalence check that exceeded the path limit with pure loop-exit merging
     /// enabled. The first path-limit error stands unless the second pass proves equivalence or
     /// finds a counterexample candidate.
@@ -209,7 +260,7 @@ impl SymbolicExecutor {
         debug!(completed_paths = *completed_paths, "retrying equivalence with merged loop exits");
         let first_deferred = self.deferred_incomplete.take();
         if let Some(mode) = &mut self.equivalence {
-            mode.reads_gas = false;
+            mode.reset_reads();
         }
         self.loop_merge.set_enabled(true);
         let mut merged_paths = 0;
@@ -321,9 +372,10 @@ impl SymbolicExecutor {
                         )?;
                         // Both transactions end before their states are compared, which deletes
                         // the accounts they self-destructed.
+                        let executor = &input.executor;
                         for world in [&mut state_a.world, &mut state_b.world] {
-                            world.burn_deleted_balances(&mut self.cx, &input.executor)?;
-                            world.clear_transaction_scoped_state(&mut self.cx);
+                            world.burn_deleted_balances(&mut self.cx, executor)?;
+                            world.clear_transaction_scoped_state(&mut self.cx, executor);
                         }
                         state_b.constraints.extend(state_a.world.take_account_constraints());
                         state_b.link_account_constraints();
@@ -413,11 +465,6 @@ impl SymbolicExecutor {
             if let Some(idx) = matched {
                 let (addr_a, _) = unmatched_a.remove(idx);
                 state_b.world.settle_symbolic_address(&word_b, addr_b, Some(addr_a));
-                if let Some(logs) = &mut state_b.recorded_logs {
-                    for log in logs {
-                        log.remap_emitter(addr_b, addr_a);
-                    }
-                }
                 for call in &mut state_b.unknown_calls {
                     if call.caller == addr_b {
                         call.caller = addr_a;
@@ -514,7 +561,10 @@ impl SymbolicExecutor {
         // accounts and must not block alias settlement.
         root.persistent_accounts.clear();
         root.world.set_storage_layout(self.config.storage_layout);
-        root.world.clear_transaction_scoped_state(cx);
+        root.world.clear_transaction_scoped_state(cx, &input.executor);
+        if self.equivalence.is_some_and(|mode| mode.unknown_transaction) {
+            root.world.enable_unknown_transient_storage();
+        }
         root.world.install_code(input.address, code.clone());
         root.world.enable_symbolic_accounts();
         root.world.set_origin_word(env.origin.clone());
@@ -534,6 +584,7 @@ impl SymbolicExecutor {
         root.block.basefee = env.basefee.clone();
         root.block.blob_basefee = env.blob_basefee.clone();
         root.block.chain_id = env.chain_id.clone();
+        root.block.slot_num = env.slot_num.clone();
         root.block.coinbase_word = Some(env.coinbase.clone());
         root.constraints.extend(env.constraints.iter().cloned());
         // Record every log so both sides' emitted events can be compared.
@@ -586,26 +637,11 @@ impl SymbolicExecutor {
 
         let logs_a = state_a.recorded_logs.clone().unwrap_or_default();
         let logs_b = state_b.recorded_logs.clone().unwrap_or_default();
-        if logs_a.len() != logs_b.len() {
-            return Ok(SymBoolExpr::constant(&mut self.cx, true));
+        let logs_differ = self.logs_mismatch(&logs_a, &logs_b);
+        if logs_differ.as_const() == Some(true) {
+            return Ok(logs_differ);
         }
-        for (log_a, log_b) in logs_a.into_iter().zip(logs_b) {
-            // Unknown code may emit logs too, so calls into it before or after a log differ.
-            if let (Some(left), Some(right)) = (&log_a.unknown_world, &log_b.unknown_world) {
-                let same = SymBoolExpr::eq(&mut self.cx, left.clone(), right.clone());
-                diffs.push(same.not(&mut self.cx));
-            }
-            let (topics_a, len_a, data_a, emitter_a) = log_a.into_parts();
-            let (topics_b, len_b, data_b, emitter_b) = log_b.into_parts();
-            if emitter_a != emitter_b || topics_a.len() != topics_b.len() {
-                return Ok(SymBoolExpr::constant(&mut self.cx, true));
-            }
-            for (topic_a, topic_b) in topics_a.iter().zip(topics_b.iter()) {
-                let same = SymBoolExpr::eq(&mut self.cx, topic_a.clone(), topic_b.clone());
-                diffs.push(same.not(&mut self.cx));
-            }
-            diffs.push(bytes_mismatch(&mut self.cx, (&len_a, &data_a), (&len_b, &data_b)));
-        }
+        diffs.push(logs_differ);
 
         diffs.push(self.world_mismatch(executor, &mut state_a.world, &mut state_b.world)?);
         let left = state_a.world.unknown_world(&mut self.cx);
@@ -669,6 +705,54 @@ impl SymbolicExecutor {
             }
         }
         Ok(SymBoolExpr::or(&mut self.cx, diffs))
+    }
+
+    /// Returns the condition under which two runs emitted different logs. The log of an ether
+    /// transfer (EIP-7708) stands for none where it holds no ether.
+    fn logs_mismatch(
+        &mut self,
+        mut logs_a: &[SymbolicLog],
+        mut logs_b: &[SymbolicLog],
+    ) -> SymBoolExpr {
+        let cx = &mut self.cx;
+        // Equal logs at either end stand for none in both runs or in neither.
+        while let ([log_a, rest_a @ ..], [log_b, rest_b @ ..]) = (logs_a, logs_b)
+            && log_a == log_b
+        {
+            (logs_a, logs_b) = (rest_a, rest_b);
+        }
+        while let ([rest_a @ .., log_a], [rest_b @ .., log_b]) = (logs_a, logs_b)
+            && log_a == log_b
+        {
+            (logs_a, logs_b) = (rest_a, rest_b);
+        }
+        // Each log with whether it was emitted and the number of logs emitted before it.
+        let [(logs_a, count_a), (logs_b, count_b)] = [logs_a, logs_b].map(|logs| {
+            let mut count = SymExpr::zero(cx);
+            let logs = logs
+                .iter()
+                .map(|log| {
+                    let emitted = log.is_absent(cx).not(cx);
+                    let one = SymExpr::bool_word(cx, emitted.clone());
+                    let next = SymExpr::binop(cx, SymBinOp::Add, count.clone(), one);
+                    (log, emitted, std::mem::replace(&mut count, next))
+                })
+                .collect::<Vec<_>>();
+            (logs, count)
+        });
+        // The runs differ in the number of their logs, or in two logs at the same position.
+        let mut diffs = vec![SymBoolExpr::eq(cx, count_a, count_b).not(cx)];
+        for (log_a, emitted_a, before_a) in &logs_a {
+            for (log_b, emitted_b, before_b) in &logs_b {
+                let paired = SymBoolExpr::eq(cx, before_a.clone(), before_b.clone());
+                if paired.as_const() != Some(false) {
+                    let differ = log_mismatch(cx, log_a, log_b);
+                    let conditions = vec![emitted_a.clone(), emitted_b.clone(), paired, differ];
+                    diffs.push(SymBoolExpr::and(cx, conditions));
+                }
+            }
+        }
+        SymBoolExpr::or(cx, diffs)
     }
 
     /// Abstracts a call into unknown code: its success, return data and, for a state-changing
@@ -771,6 +855,16 @@ impl SymbolicExecutor {
             let zero = SymExpr::zero(cx);
             let moved = SymExpr::ite(cx, failed, zero, value.clone());
             let caller_word = state.world.word_for_address(cx, caller).address_operand(cx);
+            if to != caller
+                && state.observes_transfer_logs(executor)
+                && moved.as_const() != Some(U256::ZERO)
+            {
+                // A failed call moves no ether, so its log stands for none.
+                let mut log =
+                    SymbolicLog::transfer(cx, caller_word.clone(), target.clone(), moved.clone());
+                log.unknown_world = Some(world.clone());
+                state.record_log(log);
+            }
             state.world.change_balance(cx, &caller_word, SymBinOp::Sub, moved.clone());
             state.world.change_balance(cx, &target, SymBinOp::Add, moved);
             state.world.change_balance(cx, &caller_word, SymBinOp::Add, ether_in.clone());
@@ -1237,6 +1331,7 @@ impl SymbolicExecutor {
             basefee: word(&env.basefee)?,
             blob_basefee: word(&env.blob_basefee)?,
             chain_id: word(&env.chain_id)?,
+            slot_num: word(&env.slot_num)?,
             coinbase: address(&env.coinbase)?,
             gas_price: word(&env.gas_price)?,
             balances,
@@ -1297,6 +1392,27 @@ fn union<T: PartialEq>(mut left: Vec<T>, right: Vec<T>) -> Vec<T> {
         }
     }
     left
+}
+
+/// Returns the condition under which two logs differ.
+fn log_mismatch(cx: &mut SymCx, log_a: &SymbolicLog, log_b: &SymbolicLog) -> SymBoolExpr {
+    let (topics_a, len_a, data_a, emitter_a) = log_a.clone().into_parts();
+    let (topics_b, len_b, data_b, emitter_b) = log_b.clone().into_parts();
+    if topics_a.len() != topics_b.len() {
+        return SymBoolExpr::constant(cx, true);
+    }
+    let mut diffs = vec![
+        SymBoolExpr::eq(cx, emitter_a, emitter_b).not(cx),
+        bytes_mismatch(cx, (&len_a, &data_a), (&len_b, &data_b)),
+    ];
+    // Unknown code may emit logs too, so calls into it before or after a log differ.
+    if let (Some(left), Some(right)) = (&log_a.unknown_world, &log_b.unknown_world) {
+        diffs.push(SymBoolExpr::eq(cx, left.clone(), right.clone()).not(cx));
+    }
+    for (topic_a, topic_b) in topics_a.iter().zip(topics_b.iter()) {
+        diffs.push(SymBoolExpr::eq(cx, topic_a.clone(), topic_b.clone()).not(cx));
+    }
+    SymBoolExpr::or(cx, diffs)
 }
 
 /// Returns the condition under which two byte buffers differ in length or in a byte in range.
@@ -1403,7 +1519,7 @@ fn words_equal(cx: &mut SymCx, a: &SymBytes, b: &SymBytes) -> SymBoolExpr {
 /// Returns the addresses that may hold a precompile: those of the hardfork and the configured
 /// network, and `P256VERIFY`, which BSC has before Osaka, as the chain ID is symbolic.
 fn possible_precompile_addresses(executor: &ExecutorView<'_>) -> Vec<Address> {
-    let mut addresses = active_precompile_addresses(executor.spec_id);
+    let mut addresses = executor.precompile_addresses.clone();
     addresses.extend_from_slice(&executor.network_precompiles);
     addresses.push(P256VERIFY_ADDRESS);
     addresses
