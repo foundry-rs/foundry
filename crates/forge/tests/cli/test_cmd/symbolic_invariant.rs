@@ -1810,12 +1810,31 @@ contract SymbolicTerminalRevertInvariant is Test {
         require(!target.broken(), "broken");
     }
 }
+
+contract SymbolicTerminalRevertAfterInvariant is Test {
+    TerminalRevertTarget target;
+
+    function setUp() public {
+        target = new TerminalRevertTarget();
+        targetContract(address(target));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_checkedAtEnd() public pure {}
+
+    function afterInvariant() public view {
+        require(!target.broken(), "broken");
+    }
+}
 "#,
     );
 
-    let result = invariant_result(&mut cmd, "invariant_neverBroken", false);
-    assert_eq!(result["status"], "Failure");
-    assert_eq!(result["symbolic"]["status"], "fail_counterexample");
+    for name in ["invariant_neverBroken", "invariant_checkedAtEnd"] {
+        let result = invariant_result(cmd.forge_fuse(), name, false);
+        assert_eq!(result["status"], "Failure");
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample");
+    }
 }
 
 // Handler calls and checks whose paths are all dropped, here by `symbolic.loop`, prove nothing, and
