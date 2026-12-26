@@ -190,12 +190,13 @@ some hardforks. A fork that executes at a later hardfork than its block's needs 
 into the fork's accepted state, not the journal, and an earlier spec does not undo them. Anvil
 applies them when it sets up its fork.
 
-Isolated calls, `vm.executeTransaction`, and `vm.transact` run as nested transactions on an EVM
-that [`ExecutionLifecycle::nested_evm`](../../crates/evm/core/src/evm/lifecycle.rs) builds from
-the running transaction's state, with network extension state derived from the running EVM. Their
-transaction context remains distinct: an isolated call belongs to its enclosing transaction and
-continues its derived state (`FoundryEvmExt::set_preserve_transaction_state`), while
-`executeTransaction` runs a fresh one.
+Isolated calls, `vm.executeTransaction`, and `vm.transact` run as nested transactions on their own
+EVM, with network extension state derived from the running EVM.
+[`ExecutionLifecycle::nested_evm`](../../crates/evm/core/src/evm/lifecycle.rs) copies the running
+transaction's state into it; for an isolated call, `ExecutionLifecycle::isolated_evm` reads that
+state in place instead. Their transaction context remains distinct: an isolated call belongs to its
+enclosing transaction and continues its derived state
+(`FoundryEvmExt::set_preserve_transaction_state`), while `executeTransaction` runs a fresh one.
 
 Historical replay retains the RPC envelope's system classification after transaction conversion.
 Replay deliberately skips system envelopes unsupported by the selected execution family without
