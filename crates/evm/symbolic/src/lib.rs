@@ -492,6 +492,8 @@ pub struct SymbolicEquivalenceEnv {
     pub blob_basefee: U256,
     /// Chain ID.
     pub chain_id: U256,
+    /// Beacon chain slot number, as `SLOTNUM` reads it.
+    pub slot_num: U256,
     /// Block beneficiary.
     pub coinbase: Address,
     /// Gas price.
@@ -529,6 +531,15 @@ pub enum SymbolicEquivalenceResult {
         unknown_calls: usize,
         /// Whether a path read `GAS`, which the model chooses freely.
         reads_gas: bool,
+        /// Whether a path read `BLOCKHASH`, whose hashes the model chooses freely.
+        reads_block_hashes: bool,
+        /// Whether a path read a blob hash that the model chooses freely, while replay reads zero.
+        /// Such a counterexample is only returned when none exists with zero blob hashes and empty
+        /// transient storage at entry.
+        reads_blob_hashes: bool,
+        /// Whether a path read or wrote transient storage, whose values at entry the model chooses
+        /// freely, like blob hashes.
+        uses_transient_storage: bool,
         /// Whether a path read `ORIGIN`, which concrete replay equates to `env.caller`.
         reads_origin: bool,
         /// Whether the counterexample constrains `EXTCODEHASH` of unknown non-empty code to a
@@ -665,8 +676,27 @@ struct EquivalenceMode {
     max_returndata: usize,
     /// Whether a program read GAS, which counterexamples may then depend on.
     reads_gas: bool,
+    /// Whether a program read a block hash, which counterexamples may then depend on.
+    reads_block_hashes: bool,
+    /// Whether a program read a blob hash.
+    reads_blob_hashes: bool,
+    /// Whether a program read or wrote transient storage, so that its values at entry may matter.
+    uses_transient_storage: bool,
+    /// Whether the transaction's blob hashes and what its earlier calls left in transient storage
+    /// are unknown instead of zero, as replay reads them.
+    unknown_transaction: bool,
     /// Leave out inputs on which a program runs out of memory gas.
     ignore_out_of_gas: bool,
+}
+
+impl EquivalenceMode {
+    /// Forgets what the programs read, for another pass over their paths.
+    const fn reset_reads(&mut self) {
+        self.reads_gas = false;
+        self.reads_block_hashes = false;
+        self.reads_blob_hashes = false;
+        self.uses_transient_storage = false;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
