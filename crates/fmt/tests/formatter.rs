@@ -936,6 +936,19 @@ fn doc_style_conversion_keeps_adjacent_regular_comments() {
     }
 }
 
+#[test]
+fn doc_style_conversion_replaces_line_terminators() {
+    for terminator in ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'] {
+        let source = format!(
+            "contract A {{\n    /**\n     * @notice a{terminator}b\n     */\n    function f() external {{}}\n}}\n"
+        );
+        let expected = "contract A {\n    /// @notice a b\n    function f() external {}\n}\n";
+        let config =
+            Arc::new(FormatterConfig { docs_style: DocCommentStyle::Line, ..Default::default() });
+        assert_data_eq!(format(&source, Path::new("test.sol"), config), expected);
+    }
+}
+
 fn tests_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata")
 }
