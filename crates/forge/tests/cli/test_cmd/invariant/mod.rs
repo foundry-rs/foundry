@@ -1,4 +1,4 @@
-use alloy_primitives::{Address, U256, address, keccak256};
+use alloy_primitives::{Address, U256, address, bytes, keccak256};
 use foundry_config::fs_permissions::PathPermission;
 use foundry_test_utils::{
     TestCommand, forgetest_init, snapbox::cmd::OutputAssert, str, util::OutputExt,
