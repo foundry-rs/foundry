@@ -973,7 +973,6 @@ async fn test_amsterdam_tx_gas_caps() {
     );
 }
 
-// Like geth and reth, calls lower a gas limit above the cap instead of rejecting it.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_amsterdam_call_caps_requested_gas() {
     let (api, handle) =
@@ -995,6 +994,8 @@ async fn test_amsterdam_call_caps_requested_gas() {
         assert_eq!(provider.call(call(gas)).await.unwrap(), expected);
         let access_list = api.create_access_list(call(gas), None, None).await.unwrap();
         assert_eq!(access_list.error, None);
+        let trace = api.debug_trace_call(call(gas), None, Default::default()).await.unwrap();
+        assert_eq!(trace.try_into_default_frame().unwrap().return_value, expected);
     }
 }
 
