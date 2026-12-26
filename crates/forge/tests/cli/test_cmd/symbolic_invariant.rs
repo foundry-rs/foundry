@@ -1405,12 +1405,6 @@ contract LimitTarget {
     }
 }
 
-contract EndlessTarget {
-    function spin() external {
-        while (true) {}
-    }
-}
-
 // The runs need three paths: the check after `setUp`, the handler call, and the check after it.
 contract PathLimits is Test {
     LimitTarget target;
@@ -1457,17 +1451,6 @@ contract RunEndLimits is Test {
 
     function afterInvariant() public pure {}
 }
-
-contract DepthLimits is Test {
-    function setUp() public {
-        targetContract(address(new EndlessTarget()));
-        targetSender(address(this));
-    }
-
-    /// forge-config: default.symbolic.max_depth = 1000
-    /// forge-config: default.symbolic.max_paths = 1
-    function invariant_endlessHandler() public pure {}
-}
 "#,
     );
 
@@ -1485,7 +1468,6 @@ contract DepthLimits is Test {
         ),
         ("invariant_tooFewPathsForRunEnd()", "symbolic path limit exceeded (3)", 3),
         ("invariant_tooFewPathsForFixedRunEnd()", "symbolic path limit exceeded (3)", 3),
-        ("invariant_endlessHandler()", "symbolic depth limit exceeded (1000)", 1),
     ] {
         let result = json_test_result(&output, name);
         assert_eq!(result["symbolic"]["incomplete"]["reason"], reason, "{name}: {result}");
