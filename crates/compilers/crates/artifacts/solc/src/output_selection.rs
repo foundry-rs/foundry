@@ -55,15 +55,28 @@ pub type FileOutputSelection = BTreeMap<String, Vec<String>>;
 #[serde(transparent)]
 pub struct OutputSelection(pub BTreeMap<String, FileOutputSelection>);
 
-impl OutputSelection {
-    /// The smallest number of files with outputs that each part of a split selection keeps.
-    ///
-    /// Every part parses and analyzes all sources again, which usually costs less than generating
-    /// the code of its files, so even a part with a single file saves wall time at the cost of
-    /// more CPU time. This keeps an incremental build, which compiles only the few files an edit
-    /// dirties, from running in one compiler process.
-    pub const MIN_FILES_PER_PART: usize = 1;
+/// Estimates what it costs to compile a source file, see [`OutputSelection::split`].
+///
+/// Only the ratio between the estimates of one split matters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompileCost {
+    /// The cost of a file whose contracts are not known.
+    File(usize),
+    /// The cost of every contract that the file defines, `0` for contracts with little or no code.
+    Contracts(BTreeMap<String, usize>),
+}
 
+impl CompileCost {
+    /// Returns the cost of the whole file.
+    pub fn total(&self) -> usize {
+        match self {
+            Self::File(cost) => *cost,
+            Self::Contracts(contracts) => contracts.values().sum(),
+        }
+    }
+}
+
+impl OutputSelection {
     /// select all outputs the compiler can possibly generate, use
     /// `{ "*": { "*": [ "*" ], "": [ "*" ] } }`
     /// but note that this might slow down the compilation process needlessly.
@@ -185,35 +198,50 @@ impl OutputSelection {
         })
     }
 
+    /// Returns true if any requested output makes the compiler generate code.
+    pub fn requires_codegen(&self) -> bool {
+        self.0.values().flat_map(BTreeMap::values).flatten().any(|output| {
+            output == "*"
+                || output.starts_with("ir")
+                || output.starts_with("ewasm")
+                || (output.starts_with("evm") && output != "evm.methodIdentifiers")
+        })
+    }
+
     /// Splits the selection into at most `max_parts` selections that together request the same
     /// outputs, so that separate compiler processes can produce them in parallel.
     ///
     /// `sources` lists every source file with an estimate of its compile cost, which keeps the
-    /// parts balanced. A `*` file key is expanded over `sources`.
+    /// parts balanced. A `*` file key is expanded over `sources`. The contracts of a file that
+    /// costs more than half of an even share are selected by name and spread over the parts,
+    /// because no split by file can finish before its most expensive file.
+    ///
+    /// Every part parses all sources again and analyzes the ones it needs, so the split uses only
+    /// as many parts as let it finish sooner. No split can finish before the most expensive
+    /// contract, so a test contract next to a few small mocks stays whole.
     ///
     /// Returns `None` when the selection requests file-level outputs such as the AST, whose node
-    /// ids depend on the compilation unit, or when fewer than `2 * MIN_FILES_PER_PART` files
-    /// request outputs.
+    /// ids depend on the compilation unit, or when no split would finish sooner.
     pub fn split(
         &self,
-        sources: impl IntoIterator<Item = (String, usize)>,
+        sources: impl IntoIterator<Item = (String, CompileCost)>,
         max_parts: usize,
     ) -> Option<Vec<Self>> {
-        if self.contains_ast() {
+        if max_parts < 2 || self.contains_ast() {
             return None;
         }
         let mut files = BTreeMap::new();
         for (file, selection) in &self.0 {
             if file != "*" && selection.values().any(|outputs| !outputs.is_empty()) {
-                files.insert(file.clone(), (selection.clone(), 1));
+                files.insert(file.clone(), (selection.clone(), CompileCost::File(1)));
             }
         }
         let all = self.0.get("*");
-        for (file, weight) in sources {
+        for (file, cost) in sources {
             match (files.get_mut(&file), all) {
-                (Some((_, file_weight)), _) => *file_weight = weight,
+                (Some((_, file_cost)), _) => *file_cost = cost,
                 (None, Some(all)) => {
-                    files.insert(file, (all.clone(), weight));
+                    files.insert(file, (all.clone(), cost));
                 }
                 (None, None) => {}
             }
@@ -231,23 +259,79 @@ impl OutputSelection {
             }
         }
 
-        let parts = max_parts.min(files.len() / Self::MIN_FILES_PER_PART);
+        let total = files.values().map(|(_, cost)| cost.total()).sum::<usize>();
+        let mut units = Vec::with_capacity(files.len());
+        for (file, (selection, cost)) in files {
+            let weight = cost.total();
+            // Only a selection of every contract can be replaced by one of the contracts' names.
+            if let CompileCost::Contracts(contracts) = cost
+                && weight > total / (2 * max_parts)
+                && contracts.values().filter(|cost| **cost > 0).count() > 1
+                && selection.len() == 1
+                && let Some(outputs) = selection.get("*")
+            {
+                let (with_code, mut without_code) =
+                    contracts.into_iter().partition::<Vec<_>, _>(|(_, cost)| *cost > 0);
+                for (contract, cost) in with_code {
+                    // The first unit also takes all contracts that cost nothing.
+                    let unit = std::mem::take(&mut without_code)
+                        .into_iter()
+                        .map(|(contract, _)| contract)
+                        .chain([contract])
+                        .map(|contract| (contract, outputs.clone()))
+                        .collect();
+                    units.push((file.clone(), unit, cost));
+                }
+            } else {
+                units.push((file, selection, weight));
+            }
+        }
+
+        let max_parts = max_parts.min(units.iter().filter(|(_, _, weight)| *weight > 0).count());
+        if max_parts < 2 {
+            return None;
+        }
+        // Give each unit to the lightest part, heaviest units first.
+        units.sort_by(|(a_file, _, a_weight), (b_file, _, b_weight)| {
+            b_weight.cmp(a_weight).then_with(|| a_file.cmp(b_file))
+        });
+        let assign = |parts: usize| {
+            let mut weights = vec![0; parts];
+            let assigned = units
+                .iter()
+                .map(|(_, _, weight)| {
+                    let lightest = (0..parts).min_by_key(|&part| weights[part]).unwrap();
+                    weights[lightest] += weight;
+                    lightest
+                })
+                .collect::<Vec<_>>();
+            (weights.into_iter().max().unwrap(), assigned)
+        };
+        // The most expensive unit bounds the time from below, and coming close to it is enough.
+        let bound = units[0].2;
+        let limit = assign(max_parts).0.max(bound + bound / 10);
+        let (parts, assigned) = (1..=max_parts).find_map(|parts| {
+            let (heaviest, assigned) = assign(parts);
+            (heaviest <= limit).then_some((parts, assigned))
+        })?;
         if parts < 2 {
             return None;
         }
-        // Give each file to the lightest part, heaviest files first.
-        let mut files = files.into_iter().collect::<Vec<_>>();
-        files.sort_by(|(a_file, (_, a_weight)), (b_file, (_, b_weight))| {
-            b_weight.cmp(a_weight).then_with(|| a_file.cmp(b_file))
-        });
-        let mut weights = vec![0; parts];
         let mut selections = vec![Self::empty(); parts];
-        for (file, (selection, weight)) in files {
-            let lightest = (0..parts).min_by_key(|&part| weights[part]).unwrap();
-            weights[lightest] += weight;
-            selections[lightest].0.insert(file, selection);
+        for ((file, selection, _), part) in units.into_iter().zip(assigned) {
+            selections[part].0.entry(file).or_default().extend(selection);
         }
         Some(selections)
+    }
+
+    /// Returns whether the selection requests outputs for the contract, by its name or by `*`. A
+    /// `*` file key is not considered.
+    pub fn selects_contract(&self, file: &str, contract: &str) -> bool {
+        self.0.get(file).is_some_and(|selection| {
+            [contract, "*"]
+                .iter()
+                .any(|key| selection.get(*key).is_some_and(|outputs| !outputs.is_empty()))
+        })
     }
 }
 
@@ -617,36 +701,44 @@ mod tests {
         )
     }
 
+    /// Returns `count` files and the sources that give each of them the same cost.
+    fn split_files(count: usize) -> (Vec<String>, Vec<(String, CompileCost)>) {
+        let files = (0..count).map(|i| format!("{i}.sol")).collect::<Vec<_>>();
+        let sources = files.iter().map(|file| (file.clone(), CompileCost::File(1))).collect();
+        (files, sources)
+    }
+
+    fn contracts(costs: &[(&str, usize)]) -> CompileCost {
+        CompileCost::Contracts(costs.iter().map(|(name, cost)| (name.to_string(), *cost)).collect())
+    }
+
     #[test]
     fn split_keeps_small_selections_whole() {
-        let min = OutputSelection::MIN_FILES_PER_PART;
-        let files = (0..2 * min - 1).map(|i| format!("{i}.sol")).collect::<Vec<_>>();
+        let (files, sources) = split_files(1);
         let selection =
             OutputSelection(files.iter().map(|file| file_outputs(file, &["abi"])).collect());
-        let sources = || files.iter().map(|file| (file.clone(), 1));
-        assert!(selection.split(sources(), 8).is_none());
-        assert!(OutputSelection::default_output_selection().split(sources(), 8).is_none());
+        assert!(selection.split(sources.clone(), 8).is_none());
+        assert!(OutputSelection::default_output_selection().split(sources, 8).is_none());
 
-        let files = (0..2 * min).map(|i| format!("{i}.sol")).collect::<Vec<_>>();
+        let (files, sources) = split_files(2);
         let selection =
             OutputSelection(files.iter().map(|file| file_outputs(file, &["abi"])).collect());
-        let sources = || files.iter().map(|file| (file.clone(), 1));
-        assert!(selection.split(sources(), 1).is_none());
-        assert_eq!(selection.split(sources(), 8).unwrap().len(), 2);
-        assert!(OutputSelection::ast_output_selection().split(sources(), 8).is_none());
+        assert!(selection.split(sources.clone(), 1).is_none());
+        assert_eq!(selection.split(sources.clone(), 8).unwrap().len(), 2);
+        assert!(OutputSelection::ast_output_selection().split(sources, 8).is_none());
     }
 
     #[test]
     fn split_balances_disjoint_parts() {
-        let min = OutputSelection::MIN_FILES_PER_PART;
-        let files = (0..4 * min).map(|i| format!("{i}.sol")).collect::<Vec<_>>();
+        let (files, mut sources) = split_files(4);
         let mut selection =
             OutputSelection(files.iter().map(|file| file_outputs(file, &["abi"])).collect());
         // Clean files request nothing and are left out.
         selection.0.insert("clean.sol".to_string(), OutputSelection::empty_file_output_select());
         // One file is much heavier than the rest.
-        let sources =
-            files.iter().enumerate().map(|(i, file)| (file.clone(), if i == 0 { 1000 } else { 1 }));
+        for ((_, cost), new) in sources.iter_mut().zip([10, 4, 4, 4]) {
+            *cost = CompileCost::File(new);
+        }
 
         let parts = selection.split(sources, 3).unwrap();
         assert_eq!(parts.len(), 3);
@@ -665,13 +757,12 @@ mod tests {
 
     #[test]
     fn split_expands_wildcard_files() {
-        let min = OutputSelection::MIN_FILES_PER_PART;
-        let files = (0..2 * min).map(|i| format!("{i}.sol")).collect::<Vec<_>>();
+        let (files, sources) = split_files(2);
         let selection = OutputSelection(BTreeMap::from([
             file_outputs("*", &["abi"]),
             file_outputs("0.sol", &["abi", "evm.bytecode"]),
         ]));
-        let parts = selection.split(files.iter().map(|file| (file.clone(), 1)), 2).unwrap();
+        let parts = selection.split(sources, 2).unwrap();
         let mut seen = BTreeMap::new();
         for part in parts {
             seen.extend(part.0);
@@ -679,6 +770,69 @@ mod tests {
         assert_eq!(seen.len(), files.len());
         assert_eq!(seen["0.sol"]["*"], ["abi", "evm.bytecode"]);
         assert_eq!(seen["1.sol"]["*"], ["abi"]);
+    }
+
+    #[test]
+    fn split_spreads_contracts_of_expensive_files() {
+        let selection = OutputSelection(BTreeMap::from([
+            file_outputs("heavy.sol", &["abi"]),
+            file_outputs("light.sol", &["abi"]),
+        ]));
+        let sources = || {
+            [
+                ("heavy.sol".to_string(), contracts(&[("A", 100), ("B", 100), ("Base", 0)])),
+                ("light.sol".to_string(), contracts(&[("C", 20), ("D", 20)])),
+            ]
+        };
+
+        // Every contract is selected once, and the file below the limit stays whole.
+        let named = |contracts: &[&str]| {
+            contracts.iter().map(|name| (name.to_string(), vec!["abi".to_string()])).collect()
+        };
+        assert_eq!(
+            selection.split(sources(), 2).unwrap(),
+            [
+                OutputSelection(BTreeMap::from([
+                    ("heavy.sol".to_string(), named(&["A", "Base"])),
+                    file_outputs("light.sol", &["abi"]),
+                ])),
+                OutputSelection(BTreeMap::from([("heavy.sol".to_string(), named(&["B"]))])),
+            ]
+        );
+
+        // Contract names could not replace a selection that treats contracts differently.
+        let mut selection = selection;
+        selection.0.get_mut("heavy.sol").unwrap().insert("A".to_string(), vec!["ir".to_string()]);
+        let parts = selection.split(sources(), 2).unwrap();
+        let heavy = parts.iter().filter_map(|part| part.0.get("heavy.sol")).collect::<Vec<_>>();
+        assert_eq!(heavy, [&selection.0["heavy.sol"]]);
+    }
+
+    #[test]
+    fn split_adds_no_parts_that_save_no_time() {
+        let selection = OutputSelection(BTreeMap::from([file_outputs("test.sol", &["abi"])]));
+        let split = |costs| selection.split([("test.sol".to_string(), contracts(costs))], 8);
+
+        // The test takes as long on its own as together with its mocks.
+        assert!(split(&[("Test", 95), ("MockA", 5), ("MockB", 3)]).is_none());
+        // A third part would not finish before the first.
+        assert_eq!(split(&[("TestA", 95), ("TestB", 50), ("TestC", 45)]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn split_adds_no_parts_without_code() {
+        let (files, mut sources) = split_files(8);
+        let selection =
+            OutputSelection(files.iter().map(|file| file_outputs(file, &["abi"])).collect());
+        for (_, cost) in &mut sources[2..] {
+            *cost = contracts(&[("I", 0)]);
+        }
+        let parts = selection.split(sources.clone(), 8).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts.iter().map(|part| part.0.len()).sum::<usize>(), files.len());
+
+        sources[1].1 = contracts(&[("I", 0)]);
+        assert!(selection.split(sources, 8).is_none());
     }
 
     #[test]
@@ -781,6 +935,25 @@ mod tests {
                 .unwrap(),
             DeployedBytecodeOutputSelection::ImmutableReferences
         )
+    }
+
+    #[test]
+    fn test_requires_codegen() {
+        assert!(OutputSelection::default_output_selection().requires_codegen());
+        assert!(OutputSelection::complete_output_selection().requires_codegen());
+        for (output, expected) in [
+            ("abi", false),
+            ("metadata", false),
+            ("storageLayout", false),
+            ("evm.methodIdentifiers", false),
+            ("evm", true),
+            ("evm.bytecode.object", true),
+            ("evm.deployedBytecode", true),
+            ("irOptimized", true),
+        ] {
+            let selection = OutputSelection::common_output_selection([output.to_string()]);
+            assert_eq!(selection.requires_codegen(), expected, "{output}");
+        }
     }
 
     #[test]

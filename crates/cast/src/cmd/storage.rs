@@ -389,23 +389,13 @@ fn same_artifact(left: &ArtifactId, right: &ArtifactId) -> bool {
         && left.profile == right.profile
 }
 
-/// Represents the value of a storage slot `eth_getStorageAt` call.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct StorageValue {
-    /// The slot number.
-    slot: B256,
-    /// The value as returned by `eth_getStorageAt`.
-    raw_slot_value: B256,
-}
-
-impl StorageValue {
-    /// Returns the value of the storage slot, applying the offset if necessary.
-    fn value(&self, offset: i64, number_of_bytes: Option<usize>) -> B256 {
-        let offset = offset as usize;
-        let end = number_of_bytes.map_or(32, |n| (offset + n).min(32));
-        // Reverse range, because the value is stored in big endian.
-        B256::left_padding_from(&self.raw_slot_value[32 - end..32 - offset])
-    }
+/// Returns the value of a storage slot as returned by `eth_getStorageAt`, applying the offset if
+/// necessary.
+fn slot_value(raw_slot_value: B256, offset: i64, number_of_bytes: Option<usize>) -> B256 {
+    let offset = offset as usize;
+    let end = number_of_bytes.map_or(32, |n| (offset + n).min(32));
+    // Reverse range, because the value is stored in big endian.
+    B256::left_padding_from(&raw_slot_value[32 - end..32 - offset])
 }
 
 /// Represents the storage layout of a contract and its values.
@@ -433,7 +423,8 @@ async fn fetch_and_print_storage<P: Provider<AnyNetwork>>(
             .block_id(block.unwrap_or_default())
             .await?;
         let storage_type = layout.types.get(&storage_slot.storage_type);
-        let value = StorageValue { slot, raw_slot_value: raw_slot_value.into() }.value(
+        let value = slot_value(
+            raw_slot_value.into(),
             storage_slot.offset,
             storage_type.and_then(|t| t.number_of_bytes.parse::<usize>().ok()),
         );

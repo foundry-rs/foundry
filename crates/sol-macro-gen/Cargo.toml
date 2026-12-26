@@ -25,6 +25,7 @@ quote.workspace = true
 syn = { workspace = true, features = ["visit-mut"] }
 prettyplease.workspace = true
 rayon.workspace = true
+toml.workspace = true
 
 eyre.workspace = true
 
