@@ -2796,7 +2796,7 @@ impl SymbolicExecutor {
 
     /// Applies the mocks and expectations that match the call which starts the frame of `state`.
     /// Forge's inspector applies them to a call from outside the EVM as to a nested one. Returns a
-    /// path for each feasible combination of matches.
+    /// path for each feasible combination of matches that does not run a precompile.
     pub(super) fn apply_root_call_hooks(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -2817,7 +2817,7 @@ impl SymbolicExecutor {
         let calldata = state.calldata.clone();
         // Only the gas filter of a `vm.expectCall` that may match reads the gas, and rejects it.
         let gas = SymExpr::gas_left(&mut self.cx, state.next_symbol);
-        let mut paths = self.split_symbolic_target_candidate(
+        let candidates = self.split_symbolic_target_candidate(
             executor,
             state,
             CallKind::Call,
@@ -2826,28 +2826,32 @@ impl SymbolicExecutor {
             &gas,
             &calldata,
         )?;
-        for state in &mut paths {
-            let function_mock = self.function_mock(executor, state, to, &calldata)?;
+        let mut paths = Vec::with_capacity(candidates.len());
+        for mut state in candidates {
+            let function_mock = self.function_mock(executor, &mut state, to, &calldata)?;
             let code_address = function_mock.unwrap_or(to);
-            let value = self.transfer_value(state, CallKind::Call, &value);
+            let value = self.transfer_value(&state, CallKind::Call, &value);
             // A call that exceeds an exact count fails when it ends.
-            self.observe_expected_call(state, code_address, value, &gas, &calldata)?;
-            if let Some(mock) = self.take_call_mock(state, code_address, value, &calldata)? {
+            self.observe_expected_call(&mut state, code_address, value, &gas, &calldata)?;
+            if let Some(mock) = self.take_call_mock(&mut state, code_address, value, &calldata)? {
                 (state.return_data, state.mock_reverts) = mock.into_parts();
                 state.mocked_code = Some(SymCode::empty(&mut self.cx));
             } else if executor.precompiles.contains(code_address) {
-                return Err(SymbolicError::Unsupported(if is_ethereum_precompile(code_address) {
+                // Only this path ends, as other targets may still have a counterexample.
+                self.defer_incomplete(if is_ethereum_precompile(code_address) {
                     "symbolic root call to a precompile"
                 } else {
                     NETWORK_PRECOMPILE_REASON
-                }));
+                });
+                continue;
             } else if let Some(mock) = function_mock {
                 // The mocked function uses the storage of `to`, which may have no code itself.
                 let account = SymExpr::constant(&mut self.cx, address_word(to));
-                self.observe_account_storage(executor, state, account)?;
+                self.observe_account_storage(executor, &mut state, account)?;
                 // Like the concrete inspector, a mock target's own delegation is not resolved.
                 state.mocked_code = Some(state.world.extcode(&mut self.cx, executor, mock)?);
             }
+            paths.push(state);
         }
         Ok(paths)
     }

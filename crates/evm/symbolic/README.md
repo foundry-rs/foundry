@@ -743,7 +743,8 @@ that the path does not fix makes the run incomplete.
 
 Mocks and `vm.expectCall` also apply to the call of a handler, a predicate, or
 `afterInvariant` itself, and to that of a stateless test. If a precompile runs
-for such a call, the run is incomplete.
+for such a call, that path ends, and the run is incomplete unless another path
+has a counterexample.
 
 A `vm.expectRevert` that is still pending when a call of the sequence ends is
 settled as in Forge. A revert or halt that meets it counts as a success without
