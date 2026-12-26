@@ -733,6 +733,7 @@ impl<'gcx> Visit<'gcx> for BytecodeDependencyCollector<'gcx, '_> {
                 }
             }
             ExprKind::Member(member_expr, ident) => {
+                let member_expr = member_expr.peel_parens();
                 // Solar does not resolve `Library.function` member expressions as functions. The
                 // internal library implementation is embedded in the caller, so classify the
                 // library source and its imports as native dependencies directly.

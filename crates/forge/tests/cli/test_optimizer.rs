@@ -6277,3 +6277,70 @@ Compiling 1 files with Solc 0.6.12
 ...
 "#]]);
 }
+
+// Parentheses around a contract type or library must not hide the bytecode dependency.
+#[forgetest]
+fn preprocess_parenthesized_dependencies(prj: _, cmd: _) {
+    let source = r#"
+contract Counter {
+    function number() external pure returns (uint256) { return 111; }
+}
+"#;
+    prj.add_source("Counter.sol", source);
+    prj.add_source(
+        "Deployer.sol",
+        r#"
+import "./Counter.sol";
+library Deployer {
+    function deploy() internal returns (Counter) { return new Counter(); }
+}
+"#,
+    );
+    for (name, counter) in [
+        ("CreationCode", "fromCreationCode((type(Counter)).creationCode)"),
+        ("Library", "(Deployer).deploy()"),
+        ("RuntimeCode", "fromRuntimeCode((type(Counter)).runtimeCode)"),
+    ] {
+        prj.add_test(
+            &format!("{name}.t.sol"),
+            &format!(
+                r#"
+import "../src/Deployer.sol";
+interface Vm {{ function etch(address, bytes calldata) external; }}
+contract {name}Test {{
+    function fromCreationCode(bytes memory code) internal returns (Counter counter) {{
+        assembly {{ counter := create(0, add(code, 32), mload(code)) }}
+    }}
+    function fromRuntimeCode(bytes memory code) internal returns (Counter counter) {{
+        counter = Counter(address(0xBEEF));
+        Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D).etch(address(counter), code);
+    }}
+    function test_number() external {{
+        require({counter}.number() == 111, "number changed");
+    }}
+}}
+"#
+            ),
+        );
+    }
+    cmd.arg("test").assert_success();
+
+    // The creation code is loaded at runtime, so only the other two tests compile again.
+    prj.add_source("Counter.sol", &source.replace("return 111", "return 222"));
+    cmd.with_no_redact().assert_failure().stdout_eq(str![[r#"
+Compiling 4 files with Solc [..]
+...
+Failing tests:
+Encountered 1 failing test in test/CreationCode.t.sol:CreationCodeTest
+[FAIL: number changed] test_number() (gas: [..])
+
+Encountered 1 failing test in test/Library.t.sol:LibraryTest
+[FAIL: number changed] test_number() (gas: [..])
+
+Encountered 1 failing test in test/RuntimeCode.t.sol:RuntimeCodeTest
+[FAIL: number changed] test_number() (gas: [..])
+
+Encountered a total of 3 failing tests, 0 tests succeeded
+...
+"#]]);
+}
