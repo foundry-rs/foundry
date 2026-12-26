@@ -771,11 +771,16 @@ impl SymbolicExecutor {
                                 }
                                 Err(err) => return Err(err),
                             };
-                        let svm_returns = state
-                            .svm_returns
-                            .iter()
-                            .map(|ret| ret.bytes.eval_model(&mut self.cx, &model).map(Bytes::from))
-                            .collect::<Result<_, _>>()?;
+                        let mut eval_returns = |returns: &[SymReturnData]| {
+                            returns
+                                .iter()
+                                .map(|ret| {
+                                    ret.bytes.eval_model(&mut self.cx, &model).map(Bytes::from)
+                                })
+                                .collect::<Result<_, _>>()
+                        };
+                        let svm_returns = eval_returns(&state.svm_returns)?;
+                        let random_returns = eval_returns(&state.random_returns)?;
                         // Symbolic keys with conflicting assignments replay without their
                         // values, leaving replay to reject the counterexample if it depends on
                         // them. Storage the test itself made arbitrary was concrete when the call
@@ -807,6 +812,7 @@ impl SymbolicExecutor {
                             args,
                             calldata,
                             svm_returns,
+                            random_returns,
                             memory_halt_pc: state.memory_halt_pc,
                             storage,
                             // A failure in a call or create the test made can be caught, and a

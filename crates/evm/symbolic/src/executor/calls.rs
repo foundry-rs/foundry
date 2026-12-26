@@ -1287,6 +1287,9 @@ impl SymbolicExecutor {
                         return_data
                     }
                 };
+                if to == CHEATCODE_ADDRESS && is_random_cheatcode(selector) {
+                    state.random_returns.push(return_data.clone());
+                }
 
                 state.return_data = return_data;
                 state.copy_call_output_offset(&mut self.cx, out_offset, &out_size)?;

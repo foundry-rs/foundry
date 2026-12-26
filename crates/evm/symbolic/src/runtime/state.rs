@@ -712,9 +712,11 @@ pub(crate) struct PathState {
     /// Conditions a counterexample model meets when it can, so that replay reproduces it.
     pub(crate) witness_preferences: Vec<SymBoolExpr>,
     pub(crate) next_symbol: usize,
-    /// Return data of each `svm.*` helper call on this path, in call order. Like Forge's mocked
-    /// call queue, which replay uses to answer these calls, it survives reverts.
+    /// Return data of each `svm.*` helper call on this path, in call order. Like the queue with
+    /// which Forge answers these calls in replay, it survives reverts.
     pub(crate) svm_returns: Vec<SymReturnData>,
+    /// Return data of each `vm.random*` call on this path, as `svm_returns`.
+    pub(crate) random_returns: Vec<SymReturnData>,
     pub(crate) recorded_logs: Option<Vec<SymbolicLog>>,
     /// Bumped by `recordLogs` and `getRecordedLogs*` so open frame checkpoints know the buffer
     /// was reset.
@@ -834,6 +836,7 @@ impl PathState {
             witness_preferences: Vec::new(),
             next_symbol: 0,
             svm_returns: Vec::new(),
+            random_returns: Vec::new(),
             recorded_logs: None,
             recorded_logs_generation: 0,
             access_record: None,
@@ -1348,6 +1351,7 @@ impl PathState {
         self.witness_preferences = std::mem::take(&mut check.witness_preferences);
         self.next_symbol = self.next_symbol.max(check.next_symbol);
         self.svm_returns = std::mem::take(&mut check.svm_returns);
+        self.random_returns = std::mem::take(&mut check.random_returns);
         self.world.merge_check_metadata_from(&check.world);
     }
 
@@ -1357,6 +1361,7 @@ impl PathState {
         self.witness_preferences = std::mem::take(&mut child.witness_preferences);
         self.next_symbol = child.next_symbol;
         self.svm_returns = std::mem::take(&mut child.svm_returns);
+        self.random_returns = std::mem::take(&mut child.random_returns);
         self.inherit_branch_target_progress(child);
         self.mapping_hook_keccak_preimages =
             std::mem::take(&mut child.mapping_hook_keccak_preimages);
@@ -1804,6 +1809,99 @@ impl PathState {
             expr
         };
         self.stack.push(result)
+    }
+
+    /// Takes a snapshot of the storage of the account `target` and returns its id: that of the
+    /// first snapshot of the account with the same storage, or a new one.
+    pub(crate) fn snapshot_storage(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        target: &SymExpr,
+    ) -> Result<SymExpr, SymbolicError> {
+        // Only the address of an account the run created is symbolic and names no other account.
+        let address = self
+            .world
+            .resolve_address(target)
+            .filter(|address| {
+                target.as_const().is_some() || self.world.created_accounts.contains(address)
+            })
+            .ok_or(SymbolicError::Unsupported("svm.snapshotStorage of a symbolic address"))?;
+        self.world.record_state_read(address);
+        let new_id = self.world.snapshot_state(&self.block, &self.gas_price);
+        let snapshots = self.world.storage_snapshots.clone();
+        self.world.storage_snapshots.push((address, new_id, Arc::clone(&self.world.state)));
+        let mut id = SymExpr::constant(cx, new_id);
+        for (_, earlier_id, earlier) in
+            snapshots.iter().rev().filter(|(account, ..)| *account == address)
+        {
+            let same = self.has_storage_of(cx, executor, address, earlier)?;
+            let earlier_id = SymExpr::constant(cx, *earlier_id);
+            id = SymExpr::ite(cx, same, earlier_id, id);
+        }
+        Ok(id)
+    }
+
+    /// Returns the condition under which every storage slot of `address` holds what it held in
+    /// `earlier`, an earlier state of this path.
+    fn has_storage_of(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        address: Address,
+        earlier: &SymbolicWorldState,
+    ) -> Result<SymBoolExpr, SymbolicError> {
+        let state = Arc::clone(&self.world.state);
+        let shared = state
+            .storage
+            .iter()
+            .zip(&earlier.storage)
+            .take_while(|(now, then)| now == then)
+            .count();
+        // Only a slot that one of the states wrote after the writes they share can differ.
+        let mut keys = Vec::new();
+        for write in state.storage[shared..].iter().chain(&earlier.storage[shared..]) {
+            if write.address != address {
+                // Writes through a symbolic address only consider accounts at concrete addresses.
+                if self.world.symbolic_word_for_address(address).is_some()
+                    && self.world.symbolic_word_for_address(write.address).is_some()
+                    && !state.created_accounts.contains(&write.address)
+                {
+                    return Err(SymbolicError::Unsupported(
+                        "svm.snapshotStorage after a write through a symbolic address",
+                    ));
+                }
+            } else if !keys.contains(&write.key) {
+                keys.push(write.key.clone());
+            }
+        }
+        let same_base = state.created_accounts.contains(&address)
+            == earlier.created_accounts.contains(&address)
+            && state.arbitrary_storage_accounts.get(&address)
+                == earlier.arbitrary_storage_accounts.get(&address)
+            && state.arbitrary_storage_copies.get(&address)
+                == earlier.arbitrary_storage_copies.get(&address);
+        // Reads change arbitrary storage with `overwrite` as well.
+        let overwrite = state.arbitrary_storage_accounts.get(&address) == Some(&true);
+        if !same_base
+            || overwrite
+            || (!keys.is_empty() && self.world.may_have_arbitrary_storage(address))
+        {
+            return Err(SymbolicError::Unsupported(
+                "svm.snapshotStorage after a change of arbitrary storage or a deployment",
+            ));
+        }
+        let mut same = Vec::new();
+        for key in keys {
+            let concrete_key = self.constrained_word(cx, &key);
+            let base = self.world.storage_base(cx, executor, address, &key, concrete_key)?;
+            let key = concrete_key.map_or(key, |key| SymExpr::constant(cx, key));
+            let then =
+                StorageWrite::select_from(cx, &earlier.storage, address, key.clone(), base.clone());
+            let now = StorageWrite::select_from(cx, &state.storage, address, key, base);
+            same.push(SymBoolExpr::eq(cx, now, then));
+        }
+        Ok(SymBoolExpr::and(cx, same))
     }
 
     pub(crate) fn balance(
@@ -3782,6 +3880,8 @@ pub(crate) struct SymbolicWorld {
     next_snapshot_id: u64,
     /// Snapshots the backend held when the run started, whose state the world cannot restore.
     backend_snapshots: HashSet<U256>,
+    /// `svm.snapshotStorage` entries in call order: the account, the id, and the state then.
+    storage_snapshots: Vec<(Address, U256, Arc<SymbolicWorldState>)>,
     /// Equalities between the value a read at a fixed symbolic key draws and the first value of
     /// its slot, for the path to add to its constraints.
     slot_symbol_links: Vec<SymBoolExpr>,
@@ -4896,6 +4996,7 @@ impl SymbolicWorld {
         self.snapshots = std::mem::take(&mut other.snapshots);
         self.next_snapshot_id = other.next_snapshot_id;
         self.backend_snapshots = std::mem::take(&mut other.backend_snapshots);
+        self.storage_snapshots = std::mem::take(&mut other.storage_snapshots);
     }
 
     /// Returns whether `id` is a snapshot the backend held when the run started.
@@ -6827,6 +6928,7 @@ impl SymbolicWorld {
                     }),
                 )
                 .chain(self.storage.iter().map(|write| &write.address))
+                .chain(self.storage_snapshots.iter().map(|(address, ..)| address))
                 .copied()
                 .chain((!self.symbolic_accounts).then_some(CHEATCODE_ADDRESS))
                 .filter(|address| {

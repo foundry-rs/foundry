@@ -3688,10 +3688,12 @@ impl SymbolicExecutor {
                 state.world.set_arbitrary_storage(&self.cx, target);
                 Ok(SymReturnData::empty(&mut self.cx))
             }
-            SymbolicVmCheatcode::SnapshotStorage | SymbolicVmCheatcode::SnapshotState => {
-                if cheatcode == SymbolicVmCheatcode::SnapshotStorage {
-                    read_abi_word_arg(&mut self.cx, &state.memory, args_offset, 0)?;
-                }
+            SymbolicVmCheatcode::SnapshotStorage => {
+                let target = read_abi_address_word_arg(&mut self.cx, state, args_offset, 0)?;
+                let id = state.snapshot_storage(&mut self.cx, executor, &target)?;
+                Ok(SymReturnData::from_words(&mut self.cx, vec![id]))
+            }
+            SymbolicVmCheatcode::SnapshotState => {
                 let id = state.world.snapshot_state(&state.block, &state.gas_price);
                 let id = SymExpr::constant(&mut self.cx, id);
                 Ok(SymReturnData::from_words(&mut self.cx, vec![id]))
