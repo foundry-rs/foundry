@@ -478,8 +478,6 @@ pub struct SymbolicEquivalenceEnv {
     pub address: Address,
     /// Sender of the call.
     pub caller: Address,
-    /// Account that stands for the sender in `balances` and `storage`.
-    pub sender: Address,
     /// Origin of the transaction.
     pub origin: Address,
     /// Call value.
@@ -502,8 +500,7 @@ pub struct SymbolicEquivalenceEnv {
     pub coinbase: Address,
     /// Gas price.
     pub gas_price: U256,
-    /// Starting balances of the accounts the counterexample reads, keyed by the account that
-    /// stands for them in the check.
+    /// Starting balances of the accounts the counterexample reads.
     pub balances: Vec<(Address, U256)>,
     /// Starting runtime bytecode of external accounts whose code size the counterexample
     /// constrained to be non-empty, keyed by their concrete address in the counterexample.
@@ -584,7 +581,7 @@ pub struct SymbolicStats {
     /// Number of concrete model requests requested by the executor.
     #[serde(default)]
     pub model_queries: usize,
-    /// Number of satisfiability checks served from the normalized cache.
+    /// Number of satisfiability checks served from the normalized cache or a model of the path.
     #[serde(default)]
     pub sat_cache_hits: usize,
     /// Number of model requests served from the normalized model cache.
@@ -640,6 +637,25 @@ pub struct SymbolicExecutor {
     /// The first counterexample whose model needs nonzero unwritten storage, which replay reads
     /// as zero without a fork. The run reports it only when it finds no other counterexample.
     unwritten_storage_counterexample: Option<SymbolicRunResult>,
+    /// The default sender of an invariant run without target senders, until an explored call may
+    /// tell it from another one. Forge draws a random sender for each handler call there, so
+    /// calls from this one prove nothing about the others once a call:
+    ///
+    /// - reads the sender with `CALLER`, `ORIGIN`, or `vm.readCallers`, in any frame. The origin
+    ///   counts in predicates and `afterInvariant` too, since a handler call that leaves a prank
+    ///   active passes its origin on to them.
+    /// - makes a `DELEGATECALL` as the sender while a prank is active, which Forge applies if the
+    ///   sender set it. The engine drops a prank with the nested frame that leaves it active, so
+    ///   leaving one already counts.
+    /// - uses the storage of an account without code, with `vm.load`, `vm.etch`, or a function
+    ///   mocked by `vm.mockFunction`. Forge deletes an empty account that sends a call, together
+    ///   with its storage.
+    ///
+    /// Nothing else the engine models depends on the sender. Its account does not change, since
+    /// handler calls carry no value and pay no fees, and Forge takes the nonce increment back.
+    /// Forge also accepts senders with code. Logs, `vm.accesses`, mocks, and expected calls do not
+    /// name the sender. A state diff names it, but the engine does not support state diffs.
+    unobserved_sender: Option<Address>,
 }
 
 /// Settings of a running equivalence check.

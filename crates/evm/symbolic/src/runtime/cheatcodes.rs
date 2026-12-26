@@ -5,6 +5,9 @@ use foundry_evm::inspectors::cheatcodes::get_artifact_code;
 
 use super::*;
 
+/// The opaque function that gives `r` of a signature that `vm.sign` makes of a symbolic digest.
+const SIGNATURE_R: &str = "sign_r";
+
 pub(crate) const fn foundry_cheatcode_min_input_size(selector: [u8; 4]) -> Option<usize> {
     match selector {
         recordLogsCall::SELECTOR
@@ -965,6 +968,75 @@ pub(crate) fn sign_hash_words(
         vec![U256::from(sig.v_byte()), sig.r(), sig.s()]
     };
     Ok(words.into_iter().map(|word| SymExpr::constant(cx, word)).collect())
+}
+
+/// Signs a symbolic `digest` like [`sign_hash_words`]. Foundry's signatures are deterministic, so
+/// each part is an opaque function of the key and the digest. Also returns the constraints that
+/// hold for every signature.
+pub(crate) fn sign_symbolic_hash_words(
+    cx: &mut SymCx,
+    private_key: U256,
+    digest: &SymExpr,
+    compact: bool,
+) -> Result<(Vec<SymExpr>, Vec<SymBoolExpr>), SymbolicError> {
+    private_key_signer(private_key)?;
+    let [v, r, s] = symbolic_signature(cx, private_key, digest);
+    let half_order = SECP256K1_ORDER >> 1;
+    let constraints = vec![
+        r.clone().nonzero_bool(cx),
+        SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ult, &r, SECP256K1_ORDER),
+        s.clone().nonzero_bool(cx),
+        SymBoolExpr::cmp_word_const(cx, SymCmpOp::Ule, &s, half_order),
+    ];
+    let words = if compact {
+        // EIP-2098 puts the parity into the highest bit of `s`.
+        let odd = SymBoolExpr::eq_word_const(cx, &v, U256::from(28));
+        let high_bit = SymExpr::constant(cx, U256::ONE << 255);
+        let zero = SymExpr::zero(cx);
+        let parity = SymExpr::ite(cx, odd, high_bit, zero);
+        vec![r, SymExpr::binop(cx, SymBinOp::Or, s, parity)]
+    } else {
+        vec![v, r, s]
+    };
+    Ok((words, constraints))
+}
+
+/// Returns `v`, `r` and `s` of the signature of the symbolic `digest`.
+fn symbolic_signature(cx: &mut SymCx, private_key: U256, digest: &SymExpr) -> [SymExpr; 3] {
+    let mut input = SymExpr::constant(cx, private_key).into_byte_exprs(cx);
+    input.extend(digest.clone().into_byte_exprs(cx));
+    let [parity, r, s] = ["sign_v", SIGNATURE_R, "sign_s"].map(|part| {
+        let identity = ExpressionDigests::identity(&input);
+        let name = stable_symbol(cx, part, identity.as_slice());
+        SymExpr::hash_symbol(cx, name, part, input.clone())
+    });
+    let odd = byte_word(cx, U256::from(31), parity).nonzero_bool(cx);
+    let [v27, v28] = [27, 28].map(|v| SymExpr::constant(cx, U256::from(v)));
+    [SymExpr::ite(cx, odd, v28, v27), r, s]
+}
+
+/// Returns the address that ECRECOVER gives for `input` when its `r` comes from a signature that
+/// `vm.sign` made of a symbolic digest, and the condition that the rest of `input` is that digest
+/// and signature. Nothing is known about any other input.
+pub(crate) fn symbolic_signer(
+    cx: &mut SymCx,
+    input: &SymBytes,
+) -> Result<Option<(SymBoolExpr, Address)>, SymbolicError> {
+    let r = input.word_at(cx, 64);
+    let SymExprKind::Hash { algorithm: SIGNATURE_R, bytes, .. } = r.kind() else {
+        return Ok(None);
+    };
+    let signed = SymBytes::exprs(cx, bytes.to_vec());
+    let private_key = signed.word_at(cx, 0).as_const_or("symbolic vm.sign")?;
+    let digest = signed.word_at(cx, 32);
+    let [v, _, s] = symbolic_signature(cx, private_key, &digest);
+    let equal = [(0, digest), (32, v), (96, s)]
+        .map(|(offset, expected)| {
+            let word = input.word_at(cx, offset);
+            SymBoolExpr::eq(cx, word, expected)
+        })
+        .to_vec();
+    Ok(Some((SymBoolExpr::and(cx, equal), private_key_address(cx, private_key)?)))
 }
 
 /// Derives a private key like `vm.deriveKey`, from a mnemonic in `language` when given.
