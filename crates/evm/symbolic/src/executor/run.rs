@@ -2,6 +2,9 @@ use super::*;
 use foundry_evm::executors::should_ignore_revert;
 use std::cmp::Reverse;
 
+/// How many nonces of each account the search for the contracts it created in setup tries.
+const MAX_SETUP_CREATE_NONCES: u64 = 1_000;
+
 impl SymbolicExecutor {
     /// Creates a symbolic executor from Foundry's symbolic configuration.
     ///
@@ -17,6 +20,7 @@ impl SymbolicExecutor {
             cx: SymCx::new(),
             solver,
             deferred_incomplete: None,
+            depth_limited_paths: 0,
             deadline: None,
             nested_deferred_mode: DeferredPathMode::Skip,
             stateless_retry_safe: true,
@@ -42,6 +46,7 @@ impl SymbolicExecutor {
 
     pub(super) fn reset_run_state(&mut self, use_wall_clock_deadline: bool) {
         self.deferred_incomplete = None;
+        self.depth_limited_paths = 0;
         self.nested_deferred_mode = DeferredPathMode::Skip;
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
@@ -75,6 +80,25 @@ impl SymbolicExecutor {
             let input = input.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte)));
             let input = input.collect::<Vec<_>>();
             keccak_word(&mut self.cx, input);
+        }
+        // Record also those of the contracts that setup created with CREATE, found by trying the
+        // nonces of each account, and of the default caller, the hash of a name, which created the
+        // test contract. Where the bounded search misses one, a comparison with it can end
+        // incomplete.
+        let caller = b"foundry default caller";
+        let preimage =
+            caller.iter().map(|&byte| SymExpr::constant(&mut self.cx, U256::from(byte))).collect();
+        self.cx.record_derived_address_preimage(keccak256(caller).into(), preimage);
+        let mut accounts = executor.account_addresses.clone();
+        accounts.sort_unstable();
+        for &creator in &accounts {
+            let nonce = executor.backend.basic(creator)?.map_or(0, |info| info.nonce);
+            for nonce in 0..nonce.min(MAX_SETUP_CREATE_NONCES) {
+                if accounts.binary_search(&creator.create(nonce)).is_ok() {
+                    let creator = SymExpr::constant(&mut self.cx, address_word(creator));
+                    create_hash_address_word(&mut self.cx, &creator, nonce);
+                }
+            }
         }
         self.solver.check_available()
     }
@@ -122,6 +146,20 @@ impl SymbolicExecutor {
             self.deadline = self.solver.unknown_deadline().or_else(|| self.timeout_deadline());
             self.solver.set_deadline(self.deadline);
         }
+    }
+
+    /// Drops a path that reached the depth limit while continuing with its siblings.
+    ///
+    /// Like after a solver-unknown result, the search for counterexamples that remains is bounded
+    /// by one timeout. Without a timeout, only the path limit bounds the paths dropped here.
+    pub(super) fn drop_path_at_depth_limit(&mut self) -> Result<(), SymbolicError> {
+        self.defer_over_hard_arithmetic(DeferredIncomplete::DepthLimit);
+        self.start_timeout_if_unset();
+        self.depth_limited_paths += 1;
+        if self.depth_limited_paths >= self.config.path_width() {
+            return Err(SymbolicError::DepthLimit(self.config.execution_depth()));
+        }
+        Ok(())
     }
 
     /// Defers an incomplete result for a hard-arithmetic branch skipped by nested execution.
@@ -221,6 +259,10 @@ impl SymbolicExecutor {
                 SymbolicStopReason::Stuck,
                 format!("unsupported symbolic execution feature: {reason}"),
             ),
+            DeferredIncomplete::DepthLimit => {
+                let err = SymbolicError::DepthLimit(self.config.execution_depth());
+                (err.stop_reason(), err.to_string())
+            }
             DeferredIncomplete::SolverUnknown => {
                 (SymbolicStopReason::Timeout, "solver returned unknown".to_string())
             }
@@ -229,6 +271,14 @@ impl SymbolicExecutor {
                 "nested hard arithmetic branch requires deferred SMT solving".to_string(),
             ),
         })
+    }
+
+    /// Returns why a run that ended with `err` is incomplete. A path dropped at the depth limit
+    /// before says more than a limit of the search that went on after it.
+    pub(super) fn incomplete_reason(&self, err: &SymbolicError) -> (SymbolicStopReason, String) {
+        self.deferred_incomplete()
+            .filter(|_| self.deferred_incomplete == Some(DeferredIncomplete::DepthLimit))
+            .unwrap_or_else(|| (err.stop_reason(), err.to_string()))
     }
 
     /// Executes one function symbolically against an already-deployed test contract.
@@ -441,11 +491,10 @@ impl SymbolicExecutor {
                 }
             }
             Ok(result) => result,
-            Err(err) => SymbolicInvariantRunResult::Incomplete {
-                kind: err.stop_reason(),
-                reason: err.to_string(),
-                stats: self.solver.stats(),
-            },
+            Err(err) => {
+                let (kind, reason) = self.incomplete_reason(&err);
+                SymbolicInvariantRunResult::Incomplete { kind, reason, stats: self.solver.stats() }
+            }
         }
     }
 
@@ -572,11 +621,8 @@ impl SymbolicExecutor {
                 self.check_timeout()?;
                 if state.depth >= depth_limit {
                     debug!(depth = state.depth, depth_limit, "symbolic depth limit reached");
-                    return Ok(SymbolicRunResult::Incomplete {
-                        kind: SymbolicStopReason::Stuck,
-                        reason: format!("symbolic depth limit exceeded ({depth_limit})"),
-                        stats: self.stats_with_paths(*completed_paths),
-                    });
+                    self.drop_path_at_depth_limit()?;
+                    break;
                 }
                 state.depth += 1;
 
@@ -1234,11 +1280,8 @@ impl SymbolicExecutor {
         err: &SymbolicError,
         paths: usize,
     ) -> SymbolicRunResult {
-        SymbolicRunResult::Incomplete {
-            kind: err.stop_reason(),
-            reason: err.to_string(),
-            stats: self.stats_with_paths(paths),
-        }
+        let (kind, reason) = self.incomplete_reason(err);
+        SymbolicRunResult::Incomplete { kind, reason, stats: self.stats_with_paths(paths) }
     }
 
     /// Returns whether Forge's `fail_on_revert` rule ignores the first reverting callee of the
