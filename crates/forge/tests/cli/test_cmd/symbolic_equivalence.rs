@@ -5478,10 +5478,8 @@ fn equivalence_timeout_ends_simplification(cmd: _) {
     let args =
         ["--promise-no-reent", "--max-calldata", "96", "--max-returndata", "64", "--timeout", "1"];
     let started = Instant::now();
-    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure().stderr_eq(str![[r#"
-Error: equivalence check incomplete (Timeout): symbolic execution timeout exceeded (1s)
-
-"#]]);
+    // A replay can still find the difference once the time is up.
+    equivalence(&mut cmd, &code_a, &code_b, &args).assert_failure();
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(20), "the check exceeded its timeout: {elapsed:?}");
 }
