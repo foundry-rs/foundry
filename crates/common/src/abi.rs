@@ -3,7 +3,7 @@
 use alloy_chains::Chain;
 use alloy_dyn_abi::{DecodedEvent, DynSolType, DynSolValue, FunctionExt, JsonAbiExt, Specifier};
 use alloy_json_abi::{Error, Event, Function, Param};
-use alloy_primitives::{Address, LogData, hex};
+use alloy_primitives::{Address, LogData, hex, map::AddressHashSet};
 use eyre::{Context, ContextCompat, Result};
 use foundry_block_explorers::{Client, contract::ContractMetadata, errors::EtherscanError};
 
@@ -183,38 +183,59 @@ pub async fn get_funcs_etherscan(
     Ok(abi.functions.remove(function_name).unwrap_or_default())
 }
 
-/// If the code at `address` is a proxy, recurse until we find the implementation.
+/// If the code at `address` is a proxy, follow the chain until we find the implementation.
 ///
 /// Returns the source together with the address it was fetched from.
 pub async fn find_source(client: Client, address: Address) -> Result<(Address, ContractMetadata)> {
-    trace!(%address, "find Etherscan source");
-    let source = client.contract_source_code(address).await?;
-    let metadata = source.items.first().wrap_err("Etherscan returned no data")?;
-    // `Proxy: 1` can still come with an empty `Implementation` (unresolved/unverified);
-    // treat that like "not a proxy" instead of panicking on `.unwrap()`.
-    let implementation = if metadata.proxy == 0 { None } else { metadata.implementation };
-    if let Some(implementation) = implementation {
-        sh_println!(
-            "Contract at {address} is a proxy, trying to fetch source at {implementation}..."
-        )?;
-        match Box::pin(find_source(client, implementation)).await {
-            impl_source @ Ok(_) => impl_source,
-            Err(e)
-                if matches!(
-                    e.downcast_ref::<EtherscanError>(),
-                    Some(EtherscanError::ContractCodeNotVerified(address)) if *address == implementation
-                ) =>
+    let mut visited = AddressHashSet::default();
+    let mut current = address;
+    let mut prev = None;
+
+    loop {
+        trace!(address = %current, "find Etherscan source");
+        let source = match client.contract_source_code(current).await {
+            Ok(source) => source,
+            Err(e @ EtherscanError::ContractCodeNotVerified(unverified))
+                if unverified == current =>
             {
-                error!(%e);
-                Ok((address, source))
+                if let Some(prev) = prev {
+                    error!(%e);
+                    return Ok(prev);
+                }
+                return Err(e.into());
             }
-            Err(e) => Err(e),
+            Err(e) => return Err(e.into()),
+        };
+
+        visited.insert(current);
+        let metadata = source.items.first().wrap_err("Etherscan returned no data")?;
+        // `Proxy: 1` can still come with an empty `Implementation` (unresolved/unverified);
+        // treat that like "not a proxy" instead of panicking on `.unwrap()`.
+        let implementation = if metadata.proxy == 0 { None } else { metadata.implementation };
+        let Some(implementation) = implementation else {
+            if metadata.proxy != 0 {
+                error!(
+                    address = %current,
+                    "Etherscan reports this contract as a proxy but returned no implementation address"
+                );
+            }
+            return Ok((current, source));
+        };
+
+        if visited.contains(&implementation) {
+            error!(
+                address = %current,
+                %implementation,
+                "Etherscan proxy chain contains a cycle"
+            );
+            return Ok((current, source));
         }
-    } else {
-        if metadata.proxy != 0 {
-            error!(%address, "Etherscan reports this contract as a proxy but returned no implementation address");
-        }
-        Ok((address, source))
+
+        sh_println!(
+            "Contract at {current} is a proxy, trying to fetch source at {implementation}..."
+        )?;
+        prev = Some((current, source));
+        current = implementation;
     }
 }
 
