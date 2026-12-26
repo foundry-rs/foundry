@@ -901,19 +901,10 @@ impl ConstraintContext {
                 let bound = context.signed_upper_bounds.entry(value.clone()).or_insert(max);
                 *bound = (*bound).min(max);
             }
-            let (small, large) = match fact.kind() {
-                SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => {
-                    context.strict_order_facts.insert((left.clone(), right.clone()));
-                    (left, right)
-                }
-                SymBoolExprKind::Cmp(SymCmpOp::Ule, left, right) => (left, right),
-                SymBoolExprKind::Not(inner)
-                    if let SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) = inner.kind() =>
-                {
-                    (right, left)
-                }
-                _ => continue,
-            };
+            let Some((small, large, strict)) = literal_order(fact) else { continue };
+            if strict {
+                context.strict_order_facts.insert((small.clone(), large.clone()));
+            }
             context.order_facts.entry(small.clone()).or_default().push(large.clone());
         }
         // A bounded number of rounds closes ordinary order chains. Relational propagation keeps
@@ -1345,9 +1336,21 @@ impl ConstraintContext {
     }
 
     fn bounded_bool_value(&self, expr: &SymBoolExpr) -> Option<bool> {
+        self.bounded_bool_value_cached(expr, &mut HashMap::default())
+    }
+
+    /// Like [`Self::bounded_bool_value`]. `conjunctions` keeps the value of each conjunction, so
+    /// one that several others share is decided once.
+    fn bounded_bool_value_cached(
+        &self,
+        expr: &SymBoolExpr,
+        conjunctions: &mut HashMap<SymBoolExpr, Option<bool>>,
+    ) -> Option<bool> {
         match expr.kind() {
             SymBoolExprKind::Const(value) => Some(*value),
-            SymBoolExprKind::Not(value) => self.bounded_bool_value(value).map(|value| !value),
+            SymBoolExprKind::Not(value) => {
+                self.bounded_bool_value_cached(value, conjunctions).map(|value| !value)
+            }
             SymBoolExprKind::Cmp(op, left, right) => {
                 // Solmate's `mulDivDown` overflow guard `MAX / y < x` is false once `x * y`
                 // cannot overflow, as `x * y <= MAX` implies `x <= MAX / y` for `y != 0`.
@@ -1424,14 +1427,21 @@ impl ConstraintContext {
             // Decides a conjunction such as unoptimized checked multiplication's
             // `x != 0 && x <= MAX / c`.
             SymBoolExprKind::And(terms) => {
+                if let Some(value) = conjunctions.get(expr) {
+                    return *value;
+                }
                 let mut value = Some(true);
                 for term in terms.iter() {
-                    match self.bounded_bool_value(term) {
-                        Some(false) => return Some(false),
+                    match self.bounded_bool_value_cached(term, conjunctions) {
+                        Some(false) => {
+                            value = Some(false);
+                            break;
+                        }
                         Some(true) => {}
                         None => value = None,
                     }
                 }
+                conjunctions.insert(expr.clone(), value);
                 value
             }
         }
@@ -1971,16 +1981,10 @@ impl ConstraintContext {
     /// large`. Unlike [`Self::asserted_upper_bounds`], this ignores the closure over order chains,
     /// which a comparison being rewritten may take part in.
     fn literally_asserts_at_most(&self, small: &SymExpr, large: &SymExpr) -> bool {
-        self.facts.iter().any(|fact| match fact.kind() {
-            SymBoolExprKind::Cmp(SymCmpOp::Ult | SymCmpOp::Ule, left, right) => {
-                left == small && right == large
-            }
-            SymBoolExprKind::Not(inner) => matches!(
-                inner.kind(),
-                SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) if left == large && right == small
-            ),
-            _ => false,
-        })
+        self.facts
+            .iter()
+            .filter_map(literal_order)
+            .any(|(left, right, _)| left == small && right == large)
     }
 
     /// Orders the subtrahend and the other operand of `a - b < c`, `c < a - b`, and their `<=`
@@ -2396,6 +2400,20 @@ fn signed_non_negative_lower_bound(constraint: &SymBoolExpr) -> Option<(&SymExpr
             SymBoolExprKind::Cmp(SymCmpOp::Slt, left, right) => {
                 right.as_const().filter(|bound| *bound <= SIGNED_MAX).map(|bound| (left, bound))
             }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns the smaller and larger side of a literal `a < b`, `a <= b`, or `!(b < a)` fact, and
+/// whether it is strict. Other forms, such as the strict `!(b <= a)`, are not matched.
+fn literal_order(fact: &SymBoolExpr) -> Option<(&SymExpr, &SymExpr, bool)> {
+    match fact.kind() {
+        SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => Some((left, right, true)),
+        SymBoolExprKind::Cmp(SymCmpOp::Ule, left, right) => Some((left, right, false)),
+        SymBoolExprKind::Not(inner) => match inner.kind() {
+            SymBoolExprKind::Cmp(SymCmpOp::Ult, left, right) => Some((right, left, false)),
             _ => None,
         },
         _ => None,
@@ -2846,8 +2864,7 @@ impl SymExpr {
 
 impl ConstraintContext {
     fn word_bool_always_true(&self, cx: &mut SymCx, expr: &SymExpr) -> bool {
-        let mut terms = Vec::new();
-        expr.push_or_terms(&mut terms);
+        let terms = expr.or_terms();
         if terms.len() <= 1 {
             return false;
         }

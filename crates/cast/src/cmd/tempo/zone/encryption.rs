@@ -1,16 +1,21 @@
-//! Client-side deposit ECIES, mirrored from tempoxyz/zones at a1c15e9f.
+//! Client-side deposit ECIES, mirrored from tempoxyz/zones at a1c15e9f, and TIP-1196 symmetric
+//! deposit codes.
 //!
-//! Source: <https://github.com/tempoxyz/zones/tree/a1c15e9f002a5efd150f56c5076fb35519288396/crates/precompiles/src/ecies.rs>
+//! ECIES source: <https://github.com/tempoxyz/zones/tree/a1c15e9f002a5efd150f56c5076fb35519288396/crates/precompiles/src/ecies.rs>
 
-use super::abi::DepositPayload;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
-use alloy_primitives::{Address, B256, U256};
-use eyre::{Result, eyre};
+use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_provider::{Provider, RootProvider};
+use eyre::{Result, WrapErr, ensure, eyre};
 use hkdf::Hkdf;
 use k256::{
     AffinePoint, ProjectivePoint, PublicKey, SecretKey, elliptic_curve::sec1::ToEncodedPoint,
 };
+use serde::Deserialize;
+use serde_json::json;
 use sha2::Sha256;
+use tempo_alloy::TempoNetwork;
+use tempo_contracts::zones::{DepositPayload, ZonePortal::SymmetricPayload};
 
 /// Encrypt `[recipient(20) | memo(32) | padding(12)]` for the sequencer.
 pub(super) fn encrypt_deposit(
@@ -64,9 +69,75 @@ pub(super) fn encrypt_deposit(
     })
 }
 
+/// A `zone_issueDepositCodes` response, with the fields a payer checks.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssuedDepositCodes {
+    chain_id: u64,
+    codes: Vec<DepositCode>,
+}
+
+/// One deposit code with the blind that its tag commits with.
+#[derive(Debug, Deserialize)]
+struct DepositCode {
+    c0: B256,
+    c1: B256,
+    tag: B256,
+    blind: B256,
+}
+
+/// Requests a TIP-1196 deposit code for `to` and `memo` from the zone oracle at `url`, and checks
+/// that the code can credit only them on the zone with chain ID `zone_chain_id`.
+pub(super) async fn request_symmetric_code(
+    url: &str,
+    zone_chain_id: u64,
+    to: Address,
+    memo: B256,
+) -> Result<SymmetricPayload> {
+    let zone = RootProvider::<TempoNetwork>::new_http(
+        url.parse().wrap_err_with(|| format!("invalid zone RPC URL {url:?}"))?,
+    );
+    let request = json!({
+        "recipient": to,
+        "memo": memo,
+        "count": 1,
+        "callerEntropy": B256::random(),
+    });
+    let issued: IssuedDepositCodes = zone
+        .raw_request("zone_issueDepositCodes".into(), (request,))
+        .await
+        .wrap_err_with(|| format!("zone RPC {url} did not issue a deposit code"))?;
+    ensure!(
+        issued.chain_id == zone_chain_id,
+        "zone RPC {url} issued a deposit code for another zone"
+    );
+    let [code] = <[_; 1]>::try_from(issued.codes)
+        .map_err(|_| eyre!("zone RPC {url} did not return exactly one deposit code"))?;
+    ensure!(
+        code.tag == symmetric_tag(zone_chain_id, code.blind, to, memo),
+        "zone RPC {url} issued a deposit code that does not commit to the recipient and memo"
+    );
+    Ok(SymmetricPayload { c0: code.c0, c1: code.c1, tag: code.tag })
+}
+
+/// TIP-1196 commitment to `recipient` and `memo` on the zone with chain ID `zone_chain_id`.
+fn symmetric_tag(zone_chain_id: u64, blind: B256, recipient: Address, memo: B256) -> B256 {
+    keccak256(
+        [
+            b"tempo.zone.deposit.v1".as_slice(),
+            &zone_chain_id.to_be_bytes(),
+            blind.as_slice(),
+            recipient.as_slice(),
+            memo.as_slice(),
+        ]
+        .concat(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::{address, b256};
 
     #[test]
     fn deposit_roundtrip_and_context_binding() {
@@ -145,5 +216,16 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    /// The conformance vector in TIP-1196.
+    #[test]
+    fn symmetric_tag_matches_tip_vector() {
+        let blind = b256!("0x9f49c6dbd22964ce326a85508e10996401baaf2da393a43f18d355205f83bd3f");
+        let recipient = address!("0x2222222222222222222222222222222222222222");
+        let memo = b256!("0x00000000000000000000000000000000000000000000000000000000deadbeef");
+        let tag = b256!("0xd8c6e3286d770fa27f259ea4a6226d38b42780b27d82d6f64c584d7f10eec5d1");
+        assert_eq!(symmetric_tag(42170007, blind, recipient, memo), tag);
+        assert_ne!(symmetric_tag(42170008, blind, recipient, memo), tag);
     }
 }
