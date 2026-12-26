@@ -2571,9 +2571,9 @@ Suite result: FAILED. 3 passed; 10 failed; 0 skipped; [ELAPSED]
 }
 
 // Without a fork, a symbolic CALL target that is no account the run knows is an empty account,
-// unless the network or the chain has a precompile there. The run stays incomplete where the call
-// sends it value, which a balance read at a concrete address would miss, and where an expected call
-// or a mock may apply to it.
+// unless it may be ArbSys on an Arbitrum chain. The run stays incomplete where the call sends it
+// value, which a balance read at a concrete address would miss, and where an expected call or a
+// mock may apply to it.
 #[forgetest_init]
 async fn symbolic_call_target_may_be_an_unknown_account(prj: _, cmd: _) {
     prj.add_test(
@@ -2673,13 +2673,12 @@ Suite result: FAILED. 2 passed; 5 failed; 0 skipped; [ELAPSED]
 
     let (_api, handle) = spawn(NodeConfig::test()).await;
     let endpoint = handle.http_endpoint();
-    for args in [&["--fork-url", &endpoint][..], &["--celo"]] {
-        assert_symbolic(cmd.forge_fuse().args(symbolic_test("checkRegistry")).args(args))
-            .failure()
-            .stdout_eq(str![[r#"
+    let args = ["--fork-url", &endpoint];
+    assert_symbolic(cmd.forge_fuse().args(symbolic_test("checkRegistry")).args(args))
+        .failure()
+        .stdout_eq(str![[r#"
 ...
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic CALL target] checkRegistry(address) [..]([METRICS])
 ...
 "#]]);
-    }
 }

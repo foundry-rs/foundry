@@ -984,7 +984,7 @@ impl SymbolicExecutor {
                     let mut candidates = if state.world.alias_has_code(&canonical_target) {
                         Vec::new()
                     } else {
-                        active_precompile_addresses(executor.spec_id)
+                        executor.precompile_addresses.clone()
                     };
                     if matches!(kind, CallKind::Call | CallKind::StaticCall)
                         && address.address_keccak().is_none()
@@ -1200,7 +1200,7 @@ impl SymbolicExecutor {
         let known = state.world.concrete_alias_candidates(executor);
         for (word, mut candidates) in guarded {
             candidates.retain(|address| {
-                !is_precompile_for_spec(*address, executor.spec_id) || known.contains(address)
+                !executor.is_listed_precompile(*address) || known.contains(address)
             });
             if include_all_known {
                 candidates.extend(known.iter().copied());
@@ -1385,10 +1385,7 @@ impl SymbolicExecutor {
     ) -> Result<bool, SymbolicError> {
         // Only the low 160 bits name an account, also for a word passed as a plain integer.
         let address = target.clone().address_operand(&mut self.cx);
-        if candidates
-            .iter()
-            .filter(|address| !is_precompile_for_spec(**address, executor.spec_id))
-            .count()
+        if candidates.iter().filter(|address| !executor.is_listed_precompile(**address)).count()
             > MAX_FREE_ADDRESS_ALIAS_CANDIDATES
         {
             // A path that fixes the address only through the solver, such as with two bounds,
@@ -2239,7 +2236,7 @@ impl SymbolicExecutor {
                     args_offset,
                     0,
                 )?;
-                if is_precompile_for_spec(target, executor.spec_id) {
+                if executor.is_listed_precompile(target) {
                     return Ok(CheatcodeOutcome::Revert(error_string_return_data(
                         &mut self.cx,
                         &format!("vm.store: cannot use precompile {target} as an argument"),
@@ -2258,7 +2255,7 @@ impl SymbolicExecutor {
                 for (address, condition) in
                     state.guard_free_address_write(&mut self.cx, executor, &word)
                 {
-                    if !is_precompile_for_spec(address, executor.spec_id) {
+                    if !executor.is_listed_precompile(address) {
                         state.world.guarded_sstore(
                             address,
                             slot.clone(),
@@ -2318,7 +2315,7 @@ impl SymbolicExecutor {
             etchCall::SELECTOR => {
                 let target =
                     read_abi_address_or_symbolic_slot_arg(&mut self.cx, state, args_offset, 0)?;
-                if is_precompile_for_spec(target, executor.spec_id) {
+                if executor.is_listed_precompile(target) {
                     return Ok(CheatcodeOutcome::Revert(error_string_return_data(
                         &mut self.cx,
                         &format!("vm.etch: cannot use precompile {target} as an argument"),
@@ -2626,7 +2623,7 @@ impl SymbolicExecutor {
                 let failed = state.world.global_fail_slot(&mut self.cx, executor)?;
                 let restored = state.world.restore_snapshot(id);
                 let success = restored.is_some();
-                if let Some((block, gas_price)) = restored {
+                if let Some((mut block, gas_price)) = restored {
                     // Like Forge, a test that failed before the restore stays failed.
                     match failed.as_const() {
                         Some(value) if !value.is_zero() => state.state_snapshot_failure = true,
@@ -2643,6 +2640,7 @@ impl SymbolicExecutor {
                             state.world.record_symbolic_address_equivalence(secondary, canonical);
                         }
                     }
+                    block.p256_changed |= state.block.p256_changed;
                     state.block = block;
                     state.gas_price = gas_price;
                     state.persistent_writes.push(PersistentWrite::Restore);
@@ -2832,6 +2830,7 @@ impl SymbolicExecutor {
                     txGasPriceCall::SELECTOR => &mut state.gas_price,
                     _ => &mut state.block.difficulty,
                 } = value;
+                state.block.track_p256_rules(executor);
                 Ok(CheatcodeOutcome::Continue(Vec::new()))
             }
             getBlobBaseFeeCall::SELECTOR

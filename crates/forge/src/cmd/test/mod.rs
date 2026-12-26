@@ -888,7 +888,7 @@ pub struct TestArgs {
     #[arg(long, env = "FOUNDRY_SYMBOLIC_REGRESSION_OVERWRITE", requires = "emit_regression")]
     pub regression_overwrite: bool,
 
-    /// Run fuzz tests symbolically and persist non-failing concrete inputs to the fuzz corpus.
+    /// Run fuzz tests symbolically and persist the concrete inputs found to the fuzz corpus.
     #[arg(long, env = "FOUNDRY_SYMBOLIC_SEED_CORPUS")]
     pub symbolic_seed_corpus: bool,
 
