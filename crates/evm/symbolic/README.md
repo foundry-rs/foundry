@@ -703,6 +703,13 @@ reports incomplete instead of restricting the property to the accepted states.
 Assumptions in target handler calls continue to discard inputs normally, while a
 `vm.skip(true)` there reverts the call, as in Forge's invariant campaign.
 
+A target handler call that fails an assertion breaks the invariant whatever
+`fail_on_revert` says, as in that campaign. This includes a call whose own frame
+ends in `INVALID`, the failed `assert` of Solidity before 0.8, unless it leaves
+an expectation such as `vm.expectEmit` unmet. An `INVALID` in a nested call and
+any other exceptional halt are ordinary reverts, which break the invariant only
+with `fail_on_revert`.
+
 Some invariant harnesses deploy dependency contracts in `setUp`, then rely on
 those dependencies having satisfiable environment state during the campaign. For
 example, a lending invariant may call an ERC20 mock for balances and allowances,
