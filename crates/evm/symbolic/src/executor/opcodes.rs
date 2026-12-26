@@ -580,7 +580,7 @@ impl SymbolicExecutor {
         ) {
             state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
-        if self.split_concrete_ite_operands(state, worklist, op) {
+        if self.split_concrete_ite_operands(executor, state, worklist, op) {
             return Ok(StepOutcome::Forked);
         }
 
@@ -711,6 +711,7 @@ impl SymbolicExecutor {
                         .any(|(address, _)| *address == state.storage_address);
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => {
+                        let offset = state.memory_offset(&mut self.cx, offset);
                         let bytes = state.memory.read_byte_exprs_offset(&mut self.cx, offset, size);
                         let hash = keccak_word(&mut self.cx, bytes.clone());
                         if tracks_mapping_preimages && size == 64 {
@@ -755,6 +756,7 @@ impl SymbolicExecutor {
                                 }
                                 Err(err) => return Err(err),
                             };
+                        let offset = state.memory_offset(&mut self.cx, offset);
                         let bytes = state.memory.read_byte_exprs_symbolic_size(
                             &mut self.cx,
                             offset,
@@ -816,6 +818,7 @@ impl SymbolicExecutor {
                             offset,
                             size,
                         )?;
+                        let dest = state.memory_offset(&mut self.cx, dest);
                         state.memory.store_bytes_offset(&mut self.cx, dest, bytes);
                     }
                     Some(Err(_)) => return Ok(StepOutcome::Revert),
@@ -830,6 +833,7 @@ impl SymbolicExecutor {
                                 offset,
                                 max_size,
                             )?;
+                            let dest = state.memory_offset(&mut self.cx, dest);
                             state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes);
                         }
                     }
@@ -870,6 +874,7 @@ impl SymbolicExecutor {
                         Self::zero_memory_range(&mut self.cx, state, dest, size);
                     }
                     Some(Ok(size)) => {
+                        let dest = state.memory_offset(&mut self.cx, dest);
                         let CallFrame { memory, calldata, .. } = &mut state.frame;
                         memory.copy_calldata_to_offset(&mut self.cx, dest, offset, size, calldata);
                     }
@@ -885,6 +890,7 @@ impl SymbolicExecutor {
                         None => Self::zero_memory_range(&mut self.cx, state, dest, size),
                         Some(0) => {}
                         Some(max_size) => {
+                            let dest = state.memory_offset(&mut self.cx, dest);
                             let CallFrame { memory, calldata, .. } = &mut state.frame;
                             memory.copy_calldata_symbolic_size(
                                 &mut self.cx,
@@ -929,6 +935,7 @@ impl SymbolicExecutor {
                     }
                     Some(Ok(size)) => {
                         let bytes = code.read_bytes_offset(&mut self.cx, offset, size);
+                        let dest = state.memory_offset(&mut self.cx, dest);
                         state.memory.store_bytes_offset(&mut self.cx, dest, bytes);
                     }
                     Some(Err(_)) => return Ok(StepOutcome::Revert),
@@ -944,6 +951,7 @@ impl SymbolicExecutor {
                         Some(0) => {}
                         Some(max_size) => {
                             let bytes = code.read_bytes_offset(&mut self.cx, offset, max_size);
+                            let dest = state.memory_offset(&mut self.cx, dest);
                             state.memory.copy_bytes_size_offset(&mut self.cx, dest, size, bytes);
                         }
                     },
@@ -969,6 +977,7 @@ impl SymbolicExecutor {
                 let size = state.stack.pop()?;
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => {
+                        let dest = state.memory_offset(&mut self.cx, dest);
                         let CallFrame { memory, return_data, .. } = &mut state.frame;
                         memory.copy_return_data_to_offset(
                             &mut self.cx,
@@ -991,6 +1000,7 @@ impl SymbolicExecutor {
                             max_limit,
                             "symbolic RETURNDATACOPY size",
                         )?;
+                        let dest = state.memory_offset(&mut self.cx, dest);
                         let CallFrame { memory, return_data, .. } = &mut state.frame;
                         memory.copy_return_data_symbolic_size(
                             &mut self.cx,
@@ -1332,6 +1342,8 @@ impl SymbolicExecutor {
                 let dest = state.stack.pop()?;
                 let src = state.stack.pop()?;
                 let size = state.stack.pop()?;
+                let dest = state.memory_offset(&mut self.cx, dest);
+                let src = state.memory_offset(&mut self.cx, src);
                 match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => {
                         state.memory.copy_memory_to_offset(&mut self.cx, dest, src, size);
@@ -1416,7 +1428,20 @@ impl SymbolicExecutor {
                 let deletes = spec_id < SpecId::CANCUN
                     || state.world.was_created_in_current_transaction(state.address);
                 if self.equivalence.is_some() {
-                    let beneficiary = state.stack.pop()?;
+                    let beneficiary = state.stack.pop()?.address_operand(&mut self.cx);
+                    if state.observes_transfer_logs(executor) {
+                        let cx = &mut self.cx;
+                        let from = state.world.word_for_address(cx, state.address);
+                        let from = from.address_operand(cx);
+                        let balance = state.balance(cx, executor, state.address)?;
+                        // Ether sent to its own account does not move, so its log stands for none.
+                        let to_itself = SymBoolExpr::eq(cx, from.clone(), beneficiary.clone());
+                        let zero = SymExpr::zero(cx);
+                        let moved = SymExpr::ite(cx, to_itself, zero, balance);
+                        let mut log = SymbolicLog::transfer(cx, from, beneficiary.clone(), moved);
+                        log.unknown_world = Some(state.world.unknown_world(cx));
+                        state.record_log(log);
+                    }
                     state.world.equivalence_selfdestruct(
                         &mut self.cx,
                         executor,
@@ -1463,6 +1488,15 @@ impl SymbolicExecutor {
                 } else {
                     return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
                 };
+                let address = state.address;
+                if beneficiary != address && state.observes_transfer_logs(executor) {
+                    let balance = state.balance(&mut self.cx, executor, address)?;
+                    if let Some(cond) = self.transfer_log_split(executor, state, &balance) {
+                        self.fork_current_step_on_condition(&beneficiary_pre_state, worklist, cond);
+                        return Ok(StepOutcome::Forked);
+                    }
+                    self.log_transfer(executor, state, address, beneficiary, balance)?;
+                }
                 if deletes {
                     state.world.selfdestruct_legacy(
                         &mut self.cx,
@@ -1572,6 +1606,7 @@ impl SymbolicExecutor {
                 self.ensure_gas_modeled(&offset)?;
                 let size = state.stack.pop()?;
                 self.ensure_gas_modeled(&size)?;
+                let offset = state.memory_offset(&mut self.cx, offset);
                 let (data_len, data) = match state.constrained_usize_checked(&mut self.cx, &size) {
                     Some(Ok(size)) => (
                         SymExpr::constant(&mut self.cx, U256::from(size)),
@@ -1807,6 +1842,7 @@ impl SymbolicExecutor {
     ) -> Result<StepOutcome, SymbolicError> {
         let offset = state.stack.pop()?;
         let size = state.stack.pop()?;
+        let offset = state.memory_offset(&mut self.cx, offset);
         match state.constrained_usize_checked(&mut self.cx, &size) {
             Some(Ok(size)) => {
                 state.return_data = state.memory.return_data(&mut self.cx, offset, size);

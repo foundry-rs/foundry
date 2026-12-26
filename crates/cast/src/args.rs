@@ -45,7 +45,7 @@ use foundry_common::{
         reconstruct_event_params,
     },
     fmt::{
-        UIfmt, UIfmtSignatureExt, add_configurable_account_details, format_uint_exp,
+        EthValue, UIfmt, UIfmtSignatureExt, add_configurable_account_details, format_uint_exp,
         get_pretty_block_attr, get_pretty_tx_attr,
     },
     fs,
@@ -231,6 +231,7 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                 s => s.split(':').map(|s| strip_0x(s).to_lowercase()).collect(),
             };
             eyre::ensure!(hex::check_raw(&output), "invalid hex data: {output}");
+            eyre::ensure!(output.len().is_multiple_of(2), "odd number of digits: {output}");
             print_scalar(format!("0x{output}"))?;
         }
         CastSubcommand::Conversion(ConversionSubcommand::ToCheckSumAddress {
@@ -1547,7 +1548,18 @@ where
             add_configurable_account_details(&mut tx_json);
             let value =
                 tx_json.get(&field).ok_or_else(|| eyre::eyre!("invalid tx field: {field}"))?;
+            // The table prints these quantities in decimal. `--json` keeps the RPC encoding.
+            // `type` keeps it on every network too, although the row of a known type is decimal.
+            let is_quantity = matches!(
+                field.as_str(),
+                "chainId"
+                    | "maxFeePerBlobGas"
+                    | "maxFeePerGas"
+                    | "maxPriorityFeePerGas"
+                    | "yParity"
+            );
             match value {
+                value if is_quantity && !shell::is_json() => EthValue::from(value.clone()).pretty(),
                 serde_json::Value::String(value) => value.clone(),
                 value => value.to_string(),
             }

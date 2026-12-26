@@ -1,7 +1,8 @@
 use super::*;
 use alloy_sol_types::{Revert, SolError};
 use evm2::{
-    evm::AccountInfo,
+    constants::EIP7708_TRANSFER_TOPIC,
+    evm::{AccountInfo, SYSTEM_ADDRESS},
     interpreter::{InstrStop, gas::CALL_STIPEND},
 };
 use foundry_common::contracts::ContractsByArtifact;
@@ -1091,7 +1092,10 @@ impl PathState {
     /// deferred feasibility check is sound because `self.constraints` and
     /// `self.needs_feasibility_check` stay intact, so unsatisfiable paths are still discarded.
     pub(crate) fn load_memory_word(&mut self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
-        let bytes = self.frame.memory.load_word_bytes_offset(cx, offset);
+        let minimum_offset = self.lower_bound_usize(&offset);
+        let maximum_offset = self.upper_bound_usize(cx, &offset);
+        let bytes =
+            self.frame.memory.load_word_bytes_offset(cx, offset, minimum_offset, maximum_offset);
         if let Some(word) = bytes.try_word_at(cx, 0) {
             return word;
         }
@@ -1119,6 +1123,7 @@ impl PathState {
         dest: SymExpr,
         size: &BoundedCopySize,
     ) -> Result<(), SymbolicError> {
+        let dest = self.memory_offset(cx, dest);
         let CallFrame { memory, return_data, .. } = &mut self.frame;
         memory.copy_call_output_offset(cx, dest, size, return_data)
     }
@@ -1133,6 +1138,16 @@ impl PathState {
         expr: &SymExpr,
     ) -> Option<Result<usize, U256>> {
         self.constrained_word(cx, expr).map(|value| usize::try_from(value).map_err(|_| value))
+    }
+
+    /// Returns the memory offset `word` with the bounds that this path puts on it.
+    ///
+    /// Without an upper bound, the positions after `word` may wrap around to zero, which only a
+    /// range of size zero allows, so there is no lower bound either.
+    pub(crate) fn memory_offset(&self, cx: &mut SymCx, word: SymExpr) -> MemoryOffset {
+        let maximum = self.upper_bound_usize(cx, &word);
+        let minimum = maximum.map_or(0, |_| self.lower_bound_usize(&word));
+        MemoryOffset { word, minimum, maximum }
     }
 
     pub(crate) fn upper_bound_usize(&self, _cx: &mut SymCx, expr: &SymExpr) -> Option<usize> {
@@ -1437,7 +1452,6 @@ impl PathState {
             state_snapshot_failure,
             expected_revert,
             assume_no_revert_next_call,
-            expected_emits,
             expected_calls,
             expected_creates,
             call_mocks,
@@ -1461,6 +1475,7 @@ impl PathState {
             random_returns: _,
             recorded_logs_generation: _,
             // A reverted call does not hand these on, or the next call starts without them.
+            expected_emits: _,
             depth: _,
             call_depth: _,
             call_depth_base: _,
@@ -1492,7 +1507,7 @@ impl PathState {
             || assume_no_revert_next_call.is_some()
             || before.expected_revert.is_some()
             || before.assume_no_revert_next_call.is_some()
-            || *block != before.block
+            || block.changed_for_next_call(&before.block)
             || *gas_price != before.gas_price
             || *prank != before.prank
             || *root_pranks != before.root_pranks
@@ -1500,7 +1515,6 @@ impl PathState {
             || *access_record != before.access_record
             || *assertion_failed != before.assertion_failed
             || *state_snapshot_failure != before.state_snapshot_failure
-            || *expected_emits != before.expected_emits
             || *expected_calls != before.expected_calls
             || *expected_creates != before.expected_creates
             || *call_mocks != before.call_mocks
@@ -2569,6 +2583,14 @@ impl PathState {
         }
     }
 
+    /// Returns whether an ether transfer emits a log (EIP-7708) that this path observes, as
+    /// recorded logs and a pending `vm.expectEmit` that it may fill or match do.
+    pub(crate) fn observes_transfer_logs(&self, executor: &ExecutorView<'_>) -> bool {
+        executor.spec_id >= SpecId::AMSTERDAM
+            && (self.recorded_logs.is_some()
+                || self.expected_emits.iter().any(ExpectedEmit::may_observe_transfer_log))
+    }
+
     pub(crate) fn record_sload(&mut self, address: Address, slot: SymExpr) {
         if let Some(record) = self.access_record.as_mut().filter(|record| !record.stopped) {
             record.read(address, slot);
@@ -2891,6 +2913,25 @@ impl SymbolicLog {
         emitter: SymExpr,
     ) -> Self {
         Self { topics: topics.into(), data_len, data, emitter, unknown_world: None }
+    }
+
+    /// Returns the log of an ether transfer (EIP-7708).
+    pub(crate) fn transfer(cx: &mut SymCx, from: SymExpr, to: SymExpr, value: SymExpr) -> Self {
+        let topic = SymExpr::constant(cx, EIP7708_TRANSFER_TOPIC.into());
+        let topics = vec![topic, from.address_operand(cx), to.address_operand(cx)];
+        let data_len = SymExpr::constant(cx, U256::from(32));
+        let emitter = SymExpr::constant(cx, address_word(SYSTEM_ADDRESS));
+        Self::new(topics, data_len, SymBytes::word(cx, value), emitter)
+    }
+
+    /// Returns the condition under which this is the log of a transfer of no ether, which emits
+    /// none.
+    pub(crate) fn is_absent(&self, cx: &mut SymCx) -> SymBoolExpr {
+        if self.emitter.as_const() != Some(address_word(SYSTEM_ADDRESS)) {
+            return SymBoolExpr::constant(cx, false);
+        }
+        let value = self.data.word_at(cx, 0);
+        SymBoolExpr::eq_word_const(cx, &value, U256::ZERO)
     }
 
     pub(crate) fn into_parts(self) -> (Arc<[SymExpr]>, SymExpr, SymBytes, SymExpr) {
@@ -3494,6 +3535,21 @@ impl ExpectedEmit {
         self.found
     }
 
+    /// Returns whether the log of an ether transfer (EIP-7708) may fill the template or match it.
+    /// A log that does neither changes nothing.
+    fn may_observe_transfer_log(&self) -> bool {
+        if self.found {
+            return false;
+        }
+        let Some(template) = &self.template else { return true };
+        let topic = template.topics.first().and_then(SymExpr::as_const);
+        let emitter = self.emitter.as_ref().and_then(SymExpr::as_const);
+        template.topics.len() == 3
+            && (!self.checks.topics[0]
+                || topic.is_none_or(|topic| B256::from(topic) == EIP7708_TRANSFER_TOPIC))
+            && emitter.is_none_or(|emitter| word_to_address(emitter) == SYSTEM_ADDRESS)
+    }
+
     pub(crate) fn match_condition(
         &self,
         cx: &mut SymCx,
@@ -3979,10 +4035,10 @@ pub(crate) struct SymbolicWorld {
 }
 
 impl SymbolicWorldState {
-    /// Deletes the accounts that self-destructed in the transaction that just ended.
-    fn apply_pending_selfdestructs(&mut self, cx: &mut SymCx) {
+    /// Deletes the accounts that self-destructed in the transaction that just ended. From
+    /// Amsterdam onward they keep the balance they still hold (EIP-8246).
+    fn apply_pending_selfdestructs(&mut self, cx: &mut SymCx, executor: &ExecutorView<'_>) {
         for address in std::mem::take(&mut self.pending_selfdestructs) {
-            self.balances.insert(address, SymExpr::zero(cx));
             self.nonces.insert(address, 0);
             self.code_cache.insert(address, SymCode::empty(cx));
             self.written_code.insert(address);
@@ -3990,8 +4046,11 @@ impl SymbolicWorldState {
             self.transient_storage.retain(|write| write.address != address);
             // A deleted account reads zero storage like a fresh one.
             self.created_accounts.insert(address);
-            self.existing_accounts.remove(&address);
-            self.destroyed_accounts.insert(address);
+            if executor.spec_id < SpecId::AMSTERDAM {
+                self.balances.insert(address, SymExpr::zero(cx));
+                self.existing_accounts.remove(&address);
+                self.destroyed_accounts.insert(address);
+            }
         }
     }
 }
@@ -4236,10 +4295,14 @@ impl SymbolicWorld {
     }
 
     /// Clears transaction-scoped state at a top-level call boundary.
-    pub(crate) fn clear_transaction_scoped_state(&mut self, cx: &mut SymCx) {
+    pub(crate) fn clear_transaction_scoped_state(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+    ) {
         self.start_journal_generation();
         let state = Arc::make_mut(&mut self.state);
-        state.apply_pending_selfdestructs(cx);
+        state.apply_pending_selfdestructs(cx, executor);
         self.start_top_level_transaction();
         for snapshot in self.snapshots.values_mut() {
             snapshot.transaction = None;
@@ -6047,20 +6110,22 @@ impl SymbolicWorld {
     }
 
     /// Burns the ether that accounts of an equivalence check got after they self-destructed, which
-    /// the end of the transaction deletes with them.
+    /// the end of the transaction deletes with them until Amsterdam (EIP-8246).
     pub(crate) fn burn_deleted_balances(
         &mut self,
         cx: &mut SymCx,
         executor: &ExecutorView<'_>,
     ) -> Result<(), SymbolicError> {
-        for address in self.pending_selfdestructs.clone() {
-            self.burn_balance(cx, executor, address)?;
+        if executor.spec_id < SpecId::AMSTERDAM {
+            for address in self.pending_selfdestructs.clone() {
+                self.burn_balance(cx, executor, address)?;
+            }
         }
         Ok(())
     }
 
-    /// Implements `SELFDESTRUCT` in an equivalence check. An account that the transaction
-    /// `deletes` loses its ether even when it is its own beneficiary.
+    /// Implements `SELFDESTRUCT` in an equivalence check. Until Amsterdam, an account that the
+    /// transaction `deletes` loses its ether even when it is its own beneficiary (EIP-8246).
     pub(crate) fn equivalence_selfdestruct(
         &mut self,
         cx: &mut SymCx,
@@ -6072,11 +6137,13 @@ impl SymbolicWorld {
         let word = self.word_for_address(cx, address);
         let balance = self.equivalence_balance(cx, executor, &word)?;
         self.change_balance(cx, beneficiary, SymBinOp::Add, balance.clone());
-        if deletes {
+        if deletes && executor.spec_id < SpecId::AMSTERDAM {
             self.burn_balance(cx, executor, address)?;
-            Arc::make_mut(&mut self.state).pending_selfdestructs.insert(address);
         } else {
             self.change_balance(cx, &word, SymBinOp::Sub, balance);
+        }
+        if deletes {
+            Arc::make_mut(&mut self.state).pending_selfdestructs.insert(address);
         }
         Ok(())
     }
@@ -6246,10 +6313,13 @@ impl SymbolicWorld {
         address: Address,
         beneficiary: Address,
     ) -> Result<(), SymbolicError> {
-        self.send_selfdestruct_balance(cx, executor, address, beneficiary)?;
+        let sent = self.send_selfdestruct_balance(cx, executor, address, beneficiary)?;
         let zero = SymExpr::zero(cx);
         let state = Arc::make_mut(&mut self.state);
-        state.balances.insert(address, zero);
+        // A contract that is its own beneficiary burns its balance until Amsterdam (EIP-8246).
+        if sent || executor.spec_id < SpecId::AMSTERDAM {
+            state.balances.insert(address, zero);
+        }
         state.pending_selfdestructs.insert(address);
         Ok(())
     }
@@ -7215,6 +7285,12 @@ pub(crate) struct SymbolicBlock {
 }
 
 impl SymbolicBlock {
+    /// Returns whether a call that starts here runs in another environment than one that starts in
+    /// `before`. Each call starts without the block hashes set in an earlier one.
+    fn changed_for_next_call(&self, before: &Self) -> bool {
+        Self { block_hashes: before.block_hashes.clone(), ..self.clone() } != *before
+    }
+
     pub(crate) fn new(cx: &mut SymCx) -> Self {
         Self {
             chain_id: SymExpr::one(cx),

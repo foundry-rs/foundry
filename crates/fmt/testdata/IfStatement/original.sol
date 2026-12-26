@@ -169,4 +169,34 @@ contract IfStatement {
             revert();
         }
     }
+
+    function test_headerFillsLine() external {
+        if (someLongVariableName < 10 && someLongVariableName < 11 && isActive) revert E();
+
+        if (someLongVariableName < 10 && someLongVariableName < 11 && isEnabled) revert E();
+
+        if (someLongVariableName < 10 && someLongVariableName < 11 && isVerified) revert E();
+    }
+
+    function test_nestedIfFillsLine() external {
+        if (isActive) if (someLongVariableName < 10 && otherValue < 11) doIt();
+
+        if (isActive) if (someLongVariableName < 10 && otherValue < 111) doIt();
+
+        if (isActive) if (someLongVariableName < 10 && otherValue < 1111) doIt();
+    }
+
+    function test_bodyCommentFillsLine() external {
+        if (someLongVariableName < 10 && otherValue < 11) {
+            doIt(); // keep going
+        }
+
+        if (someLongVariableName < 10 && otherValue < 111) {
+            doIt(); // keep going
+        }
+
+        if (someLongVariableName < 10 && otherValue < 1111) {
+            doIt(); // keep going
+        }
+    }
 }

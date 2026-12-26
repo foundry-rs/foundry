@@ -604,7 +604,7 @@ impl SymbolicExecutor {
             root.set_branch_target(input.branch_target);
             root.apply_executor_env(&mut self.cx, &input.executor)?;
             root.world.set_storage_layout(self.config.storage_layout);
-            root.world.clear_transaction_scoped_state(&mut self.cx);
+            root.world.clear_transaction_scoped_state(&mut self.cx, &input.executor);
             roots.push(root);
         }
         order_roots_by_corpus_seed_count(&mut roots, self.config.exploration_order);
@@ -1137,15 +1137,19 @@ impl SymbolicExecutor {
             if depth >= input.min_depth {
                 let checked =
                     symbolic_invariant_should_check(depth, input.depth, input.check_interval);
-                let invariant = (!checked).then_some(input.invariant);
-                for sequence in &frontier {
-                    for check in invariant.into_iter().chain(input.after_invariant) {
+                let (check, after_invariant) = if checked {
+                    (input.after_invariant, None)
+                } else {
+                    (Some(input.invariant), input.after_invariant)
+                };
+                if let Some(check) = check {
+                    for sequence in &frontier {
                         let checks = self.execute_invariant_check(
                             &input.executor,
                             &sequence.state,
                             input.invariant_address,
                             check,
-                            None,
+                            after_invariant,
                             completed_paths,
                         )?;
                         unchecked |= checks.is_empty();
@@ -1173,6 +1177,7 @@ impl SymbolicExecutor {
             let mut next_frontier = Vec::new();
             for sequence in frontier {
                 self.check_timeout()?;
+                let previous_len = next_frontier.len();
                 for (target_idx, target) in input.targets.iter().enumerate() {
                     for (sender_idx, sender) in senders.iter().copied().enumerate() {
                         self.check_timeout()?;
@@ -1296,15 +1301,22 @@ impl SymbolicExecutor {
                         }
                     }
                 }
+                // No handler call continues this sequence. The first call has to complete, as only
+                // the state after `setUp` was checked. A sequence that is too short to be a run
+                // never got `afterInvariant`, nor the final check unless the interval has one here.
+                if next_frontier.len() == previous_len {
+                    unchecked |= (depth == 0 && !completed_call)
+                        || (depth < input.min_depth
+                            && (input.after_invariant.is_some()
+                                || !symbolic_invariant_should_check(
+                                    depth,
+                                    input.depth,
+                                    input.check_interval,
+                                )));
+                }
             }
 
             if next_frontier.is_empty() {
-                // Without a completed call, only the state after `setUp` was checked. Without a
-                // sequence that is long enough to be a run, `afterInvariant` never ran, nor did the
-                // final check of a predicate that is not checked after every call.
-                unchecked |= (depth == 0 && !completed_call)
-                    || (depth < input.min_depth
-                        && (input.after_invariant.is_some() || input.check_interval != 1));
                 break;
             }
             frontier = next_frontier;

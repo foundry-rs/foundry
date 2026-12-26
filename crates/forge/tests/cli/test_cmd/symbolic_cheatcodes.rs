@@ -4003,6 +4003,264 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 "#]].unordered());
 }
 
+// From Amsterdam onward each ether transfer emits a log (EIP-7708), and a contract that
+// self-destructs to itself keeps its ether (EIP-8246).
+#[forgetest_init]
+fn symbolic_amsterdam_ether_transfers(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.runs = 0);
+    prj.add_test(
+        "SymbolicAmsterdamEther.t.sol",
+        r#"
+import "forge-std/Test.sol";
+import {IERC20} from "forge-std/interfaces/IERC20.sol";
+import {IERC721} from "forge-std/interfaces/IERC721.sol";
+
+contract Killable {
+    constructor() payable {}
+
+    function die(address payable beneficiary) external {
+        selfdestruct(beneficiary);
+    }
+}
+
+contract Shop {
+    function buy() external payable {
+        emit IERC721.Transfer(address(0), msg.sender, 1);
+        emit IERC20.Approval(msg.sender, address(this), msg.value);
+        emit IERC20.Transfer(msg.sender, address(this), msg.value);
+    }
+}
+
+contract SymbolicAmsterdamEther is Test {
+    address constant LOGGER = 0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE;
+    address payable constant BOB = payable(address(0xB0B));
+
+    event Transfer(address indexed from, address indexed to, uint256 value);
+
+    function assertTransfer(Vm.Log memory log, address from, address to, uint256 value)
+        internal
+        pure
+    {
+        assertEq(log.emitter, LOGGER);
+        assertEq(log.topics.length, 3);
+        assertEq(log.topics[0], Transfer.selector);
+        assertEq(log.topics[1], bytes32(uint256(uint160(from))));
+        assertEq(log.topics[2], bytes32(uint256(uint160(to))));
+        assertEq(log.data, abi.encode(value));
+    }
+
+    function checkTransferLogs(uint256 value) public {
+        vm.assume(value <= 1 ether);
+        vm.recordLogs();
+        (bool ok,) = BOB.call{value: value}("");
+        assertTrue(ok);
+        Killable created = new Killable{value: 2}();
+        created.die(BOB);
+        address deployed = vm.deployCode("SymbolicAmsterdamEther.t.sol:Killable", "", 3);
+
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        // A transfer of no ether emits no log.
+        uint256 next = value == 0 ? 0 : 1;
+        assertEq(logs.length, next + 3);
+        if (value != 0) assertTransfer(logs[0], address(this), BOB, value);
+        assertTransfer(logs[next], address(this), address(created), 2);
+        assertTransfer(logs[next + 1], address(created), BOB, 2);
+        assertTransfer(logs[next + 2], address(this), deployed, 3);
+    }
+
+    function checkNoTransferLog(uint256 value) public {
+        vm.assume(value <= 1 ether);
+        vm.recordLogs();
+        (bool ok,) = BOB.call{value: value}("");
+        assertTrue(ok);
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    // The contract may be created with no ether, and may have none left when it dies.
+    function checkCreatedLogs(uint256 value, uint256 left) public {
+        vm.assume(value <= 1 ether && left <= 1 ether);
+        vm.recordLogs();
+        Killable created = new Killable{value: value}();
+        vm.deal(address(created), left);
+        created.die(BOB);
+        assertEq(vm.getRecordedLogs().length, (value == 0 ? 0 : 1) + (left == 0 ? 0 : 1));
+    }
+
+    /// forge-config: default.symbolic.symbolic_call_targets = true
+    function checkUnknownTargetLogs(address to) public {
+        vm.assume(to.code.length == 0 && uint160(to) > 0xffff && to != CONSOLE);
+        vm.recordLogs();
+        (bool ok,) = to.call{value: 5}("");
+        assertTrue(ok);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        assertEq(logs.length, 1);
+        assertTransfer(logs[0], address(this), to, 5);
+    }
+
+    // Unlike the EVM, Forge moves the ether of a mocked call without a log.
+    function checkMockedCallLogsNothing() public {
+        vm.mockCall(BOB, bytes(""), "");
+        vm.recordLogs();
+        (bool ok,) = BOB.call{value: 5}("");
+        assertTrue(ok);
+        assertEq(BOB.balance, 5);
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
+    function checkExpectTransferLog() public {
+        vm.expectEmit(LOGGER);
+        emit Transfer(address(this), BOB, 5);
+        (bool ok,) = BOB.call{value: 5}("");
+        assertTrue(ok);
+
+        // Forge also matches the log of a transfer that a failing precompile undoes.
+        vm.expectEmit(LOGGER);
+        emit Transfer(address(this), address(9), 5);
+        (ok,) = address(9).call{value: 5}("");
+        assertFalse(ok);
+    }
+
+    // The log of the transfer matches none of these, by its number of topics, its signature and its
+    // emitter. So the value is not split.
+    /// forge-config: default.symbolic.max_paths = 1
+    function checkExpectOtherLogs(uint256 value) public {
+        vm.assume(value <= 1 ether);
+        Shop shop = new Shop();
+        vm.expectEmit();
+        emit IERC721.Transfer(address(0), address(this), 1);
+        vm.expectEmit();
+        emit IERC20.Approval(address(this), address(shop), value);
+        vm.expectEmit(address(shop));
+        emit IERC20.Transfer(address(this), address(shop), value);
+        shop.buy{value: value}();
+    }
+
+    function checkForbidTransferLog() public {
+        vm.expectEmit(LOGGER, 0);
+        emit Transfer(address(this), BOB, 5);
+        (bool ok,) = BOB.call{value: 5}("");
+        assertTrue(ok);
+    }
+
+    // `who` may be BOB, whose transfer to himself emits no log.
+    function checkUnknownSenderLogs(address who) public {
+        vm.deal(who, 5);
+        vm.recordLogs();
+        vm.prank(who);
+        (bool ok,) = BOB.call{value: 5}("");
+        assertTrue(ok);
+        assertEq(vm.getRecordedLogs().length, 1);
+    }
+
+    function selfdestructToSelf(uint256 value) internal returns (uint256) {
+        vm.assume(value <= 1 ether);
+        Killable killable = new Killable{value: value}();
+        killable.die(payable(address(killable)));
+        return address(killable).balance;
+    }
+
+    function checkSelfdestructKeepsEther(uint256 value) public {
+        assertEq(selfdestructToSelf(value), value);
+    }
+
+    function checkSelfdestructBurnsEther(uint256 value) public {
+        assertEq(selfdestructToSelf(value), 0);
+    }
+}
+
+contract Killer {
+    Killable public killed;
+
+    constructor() payable {}
+
+    function kill() external {
+        killed = new Killable{value: 2}();
+        killed.die(payable(address(killed)));
+        new Killable{value: 3}().die(payable(address(killed)));
+    }
+}
+
+contract SymbolicAmsterdamEtherInvariant is Test {
+    Killer killer;
+
+    function setUp() public {
+        killer = new Killer{value: 5}();
+        targetContract(address(killer));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 1
+    function invariant_selfdestructBurnsEther() public view {
+        assertEq(address(killer.killed()).balance, 0);
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args([
+        "test",
+        "--symbolic",
+        "--hardfork",
+        "osaka",
+        "--match-test",
+        "checkNoTransferLog|checkForbidTransferLog|BurnsEther",
+    ]))
+    .success()
+    .stdout_eq(
+        str![[r#"
+...
+Ran 1 test for test/SymbolicAmsterdamEther.t.sol:SymbolicAmsterdamEtherInvariant
+[PASS] invariant_selfdestructBurnsEther() ([METRICS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 3 tests for test/SymbolicAmsterdamEther.t.sol:SymbolicAmsterdamEther
+[PASS] checkForbidTransferLog() ([METRICS])
+[PASS] checkNoTransferLog(uint256) ([METRICS])
+[PASS] checkSelfdestructBurnsEther(uint256) ([METRICS])
+Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+        .unordered(),
+    );
+
+    assert_symbolic_witness(cmd.forge_fuse().args([
+        "test",
+        "--symbolic",
+        "--hardfork",
+        "amsterdam",
+        "--match-contract",
+        "SymbolicAmsterdamEther",
+    ]))
+    .failure()
+    .stdout_eq(
+        str![[r#"
+...
+Ran 1 test for test/SymbolicAmsterdamEther.t.sol:SymbolicAmsterdamEtherInvariant
+[FAIL: assertion failed: 5 != 0]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=kill() [ARGS]
+ invariant_selfdestructBurnsEther() ([METRICS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 11 tests for test/SymbolicAmsterdamEther.t.sol:SymbolicAmsterdamEther
+[PASS] checkCreatedLogs(uint256,uint256) ([METRICS])
+[PASS] checkExpectOtherLogs(uint256) ([METRICS])
+[PASS] checkExpectTransferLog() ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: vm.expectEmit that may match the log of an ether transfer] checkForbidTransferLog() ([METRICS])
+[PASS] checkMockedCallLogsNothing() ([METRICS])
+[FAIL: assertion failed: 1 != 0; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkNoTransferLog(uint256) ([METRICS])
+[FAIL: assertion failed: [..] != 0; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkSelfdestructBurnsEther(uint256) ([METRICS])
+[PASS] checkSelfdestructKeepsEther(uint256) ([METRICS])
+[PASS] checkTransferLogs(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: log of an ether transfer that may be zero or to its sender] checkUnknownSenderLogs(address) ([METRICS])
+[PASS] checkUnknownTargetLogs(address) ([METRICS])
+Suite result: FAILED. 7 passed; 4 failed; 0 skipped; [ELAPSED]
+...
+"#]]
+        .unordered(),
+    );
+}
+
 // Like Forge on Prague and later, `vm.roll` and `vm.setBlockhash` write EIP-2935 history storage,
 // and a revert undoes the writes.
 #[forgetest_init]

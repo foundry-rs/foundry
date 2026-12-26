@@ -1465,6 +1465,7 @@ contract DepthLimits is Test {
     }
 
     /// forge-config: default.symbolic.max_depth = 1000
+    /// forge-config: default.symbolic.max_paths = 1
     function invariant_endlessHandler() public pure {}
 }
 "#,
@@ -1531,6 +1532,66 @@ contract GuardedVault {
     }
 }
 
+contract NoisyHandler is Test {
+    event Ping();
+
+    // The next call starts without the block hash and the met expectation.
+    function succeed() external {
+        vm.setBlockhash(0, keccak256("hash"));
+        vm.expectEmit();
+        emit Ping();
+        this.ping();
+    }
+
+    function ping() external {
+        emit Ping();
+    }
+
+    function fail_() external pure {
+        revert();
+    }
+}
+
+contract NoisyInvariant is Test {
+    function setUp() public {
+        NoisyHandler handler = new NoisyHandler();
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = handler.succeed.selector;
+        selectors[1] = handler.fail_.selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    function invariant_noisy() public pure {}
+}
+
+contract OneShotTarget {
+    bool public broken;
+
+    function breakOnce() external {
+        require(!broken);
+        broken = true;
+    }
+}
+
+contract OneShotInvariant is Test {
+    OneShotTarget target;
+
+    function setUp() public {
+        target = new OneShotTarget();
+        targetContract(address(target));
+        targetSender(address(this));
+    }
+
+    function invariant_oneShot() public pure {}
+
+    // Only a sequence whose other calls revert gets this far.
+    function afterInvariant() public view {
+        assertFalse(target.broken());
+    }
+}
+
 contract GuardedVaultInvariant is Test {
     GuardedVault vault;
 
@@ -1550,6 +1611,14 @@ contract GuardedVaultInvariant is Test {
     let result = invariant_result(&mut cmd, "invariant_backed", true);
     assert_eq!(result["symbolic"]["status"], "pass", "{result}");
     assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 144, "{result}");
+
+    // The check after `setUp`, and for each of the three calls both handlers and one check.
+    let result = invariant_result(&mut prj.forge_command(), "invariant_noisy", true);
+    assert_eq!(result["symbolic"]["status"], "pass", "{result}");
+    assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 10, "{result}");
+
+    let result = invariant_result(&mut prj.forge_command(), "invariant_oneShot", false);
+    assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
 }
 
 // EIP-1153 transient storage is per-transaction scratch space. The symbolic
@@ -1768,7 +1837,7 @@ contract SymbolicTerminalRevertInvariant is Test {
 }
 
 // Handler calls and checks whose paths are all dropped, here by `symbolic.loop`, prove nothing, and
-// neither do end-of-sequence checks when no sequence gets that far. A handler that can run only
+// neither do end-of-sequence checks that a sequence ends too early for. A handler that can run only
 // once, or that always reverts, still allows a pass.
 #[forgetest_init]
 fn symbolic_invariant_without_completed_paths_is_incomplete(prj: _, cmd: _) {
@@ -1798,6 +1867,15 @@ contract CoverageHandler is Test {
     function initialize() external {
         vm.assume(!initialized);
         initialized = true;
+    }
+
+    function beforeInitialize() external view {
+        vm.assume(!initialized);
+    }
+
+    function pushUpToTwo() external {
+        vm.assume(values.length < 2);
+        values.push(1);
     }
 
     function toggleIterations() external {
@@ -1884,6 +1962,35 @@ contract AfterInvariantCoverage is CoverageBase {
     function afterInvariant() public pure {}
 }
 
+contract DeadEndCoverage is CoverageBase {
+    function setUp() public {
+        target(handler.initialize.selector);
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = handler.beforeInitialize.selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
+    }
+
+    // Only the sequences that call `initialize` end before the hook.
+    function invariant_deadEndAfterInvariant() public pure {}
+
+    function afterInvariant() public pure {}
+}
+
+contract IntervalCoverage is CoverageBase {
+    function setUp() public {
+        target(handler.pushUpToTwo.selector);
+    }
+
+    // The interval checks the invariant after the last call that completes.
+    /// forge-config: default.symbolic.invariant_depth = 4
+    /// forge-config: default.invariant.check_interval = 2
+    function invariant_checkedDeadEnd() public pure {}
+
+    /// forge-config: default.symbolic.invariant_depth = 4
+    /// forge-config: default.invariant.check_interval = 3
+    function invariant_uncheckedDeadEnd() public pure {}
+}
+
 contract ShorterRunCoverage is CoverageBase {
     function setUp() public {
         target(handler.toggleIterations.selector);
@@ -1918,6 +2025,8 @@ contract RevertCoverage is CoverageBase {
         "invariant_laterCheckLoop()",
         "invariant_oneShotFinalCheck()",
         "invariant_oneShotAfterInvariant()",
+        "invariant_deadEndAfterInvariant()",
+        "invariant_uncheckedDeadEnd()",
         "invariant_shorterRunLoop()",
     ] {
         let result = json_test_result(&output, name);
@@ -1927,7 +2036,12 @@ contract RevertCoverage is CoverageBase {
             "{name}: {result}"
         );
     }
-    for name in ["invariant_oneShot()", "invariant_oneShotRandomDepth()", "invariant_allRevert()"] {
+    for name in [
+        "invariant_oneShot()",
+        "invariant_oneShotRandomDepth()",
+        "invariant_checkedDeadEnd()",
+        "invariant_allRevert()",
+    ] {
         let result = json_test_result(&output, name);
         assert_eq!(result["symbolic"]["status"], "pass", "{name}: {result}");
     }

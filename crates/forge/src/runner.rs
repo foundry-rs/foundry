@@ -3809,10 +3809,8 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         {
             let id = frontier.id;
             let call_index = frontier.call_index;
-            let max_depth = match invariant_config.depth_mode {
-                InvariantDepthMode::Fixed => invariant_config.depth,
-                InvariantDepthMode::Random => invariant_config.depth.max(1),
-            };
+            let run_depths = invariant_config.run_depths();
+            let max_depth = *run_depths.end();
             if call_index >= max_depth as usize {
                 debug!(
                     id,
@@ -3826,19 +3824,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 continue;
             };
             let accepted_calls = call_index + 1;
-            let terminal_checkpoint = match invariant_config.depth_mode {
-                InvariantDepthMode::Fixed => accepted_calls == invariant_config.depth as usize,
-                InvariantDepthMode::Random => {
-                    let min_depth = invariant_config.min_depth.max(1);
-                    let max_depth = invariant_config.depth.max(1);
-                    let accepted_calls = accepted_calls as u32;
-                    if invariant_config.depth <= min_depth {
-                        accepted_calls == max_depth
-                    } else {
-                        (min_depth..=max_depth).contains(&accepted_calls)
-                    }
-                }
-            };
+            let terminal_checkpoint = run_depths.contains(&(accepted_calls as u32));
             let Some(selector) = call.call_details.calldata.get(..4).map(Selector::from_slice)
             else {
                 continue;
@@ -4852,9 +4838,7 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
                 depth: symbolic_config.invariant_depth as usize,
                 min_depth: match invariant_config.depth_mode {
                     InvariantDepthMode::Fixed => symbolic_config.invariant_depth,
-                    InvariantDepthMode::Random => {
-                        invariant_config.min_depth.min(invariant_config.depth).max(1)
-                    }
+                    InvariantDepthMode::Random => *invariant_config.run_depths().start(),
                 } as usize,
                 check_interval: invariant_config.check_interval,
                 fail_on_revert: anchor_fail_on_revert,
