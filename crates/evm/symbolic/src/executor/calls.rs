@@ -1300,7 +1300,7 @@ impl SymbolicExecutor {
             let restore = |this: &mut Self, worklist: &mut VecDeque<PathState>| {
                 this.deferred_incomplete = prev_deferred;
                 this.deadline = prev_deadline;
-                this.solver.set_deadline(prev_deadline);
+                this.cx.set_deadline(prev_deadline);
                 this.stateless_retry_safe = prev_stateless_retry_safe;
                 worklist.truncate(prev_worklist_len);
             };
@@ -1459,11 +1459,21 @@ impl SymbolicExecutor {
             );
         }
 
-        let spec_id = executor.spec_id;
-        if is_precompile_for_spec(code_address, spec_id) {
+        let runs_precompile = executor.precompiles.contains(code_address);
+        // An equivalence check abstracts a precompile that is not modeled as unknown code below.
+        if self.equivalence.is_none() {
+            if runs_precompile && !is_ethereum_precompile(code_address) {
+                self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
+                return Ok(StepOutcome::AssumeRejected);
+            }
+            if code_address == P256VERIFY_ADDRESS && state.block.p256_changed {
+                self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
+            }
+        }
+        if runs_precompile && is_ethereum_precompile(code_address) {
             let input_len = in_size.size_word(&mut self.cx);
             let input = in_size.read_from_memory(&mut self.cx, &state.memory, in_offset);
-            let number = precompile_number_for_spec(code_address, spec_id);
+            let number = precompile_number(code_address);
             if number == Some(10) {
                 let input_bytes = input.materialize(&mut self.cx);
                 return self.execute_kzg_precompile_call(
@@ -1514,14 +1524,14 @@ impl SymbolicExecutor {
             }
             let outcome = match &pinned_input {
                 Some((pinned, _)) => {
-                    execute_precompile(&mut self.cx, code_address, pinned, spec_id, gas)?
+                    execute_precompile(&mut self.cx, executor, code_address, pinned, gas)
                 }
                 None => execute_symbolic_precompile(
                     &mut self.cx,
+                    executor,
                     code_address,
                     input.clone(),
                     input_len.clone(),
-                    spec_id,
                     gas,
                 )?,
             };
@@ -1545,10 +1555,10 @@ impl SymbolicExecutor {
                 && let Some(concrete) = &outcome
                 && let Ok(Some(symbolic)) = execute_symbolic_precompile(
                     &mut self.cx,
+                    executor,
                     code_address,
                     input,
                     input_len,
-                    spec_id,
                     gas,
                 )
             {
@@ -1596,6 +1606,9 @@ impl SymbolicExecutor {
                 outcome,
             );
         }
+        if let Some(target) = &target_word {
+            self.defer_unlisted_precompile(executor, state, target)?;
+        }
 
         // Like the concrete inspector, a mock target's own delegation is not resolved.
         let code_address = match function_mock {
@@ -1608,7 +1621,8 @@ impl SymbolicExecutor {
             None => self.call_code_account(executor, state, to)?,
         };
         if self.equivalence.is_some()
-            && state.world.is_unknown_account(&mut self.cx, executor, code_address)?
+            && (runs_precompile
+                || state.world.is_unknown_account(&mut self.cx, executor, code_address)?)
         {
             let target = target_word
                 .or_else(|| state.world.symbolic_word_for_address(to))
@@ -1803,7 +1817,7 @@ impl SymbolicExecutor {
     ) -> Result<StepOutcome, SymbolicError> {
         let gas = self.precompile_gas(executor, state, kind, &value);
         if let Some(outcome) =
-            kzg_constrained_outcome(&mut self.cx, state, &input, &input_len, gas)?
+            kzg_constrained_outcome(&mut self.cx, executor, state, &input, &input_len, gas)?
         {
             return self.apply_precompile_outcome(
                 executor,
@@ -1877,6 +1891,31 @@ impl SymbolicExecutor {
             out_size,
             outcome,
         )
+    }
+
+    /// Reports a call to `target` incomplete if the path leaves open whether it names a precompile
+    /// that the network does not list, or `P256VERIFY` after its rules may have changed. A
+    /// contract's CREATE2 address names neither.
+    fn defer_unlisted_precompile(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        state: &PathState,
+        target: &SymExpr,
+    ) -> Result<(), SymbolicError> {
+        if self.equivalence.is_some()
+            || target.as_const().is_some()
+            || target.address_keccak().is_some()
+        {
+            return Ok(());
+        }
+        let p256 =
+            SymBoolExpr::eq_word_const(&mut self.cx, target, address_word(P256VERIFY_ADDRESS));
+        if executor.unlisted_precompiles
+            || (state.block.p256_changed && self.constraints_with_condition(state, p256)?.1)
+        {
+            self.defer_incomplete(NETWORK_PRECOMPILE_REASON);
+        }
+        Ok(())
     }
 
     /// Calls the BN254 precompile `number` with symbolic input, which forks into a successful and
@@ -2197,7 +2236,7 @@ impl SymbolicExecutor {
             if matches!(kind, CallKind::DelegateCall | CallKind::CallCode) {
                 candidates.push(CHEATCODE_ADDRESS);
             }
-            candidates.extend(active_precompiles(executor.spec_id).as_map().addresses());
+            candidates.extend(&executor.precompile_addresses);
         }
         // Only the real cheatcode address uses Forge's decoder. The compatibility address is an
         // ordinary call target unless its selector names a symbolic-VM operation.
@@ -2305,6 +2344,7 @@ impl SymbolicExecutor {
         let calldata = in_size.calldata(&mut self.cx, call_input.clone());
         let mut parents = VecDeque::new();
         if outside_sat {
+            self.defer_unlisted_precompile(executor, state, &target)?;
             let mut branch = state.clone();
             branch.constraints = outside_constraints;
 
@@ -2790,6 +2830,7 @@ const KZG_RESIDUAL_REASON: &str = "symbolic KZG point-evaluation precompile resi
 
 fn kzg_constrained_outcome(
     cx: &mut SymCx,
+    executor: &ExecutorView<'_>,
     state: &PathState,
     input: &[SymExpr],
     input_len: &SymExpr,
@@ -2806,8 +2847,8 @@ fn kzg_constrained_outcome(
     }
 
     if let Some(input) = constrained_bytes_at(cx, state, input, 0, input_len) {
-        return execute_precompile(cx, Address::with_last_byte(10), &input, SpecId::CANCUN, gas)
-            .map(Some);
+        let address = Address::with_last_byte(10);
+        return Ok(Some(execute_precompile(cx, executor, address, &input, gas)));
     }
 
     if constrained_byte(cx, state, &input[0])

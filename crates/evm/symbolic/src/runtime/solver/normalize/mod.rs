@@ -59,7 +59,8 @@ pub(super) fn normalize_constraints_for_solver_cached(
                 normalized.clone()
             } else {
                 let normalized = normalize_bool_for_solver(cx, constraint.clone());
-                if cache.normalized.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+                if cache.normalized.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out()
+                {
                     cache.normalized.insert(constraint.clone(), normalized.clone());
                 }
                 normalized
@@ -172,7 +173,7 @@ fn normalize_bounded_group(cx: &mut SymCx, mut constraints: Vec<SymBoolExpr>) ->
     for _ in 0..MAX_CONTEXTUAL_PASSES {
         let previous = constraints.clone();
         let mut index = 0;
-        while index < constraints.len() {
+        while index < constraints.len() && !cx.timed_out() {
             let context = ConstraintContext::for_rewrite(cx, &constraints, index);
             constraints[index] = context.normalize_bool(cx, constraints[index].clone(), false);
             // Revisit each newly exposed conjunct with the retained supporting facts. Otherwise a
@@ -471,7 +472,12 @@ pub(super) fn sorted_bool_exprs_are_subset(
 }
 
 /// Normalizes one boolean expression into an equivalent, solver-friendlier form.
+///
+/// Every rewrite is optional, so once the run has timed out, the rest stays as it is.
 pub(crate) fn normalize_bool_for_solver(cx: &mut SymCx, expr: SymBoolExpr) -> SymBoolExpr {
+    if cx.timed_out() {
+        return expr;
+    }
     expr.fold(cx, &mut normalize_bool_node_for_solver)
 }
 
@@ -2591,6 +2597,9 @@ pub(crate) fn normalize_expr_for_solver(cx: &mut SymCx, expr: SymExpr) -> SymExp
     if let Some(normalized) = cx.solver_normalized_word(&expr) {
         return normalized;
     }
+    if cx.timed_out() {
+        return expr;
+    }
     let normalized = expr.fold(cx, &mut normalize_expr_node_for_solver);
     cx.record_solver_normalized_word(expr, normalized.clone());
     normalized
@@ -2893,6 +2902,13 @@ impl SymExpr {
             });
         }
         let SymExprKind::Ite(condition, then_expr, else_expr) = self.kind() else { return None };
+        // Arms can share `ite`s, such as when each word is a choice between all earlier ones.
+        if let Some(check) = cx.solver_zero_check(self, nonzero) {
+            return check;
+        }
+        if cx.timed_out() {
+            return None;
+        }
         let branch = |cx: &mut SymCx, expr: &Self| {
             ensure_sufficient_stack(|| expr.normalize_zero_check_for_solver(cx, nonzero))
                 .unwrap_or_else(|| {
@@ -2905,6 +2921,7 @@ impl SymExpr {
         let then_check = branch(cx, then_expr);
         let else_check = branch(cx, else_expr);
         if then_check.contains_udiv() || else_check.contains_udiv() {
+            cx.record_solver_zero_check(self.clone(), nonzero, None);
             return None;
         }
         // `ite(c, a, b) == 0 => (c && a == 0) || (!c && b == 0)`, and likewise for `!= 0`.
@@ -2912,7 +2929,9 @@ impl SymExpr {
         let then_condition = SymBoolExpr::and(cx, vec![condition.clone(), then_check]);
         let not_condition = condition.not(cx);
         let else_condition = SymBoolExpr::and(cx, vec![not_condition, else_check]);
-        Some(SymBoolExpr::or(cx, vec![then_condition, else_condition]))
+        let check = SymBoolExpr::or(cx, vec![then_condition, else_condition]);
+        cx.record_solver_zero_check(self.clone(), nonzero, Some(check.clone()));
+        Some(check)
     }
 }
 

@@ -154,8 +154,6 @@ impl SymbolicExecutor {
         input: SymbolicEquivalenceInput<'_>,
     ) -> SymbolicEquivalenceResult {
         self.reset_run_state(true);
-        self.solver.clear_context_caches();
-        self.cx = SymCx::new();
         if input.code_a == input.code_b {
             return SymbolicEquivalenceResult::Equivalent { stats: SymbolicStats::default() };
         }
@@ -1457,7 +1455,7 @@ fn words_equal(cx: &mut SymCx, a: &SymBytes, b: &SymBytes) -> SymBoolExpr {
 /// Returns the addresses that may hold a precompile: those of the hardfork and the configured
 /// network, and `P256VERIFY`, which BSC has before Osaka, as the chain ID is symbolic.
 fn possible_precompile_addresses(executor: &ExecutorView<'_>) -> Vec<Address> {
-    let mut addresses = active_precompile_addresses(executor.spec_id);
+    let mut addresses = executor.precompile_addresses.clone();
     addresses.extend_from_slice(&executor.network_precompiles);
     addresses.push(P256VERIFY_ADDRESS);
     addresses
