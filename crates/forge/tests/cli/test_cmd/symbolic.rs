@@ -3852,6 +3852,23 @@ contract SymbolicFuzzCorpusFailure {
 [FAIL: panic: assertion failed (0x01); counterexample: calldata=0x[..] args=[49625181101706940895816136432294817651401421999560241731196107431962769845687 [4.962e76]]] testFuzz_rareFailure(uint256) (runs: [..], [AVG_GAS])
 ...
 "#]]);
+
+    // An input file is still replayed first, although the symbolic run finds another failure.
+    let input = prj.root().join("input.json");
+    std::fs::rename(
+        prj.root().join("cache/fuzz/failures/SymbolicFuzzCorpusFailure/testFuzz_rareFailure"),
+        &input,
+    )
+    .unwrap();
+    let source = prj.root().join("test/SymbolicFuzzCorpusFailure.t.sol");
+    let code = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(&source, code.replace("unchecked {", "assert(x != 1000);\n        unchecked {"))
+        .unwrap();
+    cmd.arg("--fuzz-input-file").arg(&input).assert_failure().stdout_eq(str![[r#"
+...
+[FAIL: panic: assertion failed (0x01); counterexample: calldata=0x[..] args=[49625181101706940895816136432294817651401421999560241731196107431962769845687 [4.962e76]]] testFuzz_rareFailure(uint256) (runs: [..], [AVG_GAS])
+...
+"#]]);
 }
 
 #[forgetest_init]

@@ -5704,7 +5704,9 @@ impl<'a, FEN: FoundryEvmNetwork> FunctionRunner<'a, FEN> {
         }
 
         self.try_seed_fuzz_corpus_from_frontiers(func, &fuzz_config);
-        if let Some(calldata) = self.try_seed_fuzz_corpus_symbolically(func, &fuzz_config) {
+        if let Some(calldata) = self.try_seed_fuzz_corpus_symbolically(func, &fuzz_config)
+            && !is_explicit_target
+        {
             // The fuzz run only mutates corpus entries, but it starts with the persisted failure.
             persisted_failure =
                 Some(BaseCounterExample::from_fuzz_call(calldata, Vec::new(), None));
