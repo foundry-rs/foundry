@@ -645,6 +645,37 @@ fn array_type_comment_before_bracket_is_idempotent() {
 }
 
 #[test]
+fn yul_if_width_uses_printed_spacing() {
+    let expected = r#"contract C {
+    function g() external {
+        assembly {
+            if eq(x, 1) {
+                mstore(0, add(x, 1))
+            }
+        }
+    }
+}
+"#;
+    let inline = r#"contract C {
+    function g() external {
+        assembly {
+            if eq(x, 1) { mstore(0, add(x, 1)) }
+        }
+    }
+}
+"#;
+    for stmt in ["if eq(x,1) { mstore(0, add(x, 1)) }", "if eq(x, 1) { mstore(0,add(x,1)) }"] {
+        let source = format!("contract C {{ function g() external {{ assembly {{ {stmt} }} }} }}");
+        for (line_length, output) in [(46, expected), (47, expected), (48, inline)] {
+            let config = Arc::new(FormatterConfig { line_length, ..Default::default() });
+            let path = Path::new("test.sol");
+            assert_eq!(format(&source, path, config.clone()), output);
+            assert_eq!(format(output, path, config), output);
+        }
+    }
+}
+
+#[test]
 fn yul_assignment_comment_is_idempotent() {
     let source = r#"contract C {
     function f() external pure returns (uint256 x) {

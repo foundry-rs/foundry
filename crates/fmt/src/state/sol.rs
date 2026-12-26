@@ -3146,7 +3146,7 @@ impl<'ast> State<'_, 'ast> {
     }
 
     /// Keeps both the printer and explicit layout decisions unbounded while measuring statements.
-    fn statement_sizing_state(&self) -> Self {
+    pub(super) fn statement_sizing_state(&self) -> Self {
         let mut config = (*self.config).clone();
         config.line_length = SIZE_INFINITY as usize;
         let mut state = Self::new(self.file, config.into(), Default::default(), Default::default());
