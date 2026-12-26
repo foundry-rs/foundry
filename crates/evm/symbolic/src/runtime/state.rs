@@ -5019,6 +5019,7 @@ impl SymbolicWorld {
             // Only equivalence checks use these.
             initial_balances: _,
             balance_changes: _,
+            unknown_transient_storage: _,
             // Modes that a run keeps.
             zero_init_symbolic_storage: _,
             symbolic_accounts: _,
