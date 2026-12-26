@@ -367,7 +367,8 @@ impl SymbolicExecutor {
         gas: &SymExpr,
         calldata: &SymCalldata,
     ) -> Result<bool, SymbolicError> {
-        if state.expected_calls.is_empty() {
+        // Forge drops the expectations of a storage hook callback with it, without checking them.
+        if state.expected_calls.is_empty() || state.storage_hook_active {
             return Ok(true);
         }
         // Like Forge, the call counts for every expectation it matches.
@@ -623,6 +624,31 @@ impl SymbolicExecutor {
         Ok(true)
     }
 
+    /// Returns the data of the `CheatcodeError` that Forge reverts with when a call that ends with
+    /// `status` and `return_data` does not meet `expected`, or `None` when it does. The error is
+    /// `Unsupported` when the data depends on symbolic values.
+    pub(super) fn expected_revert_mismatch_data(
+        &mut self,
+        executor: &ExecutorView<'_>,
+        expected: &ExpectedRevert,
+        reverter: Option<&SymExpr>,
+        status: InstrStop,
+        return_data: &SymReturnData,
+    ) -> Result<Option<SymReturnData>, SymbolicError> {
+        if return_data.len_word.as_const().is_none() {
+            return Err(SymbolicError::Unsupported(EXPECT_REVERT_MISMATCH_REASON));
+        }
+        let retdata =
+            return_data.read_concrete(&mut self.cx, EXPECT_REVERT_MISMATCH_REASON)?.into();
+        let no_contracts = None;
+        let known_contracts =
+            executor.cheatcodes.map_or(&no_contracts, |cheats| &cheats.config.available_artifacts);
+        let error = expected
+            .mismatch_error(reverter, status, &retdata, known_contracts)
+            .ok_or(SymbolicError::Unsupported(EXPECT_REVERT_MISMATCH_REASON))?;
+        Ok(error.map(|error| SymReturnData::from_concrete_bytes(&mut self.cx, error.abi_encode())))
+    }
+
     /// Returns a concrete call input that Forge's console decodes or rejects like `input`, which
     /// is `size` bytes long.
     ///
@@ -700,7 +726,8 @@ impl SymbolicExecutor {
 
     /// Finishes a call that runs no callee code, such as a mock, a precompile, an account without
     /// code or a failed value transfer, applying a pending `vm.expectRevert` as Forge's
-    /// `call_end` does. Like `join_call_outcome`, a mismatch fails the path.
+    /// `call_end` does. Like `join_call_outcome`, a mismatch reverts with an error that the caller
+    /// can catch, or fails the path when that error is not modeled.
     ///
     /// Like `join_call_outcome`, a revert under `vm.assumeNoRevert` skips `vm.expectRevert`, and
     /// a matching revert returns `FOUNDRY::ASSUME`.
@@ -753,6 +780,7 @@ impl SymbolicExecutor {
                 state.expected_revert = None;
                 return_data =
                     error_string_return_data(&mut self.cx, "next call did not revert as expected");
+                success = false;
             } else {
                 // Like Forge, the reverter is the first call that failed since `vm.expectRevert`,
                 // which is this call unless an earlier one failed.
@@ -760,15 +788,34 @@ impl SymbolicExecutor {
                 let first_failed_callee = state.first_failed_callee.clone();
                 let reverter =
                     expected.reverted_by(callee, first_failed_callee.as_ref().or(callee));
-                if !self.expected_revert_matches(state, &expected, reverter, &return_data)? {
+                success = self.expected_revert_matches(state, &expected, reverter, &return_data)?;
+                if success {
+                    let done = expected.consume_one();
+                    state.expected_revert = (!done).then_some(expected);
+                    return_data = SymReturnData::from_concrete_bytes(
+                        &mut self.cx,
+                        DUMMY_CALL_OUTPUT.to_vec(),
+                    );
+                } else if status == CallStatus::Revert
+                    // Forge describes empty data by how the call failed, which is not known here.
+                    && !return_data.len_word.as_const().is_some_and(|len| len.is_zero())
+                    && let Ok(Some(error)) = self.expected_revert_mismatch_data(
+                        executor,
+                        &expected,
+                        reverter,
+                        InstrStop::Revert,
+                        &return_data,
+                    )
+                {
+                    state.expected_revert = None;
+                    state.expected_revert_failed = true;
+                    return_data = error;
+                } else if self.fuzz_reverter_ignored(executor, state) {
+                    state.expected_revert = None;
+                } else {
                     return Ok(StepOutcome::Failure);
                 }
-                let done = expected.consume_one();
-                state.expected_revert = (!done).then_some(expected);
-                return_data =
-                    SymReturnData::from_concrete_bytes(&mut self.cx, DUMMY_CALL_OUTPUT.to_vec());
             }
-            success = !success;
         } else if !success && !assumed_revert {
             // Like Forge, a failure not consumed here can be the reverter of a pending
             // `vm.expectRevert`.
@@ -861,8 +908,9 @@ impl SymbolicExecutor {
     ) -> Result<StepOutcome, SymbolicError> {
         let pc = state.pc;
         if self.config.loop_bound.is_some() && op == opcode::JUMPDEST {
+            // A path that passes a place again on its way forward is still in the same iteration.
             let visit = (state.depth, state.loops.forks.len());
-            state.loops.jumpdests.insert(state.loop_key(code), visit);
+            state.loops.passed.entry(state.loop_key(code)).or_insert(visit);
         }
         let queued = worklist.len();
         let outcome = self.step(executor, code, state, worklist, used_paths, op)?;
@@ -908,8 +956,8 @@ impl SymbolicExecutor {
     }
 
     /// Returns whether a path may go on after a step at `source_pc`, which it may not when it
-    /// jumped back more than `bound` times, and records the forks in the loop of a path that may
-    /// not.
+    /// repeated a loop more than `bound` times, and records the forks in the loop of a path that
+    /// may not.
     fn take_loop_jump(
         &mut self,
         state: &mut PathState,
@@ -923,16 +971,31 @@ impl SymbolicExecutor {
         let key = state.loop_key(code);
         let loops = &mut state.loops;
         let forks = loops.forks.len();
-        let jumps = loops.jumps.entry(key).or_insert_with_key(|key| {
-            // The first iteration began at the last visit of the destination. The jump ends none if
-            // there was no visit, as when a helper function behind its caller returns.
-            let (first_step, entry_forks) =
-                loops.jumpdests.get(key).copied().unwrap_or((state.depth, forks));
-            LoopJumps { first_step, forks: entry_forks, first_forks: forks, ..Default::default() }
+        // A jump back repeats a loop if the path passed its destination in the current iterations
+        // of the loops around it. A call, which leaves the address after it on the stack, is
+        // recursive if one of its callers, whose keys are prefixes of this one, passed the
+        // destination. Other jumps back reach code that only lies earlier, such as a function, its
+        // caller, or the place where the arms of a branch meet. A loop condition makes them once
+        // more than the loop body, so counting them would drop a path that leaves the loop after
+        // `bound` iterations.
+        let shortest = if key[1..].contains(&(source_pc + 1)) { 1 } else { key.len() };
+        let passed =
+            (shortest..=key.len()).rev().find_map(|len| loops.passed.get(&key[..len]).copied());
+        // The next iteration passes the places after the destination again.
+        if let Some(index) = loops.passed.get_index_of(&key) {
+            loops.passed.truncate(index);
+        }
+        loops.passed.insert(key.clone(), (state.depth, forks));
+        let Some((first_step, last_forks)) = passed else { return true };
+
+        let jumps = loops.jumps.entry(key).or_insert_with(|| LoopJumps {
+            first_step,
+            first_forks: forks,
+            ..Default::default()
         });
         // An iteration in which the path did not fork, as in a loop with a constant number of
         // iterations, adds no paths to bound.
-        if jumps.forks != forks {
+        if last_forks != forks {
             if jumps.count >= bound {
                 let first_step = jumps.first_step;
                 let untaken_arms = loops
@@ -950,7 +1013,6 @@ impl SymbolicExecutor {
                 return false;
             }
             jumps.count += 1;
-            jumps.forks = forks;
         }
         jumps.total += 1;
         if jumps.total > bound {

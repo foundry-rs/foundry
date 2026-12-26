@@ -22,6 +22,7 @@ pub(crate) use loop_merge::LoopMerge;
 const LEGACY_FAILED_UNMODELED: &str =
     "legacy_assertions failed() touches state Forge does not give it";
 const NETWORK_PRECOMPILE_REASON: &str = "network precompile not modeled";
+const EXPECT_REVERT_MISMATCH_REASON: &str = "symbolic vm.expectRevert mismatch data";
 
 #[derive(Debug)]
 struct CallOutcome {
@@ -279,22 +280,16 @@ impl SymbolicExecutor {
                             "ambiguous symbolic vm.expectRevert match",
                         ));
                     } else {
-                        const REASON: &str = "symbolic vm.expectRevert mismatch data";
-                        let return_data = &outcome.state.frame.return_data;
-                        if return_data.len_word.as_const().is_none() {
-                            return Err(SymbolicError::Unsupported(REASON));
-                        }
-                        let retdata = return_data.read_concrete(&mut self.cx, REASON)?.into();
-                        let no_contracts = None;
-                        let known_contracts = executor
-                            .cheatcodes
-                            .map_or(&no_contracts, |cheats| &cheats.config.available_artifacts);
-                        let error = expected
-                            .mismatch_error(reverter, InstrStop::Revert, &retdata, known_contracts)
-                            .flatten()
-                            .ok_or(SymbolicError::Unsupported(REASON))?;
-                        outcome.state.frame.return_data =
-                            SymReturnData::from_concrete_bytes(&mut self.cx, error.abi_encode());
+                        outcome.state.frame.return_data = self
+                            .expected_revert_mismatch_data(
+                                executor,
+                                &expected,
+                                reverter,
+                                InstrStop::Revert,
+                                &outcome.state.frame.return_data,
+                            )?
+                            .ok_or(SymbolicError::Unsupported(EXPECT_REVERT_MISMATCH_REASON))?;
+                        parent.expected_revert_failed = true;
                     }
                 }
                 CallStatus::Revert
@@ -405,6 +400,11 @@ impl SymbolicExecutor {
                     unmet_expected_revert,
                 });
             }
+            // The error of the cheatcode that failed the call is not modeled, so it meets no
+            // reason.
+            if outcome.status == CallStatus::Failure && expected.has_reason() {
+                return Ok(JoinedCallOutcome::Failure(parent));
+            }
             let first_failed_callee = parent.first_failed_callee.clone();
             let reverter = expected.reverted_by(failed_callee, first_failed_callee.as_ref());
             if !self.expected_revert_matches(
@@ -413,6 +413,27 @@ impl SymbolicExecutor {
                 reverter,
                 &outcome.state.frame.return_data,
             )? {
+                // The caller can catch the error of a mismatch. `deployCode` and CREATE pass no
+                // failed callee for a rejected runtime, which Forge does not name a revert.
+                if outcome.status == CallStatus::Revert
+                    && failed_callee.is_some()
+                    && let Ok(Some(return_data)) = self.expected_revert_mismatch_data(
+                        executor,
+                        &expected,
+                        reverter,
+                        InstrStop::Revert,
+                        &outcome.state.frame.return_data,
+                    )
+                {
+                    parent.expected_revert = None;
+                    parent.expected_revert_failed = true;
+                    outcome.state.frame.return_data = return_data;
+                    return Ok(JoinedCallOutcome::Revert { parent, child: outcome.state });
+                }
+                if self.fuzz_reverter_ignored(executor, &parent) {
+                    parent.expected_revert = None;
+                    return Ok(JoinedCallOutcome::Revert { parent, child: outcome.state });
+                }
                 return Ok(JoinedCallOutcome::Failure(parent));
             }
             parent.expected_revert = (!expected.consume_one()).then_some(expected);
@@ -490,11 +511,6 @@ impl SymbolicExecutor {
             let mut state = next.state;
             if budget.used_paths(outcomes.len()) >= path_limit {
                 return Err(SymbolicError::PathLimit(path_limit));
-            }
-            if std::mem::take(&mut state.pending_storage_hook_revert) {
-                budget.record_completion(outcomes.len(), path_limit)?;
-                outcomes.push(CallOutcome { status: CallStatus::Revert, state });
-                continue;
             }
             let completed_paths = budget.used_paths(outcomes.len());
             let _path_span = sequence.then(|| {
@@ -591,6 +607,7 @@ impl SymbolicExecutor {
                                 state.return_data = SymReturnData::empty(&mut self.cx);
                                 self.halted_call_status(executor, sequence, &mut state, op)?
                             }
+                            _ if self.fuzz_reverter_ignored(executor, &state) => CallStatus::Revert,
                             _ => CallStatus::Failure,
                         };
                         outcomes.push(CallOutcome { status, state });

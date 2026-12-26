@@ -1504,13 +1504,28 @@ contract SymbolicLoopBound is Test {
 
     function down(uint256 n) internal pure returns (uint256) {
         if (n == 0) return 0;
-        return down(n - 1);
+        return down(n - 1) + 1;
     }
 
     // A recursive call pushes the same return address again, so the bound still applies.
     /// forge-config: default.symbolic.loop = 2
     function checkLoopBoundLimitsRecursion(uint256 n) public pure {
-        assert(down(n) == 0);
+        assert(down(n) <= 2);
+    }
+
+    // Each condition calls a function for the checked multiplication once more than its loop
+    // iterates. For `n = 5` and `m = 3`, the inner loop iterates twice in the first iteration of
+    // the outer one and not at all in the second.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundIgnoresCallsInNestedConditions(uint256 n, uint256 m) public pure {
+        uint256 i = 1;
+        uint256 pairs;
+        for (; i * i < n; ++i) {
+            for (uint256 j = i; i * j < m; ++j) {
+                ++pairs;
+            }
+        }
+        assert(i != 3 || pairs != 2);
     }
 
     // The loop always runs five times, and no decoded value or checked addition in it can fail. An
@@ -1607,9 +1622,10 @@ contract SymbolicLoopBound is Test {
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 11 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
+Ran 12 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [PASS] checkLoopBound(uint8) ([METRICS])
 [PASS] checkLoopBoundCountsCalleeBranches(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresCallsInNestedConditions(uint256,uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresConstantLoop(uint8[5],uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresEarlierBranch(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInternalCalls(uint256,bool) ([METRICS])
@@ -1619,7 +1635,7 @@ Ran 11 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsCodeBehindSearch(uint256[4]) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedLoop(uint256) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedSearch(uint256) ([METRICS])
-Suite result: FAILED. 4 passed; 7 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 4 passed; 8 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
 }
@@ -6708,9 +6724,20 @@ contract Counter {
     }
 }
 
+contract Deployed {
+    uint256 number;
+
+    constructor(Reverter reverter, uint256 a) {
+        try reverter.f(a) {
+            if (a > 9) number = a;
+        } catch {}
+    }
+}
+
 contract SymbolicFuzzCorpusReverts is Test {
     Reverter reverter;
     Counter counter;
+    uint256 number;
 
     function setUp() public {
         reverter = new Reverter();
@@ -6726,6 +6753,14 @@ contract SymbolicFuzzCorpusReverts is Test {
             assembly {
                 invalid()
             }
+        }
+    }
+
+    function onStoreCheatcodeError(address, bytes32, bytes32, bytes32 newValue) external {
+        if (uint256(newValue) == 9) {
+            try reverter.f(9) {} catch {}
+            vm.expectRevert("expected");
+            reverter.f(9);
         }
     }
 
@@ -6762,10 +6797,36 @@ contract SymbolicFuzzCorpusReverts is Test {
         assertTrue(a != 9);
     }
 
+    // The wrong revert for 9 is ignored, but not that the call succeeds for other inputs.
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_expectRevert(uint256 a) public {
+        vm.expectRevert("expected");
+        reverter.f(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_expectRevertTransfer(uint256 value) public {
+        vm.expectRevert("expected");
+        (bool success,) = address(0xBEEF).call{value: value}("");
+        assertTrue(success);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_expectRevertDeployCode(uint256 a) public {
+        vm.expectRevert("expected");
+        vm.deployCode("SymbolicFuzzCorpusReverts.t.sol:Deployed", abi.encode(reverter, a));
+    }
+
     /// forge-config: default.fuzz.fail_on_revert = false
     function testFuzz_storageHookRevert(uint256 a) public {
         vm.registerSstoreHook(address(counter), this.onStore.selector);
         counter.set(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_ownStorageHookRevert(uint256 a) public {
+        vm.registerSstoreHook(address(this), this.onStore.selector);
+        number = a;
     }
 
     // Forge names the reverting frame, not a halting callback, so the revert is ignored.
@@ -6773,6 +6834,13 @@ contract SymbolicFuzzCorpusReverts is Test {
     function testFuzz_storageHookHalt(uint256 a) public {
         vm.registerSstoreHook(address(counter), this.onStoreHalt.selector);
         counter.set(a);
+    }
+
+    /// forge-config: default.fuzz.fail_on_revert = false
+    function testFuzz_storageHookCheatcodeError(uint256 a) public {
+        vm.registerSstoreHook(address(counter), this.onStoreCheatcodeError.selector);
+        counter.set(a);
+        assertTrue(a != 42);
     }
 
     // The hooked contract, not the callback, is the `vm.assumeNoRevert` reverter.
@@ -6809,9 +6877,16 @@ contract SymbolicFuzzCorpusReverts is Test {
     assert_eq!(status("checkRequire(uint256)"), "pass");
     assert_eq!(status("testFuzz_externalRevert(uint256)"), "pass");
     assert_eq!(status("testFuzz_caughtExternalRevert(uint256)"), "pass");
+    assert_eq!(status("testFuzz_expectRevert(uint256)"), "fail_counterexample");
+    assert_eq!(status("testFuzz_expectRevertTransfer(uint256)"), "fail_counterexample");
+    assert_eq!(status("testFuzz_expectRevertDeployCode(uint256)"), "fail_counterexample");
     assert_eq!(status("testFuzz_storageHookRevert(uint256)"), "fail_counterexample");
     assert_eq!(raw_args("testFuzz_storageHookRevert(uint256)"), "42");
+    assert_eq!(status("testFuzz_ownStorageHookRevert(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_ownStorageHookRevert(uint256)"), "42");
     assert_eq!(status("testFuzz_storageHookHalt(uint256)"), "pass");
+    assert_eq!(status("testFuzz_storageHookCheatcodeError(uint256)"), "fail_counterexample");
+    assert_eq!(raw_args("testFuzz_storageHookCheatcodeError(uint256)"), "42");
     assert_eq!(status("testFuzz_storageHookAssumedRevert(uint256)"), "pass");
 }
 

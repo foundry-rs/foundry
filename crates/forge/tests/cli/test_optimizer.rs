@@ -6178,3 +6178,60 @@ contract CounterTest {{
 "#]]);
     }
 }
+
+// Only a directly called `new Counter` is rewritten. Any other use embeds the contract, so the test
+// must compile again when the implementation changes.
+#[forgetest]
+fn preprocess_indirect_new_dependency(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.solc = Some(foundry_config::SolcReq::Version("0.6.12".parse().unwrap()));
+    });
+    let source = r#"
+pragma solidity 0.6.12;
+contract Counter {
+    constructor() public payable {}
+    function number() external pure returns (uint256) { return 111; }
+}
+"#;
+    prj.add_raw_source("Counter.sol", source);
+    for (name, deployment) in [
+        ("Conditional", "(true ? new Counter : new Counter)()"),
+        ("Direct", "new Counter()"),
+        ("Value", "(new Counter).value(0)()"),
+    ] {
+        prj.add_raw_test(
+            &format!("{name}.t.sol"),
+            &format!(
+                r#"
+pragma solidity 0.6.12;
+import "../src/Counter.sol";
+contract {name}Test {{
+    function test_deploy() external {{
+        require({deployment}.number() == 111, "number changed");
+    }}
+}}
+"#
+            ),
+        );
+    }
+    cmd.arg("test").assert_success();
+
+    // The direct deployment loads the new bytecode without compiling again.
+    prj.add_raw_source("Counter.sol", &source.replace("return 111", "return 222"));
+    cmd.with_no_redact().assert_failure().stdout_eq(str![[r#"
+Compiling 3 files with Solc 0.6.12
+...
+Failing tests:
+Encountered 1 failing test in test/Conditional.t.sol:ConditionalTest
+[FAIL: number changed] test_deploy() (gas: [..])
+
+Encountered 1 failing test in test/Direct.t.sol:DirectTest
+[FAIL: number changed] test_deploy() (gas: [..])
+
+Encountered 1 failing test in test/Value.t.sol:ValueTest
+[FAIL: number changed] test_deploy() (gas: [..])
+
+Encountered a total of 3 failing tests, 0 tests succeeded
+...
+"#]]);
+}

@@ -7,7 +7,7 @@ use alloy_json_abi::{Function, JsonAbi, StateMutability};
 use alloy_network::TransactionBuilder;
 use alloy_primitives::{
     Address, B256, Bytes, I256, Keccak256, U256, U512, address, hex, keccak256,
-    map::{HashMap, HashSet, IndexSet},
+    map::{HashMap, HashSet, IndexMap, IndexSet},
 };
 use alloy_signer::SignerSync;
 use alloy_signer_local::{
@@ -676,6 +676,8 @@ pub struct SymbolicExecutor {
     /// Forge also accepts senders with code. Logs, `vm.accesses`, mocks, and expected calls do not
     /// name the sender. A state diff names it, but the engine does not support state diffs.
     unobserved_sender: Option<Address>,
+    /// The contract of a running fuzz test whose `fail_on_revert` is off.
+    lenient_fuzz_target: Option<Address>,
 }
 
 /// Settings of a running equivalence check.

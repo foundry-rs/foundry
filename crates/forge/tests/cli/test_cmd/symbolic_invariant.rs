@@ -1118,7 +1118,7 @@ contract FinalCheckRunLength is RunLengthBase {
 }
 
 #[forgetest_init]
-fn symbolic_invariant_checks_preserve_storage_hook_registration(prj: _, cmd: _) {
+fn symbolic_invariant_storage_hooks_end_with_check(prj: _, cmd: _) {
     prj.update_config(|config| config.invariant.runs = 0);
 
     prj.add_test(
@@ -1211,14 +1211,16 @@ contract SymbolicInvariantStorageHookRegistration is Test {
         mappingGhost = 3;
     }
 
+    // Checks do not commit cheatcode state, so the hooks that this one registers run neither in
+    // later handler calls nor in `afterInvariant`.
     /// forge-config: default.symbolic.invariant_depth = 2
     /// forge-config: default.invariant.check_interval = 1
     /// forge-config: default.invariant.runs = 1
-    /// forge-config: default.invariant.depth = 1
-    function invariant_hookReplacementPersists() public {
+    /// forge-config: default.invariant.depth = 2
+    function invariant_hookReplacementEnds() public {
         if (target.steps() == 2) {
-            assertEq(ghost, 2);
-            assertEq(mappingGhost, 2);
+            assertEq(ghost, 1);
+            assertEq(mappingGhost, 1);
         }
         hookVm.registerSstoreHook(address(target), this.replacementHook.selector);
         hookVm.registerMappingSstoreHook(
@@ -1227,6 +1229,9 @@ contract SymbolicInvariantStorageHookRegistration is Test {
     }
 
     function afterInvariant() public {
+        target.step(3);
+        assertEq(ghost, 1);
+        assertEq(mappingGhost, 1);
         hookVm.registerSstoreHook(address(target), this.afterInvariantHook.selector);
         hookVm.registerMappingSstoreHook(
             address(mappingTarget), bytes32(0), this.afterInvariantMappingHook.selector
@@ -1239,9 +1244,127 @@ contract SymbolicInvariantStorageHookRegistration is Test {
 "#,
     );
 
-    let result = invariant_result(&mut cmd, "invariant_hookReplacementPersists", true);
+    let result = invariant_result(&mut cmd, "invariant_hookReplacementEnds", true);
     assert_eq!(result["status"], "Success");
     assert_eq!(result["symbolic"]["status"], "pass");
+    assert_eq!(result["kind"]["Invariant"]["calls"], 2);
+}
+
+// An assertion that fails in a storage hook callback fails the handler call, as in concrete
+// invariant campaigns, also when the handler catches the revert of the access. A cheatcode that
+// fails there only reverts the access, and the other inputs of the handler still run.
+#[forgetest_init]
+fn symbolic_invariant_storage_hook_assertion_fails_handler(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 1;
+    });
+
+    prj.add_test(
+        "SymbolicInvariantStorageHookAssertion.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract HookedCounter {
+    uint256 public number;
+
+    function set(uint256 newNumber) external {
+        number = newNumber;
+    }
+}
+
+contract HookedHandler is Test {
+    HookedCounter counter = new HookedCounter();
+    HookedCounter nonceCounter = new HookedCounter();
+    uint256 number;
+    uint256 public last;
+
+    constructor() {
+        vm.registerSstoreHook(address(this), this.onStore.selector);
+        vm.registerSstoreHook(address(counter), this.onCounterStore.selector);
+        vm.registerSstoreHook(address(nonceCounter), this.onNonceCounterStore.selector);
+    }
+
+    function onStore(address, bytes32, bytes32, bytes32 newValue) external pure {
+        assert(uint256(newValue) != 5);
+    }
+
+    function onCounterStore(address, bytes32, bytes32, bytes32 newValue) external pure {
+        vm.assertNotEq(uint256(newValue), 5);
+    }
+
+    function onNonceCounterStore(address, bytes32, bytes32, bytes32 newValue) external {
+        if (uint256(newValue) == 5) {
+            vm.expectRevert("expected");
+            this.failOther();
+        }
+    }
+
+    function failOther() external pure {
+        revert("other");
+    }
+
+    function set(uint256 newNumber) external {
+        number = newNumber;
+    }
+
+    function trySet(uint256 newNumber) external {
+        try counter.set(newNumber) {} catch {}
+    }
+
+    function setNonceCounter(uint256 newNumber) external {
+        nonceCounter.set(newNumber);
+        last = newNumber;
+    }
+}
+
+abstract contract StorageHookAssertion is Test {
+    HookedHandler handler;
+
+    function targetHandler(bytes4 selector) internal {
+        handler = new HookedHandler();
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = selector;
+        targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
+        targetContract(address(handler));
+        targetSender(address(0x1234));
+    }
+
+    function invariant_holds() public view {
+        assertNotEq(handler.last(), 6);
+    }
+}
+
+contract RootStorageHookAssertion is StorageHookAssertion {
+    function setUp() public {
+        targetHandler(HookedHandler.set.selector);
+    }
+}
+
+contract CaughtStorageHookAssertion is StorageHookAssertion {
+    function setUp() public {
+        targetHandler(HookedHandler.trySet.selector);
+    }
+}
+
+contract StorageHookCheatcodeError is StorageHookAssertion {
+    function setUp() public {
+        targetHandler(HookedHandler.setNonceCounter.selector);
+    }
+}
+"#,
+    );
+
+    for contract in [
+        "^RootStorageHookAssertion$",
+        "^CaughtStorageHookAssertion$",
+        "^StorageHookCheatcodeError$",
+    ] {
+        let result =
+            json_result(&mut cmd, symbolic_contract_json(contract), false, "invariant_holds()");
+        assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
+        assert_eq!(result["symbolic"]["replay"]["status"], "confirmed", "{result}");
+    }
 }
 
 #[forgetest_init]
@@ -2051,6 +2174,8 @@ contract MockedValue {
 
 contract SymbolicRevertedCheatcodeEffects is Test {
     MockedValue source;
+    uint256 calls;
+    bool hooked;
     bool broken;
 
     function setUp() public {
@@ -2064,11 +2189,17 @@ contract SymbolicRevertedCheatcodeEffects is Test {
 
     function mockAndRevert() external {
         vm.mockCall(address(source), abi.encodeCall(source.read, ()), abi.encode(uint256(42)));
+        vm.registerSstoreHook(address(this), this.onStore.selector);
         revert("after mock");
     }
 
+    function onStore(address, bytes32, bytes32, bytes32) external {
+        hooked = true;
+    }
+
     function breakIfMocked() external {
-        if (source.read() == 42) broken = true;
+        calls++;
+        if (source.read() == 42 && hooked) broken = true;
     }
 
     /// forge-config: default.symbolic.invariant_depth = 2
@@ -2080,7 +2211,7 @@ contract SymbolicRevertedCheatcodeEffects is Test {
 "#,
     );
 
-    // Concrete confirmation must preserve the mock installed by the reverted handler call.
+    // Concrete confirmation must preserve the mock and hook installed by the reverted handler call.
     let result = invariant_result(&mut cmd, "invariant_notBroken", false);
     assert_eq!(result["status"], "Failure");
     assert_eq!(result["symbolic"]["status"], "fail_counterexample", "{result}");
