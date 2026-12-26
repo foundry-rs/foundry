@@ -29,6 +29,7 @@ impl SymbolicExecutor {
             equivalence_side_a_calls: None,
             loop_merge: LoopMerge::default(),
             cut_loops: Vec::new(),
+            loop_fork_check_time: Duration::ZERO,
             unwritten_storage_counterexample: None,
             unobserved_sender: None,
             lenient_fuzz_target: None,
@@ -54,6 +55,7 @@ impl SymbolicExecutor {
         self.stateless_retry_safe = true;
         self.loop_merge.reset();
         self.cut_loops.clear();
+        self.loop_fork_check_time = Duration::ZERO;
         self.equivalence_side_a_calls = None;
         self.unwritten_storage_counterexample = None;
         self.lenient_fuzz_target = None;
@@ -105,12 +107,17 @@ impl SymbolicExecutor {
         self.solver.check_available()
     }
 
-    /// Returns the deadline one configured timeout from now, if a timeout is configured.
-    pub(super) fn timeout_deadline(&self) -> Option<Instant> {
+    /// Returns the configured timeout, if there is one.
+    pub(super) fn timeout(&self) -> Option<Duration> {
         self.config
             .timeout
             .filter(|seconds| *seconds > 0)
-            .map(|seconds| Instant::now() + Duration::from_secs(seconds.into()))
+            .map(|seconds| Duration::from_secs(seconds.into()))
+    }
+
+    /// Returns the deadline one configured timeout from now, if a timeout is configured.
+    pub(super) fn timeout_deadline(&self) -> Option<Instant> {
+        self.timeout().map(|timeout| Instant::now() + timeout)
     }
 
     pub(super) fn check_timeout(&self) -> Result<(), SymbolicError> {

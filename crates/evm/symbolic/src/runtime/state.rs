@@ -14,7 +14,10 @@ use foundry_evm::{
     },
     inspectors::cheatcodes::{Error, ExpectedCallType, StorageHook, expect_revert_mismatch},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 const MAX_BOUND_ANALYSIS_VISITS: usize = 256;
 
@@ -2931,9 +2934,9 @@ impl PathState {
         // Each account's balance and nonce writes are recorded again as one net change, so an
         // enclosing replay keeps this replay's saturation. A change that leaves the value as it is
         // matters only if an enclosing replay may set that value, which takes an absolute write or
-        // an earlier restore.
-        let restored_before =
-            self.persistent_writes.iter().any(|write| matches!(write, PersistentWrite::Restore));
+        // an earlier restore. No replay encloses one in the root frame.
+        let restored_before = self.call_depth > 0
+            && self.persistent_writes.iter().any(|write| matches!(write, PersistentWrite::Restore));
         for (address, writes) in balance_writes {
             let reverted = self.world.balance_word_for_address(cx, executor, address)?;
             let zero = SymExpr::zero(cx);
@@ -3918,10 +3921,20 @@ impl PathLoops {
 /// What the paths that went on from a fork ran before their call ended.
 #[derive(Debug, Default)]
 pub(crate) struct ForkCoverage {
+    /// Number of the paths that are known to be feasible.
+    pub(crate) feasible: usize,
+    /// The constraints of each path whose feasibility the solver has not decided.
+    pub(crate) undecided: Vec<Vec<SymBoolExpr>>,
     /// Whether one of them completed the call without reverting.
     completed: bool,
     /// The last step at which one of them took each arm of a `JUMPI`.
     arms: HashMap<(usize, bool), usize>,
+}
+
+impl ForkCoverage {
+    pub(crate) fn new(feasible: usize, undecided: Vec<Vec<SymBoolExpr>>) -> Self {
+        Self { feasible, undecided, ..Default::default() }
+    }
 }
 
 /// A path that `symbolic.loop` dropped.
@@ -3954,8 +3967,8 @@ pub(crate) struct LoopJumps {
     /// The step at which the path entered the loop.
     pub(crate) first_step: usize,
     pub(crate) total: u32,
-    /// Jumps that count against `symbolic.loop`.
-    pub(crate) count: u32,
+    /// The path's `forks` in each iteration that counts against `symbolic.loop`.
+    pub(crate) counted: Vec<Range<usize>>,
     /// Number of the path's `forks` at the first jump.
     pub(crate) first_forks: usize,
     /// Number of the path's `forks` at the last jump beyond `symbolic.loop`.
