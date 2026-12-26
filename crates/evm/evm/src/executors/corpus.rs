@@ -804,16 +804,18 @@ pub struct DynamicTargetCtx<'a> {
 }
 
 impl DynamicTargetCtx<'_> {
-    /// Adds the contracts created in `state_changeset` to `fuzzed_contracts`, and their addresses
-    /// to `created`.
-    pub(crate) fn collect_created(
+    /// Adds the contracts that the last call of `executor`, with `state_changeset`, created or
+    /// touched to `fuzzed_contracts`, and their addresses to `created`.
+    pub(crate) fn collect_created<FEN: FoundryEvmNetwork>(
         &self,
+        executor: &Executor<FEN>,
         fuzzed_contracts: &FuzzRunIdentifiedContracts,
         state_changeset: &PendingState,
         created: &mut Vec<Address>,
     ) -> eyre::Result<()> {
         fuzzed_contracts.collect_created_contracts(
             state_changeset.account_changes(),
+            |code_hash| executor.backend().code_by_hash(code_hash),
             self.project_contracts,
             self.setup_contracts,
             self.artifact_filters,
@@ -822,9 +824,10 @@ impl DynamicTargetCtx<'_> {
     }
 }
 
-/// Registers contracts created by the last tx so subsequent txs in the same replayed sequence
-/// can target them.
-pub(crate) fn register_replay_created(
+/// Registers contracts created or touched by the last tx so subsequent txs in the same replayed
+/// sequence can target them.
+pub(crate) fn register_replay_created<FEN: FoundryEvmNetwork>(
+    executor: &Executor<FEN>,
     state_changeset: &PendingState,
     dynamic: Option<&DynamicTargetCtx<'_>>,
     fuzzed_contracts: Option<&FuzzRunIdentifiedContracts>,
@@ -833,10 +836,12 @@ pub(crate) fn register_replay_created(
     let (Some(dynamic), Some(fuzzed_contracts)) = (dynamic, fuzzed_contracts) else {
         return;
     };
-    // A created contract is collected again by every later call that touches it. Record each
-    // address once, so clearing a suffix of `created` never drops a target an earlier call made.
+    // A contract is collected again by a later call that changes its code. Record each address
+    // once, so clearing a suffix of `created` never drops a target an earlier call made.
     let mut collected = Vec::new();
-    if let Err(error) = dynamic.collect_created(fuzzed_contracts, state_changeset, &mut collected) {
+    if let Err(error) =
+        dynamic.collect_created(executor, fuzzed_contracts, state_changeset, &mut collected)
+    {
         warn!(target: "corpus", "{error}");
     }
     for address in collected {
@@ -1005,6 +1010,7 @@ fn replay_call<FEN: FoundryEvmNetwork>(
     }
     if kind == CampaignCallKind::Accepted {
         register_replay_created(
+            executor,
             &result.state_changeset,
             target.dynamic,
             target.fuzzed_contracts,
