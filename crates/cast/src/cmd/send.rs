@@ -49,7 +49,7 @@ pub struct SendTxArgs {
     #[arg(value_parser = NameOrAddress::from_str)]
     to: Option<NameOrAddress>,
 
-    /// The signature of the function to call.
+    /// The signature of the function to call, or raw `0x`-prefixed calldata (used without `ARGS`).
     sig: Option<String>,
 
     /// The arguments of the function to call.
