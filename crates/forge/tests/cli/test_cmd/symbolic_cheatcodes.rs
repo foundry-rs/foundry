@@ -6833,6 +6833,11 @@ Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
             "checkSvmReplayFindsValues",
         ])
         .assert_failure()
+        .stderr_eq(str![[r#"
+...
+Warning: Skipping regression test for checkSvmReplayFindsValues(): a Solidity test cannot give `svm.*` and `vm.random*` calls their recorded values; use `--replay-symbolic-artifact [..]`
+...
+"#]])
         .get_output()
         .stdout
         .clone();
@@ -6851,14 +6856,6 @@ Suite result: FAILED. 0 passed; 6 failed; 0 skipped; [ELAPSED]
         .stdout_eq(str![[r#"
 ...
 [FAIL: panic: assertion failed (0x01); counterexample: 		sender=0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38 addr=0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496 calldata=0x9bdeff27 args=[]] checkSvmReplayFindsValues() ([GAS])
-...
-"#]]);
-    cmd.forge_fuse()
-        .args(["test", "--match-test", "test_regression_checkSvmReplayFindsValues_symbolic"])
-        .assert_failure()
-        .stdout_eq(str![[r#"
-...
-[FAIL: panic: assertion failed (0x01)] test_regression_checkSvmReplayFindsValues_symbolic() ([GAS])
 ...
 "#]]);
 
@@ -7007,7 +7004,7 @@ Suite result: FAILED. 1 passed; 7 failed; 0 skipped; [ELAPSED]
         .assert_failure()
         .stderr_eq(str![[r#"
 ...
-Warning: Skipping regression test for checkRandomAndHelper(): a Solidity test cannot choose the values of `vm.random*` calls
+Warning: Skipping regression test for checkRandomAndHelper(): a Solidity test cannot give `svm.*` and `vm.random*` calls their recorded values; use `--replay-symbolic-artifact [..]`
 ...
 "#]])
         .get_output()

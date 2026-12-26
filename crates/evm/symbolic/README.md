@@ -1170,12 +1170,11 @@ compared after a cheatcode write through another symbolic address.
 Concrete replay answers each helper call with the return data that the solver
 model gives it, in call order. As in the symbolic run, a helper call then counts as
 a cheatcode call, which leaves a pending `vm.prank` or expectation to the next
-call. The counterexample records this data as `svm_returns` in the JSON result, the
-replay artifact, and the generated regression test, which answers the calls with
-`vm.mockCalls`, so there a helper call uses up a pending `vm.prank`. If a replay
-makes more helper calls than the failing path did, or its storage does not fit the
-recorded `snapshotStorage` ids, Forge does not confirm the counterexample. Replay
-answers helper calls by position and does not check which helper a call names.
+call. The counterexample records this data as `svm_returns` in the JSON result and
+the replay artifact. If a replay makes more helper calls than the failing path did,
+or its storage does not fit the recorded `snapshotStorage` ids, Forge does not
+confirm the counterexample. Replay answers helper calls by position and does not
+check which helper a call names.
 Symbolic invariant replay does not answer helper calls yet, so an invariant
 counterexample that uses them reports incomplete.
 
@@ -1183,8 +1182,10 @@ Forge also treats the `vm.random*` cheatcodes as symbolic value creators when
 running symbolically. Dynamic byte and string creators use the same dynamic ABI
 bounds as function arguments. Replay of a single-call counterexample answers these
 calls too, from `random_returns`, and rejects a value that the call could not draw.
-`--emit-regression` skips such counterexamples with a warning, since a Solidity test
-cannot choose the values.
+
+`--emit-regression` skips counterexamples with helper or `vm.random*` values and prints
+a warning, since a Solidity test cannot answer these calls without other effects. Their
+artifacts replay with `--replay-symbolic-artifact`.
 
 ## How It Works
 

@@ -8,7 +8,6 @@ use eyre::{Result, bail};
 use foundry_common::{TestFunctionExt, contracts::ContractsByArtifact, fs, sh_warn};
 use foundry_config::Config;
 use foundry_evm::constants::CALLER;
-use foundry_evm_symbolic::SYMBOLIC_VM_COMPAT_ADDRESS;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
@@ -59,11 +58,17 @@ pub(crate) fn emit_symbolic_regressions(
             )?;
             continue;
         }
-        if artifact.calls.iter().any(|call| !call.random_returns.is_empty()) {
+        // A mocked `svm.*` call is an ordinary call, which uses up a pending prank or expectation.
+        if artifact
+            .calls
+            .iter()
+            .any(|call| !call.svm_returns.is_empty() || !call.random_returns.is_empty())
+        {
             sh_warn!(
-                "Skipping regression test for {}: a Solidity test cannot choose the values of \
-                 `vm.random*` calls",
-                artifact.test.test
+                "Skipping regression test for {}: a Solidity test cannot give `svm.*` and \
+                 `vm.random*` calls their recorded values; use `--replay-symbolic-artifact {}`",
+                artifact.test.test,
+                artifact_ref.path.display()
             )?;
             continue;
         }
@@ -255,12 +260,6 @@ fn plan_symbolic_regression(
     writeln!(contents)?;
     writeln!(contents, "interface {vm_interface} {{")?;
     writeln!(contents, "    function deal(address who, uint256 newBalance) external;")?;
-    if artifact.calls.iter().any(|call| !call.svm_returns.is_empty()) {
-        writeln!(
-            contents,
-            "    function mockCalls(address callee, bytes calldata data, bytes[] calldata returnData) external;"
-        )?;
-    }
     if artifact.calls.iter().any(|call| call.gas_price.is_some()) {
         writeln!(contents, "    function nextCallGasPrice(uint256 newGasPrice) external;")?;
     }
@@ -454,22 +453,6 @@ fn write_call(
                 u256_literal(value)
             )?;
         }
-    }
-    if !call.svm_returns.is_empty() {
-        writeln!(out, "        {{")?;
-        writeln!(
-            out,
-            "            bytes[] memory svmReturns = new bytes[]({});",
-            call.svm_returns.len()
-        )?;
-        for (index, data) in call.svm_returns.iter().enumerate() {
-            writeln!(out, "            svmReturns[{index}] = hex\"{}\";", hex::encode(data))?;
-        }
-        writeln!(
-            out,
-            "            __foundrySymbolicVm.mockCalls({SYMBOLIC_VM_COMPAT_ADDRESS}, \"\", svmReturns);"
-        )?;
-        writeln!(out, "        }}")?;
     }
     // The call reads its fuzzed gas price where the campaign sets it, below `vm.txGasPrice`
     // overrides, and the previous price is restored once it returns.
