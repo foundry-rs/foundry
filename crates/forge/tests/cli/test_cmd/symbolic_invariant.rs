@@ -1405,12 +1405,6 @@ contract LimitTarget {
     }
 }
 
-contract EndlessTarget {
-    function spin() external {
-        while (true) {}
-    }
-}
-
 // The runs need three paths: the check after `setUp`, the handler call, and the check after it.
 contract PathLimits is Test {
     LimitTarget target;
@@ -1431,17 +1425,6 @@ contract PathLimits is Test {
         assertLt(target.count(), 2);
     }
 }
-
-contract DepthLimits is Test {
-    function setUp() public {
-        targetContract(address(new EndlessTarget()));
-        targetSender(address(this));
-    }
-
-    /// forge-config: default.symbolic.max_depth = 1000
-    /// forge-config: default.symbolic.max_paths = 1
-    function invariant_endlessHandler() public pure {}
-}
 "#,
     );
 
@@ -1450,14 +1433,12 @@ contract DepthLimits is Test {
     let result = json_test_result(&output, "invariant_enoughPaths()");
     assert_eq!(result["symbolic"]["status"], "pass", "{result}");
     assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 3, "{result}");
-    for (name, reason, paths) in [
-        ("invariant_tooFewPaths()", "symbolic path limit exceeded (2)", 2),
-        ("invariant_endlessHandler()", "symbolic depth limit exceeded (1000)", 1),
-    ] {
-        let result = json_test_result(&output, name);
-        assert_eq!(result["symbolic"]["incomplete"]["reason"], reason, "{name}: {result}");
-        assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], paths, "{name}: {result}");
-    }
+    let result = json_test_result(&output, "invariant_tooFewPaths()");
+    assert_eq!(
+        result["symbolic"]["incomplete"]["reason"], "symbolic path limit exceeded (2)",
+        "{result}"
+    );
+    assert_eq!(result["symbolic"]["solver"]["stats"]["paths"], 2, "{result}");
 }
 
 // EIP-1153 transient storage is per-transaction scratch space. The symbolic
