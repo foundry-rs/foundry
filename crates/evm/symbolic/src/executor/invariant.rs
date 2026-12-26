@@ -292,6 +292,8 @@ impl SymbolicExecutor {
         let code = state.world.extcode(&mut self.cx, executor, code_address)?;
         state.call_depth = 0;
         state.call_depth_base = 0;
+        // Like a nested call, each sequence call has the full loop bound.
+        state.loops = PathLoops::default();
         state.assertion_failed = false;
         state.state_snapshot_failure = false;
         // Like Forge, a `vm.assumeNoRevert` ends with the root call.

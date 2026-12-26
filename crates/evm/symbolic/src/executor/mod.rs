@@ -92,7 +92,7 @@ impl CallPathBudget<'_> {
         path_limit: usize,
     ) -> Result<(), SymbolicError> {
         if self.used_paths(outcomes_len) >= path_limit {
-            return Err(SymbolicError::CallPathLimit);
+            return Err(SymbolicError::PathLimit(path_limit));
         }
         if let Self::Sequence(completed_paths) = self {
             **completed_paths += 1;
@@ -489,7 +489,7 @@ impl SymbolicExecutor {
             }
             let mut state = next.state;
             if budget.used_paths(outcomes.len()) >= path_limit {
-                return Err(SymbolicError::CallPathLimit);
+                return Err(SymbolicError::PathLimit(path_limit));
             }
             if std::mem::take(&mut state.pending_storage_hook_revert) {
                 budget.record_completion(outcomes.len(), path_limit)?;
@@ -551,7 +551,7 @@ impl SymbolicExecutor {
                     Some(op) => {
                         let _step_span = sequence
                             .then(|| trace_span!("symbolic_step", pc = state.pc, op).entered());
-                        self.step(
+                        self.bounded_step(
                             executor,
                             code,
                             &mut state,
@@ -582,9 +582,11 @@ impl SymbolicExecutor {
                                 self.successful_call_status(executor, sequence, &mut state)?
                             }
                             StepOutcome::Revert => {
+                                state.loops.leave(false);
                                 Self::failed_call_status(sequence, &state, CallStatus::Revert)
                             }
                             StepOutcome::ExceptionalHalt => {
+                                state.loops.leave(false);
                                 // An exceptional halt returns no output.
                                 state.return_data = SymReturnData::empty(&mut self.cx);
                                 self.halted_call_status(executor, sequence, &mut state, op)?
@@ -630,6 +632,7 @@ impl SymbolicExecutor {
         sequence: bool,
         state: &mut PathState,
     ) -> Result<CallStatus, SymbolicError> {
+        state.loops.leave(true);
         if self.equivalence.is_some()
             || !sequence
             // Forge decodes any normal return from `failed()`, even after a caught assertion.

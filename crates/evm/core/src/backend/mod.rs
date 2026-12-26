@@ -419,6 +419,12 @@ impl<FEN: FoundryEvmNetwork> Backend<FEN> {
         self.lifecycle.restore_persistent_warmth(warmth);
     }
 
+    /// Adds what the transaction around an isolated call loaded before the call, see
+    /// [`ExecutionLifecycle::record_loaded`].
+    pub fn record_loaded(&mut self, loaded: Vec<(Address, Vec<U256>)>) {
+        self.lifecycle.record_loaded(loaded);
+    }
+
     /// Executes `tx` over the active context with `inspector` and accepts its state.
     pub fn inspect_commit<'a>(
         &mut self,
