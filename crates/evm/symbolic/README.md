@@ -1172,18 +1172,33 @@ default lengths as test parameters. The fallback bytes are cut to fit
 calldata does not fit, or an ABI type that symbolic calldata does not support
 makes the result incomplete.
 
-Concrete replay answers each helper call with the return data that the solver
-model gives it, in call order. The counterexample records this data as
-`svm_returns` in the JSON result, the replay artifact, and the generated
-regression test. If a replay makes more helper calls than the failing path did,
-Forge does not confirm the counterexample. Replay answers helper calls by
-position and does not check which helper a call names. Symbolic invariant replay
-does not answer helper calls yet, so an invariant counterexample that uses them
-reports incomplete.
+`snapshotStorage` returns an id that names the storage of an account: two ids of the
+same account are equal exactly when every slot holds the same value at both calls.
+The ids of two accounts always differ. The result is incomplete for a symbolic
+target, unless the test created the contract there. It is also incomplete if
+arbitrary storage was written between two snapshots or was marked with `overwrite`,
+if the account was created between them, and if a contract at a symbolic address is
+compared after a cheatcode write through another symbolic address.
 
-Forge also treats several `vm.random*` cheatcodes as symbolic value creators when
+Concrete replay answers each helper call with the return data that the solver
+model gives it, in call order. As in the symbolic run, a helper call then counts as
+a cheatcode call, which leaves a pending `vm.prank` or expectation to the next
+call. The counterexample records this data as `svm_returns` in the JSON result and
+the replay artifact. If a replay makes more helper calls than the failing path did,
+or its storage does not fit the recorded `snapshotStorage` ids, Forge does not
+confirm the counterexample. Replay answers helper calls by position and does not
+check which helper a call names.
+Symbolic invariant replay does not answer helper calls yet, so an invariant
+counterexample that uses them reports incomplete.
+
+Forge also treats the `vm.random*` cheatcodes as symbolic value creators when
 running symbolically. Dynamic byte and string creators use the same dynamic ABI
-bounds as function arguments.
+bounds as function arguments. Replay of a single-call counterexample answers these
+calls too, from `random_returns`, and rejects a value that the call could not draw.
+
+`--emit-regression` skips counterexamples with helper or `vm.random*` values and prints
+a warning, since a Solidity test cannot answer these calls without other effects. Their
+artifacts replay with `--replay-symbolic-artifact`.
 
 ## How It Works
 

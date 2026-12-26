@@ -165,6 +165,9 @@ pub fn symbolic_vm_selectors() -> impl Iterator<Item = [u8; 4]> {
         .filter(|selector| SymbolicVmCheatcode::from_selector(*selector).is_some())
 }
 
+/// The selector of the `svm.snapshotStorage` helper.
+pub const SNAPSHOT_STORAGE_SELECTOR: [u8; 4] = SymbolicVm::snapshotStorageCall::SELECTOR;
+
 /// Returns whether concrete revert data from a `check*` or `prove*` test call is a failure that
 /// symbolic execution reports instead of pruning: an assertion failure or a `CheatcodeError`, such
 /// as an unmet `vm.expectRevert`.
@@ -217,6 +220,8 @@ pub enum SymbolicRunResult {
         calldata: Bytes,
         /// Return data of each `svm.*` helper call on the failing path, in call order.
         svm_returns: Vec<Bytes>,
+        /// Return data of each `vm.random*` call on the failing path, in call order.
+        random_returns: Vec<Bytes>,
         /// Pc in the test contract of the memory access beyond `memory_limit` or the host word
         /// that halted the failing path. Concrete execution may charge gas for that access first
         /// and run out of gas there.
