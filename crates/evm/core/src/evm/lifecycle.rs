@@ -1385,12 +1385,16 @@ impl<F: FoundryEvmFactory> ExecutionLifecycle<F> {
         context.created.extend(persistent_created);
         let created = context.created.clone();
         // A selected context resumes with its own warmth from this
-        // transaction, and a rolled one warms every account the running transaction loaded, with
-        // slots for created and persistent accounts. Persistent accounts keep their warmth.
+        // transaction, and a rolled one keeps every account warm that was, with slots for created
+        // accounts. Loaded accounts can be cold, such as those that only the transaction around an
+        // isolated call accessed. Persistent accounts keep their warmth.
         let mut warm = mem::take(&mut context.warm);
         if carry {
-            for (address, slots) in &source_loaded {
-                warm.entry(*address).or_default().extend(slots);
+            for (address, slots) in &source_warm {
+                let warm = warm.entry(*address).or_default();
+                if created.contains_key(address) {
+                    warm.extend(slots);
+                }
             }
         }
         self.switch_slots.clear();

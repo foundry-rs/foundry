@@ -9627,6 +9627,7 @@ interface Vm {
     function revertToState(uint256 snapshotId) external returns (bool);
     function copyStorage(address from, address to) external;
     function load(address target, bytes32 slot) external view returns (bytes32);
+    function getNonce(address account) external view returns (uint64);
 }
 
 contract Value {
@@ -9712,6 +9713,34 @@ contract IsolatedCopyTest {
     function testRestoreAndCopy() public copies {
         this.restoreAndCopy();
     }
+
+    function balanceCost(address account) internal view returns (uint256 cost) {
+        assembly {
+            cost := gas()
+            pop(balance(account))
+            cost := sub(cost, gas())
+        }
+    }
+
+    function rollTwice() external {
+        vm.rollFork(1);
+        uint256 cost = balanceCost(address(0xBEEF));
+        vm.rollFork(2);
+        require(balanceCost(address(0xCAFE)) == cost, "warmed by the second roll");
+    }
+
+    // An isolated call pays for what only the test accessed, also after several rolls.
+    function testRollTwice() public {
+        balanceCost(address(0xBEEF));
+        balanceCost(address(0xCAFE));
+        this.rollTwice();
+    }
+
+    function testRollKeepsColdAccount() public {
+        vm.getNonce(address(0xBEEF));
+        vm.rollFork(1);
+        require(balanceCost(address(0xBEEF)) == balanceCost(address(0xCAFE)), "warmed by the roll");
+    }
 }
 "#
         .replace("<url>", &handle.http_endpoint()),
@@ -9723,6 +9752,8 @@ contract IsolatedCopyTest {
 [PASS] testCopyPersistentOnOtherFork() ([GAS])
 [PASS] testRestoreAndCopy() ([GAS])
 [PASS] testRollAndCopyPersistent() ([GAS])
+[PASS] testRollKeepsColdAccount() ([GAS])
+[PASS] testRollTwice() ([GAS])
 [PASS] testSwitchAndCopy() ([GAS])
 ...
 "#]];
