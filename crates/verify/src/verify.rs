@@ -18,7 +18,7 @@ use foundry_cli::{
     opts::{EtherscanOpts, RpcOpts},
     utils::{self, LoadConfig},
 };
-use foundry_common::{ContractsByArtifact, compile::ProjectCompiler};
+use foundry_common::{ContractsByArtifact, compile::ProjectCompiler, has_metadata_hash};
 use foundry_compilers::{SVM_BUILD, artifacts::EvmVersion, info::ContractInfo, svm_untagged};
 use foundry_config::{
     Chain, Config, NamedChain,
@@ -414,6 +414,13 @@ pub struct VerifyArgs {
     #[arg(long, help_heading = "Compiler options")]
     pub no_auto_detect: bool,
 
+    /// Disable dynamic test linking when finding the contract by its deployed code.
+    ///
+    /// Use this when the project is built with `--no-dynamic-test-linking`, so the lookup reuses
+    /// that build cache.
+    #[arg(long, help_heading = "Compiler options")]
+    pub no_dynamic_test_linking: bool,
+
     /// Specify the solc version, path, or executable name on `PATH` to build with.
     ///
     /// Valid values are in the format `x.y.z`, `solc:x.y.z`, `path/to/solc`, or `solc`.
@@ -531,6 +538,10 @@ impl FigmentProvider for VerifyArgs {
 
         if self.no_auto_detect {
             dict.insert("auto_detect_solc".to_string(), Value::serialize(false)?);
+        }
+
+        if self.no_dynamic_test_linking {
+            dict.insert("dynamic_test_linking".to_string(), Value::serialize(false)?);
         }
 
         if let Some(ref solc) = self.use_solc {
@@ -978,14 +989,41 @@ impl VerifyArgs {
             let provider = utils::get_provider(&config)?;
             let code = provider.get_code_at(self.address).await?;
 
-            let output = ProjectCompiler::new().quiet(true).compile(&project)?;
-            let contracts = ContractsByArtifact::new(
-                output.artifact_ids().map(|(id, artifact)| (id, artifact.clone().into())),
-            );
-
-            let Some((artifact_id, _)) =
-                contracts.find_by_deployed_code_exact_unambiguous(&code)?
-            else {
+            // Match the build's dynamic test linking so the build cache stays valid. It rewrites
+            // test contracts, so a contract that embeds one is only found by a native compile,
+            // which runs only when the first lookup has no unique exact match. Without a metadata
+            // hash, an exact match does not identify the source, so only the native lookup can
+            // report ambiguity.
+            let mut found = None;
+            let first_pass = config.dynamic_test_linking && has_metadata_hash(&code);
+            for dynamic_test_linking in [first_pass, false] {
+                let output = ProjectCompiler::new()
+                    .quiet(true)
+                    .bail(!dynamic_test_linking)
+                    .dynamic_test_linking(dynamic_test_linking)
+                    .compile(&project)?;
+                // Rewritten sources can fail where native ones compile, such as on old solc.
+                if dynamic_test_linking && output.has_compiler_errors() {
+                    continue;
+                }
+                let contracts = ContractsByArtifact::new(
+                    output.artifact_ids().map(|(id, artifact)| (id, artifact.clone().into())),
+                );
+                if !dynamic_test_linking {
+                    found = contracts
+                        .find_by_deployed_code_exact_unambiguous(&code)?
+                        .map(|(id, _)| id.clone());
+                    break;
+                }
+                // Trust only an exact match here: a match without metadata could be a copy of a
+                // test contract that dynamic linking rewrote.
+                found =
+                    contracts.find_by_deployed_code_exact_unique(&code).map(|(id, _)| id.clone());
+                if found.is_some() {
+                    break;
+                }
+            }
+            let Some(artifact_id) = found else {
                 eyre::bail!(format!(
                     "Bytecode at {} does not match any local contracts",
                     self.address
