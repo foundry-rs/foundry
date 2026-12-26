@@ -1053,9 +1053,6 @@ impl SymbolicExecutor {
         let mut frontier = vec![initial];
         for depth in 0..input.depth {
             self.check_timeout()?;
-            if !reaches_new_target && self.deferred_incomplete.is_none() {
-                *explored_depth = depth;
-            }
             // A run can also end here. Longer runs do not make its final checks, so the paths of
             // these checks do not continue the sequences.
             if depth >= input.min_depth {
@@ -1085,6 +1082,9 @@ impl SymbolicExecutor {
                         }
                     }
                 }
+            }
+            if !reaches_new_target && self.deferred_incomplete().is_none() {
+                *explored_depth = depth;
             }
             let mut next_frontier = Vec::new();
             for sequence in frontier {

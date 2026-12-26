@@ -1438,6 +1438,21 @@ contract PathLimits is Test {
     }
 }
 
+// A run may end after one call, and the fourth path checks its end.
+contract RunEndLimits is Test {
+    function setUp() public {
+        targetContract(address(new LimitTarget()));
+        targetSender(address(this));
+    }
+
+    /// forge-config: default.invariant.depth_mode = "random"
+    /// forge-config: default.symbolic.max_paths = 3
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_tooFewPathsForRunEnd() public pure {}
+
+    function afterInvariant() public pure {}
+}
+
 contract DepthLimits is Test {
     function setUp() public {
         targetContract(address(new EndlessTarget()));
@@ -1462,6 +1477,7 @@ contract DepthLimits is Test {
             "symbolic path limit exceeded (3) after fully exploring invariant depth 1",
             3,
         ),
+        ("invariant_tooFewPathsForRunEnd()", "symbolic path limit exceeded (3)", 3),
         ("invariant_endlessHandler()", "symbolic depth limit exceeded (1000)", 1),
     ] {
         let result = json_test_result(&output, name);
