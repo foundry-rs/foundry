@@ -2978,7 +2978,8 @@ Warning: Counterexample artifact: [..]
 
 "#]]);
 
-    // An invariant whose campaign passes gets no warning if its symbolic run is incomplete.
+    // An invariant whose campaign passes gets no warning if its symbolic run is incomplete, here
+    // for lack of target senders.
     prj.add_test(
         "SymbolicDefaultInvariantLengths.t.sol",
         r#"
@@ -2986,9 +2987,11 @@ import "forge-std/Test.sol";
 
 contract MemoHandler {
     uint256 public length;
+    address sender;
 
     function set(bytes calldata memo) external {
         length = memo.length;
+        sender = msg.sender;
     }
 }
 
