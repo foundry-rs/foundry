@@ -647,7 +647,8 @@ impl SymbolicExecutor {
         }
         child.world.mark_current_transaction_created(&mut self.cx, executor, created)?;
         child.world.set_nonce(created, 1);
-        child.world.transfer(&mut self.cx, executor, creator, created, value, false)?;
+        child.world.transfer(&mut self.cx, executor, creator, created, value.clone(), false)?;
+        self.log_transfer(executor, &mut child, creator, created, value)?;
 
         let outcomes = self.execute_external_call(executor, child, &initcode, used_paths)?;
         if outcomes.is_empty() {
@@ -920,10 +921,10 @@ impl SymbolicExecutor {
     /// `vm.revokePersistent` fork the same way, since they would otherwise write an empty
     /// representative account. A call, CREATE, or `vm.deployCode` that writes the pranked
     /// caller's account state forks a free sender over the known accounts, and a call to a word
-    /// another cheatcode aliased forks it over the precompiles. `vm.deal` and the rest of a
-    /// `vm.store` write each account under a guard instead. A word written that way is decided
-    /// only once a call targets it, a pranked call or CREATE takes it as caller or origin, or a
-    /// cheatcode other than these writes and their reads takes it.
+    /// another cheatcode aliased forks it over the precompiles and Forge's console. `vm.deal` and
+    /// the rest of a `vm.store` write each account under a guard instead. A word written that way
+    /// is decided only once a call targets it, a pranked call or CREATE takes it as caller or
+    /// origin, or a cheatcode other than these writes and their reads takes it.
     pub(super) fn free_address_write_targets(
         &mut self,
         executor: &ExecutorView<'_>,
@@ -965,16 +966,29 @@ impl SymbolicExecutor {
                     .collect::<Vec<_>>();
                 words = self.known_guarded_words(executor, state, &pranked, words, true);
                 // An alias without code, guarded or not, stands for an empty account, which a
-                // precompile nothing touched yet differs from only once a call runs it. An
-                // equivalence check abstracts calls to unknown code, precompiles included.
+                // precompile nothing touched yet differs from only once a call runs it. Forge's
+                // console answers a CALL or STATICCALL whatever code its address has, and no hash
+                // is assumed to name it. An equivalence check abstracts calls to unknown code,
+                // precompiles included.
                 if let Some(canonical_target) = canonical_target
                     && self.equivalence.is_none()
                     && state.world.has_alias(&canonical_target)
-                    && !state.world.alias_has_code(&canonical_target)
                 {
                     let address = canonical_target.clone().address_operand(&mut self.cx);
-                    if state.constrained_word(&mut self.cx, &address).is_none() {
-                        words.push((canonical_target, executor.precompile_addresses.clone()));
+                    let mut candidates = if state.world.alias_has_code(&canonical_target) {
+                        Vec::new()
+                    } else {
+                        executor.precompile_addresses.clone()
+                    };
+                    if matches!(kind, CallKind::Call | CallKind::StaticCall)
+                        && address.address_keccak().is_none()
+                    {
+                        candidates.push(HARDHAT_CONSOLE_ADDRESS);
+                    }
+                    if !candidates.is_empty()
+                        && state.constrained_word(&mut self.cx, &address).is_none()
+                    {
+                        words.push((canonical_target, candidates));
                     }
                 }
                 let (writes_caller, writes_origin) = prank_writes.unwrap_or((false, false));
@@ -3642,6 +3656,7 @@ impl SymbolicExecutor {
                 Ok(SymReturnData::from_words(&mut self.cx, vec![value]))
             }
             SymbolicVmCheatcode::CreateBytes | SymbolicVmCheatcode::CreateString => {
+                self.cx.used_default_length = true;
                 let bytes =
                     state.fresh_bytes(&mut self.cx, self.config.default_dynamic_length as usize);
                 Ok(abi_bytes_return(&mut self.cx, bytes))

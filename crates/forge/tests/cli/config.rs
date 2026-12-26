@@ -287,7 +287,7 @@ frontier_limit = 256
 solver = "z3"
 integer_encoding = "auto"
 timeout = 30
-max_depth = 10000
+max_depth = 100000
 max_paths = 1024
 invariant_depth = 10
 exploration_order = "bfs"
@@ -2547,7 +2547,7 @@ fn test_default_config(prj: _, cmd: _) {
     "solver": "z3",
     "integer_encoding": "auto",
     "timeout": 30,
-    "max_depth": 10000,
+    "max_depth": 100000,
     "max_paths": 1024,
     "invariant_depth": 10,
     "exploration_order": "bfs",
@@ -3734,8 +3734,8 @@ fn test_fail_fast_config(prj: _, cmd: _) {
     }
 
     prj.update_config(|config| {
-        // Set large timeout for fuzzed tests so test campaign won't stop if fail fast not passed.
-        config.fuzz.timeout = Some(3600);
+        // Do not limit the runs of the fuzz test, so that only fail fast can stop it.
+        config.fuzz.runs = u32::MAX;
     });
     prj.add_test(
         "AnotherCounterTest.sol",

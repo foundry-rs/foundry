@@ -33,6 +33,7 @@ impl<'ast> State<'_, 'ast> {
         if let Some(item) = source_unit.items.first() {
             self.check_crlf(item.span.to(source_unit.items.last().unwrap().span));
         }
+        self.record_expr_int_types(source_unit);
 
         let mut items = source_unit.items.iter().peekable();
         let mut is_first = true;
@@ -2858,19 +2859,24 @@ impl<'ast> State<'_, 'ast> {
 
         // If no decision was made, estimate the length to be formatted.
         // NOTE: conservative check -> worst-case scenario is formatting as multi-line block.
-        let (then_margin, body_len) =
-            if let ast::StmtKind::For { init, cond, next, .. } = &stmt.kind {
-                let header_len = self.estimate_for_header_size(init, cond, next);
-                // A wrapped header can leave clauses beside the closing parenthesis.
-                if header_len >= self.space_left() {
-                    return Decision { outcome: false, is_cached: false };
-                }
-                (header_len, Some(self.estimate_inline_stmt_size(then)))
-            } else {
-                // Keep existing condition layout estimates outside `for` loops.
-                let header_len = 6 + self.estimate_size(cond);
-                (if header_len < self.space_left() { header_len } else { 2 }, None)
-            };
+        let then_margin = if let ast::StmtKind::For { init, cond, next, .. } = &stmt.kind {
+            let header_len = self.estimate_for_header_size(init, cond, next);
+            // A wrapped header can leave clauses beside the closing parenthesis.
+            if header_len >= self.space_left() {
+                return Decision { outcome: false, is_cached: false };
+            }
+            header_len
+        } else {
+            let kw = if matches!(stmt.kind, ast::StmtKind::While(..)) { "while" } else { "if" };
+            // `kw (cond)`.
+            let header_len = kw.len() + 3 + self.estimate_size(cond);
+            // The body follows a header that fits, after a space. A wider header wraps and
+            // leaves the body beside `) `.
+            if header_len <= self.space_left() { header_len + 1 } else { 2 }
+        };
+        // The source of a body can differ in width from its inlined form, so measure it as
+        // printed.
+        let body_len = Some(self.estimate_inline_stmt_size(then));
         if !self.is_inline_stmt(then, then_margin, body_len)
             || els_opt.is_some_and(|els| !self.is_inline_stmt(els, 6, None))
         {
@@ -3126,7 +3132,17 @@ impl<'ast> State<'_, 'ast> {
         } else {
             state.print_stmt_as_block(stmt, stmt.span.hi(), true);
         }
-        state.s.eof().len()
+        // The sizing state has no comments. A line comment inside the braces of the body stays
+        // beside the inlined statement, so add its width and the space before it.
+        let comments_len = self
+            .comments
+            .iter()
+            .skip_while(|cmnt| cmnt.pos() < stmt.span.lo())
+            .take_while(|cmnt| cmnt.pos() < stmt.span.hi())
+            .filter(|cmnt| !cmnt.style.is_blank())
+            .map(|cmnt| 1 + cmnt.lines.iter().map(String::len).sum::<usize>())
+            .sum::<usize>();
+        state.s.eof().len() + comments_len
     }
 
     /// Keeps both the printer and explicit layout decisions unbounded while measuring statements.

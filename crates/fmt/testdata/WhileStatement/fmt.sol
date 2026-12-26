@@ -121,5 +121,21 @@ contract WhileStatement {
                 doIt();
             }
         }
+
+        while (someLongVariableName < 10 && someLongVariableName < limit) {
+            doIt();
+        }
+
+        while (someLongVariableName < 10 && someLongVariableName < budget) {
+            doIt();
+        }
+
+        while (someLongVariableName < 10 && otherValue < 11) {
+            doIt(); // retries
+        }
+
+        while (someLongVariableName < 10 && otherValue < 1111) {
+            doIt(); // retries
+        }
     }
 }

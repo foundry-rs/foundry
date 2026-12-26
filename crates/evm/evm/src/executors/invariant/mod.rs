@@ -36,7 +36,7 @@ use foundry_common::{
     contracts::{ContractData, ContractsByAddress, ContractsByArtifact},
     sh_eprintln,
 };
-use foundry_config::{FuzzCorpusConfig, InvariantConfig, InvariantDepthMode, InvariantWorkers};
+use foundry_config::{FuzzCorpusConfig, InvariantConfig, InvariantWorkers};
 use foundry_evm_core::{
     constants::{
         CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS, MAGIC_ASSUME,
@@ -212,17 +212,8 @@ fn max_invariant_workers_for_campaign(runs: u32, depth: u32) -> usize {
 }
 
 fn invariant_run_depth(config: &InvariantConfig, runner: &mut TestRunner) -> u32 {
-    match config.depth_mode {
-        InvariantDepthMode::Fixed => config.depth,
-        InvariantDepthMode::Random => {
-            let min_depth = config.min_depth.max(1);
-            if config.depth <= min_depth {
-                config.depth.max(1)
-            } else {
-                runner.rng().random_range(min_depth..=config.depth)
-            }
-        }
-    }
+    let depths = config.run_depths();
+    if depths.start() == depths.end() { *depths.start() } else { runner.rng().random_range(depths) }
 }
 
 fn auto_invariant_worker_count(
@@ -1417,6 +1408,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                             if !result.reverted {
                                 collect_data(
                                     &invariant_test,
+                                    &current_run.executor,
                                     &state_changeset,
                                     current_run.inputs.last().expect("checked above"),
                                     &result,
@@ -2384,6 +2376,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
 /// randomly generated addresses.
 fn collect_data<FEN: FoundryEvmNetwork>(
     invariant_test: &InvariantTest,
+    executor: &Executor<FEN>,
     state_changeset: &PendingState,
     tx: &BasicTxDetails,
     call_result: &RawCallResult<FEN>,
@@ -2400,6 +2393,7 @@ fn collect_data<FEN: FoundryEvmNetwork>(
             changes.address != tx.sender
                 || changes.current.is_some_and(|info| !info.is_empty_code_hash())
         }),
+        |code_hash| executor.backend().code_by_hash(code_hash),
         run_depth,
     );
 
@@ -2603,7 +2597,7 @@ mod tests {
     use crate::executors::ExecutorBuilder;
     use evm2::{bytecode::Bytecode, evm::InMemoryDB};
     use foundry_cheatcodes::CheatsConfig;
-    use foundry_config::{FuzzCorpusMutationWeights, FuzzDictionaryConfig};
+    use foundry_config::{FuzzCorpusMutationWeights, FuzzDictionaryConfig, InvariantDepthMode};
     use foundry_evm_core::evm::EthEvmNetwork;
     use foundry_evm_fuzz::CallDetails;
     use proptest::{

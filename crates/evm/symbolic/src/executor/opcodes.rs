@@ -580,7 +580,7 @@ impl SymbolicExecutor {
         ) {
             state.settle_fixed_addresses(&mut self.cx, executor)?;
         }
-        if self.split_concrete_ite_operands(state, worklist, op) {
+        if self.split_concrete_ite_operands(executor, state, worklist, op) {
             return Ok(StepOutcome::Forked);
         }
 
@@ -1205,6 +1205,13 @@ impl SymbolicExecutor {
                     cached_true_cond = Some(true_cond);
                     value
                 });
+                let op_pc = state.pc.saturating_sub(1);
+                if self.config.loop_bound.is_some()
+                    && let Some(jumped) = decided
+                    && let Some(dest) = dest.as_const().and_then(|dest| usize::try_from(dest).ok())
+                {
+                    state.loops.take_arm(state.depth, op_pc, dest, jumped);
+                }
                 match decided {
                     Some(true) => {
                         if let Some(true_cond) = cached_true_cond
@@ -1257,7 +1264,6 @@ impl SymbolicExecutor {
                         ) {
                             return Ok(StepOutcome::Continue);
                         }
-                        let op_pc = state.pc.saturating_sub(1);
                         let _branch_span = trace_span!("jumpi_branch", pc = op_pc, dest).entered();
                         // A forward branch whose arms only compute stack words continues as one
                         // path. A pending branch target may constrain the comparisons they run.
@@ -1271,6 +1277,10 @@ impl SymbolicExecutor {
                                 executor, code, state, used_paths, &true_cond, dest,
                             )
                         {
+                            if self.config.loop_bound.is_some() {
+                                state.loops.take_arm(state.depth, op_pc, dest, true);
+                                state.loops.take_arm(state.depth, op_pc, dest, false);
+                            }
                             return Ok(StepOutcome::Continue);
                         }
                         let false_cond = true_cond.clone().not(&mut self.cx);
@@ -1283,16 +1293,14 @@ impl SymbolicExecutor {
                         let mut false_state = state.clone();
                         false_state.constraints.push(false_cond);
                         false_state.set_corpus_seed_models(false_seed_models);
-
-                        let true_pending =
-                            self.take_loop_jump(&mut true_state, code, state.pc, dest);
-                        false_state.defer_feasibility_check();
-                        trace!(true_pending, false_pending = true, "JUMPI symbolic branch");
-                        if !true_pending {
-                            worklist.push_back(false_state);
-                            return Ok(StepOutcome::Forked);
+                        if self.config.loop_bound.is_some() {
+                            true_state.loops.take_arm(state.depth, op_pc, dest, true);
+                            false_state.loops.take_arm(state.depth, op_pc, dest, false);
                         }
+
                         true_state.defer_feasibility_check();
+                        false_state.defer_feasibility_check();
+                        trace!("JUMPI symbolic branch");
                         // Explore the arm more corpus seeds reach first.
                         let true_seed_count = true_state.corpus_seed_model_count();
                         let false_seed_count = false_state.corpus_seed_model_count();
@@ -1428,7 +1436,20 @@ impl SymbolicExecutor {
                 let deletes = spec_id < SpecId::CANCUN
                     || state.world.was_created_in_current_transaction(state.address);
                 if self.equivalence.is_some() {
-                    let beneficiary = state.stack.pop()?;
+                    let beneficiary = state.stack.pop()?.address_operand(&mut self.cx);
+                    if state.observes_transfer_logs(executor) {
+                        let cx = &mut self.cx;
+                        let from = state.world.word_for_address(cx, state.address);
+                        let from = from.address_operand(cx);
+                        let balance = state.balance(cx, executor, state.address)?;
+                        // Ether sent to its own account does not move, so its log stands for none.
+                        let to_itself = SymBoolExpr::eq(cx, from.clone(), beneficiary.clone());
+                        let zero = SymExpr::zero(cx);
+                        let moved = SymExpr::ite(cx, to_itself, zero, balance);
+                        let mut log = SymbolicLog::transfer(cx, from, beneficiary.clone(), moved);
+                        log.unknown_world = Some(state.world.unknown_world(cx));
+                        state.record_log(log);
+                    }
                     state.world.equivalence_selfdestruct(
                         &mut self.cx,
                         executor,
@@ -1475,6 +1496,15 @@ impl SymbolicExecutor {
                 } else {
                     return Err(SymbolicError::Unsupported("symbolic SELFDESTRUCT beneficiary"));
                 };
+                let address = state.address;
+                if beneficiary != address && state.observes_transfer_logs(executor) {
+                    let balance = state.balance(&mut self.cx, executor, address)?;
+                    if let Some(cond) = self.transfer_log_split(executor, state, &balance) {
+                        self.fork_current_step_on_condition(&beneficiary_pre_state, worklist, cond);
+                        return Ok(StepOutcome::Forked);
+                    }
+                    self.log_transfer(executor, state, address, beneficiary, balance)?;
+                }
                 if deletes {
                     state.world.selfdestruct_legacy(
                         &mut self.cx,
@@ -1632,9 +1662,6 @@ impl SymbolicExecutor {
         let Some(dest) = self.resolve_jump_destination(state, code, dest, unsupported)? else {
             return Ok(Some(self.exceptional_halt(state)));
         };
-        if !self.take_loop_jump(state, code, state.pc, dest) {
-            return Ok(Some(StepOutcome::AssumeRejected));
-        }
         state.pc = dest;
         Ok(None)
     }
@@ -1684,7 +1711,6 @@ impl SymbolicExecutor {
             }
         }
 
-        let op_pc = state.pc;
         let mut valid_branches: Vec<PathState> = Vec::new();
         let mut invalid_feasible = None;
         for (target, group) in grouped {
@@ -1718,10 +1744,8 @@ impl SymbolicExecutor {
                     let mut branch = state.clone();
                     branch.constraints = constraints;
                     branch.set_corpus_seed_models(seed_models);
-                    if self.take_loop_jump(&mut branch, code, op_pc, target_pc) {
-                        branch.pc = target_pc;
-                        valid_branches.push(branch);
-                    }
+                    branch.pc = target_pc;
+                    valid_branches.push(branch);
                 }
                 None => {
                     invalid_feasible = Some((constraints, seed_models));
