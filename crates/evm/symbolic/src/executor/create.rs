@@ -180,7 +180,8 @@ impl SymbolicExecutor {
         } else {
             size.read_from_memory(&mut self.cx, &state.memory, offset)
         };
-        let initcode = SymCode::from_bytes(&mut self.cx, bytes);
+        let size = size.size_word(&mut self.cx);
+        let initcode = SymCode::with_size_word(&mut self.cx, bytes, size);
         let nonce = state.world.nonce(executor, creator)?;
         if !self.prepare_create_value_transfer(executor, state, worklist, creator, value.clone())? {
             return Ok(StepOutcome::Continue);
@@ -204,10 +205,6 @@ impl SymbolicExecutor {
                 creator,
                 salt.expect("CREATE2 salt exists"),
                 &initcode,
-                match &size {
-                    BoundedCopySize::Concrete(_) => None,
-                    BoundedCopySize::Symbolic { size, .. } => Some(size),
-                },
             )?,
         };
 
