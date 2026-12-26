@@ -1266,7 +1266,7 @@ fn first_symbolic_opcode(bytes: &[Option<u8>]) -> Option<usize> {
     None
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SymReturnData {
     pub(crate) len_word: SymExpr,
     pub(crate) bytes: SymBytes,

@@ -786,6 +786,11 @@ a sequence that is too short for the checks at the end of a run and still needs
 them: for an `afterInvariant` hook, or because `check_interval` did not check the
 invariant after its last call. Reverted handler calls count as completed.
 
+With a `check_interval` of 1 and no `afterInvariant` hook, a handler call that
+reverts without leaving a cheatcode effect behind, such as a mock, a prank, or a
+new timestamp, ends its sequence: every state that can follow it also follows the
+same sequence without this call.
+
 A target handler call that fails an assertion breaks the invariant whatever
 `fail_on_revert` says, as in that campaign. This includes a call whose own frame
 ends in `INVALID`, the failed `assert` of Solidity before 0.8, unless it leaves
