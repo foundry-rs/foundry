@@ -289,7 +289,10 @@ and warns if a requested stateless target cannot be imported.
 
 Symbolic exploration is bounded by configuration, including
 `symbolic.max_depth`, `symbolic.max_paths`, `symbolic.max_solver_queries`,
-dynamic calldata length settings, and `symbolic.invariant_depth`.
+dynamic calldata length settings, and `symbolic.invariant_depth`. These bounds
+also limit memory use: expressions can grow with every opcode of a path, so a
+run with a much larger `symbolic.max_depth` can take several gigabytes, most of
+them in the solver.
 
 `Incomplete` can occur when exploration reaches a configured bound, the solver
 times out or returns `unknown`, a test uses unsupported EVM or cheatcode

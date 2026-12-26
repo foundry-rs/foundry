@@ -201,7 +201,13 @@ impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
             return Ok(*value);
         }
 
-        let value = match kind {
+        let value = ensure_sufficient_stack(|| self.eval_word_operands(kind))?;
+        self.words.insert(expr.clone(), value);
+        Ok(value)
+    }
+
+    fn eval_word_operands(&mut self, kind: &SymExprKind) -> Result<U256, SymbolicError> {
+        Ok(match kind {
             SymExprKind::Const(_)
             | SymExprKind::Var(_)
             | SymExprKind::GasLeft(_)
@@ -235,9 +241,7 @@ impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
                     self.eval_word(else_expr)?
                 }
             }
-        };
-        self.words.insert(expr.clone(), value);
-        Ok(value)
+        })
     }
 
     fn eval_bool(&mut self, expr: &SymBoolExpr) -> Result<bool, SymbolicError> {
@@ -252,7 +256,15 @@ impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
             return Ok(*value);
         }
 
-        let value = match kind {
+        let value = ensure_sufficient_stack(|| self.eval_bool_operands(kind))?;
+        if cache_result {
+            self.bools.insert(expr.clone(), value);
+        }
+        Ok(value)
+    }
+
+    fn eval_bool_operands(&mut self, kind: &SymBoolExprKind) -> Result<bool, SymbolicError> {
+        Ok(match kind {
             SymBoolExprKind::Const(_) => unreachable!("symbolic eval leaf handled above"),
             SymBoolExprKind::Not(value) => !self.eval_bool(value)?,
             // The first false or failing conjunct decides the conjunction.
@@ -264,11 +276,7 @@ impl<'a, M: SymbolicModelLookup + ?Sized> ModelEvaluator<'a, M> {
             SymBoolExprKind::Cmp(op, left, right) => {
                 op.eval(self.eval_word(left)?, self.eval_word(right)?)
             }
-        };
-        if cache_result {
-            self.bools.insert(expr.clone(), value);
-        }
-        Ok(value)
+        })
     }
 }
 
@@ -278,4 +286,9 @@ pub(crate) fn eval_model_constraints<M: SymbolicModelLookup + ?Sized>(
 ) -> bool {
     let mut evaluator = ModelEvaluator::new(model);
     constraints.iter().all(|constraint| evaluator.eval_bool(constraint).unwrap_or(false))
+}
+
+/// Runs one step of a recursive walk over an expression, growing the native stack on demand.
+pub(crate) fn ensure_sufficient_stack<R>(step: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(EXPR_WALK_STACK_RED_ZONE, EXPR_WALK_STACK_GROWTH, step)
 }
