@@ -612,6 +612,24 @@ Error: --code-b is an EIP-7702 delegation designator; pass the code it delegates
 }
 
 #[forgetest]
+fn equivalence_keeps_symbolic_initcode_size(cmd: _) {
+    // `create(0, 0, size)` of the initcode `sstore(0, codesize())`, once for the size
+    // `4 + (callvalue() & 7)` and once for its maximum.
+    let create = |size: &str| format!("0x63385f550060e01b5f52{size}5f5ff000");
+    equivalence(&mut cmd, &create("34600716600401"), &create("600b"), &[])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned no data
+  code-b: returned no data
+  storage slot 0x0 of 0x7D8CB8F412B3ee9AC79558791333F41d2b1ccDAC: code-a 0x4, code-b 0xb
+Explored [..]
+
+"#]]);
+}
+
+#[forgetest]
 fn equivalence_treats_unknown_code_as_symbolic(cmd: _) {
     // Returns `extcodesize(calldataload(0)) == 5`.
     let size_is_five = "0x5f353b6005145f5260205ff3";
