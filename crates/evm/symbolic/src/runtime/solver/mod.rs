@@ -20,7 +20,7 @@ mod reasoning;
 mod smt;
 mod storage;
 
-use congruence::CongruencePlan;
+use congruence::{BrokenHashPairs, CongruencePlan};
 use fallback::{checked_mul_guard_branch_model, hard_arith_fallback_first_vars};
 use normalize::{
     NormalizationCache, constraints_are_directly_unsat, normalize_constraints_for_solver_cached,
@@ -152,8 +152,6 @@ impl SolverCommand {
 pub(crate) struct SmtLibSubprocessSolver {
     commands: Result<Vec<SolverCommand>, SolverConfigError>,
     timeout: Option<u32>,
-    /// When the current run times out. Queries then stop, and the time left caps each one.
-    deadline: Option<Instant>,
     /// One timeout after the first query of the current call that the solver left undecided.
     /// Queries of the same call, such as for other constraint groups or refinement rounds, then
     /// share that time, and past it the call is undecided as well.
@@ -174,6 +172,7 @@ pub(crate) struct SmtLibSubprocessSolver {
     /// Whether a query of this run was undecided with its symbolic-length hash axioms. Later ones
     /// then go without them instead of waiting again.
     skip_symbolic_len_axioms: bool,
+    broken_hash_pairs: BrokenHashPairs,
     sat_queries: usize,
     model_queries: usize,
     sat_cache_hits: usize,
@@ -203,7 +202,6 @@ impl SmtLibSubprocessSolver {
         Self {
             commands: solver_commands_for_config(config),
             timeout: config.timeout,
-            deadline: None,
             unknown_deadline: None,
             max_queries: config.max_solver_queries as usize,
             queries: 0,
@@ -217,6 +215,7 @@ impl SmtLibSubprocessSolver {
             witness: SymbolicModel::default(),
             hard_arith_fallback_misses: HashSet::default(),
             skip_symbolic_len_axioms: false,
+            broken_hash_pairs: BrokenHashPairs::default(),
             sat_queries: 0,
             model_queries: 0,
             sat_cache_hits: 0,
@@ -264,11 +263,7 @@ impl SmtLibSubprocessSolver {
         self.model_cache.clear();
         self.hard_arith_fallback_misses.clear();
         self.skip_symbolic_len_axioms = false;
-    }
-
-    /// Sets when the current run times out, or `None` for no wall-clock limit.
-    pub(crate) const fn set_deadline(&mut self, deadline: Option<Instant>) {
-        self.deadline = deadline;
+        self.broken_hash_pairs.clear();
     }
 
     /// Returns when the time that the last call left to queries after one the solver left
@@ -424,13 +419,13 @@ impl SmtLibSubprocessSolver {
         if self.sat_cache.get(&cache_key) == Some(&false) {
             self.model_cache.remove(&cache_key);
             trace!("model: normalized sat cache says unsat");
-            return Err(path_unsat());
+            return Err(self.path_unsat());
         }
         if self.has_cached_unsat_subset(&cache_key) {
             self.cache_sat_result(cache_key.clone(), false);
             self.model_cache.remove(&cache_key);
             trace!("model: normalized unsat subset cache hit");
-            return Err(path_unsat());
+            return Err(self.path_unsat());
         }
 
         if let Some(model) = self.model_cache.get(&cache_key) {
@@ -468,13 +463,13 @@ impl SmtLibSubprocessSolver {
         };
         if constraints_are_directly_unsat(cx, &working_smt) {
             self.cache_sat_result(cache_key, false);
-            return Err(path_unsat());
+            return Err(self.path_unsat());
         }
         if let Some(result) = checked_xor_result(constraints) {
             match result {
                 CheckedXorResult::Unsat => {
                     self.cache_sat_result(cache_key, false);
-                    return Err(path_unsat());
+                    return Err(self.path_unsat());
                 }
                 CheckedXorResult::Model(mut model) => {
                     if plan.validate_or_repair_model(constraints, &mut model) {
@@ -532,7 +527,7 @@ impl SmtLibSubprocessSolver {
                 "unsat" => {
                     self.model_cache.remove(&cache_key);
                     self.cache_sat_result(cache_key, false);
-                    Err(path_unsat())
+                    Err(self.path_unsat())
                 }
                 "unknown" => Err(SymbolicError::SolverUnknown),
                 other => Err(unexpected_response(other)),
@@ -580,13 +575,13 @@ impl SmtLibSubprocessSolver {
                     if constraints_are_directly_unsat(cx, &working_smt) {
                         self.model_cache.remove(&cache_key);
                         self.cache_sat_result(cache_key, false);
-                        return Err(path_unsat());
+                        return Err(self.path_unsat());
                     }
                 }
                 "unsat" => {
                     self.model_cache.remove(&cache_key);
                     self.cache_sat_result(cache_key, false);
-                    return Err(path_unsat());
+                    return Err(self.path_unsat());
                 }
                 "unknown" => return Err(SymbolicError::SolverUnknown),
                 other => {
@@ -1074,7 +1069,7 @@ impl SmtLibSubprocessSolver {
         validation_constraints: Option<&[SymBoolExpr]>,
         congruence: Option<&CongruencePlan>,
     ) -> Result<String, SymbolicError> {
-        let mut timeout = self.query_timeout()?;
+        let mut timeout = self.query_timeout(cx)?;
         let build_started = Instant::now();
         let owned_congruence;
         let congruence = match congruence {
@@ -1085,20 +1080,45 @@ impl SmtLibSubprocessSolver {
             }
         };
         let smt_constraints = congruence.with_hash_congruence_axioms(cx, smt_constraints);
-        let extended = (!self.skip_symbolic_len_axioms)
-            .then(|| congruence.with_symbolic_len_axioms(cx, &smt_constraints));
+        let extended = (!self.skip_symbolic_len_axioms).then(|| {
+            congruence.with_symbolic_len_axioms(cx, &smt_constraints, &self.broken_hash_pairs)
+        });
         self.smt_build_time += build_started.elapsed();
         if let Some(std::borrow::Cow::Owned(extended)) = extended {
             // These axioms can make a query too hard that is easy without them, so they get half of
             // its time. Dropping them is sound: it can only turn an infeasible query into a
             // feasible one.
             let half = timeout.map(|timeout| timeout.div_ceil(2));
-            let output = self.query_portfolio(cx, &extended, half, model, validation_constraints);
-            if !is_unknown(&output) || self.begin_query().is_err() {
+            let mut output =
+                self.query_portfolio(cx, &extended, half, model, validation_constraints);
+            if !is_unknown(&output) {
+                // Only the default z3 command answers a query for a model with `unsat`.
+                while validation_constraints.is_some()
+                    && let Ok(sat) = &output
+                    && self.finds_broken_hash_pairs(cx, congruence, &smt_constraints, sat)
+                    && self.commands()?.iter().all(SolverCommand::is_plain_z3)
+                    && self.begin_query().is_ok()
+                {
+                    let refined = congruence.with_symbolic_len_axioms(
+                        cx,
+                        &smt_constraints,
+                        &self.broken_hash_pairs,
+                    );
+                    let next =
+                        self.query_portfolio(cx, &refined, half, model, validation_constraints);
+                    if is_unknown(&next) {
+                        self.skip_symbolic_len_axioms = true;
+                        break;
+                    }
+                    output = next;
+                }
+                return output;
+            }
+            if self.begin_query().is_err() {
                 return output;
             }
             self.skip_symbolic_len_axioms = true;
-            timeout = self.query_timeout()?;
+            timeout = self.query_timeout(cx)?;
         }
         let output =
             self.query_portfolio(cx, &smt_constraints, timeout, model, validation_constraints);
@@ -1109,6 +1129,48 @@ impl SmtLibSubprocessSolver {
                 .map(|timeout| Instant::now() + Duration::from_secs(timeout.into()));
         }
         output
+    }
+
+    /// Returns whether the model in `output` breaks hash pairs that no query stated so far, and
+    /// does not satisfy `smt_constraints` with real hashes. All later queries state those pairs.
+    fn finds_broken_hash_pairs(
+        &mut self,
+        cx: &mut SymCx,
+        congruence: &CongruencePlan,
+        smt_constraints: &[SymBoolExpr],
+        output: &str,
+    ) -> bool {
+        if first_line(output) != "sat" {
+            return false;
+        }
+        let mut vars = SymbolicVars::default();
+        for constraint in smt_constraints {
+            constraint.collect_vars(&mut vars);
+        }
+        let found = parse_model_for_vars(cx, output, vars).is_ok_and(|model| {
+            !eval_model_constraints(smt_constraints, &model)
+                && congruence.add_broken_pairs(cx, &model, &mut self.broken_hash_pairs)
+        });
+        if found {
+            // The new pairs may refute a set that was satisfiable without them.
+            self.sat_cache.retain(|_, sat| !*sat);
+        }
+        found
+    }
+
+    /// Returns how many hash pairs that models broke the queries of this run state from now on.
+    pub(crate) fn stated_broken_hash_pairs(&self) -> usize {
+        if self.skip_symbolic_len_axioms { 0 } else { self.broken_hash_pairs.len() }
+    }
+
+    /// Returns the error for a path without a model. A check may have accepted the path before the
+    /// run found the hash pairs that refute it, and other paths may still have a model.
+    fn path_unsat(&self) -> SymbolicError {
+        if self.broken_hash_pairs.is_empty() {
+            SymbolicError::Solver("counterexample path became unsat".to_string())
+        } else {
+            SymbolicError::InvalidKeccakModel
+        }
     }
 
     /// Sends `smt_constraints` to the configured solver portfolio as they are.
@@ -1337,15 +1399,15 @@ impl SmtLibSubprocessSolver {
     /// deadline, the run has timed out. Past the unknown deadline, the query is undecided without
     /// asking the solver, so callers that would otherwise go on querying, such as one per
     /// constraint group, stop.
-    fn query_timeout(&self) -> Result<Option<u32>, SymbolicError> {
+    fn query_timeout(&self, cx: &SymCx) -> Result<Option<u32>, SymbolicError> {
         let now = Instant::now();
-        if self.deadline.is_some_and(|deadline| now >= deadline) {
+        if cx.deadline().is_some_and(|deadline| now >= deadline) {
             return Err(SymbolicError::Timeout(self.timeout.unwrap_or_default()));
         }
         if self.unknown_deadline.is_some_and(|deadline| now >= deadline) {
             return Err(SymbolicError::SolverUnknown);
         }
-        let Some(deadline) = self.deadline.into_iter().chain(self.unknown_deadline).min() else {
+        let Some(deadline) = cx.deadline().into_iter().chain(self.unknown_deadline).min() else {
             return Ok(self.timeout);
         };
         let left = deadline.saturating_duration_since(now);
@@ -2881,10 +2943,6 @@ fn is_unknown(output: &Result<String, SymbolicError>) -> bool {
         Ok(output) => first_line(output) == "unknown",
         Err(err) => matches!(err, SymbolicError::SolverUnknown),
     }
-}
-
-fn path_unsat() -> SymbolicError {
-    SymbolicError::Solver("counterexample path became unsat".to_string())
 }
 
 fn unexpected_response(response: &str) -> SymbolicError {

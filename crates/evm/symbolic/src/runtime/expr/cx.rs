@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 pub(crate) struct SymCx {
     words: HashCons<SymExprKind, SymExprMemo>,
-    bools: HashCons<SymBoolExprKind>,
+    bools: HashCons<SymBoolExprKind, SymBoolExprMemo>,
     bytes: HashCons<SymBytesKind>,
     symbols: Interner<Symbol, DefaultHashBuilder>,
     replayable_inputs: SymbolicVars,
@@ -15,6 +15,10 @@ pub(crate) struct SymCx {
     concrete_keccak_preimages: BTreeMap<U256, Arc<[SymExpr]>>,
     /// Recorded concrete hashes by their low 160 bits, the address a CREATE2 preimage hashes to.
     concrete_keccak_addresses: HashMap<U256, U256>,
+    /// Concrete hashes of the addresses the engine derived, such as those of CREATEs, by those
+    /// addresses. The test did not hash them itself, so a collision check takes them for addresses
+    /// of unknown origin.
+    derived_addresses: HashMap<U256, U256>,
     /// Inputs of the SHA256 precompile calls the run made with concrete input, by their output.
     concrete_sha256_preimages: HashMap<U256, Arc<[SymExpr]>>,
     /// How many byte comparisons compare words of a preimage by their own preimages, nested.
@@ -34,6 +38,14 @@ pub(crate) struct SymCx {
     ///
     /// Keys are strong hash-consed handles, so the map is bounded like the SAT cache.
     solver_normalized_words: HashMap<SymExpr, SymExpr>,
+    /// Zero checks of `ite` words that the solver normalization distributed over the arms, or
+    /// `None` where it cannot. The flag is set for `!= 0`.
+    ///
+    /// Bounded like `solver_normalized_words`.
+    solver_zero_checks: HashMap<(SymExpr, bool), Option<SymBoolExpr>>,
+    /// When the current run times out. Solver queries then stop, the time left caps each one, and
+    /// the solver normalization leaves the rest of the constraints as they are.
+    deadline: Option<Instant>,
     /// Scoped recorder used during cheatcode dispatch to capture the first splittable `Ite`
     /// condition encountered by `PathState::constrained_word`.
     pending_concrete_ite_split: Option<Option<SymBoolExpr>>,
@@ -79,6 +91,7 @@ impl SymCx {
             default_lengths: 0,
             concrete_keccak_preimages: BTreeMap::new(),
             concrete_keccak_addresses: HashMap::default(),
+            derived_addresses: HashMap::default(),
             concrete_sha256_preimages: HashMap::default(),
             word_eq_depth: 0,
             word_eq_budget: 0,
@@ -87,6 +100,8 @@ impl SymCx {
             unloaded_storage_symbols: SymbolicVars::default(),
             cache: SymCxCache { zero, one, bool_true, bool_false, bytes_empty },
             solver_normalized_words: HashMap::default(),
+            solver_zero_checks: HashMap::default(),
+            deadline: None,
             pending_concrete_ite_split: None,
             pending_address_alias_split: None,
             used_length_keys: HashSet::default(),
@@ -94,11 +109,11 @@ impl SymCx {
     }
 
     pub(in crate::runtime) fn mk_expr_kind(&mut self, expr: SymExprKind) -> SymExpr {
-        SymExpr { kind: self.words.make(expr) }
+        SymExpr { kind: self.words.make_with(expr, SymExprMemo::new) }
     }
 
     pub(in crate::runtime) fn mk_bool_kind(&mut self, expr: SymBoolExprKind) -> SymBoolExpr {
-        SymBoolExpr { kind: self.bools.make(expr) }
+        SymBoolExpr { kind: self.bools.make_with(expr, SymBoolExprMemo::new) }
     }
 
     pub(in crate::runtime) fn mk_bytes_kind(&mut self, bytes: SymBytesKind) -> SymBytes {
@@ -156,6 +171,13 @@ impl SymCx {
         self.concrete_keccak_addresses.entry(address).or_insert(hash);
     }
 
+    /// Records the preimage of a concrete address the engine derived, `hash` cut to its low 160
+    /// bits.
+    pub(crate) fn record_derived_address_preimage(&mut self, hash: U256, bytes: Arc<[SymExpr]>) {
+        self.concrete_keccak_preimages.entry(hash).or_insert(bytes);
+        self.derived_addresses.insert(hash & ((U256::ONE << 160) - U256::ONE), hash);
+    }
+
     pub(in crate::runtime::expr) fn concrete_keccak_preimage(
         &self,
         hash: U256,
@@ -181,6 +203,13 @@ impl SymCx {
     /// Returns a recorded concrete hash whose low 160 bits are `address`.
     pub(in crate::runtime) fn concrete_keccak_with_address(&self, address: U256) -> Option<U256> {
         self.concrete_keccak_addresses.get(&address).copied()
+    }
+
+    /// Returns the hash that `address` is the low 160 bits of, if the run hashed the address or
+    /// the engine derived it.
+    pub(in crate::runtime::expr) fn concrete_address_hash(&self, address: U256) -> Option<U256> {
+        self.concrete_keccak_with_address(address)
+            .or_else(|| self.derived_addresses.get(&address).copied())
     }
 
     /// Returns the closest recorded concrete hash below `value` that `value` is a storage layout
@@ -247,16 +276,61 @@ impl SymCx {
     /// Memoizes the solver normalization of `expr`.
     ///
     /// A full map is cleared rather than frozen: a miss on a nested `ite` chain re-traverses it
-    /// once per nesting level, so later words must stay cacheable.
+    /// once per nesting level, so later words must stay cacheable. Nothing is kept once the run
+    /// has timed out, because the normalization may be unfinished.
     pub(in crate::runtime) fn record_solver_normalized_word(
         &mut self,
         expr: SymExpr,
         normalized: SymExpr,
     ) {
+        if self.timed_out() {
+            return;
+        }
         if self.solver_normalized_words.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
             self.solver_normalized_words.clear();
         }
         self.solver_normalized_words.insert(expr, normalized);
+    }
+
+    /// Returns the memoized distribution of a zero check over the arms of `expr`.
+    pub(in crate::runtime) fn solver_zero_check(
+        &self,
+        expr: &SymExpr,
+        nonzero: bool,
+    ) -> Option<Option<SymBoolExpr>> {
+        self.solver_zero_checks.get(&(expr.clone(), nonzero)).cloned()
+    }
+
+    /// Memoizes the distribution of a zero check over the arms of `expr`, like
+    /// [`Self::record_solver_normalized_word`].
+    pub(in crate::runtime) fn record_solver_zero_check(
+        &mut self,
+        expr: SymExpr,
+        nonzero: bool,
+        check: Option<SymBoolExpr>,
+    ) {
+        if self.timed_out() {
+            return;
+        }
+        if self.solver_zero_checks.len() >= SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+            self.solver_zero_checks.clear();
+        }
+        self.solver_zero_checks.insert((expr, nonzero), check);
+    }
+
+    /// Sets when the current run times out, or `None` for no wall-clock limit.
+    pub(crate) const fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    /// Returns when the current run times out, or `None` for no wall-clock limit.
+    pub(crate) const fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Returns whether the current run has timed out.
+    pub(in crate::runtime) fn timed_out(&self) -> bool {
+        self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// Starts recording the first splittable `Ite` condition hit by `PathState::constrained_word`

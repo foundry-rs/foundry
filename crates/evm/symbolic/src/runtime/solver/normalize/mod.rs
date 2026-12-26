@@ -22,12 +22,15 @@ pub(super) use mul_div::{shift_power, shifted_operands};
 pub(super) struct NormalizationCache {
     normalized: HashMap<SymBoolExpr, SymBoolExpr>,
     requires_independent_context: HashMap<SymBoolExpr, bool>,
+    /// Independent groups of conjuncts, simplified. The queries of a path differ in few groups.
+    groups: HashMap<Vec<SymBoolExpr>, Vec<SymBoolExpr>>,
 }
 
 impl NormalizationCache {
     pub(super) fn clear(&mut self) {
         self.normalized.clear();
         self.requires_independent_context.clear();
+        self.groups.clear();
     }
 
     /// Returns the memoized context-dependence classification of one conjunct.
@@ -56,7 +59,8 @@ pub(super) fn normalize_constraints_for_solver_cached(
                 normalized.clone()
             } else {
                 let normalized = normalize_bool_for_solver(cx, constraint.clone());
-                if cache.normalized.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+                if cache.normalized.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES && !cx.timed_out()
+                {
                     cache.normalized.insert(constraint.clone(), normalized.clone());
                 }
                 normalized
@@ -68,21 +72,20 @@ pub(super) fn normalize_constraints_for_solver_cached(
         }),
         constraints.len(),
     );
-    normalize_contextually(cx, normalized, &changed_conjuncts, |constraint| {
-        cache.requires_independent_context(constraint)
-    })
+    normalize_contextually(cx, normalized, &changed_conjuncts, cache)
 }
 
 /// Applies context-dependent rewrites to an already context-free-normalized conjunction.
 fn normalize_contextually(
     cx: &mut SymCx,
-    normalized: Vec<SymBoolExpr>,
+    mut normalized: Vec<SymBoolExpr>,
     changed_conjuncts: &HashSet<SymBoolExpr>,
-    mut requires_independent_context: impl FnMut(&SymBoolExpr) -> bool,
+    cache: &mut NormalizationCache,
 ) -> Vec<SymBoolExpr> {
     if matches!(normalized.as_slice(), [expr] if expr.as_const() == Some(false)) {
         return normalized;
     }
+    drop_looser_bounds(&mut normalized);
 
     // Context-dependent rewrites must not contribute facts to the context that proves them. Mark
     // candidates by syntax rather than by whether the full context happens to prove a rewrite:
@@ -91,7 +94,7 @@ fn normalize_contextually(
     // iterates its input on every propagation round, and classification walks the whole DAG.
     let retained = normalized
         .iter()
-        .filter(|constraint| !requires_independent_context(constraint))
+        .filter(|constraint| !cache.requires_independent_context(constraint))
         .collect::<Vec<_>>();
     let context = ConstraintContext::from_constraints_with_lower_bounds(
         retained.iter().copied(),
@@ -106,20 +109,71 @@ fn normalize_contextually(
         }),
         normalized_len,
     );
-    normalize_bounded_comparisons(cx, normalized)
+    normalize_bounded_comparisons(cx, &normalized, cache)
+}
+
+/// Drops each comparison of a word with a constant that a tighter one implies, such as `3 < x` next
+/// to `7 < x`. Each round of a loop up to `x` leaves such a comparison on the path, and the passes
+/// that follow compare each conjunct with all others.
+fn drop_looser_bounds(constraints: &mut Vec<SymBoolExpr>) {
+    // The word, whether the constant is below it, and whether the comparison is strict.
+    let constant_bound = |constraint: &SymBoolExpr| {
+        let (small, large, strict) = literal_order(constraint)?;
+        match (small.as_const(), large.as_const()) {
+            (Some(bound), None) => Some(((large.clone(), true, strict), bound)),
+            (None, Some(bound)) => Some(((small.clone(), false, strict), bound)),
+            _ => None,
+        }
+    };
+    let mut tightest = HashMap::<_, U256>::default();
+    for (key, bound) in constraints.iter().filter_map(constant_bound) {
+        let is_lower = key.1;
+        let tightest = tightest.entry(key).or_insert(bound);
+        *tightest = if is_lower { bound.max(*tightest) } else { bound.min(*tightest) };
+    }
+    constraints.retain(|constraint| {
+        constant_bound(constraint).is_none_or(|(key, bound)| tightest[&key] == bound)
+    });
 }
 
 /// Simplifies predicates using only the other, still-retained conjuncts.
+///
+/// Each conjunct gets a context of all the others, so the work grows quadratically with their
+/// number. A fact applies only to an expression that contains its operands, so conjuncts that share
+/// no symbol cannot simplify each other, and each group of conjuncts that do is simplified alone.
 fn normalize_bounded_comparisons(
     cx: &mut SymCx,
-    mut constraints: Vec<SymBoolExpr>,
+    constraints: &[SymBoolExpr],
+    cache: &mut NormalizationCache,
 ) -> Vec<SymBoolExpr> {
+    let mut normalized = Vec::with_capacity(constraints.len());
+    for group in independent_constraint_groups(constraints, &CongruencePlan::default()) {
+        let group = if let Some(simplified) = cache.groups.get(&group) {
+            simplified.clone()
+        } else {
+            let simplified = normalize_bounded_group(cx, group.clone());
+            if cache.groups.len() < SYMBOLIC_SOLVER_SAT_CACHE_MAX_ENTRIES {
+                cache.groups.insert(group, simplified.clone());
+            }
+            simplified
+        };
+        if matches!(group.as_slice(), [expr] if expr.as_const() == Some(false)) {
+            return group;
+        }
+        normalized.extend(group);
+    }
+    // Restore the order of the whole conjunction, which cache keys rely on.
+    sort_dedup_bool_exprs(&mut normalized);
+    normalized
+}
+
+fn normalize_bounded_group(cx: &mut SymCx, mut constraints: Vec<SymBoolExpr>) -> Vec<SymBoolExpr> {
     // Later predicates can expose guards needed by earlier ones. Revisit the retained
     // conjunction, but bound the work; unfinished simplification is still sound SMT input.
     for _ in 0..MAX_CONTEXTUAL_PASSES {
         let previous = constraints.clone();
         let mut index = 0;
-        while index < constraints.len() {
+        while index < constraints.len() && !cx.timed_out() {
             let context = ConstraintContext::for_rewrite(cx, &constraints, index);
             constraints[index] = context.normalize_bool(cx, constraints[index].clone(), false);
             // Revisit each newly exposed conjunct with the retained supporting facts. Otherwise a
@@ -418,7 +472,12 @@ pub(super) fn sorted_bool_exprs_are_subset(
 }
 
 /// Normalizes one boolean expression into an equivalent, solver-friendlier form.
+///
+/// Every rewrite is optional, so once the run has timed out, the rest stays as it is.
 pub(crate) fn normalize_bool_for_solver(cx: &mut SymCx, expr: SymBoolExpr) -> SymBoolExpr {
+    if cx.timed_out() {
+        return expr;
+    }
     expr.fold(cx, &mut normalize_bool_node_for_solver)
 }
 
@@ -2538,6 +2597,9 @@ pub(crate) fn normalize_expr_for_solver(cx: &mut SymCx, expr: SymExpr) -> SymExp
     if let Some(normalized) = cx.solver_normalized_word(&expr) {
         return normalized;
     }
+    if cx.timed_out() {
+        return expr;
+    }
     let normalized = expr.fold(cx, &mut normalize_expr_node_for_solver);
     cx.record_solver_normalized_word(expr, normalized.clone());
     normalized
@@ -2840,6 +2902,13 @@ impl SymExpr {
             });
         }
         let SymExprKind::Ite(condition, then_expr, else_expr) = self.kind() else { return None };
+        // Arms can share `ite`s, such as when each word is a choice between all earlier ones.
+        if let Some(check) = cx.solver_zero_check(self, nonzero) {
+            return check;
+        }
+        if cx.timed_out() {
+            return None;
+        }
         let branch = |cx: &mut SymCx, expr: &Self| {
             ensure_sufficient_stack(|| expr.normalize_zero_check_for_solver(cx, nonzero))
                 .unwrap_or_else(|| {
@@ -2852,6 +2921,7 @@ impl SymExpr {
         let then_check = branch(cx, then_expr);
         let else_check = branch(cx, else_expr);
         if then_check.contains_udiv() || else_check.contains_udiv() {
+            cx.record_solver_zero_check(self.clone(), nonzero, None);
             return None;
         }
         // `ite(c, a, b) == 0 => (c && a == 0) || (!c && b == 0)`, and likewise for `!= 0`.
@@ -2859,7 +2929,9 @@ impl SymExpr {
         let then_condition = SymBoolExpr::and(cx, vec![condition.clone(), then_check]);
         let not_condition = condition.not(cx);
         let else_condition = SymBoolExpr::and(cx, vec![not_condition, else_check]);
-        Some(SymBoolExpr::or(cx, vec![then_condition, else_condition]))
+        let check = SymBoolExpr::or(cx, vec![then_condition, else_condition]);
+        cx.record_solver_zero_check(self.clone(), nonzero, Some(check.clone()));
+        Some(check)
     }
 }
 
