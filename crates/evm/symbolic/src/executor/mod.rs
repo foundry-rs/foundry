@@ -541,7 +541,7 @@ impl SymbolicExecutor {
                     Some(op) => {
                         let _step_span = sequence
                             .then(|| trace_span!("symbolic_step", pc = state.pc, op).entered());
-                        self.step(
+                        self.bounded_step(
                             executor,
                             code,
                             &mut state,
@@ -571,9 +571,11 @@ impl SymbolicExecutor {
                                 self.successful_call_status(executor, sequence, &mut state)?
                             }
                             StepOutcome::Revert => {
+                                state.loops.leave(false);
                                 Self::failed_call_status(sequence, &state, CallStatus::Revert)
                             }
                             StepOutcome::ExceptionalHalt => {
+                                state.loops.leave(false);
                                 // An exceptional halt returns no output.
                                 state.return_data = SymReturnData::empty(&mut self.cx);
                                 // Like Forge, a sequence call that itself ends in `INVALID`, the
@@ -633,6 +635,7 @@ impl SymbolicExecutor {
         sequence: bool,
         state: &mut PathState,
     ) -> Result<CallStatus, SymbolicError> {
+        state.loops.leave(true);
         if self.equivalence.is_some()
             || !sequence
             // Forge decodes any normal return from `failed()`, even after a caught assertion.

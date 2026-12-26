@@ -1417,6 +1417,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                             if !result.reverted {
                                 collect_data(
                                     &invariant_test,
+                                    &current_run.executor,
                                     &state_changeset,
                                     current_run.inputs.last().expect("checked above"),
                                     &result,
@@ -2384,6 +2385,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
 /// randomly generated addresses.
 fn collect_data<FEN: FoundryEvmNetwork>(
     invariant_test: &InvariantTest,
+    executor: &Executor<FEN>,
     state_changeset: &PendingState,
     tx: &BasicTxDetails,
     call_result: &RawCallResult<FEN>,
@@ -2400,6 +2402,7 @@ fn collect_data<FEN: FoundryEvmNetwork>(
             changes.address != tx.sender
                 || changes.current.is_some_and(|info| !info.is_empty_code_hash())
         }),
+        |code_hash| executor.backend().code_by_hash(code_hash),
         run_depth,
     );
 

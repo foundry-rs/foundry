@@ -3872,6 +3872,58 @@ Warning: Counterexample artifact: [..]/original__invariant_broken[..]
 "#]]);
 }
 
+// The paths that the first call completed say nothing about the loop that the bound cuts in the
+// second call.
+#[forgetest_init]
+fn symbolic_invariant_loop_bound_reports_later_call(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.runs = 0;
+        config.symbolic.invariant_depth = 2;
+        config.symbolic.loop_bound = Some(2);
+    });
+
+    prj.add_test(
+        "SymbolicInvariantLoopBound.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract SearchHandler {
+    uint256 calls;
+    bool public hit;
+
+    function search(uint256 x) external {
+        uint256 length = ++calls == 1 ? 2 : 3;
+        for (uint256 i; i < length; ++i) {
+            if (x == i) return;
+        }
+        if (calls == 2) hit = true;
+    }
+}
+
+contract SymbolicInvariantLoopBound is Test {
+    SearchHandler handler;
+
+    function setUp() public {
+        handler = new SearchHandler();
+        targetContract(address(handler));
+        targetSender(address(this));
+    }
+
+    function invariant_noHit() public view {
+        assertFalse(handler.hit());
+    }
+}
+"#,
+    );
+
+    let result = invariant_result(&mut cmd, "invariant_noHit", true);
+    assert_eq!(result["symbolic"]["status"], "incomplete", "{result}");
+    assert_eq!(
+        result["symbolic"]["incomplete"]["reason"], "symbolic loop bound exceeded (2)",
+        "{result}"
+    );
+}
+
 /// Runs `args`, asserts whether Forge succeeds, and returns the JSON result of `signature`.
 #[track_caller]
 fn json_result<I, A>(cmd: &mut TestCommand, args: I, success: bool, signature: &str) -> Value

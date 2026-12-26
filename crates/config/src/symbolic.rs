@@ -230,11 +230,12 @@ pub struct SymbolicConfig {
     pub timeout: Option<u32>,
     /// Halmos-compatible bound on loop iterations per path.
     ///
-    /// Each backward jump, counted per loop and calling context, is taken at most this many times
-    /// on a path; paths that would iterate further are dropped. A `PASS` then covers only the
-    /// explored iterations, and skipped iterations are not necessarily reported as incomplete.
-    /// When unset, loops are bounded only by `max_depth`. Setting it disables the merged-loop-exit
-    /// rerun described under `max_paths`.
+    /// Iterations are counted per loop and calling context. Only those in which the path forks
+    /// count, so a loop with a constant number of iterations is not bounded unless its body
+    /// branches on symbolic values. Paths that would iterate further are dropped, which makes the
+    /// result incomplete if no path runs the code behind the loop. Otherwise, a `PASS` covers only
+    /// the explored iterations. When unset, loops are bounded only by `max_depth`. Setting it
+    /// disables the merged-loop-exit rerun described under `max_paths`.
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_bound: Option<u32>,
     /// Halmos-compatible alias for `max_depth`, which it overrides when set.
@@ -372,7 +373,7 @@ impl Default for SymbolicConfig {
             loop_bound: None,
             depth: None,
             width: None,
-            max_depth: 10_000,
+            max_depth: 100_000,
             max_paths: 1_024,
             invariant_depth: 10,
             exploration_order: SymbolicExplorationOrder::default(),
@@ -427,7 +428,7 @@ mod tests {
             "frontier_selectors": [],
             "solver": "z3",
             "timeout": 30,
-            "max_depth": 10000,
+            "max_depth": 100000,
             "max_paths": 1024,
             "invariant_depth": 10,
             "max_solver_queries": 10000,

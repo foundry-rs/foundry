@@ -24,8 +24,9 @@ pub const FORGE_STD_REVISION: &str = include_str!("../../../testdata/forge-std-r
 static TEMPLATE_PATH: LazyLock<PathBuf> =
     LazyLock::new(|| env::temp_dir().join("foundry-forge-test-template"));
 
-/// Global default template lock. If its contents are not exactly `"1"`, the global template will
-/// be re-initialized. See [`initialize()`] for more info.
+/// Global default template lock. If its contents are not exactly
+/// [`LOCK_TOKEN`](crate::fd_lock::LOCK_TOKEN), the global template will be re-initialized. See
+/// [`initialize()`] for more info.
 static TEMPLATE_LOCK: LazyLock<PathBuf> =
     LazyLock::new(|| env::temp_dir().join("foundry-forge-test-template.lock"));
 
@@ -51,7 +52,8 @@ pub const OTHER_SOLC_VERSION: &str = "0.8.26";
 /// runs each test in a separate process. Instead, we use a global lock file to ensure that only one
 /// test can initialize the template at a time.
 ///
-/// This sets the project's solc version to the [`SOLC_VERSION`].
+/// This sets the project's solc version to the [`SOLC_VERSION`] and empties the `safeconsole`
+/// library of forge-std, which no test calls.
 pub fn initialize(target: &Path) {
     test_debug!("initializing {}", target.display());
 
@@ -100,6 +102,27 @@ pub fn initialize(target: &Path) {
             cmd.forge_fuse()
                 .args(["update", &format!("foundry-rs/forge-std@{}", tag.trim())])
                 .assert_success();
+
+            // Stage that revision, because `forge install` checks out the staged one. Git refuses
+            // to switch to a revision that changes a locally modified file, such as the one below.
+            let output = Command::new("git")
+                .current_dir(prj.root())
+                .args(["add", "lib/forge-std"])
+                .output()
+                .expect("failed to stage forge-std");
+            assert!(output.status.success(), "{output:#?}");
+
+            // Empty the `safeconsole` library. `Test.sol` and `Script.sol` import it, so it is
+            // almost half of the source that tests with forge-std compile.
+            let safeconsole = prj.root().join("lib/forge-std/src/safeconsole.sol");
+            let source = read_string(&safeconsole);
+            let (header, _) = source
+                .split_once("library safeconsole {")
+                .expect("forge-std no longer declares `library safeconsole`");
+            pretty_err(
+                &safeconsole,
+                fs::write(&safeconsole, format!("{header}library safeconsole {{}}\n")),
+            );
 
             // Build the project.
             cmd.forge_fuse().arg("build").assert_success();

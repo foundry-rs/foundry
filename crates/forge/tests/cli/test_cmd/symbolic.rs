@@ -1476,7 +1476,11 @@ fn symbolic_loop_bound_limits_symbolic_unrolling(prj: _, cmd: _) {
     prj.add_test(
         "SymbolicLoopBound.t.sol",
         r#"
-contract SymbolicLoopBound {
+import "forge-std/Test.sol";
+
+contract SymbolicLoopBound is Test {
+    uint256 last;
+
     /// forge-config: default.symbolic.loop = 2
     function checkLoopBound(uint8 n) public pure {
         uint256 i;
@@ -1508,25 +1512,147 @@ contract SymbolicLoopBound {
     function checkLoopBoundLimitsRecursion(uint256 n) public pure {
         assert(down(n) == 0);
     }
+
+    // The loop always runs five times, and no decoded value or checked addition in it can fail. An
+    // assumption leaves one path.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundIgnoresConstantLoop(uint8[5] calldata values, uint256 x) public pure {
+        if (x == 0) return;
+        uint256 sum;
+        for (uint256 i; i < values.length; ++i) {
+            vm.assume(values[i] != 1);
+            sum += values[i];
+        }
+        assert(x != 5);
+    }
+
+    // Each iteration branches, so the bound drops every path that would reach the assertion.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsUnfinishedLoop(uint256 x) public pure {
+        if (x == 0) return;
+        for (uint256 i = 1; i < 4; ++i) {
+            require(x != i);
+        }
+        assert(x != 5);
+    }
+
+    function isBelow(uint256 i, uint256 n) external pure returns (bool) {
+        if (i < n) return true;
+        return false;
+    }
+
+    // The call ends on two paths, each with a constant result.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundCountsCalleeBranches(uint256 n) public view {
+        uint256 i;
+        while (this.isBelow(i, n)) {
+            ++i;
+        }
+        assert(i <= 2);
+    }
+
+    // Once `n <= i`, the loop runs to its end without branching. Neither that nor the completed
+    // calls make up for the dropped paths with a larger `n`.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsUnfinishedSearch(uint256 n) public {
+        for (uint256 i; i < 4; ++i) {
+            if (i < n && this.isBelow(i, n)) last = i;
+        }
+        assert(n != 5);
+    }
+
+    // Paths return from the loop, but none reaches the code behind it.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundReportsCodeBehindSearch(uint256[4] calldata values) public pure {
+        for (uint256 i; i < values.length; ++i) {
+            if (values[i] == 5) return;
+        }
+        assert(false);
+    }
+
+    // The path did not branch in the first iteration, only before the loop.
+    /// forge-config: default.symbolic.loop = 1
+    function checkLoopBoundIgnoresEarlierBranch(uint256 x) public pure {
+        if (x == 7) return;
+        for (uint256 i; i < 3; ++i) {
+            if (i >= 1 && x == i + 10) {
+                if (i == 1) break;
+                assert(i != 2);
+            }
+        }
+    }
+
+    // The second loop always runs five times, which says nothing about the first one.
+    /// forge-config: default.symbolic.loop = 2
+    function checkLoopBoundIgnoresLaterConstantLoop(uint8 n) public pure {
+        uint256 i;
+        while (i < n) ++i;
+        uint256 sum;
+        for (uint256 j; j < 5; ++j) sum += j;
+        assert(sum == 10);
+    }
+
+    // Without a symbolic branch, only the depth limit stops a loop that never ends.
+    /// forge-config: default.symbolic.loop = 2
+    /// forge-config: default.symbolic.max_depth = 500
+    function checkLoopBoundLeavesEndlessLoopToDepthLimit(uint256 x) public pure {
+        if (x == 0) return;
+        while (true) {}
+    }
 }
 "#,
     );
 
-    let stdout = assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicLoopBound")))
+    assert_symbolic_witness(cmd.args(symbolic_contract("SymbolicLoopBound")))
     .failure()
     .stdout_eq(str![[r#"
 ...
-Ran 3 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
+Ran 11 tests for test/SymbolicLoopBound.t.sol:SymbolicLoopBound
 [PASS] checkLoopBound(uint8) ([METRICS])
+[PASS] checkLoopBoundCountsCalleeBranches(uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresConstantLoop(uint8[5],uint256) ([METRICS])
+[FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresEarlierBranch(uint256) ([METRICS])
 [FAIL: panic: assertion failed (0x01); counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkLoopBoundIgnoresInternalCalls(uint256,bool) ([METRICS])
+[PASS] checkLoopBoundIgnoresLaterConstantLoop(uint8) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic depth limit exceeded (500)] checkLoopBoundLeavesEndlessLoopToDepthLimit(uint256) ([METRICS])
 [PASS] checkLoopBoundLimitsRecursion(uint256) ([METRICS])
-Suite result: FAILED. 2 passed; 1 failed; 0 skipped; [ELAPSED]
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsCodeBehindSearch(uint256[4]) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedLoop(uint256) ([METRICS])
+[FAIL: incomplete symbolic execution (Stuck): symbolic loop bound exceeded (2)] checkLoopBoundReportsUnfinishedSearch(uint256) ([METRICS])
+Suite result: FAILED. 4 passed; 7 failed; 0 skipped; [ELAPSED]
 ...
-"#]])
-    .get_output()
-    .stdout_lossy();
+"#]]);
+}
 
-    assert!(!stdout.contains("symbolic depth limit exceeded"), "{stdout}");
+// The default `max_depth` leaves room for loops with a few hundred rounds, which cost little when
+// their conditions are constant.
+#[forgetest]
+fn symbolic_default_depth_fits_constant_loops(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicConstantLoop.t.sol",
+        r#"
+contract SymbolicConstantLoop {
+    function checkArray(uint256 x) public pure {
+        uint256[] memory values = new uint256[](300);
+        for (uint256 i; i < values.length; ++i) values[i] = x ^ i;
+        assert(values[299] ^ 299 == x);
+    }
+
+    function checkArrayFails(uint256 x) public pure {
+        uint256[] memory values = new uint256[](300);
+        for (uint256 i; i < values.length; ++i) values[i] = x ^ i;
+        assert(values[299] != 7);
+    }
+}
+"#,
+    );
+
+    cmd.args(symbolic_contract("SymbolicConstantLoop")).assert_failure().stdout_eq(str![[r#"
+...
+[PASS] checkArray(uint256) ([..])
+[FAIL: panic: assertion failed (0x01); counterexample: [..] args=[300]] checkArrayFails(uint256) ([..])
+...
+"#]]);
 }
 
 #[forgetest_init]
@@ -2858,6 +2984,9 @@ Warning: `symbolic.dynamic_lengths` key `amount` of `checkOutOfRange(bytes[],uin
 Warning: `symbolic.dynamic_lengths` key `dta` of `checkMisspelled(bytes)` matches no dynamic input and has no effect
 Warning: `symbolic.dynamic_lengths` key `items[1]` of `checkOutOfRange(bytes[],uint256)` matches no dynamic input and has no effect
 Warning: `symbolic.dynamic_lengths` key `mmo` of `invariant_lengthIsBounded()` matches no dynamic input and has no effect
+Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:
+  checkMisspelled(bytes)
+  checkOutOfRange(bytes[],uint256)
 
 "#]]
         .unordered(),
@@ -2915,6 +3044,126 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]
         .unordered(),
     );
+}
+
+// A pass that covered a `bytes`, `string` or array value only at the built-in length says so.
+#[forgetest_init]
+fn symbolic_warns_about_default_lengths(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicDefaultLengths.t.sol",
+        r#"
+interface Svm {
+    function createBytes(string calldata name) external returns (bytes memory);
+}
+
+contract SymbolicDefaultLengths {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function checkArray(uint256[] calldata values) external pure {
+        assert(values.length == 2);
+    }
+
+    function checkBytes(bytes calldata data) external pure {
+        assert(data.length == 2);
+    }
+
+    function checkCreatedBytes() external {
+        assert(svm.createBytes("data").length == 2);
+    }
+
+    /// forge-config: default.symbolic.default_bytes_lengths = [2, 3]
+    function checkConfiguredBytes(bytes calldata data) external pure {
+        assert(data.length < 4);
+    }
+
+    /// forge-config: default.symbolic.default_dynamic_length = 65
+    function checkConfiguredDefault(bytes calldata signature) external pure {
+        assert(signature.length == 65);
+    }
+
+    function checkFailure(bytes calldata data) external pure {
+        assert(data.length != 2);
+    }
+
+    function checkWord(uint256 value) external pure {
+        assert(value == value);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicDefaultLengths")))
+        .failure()
+        .stderr_eq(str![[r#"
+Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:
+  checkArray(uint256[])
+  checkBytes(bytes)
+  checkCreatedBytes()
+Warning: Counterexample artifact: [..]
+Warning: Counterexample artifact: [..]
+
+"#]]);
+
+    // An invariant whose campaign passes gets no warning if its symbolic run is incomplete, here
+    // for lack of target senders.
+    prj.add_test(
+        "SymbolicDefaultInvariantLengths.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MemoHandler {
+    uint256 public length;
+    address sender;
+
+    function set(bytes calldata memo) external {
+        length = memo.length;
+        sender = msg.sender;
+    }
+}
+
+abstract contract DefaultInvariantLengths is Test {
+    MemoHandler handler;
+
+    function setUp() public virtual {
+        handler = new MemoHandler();
+        targetContract(address(handler));
+    }
+}
+
+/// forge-config: default.invariant.runs = 1
+/// forge-config: default.invariant.depth = 1
+/// forge-config: default.symbolic.invariant_depth = 1
+contract SymbolicDefaultInvariantLengths is DefaultInvariantLengths {
+    function setUp() public override {
+        super.setUp();
+        targetSender(address(this));
+    }
+
+    function invariant_complete() public view {
+        assertTrue(handler.length() < 1000);
+    }
+}
+
+/// forge-config: default.invariant.runs = 1
+/// forge-config: default.invariant.depth = 1
+/// forge-config: default.symbolic.invariant_depth = 1
+contract SymbolicDefaultInvariantLengthsIncomplete is DefaultInvariantLengths {
+    function invariant_incomplete() public view {
+        assertTrue(handler.length() < 1000);
+    }
+}
+"#,
+    );
+
+    cmd.forge_fuse()
+        .args(symbolic_contract("SymbolicDefaultInvariantLengths"))
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:
+  invariant_complete()
+Warning: invariant_incomplete() is not proven: symbolic invariant execution requires explicit target senders
+
+"#]].unordered());
 }
 
 #[forgetest_init]

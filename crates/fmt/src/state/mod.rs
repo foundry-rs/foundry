@@ -10,11 +10,15 @@ use foundry_common::{
 };
 use foundry_config::fmt::{DocCommentStyle, IndentStyle, IntTypes};
 use solar::parse::{
-    ast::{self, Span},
-    interface::{BytePos, source_map::SourceFile},
+    ast::{self, Span, Visit},
+    interface::{BytePos, data_structures::Never, source_map::SourceFile},
     token,
 };
-use std::{borrow::Cow, ops::Deref, sync::Arc};
+use std::{
+    borrow::Cow,
+    ops::{ControlFlow, Deref},
+    sync::Arc,
+};
 
 mod common;
 mod sol;
@@ -116,6 +120,9 @@ pub(super) struct State<'sess, 'ast> {
     directive_doc_groups: Vec<Span>,
     /// Source range copied verbatim by the latest run of contiguous `print_span` calls.
     copied: Option<Span>,
+    /// Start of each type in an expression, with the width that the printed spelling of its
+    /// integer types adds, in source order.
+    expr_int_types: Vec<(BytePos, isize)>,
 
     // FORMATTING CONTEXT:
     // Whether the source file uses CRLF (`\r\n`) line endings.
@@ -211,6 +218,27 @@ impl Separator {
     }
 }
 
+/// Collects the types in expressions whose integer types the printer respells.
+struct ExprIntTypes<'a, 'sess, 'ast> {
+    state: &'a State<'sess, 'ast>,
+    types: Vec<(BytePos, isize)>,
+}
+
+impl<'ast> Visit<'ast> for ExprIntTypes<'_, '_, '_> {
+    type BreakValue = Never;
+
+    fn visit_expr(&mut self, expr: &'ast ast::Expr<'ast>) -> ControlFlow<Self::BreakValue> {
+        if let ast::ExprKind::New(ty) | ast::ExprKind::Type(ty) | ast::ExprKind::TypeCall(ty) =
+            &expr.kind
+            && let delta = self.state.int_type_delta(ty)
+            && delta != 0
+        {
+            self.types.push((ty.span.lo(), delta));
+        }
+        self.walk_expr(expr)
+    }
+}
+
 /// Generic methods
 impl<'sess> State<'sess, '_> {
     pub(super) fn new(
@@ -233,6 +261,7 @@ impl<'sess> State<'sess, '_> {
             cursor: SourcePos { pos: file.start_pos, enabled: true },
             directive_doc_groups,
             copied: None,
+            expr_int_types: Vec::new(),
             has_crlf: false,
             contract: None,
             single_line_stmt: None,
@@ -618,6 +647,16 @@ impl<'sess> State<'sess, '_> {
         }
     }
 
+    /// Records the types in expressions that the printer respells. `estimate_size` gets a span
+    /// and no parsed type, so it measures these types by their position.
+    fn record_expr_int_types<'ast>(&mut self, source_unit: &'ast ast::SourceUnit<'ast>) {
+        let mut visitor = ExprIntTypes { state: self, types: Vec::new() };
+        let _ = visitor.visit_source_unit(source_unit);
+        let mut types = visitor.types;
+        types.sort_unstable_by_key(|&(pos, _)| pos);
+        self.expr_int_types = types;
+    }
+
     fn estimate_type_size(&self, ty: &ast::Type<'_>) -> usize {
         self.estimate_size(ty.span).saturating_add_signed(self.int_type_delta(ty))
     }
@@ -711,7 +750,13 @@ impl<'sess> State<'sess, '_> {
                     _ => false,
                 };
             }
-            return size;
+            let first = self.expr_int_types.partition_point(|&(pos, _)| pos < span.lo());
+            let int_types = self.expr_int_types[first..]
+                .iter()
+                .take_while(|&&(pos, _)| pos < span.hi())
+                .map(|&(_, delta)| delta)
+                .sum();
+            return size.saturating_add_signed(int_types);
         }
 
         span.to_range().len()
