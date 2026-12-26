@@ -2827,9 +2827,9 @@ impl PathState {
         // Each account's balance and nonce writes are recorded again as one net change, so an
         // enclosing replay keeps this replay's saturation. A change that leaves the value as it is
         // matters only if an enclosing replay may set that value, which takes an absolute write or
-        // an earlier restore.
-        let restored_before =
-            self.persistent_writes.iter().any(|write| matches!(write, PersistentWrite::Restore));
+        // an earlier restore. No replay encloses one in the root frame.
+        let restored_before = self.call_depth > 0
+            && self.persistent_writes.iter().any(|write| matches!(write, PersistentWrite::Restore));
         for (address, writes) in balance_writes {
             let reverted = self.world.balance_word_for_address(cx, executor, address)?;
             let zero = SymExpr::zero(cx);

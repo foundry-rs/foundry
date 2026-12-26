@@ -1941,6 +1941,12 @@ contract SymbolicCheatWritesSurviveRevert is Test {
         if (who == TARGET) assertEq(who.balance, 3);
     }
 
+    // No failed call undoes a restore in the test itself.
+    function checkUnchangedWritesAfterRestoreSurviveRevert(address who) public {
+        vm.revertToState(vm.snapshotState());
+        checkUnchangedWritesSurviveRevert(who);
+    }
+
     // Must not pass: the restored state does not know `TARGET`, so the deal of 7 misses it.
     function checkWriteAfterSnapshotRestoreMissesTarget(address who) public {
         uint256 snapshot = vm.snapshotState();
@@ -2142,7 +2148,7 @@ Ran 22 tests for test/SymbolicSetupAccounts.t.sol:SymbolicSetupAccounts
 [FAIL: unknown cheatcode with selector 0x5c36b186; you may have a mismatch between the `Vm` interface (likely in `forge-std`) and the `forge` version; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkUnconstrainedHighLevelCall(address) ([METRICS])
 Suite result: FAILED. 0 passed; 22 failed; 0 skipped; [ELAPSED]
 
-Ran 18 tests for test/SymbolicCheatWritesSurviveRevert.t.sol:SymbolicCheatWritesSurviveRevert
+Ran 19 tests for test/SymbolicCheatWritesSurviveRevert.t.sol:SymbolicCheatWritesSurviveRevert
 [PASS] checkNonceAfterSnapshotRestoreOfCreation() ([METRICS])
 [FAIL: assertion failed: 0 != [..]; counterexample: 		[SENDER] [SENDER] [CALLDATA] [ARGS]] checkReplayedBalanceDoesNotWrap() ([METRICS])
 [PASS] checkReplayedBalanceSaturates() ([METRICS])
@@ -2151,6 +2157,7 @@ Ran 18 tests for test/SymbolicCheatWritesSurviveRevert.t.sol:SymbolicCheatWrites
 [PASS] checkSymbolicTargetWriteSurvivesRestore(address,uint256) ([METRICS])
 [PASS] checkSymbolicTargetWriteSurvivesRevert(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkUnchangedWriteAfterSnapshotRestoreDropped(address) ([METRICS])
+[PASS] checkUnchangedWritesAfterRestoreSurviveRevert(address) ([METRICS])
 [PASS] checkUnchangedWritesSurviveRevert(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkWriteAfterSnapshotRestoreMissesTarget(address) ([METRICS])
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic address fixed to an account the run knew only after state was written through the address] checkWriteBeforeSnapshotRestoreMissesTarget(address) ([METRICS])
@@ -2161,7 +2168,7 @@ Ran 18 tests for test/SymbolicCheatWritesSurviveRevert.t.sol:SymbolicCheatWrites
 [PASS] checkWritesSurviveAsDeltas() ([METRICS])
 [PASS] checkWritesSurviveFailedFrames() ([METRICS])
 [PASS] checkWritesSurviveNestedRevert(uint256) ([METRICS])
-Suite result: FAILED. 12 passed; 6 failed; 0 skipped; [ELAPSED]
+Suite result: FAILED. 13 passed; 6 failed; 0 skipped; [ELAPSED]
 
 Ran 5 tests for test/SymbolicLabel.t.sol:SymbolicLabel
 [FAIL: incomplete symbolic execution (Stuck): unsupported symbolic execution feature: symbolic vm.getLabel alias] checkGetLabelMayAlias(address) ([METRICS])
