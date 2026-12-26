@@ -3172,6 +3172,20 @@ contract UnmetEmit is PendingBase {
     /// forge-config: default.invariant.check_interval = 0
     function invariant_unmet() public pure {}
 }
+
+// Unlike a revert, an exceptional halt ends an expectation that no log is emitted.
+contract HaltedEmit is PendingBase {
+    function leave() external {
+        vm.expectEmit(address(this), 0);
+        emit Ping();
+        assembly { returndatacopy(0, 0, 1000) }
+    }
+
+    /// forge-config: default.invariant.check_interval = 2
+    function invariant_haltedEmit() public {
+        emit Ping();
+    }
+}
 "#,
     );
 
@@ -3187,6 +3201,7 @@ contract UnmetEmit is PendingBase {
         ("invariant_halted()", "fail_counterexample", "confirmed"),
         ("invariant_ended()", "fail_counterexample", "confirmed"),
         ("invariant_unmet()", "fail_counterexample", "confirmed"),
+        ("invariant_haltedEmit()", "pass", "not_required"),
     ] {
         let result = json_test_result(&output, signature);
         assert_eq!(result["symbolic"]["status"], status, "{signature}: {result}");
