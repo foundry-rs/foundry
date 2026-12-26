@@ -526,6 +526,14 @@ fn equivalence_compares_modulo_gas_on_request(prj: _, cmd: _) {
     assert!(out.contains("code-a: ran out of gas"), "{out}");
     let ignore_oog = ["--ignore-out-of-gas"];
     assert_equivalent(&mut cmd, touch_memory, "0x00", &ignore_oog);
+    // Returning `mload(32 MiB) + 1` differs from returning 0, but the replay can't pay for it.
+    let distant_word = "0x6302000000516001015f5260205ff3";
+    equivalence(&mut cmd, distant_word, "0x5f5f5260205ff3", &ignore_oog)
+        .assert_failure()
+        .stderr_eq(str![[r#"
+Error: equivalence check incomplete (Error): the solver's counterexample 0x did not replay concretely; it runs out of gas
+
+"#]]);
 
     // EIP-3860 halts `create(0, type(uint256).max, size)` for initcode above the limit before
     // the out-of-range offset runs out of gas, so the halt still counts modulo gas.
@@ -609,6 +617,24 @@ Error: --code-b is an EIP-7702 delegation designator; pass the code it delegates
 "#]]);
     // Other code that starts with 0xef halts at this undefined opcode.
     assert_equivalent(&mut cmd, "0xef00", "0xfe", &[]);
+}
+
+#[forgetest]
+fn equivalence_keeps_symbolic_initcode_size(cmd: _) {
+    // `create(0, 0, size)` of the initcode `sstore(0, codesize())`, once for the size
+    // `4 + (callvalue() & 7)` and once for its maximum.
+    let create = |size: &str| format!("0x63385f550060e01b5f52{size}5f5ff000");
+    equivalence(&mut cmd, &create("34600716600401"), &create("600b"), &[])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+Not equivalent: the contracts differ on calldata 0x
+  sender 0x0000000000000000000000000000000000000000, value 0, block 0, timestamp 0
+  code-a: returned no data
+  code-b: returned no data
+  storage slot 0x0 of 0x7D8CB8F412B3ee9AC79558791333F41d2b1ccDAC: code-a 0x4, code-b 0xb
+Explored [..]
+
+"#]]);
 }
 
 #[forgetest]

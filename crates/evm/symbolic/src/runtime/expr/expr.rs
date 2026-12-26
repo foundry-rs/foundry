@@ -2669,33 +2669,32 @@ pub(crate) fn unknown_function_word(
     symbolic_hash_word_with_len(cx, function, bytes, len)
 }
 
-/// Returns the CREATE2 address of `initcode`. `size` is the symbolic size of an `initcode` padded
-/// up to its bound, or `None` when `initcode` holds exactly the bytes the address hashes.
+/// Returns the CREATE2 address of `initcode`.
 pub(crate) fn create2_address_word(
     cx: &mut SymCx,
     state: &mut PathState,
     creator: Address,
     salt: SymExpr,
     initcode: &SymCode,
-    size: Option<&SymExpr>,
 ) -> Result<(SymExpr, Address), SymbolicError> {
     // A creator at a symbolic address deploys from that address, not from its placeholder.
     let deployer = state
         .world
         .placeholder_word(creator)
         .unwrap_or_else(|| SymExpr::constant(cx, address_word(creator)));
+    let size = initcode.size_word();
     let word = match initcode.concrete_bytes(cx, "symbolic CREATE2 initcode") {
         // Concrete bytes padded up to a symbolic size's bound are not the bytes hashed.
-        Ok(initcode) if size.is_none() => {
+        Ok(initcode) if size.as_const().is_some() => {
             concrete_initcode_create2_address_word(cx, &deployer, salt, &initcode)
         }
         Ok(_) | Err(SymbolicError::Unsupported("symbolic CREATE2 initcode")) => {
             let initcode_bytes = initcode.read_byte_exprs(cx, 0, initcode.len());
-            if let Some(size) = size {
+            if size.as_const().is_none() {
                 // Padded bytes of different sizes can be equal, so the size is part of the
                 // identity.
                 let identity =
-                    ExpressionDigests::identity(std::iter::once(size).chain(&initcode_bytes));
+                    ExpressionDigests::identity(std::iter::once(&size).chain(&initcode_bytes));
                 symbolic_create2_address_word(
                     cx,
                     state,
