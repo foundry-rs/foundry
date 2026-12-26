@@ -636,26 +636,21 @@ impl SymbolicExecutor {
                 let mut concrete = Vec::with_capacity(input.len());
                 for offset in 0..input.len() {
                     let byte = input.byte(&mut self.cx, offset);
-                    let known = match (byte.as_const(), size) {
-                        (None, BoundedCopySize::Symbolic { size, .. })
-                            if matches!(byte.kind(), SymExprKind::Ite(..)) =>
-                        {
-                            // Solidity copies the input with its size before the call, so the byte
-                            // can be constant only where the console sees it.
-                            let offset = SymExpr::constant(&mut self.cx, U256::from(offset));
-                            let seen =
-                                SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ult, offset, size.clone());
-                            match self.constraints_for_condition(state, seen)? {
-                                Some(constraints) => {
-                                    let mut seen = state.clone();
-                                    seen.constraints = constraints;
-                                    self.constrained_word_with_solver(&seen, &byte)?
-                                }
-                                None => None,
-                            }
+                    let mut known = byte.as_const();
+                    // Solidity copies the input with its size before the call, so a byte can be
+                    // constant only where the console sees it.
+                    if let BoundedCopySize::Symbolic { size, .. } = size
+                        && known.is_none()
+                    {
+                        let offset = SymExpr::constant(&mut self.cx, U256::from(offset));
+                        let seen =
+                            SymBoolExpr::cmp(&mut self.cx, SymCmpOp::Ult, offset, size.clone());
+                        if let Some(constraints) = self.constraints_for_condition(state, seen)? {
+                            let mut seen = state.clone();
+                            seen.constraints = constraints;
+                            known = self.constrained_word_with_solver(&seen, &byte)?;
                         }
-                        (known, _) => known,
-                    };
+                    }
                     concrete.push(known.map_or(0, |byte| byte.to::<u8>()));
                 }
                 for (byte, selector) in concrete.iter_mut().zip(&selector.to_be_bytes::<32>()[28..])
