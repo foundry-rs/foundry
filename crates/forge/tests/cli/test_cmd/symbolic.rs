@@ -2889,6 +2889,9 @@ Warning: `symbolic.dynamic_lengths` key `amount` of `checkOutOfRange(bytes[],uin
 Warning: `symbolic.dynamic_lengths` key `dta` of `checkMisspelled(bytes)` matches no dynamic input and has no effect
 Warning: `symbolic.dynamic_lengths` key `items[1]` of `checkOutOfRange(bytes[],uint256)` matches no dynamic input and has no effect
 Warning: `symbolic.dynamic_lengths` key `mmo` of `invariant_lengthIsBounded()` matches no dynamic input and has no effect
+Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:
+  checkMisspelled(bytes)
+  checkOutOfRange(bytes[],uint256)
 
 "#]]
         .unordered(),
@@ -2946,6 +2949,126 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 "#]]
         .unordered(),
     );
+}
+
+// A pass that covered a `bytes`, `string` or array value only at the built-in length says so.
+#[forgetest_init]
+fn symbolic_warns_about_default_lengths(prj: _, cmd: _) {
+    prj.add_test(
+        "SymbolicDefaultLengths.t.sol",
+        r#"
+interface Svm {
+    function createBytes(string calldata name) external returns (bytes memory);
+}
+
+contract SymbolicDefaultLengths {
+    Svm constant svm = Svm(0xF3993A62377BCd56AE39D773740A5390411E8BC9);
+
+    function checkArray(uint256[] calldata values) external pure {
+        assert(values.length == 2);
+    }
+
+    function checkBytes(bytes calldata data) external pure {
+        assert(data.length == 2);
+    }
+
+    function checkCreatedBytes() external {
+        assert(svm.createBytes("data").length == 2);
+    }
+
+    /// forge-config: default.symbolic.default_bytes_lengths = [2, 3]
+    function checkConfiguredBytes(bytes calldata data) external pure {
+        assert(data.length < 4);
+    }
+
+    /// forge-config: default.symbolic.default_dynamic_length = 65
+    function checkConfiguredDefault(bytes calldata signature) external pure {
+        assert(signature.length == 65);
+    }
+
+    function checkFailure(bytes calldata data) external pure {
+        assert(data.length != 2);
+    }
+
+    function checkWord(uint256 value) external pure {
+        assert(value == value);
+    }
+}
+"#,
+    );
+
+    assert_symbolic(cmd.args(symbolic_contract("SymbolicDefaultLengths")))
+        .failure()
+        .stderr_eq(str![[r#"
+Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:
+  checkArray(uint256[])
+  checkBytes(bytes)
+  checkCreatedBytes()
+Warning: Counterexample artifact: [..]
+Warning: Counterexample artifact: [..]
+
+"#]]);
+
+    // An invariant whose campaign passes gets no warning if its symbolic run is incomplete, here
+    // for lack of target senders.
+    prj.add_test(
+        "SymbolicDefaultInvariantLengths.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract MemoHandler {
+    uint256 public length;
+    address sender;
+
+    function set(bytes calldata memo) external {
+        length = memo.length;
+        sender = msg.sender;
+    }
+}
+
+abstract contract DefaultInvariantLengths is Test {
+    MemoHandler handler;
+
+    function setUp() public virtual {
+        handler = new MemoHandler();
+        targetContract(address(handler));
+    }
+}
+
+/// forge-config: default.invariant.runs = 1
+/// forge-config: default.invariant.depth = 1
+/// forge-config: default.symbolic.invariant_depth = 1
+contract SymbolicDefaultInvariantLengths is DefaultInvariantLengths {
+    function setUp() public override {
+        super.setUp();
+        targetSender(address(this));
+    }
+
+    function invariant_complete() public view {
+        assertTrue(handler.length() < 1000);
+    }
+}
+
+/// forge-config: default.invariant.runs = 1
+/// forge-config: default.invariant.depth = 1
+/// forge-config: default.symbolic.invariant_depth = 1
+contract SymbolicDefaultInvariantLengthsIncomplete is DefaultInvariantLengths {
+    function invariant_incomplete() public view {
+        assertTrue(handler.length() < 1000);
+    }
+}
+"#,
+    );
+
+    cmd.forge_fuse()
+        .args(symbolic_contract("SymbolicDefaultInvariantLengths"))
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: symbolic execution covered some `bytes`, `string` or array values only at length 2 in the following test(s); to cover other lengths, set `symbolic.dynamic_lengths` for one input or `symbolic.default_bytes_lengths` and `symbolic.default_array_lengths` for all, and pass a length to `svm.createBytes` and `svm.createString`:
+  invariant_complete()
+Warning: invariant_incomplete() is not proven: symbolic invariant execution requires explicit target senders
+
+"#]].unordered());
 }
 
 #[forgetest_init]
