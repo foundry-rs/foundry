@@ -26,10 +26,6 @@ impl SymCalldata {
         self.size_word.clone()
     }
 
-    pub(crate) const fn bytes(&self) -> &SymBytes {
-        &self.bytes
-    }
-
     pub(crate) fn load_word(&self, cx: &mut SymCx, offset: SymExpr) -> SymExpr {
         if let Some(offset) = offset.as_const() {
             return match usize::try_from(offset) {

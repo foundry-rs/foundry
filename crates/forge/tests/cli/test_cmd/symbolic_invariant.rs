@@ -2461,6 +2461,7 @@ contract SymbolicExceededCount is Test {
         target.tick();
     }
 
+    /// forge-config: default.invariant.check_interval = 0
     function invariant_exceeded() public pure {}
 }
 
