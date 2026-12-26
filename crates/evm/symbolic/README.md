@@ -879,6 +879,12 @@ The model matches hevm's:
   `CALLCODE` into unknown code stop the check.
 - Stack overflow and underflow, invalid jumps and undefined opcodes end the call
   as exceptional halts, and `PUSH` data past the end of code reads as zero.
+- A `CREATE` or `CREATE2` fails at an address that already has code or a nonce,
+  as after an earlier deployment there. This is stricter than hevm: an account
+  without known code, which hevm takes as free, may have them from the start or
+  after a call into unknown code, so what each code does when its creation fails
+  is compared too. The new address is a hash, so it is assumed not to be the
+  contracts' own.
 - `keccak256` of a region whose size may exceed the modeled bound is a symbol
   named by the whole memory, the offset and the size.
 

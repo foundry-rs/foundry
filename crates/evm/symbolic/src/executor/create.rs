@@ -197,6 +197,14 @@ impl SymbolicExecutor {
             )?,
         };
 
+        let taken = state.world.has_unknown_code_or_nonce(
+            &mut self.cx,
+            executor,
+            created_word.clone(),
+            created,
+        )?;
+        state.link_account_constraints();
+
         let mut failure_world = state.world.clone();
         failure_world.increment_nonce(executor, creator)?;
 
@@ -253,6 +261,22 @@ impl SymbolicExecutor {
         }
         worklist.extend(failures);
         state.constraints = success_constraints;
+
+        // In an equivalence check, the address may also have code or a nonce from before the run
+        // or from a call into unknown code.
+        let free = taken.clone().not(&mut self.cx);
+        if let Some(constraints) = self.constraints_for_condition(state, taken)? {
+            let mut failure = state.clone();
+            failure.constraints = constraints;
+            failure.world = failure_world.clone();
+            self.fail_create_before_frame(executor, &mut failure)?;
+            let Some(constraints) = self.constraints_for_condition(state, free)? else {
+                *state = failure;
+                return Ok(StepOutcome::Continue);
+            };
+            worklist.push_back(failure);
+            state.constraints = constraints;
+        }
 
         let calldata = SymBytes::empty(&mut self.cx);
         let calldata = SymCalldata::from_bytes(&mut self.cx, calldata);

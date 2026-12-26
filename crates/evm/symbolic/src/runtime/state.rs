@@ -5851,6 +5851,44 @@ impl SymbolicWorld {
         Ok(!self.extcode(cx, executor, address)?.is_empty() || self.nonce(executor, address)? != 0)
     }
 
+    /// Returns the condition under which the account at the address `word`, which `account` stands
+    /// for, has code or a nonce that an equivalence check does not know.
+    ///
+    /// `word` is the address of a creation. Since it is a hash, it is assumed to name no account
+    /// whose code is known from before the run.
+    pub(crate) fn has_unknown_code_or_nonce(
+        &mut self,
+        cx: &mut SymCx,
+        executor: &ExecutorView<'_>,
+        word: SymExpr,
+        account: Address,
+    ) -> Result<SymBoolExpr, SymbolicError> {
+        if !self.is_unknown_account(cx, executor, account)? {
+            return Ok(SymBoolExpr::constant(cx, false));
+        }
+        let word = word.address_operand(cx);
+        for &known in &executor.account_addresses {
+            let same = SymBoolExpr::eq_word_const(cx, &word, address_word(known));
+            if same.as_const() != Some(false) && !self.is_unknown_account(cx, executor, known)? {
+                self.account_constraints.push(same.not(cx));
+            }
+        }
+        let size = self.unknown_code_value(
+            cx,
+            executor,
+            word.clone(),
+            account,
+            Self::unknown_codesize_raw,
+        )?;
+        let nonce =
+            self.unknown_code_value(cx, executor, word, account, |world, cx, _, word, account| {
+                Ok(world.unknown_nonce_raw(cx, word, account))
+            })?;
+        let no_code = SymBoolExpr::eq_word_const(cx, &size, U256::ZERO);
+        let no_nonce = SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO);
+        Ok(SymBoolExpr::and(cx, vec![no_code, no_nonce]).not(cx))
+    }
+
     pub(crate) fn install_code(&mut self, address: Address, code: SymCode) {
         let state = Arc::make_mut(&mut self.state);
         state.code_cache.insert(address, code);
@@ -6238,8 +6276,21 @@ impl SymbolicWorld {
         let non_empty = SymBoolExpr::eq(cx, non_empty_hash.clone(), empty_hash.clone()).not(cx);
         self.account_constraints.push(non_zero);
         self.account_constraints.push(non_empty);
-        let empty_code_hash = if self.nonces.get(&account).copied().unwrap_or_default() != 0 {
-            empty_hash
+        let nonce = self.unknown_nonce_raw(cx, word, account);
+        let zero_nonce = SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO);
+        let zero_balance = SymBoolExpr::eq_word_const(cx, current_balance, U256::ZERO);
+        let empty_account = SymBoolExpr::and(cx, vec![zero_balance, zero_nonce]);
+        let zero = SymExpr::zero(cx);
+        let empty_code_hash = SymExpr::ite(cx, empty_account, zero, empty_hash);
+        let no_code = SymBoolExpr::eq_word_const(cx, &size, U256::ZERO);
+        Ok(SymExpr::ite(cx, no_code, empty_code_hash, non_empty_hash))
+    }
+
+    /// Returns the nonce of an unknown account, which is not zero for the sender and the origin.
+    fn unknown_nonce_raw(&mut self, cx: &mut SymCx, word: &SymExpr, account: Address) -> SymExpr {
+        let nonce = self.nonces.get(&account).copied().unwrap_or_default();
+        if nonce != 0 {
+            SymExpr::constant(cx, U256::from(nonce))
         } else {
             let nonce = SymExpr::var(cx, &format!("nonce_{account:?}"));
             let change = UnknownChange::WhileZero("nonce");
@@ -6250,8 +6301,7 @@ impl SymbolicWorld {
                 &nonce,
                 U256::from(u64::MAX),
             ));
-            let zero_nonce = SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO);
-            let nonzero_nonce = zero_nonce.clone().not(cx);
+            let nonzero_nonce = SymBoolExpr::eq_word_const(cx, &nonce, U256::ZERO).not(cx);
             for active in self.non_empty_nonce_words.clone() {
                 let active = active.address_operand(cx);
                 let same = SymBoolExpr::eq(cx, word.clone(), active);
@@ -6261,13 +6311,8 @@ impl SymbolicWorld {
                         .push(SymBoolExpr::or(cx, vec![not_same, nonzero_nonce.clone()]));
                 }
             }
-            let zero_balance = SymBoolExpr::eq_word_const(cx, current_balance, U256::ZERO);
-            let empty_account = SymBoolExpr::and(cx, vec![zero_balance, zero_nonce]);
-            let zero = SymExpr::zero(cx);
-            SymExpr::ite(cx, empty_account, zero, empty_hash)
-        };
-        let no_code = SymBoolExpr::eq_word_const(cx, &size, U256::ZERO);
-        Ok(SymExpr::ite(cx, no_code, empty_code_hash, non_empty_hash))
+            nonce
+        }
     }
 
     fn unknown_code_value(
